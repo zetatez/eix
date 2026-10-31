@@ -709,8 +709,8 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
   （无 `spawn_agent` 就不提子代理），权限说明按模式渲染 workspace/read-only/writable roots、
   network allowlist、显式 allow/deny 规则，以及命令分段匹配规则；`persistent_mode` 打开时
   再追加“无新用户消息时如何续接”的契约。
-- 用量接近压缩触发点（预算的 98%）时追加一条 `<context>` 压力提示，提醒模型收敛读取范围；
-  压缩摘要带续接前缀，说明这是既有任务的延续。
+- 用量超过压缩触发点（默认预算的 102%）时追加一条 `<context>` 压力提示，提醒模型收敛读取范围；
+  触发点之前不提示，否则模型会在压缩尚未运行时提前收尾。压缩摘要带续接前缀，说明这是既有任务的延续。
 - 条目的 token 成本只用于内部预算和自动裁剪。
 - 工具结果先按 `tools.max_output_bytes` 截断，再按 `context.tool_output_tokens` 对 provider
   视图做 head/tail 省略；完整输出保留在事件日志。
@@ -794,9 +794,10 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
 - **`turn.stop` 插件钩子**：模型给出最终回答后、`turn.completed` 之前运行；返回
   `block` 时把 `reason` 作为提醒注入下一轮，同一 turn 最多阻塞 2 次，子 agent 不运行。
   用于“测试必须通过才能停”这类团队策略。
-- **预算软提醒**：只在 ledger 用量接近压缩触发点（预算的 98%）且模型窗口已知时注入一次
-  提醒；32k 回退值不触发。自动压缩在预算处触发，过早提醒会让模型提前放弃或重组仍有充足
-  空间的任务；提醒文案明确说明压缩会保留最近 turn，让模型继续当前任务。
+- **预算软提醒**：只在 ledger 用量超过压缩触发点（默认预算的 102%）且模型窗口已知时注入一次
+  提醒；32k 回退值不触发。自动压缩在预算处触发，触发点之前的提醒会让模型提前放弃或重组仍有
+  充足空间的任务，甚至赶在后台摘要落地前结束 turn；提醒文案明确说明压缩会保留最近 turn，
+  让模型继续当前任务。
 - **`turn.diff`**：turn 开始时用 `git stash create` 生成一个 dangling commit 作为基线（不修改
   index 与工作区；干净树退回 HEAD），结束时广播相对基线的 tracked 文件 unified diff，
   超过 256 KiB 截断。untracked 文件不在其中。

@@ -2199,7 +2199,7 @@ mod tests {
     }
 
     #[test]
-    fn context_pressure_is_injected_before_the_compaction_threshold() {
+    fn context_pressure_notice_is_injected_and_removed() {
         let events = vec![user(1, "do it")];
         let mut ledger = Ledger::assemble_full(
             "sys".into(),

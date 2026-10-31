@@ -12857,11 +12857,13 @@ fn network_allowed(config: &Config) -> bool {
     }
 }
 
-/// Warn only just before the compaction trigger. Auto-compaction now fires
-/// when the untrimmed request reaches the budget (window minus the reserve), so
-/// this note is a last reminder rather than a signal to wrap up.
+/// Warn only after the compaction trigger. Auto-compaction fires when the
+/// untrimmed request reaches the budget (window minus the reserve); a note
+/// before that point makes the model wrap up while it still has room, and the
+/// summary never gets a chance to run. The note therefore means "compaction has
+/// not relieved this request yet", not "the window is nearly full".
 fn pressure_threshold(config: &Config) -> f64 {
-    (config.context.auto_compact_threshold - 0.02).clamp(0.5, 0.98)
+    (config.context.auto_compact_threshold + 0.02).clamp(0.5, 1.25)
 }
 
 /// Approval contract for the active mode. Mirrors codex's split between
@@ -12998,17 +13000,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pressure_notice_waits_until_the_budget_is_nearly_exhausted() {
+    fn pressure_notice_waits_until_after_the_compaction_trigger() {
         let config = Config::default();
         let threshold = pressure_threshold(&config);
-        assert!(threshold <= config.context.auto_compact_threshold);
-        assert!((0.5..=0.98).contains(&threshold));
+        assert!(threshold > config.context.auto_compact_threshold);
+        assert!(threshold <= 1.25);
 
         let mut config = Config::default();
         config.context.auto_compact_threshold = 0.5;
-        assert_eq!(pressure_threshold(&config), 0.5);
+        assert_eq!(pressure_threshold(&config), 0.52);
         config.context.auto_compact_threshold = 0.9;
-        assert_eq!(pressure_threshold(&config), 0.88);
+        assert_eq!(pressure_threshold(&config), 0.92);
     }
 
     #[test]

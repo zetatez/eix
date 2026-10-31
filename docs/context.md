@@ -101,10 +101,11 @@ threshold to compact earlier, or raise `reserve_tokens` to leave more generation
 Summaries reuse the session model and the conversation prefix, which keeps provider prompt-cache
 hits high when the provider supports them.
 
-A short pressure note is added just before the compaction trigger (98% of the budget by default) and
-only when the model window is known. It states that automatic compaction preserves recent turns, so
-it does not ask the model to stop or shrink the task while there is still room. The 32k fallback for
-unknown windows never triggers the note.
+A short pressure note is added only **after** the compaction trigger (102% of the budget by
+default) and only when the model window is known. It means asynchronous compaction has not relieved
+the request yet; it is never sent while compaction still has room to work, because a "near the
+limit" nudge at that point makes the model wrap up instead of letting the summary run. The 32k
+fallback for unknown windows never triggers the note.
 
 ## 5. What gets sacrificed first
 
