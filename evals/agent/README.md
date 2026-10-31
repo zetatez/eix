@@ -259,7 +259,9 @@ Process signals (from the tool-call stream):
 - `verification_runs`: `cargo test` / `cargo check` invocations
 - `git_status_calls`: `git status` invocations
 - `reads_before_first_edit`: read-only calls before the first `apply_patch`
-- `first_step_cache_hit`: cache hit rate of the first model step
+- `first_step_cache_hit`: cache hit rate of the first model step. Reported for
+  context, not scored: step one can only reuse a prefix an earlier run left
+  behind, so it is fixed by how much of the prompt is run-specific.
 - `plan_updates` / `plan_steps` / `plan_completed`: from the last `update_plan`
   call
 
@@ -276,7 +278,7 @@ axes (`evals/agent/score.py`):
 | loops | 12 | `model_steps` against the task budget |
 | tokens | 12 | prompt + completion tokens against the task budget |
 | time | 10 | wall seconds against the task budget |
-| cache | 8 | overall prefix-cache reuse and first-step reuse |
+| cache | 8 | cache reuse from step two on, and prefix stability across steps |
 
 Each budget component maps linearly from `target` (1.0) to `worst` (0.0) and is
 clamped. A failed run is capped at 40/100 regardless of its other axes: a wrong

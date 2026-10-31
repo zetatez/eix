@@ -31,6 +31,12 @@ def make_result(**overrides) -> dict:
             "prompt_tokens": 18000,
             "completion_tokens": 1000,
             "cache_hit_rate": 0.8,
+            "steps": [
+                {"seq": 3, "prompt_tokens": 4473, "cache_read_tokens": 3712},
+                {"seq": 9, "prompt_tokens": 4669, "cache_read_tokens": 3840},
+                {"seq": 15, "prompt_tokens": 4813, "cache_read_tokens": 3968},
+                {"seq": 22, "prompt_tokens": 5082, "cache_read_tokens": 4096},
+            ],
             "process": {
                 "redundant_tool_calls": 0,
                 "scratch_writes": 0,
@@ -60,6 +66,22 @@ class ScaleTests(unittest.TestCase):
 
 
 class RunScoreTests(unittest.TestCase):
+    def test_warm_cache_hit_ignores_the_first_step(self):
+        steps = [
+            {"seq": 3, "prompt_tokens": 1000, "cache_read_tokens": 0},
+            {"seq": 9, "prompt_tokens": 1000, "cache_read_tokens": 900},
+        ]
+        hit = score.warm_cache_hit(steps)
+        assert hit is not None
+        self.assertAlmostEqual(hit, 0.9)
+
+    def test_shrinking_prefix_costs_stability(self):
+        steps = [
+            {"seq": 3, "prompt_tokens": 1000, "cache_read_tokens": 3712},
+            {"seq": 9, "prompt_tokens": 1000, "cache_read_tokens": 2048},
+        ]
+        self.assertEqual(score.prefix_stability(steps), 0.0)
+
     def test_perfect_run_scores_high(self):
         result = score.score_run(make_result())
         self.assertGreaterEqual(result["total"], 95)

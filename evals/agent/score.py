@@ -9,7 +9,7 @@ One number hides where the agent is weak, so a run is graded on seven axes:
 - loops        12  model steps against the task budget
 - tokens       12  prompt + completion tokens against the task budget
 - time         10  wall seconds against the task budget
-- cache         8  provider prefix-cache reuse, overall and on step one
+- cache         8  provider prefix-cache reuse from step two on, plus prefix stability
 
 Wall time, tokens and loop count are separate axes on purpose: an agent can be
 fast and still burn tokens, or cheap and still loop. `planning` only scores
@@ -70,6 +70,42 @@ def scale(value: float, target: float, worst: float) -> float:
     return 1.0 - (value - target) / (worst - target)
 
 
+def warm_cache_hit(steps: list) -> float | None:
+    """Cache reuse from the second step on.
+
+    The first step can only reuse a prefix an earlier run left behind, so its
+    hit rate is fixed by how much of this run's prompt is run-specific (task
+    text, cwd, date) and says nothing about the model or the harness. Later
+    steps append to a prefix this run already paid for: a miss there means the
+    prefix was rewritten, which is the regression worth scoring.
+    """
+    warm = steps[1:] if len(steps) > 1 else steps
+    prompt = sum(step.get("prompt_tokens") or 0 for step in warm)
+    if not prompt:
+        return None
+    cached = sum(step.get("cache_read_tokens") or 0 for step in warm)
+    return cached / prompt
+
+
+def prefix_stability(steps: list) -> float:
+    """Share of step pairs whose cached-prefix size did not go backwards.
+
+    Provider caches only grow by appending, so a shrinking count means history
+    was edited mid-run (a re-rendered plan, a trimmed entry) and everything
+    after that point is paid for again.
+    """
+    pairs = list(zip(steps, steps[1:]))
+    if not pairs:
+        return 1.0
+    kept = sum(
+        1
+        for prev, cur in pairs
+        if (cur.get("cache_read_tokens") or 0)
+        >= (prev.get("cache_read_tokens") or 0) - 128
+    )
+    return kept / len(pairs)
+
+
 def budgets_for(meta: dict) -> dict:
     raw = meta.get("budgets") or {}
     out = {}
@@ -110,6 +146,8 @@ def process_signals(result: dict) -> dict:
         "verify_runs": process.get("verification_runs", 0),
         "git_status": process.get("git_status_calls", 0),
         "first_step_hit": process.get("first_step_cache_hit", 0.0),
+        "warm_hit": warm_cache_hit(metrics.get("steps") or []),
+        "stability": prefix_stability(metrics.get("steps") or []),
         "plan_updates": process.get("plan_updates", 0),
     }
 
@@ -142,14 +180,19 @@ def score_run(result: dict) -> dict:
         planning = 0.0
 
     # --- loops / tokens / time ------------------------------------------
-    tokens = (metrics.get("prompt_tokens") or 0) + (metrics.get("completion_tokens") or 0)
+    tokens = (metrics.get("prompt_tokens") or 0) + (
+        metrics.get("completion_tokens") or 0
+    )
     loops = scale(metrics.get("model_steps") or 0, *budgets["steps"])
     token_axis = scale(tokens, *budgets["tokens"])
     time_axis = scale(result.get("duration_s") or 0.0, *budgets["seconds"])
 
     # --- cache -----------------------------------------------------------
     cache_hit = float(metrics.get("cache_hit_rate") or 0.0)
-    cache = 0.7 * cache_hit + 0.3 * float(signals["first_step_hit"])
+    warm = signals["warm_hit"]
+    # Reports without per-step usage predate the warm measurement.
+    warm = cache_hit if warm is None else warm
+    cache = 0.75 * warm + 0.25 * signals["stability"]
 
     components = {
         "correctness": correctness,
@@ -199,6 +242,8 @@ def score_run(result: dict) -> dict:
             "seconds": result.get("duration_s") or 0.0,
             "cache_hit_rate": round(cache_hit, 3),
             "first_step_cache_hit": round(float(signals["first_step_hit"]), 3),
+            "warm_cache_hit": round(warm, 3),
+            "prefix_stability": round(signals["stability"], 3),
             "budgets": {k: list(v) for k, v in budgets.items()},
         },
     }
@@ -245,17 +290,21 @@ def score_report(report: dict) -> dict:
     return {
         "runs": len(results),
         "passed": sum(1 for r in results if r.get("passed")),
-        "pass_rate": round(
-            sum(1 for r in results if r.get("passed")) / len(results), 4
-        )
-        if results
-        else 0.0,
+        "pass_rate": (
+            round(sum(1 for r in results if r.get("passed")) / len(results), 4)
+            if results
+            else 0.0
+        ),
         "pass_all_tasks": f"{pass_all}/{len(tasks)}",
-        "mean_score": round(
-            sum(r["score"]["total"] for r in results if r.get("score")) / len(results), 1
-        )
-        if results
-        else 0.0,
+        "mean_score": (
+            round(
+                sum(r["score"]["total"] for r in results if r.get("score"))
+                / len(results),
+                1,
+            )
+            if results
+            else 0.0
+        ),
         "axes": by_axis,
         "tasks": {
             task: {
