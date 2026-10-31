@@ -1141,7 +1141,7 @@ impl App {
     /// rendered transcripts so every visible pane picks up the new mode.
     fn apply_math_mode(&mut self, reload_config: bool) {
         if reload_config {
-            if let Ok(loaded) = eix_core::Config::load(self.config_path.as_deref()) {
+            if let Ok((loaded, _)) = eix_core::Config::load_relaxed(self.config_path.as_deref()) {
                 self.math_config = loaded.math;
             }
         }

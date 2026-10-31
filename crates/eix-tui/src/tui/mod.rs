@@ -66,7 +66,23 @@ pub async fn run(
     }
 
     let mut terminal = init_terminal()?;
-    let mut loaded = eix_core::Config::load(config.as_deref()).unwrap_or_default();
+    // A config the user can fix must not look like the TUI refusing to start.
+    // Keep the reason (or the settings that were ignored) for the first frame;
+    // the daemon logs the same warnings, and `eix doctor` repeats them.
+    let mut config_error = None;
+    let mut config_warning = None;
+    let mut loaded = match eix_core::Config::load_relaxed(config.as_deref()) {
+        Ok((config, warnings)) => {
+            if !warnings.is_empty() {
+                config_warning = Some(warnings.join("\n\n"));
+            }
+            config
+        }
+        Err(err) => {
+            config_error = Some(format!("{err:#}"));
+            eix_core::Config::default()
+        }
+    };
     // A colorscheme picked in a previous run outranks `[theme] preset`, so the
     // TUI reopens with the palette the user last saw.
     let saved_prefs = prefs::load(&data_dir);
@@ -78,6 +94,12 @@ pub async fn run(
     // character grid.
     math_image::init(&loaded.math);
     let mut app = App::new(initial_session);
+    if let Some(message) = config_warning {
+        app.report_config_problem(message, false);
+    }
+    if let Some(message) = config_error.clone() {
+        app.report_config_problem(message, true);
+    }
     app.bell = bell;
     app.math_config = loaded.math.clone();
     app.config_path = config.clone();
@@ -102,6 +124,7 @@ pub async fn run(
     let mut events = EventStream::new();
     let tick = Duration::from_millis(200);
     let mut outcome = Ok(());
+    let mut daemon_gone = false;
     loop {
         // A running session must repaint faster than the 200 ms housekeeping
         // tick, otherwise the braille spinner stutters instead of rotating.
@@ -184,7 +207,10 @@ pub async fn run(
                         let _ = stdout.flush();
                     }
                 }
-                None => break,
+                None => {
+                    daemon_gone = true;
+                    break;
+                }
             },
             _ = tokio::time::sleep(tick) => {
                 app.tick(&cmd_tx);
@@ -201,6 +227,26 @@ pub async fn run(
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // The daemon is gone. Restoring the terminal right away would erase the one
+    // frame that explains why, which reads as "eix refuses to start". Keep the
+    // failure visible until the user dismisses it, then exit with the reason on
+    // stderr so it survives in the scrollback.
+    if daemon_gone {
+        if let Some(message) = app.error_message().map(str::to_string) {
+            let message = match &config_error {
+                Some(config) if !message.contains(config.as_str()) => {
+                    format!("{config}\n\n{message}")
+                }
+                _ => message,
+            };
+            app.report_disconnect(message.clone());
+            wait_for_ack(&mut terminal, &mut app, &mut events).await?;
+            if outcome.is_ok() {
+                outcome = Err(anyhow::anyhow!("{message}"));
             }
         }
     }
@@ -344,6 +390,27 @@ fn pipe_to_clipboard(program: &str, args: &[&str], text: &str) -> bool {
         }
     }
     matches!(child.wait(), Ok(status) if status.success())
+}
+
+/// Keep the last frame on screen until the user acknowledges it. Used when the
+/// daemon ends the session: the terminal is about to be restored, and a silent
+/// exit would hide the only explanation of what went wrong.
+async fn wait_for_ack(
+    terminal: &mut Terminal<Backend>,
+    app: &mut App,
+    events: &mut EventStream,
+) -> Result<()> {
+    loop {
+        terminal
+            .draw(|frame| app.draw(frame))
+            .context("cannot draw the tui")?;
+        match events.next().await {
+            Some(Ok(TermEvent::Key(_))) => return Ok(()),
+            Some(Ok(_)) => {}
+            // A closed stdin or a read error should not trap the user here.
+            Some(Err(_)) | None => return Ok(()),
+        }
+    }
 }
 
 fn init_terminal() -> Result<Terminal<Backend>> {

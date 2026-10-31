@@ -714,8 +714,15 @@ impl App {
                 let error = notification.params["error"]
                     .as_str()
                     .unwrap_or("invalid config");
-                self.error = Some(format!("config: {error}"));
+                self.config_problem = Some(error.to_string());
                 self.status = "config error".into();
+            }
+            "config.warning" => {
+                let message = notification.params["message"]
+                    .as_str()
+                    .unwrap_or("a setting was ignored");
+                self.config_problem = Some(message.to_string());
+                self.status = "config warning".into();
             }
             "patch.applied" | "patch.rejected" | "patch.conflict" => {
                 if let Ok(params) =

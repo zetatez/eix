@@ -7466,6 +7466,43 @@ fn running_pane_icon_rotates_and_uses_status_color() {
 }
 
 #[test]
+fn a_config_problem_is_reported_before_the_first_frame() {
+    let mut app = App::new(None);
+    app.report_config_problem("theme.preset \"nope\" is unknown".into(), false);
+    assert_eq!(app.status, "config warning");
+    assert!(
+        app.config_problem().unwrap().contains("unknown"),
+        "the dialog carries the detail"
+    );
+    assert!(!app.quit_on_dismiss, "a warning leaves the session usable");
+
+    // A successful request must not clear the report: unlike `error`, this is
+    // the only record of a setting that was ignored.
+    app.hello = Some(eix_core::HelloResult {
+        version: "test".into(),
+        pid: 1,
+        protocol: 1,
+        model: "m".into(),
+        base_url: "http://127.0.0.1:1/v1".into(),
+        sessions: 0,
+        max_parallel_subagents: 1,
+    });
+    assert!(app.config_problem().is_some(), "hello must not clear it");
+
+    app.report_config_problem("cannot parse config".into(), true);
+    assert_eq!(app.status, "config error");
+    assert!(!app.quit_on_dismiss);
+
+    app.report_disconnect("daemon did not start".into());
+    assert_eq!(app.status, "daemon stopped");
+    assert_eq!(app.error_message(), Some("daemon did not start"));
+    assert!(
+        app.quit_on_dismiss,
+        "with no daemon left the dialog is the only thing to close"
+    );
+}
+
+#[test]
 fn only_a_running_pane_needs_the_fast_spinner_tick() {
     let mut app = app_with_panes(&["s1"]);
     assert!(!app.animating(), "an idle pane does not animate");

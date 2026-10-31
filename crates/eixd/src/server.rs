@@ -6204,11 +6204,17 @@ impl Daemon {
     /// keep their model and mode; new tool/context/MCP settings apply to
     /// the next turn. A bad file keeps the previous config in place.
     async fn reload_config(&self) -> Result<Vec<String>> {
-        let next = self
+        // A misspelled name falls back to its default rather than rejecting
+        // the whole reload; the client shows the warning like a config error.
+        let (next, warnings) = self
             .config
             .load()
-            .reload()
+            .reload_relaxed()
             .context("cannot reload config")?;
+        for warning in &warnings {
+            eprintln!("eixd: {warning}");
+            self.emit_value("config.warning", json!({ "message": warning }));
+        }
         let provider =
             Provider::with_store(&next, self.auth.clone()).context("cannot rebuild provider")?;
         let paths = next

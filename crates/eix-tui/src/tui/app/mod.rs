@@ -2238,6 +2238,13 @@ pub struct App {
     /// that never reports one cannot leave capture running.
     voice_hold: bool,
     error: Option<String>,
+    /// Config problems the user has not dismissed yet. Kept apart from
+    /// `error` because a successful request clears that one, and a setting
+    /// that was ignored is exactly the kind of report that must survive.
+    config_problem: Option<String>,
+    /// The error dialog ended the session: dismissing it quits instead of
+    /// returning to a UI that can no longer reach the daemon.
+    quit_on_dismiss: bool,
     connected: bool,
     tick: u64,
     /// Cached branch of the focused session's cwd for the prompt header.

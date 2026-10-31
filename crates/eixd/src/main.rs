@@ -15,7 +15,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let config = Config::load(args.config.as_deref())?;
+    // A misspelled name in the config must not keep the daemon (and with it
+    // every client) from starting: names with a safe default fall back, and
+    // what was ignored lands in the log for `eix doctor` to repeat.
+    let (config, warnings) = Config::load_relaxed(args.config.as_deref())?;
+    for warning in &warnings {
+        eprintln!("eixd: {warning}");
+    }
     let socket = args.socket.unwrap_or_else(config::socket_path);
     let data_dir = args.data_dir.unwrap_or_else(config::data_dir);
     eixd::run(config, socket, data_dir).await

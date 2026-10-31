@@ -2324,6 +2324,32 @@ impl Config {
     /// `cwd`. Global config first, then ancestor `.eix/config.toml` files
     /// outermost to nearest; nearer files win. Tables merge, arrays replace.
     pub fn load_for(path: Option<&Path>, cwd: &Path) -> Result<Self, ConfigError> {
+        let config = Self::build_for(path, cwd)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Like [`load_for`](Self::load_for), but a setting that only names
+    /// something absent (a misspelled `theme.preset`, say) falls back to its
+    /// default instead of failing the whole config. Each fallback is returned
+    /// as a warning so the caller can show it.
+    ///
+    /// Structural problems (unreadable file, invalid TOML, a broken provider)
+    /// stay fatal: nothing useful can run without them.
+    pub fn load_for_relaxed(
+        path: Option<&Path>,
+        cwd: &Path,
+    ) -> Result<(Self, Vec<String>), ConfigError> {
+        Self::build_for(path, cwd)?.settle()
+    }
+
+    /// [`load_for_relaxed`](Self::load_for_relaxed) from the process cwd.
+    pub fn load_relaxed(path: Option<&Path>) -> Result<(Self, Vec<String>), ConfigError> {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::load_for_relaxed(path, &cwd)
+    }
+
+    fn build_for(path: Option<&Path>, cwd: &Path) -> Result<Self, ConfigError> {
         let mut explicit_path = None;
         let mut watch_paths = Vec::new();
         let mut merged = toml::Value::Table(toml::map::Map::new());
@@ -2429,13 +2455,57 @@ impl Config {
         config.watch_paths = watch_paths;
         config.security_warnings = security_warnings;
         config.apply_env();
-        config.validate()?;
         Ok(config)
+    }
+
+    /// Validate, repairing the settings that have an obvious fallback.
+    fn settle(mut self) -> Result<(Self, Vec<String>), ConfigError> {
+        match self.validate() {
+            Ok(()) => Ok((self, Vec::new())),
+            Err(err) => {
+                let warnings = self.repair_unknown_names();
+                if warnings.is_empty() {
+                    return Err(err);
+                }
+                // A repaired config must still be usable; anything the repair
+                // did not cover keeps its original weight.
+                self.validate()?;
+                Ok((self, warnings))
+            }
+        }
+    }
+
+    /// Reset settings that name something absent back to their default. Every
+    /// repair is reported so the UI and `eix doctor` can say what was ignored.
+    ///
+    /// Only names with a safe fallback belong here: a broken provider or tool
+    /// rule still fails the load, because guessing the user's intent there
+    /// would change what the agent is allowed to do.
+    fn repair_unknown_names(&mut self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if let Some(preset) = self.theme.preset.clone() {
+            if self.theme.source().is_none() {
+                let mut names: Vec<&str> = THEME_PRESETS.iter().map(|item| item.name).collect();
+                names.extend(self.theme.custom.keys().map(String::as_str));
+                warnings.push(format!(
+                    "theme.preset {preset:?} is unknown (available: {}); using the default palette",
+                    names.join(", ")
+                ));
+                self.theme.preset = None;
+            }
+        }
+        warnings
     }
 
     /// Re-read the files this config came from. Used by hot reload.
     pub fn reload(&self) -> Result<Self, ConfigError> {
         Self::load_for(self.explicit_path.as_deref(), &self.load_cwd)
+    }
+
+    /// [`reload`](Self::reload) that tolerates unknown names like
+    /// [`load_for_relaxed`](Self::load_for_relaxed).
+    pub fn reload_relaxed(&self) -> Result<(Self, Vec<String>), ConfigError> {
+        Self::load_for_relaxed(self.explicit_path.as_deref(), &self.load_cwd)
     }
 
     /// Persist `[plugins.<name>.settings]` to the writable config file.
@@ -4654,6 +4724,57 @@ preset = "nope"
         .unwrap();
         let error = unknown_preset.validate().unwrap_err().to_string();
         assert!(error.contains("is unknown"), "{error}");
+    }
+
+    #[test]
+    fn an_unknown_theme_preset_warns_instead_of_blocking_startup() {
+        let dir = config_temp_dir("relaxed-theme");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[providers.default]\ndefault = true\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\n[theme]\npreset = \"ligth-eix\"\n",
+        )
+        .unwrap();
+
+        // Strict loading still points at the typo ...
+        let error = Config::load_for(Some(&path), &dir).unwrap_err().to_string();
+        assert!(error.contains("ligth-eix"), "{error}");
+
+        // ... while a relaxed load keeps the rest of the config and falls back
+        // to the default palette.
+        let (config, warnings) =
+            Config::load_for_relaxed(Some(&path), &dir).expect("relaxed load succeeds");
+        assert_eq!(config.theme.preset, None);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("ligth-eix"), "{warnings:?}");
+        assert!(
+            warnings[0].contains("using the default palette"),
+            "{warnings:?}"
+        );
+        // The provider still came through, so sessions can run.
+        assert_eq!(config.default_model(), "m");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn relaxed_loading_still_rejects_structural_problems() {
+        // A default cannot paper over a provider that cannot be reached:
+        // guessing here would change where prompts are sent.
+        let dir = config_temp_dir("relaxed-structural");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            "[providers.default]\ndefault = true\nbase_url = \"nope\"\n",
+        )
+        .unwrap();
+
+        let error = Config::load_for_relaxed(Some(&path), &dir)
+            .expect_err("a broken provider is still fatal")
+            .to_string();
+        assert!(error.contains("base_url"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

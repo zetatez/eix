@@ -2807,7 +2807,7 @@ async fn doctor(cli: &Cli) -> Result<()> {
         ));
     }
 
-    let config = Config::load(cli.config_path.as_deref());
+    let config = Config::load_relaxed(cli.config_path.as_deref());
 
     // Ask the daemon first: its model and endpoint are what sessions actually
     // use. A missing daemon is a diagnostic, not a reason to fail the command.
@@ -2833,7 +2833,12 @@ async fn doctor(cli: &Cli) -> Result<()> {
     };
 
     match &config {
-        Ok(config) => {
+        Ok((config, warnings)) => {
+            // Settings that named something absent fell back to a default;
+            // say which ones so the typo is easy to find.
+            for warning in warnings {
+                lines.push(format!("warning  {warning}"));
+            }
             lines.push(format!(
                 "model    {}",
                 hello

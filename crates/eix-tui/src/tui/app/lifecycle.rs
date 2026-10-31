@@ -67,6 +67,8 @@ impl App {
             voice_utterances: Vec::new(),
             voice_hold: false,
             error: None,
+            config_problem: None,
+            quit_on_dismiss: false,
             connected: false,
             tick: 0,
             git_cwd: None,

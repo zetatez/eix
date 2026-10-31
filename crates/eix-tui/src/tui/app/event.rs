@@ -1359,6 +1359,17 @@ impl App {
             }
             return;
         }
+        // A config problem waits here too: it is the only record of a setting
+        // that was ignored, so the keyboard goes to it until it is read.
+        if self.config_problem.is_some() {
+            if matches!(
+                key.code,
+                KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q')
+            ) {
+                self.config_problem = None;
+            }
+            return;
+        }
         // The `:` command line is modal: every key edits it or submits/cancels
         // it until it closes.
         if self.cmdline.is_some() {

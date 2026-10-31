@@ -84,6 +84,9 @@ impl App {
         if self.inbox.is_some() {
             self.draw_inbox(frame, area);
         }
+        if self.config_problem.is_some() {
+            self.draw_config_dialog(frame, area);
+        }
         if self.error.is_some() {
             self.draw_error_dialog(frame, area);
         }
@@ -113,6 +116,37 @@ impl App {
         self.views
             .iter()
             .any(|view| view.session.status == SessionStatus::Running)
+    }
+
+    /// Show a config problem on the first frame instead of letting the app
+    /// fail to start silently. A warning keeps the app usable; `fatal` means
+    /// the config could not be read at all.
+    pub fn report_config_problem(&mut self, message: String, fatal: bool) {
+        self.config_problem = Some(message);
+        self.status = if fatal {
+            "config error".into()
+        } else {
+            "config warning".into()
+        };
+    }
+
+    /// The daemon connection ended. Keep the reason on screen and make the
+    /// dialog dismiss-to-quit: there is nothing left to talk to.
+    pub fn report_disconnect(&mut self, message: String) {
+        self.error = Some(message);
+        self.status = "daemon stopped".into();
+        self.quit_on_dismiss = true;
+    }
+
+    /// Current error dialog text, if any.
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    /// Config report still waiting to be dismissed, if any.
+    #[cfg(test)]
+    pub fn config_problem(&self) -> Option<&str> {
+        self.config_problem.as_deref()
     }
 
     /// Glyph for the prompt header. Idle and running are icon-only so the
@@ -662,19 +696,61 @@ impl App {
         let Some(error) = self.error.as_deref() else {
             return;
         };
+        let hint = if self.quit_on_dismiss {
+            " press any key to quit "
+        } else {
+            " Esc / Enter close "
+        };
+        self.draw_notice_dialog(
+            frame,
+            area,
+            "error",
+            error,
+            hint,
+            composer_danger(self.theme),
+        );
+    }
+
+    /// Config problems that outlived the events which reported them. Unlike
+    /// `error`, a successful request does not clear this one: it is the only
+    /// record that a setting was ignored.
+    pub(super) fn draw_config_dialog(&self, frame: &mut Frame, area: Rect) {
+        let Some(problem) = self.config_problem.as_deref() else {
+            return;
+        };
+        self.draw_notice_dialog(
+            frame,
+            area,
+            "config",
+            problem,
+            " Esc / Enter close ",
+            composer_warn(self.theme),
+        );
+    }
+
+    /// Shared frame for the two floating reports: a centered, wrapped message
+    /// with a title and a dismissal hint.
+    fn draw_notice_dialog(
+        &self,
+        frame: &mut Frame,
+        area: Rect,
+        title: &str,
+        message: &str,
+        hint: &str,
+        accent: Color,
+    ) {
         if area.width < 20 || area.height < 5 {
             return;
         }
         let width = ((area.width as u32 * 3 / 5).max(36).min(area.width as u32)) as u16;
         let text_width = width.saturating_sub(4) as usize;
-        let lines: Vec<Line> = wrap_text(error, text_width)
+        let lines: Vec<Line> = wrap_text(message, text_width)
             .into_iter()
             .map(|line| Line::from(format!("  {line}")))
             .collect();
         let height = (lines.len() as u16 + 2).clamp(3, area.height.saturating_sub(2));
         let rect = centered(area, width, height);
         let background = dialog_background(self.theme);
-        let danger = composer_danger(self.theme);
         frame.render_widget(Clear, rect);
         frame.render_widget(
             Block::default().style(Style::default().bg(background)),
@@ -683,17 +759,17 @@ impl App {
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(danger).bg(background))
+            .border_style(Style::default().fg(accent).bg(background))
             .style(Style::default().bg(background))
             .title(Span::styled(
-                " error ",
+                format!(" {title} "),
                 Style::default()
-                    .fg(danger)
+                    .fg(accent)
                     .bg(background)
                     .add_modifier(Modifier::BOLD),
             ))
             .title_bottom(Span::styled(
-                " Esc / Enter close ",
+                hint,
                 Style::default()
                     .fg(composer_muted(self.theme))
                     .bg(background),
