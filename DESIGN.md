@@ -193,7 +193,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 
 | 模式 | 进入 | 主要按键 |
 |---|---|---|
-| insert | `i a I A o O` / 聚焦输入框 | 文本输入、`Backspace`/`Delete`、方向键、`Home`/`End`、`Tab`（4 空格）、`Ctrl-w/u/k/a/e`；`Ctrl-J` / `Ctrl-Enter` / `Shift-Enter` 换行；`Enter` 提交 |
+| insert | `i a I A o O` / 聚焦输入框 | 文本输入、`Backspace`/`Delete`、方向键、`Home`/`End`、`Tab`（4 空格）、`Ctrl-w/u/k/a/e`；`Ctrl-J` / `Ctrl-Enter` / `Shift-Enter` 换行；`Ctrl-Shift-V` 粘贴系统剪贴板；`Enter` 提交 |
 | normal | `Esc` | `h j k l w W b B e E 0 ^ $ gg G f F t T ; ,`；`d c y` + motion / `dd cc yy` / `iw aw`；`x X D C s S r ~ J p P u Ctrl-r`；`v`/`V`；`Tab` 正向循环 Plan → Build → Auto → Full，`Shift-Tab` 反向循环 |
 | visual / v-line | `v` / `V` | 同 normal 的 motion；`d x y c p ~ o`，选区反色 |
 
@@ -238,7 +238,9 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 - 一个 client 一个 buffer，随聚焦 pane 切换；切换时先保存旧 session 的 draft，再
   `draft.get` 回填新 session。
 - 编辑变化在 200ms tick 内同步到 `draft.set`（只写真实变化）；提交失败会把 draft 放回。
-- 粘贴：bracketed paste 整段插入，`\r\n` / `\r` 归一为 `\n`。
+- 粘贴：TUI 启动时开启 bracketed paste，终端把整段粘贴作为一次事件送达，`\r\n` / `\r` 归一为 `\n`
+  后整段插入输入框；粘贴文本里的换行不会变成 `Enter` 提交，命令行打开时换行折叠为空格。
+  `Ctrl-Shift-V` 也会读取系统剪贴板（normal 模式裸 `Ctrl-V` 仍是块选择）。
 
 ### 5.3 输入条布局
 

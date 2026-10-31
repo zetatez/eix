@@ -762,6 +762,13 @@ impl Editor {
 
     fn normal_key(&mut self, key: KeyEvent) -> Outcome {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            // Ctrl-Shift-V pastes the desktop clipboard here too; a bare
+            // Ctrl-V stays Vim's block-visual entry.
+            if key.modifiers.contains(KeyModifiers::SHIFT)
+                && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
+            {
+                return Outcome::PasteClipboard;
+            }
             match key.code {
                 KeyCode::Char('r') => self.redo(),
                 KeyCode::Char('k') => return Outcome::History(-1),
@@ -2661,6 +2668,22 @@ mod tests {
         let mut editor = editor_with("abc");
         press(&mut editor, "v");
         assert_eq!(editor.mode(), Mode::Visual);
+
+        // Shift keeps the clipboard shortcut in normal mode while a bare
+        // Ctrl-V still opens block visual.
+        let mut editor = editor_with("abc");
+        assert_eq!(
+            editor.handle_key(KeyEvent::new(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Outcome::PasteClipboard
+        );
+        assert_eq!(
+            editor.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL)),
+            Outcome::Ignored
+        );
+        assert_eq!(editor.mode(), Mode::VisualBlock);
     }
 
     #[test]

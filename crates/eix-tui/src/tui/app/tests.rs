@@ -3150,6 +3150,44 @@ fn visual_yank_in_the_prompt_copies_to_the_system_clipboard() {
 }
 
 #[test]
+fn multiline_paste_becomes_draft_text_without_submitting() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Command>();
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Transcript;
+
+    // A terminal that reports a paste as one event must never turn its
+    // newlines into Enter presses: that used to send one prompt per line.
+    app.handle_paste("first line\r\nsecond line\nthird line");
+
+    assert_eq!(app.input.text(), "first line\nsecond line\nthird line");
+    assert_eq!(app.input.mode(), Mode::Insert, "paste lands in insert mode");
+    assert!(
+        matches!(app.focus, Focus::Input),
+        "paste always lands in the prompt, never in a pane"
+    );
+    assert_eq!(app.focused, 0, "paste must not switch panes");
+    assert!(
+        rx.try_recv().is_err(),
+        "pasting text must not submit a prompt per line"
+    );
+    drop(tx);
+}
+
+#[test]
+fn pasting_into_the_command_line_keeps_it_on_one_line() {
+    let mut app = App::new(None);
+    app.open_cmdline();
+
+    app.handle_paste("/mode build\n/quit");
+
+    assert_eq!(
+        app.cmdline.as_ref().map(|cmdline| cmdline.text.as_str()),
+        Some("/mode build /quit"),
+        "newlines cannot open a second command"
+    );
+}
+
+#[test]
 fn toasts_stack_and_expire_independently() {
     let mut app = App::new(None);
     app.push_toast("first".into(), ToastTone::Success, Duration::from_secs(10));

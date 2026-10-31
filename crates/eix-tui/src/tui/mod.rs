@@ -30,8 +30,9 @@ use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
-    DisableMouseCapture, EnableMouseCapture, Event as TermEvent, EventStream,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event as TermEvent, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -356,6 +357,11 @@ fn init_terminal() -> Result<Terminal<Backend>> {
         stdout,
         EnterAlternateScreen,
         EnableMouseCapture,
+        // Without bracketed paste the terminal replays a paste as plain key
+        // events, so every newline in the pasted text arrives as Enter and
+        // submits a prompt. The mode lets the terminal wrap a paste in one
+        // `Event::Paste`, which the prompt inserts as text.
+        EnableBracketedPaste,
         Hide,
         // The alternate screen has its own keyboard-mode stack, so push only
         // after switching screens. Event types are needed for hold-to-dictate:
@@ -378,6 +384,7 @@ fn restore_terminal(terminal: &mut Terminal<Backend>) -> Result<()> {
         PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         DisableMouseCapture,
+        DisableBracketedPaste,
         Show
     )
     .ok();
@@ -396,6 +403,7 @@ fn install_panic_hook() {
                 PopKeyboardEnhancementFlags,
                 LeaveAlternateScreen,
                 DisableMouseCapture,
+                DisableBracketedPaste,
                 Show
             );
             previous(info);

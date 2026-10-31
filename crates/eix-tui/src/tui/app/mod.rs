@@ -4168,7 +4168,8 @@ fn review_unified_total(approval: &PendingApproval) -> usize {
 fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
     use crossterm::cursor::{Hide, Show};
     use crossterm::event::{
-        KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     };
     use crossterm::terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -4184,6 +4185,7 @@ fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
         stdout,
         PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
+        DisableBracketedPaste,
         Show
     )
     .ok();
@@ -4195,6 +4197,7 @@ fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
     crossterm::execute!(
         stdout,
         EnterAlternateScreen,
+        EnableBracketedPaste,
         Hide,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
