@@ -504,6 +504,15 @@ fn focused_pane_border_uses_the_accent_color() {
         "inactive pane border should stay muted"
     );
     assert_eq!(inactive.symbol(), "│");
+
+    let focused_name = (left.x..left.x + left.width)
+        .map(|x| &buffer[(x, left.y)])
+        .find(|cell| cell.symbol() == "a")
+        .expect("focused pane name");
+    assert!(
+        focused_name.modifier.contains(Modifier::UNDERLINED),
+        "focused session name should be underscored"
+    );
 }
 
 #[test]

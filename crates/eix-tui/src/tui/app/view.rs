@@ -498,10 +498,17 @@ impl App {
         // quadrant green and the idle glyph gray so the state is obvious.
         let status = view.session.status;
         let icon_style = title_style.fg(composer_status_color(status, theme));
+        // Only the focused session name is underscored, so the title stays
+        // quiet while the active window is easy to find.
+        let name_style = if focused {
+            title_style.add_modifier(Modifier::UNDERLINED)
+        } else {
+            title_style
+        };
         let title = Line::from(vec![
             Span::styled(format!(" {} ", index + 1), title_style),
             Span::styled(self.status_icon(status), icon_style),
-            Span::styled(format!("{marker} {name} "), title_style),
+            Span::styled(format!("{marker} {name} "), name_style),
         ]);
         block = block
             .title(title)

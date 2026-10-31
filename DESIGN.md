@@ -311,7 +311,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   多条可同时堆叠、最新一条在上方，不占用 statusline 中部。
 - 焦点：`<` / `>`（`Shift+,` / `Shift+.`）线性切换 pane；转录区按 `i` 聚焦输入并进入 insert；
   `Ctrl-1` … `Ctrl-9` 直接跳到对应 session。聚焦 pane 使用
-  更亮的单格虚线边框、标题加粗；非聚焦 pane 保持低对比实线灰，attention 仍用警示色。
+  更亮的虚线边框、聚焦 session 名加粗并带下划线；非聚焦 pane 保持低对比实线灰，attention 仍用警示色。
   后台 session 的 turn 正常结束时，其 tab / pane 标题改用成功色并追加 `•`，直到用户聚焦该
   pane 才清除；失败和取消不置位（分别由 attention 标记和用户主动中断表达）。
 - `Esc`：insert/visual 下先回到 normal 并保持输入框焦点；normal 模式下 500ms 内连按两次才把
