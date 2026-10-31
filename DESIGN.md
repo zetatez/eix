@@ -452,7 +452,7 @@ colorscheme picker 和其他浮层；默认配色继续使用终端背景。
 避免同一套配色出现两套互相覆盖的来源。
 输入框不再使用独立的 `panel` 填充，始终跟随主题 `background`（默认即终端背景）。
 picker 里选定的 preset 会在退出（含 `Ctrl-C` / `Ctrl-D`）时写入 `<data_dir>/prefs.json`，下次启动
-自动恢复并覆盖 `[theme] preset`；选 `default` 也会被记住（清除 preset），不会回落到配置文件里的
+自动恢复并覆盖 `[theme] preset`；选 `inherit` 也会被记住（清除 preset），不会回落到配置文件里的
 旧值。不直接改写 `config.toml`，避免破坏用户手写配置的注释与格式。
 转录渲染按 pane 缓存已存储事件：只有 live tail 和当前可见窗口每帧重绘，长会话的滚动、
 选择与流式输出不会反复解析整段历史；事件、宽度、主题或折叠状态变化时才重建缓存。

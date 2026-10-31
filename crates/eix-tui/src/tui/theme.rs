@@ -171,4 +171,16 @@ mod tests {
         });
         assert_eq!(missing, Theme::default());
     }
+
+    #[test]
+    fn the_inherit_preset_leaves_every_slot_on_the_terminal() {
+        let theme = Theme::from_config(&ThemeConfig {
+            preset: Some("inherit".into()),
+            ..Default::default()
+        });
+        // Not just equal colors: no named palette, so `uses_terminal_palette`
+        // still draws a transparent prompt.
+        assert_eq!(theme, Theme::default());
+        assert_eq!(theme.preset, None);
+    }
 }

@@ -13,7 +13,13 @@ use serde::{Deserialize, Serialize};
 const FILE_NAME: &str = "prefs.json";
 
 /// Picker value that means "no preset": the terminal palette stays untouched.
-pub const DEFAULT_THEME: &str = "@default";
+/// It doubles as a `[theme] preset` value, so the stored choice is the name a
+/// user would write in their config.
+pub const INHERIT_THEME: &str = eix_core::THEME_INHERIT;
+
+/// Picker value from before the rename. Older `prefs.json` files still carry
+/// it, and the stored choice must keep meaning "inherit".
+const LEGACY_DEFAULT_THEME: &str = "@default";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
@@ -25,11 +31,12 @@ pub struct Prefs {
 
 impl Prefs {
     /// Override for `[theme] preset`: `None` keeps the config value, while
-    /// `Some(None)` clears it because the user picked "default".
+    /// `Some(None)` clears it because the user picked `inherit`.
     pub fn preset_override(&self) -> Option<Option<String>> {
-        self.theme
-            .as_deref()
-            .map(|theme| (theme != DEFAULT_THEME).then(|| theme.to_string()))
+        self.theme.as_deref().map(|theme| {
+            let inherited = theme == INHERIT_THEME || theme == LEGACY_DEFAULT_THEME;
+            (!inherited).then(|| theme.to_string())
+        })
     }
 }
 
@@ -93,16 +100,30 @@ mod tests {
             Some(Some("dark-github".into()))
         );
 
-        // Picking "default" must override a preset that config still has.
+        // Picking `inherit` must override a preset that config still has.
         save(
             &data,
             &Prefs {
-                theme: Some(DEFAULT_THEME.into()),
+                theme: Some(INHERIT_THEME.into()),
             },
         )
         .unwrap();
         assert_eq!(load(&data).preset_override(), Some(None));
 
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn the_retired_at_default_value_still_clears_the_preset() {
+        let data = temp_dir();
+        save(
+            &data,
+            &Prefs {
+                theme: Some(LEGACY_DEFAULT_THEME.into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(load(&data).preset_override(), Some(None));
         std::fs::remove_dir_all(&data).ok();
     }
 

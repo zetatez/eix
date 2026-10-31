@@ -5011,9 +5011,13 @@ fn applied_theme_is_what_gets_persisted_for_the_next_launch() {
     assert_eq!(app.theme_pref(), "light-github");
 
     // Clearing the preset must be remembered too, not fall back to config.
-    app.apply_theme_picker(THEME_DEFAULT_VALUE);
+    app.apply_theme_picker(THEME_INHERIT_VALUE);
     assert_eq!(app.theme.preset, None);
-    assert_eq!(app.theme_pref(), THEME_DEFAULT_VALUE);
+    assert_eq!(app.theme_pref(), THEME_INHERIT_VALUE);
+    // The persisted value is the `[theme] preset` spelling, not an internal
+    // sentinel, so it can be written back into a config unchanged.
+    assert_eq!(app.theme_pref(), "inherit");
+    assert_eq!(app.status, "colorscheme → inherit");
 }
 
 #[test]
@@ -5111,7 +5115,7 @@ fn theme_preview_waits_for_the_tick_so_a_held_key_reflows_once() {
         .clone();
     assert_eq!(
         app.theme.preset,
-        (expected != THEME_DEFAULT_VALUE).then_some(expected.as_str())
+        (expected != THEME_INHERIT_VALUE).then_some(expected.as_str())
     );
     assert!(app.theme_preview.is_none());
 }
@@ -5135,7 +5139,7 @@ fn cancelled_theme_preview_leaves_no_staged_palette() {
 }
 
 #[test]
-fn theme_picker_lists_default_then_sorted_presets() {
+fn theme_picker_lists_inherit_then_sorted_presets() {
     let items = theme_picker_items(&Default::default());
     let values: Vec<&str> = items.iter().map(|item| item.value.as_str()).collect();
     let mut presets: Vec<&str> = THEME_PRESETS.iter().map(|preset| preset.name).collect();
@@ -5144,11 +5148,11 @@ fn theme_picker_lists_default_then_sorted_presets() {
         let (brightness, scheme) = name.split_once('-').expect("brightness prefix");
         (brightness == "dark", scheme)
     });
-    let expected: Vec<&str> = std::iter::once(THEME_DEFAULT_VALUE)
+    let expected: Vec<&str> = std::iter::once(THEME_INHERIT_VALUE)
         .chain(presets)
         .collect();
     assert_eq!(values, expected);
-    assert_eq!(values[0], THEME_DEFAULT_VALUE);
+    assert_eq!(values[0], THEME_INHERIT_VALUE);
 }
 
 #[test]

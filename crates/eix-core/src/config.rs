@@ -862,8 +862,12 @@ pub struct ThemeConfig {
 impl ThemeConfig {
     /// Resolve `preset` against the built-in table first, then `custom`.
     /// Matching ignores case and `-`/`_`/space spelling, like `theme_preset`.
+    /// `inherit` resolves to no palette, exactly like a missing preset.
     pub fn source(&self) -> Option<ThemeSource<'_>> {
         let name = normalize_theme_name(self.preset.as_deref()?);
+        if name == THEME_INHERIT {
+            return None;
+        }
         if let Some(preset) = THEME_PRESETS.iter().find(|preset| preset.name == name) {
             return Some(ThemeSource::Builtin(preset));
         }
@@ -1241,6 +1245,16 @@ pub fn theme_preset(name: &str) -> Option<&'static ThemePreset> {
     THEME_PRESETS
         .iter()
         .find(|preset| preset.name == normalized)
+}
+
+/// Built-in preset name that means "no palette": every element keeps the
+/// terminal's own foreground and background. It is a real `[theme] preset`
+/// value, so a config can spell the default out instead of deleting the key.
+pub const THEME_INHERIT: &str = "inherit";
+
+/// Whether `name` selects the inherit palette.
+pub fn theme_name_is_inherit(name: &str) -> bool {
+    normalize_theme_name(name) == THEME_INHERIT
 }
 
 /// Theme names are matched case-insensitively, with `_` and spaces read as `-`.
@@ -2486,8 +2500,9 @@ impl Config {
     fn repair_unknown_names(&mut self) -> Vec<String> {
         let mut warnings = Vec::new();
         if let Some(preset) = self.theme.preset.clone() {
-            if self.theme.source().is_none() {
-                let mut names: Vec<&str> = THEME_PRESETS.iter().map(|item| item.name).collect();
+            if !theme_name_is_inherit(&preset) && self.theme.source().is_none() {
+                let mut names: Vec<&str> = vec![THEME_INHERIT];
+                names.extend(THEME_PRESETS.iter().map(|item| item.name));
                 names.extend(self.theme.custom.keys().map(String::as_str));
                 warnings.push(format!(
                     "theme.preset {preset:?} is unknown (available: {}); using the default palette",
@@ -3048,6 +3063,11 @@ impl Config {
                     "theme.custom {key:?} shadows the built-in preset of the same name"
                 )));
             }
+            if normalized == THEME_INHERIT {
+                return Err(ConfigError::Invalid(format!(
+                    "theme.custom {key:?} shadows the reserved `{THEME_INHERIT}` palette name"
+                )));
+            }
             for (slot, value) in theme.slots() {
                 let Some(value) = value else {
                     continue;
@@ -3069,8 +3089,9 @@ impl Config {
             }
         }
         if let Some(preset) = self.theme.preset.as_deref() {
-            if self.theme.source().is_none() {
-                let mut names: Vec<&str> = THEME_PRESETS.iter().map(|item| item.name).collect();
+            if !theme_name_is_inherit(preset) && self.theme.source().is_none() {
+                let mut names: Vec<&str> = vec![THEME_INHERIT];
+                names.extend(THEME_PRESETS.iter().map(|item| item.name));
                 names.extend(self.theme.custom.keys().map(String::as_str));
                 return Err(ConfigError::Invalid(format!(
                     "theme.preset {:?} is unknown (available: {})",
@@ -4553,6 +4574,26 @@ persistent_mode = true
             Some("dark-github")
         );
         assert!(Config::default().theme.preset.is_none());
+    }
+
+    #[test]
+    fn inherit_spells_out_the_default_palette() {
+        // `inherit` is a real preset value, so a config can name the terminal
+        // palette instead of deleting the key.
+        let config: Config = toml::from_str("[theme]\npreset = \"inherit\"\n").unwrap();
+        config.validate().expect("inherit is a known preset");
+        assert!(config.theme.source().is_none());
+        assert!(theme_preset("inherit").is_none(), "it has no palette");
+        assert!(theme_name_is_inherit("INHERIT"));
+        assert!(theme_name_is_inherit(" inherit "));
+        assert!(!theme_name_is_inherit("light-eix"));
+
+        // The name is reserved, so a custom palette cannot claim it and turn
+        // "no palette" into a palette.
+        let shadow: Config =
+            toml::from_str("[theme.custom.inherit]\nnormal = \"#ffffff\"\n").unwrap();
+        let error = shadow.validate().unwrap_err().to_string();
+        assert!(error.contains("reserved"), "{error}");
     }
 
     #[test]

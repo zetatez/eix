@@ -478,7 +478,7 @@ impl App {
             return;
         };
         let mut config = config;
-        config.preset = (value != THEME_DEFAULT_VALUE).then_some(value);
+        config.preset = (value != THEME_INHERIT_VALUE).then_some(value);
         self.theme_preview = Some(Theme::from_config(&config));
     }
 
@@ -506,10 +506,10 @@ impl App {
 
     pub(super) fn apply_theme_picker(&mut self, value: &str) {
         self.theme_picker_backup = None;
-        self.theme_config.preset = (value != THEME_DEFAULT_VALUE).then(|| value.to_string());
+        self.theme_config.preset = (value != THEME_INHERIT_VALUE).then(|| value.to_string());
         self.theme = Theme::from_config(&self.theme_config);
-        self.status = if value == THEME_DEFAULT_VALUE {
-            "colorscheme → default".into()
+        self.status = if value == THEME_INHERIT_VALUE {
+            format!("colorscheme → {THEME_INHERIT_VALUE}")
         } else if let Some(source) = self.theme_config.source() {
             format!("colorscheme → {} ({})", source.name(), source.description())
         } else {
@@ -519,12 +519,12 @@ impl App {
     }
 
     /// Preset to persist for the next launch: the applied colorscheme, or the
-    /// "default" sentinel when the user cleared it.
+    /// `inherit` sentinel when the user cleared it.
     pub(crate) fn theme_pref(&self) -> String {
         self.theme_config
             .preset
             .clone()
-            .unwrap_or_else(|| THEME_DEFAULT_VALUE.to_string())
+            .unwrap_or_else(|| THEME_INHERIT_VALUE.to_string())
     }
 
     /// Rows for the open picker: session indices or item indices. The result is
@@ -1164,7 +1164,7 @@ impl App {
             let _ = tx.send(Command::ListTodos { session_id });
         } else if kind == PickerKind::Themes {
             picker.set_items(theme_picker_items(&self.theme_config.custom));
-            let current = self.theme.preset.unwrap_or(THEME_DEFAULT_VALUE);
+            let current = self.theme.preset.unwrap_or(THEME_INHERIT_VALUE);
             picker.selected = picker
                 .items
                 .iter()

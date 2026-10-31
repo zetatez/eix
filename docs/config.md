@@ -285,6 +285,9 @@ end of the `/colorscheme` picker.
 
 The authoritative list of built-in presets is the comment block above `[theme]` in
 [`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.
+`preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
+terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
+be used for a `[theme.custom]` entry.
 
 `[keys]` overrides bindings. A comma-separated value binds several keys, and leader chords are
 written as `leader X`:

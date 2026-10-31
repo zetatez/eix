@@ -88,9 +88,9 @@ const PICKER_LABEL_MAX: usize = 28;
 /// Maximum key column in the searchable help/key reference.
 const HELP_KEY_MAX: usize = 28;
 
-/// Picker value for "no preset" (keep the terminal/default palette). Shared
+/// Picker value for "no preset" (keep the terminal palette). Shared
 /// with [`super::prefs`], which stores the picked scheme across restarts.
-const THEME_DEFAULT_VALUE: &str = super::prefs::DEFAULT_THEME;
+const THEME_INHERIT_VALUE: &str = super::prefs::INHERIT_THEME;
 
 /// Running sessions rotate through the braille dots opencode uses; idle
 /// sessions show a hollow square, the mark that ends a proof. One full turn
@@ -2532,11 +2532,11 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
 /// palettes follow, grouped light before dark and sorted by scheme name; user
 /// palettes from `[theme.custom]` come last, alphabetically.
 fn theme_picker_items(custom: &BTreeMap<String, eix_core::CustomTheme>) -> Vec<PickerItem> {
-    let mut items = vec![PickerItem::new(THEME_DEFAULT_VALUE)
-        .with_label("default")
+    let mut items = vec![PickerItem::new(THEME_INHERIT_VALUE)
+        .with_label(THEME_INHERIT_VALUE)
         .with_detail("transparent · terminal palette")
         .with_preview(
-            "default\n\nUse the terminal background and palette. The prompt has no separate fill.",
+            "inherit\n\nUse the terminal background and palette. The prompt has no separate fill.",
         )];
     let mut presets: Vec<_> = THEME_PRESETS.iter().collect();
     presets.sort_by_key(|preset| {
