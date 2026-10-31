@@ -242,7 +242,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "exec_command",
-            "Run a shell command. Finishes within yield_time_ms or returns a session id for write_stdin. Quote paths with spaces; put `--` before names that start with `-`.",
+            "Run a shell command. Returns output or a session id; then use write_stdin (empty chars), never rerun the same command. Identical read-only commands briefly reuse the previous result. Quote paths with spaces; put `--` before names that start with `-`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -264,7 +264,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "write_stdin",
-            "Write characters to an existing exec_command session and return recent output. With empty chars it waits until the process exits or the suggested next check, then reports progress/ETA and when to poll again.",
+            "Write characters to an existing exec_command session and return recent output. With empty chars it waits until exit or the suggested next check, then reports progress/ETA and when to poll. Use this instead of rerunning the command.",
             json!({
                 "type": "object",
                 "properties": {

@@ -333,6 +333,32 @@ impl ProcessRegistry {
         Ok(entry_output(&entry, max_bytes))
     }
 
+    /// Non-destructive view of a process: tail, progress, and the suggested
+    /// next check. Unlike `write_stdin` this does not consume pending output,
+    /// so a duplicate `exec_command` can show what the existing session is
+    /// doing without stealing the model's next poll.
+    pub fn snapshot(
+        &self,
+        session_id: &str,
+        needle: Option<&str>,
+        max_bytes: usize,
+    ) -> Result<ProcessOutput> {
+        let entry = match needle {
+            Some(needle) => self.resolve_in(session_id, needle)?,
+            None => self.newest(session_id)?,
+        };
+        let mut output = entry_output(&entry, max_bytes);
+        let progress = entry.progress.lock().expect("process mutex poisoned");
+        output.percent = progress.percent;
+        output.eta_secs = progress
+            .eta
+            .filter(|_| output.status.is_running())
+            .map(|eta| eta.as_secs().max(1));
+        output.idle_secs = Some(progress.last_output.elapsed().as_secs());
+        output.next_check_secs = Some(progress.suggested_wait().as_secs().max(1));
+        Ok(output)
+    }
+
     /// Tail of a specific process, or of the newest one in the session.
     pub fn output_for_session(
         &self,
@@ -963,6 +989,27 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.base);
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_does_not_consume_pending_output() {
+        let temp = Temp::new("snapshot");
+        let info = temp.start("s1", "echo snapshot-ok").await;
+        temp.wait_done(&info.id).await;
+
+        let first = temp
+            .registry
+            .snapshot("s1", Some(&info.id), 4096)
+            .expect("snapshot");
+        assert_eq!(first.status, ProcessStatus::Exited);
+        assert!(first.text.contains("snapshot-ok"), "{:?}", first.text);
+
+        let pending = temp
+            .registry
+            .write_stdin("s1", &info.id, "", Duration::ZERO, 4096)
+            .await
+            .expect("pending output");
+        assert!(pending.text.contains("snapshot-ok"), "{:?}", pending.text);
     }
 
     #[tokio::test]
