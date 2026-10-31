@@ -323,9 +323,10 @@ impl Editor {
         }
     }
 
-    /// Take the text yanked by the last key so the host can mirror it to the
-    /// system clipboard. Only `y`/`yy`/`Y` and visual `y` report here; delete
-    /// and change keep filling the register without touching the clipboard.
+    /// Take the text yanked or deleted by the last key so the host can mirror
+    /// it to the system clipboard. `y`/`yy`/`Y`, visual `y`, and the delete
+    /// operators (`dd`, `dw`, `D`, visual `d`) report here; `change` and the
+    /// character-level deletes (`x`, `X`, Backspace) only fill the register.
     pub fn take_yanked(&mut self) -> Option<String> {
         self.yanked.take()
     }
@@ -1314,7 +1315,10 @@ impl Editor {
     fn apply_operator(&mut self, op: Op, range: Range) {
         let (text, linewise, start) = self.range_snapshot(range);
         let block = matches!(range, Range::Block { .. });
-        if op == Op::Yank {
+        // Deletes are as likely to be pasted elsewhere as yanks are, so both
+        // offer their text to the system clipboard. `change` stays out: the
+        // text it removes is usually an intermediate step, not the result.
+        if matches!(op, Op::Yank | Op::Delete) {
             let mut yanked = text.join("\n");
             // Vim's linewise yank ends with a newline, so pasting it into the
             // system clipboard keeps whole-line semantics.
@@ -2634,15 +2638,45 @@ mod tests {
         press(&mut editor, "vll");
         press(&mut editor, "y");
         assert_eq!(editor.take_yanked().as_deref(), Some("hel"));
+    }
 
-        // Delete/change still fill the register but stay out of the clipboard.
-        let mut editor = editor_with("abc");
+    #[test]
+    fn deletes_are_offered_for_the_system_clipboard() {
+        // `dd` on a linewise range keeps Vim's trailing newline, so the
+        // clipboard gets a whole line rather than a fragment.
+        let mut editor = editor_with("one\ntwo");
         press(&mut editor, "dd");
+        assert_eq!(editor.take_yanked().as_deref(), Some("one\n"));
+        assert_eq!(editor.text(), "two");
+        assert_eq!(editor.take_yanked(), None);
+
+        // The same line, deleted linewise from visual mode.
+        let mut editor = editor_with("one\ntwo");
+        press(&mut editor, "Vd");
+        assert_eq!(editor.take_yanked().as_deref(), Some("one\n"));
+
+        // Visual `d` over a partial selection is characterwise.
+        let mut editor = editor_with("hello");
+        press(&mut editor, "vll");
+        press(&mut editor, "d");
+        assert_eq!(editor.take_yanked().as_deref(), Some("hel"));
+        assert_eq!(editor.text(), "lo");
+
+        // `D` deletes to the end of the line.
+        let mut editor = editor_with("hello");
+        press(&mut editor, "llD");
+        assert_eq!(editor.take_yanked().as_deref(), Some("llo"));
+
+        // `c` still only fills the register: the removed text is a step on the
+        // way to the edit, not the result the user meant to copy.
+        let mut editor = editor_with("abc");
+        press(&mut editor, "cw");
         assert_eq!(editor.take_yanked(), None);
         assert!(editor.has_register_text());
 
+        // Character-level deletes are excluded too.
         let mut editor = editor_with("abc");
-        press(&mut editor, "dw");
+        press(&mut editor, "x");
         assert_eq!(editor.take_yanked(), None);
     }
 

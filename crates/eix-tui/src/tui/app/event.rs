@@ -1858,9 +1858,10 @@ impl App {
             Outcome::Ignored | Outcome::Action(_) => {}
         }
 
-        // A prompt yank (`y`, `yy`, `Y`, visual `y`) fills the Vim register
-        // and also mirrors to the desktop clipboard, like a transcript
-        // selection; the event loop drains `pending_clipboard`.
+        // A prompt yank or delete (`y`, `yy`, `Y`, visual `y`, `dd`, `dw`,
+        // `D`, visual `d`) fills the Vim register and also mirrors to the
+        // desktop clipboard, like a transcript selection; the event loop
+        // drains `pending_clipboard`.
         if let Some(text) = self.input.take_yanked() {
             self.push_toast(
                 format!("Copied {} chars", text.chars().count()),
