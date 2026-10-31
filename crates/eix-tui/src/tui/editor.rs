@@ -15,8 +15,8 @@
 //!   the last change), `Ctrl-a`/`Ctrl-x` (increment/decrement a number) and
 //!   `zz` (center the cursor row)
 //! * visual: `v V Ctrl-v` + motions, then `d x y c p ~ o J` and `>`/`<`
-//!   (indent/outdent whole lines); in a block, `I`/`A` replay the typed text
-//!   on every row
+//!   (indent/outdent whole lines and keep the selection for repeated shifts);
+//!   in a block, `I`/`A` replay the typed text on every row
 //! * `Ctrl-j`/`Ctrl-k` browse the prompt's submitted history; `j`/`k` stay
 //!   Vim line motions in normal mode
 //! * `<Space>` is the leader for TUI actions, so plain letters stay native.
@@ -1947,36 +1947,55 @@ impl Editor {
         self.clamp_normal();
     }
 
-    /// `>`/`<` in visual mode: shift every covered line by four spaces. This is
-    /// only reachable from visual mode; normal `>`/`<` stay pane actions.
+    /// `>`/`<` in visual mode: shift every covered line by four spaces and
+    /// keep the selection, so `>`/`<` can be pressed again until `Esc`. Only
+    /// reachable from visual mode; normal `>`/`<` stay pane actions.
     fn visual_indent(&mut self, outdent: bool) {
         let Some(selection) = self.selection() else {
             return;
         };
         let start = selection.start.0;
         let end = selection.end.0.min(self.lines.len() - 1);
-        self.begin_change();
-        for row in start..=end {
-            if outdent {
-                let leading = self.lines[row]
-                    .chars()
-                    .take_while(|ch| *ch == ' ')
-                    .count()
-                    .min(4);
-                if leading > 0 {
-                    let to = char_to_byte(&self.lines[row], leading);
-                    self.lines[row].replace_range(..to, "");
+        // Shift per row, so both ends of the selection can follow the text.
+        let shifts: Vec<isize> = (start..=end)
+            .map(|row| {
+                if outdent {
+                    let leading = self.lines[row]
+                        .chars()
+                        .take_while(|ch| *ch == ' ')
+                        .count()
+                        .min(4);
+                    -(leading as isize)
+                } else if self.lines[row].is_empty() {
+                    0
+                } else {
+                    4
                 }
-            } else if !self.lines[row].is_empty() {
+            })
+            .collect();
+        self.begin_change();
+        for (row, shift) in (start..=end).zip(shifts.iter()) {
+            if *shift > 0 {
                 self.lines[row].insert_str(0, "    ");
+            } else if *shift < 0 {
+                let to = char_to_byte(&self.lines[row], (-*shift) as usize);
+                self.lines[row].replace_range(..to, "");
             }
         }
-        self.mode = Mode::Normal;
-        self.anchor = None;
+        let adjust = |(row, col): Pos, shifts: &[isize]| {
+            if row < start || row > end {
+                return (row, col);
+            }
+            let max = self.line_len_at(row).saturating_sub(1);
+            let col = (col as isize + shifts[row - start]).clamp(0, max as isize);
+            (row, col as usize)
+        };
+        let anchor = self.anchor.map(|anchor| adjust(anchor, &shifts));
+        let cursor = adjust((self.row, self.col), &shifts);
+        self.anchor = anchor;
+        self.row = cursor.0;
+        self.col = cursor.1;
         self.preferred = None;
-        self.row = start.min(self.lines.len() - 1);
-        self.col = self.first_non_blank(self.row);
-        self.clamp_normal();
         self.reset_pending();
     }
 
@@ -2857,16 +2876,65 @@ mod tests {
     fn visual_shift_indents_and_outdents_lines() {
         let mut editor = editor_with("a\nb\nc");
         press(&mut editor, "Vj>");
-        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.mode(), Mode::VisualLine);
         assert_eq!(editor.text(), "    a\n    b\nc");
-        press(&mut editor, "Vj<");
-        assert_eq!(editor.text(), "a\nb\nc");
+        let selection = editor.selection().expect("selection kept");
+        assert!(selection.linewise);
+        assert_eq!((selection.start.0, selection.end.0), (0, 1));
 
-        // Visual block shifts whole lines too.
+        // Repeating the shift keeps the same rows selected.
+        press(&mut editor, ">");
+        assert_eq!(editor.mode(), Mode::VisualLine);
+        assert_eq!(editor.text(), "        a\n        b\nc");
+        press(&mut editor, "<");
+        assert_eq!(editor.mode(), Mode::VisualLine);
+        assert_eq!(editor.text(), "    a\n    b\nc");
+
+        // Extending the selection still works before another outdent.
+        press(&mut editor, "j<");
+        assert_eq!(editor.mode(), Mode::VisualLine);
+        assert_eq!(editor.text(), "a\nb\nc");
+        key(&mut editor, KeyCode::Esc);
+        assert_eq!(editor.mode(), Mode::Normal);
+
+        // Visual block shifts whole lines and keeps the rectangle.
         let mut editor = editor_with("aa\nbb");
         ctrl(&mut editor, 'v');
         press(&mut editor, "j>");
+        assert_eq!(editor.mode(), Mode::VisualBlock);
         assert_eq!(editor.text(), "    aa\n    bb");
+        let selection = editor.selection().expect("block selection kept");
+        assert!(selection.block);
+        assert!(editor.is_selected(0, 4));
+        assert!(editor.is_selected(1, 4));
+        press(&mut editor, ">");
+        assert_eq!(editor.text(), "        aa\n        bb");
+        assert!(editor.is_selected(0, 8));
+    }
+
+    #[test]
+    fn visual_shift_moves_the_columns_with_the_text() {
+        let mut editor = editor_with("abc");
+        press(&mut editor, "vl");
+        assert!(editor.is_selected(0, 0));
+        assert!(editor.is_selected(0, 1));
+
+        press(&mut editor, ">");
+        assert_eq!(editor.mode(), Mode::Visual);
+        assert_eq!(editor.text(), "    abc");
+        assert!(editor.is_selected(0, 4));
+        assert!(editor.is_selected(0, 5));
+        assert!(!editor.is_selected(0, 0));
+
+        press(&mut editor, ">");
+        assert_eq!(editor.text(), "        abc");
+        assert!(editor.is_selected(0, 8));
+        assert!(editor.is_selected(0, 9));
+
+        press(&mut editor, "<");
+        assert_eq!(editor.text(), "    abc");
+        assert!(editor.is_selected(0, 4));
+        assert!(editor.is_selected(0, 5));
     }
 
     #[test]
