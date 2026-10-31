@@ -109,7 +109,7 @@ const MAX_EVENTS_PAGE: usize = 5_000;
 
 /// Bound fan-out for one read-only tool batch, including `exec_command` lines
 /// that passed the read-only risk check.
-const PARALLEL_TOOL_CONCURRENCY: usize = 8;
+const PARALLEL_TOOL_CONCURRENCY: usize = 16;
 
 /// Extra attempts reserved for connection-level failures, on top of the
 /// configured retry budget. Keeps a flaky network from spending the retries a
