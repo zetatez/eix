@@ -503,71 +503,35 @@ MEMORY_FILE_PATH = "{env:HOME}/.config/eix/memory.json"
 # [mcp.servers.playwright]
 # enabled = false
 
-# Speech to text. On by default but inert: nothing is recorded and nothing is
-# sent until the user asks for `/voice`, so an idle session never opens a
-# microphone. See docs/voice.md for the helper protocol and the event shapes.
-# Everything below has a working default; leave the rest out.
+# Speech to text. Nothing is recorded or sent until `/voice`, so an idle
+# session never opens a microphone. See docs/voice.md.
 [voice]
-enabled = true
-# "local" runs an external helper, "cloud" posts one request per utterance,
-# "fake" needs neither and is meant for tests.
-backend = "local"
-# Empty lets the engine detect the language.
-language = ""
+enabled = true            # default: true. Nothing runs until `/voice`
+backend = "local"         # default: "local". local | cloud | fake
+language = ""             # default: "". Empty auto-detects; e.g. "zh" for Mandarin
 
-# Microphone capture, used by clients (`/voice` in the TUI). The daemon never
-# opens a device; a recorder's stdout is read as raw PCM16 mono 16 kHz.
+# Capture runs in the client: raw PCM16 mono 16 kHz on the recorder's stdout.
 [voice.capture]
-# Empty picks the first of parec, pw-record, arecord found on PATH.
-command = ""
-# Speech gate, RMS on a 0.0-1.0 scale, and a floor rather than a fixed cut: the
-# gate rises to 1.6x the measured room level, so a fan or a laptop hum cannot
-# open an utterance by itself. Raise it only if noise still does, or lower it if
-# a quiet voice is being missed.
-threshold = 0.004
-# Quiet that closes an utterance, in milliseconds. Shorter cuts faster but
-# splits a sentence at every pause for breath.
-silence_ms = 800
-# Hard ceiling on one utterance, in milliseconds, so a noisy room cannot keep
-# uploading. Hitting it sends what was captured.
-max_utterance_ms = 60000
+command = ""              # default: "". Empty tries parec, pw-record, arecord
+# Skip that search by naming a recorder, e.g.
+#   command = "arecord -q -t raw -f S16_LE -r 16000 -c 1 -"
+threshold = 0.004         # default: 0.004. RMS gate floor (0.0-1.0)
+silence_ms = 800          # default: 800. Silence that ends an utterance
+max_utterance_ms = 60000  # default: 60000. Hard cap on one utterance
 
 [voice.local]
-# whisper | sherpa | fake. Empty picks automatically: sherpa (SenseVoice) when
-# that model is installed, because it is far better on Chinese than a whisper
-# model small enough to dictate with; whisper otherwise.
-engine = ""
-# Empty finds `eix-asr` on PATH, next to eixd, or in ~/.local/bin.
-# command = "/usr/local/bin/eix-asr"
-# A ggml-*.bin file; empty picks the largest one in <data-dir>/models, which is
-# the most accurate installed model. Install one with:
-#   curl -L -o ~/.local/share/eix/models/ggml-base.bin \
-#     https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
-# model_dir = "~/.local/share/eix/models/ggml-base.bin"
-# Escape hatch: replaces the derived helper arguments entirely.
-# args = ["--engine", "whisper", "--model", "/path/ggml-base.bin"]
+engine = ""               # default: "". Empty picks from the installed models
+# command, model_dir, args are unset by default: eix finds the helper, picks
+# the model and derives the arguments. See docs/voice-setup.md.
 
-# Second pass over each finished transcript by a chat model. Useful with a
-# small local engine: whisper tiny mishears identifiers and drops punctuation,
-# and a chat model fixes that without a bigger acoustic model. The same pass
-# removes fillers and stutters, and joins the fragments of a broken train of
-# thought into complete sentences. It never summarises or answers.
+# One extra pass over each transcript by a chat model; it never summarises.
 [voice.refine]
-# On by default: it is what turns repetitive, mistyped dictation into usable
-# text. It sends the transcript (never the audio) to the chat provider.
-enabled = true
-# Model selection id ("provider/model"). Empty uses the default model.
-model = ""
-# Extra instruction appended to the built-in editing prompt: domain vocabulary,
-# naming rules, tone. It does not replace the built-in rules.
-prompt = ""
-# Hard cap, in ms. Past it the raw transcript is used unchanged.
-timeout_ms = 8000
+enabled = true            # default: true. false sends the engine text unchanged
+model = ""                # default: "". Empty uses the default chat model
+prompt = ""               # default: "". Extra rules appended to the built-ins
+timeout_ms = 8000         # default: 8000. Past it the raw transcript is kept
 
 [voice.cloud]
-# deepgram | openai | custom.
-provider = "deepgram"
-# model = "nova-3"
-# endpoint = "wss://api.deepgram.com/v1/listen"
-# Credential slot; the key itself lives in `eix auth`, not here.
-# credential = "asr.deepgram"
+provider = "deepgram"     # default: "deepgram". deepgram | openai | custom
+# model, endpoint, credential follow the provider unless set; keys live in
+# `eix auth`, not here.
