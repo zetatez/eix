@@ -385,13 +385,13 @@ pub fn decide(
     }
 
     // A shell argument that leaves the workspace through `..` or a symlink is
-    // a boundary escape, not just a risky read. Refuse it in every mode; the
-    // same `tools.external_directory` allowlist file tools use is the only
-    // way to name the target explicitly.
+    // a boundary escape, not just a risky read. Every mode refuses it unless
+    // `tools.external_directory` names the target; Full is the user's blanket
+    // opt-in to any directory, so it keeps only the hard denials below.
     if let Some(escaped) = risk.workspace_escape.clone() {
         let target = eix_core::risk::normalize_path(&cwd.join(&escaped));
         let target = target.canonicalize().unwrap_or(target);
-        if !config.tools.external_path_allowed(&target) {
+        if !full_access && !config.tools.external_path_allowed(&target) {
             return PermissionDecision {
                 action: PermissionAction::Deny,
                 risk,
@@ -721,6 +721,18 @@ mod tests {
 
     #[test]
     fn shell_workspace_escapes_are_denied() {
+        // Full is the user's blanket opt-in to any directory.
+        let full = decide(
+            "exec_command",
+            &json!({"cmd": "cat ../../etc/passwd"}),
+            Path::new("/tmp/eix-perm"),
+            &config(),
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(full.action, PermissionAction::Allow, "{full:?}");
+
         let config = config();
         let escaped = decide(
             "exec_command",

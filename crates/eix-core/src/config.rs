@@ -704,7 +704,8 @@ impl ToolsConfig {
                 glob_match(&pattern, &path)
             } else {
                 let prefix = pattern.trim_end_matches('/');
-                path == prefix || path.starts_with(&format!("{prefix}/"))
+                // "/" names the whole filesystem, so every path is inside it.
+                prefix.is_empty() || path == prefix || path.starts_with(&format!("{prefix}/"))
             }
         })
     }

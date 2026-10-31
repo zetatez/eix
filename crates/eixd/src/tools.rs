@@ -1041,7 +1041,7 @@ pub async fn execute_with_cancel(
     config: &Config,
     cancel: Option<&AtomicBool>,
 ) -> ToolOutcome {
-    execute_in(tool, args, cwd, config, cancel, None).await
+    execute_in(tool, args, cwd, config, cancel, None, false).await
 }
 
 /// Execute a tool with an explicit sandbox workspace root. Worktree sessions
@@ -1053,8 +1053,19 @@ pub async fn execute_in(
     config: &Config,
     cancel: Option<&AtomicBool>,
     sandbox_root: Option<&Path>,
+    full_access: bool,
 ) -> ToolOutcome {
     let started = Instant::now();
+    // Full is the user's blanket opt-in to any directory. The risk layer still
+    // denies secret paths and catastrophic commands, so widening resolution
+    // here cannot reach anything the permission gate refused.
+    let widened;
+    let config = if full_access {
+        widened = with_full_path_access(config);
+        &widened
+    } else {
+        config
+    };
     let result = match tool {
         "use_skill" => use_skill(args, cwd, config),
         "web_fetch" => webfetch(args).await,
@@ -2503,6 +2514,16 @@ pub fn resolve_path(cwd: &Path, raw: &str) -> Result<PathBuf> {
     resolve_path_inner(cwd, raw, None)
 }
 
+/// Full sessions may touch any directory. `tools.external_directory` is the
+/// single allowlist every path resolution consults, so covering its root makes
+/// `..`-escapes and absolute paths resolve instead of being refused. Secret-path
+/// and catastrophic denials are separate and unchanged.
+pub fn with_full_path_access(config: &Config) -> Config {
+    let mut config = config.clone();
+    config.tools.external_directory = vec![std::path::MAIN_SEPARATOR.to_string()];
+    config
+}
+
 /// Like [`resolve_path`], but `tools.external_directory` patterns may allow
 /// paths outside the workspace.
 pub fn resolve_path_in(cwd: &Path, raw: &str, config: &Config) -> Result<PathBuf> {
@@ -3084,6 +3105,19 @@ mod tests {
 
     #[test]
     fn external_directory_opt_in_allows_escapes() {
+        let cwd = temp_cwd("full-cwd");
+        let outside = temp_cwd("full-target");
+        std::fs::write(outside.join("note.txt"), "hello").unwrap();
+        let raw = outside.join("note.txt").to_string_lossy().into_owned();
+        assert!(resolve_path(&cwd, &raw).is_err());
+        let config = with_full_path_access(&Config::default());
+        assert_eq!(
+            resolve_path_in(&cwd, &raw, &config).unwrap(),
+            outside.join("note.txt").canonicalize().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&outside);
+
         let cwd = temp_cwd("external-cwd");
         let outside = temp_cwd("external-target");
         std::fs::write(outside.join("note.txt"), "hello").unwrap();
@@ -3525,6 +3559,7 @@ mod tests {
             &Config::default(),
             None,
             Some(&worktree),
+            false,
         )
         .await;
         assert!(out.ok, "{}", out.output);

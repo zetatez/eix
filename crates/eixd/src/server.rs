@@ -7461,6 +7461,7 @@ impl Daemon {
                     &self.config.load(),
                     Some(cancel),
                     session.worktree.as_deref(),
+                    self.session_mode(&session).allows_unsandboxed_exec(),
                 )
                 .await
             }
@@ -7504,6 +7505,7 @@ impl Daemon {
                 &self.config.load(),
                 Some(cancel.as_ref()),
                 session.worktree.as_deref(),
+                self.session_mode(&session).allows_unsandboxed_exec(),
             )
             .await,
         )
@@ -8259,6 +8261,7 @@ impl Daemon {
                                 &self.config.load(),
                                 Some(cancel),
                                 session.worktree.as_deref(),
+                                self.session_mode(&session).allows_unsandboxed_exec(),
                             )
                             .await
                         }
@@ -8525,6 +8528,7 @@ impl Daemon {
                         &self.config.load(),
                         Some(cancel),
                         session.worktree.as_deref(),
+                        self.session_mode(&session).allows_unsandboxed_exec(),
                     )
                     .await
                 }
