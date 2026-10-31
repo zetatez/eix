@@ -638,11 +638,12 @@ fn fibonacci_layout_spirals_from_the_first_pane() {
 }
 
 #[test]
-fn hacker_layout_cascades_three_fifths_cards() {
+fn hacker_layout_cascades_four_fifths_cards() {
     let area = Rect::new(0, 0, 100, 40);
     let rects = layout_pane_rects(PaneLayout::Hacker, area, 3);
     assert_eq!(rects.len(), 3);
-    let (card_width, card_height) = (area.width * 3 / 5, area.height * 3 / 5);
+    let percent = HACKER_CARD_PERCENT as u16;
+    let (card_width, card_height) = (area.width * percent / 100, area.height * percent / 100);
     for rect in &rects {
         assert_eq!((rect.width, rect.height), (card_width, card_height));
         assert!(rect.x >= area.x && rect.y >= area.y);
@@ -671,7 +672,8 @@ fn hacker_layout_centers_cards_that_would_leave_the_body() {
     let area = Rect::new(0, 0, 100, 40);
     let count = 20;
     let rects = layout_pane_rects(PaneLayout::Hacker, area, count);
-    let (card_width, card_height) = (area.width * 3 / 5, area.height * 3 / 5);
+    let percent = HACKER_CARD_PERCENT as u16;
+    let (card_width, card_height) = (area.width * percent / 100, area.height * percent / 100);
     let centered = Rect::new(
         area.x + (area.width - card_width) / 2,
         area.y + (area.height - card_height) / 2,
@@ -724,6 +726,27 @@ fn clicking_overlapping_hacker_cards_prefers_the_topmost_pane() {
     assert_eq!(app.focused, 1, "a card outside the top ones is reachable");
     app.handle_mouse(click(3, 2), &tx);
     assert_eq!(app.focused, 2, "clicks outside the focused card reach it");
+}
+
+#[test]
+fn hacker_layout_draws_opaque_cards() {
+    let mut app = app_with_panes(&["a", "b"]);
+    app.layout = PaneLayout::Hacker;
+    // The front card is the focused one; the card behind it starts one row
+    // lower, so its top border and title land on the front card's first inner
+    // row. Without an explicit fill the title would show through the blank
+    // transcript row.
+    app.focused = 1;
+    let rendered = render_text(&mut app, 80, 24);
+    let front = app.pane_areas[1];
+    let inner_row = rendered
+        .lines()
+        .nth(front.y as usize + 1)
+        .expect("the front card's first inner row");
+    assert!(
+        !inner_row.contains("session a"),
+        "the back card showed through the front one:\n{rendered}"
+    );
 }
 
 fn app_with_panes(ids: &[&str]) -> App {

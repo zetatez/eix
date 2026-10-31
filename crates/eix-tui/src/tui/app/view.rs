@@ -512,6 +512,12 @@ impl App {
         if let Some(background) = theme.background {
             paragraph = paragraph.style(Style::default().bg(background));
         }
+        // Cascading cards overlap, and ratatui leaves cells a widget does not
+        // write untouched. Erase the whole card first so the transcript behind
+        // it cannot show through blank rows.
+        if self.effective_layout(area) == PaneLayout::Hacker {
+            frame.render_widget(Clear, area);
+        }
         frame.render_widget(paragraph, area);
 
         // Graphics protocols paint over cells, so draw them after the text

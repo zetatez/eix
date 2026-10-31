@@ -4076,7 +4076,10 @@ fn fibonacci_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
     rects
 }
 
-/// dwm's `layout_hacker`: each pane is a card three fifths of the body wide
+/// Share of the body each hacker card occupies, in percent.
+const HACKER_CARD_PERCENT: i32 = 80;
+
+/// dwm's `layout_hacker`: each pane is a card four fifths of the body wide
 /// and tall. The newest card sits near the top-left and older cards cascade
 /// back toward it, step by step; a card whose cascade would leave the body
 /// snaps to the center so nothing is drawn off screen.
@@ -4086,8 +4089,8 @@ fn hacker_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
     }
     let width = i32::from(area.width);
     let height = i32::from(area.height);
-    let card_width = (width * 3 / 5).max(4).min(width);
-    let card_height = (height * 3 / 5).max(1).min(height);
+    let card_width = (width * HACKER_CARD_PERCENT / 100).max(4).min(width);
+    let card_height = (height * HACKER_CARD_PERCENT / 100).max(1).min(height);
     let left = i32::from(area.x);
     let top = i32::from(area.y);
     let center_x = left + (width - card_width) / 2;

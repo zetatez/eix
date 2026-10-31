@@ -291,7 +291,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   时只渲染第一个 pane + 后续 4 个，其余隐藏，焦点移入隐藏 pane 时窗口滑动；空间不足时压缩为
   标题行/单行内容，不退回 tabby）、`tabby`（输入框
   上方显示 tab，只渲染当前 session）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）、
-  `hacker`（dwm 风格的层叠卡片：每块占窗口 3/5 宽高，最新 pane 在左上偏移处，其余向后下方逐级错开，
+  `hacker`（dwm 风格的层叠卡片：每块占窗口 4/5 宽高，最新 pane 在左上偏移处，其余向后下方逐级错开，
   放不下的卡片落到中央；focused pane 始终画在最上层）。用 leader
   `<Space>v/t/r/d` 切换，`<Space>l` 按 fibonacci → hacker → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
   在 `tabby` 下即切换到第 N 个 tab。TUI 启动时请求 kitty 键盘协议（CSI-u），否则传统终端
