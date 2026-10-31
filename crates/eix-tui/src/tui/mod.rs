@@ -102,6 +102,13 @@ pub async fn run(
     let tick = Duration::from_millis(200);
     let mut outcome = Ok(());
     loop {
+        // A running session must repaint faster than the 200 ms housekeeping
+        // tick, otherwise the braille spinner stutters instead of rotating.
+        let tick = if app.animating() {
+            app::SPINNER_FRAME
+        } else {
+            tick
+        };
         if app.take_force_clear() {
             terminal.clear().ok();
         }

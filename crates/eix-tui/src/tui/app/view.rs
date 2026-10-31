@@ -106,6 +106,14 @@ impl App {
         }
     }
 
+    /// Whether an open pane is showing the running spinner. The event loop
+    /// ticks faster while this is true so the animation advances smoothly.
+    pub fn animating(&self) -> bool {
+        self.views
+            .iter()
+            .any(|view| view.session.status == SessionStatus::Running)
+    }
+
     /// Glyph for the prompt header. Idle and running are icon-only so the
     /// header stays compact; other states keep their symbol and label.
     pub(super) fn status_glyph(&self, status: SessionStatus) -> String {

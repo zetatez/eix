@@ -92,8 +92,13 @@ const HELP_KEY_MAX: usize = 28;
 /// with [`super::prefs`], which stores the picked scheme across restarts.
 const THEME_DEFAULT_VALUE: &str = super::prefs::DEFAULT_THEME;
 
-/// Running sessions rotate a quadrant square clockwise; idle sessions show `⠶`.
-const RUNNING_SPINNER: [&str; 4] = ["◰", "◳", "◲", "◱"];
+/// Running sessions rotate through the braille dots opencode uses; idle
+/// sessions show a static dot. One full turn takes about a second.
+const RUNNING_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// How long each spinner frame stays on screen. The event loop shortens its
+/// tick to this while a session is running so the rotation stays smooth.
+pub(super) const SPINNER_FRAME: Duration = Duration::from_millis(100);
 
 /// "Build" is the longest execution-mode label. Pad every mode badge to this
 /// width so the rest of the statusline never moves when the mode changes.

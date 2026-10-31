@@ -7313,15 +7313,17 @@ fn selection_highlight_keeps_text_readable_in_every_theme() {
 fn prompt_header_uses_icon_for_idle_and_animated_running() {
     let mut app = App::new(None);
     assert_eq!(app.status_glyph(SessionStatus::Idle), "⠶");
-    assert_eq!(app.status_glyph(SessionStatus::Running), "◰");
+    assert_eq!(app.status_glyph(SessionStatus::Running), "⠋");
     app.tick = 1;
-    assert_eq!(app.status_glyph(SessionStatus::Running), "◳");
+    assert_eq!(app.status_glyph(SessionStatus::Running), "⠙");
     app.tick = 2;
-    assert_eq!(app.status_glyph(SessionStatus::Running), "◲");
+    assert_eq!(app.status_glyph(SessionStatus::Running), "⠹");
     app.tick = 3;
-    assert_eq!(app.status_glyph(SessionStatus::Running), "◱");
-    app.tick = 4;
-    assert_eq!(app.status_glyph(SessionStatus::Running), "◰");
+    assert_eq!(app.status_glyph(SessionStatus::Running), "⠸");
+    app.tick = 9;
+    assert_eq!(app.status_glyph(SessionStatus::Running), "⠏");
+    app.tick = 10;
+    assert_eq!(app.status_glyph(SessionStatus::Running), "⠋");
     assert_eq!(
         app.status_glyph(SessionStatus::AwaitingApproval),
         "⚠ awaiting_approval"
@@ -7345,7 +7347,7 @@ fn running_pane_icon_rotates_and_uses_status_color() {
     let icons: Vec<_> = buffer
         .content
         .iter()
-        .filter(|cell| cell.symbol() == "◰")
+        .filter(|cell| cell.symbol() == "⠋")
         .collect();
     assert!(!icons.is_empty(), "running icon missing");
     assert!(
@@ -7359,7 +7361,7 @@ fn running_pane_icon_rotates_and_uses_status_color() {
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
     assert!(
-        buffer.content.iter().any(|cell| cell.symbol() == "◳"),
+        buffer.content.iter().any(|cell| cell.symbol() == "⠙"),
         "running icon did not advance"
     );
 
@@ -7379,6 +7381,16 @@ fn running_pane_icon_rotates_and_uses_status_color() {
             .all(|cell| cell.fg == composer_muted(app.theme)),
         "idle icon should be gray"
     );
+}
+
+#[test]
+fn only_a_running_pane_needs_the_fast_spinner_tick() {
+    let mut app = app_with_panes(&["s1"]);
+    assert!(!app.animating(), "an idle pane does not animate");
+    app.views[0].session.status = SessionStatus::Running;
+    assert!(app.animating(), "a running pane needs the fast tick");
+    app.views[0].session.status = SessionStatus::Idle;
+    assert!(!app.animating(), "the spinner stops when the turn ends");
 }
 
 #[test]
@@ -9803,10 +9815,10 @@ fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     app.connected = true;
 
     let empty = render_text(&mut app, 80, 20);
-    assert!(empty.contains("Build · ◰"), "{empty}");
+    assert!(empty.contains("Build · ⠋"), "{empty}");
     assert!(!empty.contains("eixd"), "no footer brand: {empty}");
     assert!(!empty.contains("/cmds"), "no footer hints: {empty}");
-    assert!(empty.contains("1 ◰ prompt polish"), "{empty}");
+    assert!(empty.contains("1 ⠋ prompt polish"), "{empty}");
     assert!(
         empty.contains('╭'),
         "the composer keeps its border: {empty}"

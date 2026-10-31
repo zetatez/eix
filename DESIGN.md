@@ -81,7 +81,9 @@ idle ──submit──> running ──tool──> tool_running ──> running 
 ```
 
 状态符号：`○ idle`、`● running`、`⚠ approval`、`◐ waiting`、`✗ error`、`◌ paused`。
-statusline 左侧对 idle / running 只显示图标：idle 为静态 `⠶`，running 为逐帧旋转的田字方块 `◰/◳/◲/◱`。
+statusline 左侧对 idle / running 只显示图标：idle 为静态 `⠶`，running 为逐帧旋转的 opencode
+风格盲文点 `⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`（每帧 100 ms，约 1 秒一圈；有 session 运行时事件循环把 tick
+缩短到 100 ms，避免动画卡顿）。
 
 ### 4.3 attach / detach / 所有权
 
@@ -255,7 +257,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 - 输入框下方保留一条 Vim 风格 statusline：左侧依次是 `N/I/V/VL · SessionMode · <状态图标> ·
   模型 · provider · reasoning`（模式徽标 `I` 绿 / `N` 蓝 / `V` 琥珀，命令行激活时显示 `C`；
   失焦时降低对比度；
-  Plan 琥珀、Build 蓝色、Auto 淡橙、Full 粉红；idle 显示 `⠶`，running 显示田字方块动画，
+  Plan 琥珀、Build 蓝色、Auto 淡橙、Full 粉红；idle 显示 `⠶`，running 显示盲文点旋转动画，
   其他状态显示符号和状态名；四种模式固定 5 列宽（Build 最长），切换时状态栏不位移）。
   右侧靠右显示 `cwd（~ 缩写） · git 分支`；
   worktree/图片数、运行中的 integration 状态，以及多 pane 时的 `当前/总数`、排队数和 attention
