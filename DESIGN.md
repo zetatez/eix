@@ -442,7 +442,7 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 `<light|dark>-<scheme>`（如 `dark-github`、`light-github`），覆盖 GitHub、One、Monokai、
 Gruvbox Dark、Catppuccin、Rosé Pine、Sixteen、Solarized 以及 Vim 的 Delek、Ron、Desert 的
 亮色/暗色版本；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色：
-纸白底配近黑正文、雾面海绿与蓝绿强调色，`dark-eix` 沿用同一组色相并换成深蓝灰底色，
+纸白底配近黑正文、雾面海绿与亮蓝强调色，`dark-eix` 沿用同一组色相并换成深蓝灰底色，
 让公式与标题像纸上的印刷墨色而不是发光的语法色。亮色主题下
 模式徽标会保留色相并自动压暗，保证至少 3:1 的对比度。预设里的 `background` 会同时应用到转录区、
 colorscheme picker 和其他浮层；默认配色继续使用终端背景。

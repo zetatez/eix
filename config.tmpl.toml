@@ -403,7 +403,7 @@ enabled = true
 # dark-gruvbox, dark-monokai, light-one, dark-one,
 # dark-ron, light-rose-pine, light-sixteen, dark-solarized.
 [theme]
-preset = "dark-github"
+preset = "light-eix"
 
 # Define your own named palettes under [theme.custom.<name>] and select one
 # with `preset`. Every slot takes a color name, `#rrggbb`, or a 0-255 ANSI

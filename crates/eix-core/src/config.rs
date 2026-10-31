@@ -1063,14 +1063,15 @@ pub const THEME_PRESETS: [ThemePreset; 17] = [
     ThemePreset {
         name: "light-eix",
         description: "eix Light",
-        // The house light palette: a paper-white page with near-black ink and
-        // muted sea-green and teal accents, so long English text and formulas
-        // read like print rather than a glowing syntax theme.
+        // The house light palette: a paper-white page with near-black ink,
+        // muted sea-green literals and a clear blue for functions, so long
+        // English text and formulas read like print rather than a glowing
+        // syntax theme.
         background: Some("#fcfdfd"),
         normal: Some("#333333"),
         comment: Some("#999999"),
         string: Some("#80b979"),
-        function: Some("#5fb4b4"),
+        function: Some("#1e66f5"),
         error: Some("#ec5f66"),
         diff_add: Some("#80b979"),
         diff_delete: Some("#ec5f66"),
@@ -1081,12 +1082,13 @@ pub const THEME_PRESETS: [ThemePreset; 17] = [
         description: "eix Dark",
         // The same hue roles and accent values as `light-eix`, on a deep
         // blue-grey page instead of white: paper-white ink, muted grey
-        // comments, and sea-green/teal/coral accents, every slot above 5:1.
+        // comments, and sea-green/blue/coral accents, every slot still above
+        // 3.5:1 against the page.
         background: Some("#171b1c"),
         normal: Some("#d8dad8"),
         comment: Some("#99a09e"),
         string: Some("#80b979"),
-        function: Some("#5fb4b4"),
+        function: Some("#1e66f5"),
         error: Some("#ec5f66"),
         diff_add: Some("#80b979"),
         diff_delete: Some("#ec5f66"),
