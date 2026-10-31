@@ -226,6 +226,10 @@ changed, cost, variance, and what did not work. New runs are written to
 `reports/`, which is not tracked; fold a finished arm into `HISTORY.md` and
 delete its files.
 
+See [`METHOD.md`](METHOD.md) for how a change earns a row there: tiers, the
+dev/holdout split, the evidence a claim needs, the gate, and the
+instrumentation the harness still lacks.
+
 ## Metrics
 
 Quality:

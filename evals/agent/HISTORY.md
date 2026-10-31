@@ -118,7 +118,9 @@ the harness holds outside coding tasks.
 
 The suite grew to 127 tasks because shallow math tasks were not measuring
 reasoning. Every code task is verified twice before entering: the untouched
-template must fail its hidden tests, and a reference solution must pass.
+template must fail its hidden tests, and a reference solution must pass. The
+reference solutions are not kept in the repository, so only the first half of
+that check is reproducible today; `METHOD.md` proposes restoring both.
 Check-gated tasks must also fail their correctness check on the template where
 that check is deterministic.
 
