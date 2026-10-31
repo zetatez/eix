@@ -96,9 +96,11 @@ statusline 左侧对 idle / running 只显示图标：idle 为静态 `⠶`，run
 - 同一 session 可被多 client 观察，但**只有一个输入所有者（controller）**。
 - 所有者断开 → 自动转移给最早的 watcher；显式抢占用 `<leader>a C`（claim）。
 - draft 由 daemon 持有，client 只是视图；所有权切换时重新加载 draft。
-- 新建 session 在首次输入前只是空壳：TUI 退出时对本次创建的空 session 调用
-  `session.delete_if_empty`，daemon 用单条 SQL 原子检查“无事件、无草稿、无 worktree”后删除，
-  避免污染历史列表；有草稿或 worktree 的 session 保留。
+- 新建 session 在首次输入前只是空壳：TUI 在每条退出路径（`Ctrl-C` / `Ctrl-D`、终端 EOF、
+  绘制或输入错误）对本次创建且无输入的空 session 调用 `session.delete_if_empty`；若退出时
+  `session.create` 仍在途中，先等它返回拿到 id。daemon 用单条 SQL 原子检查“无事件、无草稿、
+  无 worktree”后删除，避免污染历史列表；有草稿或 worktree 的 session 保留。空壳也不会写进
+  `workspaces.json`，下次启动不会把它当成要恢复的 pane。
 
 ### 4.4 切换与去重
 

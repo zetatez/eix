@@ -143,17 +143,44 @@ impl App {
         }
     }
 
-    /// Session ids currently open as panes, in pane order.
+    /// Session ids currently open as panes, in pane order. Sessions this
+    /// client created and never used are left out: they are discarded on quit
+    /// and must not come back as restored panes.
     pub fn workspace_sessions(&self) -> Vec<String> {
         self.views
             .iter()
-            .map(|view| view.session.id.clone())
+            .map(|view| view.session.id.as_str())
+            .filter(|id| !self.is_unused_new_session(id))
+            .map(str::to_string)
             .collect()
     }
 
     /// Session id of the focused pane, when one is open.
     pub fn workspace_focused(&self) -> Option<String> {
-        self.focused_view().map(|view| view.session.id.clone())
+        let focused = self.focused_view().map(|view| view.session.id.as_str());
+        // The focused pane may be a shell that will not be saved; fall back to
+        // the nearest real pane so the next launch restores a sensible focus.
+        let id = focused
+            .filter(|id| !self.is_unused_new_session(id))
+            .or_else(|| {
+                self.views
+                    .iter()
+                    .rev()
+                    .map(|view| view.session.id.as_str())
+                    .find(|id| !self.is_unused_new_session(id))
+            })?;
+        Some(id.to_string())
+    }
+
+    /// Whether this client created the session in this run and it still has no
+    /// input, making it a disposable shell rather than part of the workspace.
+    fn is_unused_new_session(&self, session_id: &str) -> bool {
+        self.created_sessions.contains(session_id) && !self.created_session_is_in_use(session_id)
+    }
+
+    /// Whether a `session.create` request is still waiting for its reply.
+    pub fn is_creating(&self) -> bool {
+        self.creating
     }
 
     /// Whether the exit path explicitly closed the panes (`:q` / `:qa`).
@@ -279,13 +306,15 @@ impl App {
             .queues
             .get(session_id)
             .is_some_and(|queue| !queue.is_empty());
-        let loading_draft = self.draft_loading.as_deref() == Some(session_id);
         let local_draft = !self.input.text().is_empty()
             && (self.input_session.as_deref() == Some(session_id)
                 || self
                     .focused_view()
                     .is_some_and(|view| view.session.id == session_id));
-        in_flight || queued || loading_draft || local_draft
+        // A draft that is still loading is only a read; the daemon re-checks
+        // the stored draft inside `delete_if_empty`, so it must not keep a
+        // shell alive. Text the user actually typed is `local_draft` above.
+        in_flight || queued || local_draft
     }
 
     /// Drop sessions created by this client that were never used. The daemon
@@ -293,12 +322,24 @@ impl App {
     /// draft can never be deleted by this cleanup.
     pub fn cleanup_empty_sessions(&mut self, tx: &UnboundedSender<Command>) {
         let session_ids = std::mem::take(&mut self.created_sessions);
+        let mut discarded = HashSet::new();
         for session_id in session_ids {
             if self.created_session_is_in_use(&session_id) {
                 continue;
             }
-            let _ = tx.send(Command::DeleteSessionIfEmpty { session_id });
+            let _ = tx.send(Command::DeleteSessionIfEmpty {
+                session_id: session_id.clone(),
+            });
+            discarded.insert(session_id);
         }
+        if discarded.is_empty() {
+            return;
+        }
+        // The panes disappear with the sessions: the workspace snapshot taken
+        // after this must not bring them back on the next launch.
+        self.views
+            .retain(|view| !discarded.contains(&view.session.id));
+        self.focused = self.focused.min(self.views.len().saturating_sub(1));
     }
 
     /// Ask the daemon to discard a created session after its pane closes. It

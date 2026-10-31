@@ -8311,6 +8311,55 @@ fn cleanup_deletes_a_created_session_that_was_never_used() {
 }
 
 #[test]
+fn cleanup_keeps_an_unused_shell_out_of_the_saved_workspace() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.handle_event(Event::Created(Session::new("s1", "one", "/tmp")), &tx);
+
+    app.cleanup_empty_sessions(&tx);
+    let active = app.workspace_state();
+    assert!(
+        active.sessions.is_empty(),
+        "an unused shell must not be saved for the next run"
+    );
+    assert_eq!(active.focused, None);
+}
+
+#[test]
+fn cleanup_discards_a_shell_while_its_draft_is_still_loading() {
+    // Quitting right after the pane attaches finds the draft load in flight.
+    // That read says nothing about stored input; the daemon re-checks the
+    // draft atomically, so the unused shell must still be discarded.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.handle_event(Event::Created(Session::new("s1", "one", "/tmp")), &tx);
+    while rx.try_recv().is_ok() {}
+    app.input_session = Some("s1".into());
+    app.draft_loading = Some("s1".into());
+
+    app.cleanup_empty_sessions(&tx);
+    match rx.try_recv().expect("delete command") {
+        Command::DeleteSessionIfEmpty { session_id } => assert_eq!(session_id, "s1"),
+        _ => panic!("expected a conditional delete"),
+    }
+    assert!(app.workspace_state().sessions.is_empty());
+}
+
+#[test]
+fn a_new_session_with_typed_text_stays_in_the_workspace() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.handle_event(Event::Created(Session::new("s1", "one", "/tmp")), &tx);
+    app.input_session = Some("s1".into());
+    app.input.set_text("unsent draft");
+
+    app.cleanup_empty_sessions(&tx);
+    let active = app.workspace_state();
+    assert_eq!(active.sessions, vec!["s1".to_string()]);
+    assert_eq!(active.focused.as_deref(), Some("s1"));
+}
+
+#[test]
 fn cleanup_keeps_a_created_session_after_an_event_or_draft() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

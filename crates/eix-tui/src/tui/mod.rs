@@ -49,6 +49,10 @@ use theme::Theme;
 
 type Backend = CrosstermBackend<io::Stdout>;
 
+/// How long an exit may wait for an in-flight `session.create` to hand back
+/// its id before the unused shell is cleaned up.
+const CREATE_DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
+
 pub async fn run(
     endpoint: Endpoint,
     data_dir: PathBuf,
@@ -123,9 +127,6 @@ pub async fn run(
             });
         }
         if app.should_quit {
-            // A pane opened for a brand-new session should not leave an empty
-            // row in history when the user quits without sending anything.
-            app.cleanup_empty_sessions(&cmd_tx);
             break;
         }
 
@@ -196,12 +197,29 @@ pub async fn run(
         }
     }
 
+    // A quit that lands while `session.create` is in flight must wait for the
+    // daemon to hand back the id. Otherwise the shell is created after this
+    // client stopped listening and nothing ever discards it.
+    let create_deadline = tokio::time::Instant::now() + CREATE_DRAIN_TIMEOUT;
+    while app.is_creating() {
+        match tokio::time::timeout_at(create_deadline, ev_rx.recv()).await {
+            Ok(Some(event)) => app.handle_event(event, &cmd_tx),
+            _ => break,
+        }
+    }
+    // A pane opened for a brand-new session should not leave an empty row in
+    // history when the user quits without sending anything. This runs on every
+    // exit path (quit key, terminal EOF, draw or input error), not only on
+    // `should_quit`, and the workspace snapshot below skips these shells.
+    app.cleanup_empty_sessions(&cmd_tx);
+
     let active = app.workspace_state();
     let workspace_result: Result<()> = if app.should_clear_active_workspace() {
         workspace::clear(&data_dir, &cli_cwd)
     } else if active.sessions.is_empty() {
-        // An interrupted startup that never attached a pane must not erase the
-        // state saved by the previous run.
+        // An interrupted startup that never attached a pane, or one whose only
+        // pane was an unused shell, must not erase the state saved by the
+        // previous run.
         Ok(())
     } else {
         workspace::save(&data_dir, &cli_cwd, &active)
