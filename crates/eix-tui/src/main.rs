@@ -3261,6 +3261,13 @@ fn render_events(events: &[Event]) {
                     }
                 }
             }
+            EventKind::ApprovalResolved => {
+                if let Ok(payload) = serde_json::from_value::<eix_core::ApprovalResolvedPayload>(
+                    event.payload.clone(),
+                ) {
+                    println!("approval> {}", payload.decision);
+                }
+            }
             EventKind::PatchProposed => {
                 if let Ok(payload) =
                     serde_json::from_value::<PatchProposedPayload>(event.payload.clone())

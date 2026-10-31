@@ -316,6 +316,7 @@ impl App {
                         event.kind,
                         EventKind::ToolResult
                             | EventKind::ApprovalRequired
+                            | EventKind::ApprovalResolved
                             | EventKind::PatchProposed
                             | EventKind::PatchApplied
                             | EventKind::PatchRejected
@@ -438,6 +439,29 @@ impl App {
                             format!("sub-agent {} failed", params.name)
                         };
                     }
+                }
+            }
+            "agent.lock" => {
+                if let Ok(params) = serde_json::from_value::<AgentLockParams>(notification.params) {
+                    // Observability only: the daemon grants the lock, this just
+                    // explains why two children do not write at the same time.
+                    let name = if params.name.is_empty() {
+                        "sub-agent"
+                    } else {
+                        params.name.as_str()
+                    };
+                    self.status = if params.acquired {
+                        format!("sub-agent {name} is writing ({})", params.tool)
+                    } else {
+                        format!("sub-agent {name} released the workspace")
+                    };
+                }
+            }
+            "tool.approval_queued" => {
+                if let Ok(params) =
+                    serde_json::from_value::<ApprovalQueuedParams>(notification.params)
+                {
+                    self.status = format!("approval queued: {}", params.summary);
                 }
             }
             "message.delta" | "reasoning.delta" => {

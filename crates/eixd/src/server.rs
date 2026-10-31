@@ -560,6 +560,8 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         worktree_creating: Mutex::new(HashSet::new()),
         integration_lock: Mutex::new(()),
         approvals: Mutex::new(HashMap::new()),
+        approval_queue: Mutex::new(HashMap::new()),
+        write_locks: std::sync::Mutex::new(HashMap::new()),
         always: Mutex::new(HashMap::new()),
         inputs: Mutex::new(HashMap::new()),
         btws: Mutex::new(HashMap::new()),
@@ -891,8 +893,16 @@ pub(crate) struct Daemon {
     /// to pending and registers a turn". Without it the rebase can begin in
     /// the gap between those two operations.
     integration_lock: Mutex<()>,
-    /// Tool calls blocked on a user decision, keyed by session.
+    /// Tool calls blocked on a user decision, keyed by session. A forwarded
+    /// sub-agent request is filed under its parent's session, so the parent UI
+    /// is the only approval surface.
     approvals: Mutex<HashMap<SessionId, PendingApproval>>,
+    /// Approval requests waiting behind the card currently shown for a session.
+    approval_queue: Mutex<HashMap<SessionId, VecDeque<ApprovalRequest>>>,
+    /// Per-workspace mutexes that serialize mutating sub-agent calls. Keyed by
+    /// canonical cwd so unrelated repositories never block each other. The
+    /// map lock is synchronous: it only guards lookup/insert.
+    write_locks: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
     /// Session-scoped rules created by "Always allow" on the approval card.
     always: Mutex<HashMap<SessionId, Vec<PermissionRule>>>,
     /// `request_user_input` questions blocked on an answer, keyed by session.
@@ -1157,12 +1167,58 @@ enum Escalated {
 
 struct PendingApproval {
     approval_id: String,
+    call_id: String,
     tool: String,
     summary: String,
     created_ms: i64,
     /// High/critical risk calls cannot become unlimited "Always" rules.
     allow_always: bool,
+    /// Child session blocked on this card, when the request was forwarded from
+    /// a sub-agent. `None` for the session's own tool call.
+    agent_session: Option<SessionId>,
+    /// Child name shown alongside the card, mirroring `agent_session`.
+    agent_name: Option<String>,
     responder: oneshot::Sender<ApprovalReply>,
+}
+
+/// A fully prepared approval card that has not been shown yet. Cards are shown
+/// one at a time per session: a second request (the session's own, or one
+/// forwarded from a child) waits in `approval_queue` so concurrent sub-agents
+/// never stack cards on top of each other.
+struct ApprovalRequest {
+    payload: ApprovalCard,
+    /// Child that is blocked, when the card was forwarded.
+    agent: Option<AgentApproval>,
+    responder: oneshot::Sender<ApprovalReply>,
+}
+
+/// Everything needed to render and persist an approval card.
+struct ApprovalCard {
+    approval_id: String,
+    call_id: String,
+    tool: String,
+    summary: String,
+    arguments: Value,
+    diff: Option<String>,
+    hunks: Vec<eix_core::HunkInfo>,
+    risk: String,
+    risk_categories: Vec<String>,
+    reasons: Vec<String>,
+    rule: Option<String>,
+    rule_source: String,
+    sandbox: String,
+    parsed_command: Option<String>,
+    scopes: Vec<String>,
+    allow_always: bool,
+    created_ms: i64,
+}
+
+#[derive(Debug, Clone)]
+struct AgentApproval {
+    /// Blocked child session.
+    session_id: SessionId,
+    /// `parent/scout-1`; shown on the parent's card.
+    name: String,
 }
 
 struct PendingInput {
@@ -4529,14 +4585,10 @@ impl Daemon {
                     );
                 }
                 // Unblock a turn waiting on approval; it will notice the flag.
-                if let Some(pending) = self.approvals.lock().await.remove(&params.session_id) {
-                    let _ = pending.responder.send(ApprovalReply {
-                        decision: ApprovalDecision::Deny,
-                        reason: Some("turn cancelled".to_string()),
-                        patch_ops: None,
-                        scope: ApprovalScope::Once,
-                    });
-                }
+                // Both the visible card and any queued sub-agent requests are
+                // dropped, so a cancelled turn cannot leave a child waiting.
+                self.clear_approvals(&params.session_id, "turn cancelled")
+                    .await;
                 // Drop a pending question; the waiting tool sees a closed
                 // channel and reports that the user did not answer.
                 self.inputs.lock().await.remove(&params.session_id);
@@ -4679,12 +4731,13 @@ impl Daemon {
                     item.approval_id.clone(),
                     item.tool.clone(),
                     item.summary.clone(),
+                    item.agent_name.clone(),
                     item.created_ms,
                 ));
             }
             out
         };
-        for (session_id, approval_id, tool, summary, created_ms) in pending {
+        for (session_id, approval_id, tool, summary, agent_name, created_ms) in pending {
             if want.is_some_and(|want| want != session_id.as_str()) {
                 continue;
             }
@@ -4698,6 +4751,7 @@ impl Daemon {
                 kind: "tool".to_string(),
                 tool,
                 summary,
+                agent_name,
                 created_ms,
             });
         }
@@ -4716,6 +4770,7 @@ impl Daemon {
                 kind: "patch".to_string(),
                 tool: patch.tool,
                 summary: patch.label,
+                agent_name: None,
                 created_ms: patch.created_ms,
             });
         }
@@ -4732,11 +4787,13 @@ impl Daemon {
             hunks,
             scope,
         } = params;
-        {
-            let mut approvals = self.approvals.lock().await;
-            // Check the id while the entry is still in place. Removing first
-            // would briefly hide the live request from concurrent responders
-            // and from `approval.list`, so a second Enter could look stale.
+        // Look the entry up but leave it in place: `resolve_approval` removes it
+        // and promotes the next queued request, so the card slot never stays
+        // occupied after a response.
+        let pending = {
+            let approvals = self.approvals.lock().await;
+            // Check the id while the entry is still in place so a second Enter
+            // looks stale instead of resolving a newer card.
             let stale = approvals.get(&session_id).is_some_and(|pending| {
                 !approval_id.is_empty() && pending.approval_id != approval_id
             });
@@ -4744,20 +4801,33 @@ impl Daemon {
                 // Stale card: keep waiting for the current approval.
                 return Ok(ApprovalResult { accepted: false });
             }
-            if let Some(pending) = approvals.remove(&session_id) {
-                let decision = if decision == ApprovalDecision::Always && !pending.allow_always {
-                    ApprovalDecision::Approve
-                } else {
-                    decision
-                };
-                let _ = pending.responder.send(ApprovalReply {
+            approvals
+                .get(&session_id)
+                .map(|pending| (pending.approval_id.clone(), pending.allow_always))
+        };
+        if let Some((pending_id, allow_always)) = pending {
+            let decision = if decision == ApprovalDecision::Always && !allow_always {
+                ApprovalDecision::Approve
+            } else {
+                decision
+            };
+            let outcome = match decision {
+                ApprovalDecision::Approve | ApprovalDecision::Always => "approve",
+                ApprovalDecision::Deny => "deny",
+            };
+            self.resolve_approval(
+                &session_id,
+                &pending_id,
+                ApprovalReply {
                     decision,
                     reason,
                     patch_ops: None,
                     scope,
-                });
-                return Ok(ApprovalResult { accepted: true });
-            }
+                },
+                outcome,
+            )
+            .await;
+            return Ok(ApprovalResult { accepted: true });
         }
         // No blocking tool call: the id must belong to a staged patch.
         let result = self
@@ -4954,6 +5024,23 @@ impl Daemon {
             .ok()
             .and_then(|overrides| overrides.get(&session.id).copied())
             .unwrap_or(session.mode)
+    }
+
+    /// In-memory "Always allow" rules that apply to this session. A sub-agent
+    /// also sees its parent's rules, so a rule granted while a child asked
+    /// covers the rest of the session family instead of re-prompting once per
+    /// agent.
+    async fn session_rules(&self, session: &Session) -> Vec<PermissionRule> {
+        let rules = self.always.lock().await;
+        let mut out = rules.get(&session.id).cloned().unwrap_or_default();
+        if session.origin == SessionOrigin::Agent {
+            if let Some(parent) = session.parent_id.as_deref() {
+                if let Some(parent_rules) = rules.get(parent) {
+                    out.extend(parent_rules.iter().cloned());
+                }
+            }
+        }
+        out
     }
 
     /// Apply `session.model`. Pinning `None` falls back to the configured
@@ -5161,13 +5248,7 @@ impl Daemon {
         let mode = self.session_mode(&session);
         let config = self.config.load();
         let resources = self.prompt_resources(&config, &session.cwd).await;
-        let session_rules = self
-            .always
-            .lock()
-            .await
-            .get(&session.id)
-            .cloned()
-            .unwrap_or_default();
+        let session_rules = self.session_rules(&session).await;
         let system = format!(
             "{}\n\nThis is a one-off side question from the user. Answer it directly and \
              concisely. It is not part of the main conversation, so do not call tools and do \
@@ -6432,10 +6513,7 @@ impl Daemon {
             .map(|session| session.mode != SessionMode::Full)
             .unwrap_or(true);
         let mut definitions = if sub_agent {
-            tools::definitions()
-                .into_iter()
-                .filter(|tool| !tools::hard_mutating(&tool.function.name))
-                .collect::<Vec<_>>()
+            tools::subagent_definitions()
         } else {
             // Full mode never prompts, so the approval fields and
             // `request_user_input` are not advertised there. Optional
@@ -6465,10 +6543,8 @@ impl Daemon {
         }
         // MCP and plugin tools are deferred: `tool_search` pulls the ones the
         // model actually needs into a later request instead of paying for every
-        // schema on every round. Sub-agents do not get the search tool.
-        if sub_agent {
-            definitions.retain(|tool| tool.function.name != "tool_search");
-        }
+        // schema on every round. Sub-agents search only the optional built-ins;
+        // MCP and plugin schemas stay out of their catalog.
         if let Err(err) = self
             .run_turn_inner(&session_id, &turn_id, &cancel, &definitions, None)
             .await
@@ -6484,7 +6560,7 @@ impl Daemon {
         } else {
             self.plugins.run_turn_end(&session_id, &turn_id, true, None);
         }
-        self.approvals.lock().await.remove(&session_id);
+        self.clear_approvals(&session_id, "turn finished").await;
         self.turns.lock().await.remove(&session_id);
         // Naming is deliberately off the critical path: the turn has already
         // completed, and a provider hiccup falls back to a local title.
@@ -6557,10 +6633,10 @@ impl Daemon {
         // burns tokens without learning anything new. It is the main safety
         // net now that there is no fixed round cap.
         let mut repeats = RepeatGuard::default();
-        // Only sessions that can edit get the action contract. Plan turns and
-        // sub-agents are read-only by design, so nagging them would be wrong.
-        let can_edit = session.origin != SessionOrigin::Agent
-            && self.session_mode(&session) != SessionMode::Plan
+        // Only sessions that can edit get the action contract. Plan turns keep
+        // the proposal workflow; a sub-agent that was given `apply_patch` gets
+        // the same contract as its parent.
+        let can_edit = self.session_mode(&session) != SessionMode::Plan
             && allowed_tools
                 .iter()
                 .any(|tool| tool.function.name == "apply_patch");
@@ -7199,11 +7275,12 @@ impl Daemon {
     /// are appended in call order even when the calls finish out of order.
     ///
     /// Every `spawn_agent` also runs concurrently and its result is appended
-    /// in call order. Children are read-only, so they start as soon as the
-    /// last mutating call has finished and overlap with any trailing reads.
-    /// Mutating calls, approval-gated calls, and calls the risk analyzer cannot
-    /// prove read-only remain barriers, so a child never observes a
-    /// half-applied change.
+    /// in call order. Children may write, but they start as soon as the last
+    /// mutating call has finished and overlap with any trailing reads; the
+    /// per-workspace write lock keeps their writes from interleaving with each
+    /// other. Approval-gated calls and calls the risk analyzer cannot prove
+    /// read-only remain barriers, so a child never observes a half-applied
+    /// change made by this session's own batch.
     #[allow(clippy::too_many_arguments)]
     async fn run_tool_batch(
         self: &Arc<Self>,
@@ -7391,13 +7468,7 @@ impl Daemon {
     async fn parallel_call_kind(&self, session: &Session, call: &ToolCall) -> Option<ParallelCall> {
         let tool = call.function.name.as_str();
         let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
-        let session_rules = self
-            .always
-            .lock()
-            .await
-            .get(&session.id)
-            .cloned()
-            .unwrap_or_default();
+        let session_rules = self.session_rules(session).await;
         let config = self.config.load();
 
         if tools::parallel_safe(tool) || tool == "exec_command" {
@@ -7852,7 +7923,7 @@ impl Daemon {
         }
     }
 
-    /// Run one bounded, read-only turn for a sub-agent and return its answer.
+    /// Run one bounded turn for a sub-agent and return its answer.
     async fn run_child_turn(
         self: &Arc<Self>,
         child: &Session,
@@ -7872,7 +7943,7 @@ impl Daemon {
         self.transition(&child.id, SessionStatus::Running)?;
 
         let turn_id = Uuid::new_v4().to_string();
-        let readonly = tools::readonly_definitions();
+        let child_tools = tools::subagent_definitions();
         self.emit_value(
             "turn.started",
             json!({
@@ -7886,7 +7957,7 @@ impl Daemon {
                 &child.id,
                 &turn_id,
                 &cancel,
-                &readonly,
+                &child_tools,
                 Some(static_context),
             )
             .await
@@ -7985,18 +8056,12 @@ impl Daemon {
             return Ok(());
         }
 
-        // Sub-agents inherit the parent's context, not its write access. Even
-        // if the model ignores the read-only tool list, mutating tools are
-        // refused here so a child can never change the shared workspace.
+        // Sub-agents inherit the parent's context and write access. Their
+        // mutating calls are serialized by the workspace write lock, and an
+        // `ask` is forwarded to the parent's approval card below.
         let session = self.require_session(session_id)?;
         let mode = self.session_mode(&session);
-        let session_rules = self
-            .always
-            .lock()
-            .await
-            .get(session_id)
-            .cloned()
-            .unwrap_or_default();
+        let session_rules = self.session_rules(&session).await;
         let mut decision = {
             let config = self.config.load();
             permission_decide(
@@ -8053,23 +8118,29 @@ impl Daemon {
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
-        // Plugin tools are never available to sub-agents, even if an explicit
-        // allow rule would otherwise approve the call. The tool list already
-        // hides them; this catches a hallucinated or injected name.
-        if session.origin == SessionOrigin::Agent
-            && (plugin_known || decision.action != PermissionAction::Allow)
-        {
-            let output = if plugin_known {
-                "sub-agents cannot call plugin tools".to_string()
-            } else if decision.action == PermissionAction::Deny {
-                format!("sub-agents are read-only; {}", decision.reason)
+        // Sub-agents inherit the parent's context and share its write access,
+        // but they have no UI of their own. Plugin tools, nested agents,
+        // worktree integration and interactive questions stay parent-only;
+        // every other call goes through the normal permission pipeline and an
+        // `ask` is forwarded to the parent session's approval card.
+        if session.origin == SessionOrigin::Agent {
+            let refusal = if plugin_known {
+                Some("sub-agents cannot call plugin tools")
+            } else if tool == "spawn_agent" {
+                Some("sub-agents cannot spawn further sub-agents (depth limit is 1)")
+            } else if tool == "request_user_input" {
+                Some("sub-agents cannot ask the user questions")
+            } else if tool == "ready" {
+                Some("sub-agents cannot mark a worktree ready")
             } else {
-                "sub-agents are read-only; mutating or interactive tools are not available"
-                    .to_string()
+                None
             };
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
-            messages.push(ChatMessage::tool(call.id.clone(), output));
-            return Ok(());
+            if let Some(reason) = refusal {
+                let output = reason.to_string();
+                self.record_tool_result(session_id, call, false, true, &output, 0)?;
+                messages.push(ChatMessage::tool(call.id.clone(), output));
+                return Ok(());
+            }
         }
 
         // Plugin `tool.before` hooks run after normal policy. They may veto a
@@ -8298,10 +8369,6 @@ impl Daemon {
                 .wait_for_approval(session_id, turn_id, call, &args, &decision, cancel)
                 .await?;
             patch_ops = reply.patch_ops;
-            if reply.decision == ApprovalDecision::Always {
-                self.remember_always(session_id, tool, &args, reply.scope)
-                    .await;
-            }
             if reply.decision == ApprovalDecision::Deny {
                 denial = Some(reply.reason.unwrap_or_else(|| "denied by user".to_string()));
             }
@@ -8330,6 +8397,25 @@ impl Daemon {
         let snapshot_targets = match snapshot_ops {
             Some(ops) => SnapshotTargets::Patch(ops),
             None => SnapshotTargets::None,
+        };
+        // Sub-agents may write, but only one at a time per workspace. The lock
+        // covers snapshot, execution and formatter so a concurrent child never
+        // captures or reads a half-applied tree; the parent is told who holds
+        // it so the serialization is visible.
+        let write_lock = (session.origin == SessionOrigin::Agent
+            && !denied
+            && (decision.risk.mutates_workspace() || tool == "write_stdin"))
+            .then(|| self.workspace_write_lock(&session.cwd));
+        let write_permit = match write_lock {
+            Some(lock) => {
+                // Report only after the wait: the event means "this child is
+                // writing now", so two notifications never claim the lock at
+                // the same time.
+                let permit = lock.lock_owned().await;
+                self.report_agent_lock(&session, tool, true);
+                Some(permit)
+            }
+            None => None,
         };
         let snapshot_warning = if denied {
             None
@@ -8437,6 +8523,12 @@ impl Daemon {
         // workspace in ways `exec_command` cannot see, so drop cached reads.
         if ok && (decision.risk.mutates_workspace() || mcp_known || plugin_known) {
             self.read_cache.lock().await.invalidate();
+        }
+        // The workspace is consistent again (formatter included). Release
+        // before LSP round-trips so another child can start writing.
+        if write_permit.is_some() {
+            drop(write_permit);
+            self.report_agent_lock(&session, tool, false);
         }
         if let Some(warning) = snapshot_warning {
             output.push_str(&format!("\n[snapshot failed: {warning}]"));
@@ -8690,10 +8782,7 @@ impl Daemon {
     async fn standard_tool_definitions(&self, session: &Session) -> Vec<ToolDefinition> {
         let sub_agent = session.origin == SessionOrigin::Agent;
         let mut definitions = if sub_agent {
-            tools::definitions()
-                .into_iter()
-                .filter(|tool| !tools::hard_mutating(&tool.function.name))
-                .collect::<Vec<_>>()
+            tools::subagent_definitions()
         } else {
             // Mirrors the turn's own list: Full mode drops the approval-only
             // schemas, and optional capabilities are only reachable through
@@ -8747,17 +8836,22 @@ impl Daemon {
     }
 
     /// MCP and plugin tool schemas that stay out of the base request and are
-    /// exposed on demand by `tool_search`. Sub-agents never see them because
-    /// they may mutate state; Plan mode keeps the same deferred catalog and
+    /// exposed on demand by `tool_search`. Sub-agents see only the optional
+    /// built-ins: MCP and plugin tools stay hidden because the parent's UI is
+    /// the only approval surface and their side effects are not bounded by the
+    /// workspace write lock. Plan mode keeps the same deferred catalog and
     /// relies on the permission pipeline to reject mutations.
     async fn deferred_tool_definitions(&self, session: &Session) -> Vec<ToolDefinition> {
-        if session.origin == SessionOrigin::Agent {
-            return Vec::new();
-        }
         let config = self.config.load_full();
         // Optional built-ins first: they need no setup, so `tool_search` can
         // always recover web, image and LSP access within the same turn.
         let mut tools = tools::optional_definitions();
+        if session.origin == SessionOrigin::Agent {
+            // Children search only the optional built-ins they may actually
+            // call; `spawn_agent` and MCP/plugin schemas stay out.
+            tools.retain(|tool| tools::subagent_allowed(&tool.function.name));
+            return tools;
+        }
         if config.mcp.servers.values().any(|server| server.enabled) {
             let mut mcp = self.mcp.lock().await;
             mcp.ensure_loaded(&config).await;
@@ -8842,13 +8936,7 @@ impl Daemon {
             config.provider_runtime.max_output_tokens as usize,
         );
         let resources = self.prompt_resources(&config, &session.cwd).await;
-        let session_rules = self
-            .always
-            .lock()
-            .await
-            .get(&session.id)
-            .cloned()
-            .unwrap_or_default();
+        let session_rules = self.session_rules(&session).await;
         let directives = session_directives(&config, &session, mode, tools, &session_rules);
         let sections = Sections {
             skills: (!resources.skills.is_empty()).then(|| resources.skills.clone()),
@@ -8928,13 +9016,7 @@ impl Daemon {
             config.provider_runtime.max_output_tokens as usize,
         );
         let resources = self.prompt_resources(&config, &session.cwd).await;
-        let session_rules = self
-            .always
-            .lock()
-            .await
-            .get(&session.id)
-            .cloned()
-            .unwrap_or_default();
+        let session_rules = self.session_rules(&session).await;
         let directives = session_directives(&config, &session, mode, tools, &session_rules);
         let sections = Sections {
             skills: (!resources.skills.is_empty()).then(|| resources.skills.clone()),
@@ -9710,10 +9792,13 @@ impl Daemon {
         // Clear the workspace memory first: if the file cannot be removed,
         // abort before touching the event log so `/clear` is not half-applied.
         self.memory.clear(&session.cwd).await?;
+        // Drop approvals before resetting the log: their resolution events
+        // belong to the session being cleared, not to the fresh one.
+        self.clear_approvals(&params.session_id, "context cleared")
+            .await;
         self.store.reset_session(&params.session_id)?;
         self.todos.lock().await.remove(&params.session_id);
         self.queued.lock().await.remove(&params.session_id);
-        self.approvals.lock().await.remove(&params.session_id);
         self.inputs.lock().await.remove(&params.session_id);
         self.always.lock().await.remove(&params.session_id);
         self.skill_tools.lock().await.remove(&params.session_id);
@@ -10551,6 +10636,42 @@ impl Daemon {
     /// Turn an approved "Always" into a narrow rule. Session scope is kept in
     /// memory; user scope also persists it, while project scope cannot widen
     /// permissions and therefore stays session-local.
+    /// Per-workspace mutex for mutating sub-agent calls. A child acquires it
+    /// around each write so concurrent children cannot interleave
+    /// read-modify-write sequences. Keyed by the canonical cwd, so unrelated
+    /// repositories never serialize against each other.
+    fn workspace_write_lock(&self, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
+        let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let mut locks = self
+            .write_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(key)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    /// Tell the parent UI which child holds the workspace write lock. This is
+    /// observability only: the lock itself is granted by the daemon, not the
+    /// parent model.
+    fn report_agent_lock(&self, session: &Session, tool: &str, acquired: bool) {
+        let Some(parent) = session.parent_id.as_deref() else {
+            return;
+        };
+        self.emit_value(
+            "agent.lock",
+            json!({
+                "session_id": parent,
+                "agent_id": session.id,
+                "name": session.name,
+                "tool": tool,
+                "acquired": acquired,
+            }),
+        );
+    }
+
     async fn remember_always(
         &self,
         session_id: &str,
@@ -11103,6 +11224,11 @@ impl Daemon {
 
     /// Publish an approval request and block until the user answers or the
     /// turn is cancelled.
+    ///
+    /// A sub-agent has no UI of its own, so its request is filed under the
+    /// parent session and names the child on the card. Cards are shown one at
+    /// a time per session; concurrent children (or a child racing the parent's
+    /// own gated call) queue in arrival order.
     async fn wait_for_approval(
         &self,
         session_id: &str,
@@ -11112,14 +11238,15 @@ impl Daemon {
         decision: &PermissionDecision,
         cancel: &AtomicBool,
     ) -> Result<ApprovalReply> {
+        let deny = |reason: &str| ApprovalReply {
+            decision: ApprovalDecision::Deny,
+            reason: Some(reason.to_string()),
+            patch_ops: None,
+            scope: ApprovalScope::Once,
+        };
         let tool = call.function.name.as_str();
         if cancel.load(Ordering::SeqCst) {
-            return Ok(ApprovalReply {
-                decision: ApprovalDecision::Deny,
-                reason: Some("turn cancelled".to_string()),
-                patch_ops: None,
-                scope: ApprovalScope::Once,
-            });
+            return Ok(deny("turn cancelled"));
         }
 
         let approval_id = Uuid::new_v4().to_string();
@@ -11157,18 +11284,6 @@ impl Daemon {
         // the one-shot gate for anything that had to force an ask.
         let allow_always = decision.risk.level <= eix_core::RiskLevel::Medium
             && (!decision.force_ask || mode.allows_unruled_asks());
-        self.approvals.lock().await.insert(
-            session_id.to_string(),
-            PendingApproval {
-                approval_id: approval_id.clone(),
-                tool: tool.to_string(),
-                summary: summary.clone(),
-                created_ms: now_ms(),
-                allow_always,
-                responder,
-            },
-        );
-
         let risk_categories: Vec<String> = decision
             .risk
             .categories
@@ -11184,74 +11299,357 @@ impl Daemon {
         } else {
             vec!["once".to_string()]
         };
-        let sandbox = self.sandbox_status(decision, mode);
+        let sandbox = self.sandbox_status(decision, mode).to_string();
+
+        // Route the card to the session that owns a UI: the parent for a
+        // sub-agent, the session itself otherwise.
+        let (host_id, agent) = if session.origin == SessionOrigin::Agent {
+            let parent = session.parent_id.clone().ok_or_else(|| {
+                anyhow::anyhow!("sub-agent {} has no parent session", session.name)
+            })?;
+            (
+                parent,
+                Some(AgentApproval {
+                    session_id: session.id.clone(),
+                    name: session.name.clone(),
+                }),
+            )
+        } else {
+            (session.id.clone(), None)
+        };
+        let summary = match &agent {
+            Some(agent) => format!("sub-agent {}: {summary}", agent.name),
+            None => summary,
+        };
+        self.show_or_queue_approval(
+            &host_id,
+            turn_id,
+            ApprovalRequest {
+                payload: ApprovalCard {
+                    approval_id: approval_id.clone(),
+                    call_id: call.id.clone(),
+                    tool: tool.to_string(),
+                    summary: summary.clone(),
+                    arguments: args.clone(),
+                    diff: diff.clone(),
+                    hunks: hunks.clone(),
+                    risk: decision.risk.level.as_str().to_string(),
+                    risk_categories: risk_categories.clone(),
+                    reasons: decision.risk.reasons.clone(),
+                    rule: decision.rule_id().map(str::to_string),
+                    rule_source: decision.rule_source().as_str().to_string(),
+                    sandbox,
+                    parsed_command: decision.risk.parsed_command(),
+                    scopes,
+                    allow_always,
+                    created_ms: now_ms(),
+                },
+                agent,
+                responder,
+            },
+        )
+        .await?;
+
+        let mut reply = tokio::select! {
+            reply = receiver => reply.unwrap_or_else(|_| deny("approval channel closed")),
+            _ = wait_for_cancel(cancel) => deny("turn cancelled"),
+        };
+        reply.patch_ops = patch_ops;
+        if reply.decision == ApprovalDecision::Always {
+            // "Session" scope covers the session family: a rule granted while
+            // a child was asking also applies to the parent and its other
+            // children, so the same command is not re-prompted once per agent.
+            self.remember_always(&host_id, tool, args, reply.scope)
+                .await;
+        }
+        // The responder removes a card it answered. Cancellation happens here:
+        // drop the card (or queued request) so the next one can be shown.
+        if reply.decision == ApprovalDecision::Deny && cancel.load(Ordering::SeqCst) {
+            self.resolve_approval(&host_id, &approval_id, deny("turn cancelled"), "cancelled")
+                .await;
+        }
+        Ok(reply)
+    }
+
+    /// Show a card for `host_id`, or queue it behind the visible one.
+    async fn show_or_queue_approval(
+        &self,
+        host_id: &str,
+        turn_id: &str,
+        request: ApprovalRequest,
+    ) -> Result<()> {
+        let ApprovalRequest {
+            payload,
+            agent,
+            responder,
+        } = request;
+        let mut responder = Some(responder);
+        let slot_free = {
+            let mut approvals = self.approvals.lock().await;
+            if approvals.contains_key(host_id) {
+                false
+            } else {
+                approvals.insert(
+                    host_id.to_string(),
+                    PendingApproval {
+                        approval_id: payload.approval_id.clone(),
+                        call_id: payload.call_id.clone(),
+                        tool: payload.tool.clone(),
+                        summary: payload.summary.clone(),
+                        created_ms: payload.created_ms,
+                        allow_always: payload.allow_always,
+                        agent_session: agent.as_ref().map(|agent| agent.session_id.clone()),
+                        agent_name: agent.as_ref().map(|agent| agent.name.clone()),
+                        responder: responder
+                            .take()
+                            .expect("approval responder is only taken once"),
+                    },
+                );
+                true
+            }
+        };
+        if !slot_free {
+            let approval_id = payload.approval_id.clone();
+            let tool = payload.tool.clone();
+            let summary = payload.summary.clone();
+            self.approval_queue
+                .lock()
+                .await
+                .entry(host_id.to_string())
+                .or_default()
+                .push_back(ApprovalRequest {
+                    payload,
+                    agent,
+                    responder: responder
+                        .take()
+                        .expect("approval responder is only taken once"),
+                });
+            // No second card is opened; still tell the user something is
+            // waiting behind the current one.
+            self.emit_value(
+                "tool.approval_queued",
+                json!({
+                    "session_id": host_id,
+                    "approval_id": approval_id,
+                    "tool": tool,
+                    "summary": summary,
+                }),
+            );
+            return Ok(());
+        }
+        if let Err(err) = self.publish_approval(host_id, turn_id, &payload, agent.as_ref()) {
+            self.approvals.lock().await.remove(host_id);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Persist and broadcast one card. The caller already reserved the slot.
+    fn publish_approval(
+        &self,
+        host_id: &str,
+        turn_id: &str,
+        payload: &ApprovalCard,
+        agent: Option<&AgentApproval>,
+    ) -> Result<()> {
         let event = self.store.append_event(
-            session_id,
+            host_id,
             EventKind::ApprovalRequired,
-            payload(&ApprovalRequiredPayload {
-                approval_id: approval_id.clone(),
-                call_id: call.id.clone(),
-                tool: tool.to_string(),
-                summary: summary.clone(),
-                arguments: args.clone(),
-                diff: diff.clone(),
-                hunks: hunks.clone(),
-                risk: decision.risk.level.as_str().to_string(),
-                risk_categories: risk_categories.clone(),
-                reasons: decision.risk.reasons.clone(),
-                rule: decision.rule_id().map(str::to_string),
-                rule_source: decision.rule_source().as_str().to_string(),
-                sandbox: sandbox.to_string(),
-                parsed_command: decision.risk.parsed_command(),
-                scopes,
+            eix_core::payload(&ApprovalRequiredPayload {
+                approval_id: payload.approval_id.clone(),
+                call_id: payload.call_id.clone(),
+                tool: payload.tool.clone(),
+                summary: payload.summary.clone(),
+                arguments: payload.arguments.clone(),
+                diff: payload.diff.clone(),
+                hunks: payload.hunks.clone(),
+                risk: payload.risk.clone(),
+                risk_categories: payload.risk_categories.clone(),
+                reasons: payload.reasons.clone(),
+                rule: payload.rule.clone(),
+                rule_source: payload.rule_source.clone(),
+                sandbox: payload.sandbox.clone(),
+                parsed_command: payload.parsed_command.clone(),
+                scopes: payload.scopes.clone(),
+                agent_id: agent.map(|agent| agent.session_id.clone()),
+                agent_name: agent.map(|agent| agent.name.clone()),
             }),
         )?;
         self.emit_event(&event);
         self.emit_value(
             "tool.approval_required",
             json!({
-                "session_id": session_id,
+                "session_id": host_id,
                 "turn_id": turn_id,
-                "approval_id": approval_id,
-                "call_id": call.id,
-                "tool": tool,
-                "summary": summary,
-                "arguments": args,
-                "diff": diff,
-                "hunks": hunks,
-                "risk": decision.risk.level.as_str(),
-                "risk_categories": risk_categories,
-                "reasons": decision.risk.reasons,
-                "rule": decision.rule_id(),
-                "rule_source": decision.rule_source().as_str(),
-                "sandbox": sandbox,
-                "parsed_command": decision.risk.parsed_command(),
-                "allow_always": allow_always,
+                "approval_id": payload.approval_id,
+                "call_id": payload.call_id,
+                "tool": payload.tool,
+                "summary": payload.summary,
+                "arguments": payload.arguments,
+                "diff": payload.diff,
+                "hunks": payload.hunks,
+                "risk": payload.risk,
+                "risk_categories": payload.risk_categories,
+                "reasons": payload.reasons,
+                "rule": payload.rule,
+                "rule_source": payload.rule_source,
+                "sandbox": payload.sandbox,
+                "parsed_command": payload.parsed_command,
+                "allow_always": payload.allow_always,
+                "agent_id": agent.map(|agent| agent.session_id.clone()),
+                "agent_name": agent.map(|agent| agent.name.clone()),
             }),
         );
-        self.transition(session_id, SessionStatus::AwaitingApproval)?;
+        self.transition(host_id, SessionStatus::AwaitingApproval)?;
+        Ok(())
+    }
 
-        let mut reply = tokio::select! {
-            reply = receiver => reply.unwrap_or(ApprovalReply {
-                decision: ApprovalDecision::Deny,
-                reason: Some("approval channel closed".to_string()),
-                patch_ops: None,
-                scope: ApprovalScope::Once,
-            }),
-            _ = wait_for_cancel(cancel) => ApprovalReply {
-                decision: ApprovalDecision::Deny,
-                reason: Some("turn cancelled".to_string()),
-                patch_ops: None,
-                scope: ApprovalScope::Once,
-            },
+    /// Answer or drop one request, then show the next queued card for the
+    /// host session. Returns true when the id was still live.
+    async fn resolve_approval(
+        &self,
+        host_id: &str,
+        approval_id: &str,
+        reply: ApprovalReply,
+        outcome: &str,
+    ) -> bool {
+        let pending = {
+            let mut approvals = self.approvals.lock().await;
+            if approvals
+                .get(host_id)
+                .is_some_and(|pending| pending.approval_id == approval_id)
+            {
+                approvals.remove(host_id)
+            } else {
+                None
+            }
         };
-        reply.patch_ops = patch_ops;
-
-        self.approvals.lock().await.remove(session_id);
-        if !cancel.load(Ordering::SeqCst) {
-            self.transition(session_id, SessionStatus::Running)?;
+        if let Some(pending) = pending {
+            self.record_approval_resolved(
+                host_id,
+                approval_id,
+                &pending.call_id,
+                outcome,
+                pending.agent_session.as_deref(),
+            );
+            let _ = pending.responder.send(reply);
+            self.pump_approvals(host_id).await;
+            return true;
         }
-        Ok(reply)
+        let mut queue = self.approval_queue.lock().await;
+        let Some(entries) = queue.get_mut(host_id) else {
+            return false;
+        };
+        let Some(index) = entries
+            .iter()
+            .position(|request| request.payload.approval_id == approval_id)
+        else {
+            return false;
+        };
+        let Some(request) = entries.remove(index) else {
+            return false;
+        };
+        if entries.is_empty() {
+            queue.remove(host_id);
+        }
+        drop(queue);
+        // No card was ever shown for a queued request, so there is nothing to
+        // resolve in the transcript. Just unblock whoever was waiting.
+        let _ = request.responder.send(reply);
+        true
+    }
+
+    /// Show the oldest queued request, or return the host to `Running`.
+    async fn pump_approvals(&self, host_id: &str) {
+        let next = {
+            let mut queue = self.approval_queue.lock().await;
+            match queue.get_mut(host_id) {
+                Some(entries) => {
+                    let next = entries.pop_front();
+                    if entries.is_empty() {
+                        queue.remove(host_id);
+                    }
+                    next
+                }
+                None => None,
+            }
+        };
+        match next {
+            Some(request) => {
+                if let Err(err) = self.show_or_queue_approval(host_id, "", request).await {
+                    eprintln!("eixd: could not show queued approval: {err:#}");
+                }
+            }
+            None => {
+                if let Ok(session) = self.require_session(host_id) {
+                    if session.status == SessionStatus::AwaitingApproval {
+                        let _ = self.transition(host_id, SessionStatus::Running);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deny every approval attached to a session, visible or queued. Used by
+    /// cancellation, turn teardown and `/clear`.
+    async fn clear_approvals(&self, host_id: &str, reason: &str) {
+        let displayed = self.approvals.lock().await.remove(host_id);
+        let queued = self.approval_queue.lock().await.remove(host_id);
+        let deny = || ApprovalReply {
+            decision: ApprovalDecision::Deny,
+            reason: Some(reason.to_string()),
+            patch_ops: None,
+            scope: ApprovalScope::Once,
+        };
+        if let Some(pending) = displayed {
+            self.record_approval_resolved(
+                host_id,
+                &pending.approval_id,
+                &pending.call_id,
+                "cancelled",
+                pending.agent_session.as_deref(),
+            );
+            let _ = pending.responder.send(deny());
+        }
+        if let Some(entries) = queued {
+            for request in entries {
+                self.record_approval_resolved(
+                    host_id,
+                    &request.payload.approval_id,
+                    &request.payload.call_id,
+                    "cancelled",
+                    request
+                        .agent
+                        .as_ref()
+                        .map(|agent| agent.session_id.as_str()),
+                );
+                let _ = request.responder.send(deny());
+            }
+        }
+    }
+
+    fn record_approval_resolved(
+        &self,
+        host_id: &str,
+        approval_id: &str,
+        call_id: &str,
+        decision: &str,
+        agent_id: Option<&str>,
+    ) {
+        let event = self.store.append_event(
+            host_id,
+            EventKind::ApprovalResolved,
+            eix_core::payload(&eix_core::ApprovalResolvedPayload {
+                approval_id: approval_id.to_string(),
+                call_id: call_id.to_string(),
+                decision: decision.to_string(),
+                agent_id: agent_id.map(str::to_string),
+            }),
+        );
+        match event {
+            Ok(event) => self.emit_event(&event),
+            Err(err) => eprintln!("eixd: could not record approval resolution: {err:#}"),
+        }
     }
 
     /// Offer to re-run a sandboxed `exec_command` outside the sandbox after its
@@ -12992,19 +13390,20 @@ const CONCISE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's
 - Final answers: lead with the outcome, then changes, verification, and risk; clickable `path:line`; no emoji/em dash; answer in the newest message's language.
 - After compaction continue from the summary; if sampled again without a new request, only finish or verify the current task."#;
 
-/// A sub-agent has no parent transcript, no edit tools, and one focused task.
-/// Keep its contract small so fan-out does not repeat the full parent prompt.
-const SUBAGENT_SYSTEM_PROMPT: &str = r#"You are a read-only sub-agent for eix.
+/// A sub-agent has no parent transcript and one focused task. It shares the
+/// parent's workspace, serializes its writes through the daemon lock and asks
+/// for approval on the parent's screen, so keep its contract small.
+const SUBAGENT_SYSTEM_PROMPT: &str = r#"You are a sub-agent for eix.
 
-The prompt is your full task; you cannot see the parent conversation. Investigate only that question with `rg` and the narrowest `cat`/`sed -n`/`nl` reads, batching independent `exec_command` calls. Return this structure exactly:
+The prompt is your full task; you cannot see the parent conversation. Work only on that task. Answer the complete question rather than only the easiest part, batching independent `exec_command` calls. Return this structure exactly:
 status: ok | blocked
 findings: concrete answers, most important first
 evidence: `path:line` for each finding
 uncertainty: what you could not verify, or "none"
 
-Answer the complete question; if evidence is blocked, say what is missing. Commands run in the parent's sandbox: do not escalate or ask for approval, and report a sandbox block as `status: blocked`. Do not edit files, run mutating commands, ask questions, spawn agents, or narrate your process. Follow repository instructions and load a matching skill before work. Answer in the language of the task prompt; keep code, paths and quoted output verbatim."#;
+You share the parent's workspace and may edit files or run commands. Writes go through a workspace lock, so another agent may change a file between your read and your edit: re-read before patching and keep changes small. When a call needs approval it appears on the parent's screen with your name and the turn waits; never retry a denied call or work around a sandbox block. Do not ask the user questions, spawn agents, or narrate your process. Follow repository instructions and load a matching skill before work. Answer in the language of the task prompt; keep code, paths and quoted output verbatim."#;
 
-const SUBAGENT_READONLY_NOTE: &str = "\n\nThe prompt is your full task; you cannot see the parent conversation. You are a read-only sub-agent. Investigate only the assigned question and answer the complete question rather than only the easiest part. Return:\nstatus: ok | blocked\nfindings: concrete answers, most important first\nevidence: `path:line` for each finding\nuncertainty: what you could not verify, or \"none\"\n\nIf evidence is blocked, say exactly what is missing. Commands run in the parent's sandbox; do not escalate or ask for approval. Do not edit files, run mutating commands, ask questions, spawn agents, or narrate your process.";
+const SUBAGENT_WRITE_NOTE: &str = "\n\nThe prompt is your full task; you cannot see the parent conversation. You share the parent's workspace and may edit files or run commands. Writes are serialized by a workspace lock, so re-read a file before patching it. A call that needs approval is shown on the parent's screen with your name; the turn waits for the answer, so never retry a denied call. Do not ask the user questions, spawn agents, or narrate your process. Answer the complete question rather than only the easiest part. Return:\nstatus: ok | blocked\nfindings: concrete answers, most important first\nevidence: `path:line` for each finding\nuncertainty: what you could not verify, or \"none\"";
 
 /// Tool guidance is generated from the schemas actually sent with the request,
 /// so a session that cannot edit or cannot spawn agents is not told to use
@@ -13029,7 +13428,7 @@ fn tool_note(tools: &[ToolDefinition]) -> String {
         lines.push("- Optional tools (web, images, LSP diagnostics) and MCP/plugin tools stay hidden until `tool_search` finds them; search when a task needs them.");
     }
     if has("spawn_agent") {
-        lines.push("- `spawn_agent` only when the user asks or broad independent work needs it; children are read-only and cannot ask, so give them the full task.");
+        lines.push("- `spawn_agent` only when the user asks or broad independent work needs it; children share the workspace, their writes are serialized, and their approval requests appear on your card with the child's name. Give them the full task because they cannot see this conversation or ask you questions.");
     }
     if has("use_skill") {
         lines.push("- `use_skill` loads a matching skill before the work; read the full file, not just the catalog entry.");
@@ -13096,7 +13495,7 @@ fn stable_system_prompt(
     };
     // A custom prompt may not describe the sub-agent contract; add it.
     if is_subagent && custom.is_some() {
-        prompt.push_str(SUBAGENT_READONLY_NOTE);
+        prompt.push_str(SUBAGENT_WRITE_NOTE);
     }
     // Model-specific guidance rides on the built-in prompt only: a custom
     // prompt is the user's whole base, and silently appending to it would make
@@ -13931,7 +14330,7 @@ mod tests {
             "Optional tools (web, images, LSP diagnostics) and MCP/plugin tools stay hidden",
             "Workspace facts are already in context",
             "`spawn_agent` only when the user asks or broad independent work needs it",
-            "children are read-only",
+            "children share the workspace",
             "## Approvals",
             "Mode: Build",
             "sandbox_permissions=require_escalated",
@@ -13981,7 +14380,7 @@ mod tests {
             &tools,
             &[],
         );
-        assert!(child.contains("read-only sub-agent"));
+        assert!(child.contains("You are a sub-agent for eix"));
         assert!(child.contains("cannot see the parent conversation"));
         assert!(child.contains("Answer the complete question"));
         assert!(child.contains("status: ok | blocked"));
@@ -14013,7 +14412,7 @@ mod tests {
             "a child must not inherit escalation rules"
         );
         assert!(child.contains("cannot see the parent conversation"));
-        assert!(child.contains("read-only sub-agent"));
+        assert!(child.contains("You share the parent's workspace"));
     }
 
     #[test]

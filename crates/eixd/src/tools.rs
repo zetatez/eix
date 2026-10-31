@@ -30,7 +30,8 @@ pub struct ToolOutcome {
 #[derive(Debug, Clone, Copy)]
 struct ToolSpec {
     name: &'static str,
-    /// May be used by a read-only sub-agent.
+    /// May be used by a sub-agent. Mutating tools are serialized by the
+    /// daemon's per-workspace write lock and ask the parent's UI for approval.
     subagent_allowed: bool,
     /// Safe to run concurrently with other read-only tools in one batch.
     parallel_safe: bool,
@@ -39,19 +40,21 @@ struct ToolSpec {
 const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "apply_patch",
-        subagent_allowed: false,
+        // Children may edit, but only one child writes at a time; the daemon
+        // takes the workspace write lock around the call.
+        subagent_allowed: true,
         parallel_safe: false,
     },
     ToolSpec {
         name: "exec_command",
-        // A child may run proved read-only commands; the permission engine
-        // still refuses anything that would mutate the workspace.
+        // A child may run any command the permission pipeline allows; the
+        // daemon serializes its writes and forwards an `ask` to the parent UI.
         subagent_allowed: true,
         parallel_safe: false,
     },
     ToolSpec {
         name: "write_stdin",
-        subagent_allowed: false,
+        subagent_allowed: true,
         parallel_safe: false,
     },
     ToolSpec {
@@ -76,7 +79,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "memory",
-        subagent_allowed: false,
+        subagent_allowed: true,
         parallel_safe: false,
     },
     ToolSpec {
@@ -111,7 +114,7 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "tool_search",
-        subagent_allowed: false,
+        subagent_allowed: true,
         parallel_safe: false,
     },
     ToolSpec {
@@ -170,6 +173,13 @@ const OPTIONAL_TOOLS: &[&str] = &[
 /// True for the optional built-ins hidden behind `tool_search`.
 pub fn is_optional(tool: &str) -> bool {
     OPTIONAL_TOOLS.contains(&tool)
+}
+
+/// True when a sub-agent may call this tool. Mutating tools are allowed (the
+/// daemon serializes their writes), but nested agents, interactive questions
+/// and worktree integration are not.
+pub fn subagent_allowed(tool: &str) -> bool {
+    spec(tool).is_some_and(|spec| spec.subagent_allowed)
 }
 
 /// Optional built-in schemas, for the deferred catalog.
@@ -387,7 +397,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "spawn_agent",
-            "Run a read-only sub-agent on one focused question; returns its answer. Use only when the user asks or broad independent work needs it; children are read-only.",
+            "Run a sub-agent on one focused task; returns its answer. Use only when the user asks or broad independent work needs it. Children share the workspace and ask you for approvals.",
             json!({
                 "type": "object",
                 "properties": {
@@ -509,9 +519,10 @@ fn build_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
-/// Tools a sub-agent may use. No mutating tools and no nested agents, so a
-/// child can never widen the parent's permissions or change the workspace.
-pub fn readonly_definitions() -> Vec<ToolDefinition> {
+/// Tools a sub-agent may use. Children may edit (the daemon serializes their
+/// writes and forwards approvals to the parent's UI), but they still cannot
+/// spawn nested agents, ask the user questions, or mark a worktree ready.
+pub fn subagent_definitions() -> Vec<ToolDefinition> {
     definitions()
         .into_iter()
         .filter(|tool| spec(&tool.function.name).is_some_and(|spec| spec.subagent_allowed))
@@ -530,7 +541,9 @@ pub fn parallel_safe(tool: &str) -> bool {
     spec(tool).is_some_and(|spec| spec.parallel_safe)
 }
 
-/// Tools that always mutate and are therefore hidden from read-only sessions.
+/// Tools that always mutate. They are never parallel-safe, but a sub-agent may
+/// use them: the daemon serializes the write and forwards approvals to the
+/// parent.
 /// `exec_command` is deliberately not here: read-only shell commands such as
 /// `git status` are useful, and the permission engine rejects mutating ones.
 pub fn hard_mutating(tool: &str) -> bool {
@@ -2870,7 +2883,7 @@ mod tests {
             .function
             .description
             .to_lowercase()
-            .contains("read-only"));
+            .contains("sub-agent"));
     }
 
     #[test]
@@ -3660,20 +3673,33 @@ mod tests {
                 spec.name
             );
             assert!(
-                !(spec.subagent_allowed && hard_mutating(spec.name)),
-                "{} would let a read-only sub-agent mutate the workspace",
-                spec.name
-            );
-            assert!(
                 !(spec.parallel_safe && hard_mutating(spec.name)),
                 "{} cannot be both mutating and parallel-safe",
                 spec.name
             );
         }
-        // The derived lists agree with the table.
-        for tool in readonly_definitions() {
+        // The derived list agrees with the table.
+        for tool in subagent_definitions() {
             let name = tool.function.name.as_str();
             assert!(spec(name).is_some_and(|spec| spec.subagent_allowed));
+        }
+        // Children may write (the daemon serializes them), but nested agents,
+        // interactive questions and worktree integration stay parent-only.
+        for name in ["apply_patch", "write_stdin", "memory", "tool_search"] {
+            assert!(
+                subagent_definitions()
+                    .iter()
+                    .any(|tool| tool.function.name == name),
+                "{name} is missing from the sub-agent tool list"
+            );
+        }
+        for name in ["spawn_agent", "request_user_input", "ready"] {
+            assert!(
+                subagent_definitions()
+                    .iter()
+                    .all(|tool| tool.function.name != name),
+                "{name} must stay parent-only"
+            );
         }
         for spec in TOOL_SPECS {
             assert_eq!(parallel_safe(spec.name), spec.parallel_safe);

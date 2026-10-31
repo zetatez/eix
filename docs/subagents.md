@@ -29,7 +29,8 @@ marked `subagent` never appears in the main agent picker; it can only be reached
 
 The built-in `explore` agent works without setup: read-only search and analysis that returns
 evidence with `file:line` references. It does not edit files, run mutating commands, or ask
-questions.
+questions. A custom sub-agent shares the parent's tools, so it can edit files, run commands,
+use memory and search deferred tools.
 
 ## 2. Spawning
 
@@ -50,6 +51,18 @@ explicit error instead of recursing.
 parallel. Other tools run in parallel only when they are classified as read-only; writes act as a
 barrier. That barrier is what keeps a sub-agent from observing a half-applied working tree.
 
+**Writes are serialized per workspace.** Editing tools and `write_stdin` look first at a daemon
+lock keyed by the session's workspace. Only one child holds it at a time, and it spans the
+snapshot, the write and the formatter, so two children cannot interleave a read-modify-write.
+Acquire and release are reported to the parent as `agent.lock` notifications, which is what the
+TUI status line shows.
+
+**Approvals go to the parent.** A child has no UI of its own. When one of its calls needs a human
+decision, the card is filed under the parent session and its summary is prefixed with the child's
+name, for example `sub-agent parent/scout-1: ...`. The parent's card slot shows one request at a
+time; further requests from other children queue behind it and are promoted as each is answered.
+`request_user_input` stays unavailable to children so they cannot interrupt the user mid-turn.
+
 **Results are summarised, not streamed.** Each child session's result is appended to the parent as
 one tool result, so the parent sees conclusions rather than the child's whole transcript. The
 transcript stays in the child's event log and can be opened on its own.
@@ -63,8 +76,9 @@ knob at the same time.
 Child sessions are tagged as agent sessions, which means:
 
 - They appear in the session list and can be inspected and replayed like any other session.
-- They never raise approvals on their own; anything that needs a human decision is handled in the
-  parent session.
+- They have no approval UI of their own: anything that needs a human decision is forwarded to the
+  parent session, named after the child that asked, and queued if the parent is already showing
+  another card.
 - Cancelling the parent turn propagates to the children.
 
 ## 5. Writing a good sub-agent
@@ -74,7 +88,8 @@ Child sessions are tagged as agent sessions, which means:
 - **Specify the output format in the prompt.** Ask for a conclusion, the evidence (`file:line`),
   and open questions, so the parent can act on the answer without another round trip.
 - **State the boundaries.** For a read-only investigation, say explicitly that the agent must not
-  edit files or run mutating commands, so it does not tidy the tree along the way.
+  edit files or run mutating commands, so it does not tidy the tree along the way. For a writing
+  task, say which files are in scope and that other agents may touch the same workspace.
 - **Do not make it read a whole skill.** The parent loads skills on demand; pasting the relevant
   excerpt into the prompt costs less.
 

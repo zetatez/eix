@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// Two clicks on the same cell within this window count as a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+
 impl App {
     pub fn handle_paste(&mut self, text: &str) {
         if self.cmdline.is_some() {
@@ -182,6 +185,39 @@ impl App {
                     }
                 }
                 if let Some((line, column)) = clicked {
+                    let now = Instant::now();
+                    let double = self.last_click.is_some_and(|(at, view, l, c)| {
+                        view == index
+                            && l == line
+                            && c == column
+                            && now.duration_since(at) <= DOUBLE_CLICK
+                    });
+                    self.last_click = (!double).then_some((now, index, line, column));
+                    if double {
+                        if let Some(queue_index) = self.views[index].queued_at(line) {
+                            self.views[index].selection = None;
+                            let session_id = self.views[index].session.id.clone();
+                            if let Some(text) = self.take_queued(&session_id, queue_index) {
+                                // Keep anything the user was already typing; the
+                                // recalled prompt joins it as an editable block.
+                                let recalled = if self.input.is_empty() {
+                                    text
+                                } else {
+                                    format!("{}\n{}", self.input.text(), text)
+                                };
+                                self.replace_prompt_text(&recalled);
+                                self.focus = Focus::Input;
+                                self.status =
+                                    "queued prompt moved to the input · edit and send again".into();
+                                let _ = tx.send(Command::DraftSet {
+                                    session_id,
+                                    text: recalled.clone(),
+                                });
+                                self.last_saved_draft = recalled;
+                            }
+                            return;
+                        }
+                    }
                     if let Some(url) = self.views[index].link_at(line, column).map(str::to_string) {
                         self.views[index].selection = None;
                         self.open_link(&url);

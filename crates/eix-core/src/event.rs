@@ -21,6 +21,8 @@ pub enum EventKind {
     PatchRejected,
     PatchConflict,
     ApprovalRequired,
+    /// A forwarded sub-agent approval settled; replay can drop the card.
+    ApprovalResolved,
     /// The model asked the user a question and is waiting for an answer.
     InputRequired,
     /// The user answered an `InputRequired`.
@@ -59,6 +61,7 @@ impl EventKind {
             Self::PatchRejected => "patch_rejected",
             Self::PatchConflict => "patch_conflict",
             Self::ApprovalRequired => "approval_required",
+            Self::ApprovalResolved => "approval_resolved",
             Self::InputRequired => "input_required",
             Self::InputAnswered => "input_answered",
             Self::Snapshot => "snapshot",
@@ -96,6 +99,7 @@ impl std::str::FromStr for EventKind {
             "patch_rejected" => Self::PatchRejected,
             "patch_conflict" => Self::PatchConflict,
             "approval_required" => Self::ApprovalRequired,
+            "approval_resolved" => Self::ApprovalResolved,
             "input_required" => Self::InputRequired,
             "input_answered" => Self::InputAnswered,
             "snapshot" => Self::Snapshot,
@@ -348,6 +352,26 @@ pub struct ApprovalRequiredPayload {
     /// Scopes the UI may offer for an "Always" choice.
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// Child session that is blocked on this card, when the request came from
+    /// a sub-agent and was forwarded to the parent's UI.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    /// Display name of that child, for example `parent/scout-1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
+}
+
+/// A forwarded approval was answered, denied or cancelled. Replay uses this to
+/// stop showing a child's card on the parent transcript after the child's call
+/// settled (the child's tool result lives in the child session).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalResolvedPayload {
+    pub approval_id: String,
+    pub call_id: String,
+    /// `approve`, `deny` or `cancelled`.
+    pub decision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
 }
 
 /// Audit record for one permission decision.
@@ -518,6 +542,7 @@ mod tests {
             EventKind::PatchRejected,
             EventKind::PatchConflict,
             EventKind::ApprovalRequired,
+            EventKind::ApprovalResolved,
             EventKind::InputRequired,
             EventKind::InputAnswered,
             EventKind::Snapshot,

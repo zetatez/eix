@@ -769,6 +769,10 @@ pub struct ApprovalInfo {
     pub kind: String,
     pub tool: String,
     pub summary: String,
+    /// Child session name when a sub-agent's request was forwarded to this
+    /// session's card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_name: Option<String>,
     #[serde(default)]
     pub created_ms: i64,
 }

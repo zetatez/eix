@@ -40,12 +40,13 @@ pub use context::{
     ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,
 };
 pub use event::{
-    payload, ApprovalRequiredPayload, AssistantMessagePayload, ClassifierAuditPayload,
-    ContextClearedPayload, ContextCompactedPayload, ContextDropPayload, ContextPinPayload,
-    ErrorPayload, Event, EventKind, HunkInfo, ImageAttachment, InputAnsweredPayload, InputOption,
-    InputQuestion, InputRequiredPayload, ModePayload, PatchProposedPayload, PatchResultPayload,
-    PermissionEvaluatedPayload, ProcessExitedPayload, ProcessStartedPayload, SnapshotPayload,
-    StatusChangedPayload, ToolCallPayload, ToolResultPayload, UserMessagePayload,
+    payload, ApprovalRequiredPayload, ApprovalResolvedPayload, AssistantMessagePayload,
+    ClassifierAuditPayload, ContextClearedPayload, ContextCompactedPayload, ContextDropPayload,
+    ContextPinPayload, ErrorPayload, Event, EventKind, HunkInfo, ImageAttachment,
+    InputAnsweredPayload, InputOption, InputQuestion, InputRequiredPayload, ModePayload,
+    PatchProposedPayload, PatchResultPayload, PermissionEvaluatedPayload, ProcessExitedPayload,
+    ProcessStartedPayload, SnapshotPayload, StatusChangedPayload, ToolCallPayload,
+    ToolResultPayload, UserMessagePayload,
 };
 pub use message::{
     ChatMessage, FunctionCall, FunctionDefinition, ImagePart, Role, ToolCall, ToolDefinition, Usage,

@@ -5692,7 +5692,7 @@ async fn drafts_round_trip_and_clear() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn spawn_agent_runs_a_readonly_child_and_returns_its_answer() -> anyhow::Result<()> {
+async fn spawn_agent_runs_a_child_and_returns_its_answer() -> anyhow::Result<()> {
     let dir = temp_dir("agent");
     std::fs::create_dir_all(&dir)?;
 
@@ -5761,7 +5761,7 @@ async fn spawn_agent_runs_a_readonly_child_and_returns_its_answer() -> anyhow::R
         .iter()
         .find(|event| event.kind == EventKind::UserMessage)
         .expect("child prompt");
-    assert_eq!(user.payload["text"], "investigate");
+    assert_eq!(user.payload["text"], "investigate child");
     let assistant = attached
         .events
         .iter()
@@ -5795,6 +5795,403 @@ async fn spawn_agent_runs_a_readonly_child_and_returns_its_answer() -> anyhow::R
         })
         .expect("exec_command result");
     assert_eq!(listed.payload["ok"], true);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_approval_is_forwarded_to_the_parent_card() -> anyhow::Result<()> {
+    let dir = temp_dir("agent-approval");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("a.txt"), "keep\n")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(subagent_approval_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    // `rm` asks for approval in every mode; running it outside a sandbox makes
+    // the deletion land on the real workspace file.
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session;
+    let _submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": parent.id, "text": "delegate"}),
+        )
+        .await?;
+
+    // The child has no UI, so its write must ask on the parent's card and name
+    // the child.
+    let approval = match tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notification = client.next_notification().await?;
+            if notification.method == "tool.approval_required" {
+                return Ok::<Value, anyhow::Error>(notification.params.clone());
+            }
+        }
+    })
+    .await
+    {
+        Ok(result) => result?,
+        Err(_) => {
+            daemon.abort();
+            mock.abort();
+            anyhow::bail!("child write did not request approval");
+        }
+    };
+    assert_eq!(approval["session_id"], parent.id.as_str());
+    assert_eq!(approval["agent_name"], "parent/scout-1", "{approval}");
+    assert!(
+        approval["agent_id"].as_str().is_some(),
+        "forwarded card carries the child id: {approval}"
+    );
+    let summary = approval["summary"].as_str().unwrap_or_default();
+    assert!(
+        summary.starts_with("sub-agent parent/scout-1:"),
+        "{approval}"
+    );
+    assert_eq!(approval["tool"], "exec_command");
+    assert_eq!(approval["arguments"]["cmd"], "rm a.txt");
+    let approval_id = approval["approval_id"]
+        .as_str()
+        .expect("approval id")
+        .to_string();
+
+    let answered: ApprovalResult = client
+        .request(
+            "approval.respond",
+            json!({
+                "session_id": parent.id,
+                "approval_id": approval_id,
+                "decision": "approve",
+            }),
+        )
+        .await?;
+    assert!(answered.accepted);
+    let completed = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_turn_completed(&mut client, &parent.id),
+    )
+    .await
+    .expect("parent finished after approving the child write")?;
+    assert!(completed["error"].is_null(), "{completed}");
+    assert!(!dir.join("a.txt").exists(), "child wrote the workspace");
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": parent.id}))
+        .await?;
+    let resolved = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ApprovalResolved)
+        .expect("approval resolution is persisted");
+    assert_eq!(resolved.payload["decision"], "approve");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card() -> anyhow::Result<()> {
+    let dir = temp_dir("agent-approval-queue");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("one.txt"), "one\n")?;
+    std::fs::write(dir.join("two.txt"), "two\n")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(subagent_approval_queue_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session;
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": parent.id, "text": "delegate twice"}),
+        )
+        .await?;
+
+    // Two children ask at the same time: one card is shown and the other is
+    // reported as queued instead of stacking on top of it.
+    let (mut card, mut queued) = (None, None);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while card.is_none() || queued.is_none() {
+            let notification = client.next_notification().await?;
+            match notification.method.as_str() {
+                "tool.approval_required" if card.is_none() => {
+                    card = Some(notification.params.clone());
+                }
+                "tool.approval_queued" => {
+                    queued = Some(notification.params.clone());
+                }
+                _ => {}
+            }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .expect("both children asked for approval")?;
+    let card = card.expect("card");
+    let queued = queued.expect("queued");
+    assert_eq!(card["session_id"], parent.id.as_str());
+    assert_eq!(queued["session_id"], parent.id.as_str());
+    let first = card["agent_name"]
+        .as_str()
+        .expect("first agent name")
+        .to_string();
+    assert!(first.starts_with("parent/scout-"), "{card}");
+    assert!(
+        queued["summary"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("sub-agent parent/scout-"),
+        "{queued}"
+    );
+    assert_ne!(queued["summary"], card["summary"]);
+
+    let answered: ApprovalResult = client
+        .request(
+            "approval.respond",
+            json!({
+                "session_id": parent.id,
+                "approval_id": card["approval_id"],
+                "decision": "approve",
+            }),
+        )
+        .await?;
+    assert!(answered.accepted);
+
+    // The queued request is promoted only after the visible card is answered.
+    let next = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notification = client.next_notification().await?;
+            if notification.method == "tool.approval_required" {
+                return Ok::<Value, anyhow::Error>(notification.params.clone());
+            }
+        }
+    })
+    .await
+    .expect("queued card was promoted")?;
+    assert_eq!(next["session_id"], parent.id.as_str());
+    let second = next["agent_name"].as_str().expect("second agent name");
+    assert_ne!(second, first, "a different child asks next: {next}");
+    let answered: ApprovalResult = client
+        .request(
+            "approval.respond",
+            json!({
+                "session_id": parent.id,
+                "approval_id": next["approval_id"],
+                "decision": "approve",
+            }),
+        )
+        .await?;
+    assert!(answered.accepted);
+
+    let completed = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_turn_completed(&mut client, &parent.id),
+    )
+    .await
+    .expect("parent finished after both approvals")?;
+    assert!(completed["error"].is_null(), "{completed}");
+    assert!(!dir.join("one.txt").exists());
+    assert!(!dir.join("two.txt").exists());
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_cannot_ask_the_user_a_question() -> anyhow::Result<()> {
+    let dir = temp_dir("agent-question");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(subagent_question_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session;
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": parent.id, "text": "delegate"}),
+        )
+        .await?;
+
+    // A hallucinated question from a child is refused before it can block the
+    // parent's UI; the user must never see a child's question card.
+    let mut asked = false;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notification = client.next_notification().await?;
+            match notification.method.as_str() {
+                "input.required" => asked = true,
+                "turn.completed" if notification.params["session_id"] == parent.id.as_str() => {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("parent turn finished")?;
+    assert!(!asked, "a child question reached the parent UI");
+
+    let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    let child = list
+        .sessions
+        .iter()
+        .find(|session| session.origin == eix_core::SessionOrigin::Agent)
+        .expect("agent child session");
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": child.id}))
+        .await?;
+    let refused = attached
+        .events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolResult && event.payload["tool"] == "request_user_input"
+        })
+        .expect("refused question result");
+    assert_eq!(refused.payload["ok"], false);
+    assert_eq!(refused.payload["denied"], true);
+    assert!(refused.payload["output"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("cannot ask the user questions"));
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagent_writes_take_the_workspace_lock_one_at_a_time() -> anyhow::Result<()> {
+    let dir = temp_dir("agent-write-lock");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(subagent_patch_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session;
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": parent.id, "text": "delegate twice"}),
+        )
+        .await?;
+
+    // The daemon reports every acquire/release. Two children writing at the
+    // same time must never hold the lock together.
+    let mut holder: Option<String> = None;
+    let mut held_together = false;
+    let mut releases = 0;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let notification = client.next_notification().await?;
+            match notification.method.as_str() {
+                "agent.lock" => {
+                    let name = notification.params["name"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    if notification.params["acquired"].as_bool().unwrap_or(false) {
+                        if let Some(current) = &holder {
+                            if current != &name {
+                                held_together = true;
+                            }
+                        }
+                        holder = Some(name);
+                    } else {
+                        holder = None;
+                        releases += 1;
+                    }
+                }
+                "turn.completed" if notification.params["session_id"] == parent.id.as_str() => {
+                    return Ok::<(), anyhow::Error>(());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("parent turn finished")?;
+    assert!(
+        !held_together,
+        "two children held the workspace lock at once"
+    );
+    assert_eq!(releases, 2, "each child released the lock");
+    assert!(dir.join("one.txt").exists());
+    assert!(dir.join("two.txt").exists());
 
     daemon.abort();
     mock.abort();
@@ -9412,30 +9809,27 @@ async fn early_agent_provider(
                 return;
             };
             let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let tool_messages = value["messages"]
-                .as_array()
-                .map(|messages| {
-                    messages
-                        .iter()
-                        .filter(|message| message["role"] == "tool")
-                        .count()
-                })
-                .unwrap_or(0);
-            let can_spawn = value["tools"]
-                .as_array()
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool["function"]["name"] == "spawn_agent")
-                })
-                .unwrap_or(false);
+            let text = last_user_text(&value);
+            let spawned = used_tool(&value, "spawn_agent");
+            let searched = used_tool(&value, "tool_search");
 
-            let chunk = if can_spawn && tool_messages == 0 {
+            let chunk = if text == "investigate child" {
+                child_started.store(true, Ordering::SeqCst);
+                json!({
+                    "model": "mock-agent-early",
+                    "choices": [{"delta": {"content": "child answer"}, "finish_reason": "stop"}],
+                })
+            } else if spawned {
+                json!({
+                    "model": "mock-agent-early",
+                    "choices": [{"delta": {"content": "parent done"}, "finish_reason": "stop"}],
+                })
+            } else if has_tool(&value, "spawn_agent") && has_tool(&value, "web_fetch") {
                 let write = json!({
                     "patchText": "*** Begin Patch\n*** Add File: early.txt\n+written\n*** End Patch\n"
                 })
                 .to_string();
-                let spawn = json!({"prompt": "investigate", "name": "scout"}).to_string();
+                let spawn = json!({"prompt": "investigate child", "name": "scout"}).to_string();
                 let fetch = json!({"url": read_url}).to_string();
                 json!({
                     "model": "mock-agent-early",
@@ -9465,16 +9859,26 @@ async fn early_agent_provider(
                         "finish_reason": "tool_calls",
                     }],
                 })
-            } else if can_spawn {
+            } else if !searched {
+                let search = json!({"query": "spawn sub-agent web fetch url"}).to_string();
+                json!({
+                    "model": "mock-agent-early",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_search",
+                                "type": "function",
+                                "function": {"name": "tool_search", "arguments": search},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+            } else {
                 json!({
                     "model": "mock-agent-early",
                     "choices": [{"delta": {"content": "parent done"}, "finish_reason": "stop"}],
-                })
-            } else {
-                child_started.store(true, Ordering::SeqCst);
-                json!({
-                    "model": "mock-agent-early",
-                    "choices": [{"delta": {"content": "child answer"}, "finish_reason": "stop"}],
                 })
             };
             write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
@@ -9498,27 +9902,13 @@ async fn agent_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) 
             let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             bodies.lock().await.push(body);
 
-            let has_tool_result = value["messages"]
-                .as_array()
-                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
-                .unwrap_or(false);
-            let can_spawn = value["tools"]
-                .as_array()
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool["function"]["name"] == "spawn_agent")
-                })
-                .unwrap_or(false);
-
-            let events = if has_tool_result {
-                let chunk = json!({
-                    "model": "mock-agent",
-                    "choices": [{"delta": {"content": "parent done"}, "finish_reason": "stop"}],
-                });
-                format!("data: {chunk}\n\ndata: [DONE]\n\n")
-            } else if can_spawn {
-                let arguments = json!({"prompt": "investigate", "name": "scout"}).to_string();
+            let text = last_user_text(&value);
+            let events = if text == "investigate child" {
+                final_text("child answer")
+            } else if used_tool(&value, "spawn_agent") {
+                final_text("parent done")
+            } else if has_tool(&value, "spawn_agent") {
+                let arguments = json!({"prompt": "investigate child", "name": "scout"}).to_string();
                 let chunk = json!({
                     "model": "mock-agent",
                     "choices": [{
@@ -9542,15 +9932,275 @@ async fn agent_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) 
                     }],
                 });
                 format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else if !used_tool(&value, "tool_search") {
+                tool_call_event(
+                    json!({"query": "spawn a sub-agent"}),
+                    "tool_search",
+                    "call_search",
+                )
             } else {
-                let chunk = json!({
-                    "model": "mock-agent",
-                    "choices": [{"delta": {"content": "child answer"}, "finish_reason": "stop"}],
-                });
-                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                final_text("parent done")
             };
             write_sse(&mut socket, &events).await;
         });
+    }
+}
+
+fn has_tool_result(value: &Value) -> bool {
+    value["messages"]
+        .as_array()
+        .is_some_and(|messages| messages.iter().any(|message| message["role"] == "tool"))
+}
+
+fn has_tool(value: &Value, name: &str) -> bool {
+    value["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|tool| tool["function"]["name"] == name))
+}
+
+/// True when an earlier assistant message already called this tool.
+fn used_tool(value: &Value, name: &str) -> bool {
+    value["messages"].as_array().is_some_and(|messages| {
+        messages.iter().any(|message| {
+            message["tool_calls"]
+                .as_array()
+                .is_some_and(|calls| calls.iter().any(|call| call["function"]["name"] == name))
+        })
+    })
+}
+
+fn last_user_text(value: &Value) -> String {
+    // The environment block is appended as a later `user` message, so the
+    // original task is the first user message, not the newest one.
+    value["messages"]
+        .as_array()
+        .and_then(|messages| messages.iter().find(|message| message["role"] == "user"))
+        .and_then(|message| message["content"].as_str())
+        .unwrap_or_default()
+        .to_string()
+}
+
+fn final_text(text: &str) -> String {
+    let chunk = json!({
+        "model": "mock-agent",
+        "choices": [{"delta": {"content": text}, "finish_reason": "stop"}],
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// One tool_calls chunk carrying several `spawn_agent` calls, so the parent
+/// fans out in a single batch.
+fn spawn_calls(calls: &[(&str, &str, &str)]) -> String {
+    let tool_calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, prompt, name))| {
+            json!({
+                "index": index,
+                "id": id,
+                "type": "function",
+                "function": {
+                    "name": "spawn_agent",
+                    "arguments": json!({"prompt": prompt, "name": name}).to_string(),
+                },
+            })
+        })
+        .collect();
+    let chunk = json!({
+        "model": "mock-agent",
+        "choices": [{
+            "delta": {"tool_calls": tool_calls},
+            "finish_reason": "tool_calls",
+        }],
+    });
+    format!("data: {chunk}\n\ndata: [DONE]\n\n")
+}
+
+/// Parent spawns one child; the child asks to delete a workspace file.
+async fn subagent_approval_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let text = last_user_text(&value);
+            let events = if text == "remove a.txt" {
+                if has_tool_result(&value) {
+                    final_text("done")
+                } else {
+                    tool_call_event(json!({"cmd": "rm a.txt"}), "exec_command", "call_write")
+                }
+            } else if used_tool(&value, "spawn_agent") {
+                final_text("parent done")
+            } else if has_tool(&value, "spawn_agent") {
+                spawn_calls(&[("call_agent", "remove a.txt", "scout")])
+            } else if !used_tool(&value, "tool_search") {
+                tool_call_event(
+                    json!({"query": "spawn a sub-agent"}),
+                    "tool_search",
+                    "call_search",
+                )
+            } else {
+                final_text("parent done")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+/// Parent spawns two children; each child asks to delete its own file.
+async fn subagent_approval_queue_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let text = last_user_text(&value);
+            let events = if text.starts_with("remove ") {
+                if has_tool_result(&value) {
+                    final_text("done")
+                } else if text.contains("one") {
+                    tool_call_event(json!({"cmd": "rm one.txt"}), "exec_command", "call_one")
+                } else {
+                    tool_call_event(json!({"cmd": "rm two.txt"}), "exec_command", "call_two")
+                }
+            } else if used_tool(&value, "spawn_agent") {
+                final_text("parent done")
+            } else if has_tool(&value, "spawn_agent") {
+                spawn_calls(&[
+                    ("call_agent_one", "remove one.txt", "scout"),
+                    ("call_agent_two", "remove two.txt", "scout"),
+                ])
+            } else if !used_tool(&value, "tool_search") {
+                tool_call_event(
+                    json!({"query": "spawn a sub-agent"}),
+                    "tool_search",
+                    "call_search",
+                )
+            } else {
+                final_text("parent done")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+/// Parent spawns one child; the child tries to ask the user a question.
+async fn subagent_question_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let text = last_user_text(&value);
+            let events = if text == "ask" {
+                if has_tool_result(&value) {
+                    final_text("done")
+                } else {
+                    tool_call_event(
+                        json!({
+                            "questions": [{
+                                "id": "which_file",
+                                "header": "Which",
+                                "question": "Which file should I change?",
+                                "options": [
+                                    {"label": "a", "description": "first"},
+                                    {"label": "b", "description": "second"},
+                                ],
+                            }],
+                        }),
+                        "request_user_input",
+                        "call_question",
+                    )
+                }
+            } else if used_tool(&value, "spawn_agent") {
+                final_text("parent done")
+            } else if has_tool(&value, "spawn_agent") {
+                spawn_calls(&[("call_agent", "ask", "scout")])
+            } else if !used_tool(&value, "tool_search") {
+                tool_call_event(
+                    json!({"query": "spawn a sub-agent"}),
+                    "tool_search",
+                    "call_search",
+                )
+            } else {
+                final_text("parent done")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+/// Parent spawns two children; each child applies a patch to its own file.
+async fn subagent_patch_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let text = last_user_text(&value);
+            let events = if text.starts_with("patch ") {
+                if has_tool_result(&value) {
+                    final_text("done")
+                } else {
+                    let file = if text.contains("one") {
+                        "one.txt"
+                    } else {
+                        "two.txt"
+                    };
+                    let patch = format!(
+                        "*** Begin Patch\n*** Add File: {file}\n+{file} written\n*** End Patch\n"
+                    );
+                    tool_call_event(json!({"patchText": patch}), "apply_patch", "call_patch")
+                }
+            } else if used_tool(&value, "spawn_agent") {
+                final_text("parent done")
+            } else if has_tool(&value, "spawn_agent") {
+                spawn_calls(&[
+                    ("call_agent_one", "patch one", "scout"),
+                    ("call_agent_two", "patch two", "scout"),
+                ])
+            } else if !used_tool(&value, "tool_search") {
+                tool_call_event(
+                    json!({"query": "spawn a sub-agent"}),
+                    "tool_search",
+                    "call_search",
+                )
+            } else {
+                final_text("parent done")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+async fn wait_for_turn_completed(
+    client: &mut TestClient,
+    session_id: &str,
+) -> anyhow::Result<Value> {
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id
+        {
+            return Ok(notification.params);
+        }
     }
 }
 
@@ -9567,25 +10217,8 @@ async fn hanging_agent_provider(listener: TcpListener) {
                 return;
             };
             let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let can_spawn = value["tools"]
-                .as_array()
-                .map(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| tool["function"]["name"] == "spawn_agent")
-                })
-                .unwrap_or(false);
-            if can_spawn {
-                write_sse(
-                    &mut socket,
-                    &tool_call_event(
-                        json!({"prompt": "investigate", "name": "scout"}),
-                        "spawn_agent",
-                        "call_agent",
-                    ),
-                )
-                .await;
-            } else {
+            let text = last_user_text(&value);
+            if text == "investigate child" {
                 // Send one delta, then hold the connection open. Cancellation
                 // must end the stream and persist the partial answer.
                 use tokio::io::AsyncWriteExt;
@@ -9601,6 +10234,26 @@ async fn hanging_agent_provider(listener: TcpListener) {
                 }
                 let _ = socket.flush().await;
                 tokio::time::sleep(Duration::from_secs(30)).await;
+            } else if has_tool(&value, "spawn_agent") {
+                write_sse(
+                    &mut socket,
+                    &tool_call_event(
+                        json!({"prompt": "investigate child", "name": "scout"}),
+                        "spawn_agent",
+                        "call_agent",
+                    ),
+                )
+                .await;
+            } else {
+                write_sse(
+                    &mut socket,
+                    &tool_call_event(
+                        json!({"query": "spawn a sub-agent"}),
+                        "tool_search",
+                        "call_search",
+                    ),
+                )
+                .await;
             }
         });
     }

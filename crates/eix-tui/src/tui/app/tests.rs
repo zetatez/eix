@@ -9193,6 +9193,61 @@ fn submitting_while_busy_queues_and_flushes_when_idle() {
 }
 
 #[test]
+fn double_clicking_a_queued_prompt_restores_it_to_the_input() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("draft to queue");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(app.queue_len("s1"), 1);
+    while rx.try_recv().is_ok() {}
+
+    let _ = render_text(&mut app, 80, 24);
+    app.views[0].ensure_text_lines();
+    let line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|line| line.contains("queued"))
+        .expect("queued prompt row");
+    assert_eq!(app.views[0].queued_at(line), Some(0));
+    let rect = app.pane_areas[0];
+    let borders = pane_borders(&app.pane_areas, 0);
+    let row =
+        rect.y + u16::from(borders.contains(Borders::TOP)) + (line - app.views[0].scroll) as u16;
+    let column = rect.x + u16::from(borders.contains(Borders::LEFT)) + 2;
+    let click = |kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+    assert_eq!(app.queue_len("s1"), 1, "one click keeps the prompt queued");
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+
+    assert_eq!(
+        app.queue_len("s1"),
+        0,
+        "the double click cancels the prompt"
+    );
+    assert_eq!(app.input.text(), "draft to queue");
+    assert!(matches!(app.focus, Focus::Input));
+    let mut saved = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::DraftSet { session_id, text } = command {
+            assert_eq!(session_id, "s1");
+            saved = Some(text);
+        }
+    }
+    assert_eq!(saved.as_deref(), Some("draft to queue"));
+}
+
+#[test]
 fn a_busy_race_requeues_the_inflight_prompt() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

@@ -195,6 +195,9 @@ pub struct Transcript {
     pub copy: Vec<(usize, String)>,
     /// Clickable link ranges, in final transcript coordinates.
     pub links: Vec<markdown::LinkSpan>,
+    /// Queued-prompt rows: `(line, queue index)` for every wrapped line of a
+    /// queued prompt, so a double click can map a row back to its queue entry.
+    pub queued_lines: Vec<(usize, usize)>,
 }
 
 /// Fold target for a line: which block, and whether it is currently open.
@@ -213,6 +216,10 @@ struct ToolBlock {
     arguments: Value,
     result: Option<ToolResultPayload>,
     approval: Option<ApprovalRequiredPayload>,
+    /// Decision recorded by a forwarded sub-agent approval. The child's tool
+    /// result lives in the child session, so the parent block would otherwise
+    /// claim "needs approval" forever.
+    approval_resolved: Option<String>,
     patch: Option<PatchBlock>,
 }
 
@@ -332,6 +339,7 @@ pub fn render_events(
         math_pending,
         copy,
         links,
+        queued_lines: Vec::new(),
     }
 }
 
@@ -372,6 +380,7 @@ pub fn render_tail(
         math_pending: Vec::new(),
         copy: Vec::new(),
         links: Vec::new(),
+        queued_lines: Vec::new(),
     };
     append_tail(&mut out, live, queued, folds, width, theme, tick, base);
     out
@@ -813,8 +822,8 @@ fn append_tail(
     }
     if !queued.is_empty() {
         out.blank();
-        for text in queued {
-            queued_prompt(out, text, width, theme);
+        for (index, text) in queued.iter().enumerate() {
+            queued_prompt(out, index, text, width, theme);
         }
     }
 }
@@ -893,6 +902,7 @@ fn collect_into(
                             arguments: payload.arguments,
                             result: None,
                             approval: None,
+                            approval_resolved: None,
                             patch: None,
                         }))
                     );
@@ -920,9 +930,21 @@ fn collect_into(
                                     arguments,
                                     result: None,
                                     approval: Some(payload),
+                                    approval_resolved: None,
                                     patch: None,
                                 }))
                             )
+                        }
+                    }
+                }
+            }
+            EventKind::ApprovalResolved => {
+                if let Ok(payload) = eix_core::ApprovalResolvedPayload::deserialize(&event.payload)
+                {
+                    if let Some(slot) = tool_slot(blocks, tool_index, &payload.call_id) {
+                        blocks[slot].rev = event.seq;
+                        if let Block::Tool(block) = &mut blocks[slot].block {
+                            block.approval_resolved = Some(payload.decision);
                         }
                     }
                 }
@@ -950,6 +972,7 @@ fn collect_into(
                                 arguments: Value::Null,
                                 result: None,
                                 approval: None,
+                                approval_resolved: None,
                                 patch: Some(patch),
                             }))
                         ),
@@ -996,6 +1019,7 @@ fn collect_into(
                                 arguments: Value::Null,
                                 result: None,
                                 approval: None,
+                                approval_resolved: None,
                                 patch: Some(PatchBlock {
                                     path: payload.path,
                                     diff: payload.diff,
@@ -1024,6 +1048,7 @@ fn collect_into(
                                 arguments: Value::Null,
                                 result: Some(payload),
                                 approval: None,
+                                approval_resolved: None,
                                 patch: None,
                             }))
                         ),
@@ -1120,6 +1145,7 @@ impl Transcript {
             math_pending: Vec::new(),
             copy: Vec::new(),
             links: Vec::new(),
+            queued_lines: Vec::new(),
         }
     }
 
@@ -1991,6 +2017,14 @@ fn tool_block(
         }
         if let Some(result) = &block.result {
             push_output(out, result.output.trim_end(), width, theme, fold);
+        } else if let Some(decision) = &block.approval_resolved {
+            push_body(
+                out,
+                &format!("approval {decision} in the parent session"),
+                width,
+                theme,
+                fold,
+            );
         } else if block.approval.is_some() {
             push_body(
                 out,
@@ -2375,18 +2409,20 @@ fn agent_result_body(output: &str) -> &str {
     }
 }
 
-/// A queued prompt waits here until the running turn finishes.
-fn queued_prompt(out: &mut Transcript, text: &str, width: usize, theme: Theme) {
+/// A queued prompt waits here until the running turn finishes. Every wrapped
+/// row records the queue entry it belongs to, so the whole prompt is clickable.
+fn queued_prompt(out: &mut Transcript, index: usize, text: &str, width: usize, theme: Theme) {
     let prefix = "  ⏳ queued  ";
     let prefix_width = UnicodeWidthStr::width(prefix);
     let style = Style::default().fg(theme.function.unwrap_or(WARN));
     let wrapped = wrap_text(text, width.saturating_sub(prefix_width).max(1));
-    for (index, segment) in wrapped.into_iter().enumerate() {
-        let lead = if index == 0 {
+    for (part, segment) in wrapped.into_iter().enumerate() {
+        let lead = if part == 0 {
             Span::styled(prefix, style)
         } else {
             Span::raw(" ".repeat(prefix_width))
         };
+        let line = out.lines.len();
         out.push(
             right_align(
                 Line::from(vec![lead, Span::styled(segment, dim(theme))]),
@@ -2394,12 +2430,13 @@ fn queued_prompt(out: &mut Transcript, text: &str, width: usize, theme: Theme) {
             ),
             None,
         );
+        out.queued_lines.push((line, index));
     }
 }
 
 fn status_dot(block: &ToolBlock) -> &'static str {
     match status_label(block) {
-        "ok" | "applied" => "●",
+        "ok" | "applied" | "approved" => "●",
         "failed" | "rejected" | "conflict" | "denied" => "✗",
         "needs approval" | "staged" => "⚠",
         "running" => "◐",
@@ -2545,7 +2582,12 @@ fn status_label(block: &ToolBlock) -> &'static str {
         };
     }
     if block.approval.is_some() {
-        return "needs approval";
+        return match block.approval_resolved.as_deref() {
+            Some("approve") => "approved",
+            Some("deny") => "denied",
+            Some(_) => "cancelled",
+            None => "needs approval",
+        };
     }
     if block.patch.is_some() {
         return "staged";
@@ -2555,7 +2597,7 @@ fn status_label(block: &ToolBlock) -> &'static str {
 
 fn status_color(block: &ToolBlock, theme: Theme) -> Color {
     match status_label(block) {
-        "ok" | "applied" => theme.diff_add.unwrap_or(SUCCESS),
+        "ok" | "applied" | "approved" => theme.diff_add.unwrap_or(SUCCESS),
         "failed" | "rejected" | "conflict" | "denied" => theme.error.unwrap_or(DANGER),
         "needs approval" | "staged" => theme.function.unwrap_or(WARN),
         _ => theme.function.unwrap_or(ACCENT),
@@ -3160,6 +3202,7 @@ mod tests {
             arguments: serde_json::json!({ "cmd": "rg -n TODO src" }),
             result: None,
             approval: None,
+            approval_resolved: None,
             patch: None,
         };
         tool_block(
@@ -3193,6 +3236,7 @@ mod tests {
             }),
             result: None,
             approval: None,
+            approval_resolved: None,
             patch: None,
         };
         tool_block(

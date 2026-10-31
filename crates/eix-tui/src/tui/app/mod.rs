@@ -633,6 +633,8 @@ struct SessionView {
     links: Vec<markdown::LinkSpan>,
     /// Stored user-message sequence -> first rendered line, for `/timeline`.
     user_lines: Vec<(u64, usize)>,
+    /// Transcript line -> queued prompt index, for double-click cancellation.
+    queued_lines: Vec<Option<usize>>,
     /// Active mouse selection, if any.
     selection: Option<TextSelection>,
     /// A turn completed while this session was in the background and the user
@@ -672,6 +674,7 @@ impl SessionView {
             copy_overrides: HashMap::new(),
             links: Vec::new(),
             user_lines: Vec::new(),
+            queued_lines: Vec::new(),
             selection: None,
             unread: false,
         }
@@ -951,6 +954,13 @@ impl SessionView {
             links.extend(cache.links.iter().cloned());
         }
         lines.extend(self.tail.lines.iter().map(text_line));
+        let mut queued = vec![None; lines.len()];
+        for (line, index) in &self.tail.queued_lines {
+            if let Some(slot) = queued.get_mut(history_len + *line) {
+                *slot = Some(*index);
+            }
+        }
+        self.queued_lines = queued;
         copy.extend(
             self.tail
                 .copy
@@ -965,6 +975,12 @@ impl SessionView {
         self.copy_overrides = copy;
         self.links = links;
         self.text_lines_valid = true;
+    }
+
+    /// Queued prompt index rendered on `line`, if that row belongs to one.
+    fn queued_at(&mut self, line: usize) -> Option<usize> {
+        self.ensure_text_lines();
+        self.queued_lines.get(line).copied().flatten()
     }
 
     /// The first clickable link covering `column` on `line`, if any.
@@ -1140,6 +1156,14 @@ impl SessionView {
                 EventKind::ToolResult => {
                     // Only the id is needed here; reading it from the payload
                     // avoids cloning the (possibly large) tool output.
+                    if let Some(call_id) = event.payload.get("call_id").and_then(Value::as_str) {
+                        resolved_calls.insert(call_id.to_string());
+                    }
+                }
+                // A forwarded sub-agent approval settled; the child's tool
+                // result lives in the child session, so this is the parent's
+                // only resolution signal.
+                EventKind::ApprovalResolved => {
                     if let Some(call_id) = event.payload.get("call_id").and_then(Value::as_str) {
                         resolved_calls.insert(call_id.to_string());
                     }
@@ -2299,6 +2323,9 @@ pub struct App {
     /// When the previous normal-mode `Ctrl-W` arrived, for the double-press
     /// "focus the next pane" gesture.
     ctrl_w_at: Option<Instant>,
+    /// Previous plain click `(at, pane, line, column)`, for the double-click
+    /// gesture that cancels a queued prompt.
+    last_click: Option<(Instant, usize, usize, usize)>,
     /// Prompt history cursor: `None` is the live draft, `Some(i)` is `i`
     /// entries back from the newest submitted prompt.
     history_index: Option<usize>,
@@ -3086,6 +3113,22 @@ struct AgentSpawnedParams {
     call_id: String,
     #[serde(default)]
     name: String,
+}
+
+#[derive(Deserialize)]
+struct AgentLockParams {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    tool: String,
+    #[serde(default)]
+    acquired: bool,
+}
+
+#[derive(Deserialize)]
+struct ApprovalQueuedParams {
+    #[serde(default)]
+    summary: String,
 }
 
 #[derive(Deserialize)]

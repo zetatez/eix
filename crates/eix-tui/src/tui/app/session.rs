@@ -453,6 +453,17 @@ impl App {
         self.queues.get(session_id).map(VecDeque::len).unwrap_or(0)
     }
 
+    /// Remove one queued prompt and return its text. The caller puts it back
+    /// into the prompt so the user can edit or resend it.
+    pub(super) fn take_queued(&mut self, session_id: &str, index: usize) -> Option<String> {
+        let queue = self.queues.get_mut(session_id)?;
+        let text = queue.remove(index)?;
+        if queue.is_empty() {
+            self.queues.remove(session_id);
+        }
+        Some(text)
+    }
+
     /// Schedule an interrupted turn for automatic continuation. The session
     /// is only queued once per TUI run so a failed submit cannot retry forever.
     pub(super) fn queue_resume(&mut self, session_id: &str) {

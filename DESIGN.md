@@ -425,7 +425,8 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 正文中保留文件名分隔，窄 pane 回退 unified。`apply_patch` 结束后默认保持展开；
 审批卡片对补丁使用可用的完整 diff 高度，其他工具仍只显示短预览。命令与路径已由
 折叠摘要给出，不再重复 `input` / `output` 标签；摘要因宽度截断时，展开后会在正文补回完整命令。
-`thinking` 与工具块都可用鼠标点击折叠；排队中的 prompt 以 `⏳ queued` 行显示在转录末尾。
+`thinking` 与工具块都可用鼠标点击折叠；排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
+双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
 消息正文（用户消息与 agent 输出）经 `tui/markdown.rs` 渲染：pulldown-cmark 解析 CommonMark
 与 GFM 表格/任务列表/删除线，转成保留样式的 `Line`；链接显示目标地址，点击链接文字
 或地址会用系统 opener 打开（仅 `http://` / `https://` / `mailto:` / `file://`），相对
@@ -1456,9 +1457,9 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 | `lsp_diagnostics` | 查询某个文件的语言服务器 diagnostics（未配置对应扩展时返回 no-op） | 自动放行 |
 | `web_fetch` | 抓取 http(s) URL 并转成纯文本（HTML 去标签，约 100 KB 上限） | 默认放行（只读 GET）；配置 `network_allow` 后只放行命中域名 |
 | `web_search` | DuckDuckGo HTML 搜索，返回标题和链接（无需 API key） | 默认放行；配置 `network_allow` 时需包含 `duckduckgo.com` |
-| `spawn_agent` | 起一个只读子 agent 并发处理独立问题，可用 `agent` 指定自定义 agent | 自动放行（子 agent 只读） |
+| `spawn_agent` | 起一个子 agent 并发处理独立任务，可用 `agent` 指定自定义 agent；子 agent 与父 session 共享工作区，写操作串行化，需要审批时显示在父 session 的卡片上并标注子 agent 名字 | 自动放行（子 agent 的写/询问由父 session 审批） |
 | `request_user_input` | 1-3 个问题，每题 2-3 个互斥选项；TUI 每问一个 tab，客户端自动追加 Other 自由输入 | 交互，不修改文件 |
-| `tool_search` | 用 BM25 在 MCP / 插件工具里检索，命中的 schema 加入本 turn 后续请求；plan / sub-agent 不可见 | 自动放行（只读元数据） |
+| `tool_search` | 用 BM25 在 MCP / 插件 / 可选内置工具里检索，命中的 schema 加入本 turn 后续请求；plan 不可见；sub-agent 只检索可选内置工具 | 自动放行（只读元数据） |
 | `mcp__*` | MCP server 暴露的工具 | 默认询问；已注册的只读类工具（`get_*` / `list_*` / `read_*` / `search_*`）自动放行；resource/prompt 只读 |
 | `plugin__*` | 外部插件暴露的工具 | 默认询问（显式 allow / full 例外）；plan/sub-agent 不可见；执行前快照 |
 
@@ -1467,8 +1468,11 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 `max_output_bytes` 截断，进入 provider 上下文时再按 `context.tool_output_tokens` 做 head/tail
 省略，完整输出仍保留在事件日志。一个工具批次里连续的只读工具（`view_image` /
 `web_fetch` / `web_search`）以及风险分析判定为低风险只读且权限已放行的 `exec_command`
-会并发执行（上限 8）。`apply_patch`、非只读命令、审批和交互调用是分段屏障，写后读取在
-写入完成后执行；结果按调用顺序回填。
+会并发执行（上限 16）。`apply_patch`、非只读命令、审批和交互调用是分段屏障，写后读取在
+写入完成后执行；结果按调用顺序回填。子 agent 可以写：同一 workspace 内用 daemon 的写锁
+串行化（覆盖快照、写入和 formatter），acquire / release 通过 `agent.lock` 通知父 session；
+需要人工决定的调用转发到父 session 的审批卡，多个子 agent 的请求排队逐个显示，摘要以
+`sub-agent <name>:` 开头；`request_user_input` 不对子 agent 开放。
 
 #### 工具发现（tool_search）
 
@@ -1476,8 +1480,9 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 会把命中的 schema 加进本 turn 后续请求的工具列表（下一轮 provider 调用即可见）。检索用
 BM25（对 name + description 分词，`mcp__server__tool` 的 `__` 会被拆成词），无命中的查询
 不会暴露任何 schema；`limit` 默认 8、上限 20。这样接入多个 MCP server 时，每轮请求不必为
-全部工具描述付 token。plan 与 sub-agent session 不暴露 `tool_search`，也拿不到延迟工具。
-刷新仍走 MCP/插件自己的 `list_changed` 与 catalog 缓存。
+全部工具描述付 token。plan session 不暴露 `tool_search`，也拿不到延迟工具；sub-agent 可以
+用 `tool_search`，但只检索可选内置工具（web / 图片 / LSP / 子 agent / memory），
+MCP 与插件 schema 仍不可见。刷新仍走 MCP/插件自己的 `list_changed` 与 catalog 缓存。
 
 `exec_command` 使用统一风险分析：shell tokenizer 会拆出每个命令段、输入/输出重定向、
 `sudo`/`env` 等包装器、嵌套 `sh -c` 和命令替换。`git status`、`cat`、`grep`、`ls`、

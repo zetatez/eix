@@ -95,6 +95,7 @@ impl App {
             keybinds: Keybinds::default(),
             esc_at: None,
             ctrl_w_at: None,
+            last_click: None,
             history_index: None,
             history_draft: String::new(),
             history_entries: None,
