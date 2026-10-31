@@ -787,8 +787,8 @@ impl Default for ToolsConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ThemeConfig {
-    /// Built-in palette name (`dark-github`, `light-one`, `dark-tokyo`,
-    /// `dark-monokai`, `dark-nord`, `light-catppuccin`, …). Names are
+    /// Built-in palette name (`dark-github`, `light-one`, `light-eix`,
+    /// `dark-monokai`, `dark-gruvbox`, `light-catppuccin`, …). Names are
     /// `<light|dark>-<scheme>`. Explicit fields
     /// below override individual slots of the preset; without a preset the
     /// terminal palette is used (transparent background).
@@ -840,7 +840,23 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 21] = [
+pub const THEME_PRESETS: [ThemePreset; 19] = [
+    ThemePreset {
+        name: "light-breakers",
+        description: "Sublime Text Breakers",
+        // Sublime's Breakers: warm paper-white canvas, near-black ink, and
+        // muted sea-green/teal accents. Values come from the shipped
+        // Breakers.sublime-color-scheme variables.
+        background: Some("#fcfdfd"),
+        normal: Some("#333333"),
+        comment: Some("#999999"),
+        string: Some("#80b979"),
+        function: Some("#5fb4b4"),
+        error: Some("#ec5f66"),
+        diff_add: Some("#80b979"),
+        diff_delete: Some("#ec5f66"),
+        panel: Some("#ebeeef"),
+    },
     ThemePreset {
         name: "light-catppuccin",
         description: "Catppuccin Latte",
@@ -853,19 +869,6 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
         diff_add: Some("#40a02b"),
         diff_delete: Some("#d20f39"),
         panel: Some("#e6e9ef"),
-    },
-    ThemePreset {
-        name: "dark-catppuccin",
-        description: "Catppuccin Mocha",
-        background: Some("#1e1e2e"),
-        normal: Some("#cdd6f4"),
-        comment: Some("#6c7086"),
-        string: Some("#a6e3a1"),
-        function: Some("#89b4fa"),
-        error: Some("#f38ba8"),
-        diff_add: Some("#a6e3a1"),
-        diff_delete: Some("#f38ba8"),
-        panel: Some("#313244"),
     },
     ThemePreset {
         name: "light-delek",
@@ -922,20 +925,37 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
         panel: Some("#e9e6dc"),
     },
     ThemePreset {
-        name: "light-eink-mono",
-        description: "E-ink Paper (monochrome)",
-        // Strict grayscale: roles differ only in lightness, like a Kindle
-        // page. Best for color-blind use, grayscale panels, or anyone who
-        // wants syntax highlighting to stay out of the way.
-        background: Some("#f4f2ec"),
-        normal: Some("#1c1c1a"),
-        comment: Some("#7a7873"),
-        string: Some("#45443f"),
-        function: Some("#0f0f0e"),
-        error: Some("#2b2a27"),
-        diff_add: Some("#55534d"),
-        diff_delete: Some("#2b2a27"),
-        panel: Some("#e7e5de"),
+        name: "light-eix",
+        description: "eix Journal Light",
+        // The house palette: warm journal paper, near-black ink, and the three
+        // low-saturation accents a typeset paper would use. Body text carries
+        // the most weight so prose and TeX-style math both read as set type
+        // rather than as code; colour only marks structure.
+        background: Some("#fbfaf6"),
+        normal: Some("#1b1a17"),
+        comment: Some("#6d6a61"),
+        string: Some("#7a5a22"),
+        function: Some("#1f4c77"),
+        error: Some("#9c2b2b"),
+        diff_add: Some("#2e6b3c"),
+        diff_delete: Some("#9c2b2b"),
+        panel: Some("#f1eee5"),
+    },
+    ThemePreset {
+        name: "dark-eix",
+        description: "eix Journal Dark",
+        // The same palette inverted onto dark card stock. Hues stay identical
+        // in role (indigo accents, ochre literals, crimson errors) and every
+        // slot keeps at least 4.9:1 contrast against the background.
+        background: Some("#1a1916"),
+        normal: Some("#ede9e1"),
+        comment: Some("#8c887e"),
+        string: Some("#d7a85a"),
+        function: Some("#7fb2d8"),
+        error: Some("#e3695f"),
+        diff_add: Some("#7fbf8a"),
+        diff_delete: Some("#e3695f"),
+        panel: Some("#262420"),
     },
     ThemePreset {
         name: "light-github",
@@ -1003,19 +1023,6 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
         panel: Some("#3e3d32"),
     },
     ThemePreset {
-        name: "dark-nord",
-        description: "Nord",
-        background: Some("#2e3440"),
-        normal: Some("#d8dee9"),
-        comment: Some("#616e88"),
-        string: Some("#a3be8c"),
-        function: Some("#88c0d0"),
-        error: Some("#bf616a"),
-        diff_add: Some("#a3be8c"),
-        diff_delete: Some("#bf616a"),
-        panel: Some("#3b4252"),
-    },
-    ThemePreset {
         name: "light-one",
         description: "Atom One Light",
         background: Some("#fafafa"),
@@ -1040,19 +1047,6 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
         diff_add: Some("#98c379"),
         diff_delete: Some("#e06c75"),
         panel: Some("#21252b"),
-    },
-    ThemePreset {
-        name: "light-peachpuff",
-        description: "Vim Peach Puff",
-        background: Some("#ffdab9"),
-        normal: Some("#000000"),
-        comment: Some("#406090"),
-        string: Some("#c00058"),
-        function: Some("#008b8b"),
-        error: Some("#ff0000"),
-        diff_add: Some("#5f875f"),
-        diff_delete: Some("#af5faf"),
-        panel: Some("#ffaf87"),
     },
     ThemePreset {
         name: "dark-ron",
@@ -1081,17 +1075,20 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
         panel: Some("#f2e9e1"),
     },
     ThemePreset {
-        name: "light-solarized",
-        description: "Solarized Light",
-        background: Some("#fdf6e3"),
-        normal: Some("#657b83"),
-        comment: Some("#93a1a1"),
-        string: Some("#2aa198"),
-        function: Some("#268bd2"),
-        error: Some("#dc322f"),
-        diff_add: Some("#859900"),
-        diff_delete: Some("#dc322f"),
-        panel: Some("#eee8d5"),
+        name: "light-sixteen",
+        description: "Sublime Text Sixteen",
+        // Sublime's Sixteen: a white canvas with grey ink and Chris Kempson's
+        // base16 accents. Values come from the shipped
+        // Sixteen.sublime-color-scheme variables.
+        background: Some("#ffffff"),
+        normal: Some("#545454"),
+        comment: Some("#b8b8b8"),
+        string: Some("#9dbf40"),
+        function: Some("#3c97dd"),
+        error: Some("#d2322d"),
+        diff_add: Some("#9dbf40"),
+        diff_delete: Some("#d2322d"),
+        panel: Some("#ededed"),
     },
     ThemePreset {
         name: "dark-solarized",
@@ -1106,19 +1103,6 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
         diff_delete: Some("#dc322f"),
         panel: Some("#073642"),
     },
-    ThemePreset {
-        name: "dark-tokyo",
-        description: "Tokyo Night",
-        background: Some("#1a1b26"),
-        normal: Some("#c0caf5"),
-        comment: Some("#565f89"),
-        string: Some("#e0af68"),
-        function: Some("#7aa2f7"),
-        error: Some("#f7768e"),
-        diff_add: Some("#9ece6a"),
-        diff_delete: Some("#f7768e"),
-        panel: Some("#24283b"),
-    },
 ];
 
 /// Look up a preset by name, accepting case/`-`/`_` and space variations.
@@ -1126,8 +1110,8 @@ pub const THEME_PRESETS: [ThemePreset; 21] = [
 /// Names are `<light|dark>-<scheme>`: the brightness prefix decides how the
 /// palette is used, the scheme is the family (`dark-github`, `light-github`,
 /// `dark-gruvbox`, …). Variants collapse into their family, so Catppuccin
-/// Mocha is `dark-catppuccin` and Latte is `light-catppuccin`. Older names
-/// such as `github-dark` or `catppuccin-latte` are intentionally gone.
+/// Latte is `light-catppuccin`. Older names such as `github-dark` or
+/// `catppuccin-latte` are intentionally gone.
 pub fn theme_preset(name: &str) -> Option<&'static ThemePreset> {
     let normalized = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
     THEME_PRESETS
@@ -4318,6 +4302,12 @@ persistent_mode = true
             "ron",
             "zellner",
             "desert",
+            "dark-nord",
+            "dark-catppuccin",
+            "light-eink-mono",
+            "dark-tokyo",
+            "light-peachpuff",
+            "light-solarized",
         ] {
             assert!(theme_preset(old).is_none(), "{old} should be gone");
         }

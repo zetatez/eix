@@ -398,11 +398,10 @@ enabled = true
 # extensions = ["md"]
 
 # --- Theme ------------------------------------------------------------------
-# Presets: light-catppuccin, dark-catppuccin, light-delek, dark-desert,
-# dark-dracula, light-eink, light-eink-mono, light-github, dark-github,
-# light-gruvbox, dark-gruvbox, dark-monokai, dark-nord, light-one, dark-one,
-# light-peachpuff, dark-ron, light-rose-pine, light-solarized,
-# dark-solarized, dark-tokyo.
+# Presets: light-breakers, light-catppuccin, light-delek, dark-desert,
+# dark-dracula, light-eink, light-eix, dark-eix, light-github, dark-github,
+# light-gruvbox, dark-gruvbox, dark-monokai, light-one, dark-one,
+# dark-ron, light-rose-pine, light-sixteen, dark-solarized.
 [theme]
 preset = "dark-github"
 # normal = "#c0caf5"

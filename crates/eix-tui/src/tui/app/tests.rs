@@ -4994,7 +4994,7 @@ fn theme_alias_is_not_available() {
 fn theme_background_paints_panes_and_dialogs() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
-    app.theme_config.preset = Some("dark-nord".into());
+    app.theme_config.preset = Some("dark-dracula".into());
     app.theme = Theme::from_config(&app.theme_config);
     let session = Session::new("s1", "theme background", "/home/shiyi/git/eix");
     app.views.push(SessionView::new(session, Vec::new()));
@@ -5003,14 +5003,14 @@ fn theme_background_paints_panes_and_dialogs() {
     let backend = ratatui::backend::TestBackend::new(80, 24);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();
-    let nord_bg = Color::Rgb(46, 52, 64);
-    assert_eq!(terminal.backend().buffer()[(2, 2)].bg, nord_bg);
+    let preset_bg = Color::Rgb(40, 42, 54);
+    assert_eq!(terminal.backend().buffer()[(2, 2)].bg, preset_bg);
     // The status bar's empty middle must use the theme background too, not
     // whatever the terminal painted there previously.
     for x in 30..50 {
         assert_eq!(
             terminal.backend().buffer()[(x, 22)].bg,
-            nord_bg,
+            preset_bg,
             "status bar background at x={x}"
         );
     }
@@ -5080,18 +5080,18 @@ fn theme_preview_waits_for_the_tick_so_a_held_key_reflows_once() {
 fn cancelled_theme_preview_leaves_no_staged_palette() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
-    app.theme_config.preset = Some("dark-nord".into());
+    app.theme_config.preset = Some("dark-dracula".into());
     app.theme = Theme::from_config(&app.theme_config);
     app.open_picker(PickerKind::Themes, &tx);
     app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
 
     app.handle_picker_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(app.theme_preview.is_none());
-    assert_eq!(app.theme.preset, Some("dark-nord"));
+    assert_eq!(app.theme.preset, Some("dark-dracula"));
 
     // A later tick must not resurrect the abandoned preview.
     app.tick(&tx);
-    assert_eq!(app.theme.preset, Some("dark-nord"));
+    assert_eq!(app.theme.preset, Some("dark-dracula"));
 }
 
 #[test]
