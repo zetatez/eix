@@ -24,7 +24,7 @@ Once both are in place, no further configuration is needed.
 Confirm the three prerequisites, then type `/voice`:
 
 ```sh
-eix-asr --list-engines     # fake / whisper / command / sherpa
+eix-asr --list-engines     # whisper / command / sherpa
 sherpa-onnx-offline --help      # or whisper-cli --help
 ls ~/.local/share/eix/models/sense-voice/   # model.int8.onnx tokens.txt
 ```
@@ -115,12 +115,6 @@ curl -fL -o ~/.local/share/eix/models/ggml-base.bin \
 output is close to unusable, so treat it as the fallback for a missing SenseVoice install or for
 English-only work.
 
-### fake (installs nothing)
-
-With `backend = "fake"` or `--engine fake`, no audio is sent and no model is loaded; the final
-text is `[voice] <N> ms`. Use it to verify capture, segmentation, and the RPC path, independent
-of real recognition.
-
 ## Configuration
 
 Configuration lives in `~/.config/eix/config.toml` (overridable with `EIX_CONFIG`). Everything has a
@@ -129,7 +123,7 @@ default; only the keys you are likely to touch are listed.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `[voice] enabled` | `true` | When off, `/voice` reports `voice is disabled in [voice]`. |
-| `[voice] backend` | `"local"` | `local`, `cloud`, or `fake`. |
+| `[voice] backend` | `"local"` | `local` or `cloud`. |
 | `[voice] language` | `""` | Empty means auto-detect; `zh`, `en`, and so on force the engine language. |
 | `[voice.local] engine` | `""` | Empty means automatic: `sherpa` when SenseVoice is installed, otherwise `whisper`. |
 | `[voice.local] command` | unset | Path to `eix-asr`. When unset, eix tries `PATH`, then the `eixd` directory, then `~/.local/bin`. |

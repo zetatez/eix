@@ -952,12 +952,34 @@ impl App {
                     .get("interim")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                let refined = notification
+                    .params
+                    .get("refined")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 // The daemon broadcasts every `asr.final` to every client, so
                 // only an utterance this prompt started may write into it.
                 let utterance_id = notification
                     .params
                     .get("utterance_id")
                     .and_then(Value::as_str);
+                // The rewrite arrives as a second final for an utterance whose
+                // raw text is already at the cursor: swap that text rather
+                // than appending a duplicate paragraph.
+                if refined {
+                    let Some(id) = utterance_id else { return };
+                    let Some(inserted) = self.voice_inserted.remove(id) else {
+                        return;
+                    };
+                    let mut buffer = self.input.text();
+                    if let Some(rest) = buffer.strip_suffix(&inserted) {
+                        buffer.truncate(rest.trim_end().len());
+                        buffer.push_str(text);
+                        self.input.set_text(&buffer);
+                        self.status = "voice: transcript refined".into();
+                    }
+                    return;
+                }
                 let Some(position) = self
                     .voice_utterances
                     .iter()
@@ -976,8 +998,11 @@ impl App {
                 }
                 self.focus = Focus::Input;
                 let spacer = (!self.input.is_empty()).then_some(" ");
-                self.input
-                    .insert_text(&format!("{}{text}", spacer.unwrap_or_default()));
+                let inserted = format!("{}{text}", spacer.unwrap_or_default());
+                self.input.insert_text(&inserted);
+                if let Some(id) = utterance_id {
+                    self.voice_inserted.insert(id.to_string(), inserted);
+                }
                 self.status = if interim {
                     "voice: partial transcript inserted".into()
                 } else {

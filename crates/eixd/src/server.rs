@@ -3985,7 +3985,12 @@ impl Daemon {
                 // a local engine plus a cloud model is the usual combination.
                 let refiner = voice.refine.enabled.then(|| {
                     let route = config.route(voice.refine.model.trim());
-                    crate::asr::Refiner::new(self.provider.load_full(), route, &voice.refine)
+                    crate::asr::Refiner::new(
+                        self.provider.load_full(),
+                        route,
+                        &voice.refine,
+                        &voice.vocabulary,
+                    )
                 });
                 let started = self
                     .asr

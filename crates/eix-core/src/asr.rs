@@ -138,6 +138,11 @@ pub enum AsrEvent {
         degraded: bool,
         #[serde(default)]
         interim: bool,
+        /// A second pass over a final this utterance already delivered. The
+        /// raw transcript stays valid until this arrives; a frontend that
+        /// still holds it replaces the text instead of appending.
+        #[serde(default)]
+        refined: bool,
     },
     /// The daemon dropped audio because the backend fell behind.
     Overrun { seq: u64, dropped_ms: u32 },
@@ -212,15 +217,13 @@ impl std::fmt::Display for AsrError {
 
 impl std::error::Error for AsrError {}
 
-/// Which adapter a session uses. `Fake` exists for tests and for frontend work
-/// without a microphone or a model.
+/// Which adapter a session uses.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackendKind {
     #[default]
     Local,
     Cloud,
-    Fake,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,7 +261,7 @@ impl CloudProvider {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalAsrConfig {
-    /// `whisper` | `sherpa` | `fake`, or empty to pick automatically: sherpa
+    /// `whisper` | `sherpa`, or empty to pick automatically: sherpa
     /// (SenseVoice) when a model is installed, whisper otherwise. Only selects
     /// default arguments; the helper binary is what understands them.
     pub engine: String,
@@ -271,6 +274,8 @@ pub struct LocalAsrConfig {
     /// A `ggml-*.bin` (whisper) or `model.int8.onnx` (sherpa). Empty picks the
     /// most accurate installed model, preferring SenseVoice over whisper.
     pub model_dir: Option<std::path::PathBuf>,
+    /// Decoder threads. Zero keeps the helper's own default.
+    pub threads: u32,
 }
 
 impl Default for LocalAsrConfig {
@@ -280,6 +285,7 @@ impl Default for LocalAsrConfig {
             command: None,
             args: Vec::new(),
             model_dir: None,
+            threads: 0,
         }
     }
 }
@@ -339,6 +345,9 @@ pub struct VoiceConfig {
     pub backend: BackendKind,
     /// Empty means "let the engine detect it".
     pub language: String,
+    /// Names to spell exactly: project names, identifiers, API names. Passed to
+    /// the helper as decoder bias and to the rewrite as a do-not-correct list.
+    pub vocabulary: Vec<String>,
     pub local: LocalAsrConfig,
     pub cloud: CloudAsrConfig,
     pub refine: RefineConfig,
@@ -437,6 +446,7 @@ impl Default for VoiceConfig {
             enabled: true,
             backend: BackendKind::Local,
             language: String::new(),
+            vocabulary: Vec::new(),
             local: LocalAsrConfig::default(),
             cloud: CloudAsrConfig::default(),
             refine: RefineConfig::default(),
@@ -509,6 +519,7 @@ mod tests {
             speaker: Some(1),
             degraded: false,
             interim: false,
+            refined: false,
         };
         let value = serde_json::to_value(&event).expect("serialize");
         assert_eq!(value["type"], "final");

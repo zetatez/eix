@@ -65,6 +65,7 @@ impl App {
             status: "connecting…".into(),
             voice: None,
             voice_utterances: Vec::new(),
+            voice_inserted: Default::default(),
             voice_hold: false,
             error: None,
             config_problem: None,

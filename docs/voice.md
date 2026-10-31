@@ -14,7 +14,7 @@ choice should not change the client.
 ```toml
 [voice]
 enabled = true
-backend = "local"  # or "cloud", or "fake" for a key-free smoke test
+backend = "local"  # or "cloud"
 ```
 
 For the cloud backend, keep the key out of the config file:
@@ -100,11 +100,6 @@ are understood:
 - OpenAI-compatible: a top-level `text`.
 
 There are no partials; the capability flags returned by `asr.start` say so.
-
-### `fake`
-
-No device, model or network. The final text is `[voice] <N> ms`, enough to
-exercise a client end to end.
 
 ## Rewriting the transcript
 

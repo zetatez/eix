@@ -113,6 +113,7 @@ impl App {
                 self.voice = None;
                 self.voice_hold = false;
                 self.voice_utterances.clear();
+                self.voice_inserted.clear();
                 self.error = Some(message);
                 self.status = "voice failed".into();
             }

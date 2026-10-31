@@ -2264,6 +2264,10 @@ pub struct App {
     /// the microphone. Matching on the id also keeps another client's
     /// dictation out, because the daemon broadcasts `asr.final` to everyone.
     voice_utterances: Vec<String>,
+    /// Raw transcript already inserted for an utterance, keyed by id. The
+    /// daemon sends the cleaned rewrite afterwards as a second `asr.final`
+    /// marked `refined`, and that one replaces this text instead of appending.
+    voice_inserted: std::collections::HashMap<String, String>,
     /// The hold-to-dictate key is down. Cleared by the release, so a terminal
     /// that never reports one cannot leave capture running.
     voice_hold: bool,

@@ -508,8 +508,9 @@ MEMORY_FILE_PATH = "{env:HOME}/.config/eix/memory.json"
 # session never opens a microphone. See docs/voice.md.
 [voice]
 enabled = true            # default: true. Nothing runs until `/voice`
-backend = "local"         # default: "local". local | cloud | fake
+backend = "local"         # default: "local". local | cloud
 language = ""             # default: "". Empty auto-detects; e.g. "zh" for Mandarin
+vocabulary = []           # default: []. Names to spell exactly; biases the engine
 
 # Capture runs in the client: raw PCM16 mono 16 kHz on the recorder's stdout.
 [voice.capture]
@@ -522,6 +523,7 @@ max_utterance_ms = 60000  # default: 60000. Hard cap on one utterance
 
 [voice.local]
 engine = ""               # default: "". Empty picks from the installed models
+threads = 0               # default: 0. Decoder threads; 0 keeps the engine default
 # command, model_dir, args are unset by default: eix finds the helper, picks
 # the model and derives the arguments. See docs/voice-setup.md.
 

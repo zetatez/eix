@@ -5,9 +5,8 @@
 //! slow engine never blocks the RPC loop, and results are published on the
 //! existing event bus as `asr.partial`, `asr.final` and `asr.error`.
 //!
-//! Three engines share the pipeline:
+//! Two engines share the pipeline:
 //!
-//! - `fake`: deterministic output for tests and frontend work.
 //! - `local`: an external helper process (`[voice.local] command`) speaking
 //!   newline-delimited JSON. Keeping ONNX/whisper out of this binary is what
 //!   lets the default build stay free of C++ toolchains.
@@ -43,7 +42,13 @@ pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 const MAX_UTTERANCE_BYTES: usize = SAMPLE_RATE as usize * 2 * MAX_UTTERANCE_SECS as usize;
 
 const CLOUD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Decode time allowed once the client has said the utterance is over. Model
+/// load dominates on short speech, so this is generous; it starts at `Finish`,
+/// not at `Start`, so a long dictation is never cut off by it.
 const LOCAL_FINAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Slack above the utterance cap, for a helper that stops answering while the
+/// speaker is still talking. Only a wedged process can reach it.
+const LOCAL_STREAM_SLACK: u64 = 30;
 
 #[derive(Debug, Clone)]
 pub struct StartInfo {
@@ -88,6 +93,7 @@ pub struct Refiner {
     route: ModelRoute,
     timeout: Duration,
     prompt: String,
+    vocabulary: Vec<String>,
 }
 
 impl Refiner {
@@ -95,17 +101,19 @@ impl Refiner {
         provider: Arc<Provider>,
         route: ModelRoute,
         config: &eix_core::asr::RefineConfig,
+        vocabulary: &[String],
     ) -> Self {
         Self {
             provider,
             route,
             timeout: Duration::from_millis(u64::from(config.timeout_ms.clamp(500, 60_000))),
             prompt: config.prompt.clone(),
+            vocabulary: vocabulary.to_vec(),
         }
     }
 
     async fn rewrite(&self, text: &str) -> Rewrite {
-        let messages = refine_messages(text, &self.prompt);
+        let messages = refine_messages(text, &self.prompt, &self.vocabulary);
         let cancel = AtomicBool::new(false);
         let completion = tokio::time::timeout(
             self.timeout,
@@ -131,7 +139,7 @@ enum Rewrite {
     Failed,
 }
 
-fn refine_messages(raw: &str, extra: &str) -> Vec<ChatMessage> {
+fn refine_messages(raw: &str, extra: &str, vocabulary: &[String]) -> Vec<ChatMessage> {
     let mut system = String::from(
         "You edit raw speech-to-text into what the speaker meant to type into a coding agent's input box.\n\
 Return only the edited transcript: no explanation, no quotes, no code fences.\n\
@@ -163,6 +171,21 @@ Meaning is fixed:\n\
     if !extra.trim().is_empty() {
         system.push_str("\n\nAdditional instructions:\n");
         system.push_str(extra.trim());
+    }
+    // A model that "corrects" an identifier into a dictionary word is the one
+    // failure mode the rules above cannot prevent, so name the exceptions.
+    let vocabulary: Vec<&str> = vocabulary
+        .iter()
+        .map(|word| word.trim())
+        .filter(|word| !word.is_empty())
+        .collect();
+    if !vocabulary.is_empty() {
+        system.push_str("\n\nSpell these exactly as written; they are names, not typos:\n");
+        for word in vocabulary {
+            system.push_str("- ");
+            system.push_str(word);
+            system.push('\n');
+        }
     }
     vec![ChatMessage::system(system), ChatMessage::user(raw)]
 }
@@ -198,20 +221,36 @@ fn clean_refined(raw: &str, output: &str) -> Rewrite {
     Rewrite::Edited(text.to_string())
 }
 
-/// Clean the finished transcript, returning the text to publish and whether the
-/// rewrite failed. A failure keeps the raw text and is reported as `degraded`,
-/// so a client can tell "heard correctly" from "heard correctly, not edited".
-async fn finalize(refiner: Option<&Refiner>, text: String) -> (String, bool) {
-    let Some(refiner) = refiner else {
-        return (text, false);
+/// Publish a transcript at once, then publish the rewrite as a second final.
+///
+/// The raw text used to wait for the chat model, which made a finished
+/// utterance sit silent for as long as the model took (up to `timeout_ms`).
+/// Now the engine's own output is inserted immediately and the cleaned text
+/// follows as `refined: true`, which tells the client to replace what it
+/// inserted rather than append to it.
+async fn publish(
+    emitter: &Emitter,
+    seq: u64,
+    text: String,
+    words: Vec<Word>,
+    degraded: bool,
+    refiner: Option<&Refiner>,
+) {
+    emitter.final_(seq, text.clone(), words, false, degraded, false);
+    let Some(refiner) = refiner.filter(|_| !text.trim().is_empty()) else {
+        return;
     };
-    if text.trim().is_empty() {
-        return (text, false);
-    }
     match refiner.rewrite(&text).await {
-        Rewrite::Edited(edited) => (edited, false),
-        Rewrite::Unchanged => (text, false),
-        Rewrite::Failed => (text, true),
+        Rewrite::Edited(edited) => {
+            emitter.final_(seq + 1, edited, Vec::new(), false, false, true);
+        }
+        Rewrite::Unchanged => {}
+        Rewrite::Failed => {
+            // Nothing changes on screen, but the flag still says the second
+            // pass failed, which the single-final version expressed as
+            // `degraded`.
+            emitter.final_(seq + 1, text, Vec::new(), false, true, true);
+        }
     }
 }
 
@@ -243,7 +282,6 @@ impl Manager {
             session_id: session_id.clone(),
         };
         let engine = match config.backend {
-            BackendKind::Fake => Engine::Fake,
             BackendKind::Cloud => Engine::Cloud(CloudConfig::from_voice(config, api_key)?),
             BackendKind::Local => Engine::Local(LocalConfig::from_voice(config)?),
         };
@@ -385,13 +423,6 @@ impl Manager {
 
 fn caps_for(backend: BackendKind) -> Caps {
     match backend {
-        BackendKind::Fake => Caps {
-            partials: false,
-            stable_prefix: false,
-            punctuation: false,
-            diarization: Support::No,
-            ..Caps::default()
-        },
         BackendKind::Local => Caps {
             partials: true,
             stable_prefix: true,
@@ -405,7 +436,10 @@ fn caps_for(backend: BackendKind) -> Caps {
             stable_prefix: false,
             word_timestamps: true,
             punctuation: true,
-            diarization: Support::FinalOnly,
+            // `Word` has no speaker field and `Final::speaker` is always
+            // `None`, so claiming diarization here would be a promise the
+            // pipeline cannot keep.
+            diarization: Support::No,
             max_stream_secs: None,
         },
     }
@@ -434,7 +468,15 @@ impl Emitter {
         );
     }
 
-    fn final_(&self, seq: u64, text: String, words: Vec<Word>, interim: bool, degraded: bool) {
+    fn final_(
+        &self,
+        seq: u64,
+        text: String,
+        words: Vec<Word>,
+        interim: bool,
+        degraded: bool,
+        refined: bool,
+    ) {
         self.send(
             "asr.final",
             serde_json::to_value(AsrEvent::Final {
@@ -444,6 +486,7 @@ impl Emitter {
                 speaker: None,
                 degraded,
                 interim,
+                refined,
             })
             .unwrap_or(Value::Null),
         );
@@ -476,7 +519,6 @@ fn bytes_to_ms(bytes: usize) -> u32 {
 }
 
 enum Engine {
-    Fake,
     Local(LocalConfig),
     Cloud(CloudConfig),
 }
@@ -528,6 +570,24 @@ impl LocalConfig {
         if !config.language.trim().is_empty() {
             args.push("--language".into());
             args.push(config.language.trim().to_string());
+        }
+        if config.local.threads > 0 {
+            args.push("--threads".into());
+            args.push(config.local.threads.to_string());
+        }
+        // Decoder bias is the only way a batch model learns a name it never saw
+        // in training. `args` wins when the user already passed one.
+        if !args.iter().any(|arg| arg == "--hotwords") {
+            let hotwords: Vec<&str> = config
+                .vocabulary
+                .iter()
+                .map(|word| word.trim())
+                .filter(|word| !word.is_empty())
+                .collect();
+            if !hotwords.is_empty() {
+                args.push("--hotwords".into());
+                args.push(hotwords.join(","));
+            }
         }
         Ok(Self { command, args })
     }
@@ -663,11 +723,11 @@ impl CloudConfig {
         url.push_str(&query);
         if !config.cloud.model.trim().is_empty() {
             url.push_str("&model=");
-            url.push_str(config.cloud.model.trim());
+            url.push_str(&url_encode(config.cloud.model.trim()));
         }
         if !config.language.trim().is_empty() {
             url.push_str("&language=");
-            url.push_str(config.language.trim());
+            url.push_str(&url_encode(config.language.trim()));
         }
         Ok(Self {
             url,
@@ -688,7 +748,6 @@ async fn drive(
     refiner: Option<Refiner>,
 ) {
     match engine {
-        Engine::Fake => run_fake(rx, emitter, drops, refiner).await,
         Engine::Local(config) => run_local(config, rx, emitter, caps, drops, refiner).await,
         Engine::Cloud(config) => run_cloud(config, rx, emitter, client, drops, refiner).await,
     }
@@ -699,39 +758,11 @@ fn take_dropped(drops: &AtomicU64) -> usize {
     drops.swap(0, Ordering::Relaxed) as usize
 }
 
-async fn run_fake(
-    mut rx: mpsc::Receiver<Cmd>,
-    emitter: Emitter,
-    drops: Arc<AtomicU64>,
-    refiner: Option<Refiner>,
-) {
-    let mut seq = 0;
-    let mut total = 0usize;
-    while let Some(command) = rx.recv().await {
-        match command {
-            Cmd::Audio(pcm) => {
-                total += pcm.len();
-                let dropped = take_dropped(&drops);
-                if dropped > 0 {
-                    seq += 1;
-                    emitter.overrun(seq, dropped);
-                }
-            }
-            Cmd::Finish => {
-                seq += 1;
-                let ms = bytes_to_ms(total);
-                let (text, downgraded) =
-                    finalize(refiner.as_ref(), format!("[voice] {ms} ms")).await;
-                emitter.final_(seq, text, Vec::new(), false, downgraded);
-                return;
-            }
-            Cmd::Cancel => {
-                seq += 1;
-                emitter.final_(seq, String::new(), Vec::new(), true, false);
-                return;
-            }
-        }
-    }
+/// What the helper reader is waiting on: its next protocol line, or the writer
+/// reporting that the client stopped the utterance.
+enum Next {
+    Line(std::io::Result<Option<String>>),
+    InputClosed(Option<bool>),
 }
 
 /// Helper protocol: the child reads raw PCM16 LE mono 16 kHz on stdin and
@@ -786,9 +817,12 @@ async fn run_local(
         return;
     };
     // Speech is written from a separate task so a helper that is slow to
-    // consume stdin cannot starve the reader that publishes partials.
-    let (done_tx, mut done_rx) = mpsc::channel::<()>(1);
+    // consume stdin cannot starve the reader that publishes partials. The
+    // writer reports why it stopped: `true` means the client cancelled, which
+    // still owes the UI an interim final.
+    let (done_tx, mut done_rx) = mpsc::channel::<bool>(1);
     let writer = tokio::spawn(async move {
+        let mut cancelled = false;
         while let Some(command) = rx.recv().await {
             match command {
                 Cmd::Audio(pcm) => {
@@ -797,31 +831,60 @@ async fn run_local(
                     }
                 }
                 Cmd::Finish => break,
-                Cmd::Cancel => break,
+                Cmd::Cancel => {
+                    cancelled = true;
+                    break;
+                }
             }
         }
         let _ = stdin.shutdown().await;
         drop(stdin);
-        let _ = done_tx.send(()).await;
+        let _ = done_tx.send(cancelled).await;
     });
 
     let mut lines = BufReader::new(stdout).lines();
     let mut seq = 0;
-    let final_deadline = tokio::time::Instant::now() + LOCAL_FINAL_TIMEOUT;
+    // A helper that never answers while the speaker is talking can only be
+    // wedged, so the live phase gets the utterance cap plus slack. The decode
+    // deadline starts when the client says the utterance is over, not at
+    // `Start`: a batch engine prints nothing until then, and starting the clock
+    // early cut every dictation longer than 30 seconds off mid-sentence.
+    let live_deadline =
+        tokio::time::Instant::now() + Duration::from_secs(u64::from(MAX_UTTERANCE_SECS));
+    let live_deadline = live_deadline + Duration::from_secs(LOCAL_STREAM_SLACK);
+    let mut decode_deadline: Option<tokio::time::Instant> = None;
+    let mut input_closed = false;
+    let mut cancelled = false;
     let mut finished = false;
     loop {
-        let timeout = final_deadline.saturating_duration_since(tokio::time::Instant::now());
-        let line = match tokio::time::timeout(timeout, lines.next_line()).await {
-            Ok(Ok(Some(line))) => line,
-            Ok(Ok(None)) => break,
-            Ok(Err(_)) => break,
+        let deadline = decode_deadline.unwrap_or(live_deadline);
+        let next = tokio::time::timeout_at(deadline, async {
+            tokio::select! {
+                line = lines.next_line() => Next::Line(line),
+                reason = done_rx.recv(), if !input_closed => Next::InputClosed(reason),
+            }
+        })
+        .await;
+        let line = match next {
+            // `finish` is in: the helper has until `LOCAL_FINAL_TIMEOUT` to
+            // decode, which is what the old deadline measured from `start`.
             Err(_) => {
-                emitter.error(
-                    seq + 1,
-                    AsrError::new(AsrErrorKind::Transport, "local helper timed out"),
-                );
+                let message = if decode_deadline.is_some() {
+                    "local helper timed out while decoding"
+                } else {
+                    "local helper stopped answering"
+                };
+                emitter.error(seq + 1, AsrError::new(AsrErrorKind::Transport, message));
                 break;
             }
+            Ok(Next::InputClosed(reason)) => {
+                input_closed = true;
+                cancelled = reason.unwrap_or(false);
+                decode_deadline = Some(tokio::time::Instant::now() + LOCAL_FINAL_TIMEOUT);
+                continue;
+            }
+            Ok(Next::Line(Ok(Some(line)))) => line,
+            Ok(Next::Line(Ok(None))) | Ok(Next::Line(Err(_))) => break,
         };
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -853,8 +916,7 @@ async fn run_local(
                 let words = serde_json::from_value(value["words"].clone()).unwrap_or_default();
                 let degraded = value["degraded"].as_bool().unwrap_or(false);
                 seq += 1;
-                let (text, downgraded) = finalize(refiner.as_ref(), text).await;
-                emitter.final_(seq, text, words, false, degraded || downgraded);
+                publish(&emitter, seq, text, words, degraded, refiner.as_ref()).await;
                 finished = true;
                 break;
             }
@@ -871,6 +933,12 @@ async fn run_local(
             }
             _ => {}
         }
+    }
+    // Cancelled before the helper produced anything: the UI still wants an
+    // interim final so it stops waiting for a transcript that will not come.
+    if cancelled && !finished {
+        seq += 1;
+        emitter.final_(seq, String::new(), Vec::new(), true, false, false);
     }
     if finished {
         let _ = child.wait().await;
@@ -903,7 +971,7 @@ async fn run_cloud(
             }
             Cmd::Cancel => {
                 seq += 1;
-                emitter.final_(seq, String::new(), Vec::new(), true, false);
+                emitter.final_(seq, String::new(), Vec::new(), true, false, false);
                 return;
             }
             Cmd::Finish => break,
@@ -911,10 +979,7 @@ async fn run_cloud(
     }
     seq += 1;
     match transcribe(&client, &config, audio).await {
-        Ok((text, words)) => {
-            let (text, downgraded) = finalize(refiner.as_ref(), text).await;
-            emitter.final_(seq, text, words, false, downgraded)
-        }
+        Ok((text, words)) => publish(&emitter, seq, text, words, false, refiner.as_ref()).await,
         Err(err) => emitter.error(seq, err),
     }
 }
@@ -924,17 +989,33 @@ async fn transcribe(
     config: &CloudConfig,
     audio: Vec<u8>,
 ) -> Result<(String, Vec<Word>), AsrError> {
-    let request = client
-        .post(&config.url)
-        .header("Authorization", config.authorization())
-        .header("Content-Type", "application/octet-stream")
-        .body(audio);
-    let response = request.send().await.map_err(|err| {
-        AsrError::new(
-            AsrErrorKind::Transport,
-            format!("transcription request failed: {err}"),
-        )
-    })?;
+    // One retry covers a dropped keep-alive connection or a DNS hiccup; a
+    // provider rejection is not retried, since the same request would fail
+    // again and the user is waiting.
+    let mut attempt = 0;
+    let response = loop {
+        attempt += 1;
+        let request = client
+            .post(&config.url)
+            .header("Authorization", config.authorization())
+            .header("Content-Type", "application/octet-stream")
+            .body(audio.clone());
+        match request.send().await {
+            Ok(response) => break response,
+            // Transport failures are worth one more try; the reason is only
+            // reported if every attempt fails, which keeps the log honest.
+            Err(_) if attempt < 3 => {
+                tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
+                continue;
+            }
+            Err(err) => {
+                return Err(AsrError::new(
+                    AsrErrorKind::Transport,
+                    format!("transcription request failed: {err}"),
+                ))
+            }
+        }
+    };
     let status = response.status();
     let body: Value = response.json().await.map_err(|err| {
         AsrError::new(
@@ -958,6 +1039,22 @@ async fn transcribe(
             format!("unexpected transcript payload: {}", truncate(&body, 200)),
         )
     })
+}
+
+/// Accept both the Deepgram (`results.channels[0].alternatives[0]`) and the
+/// Percent-encode a query value. A model or language with `&`, `+` or a space
+/// would otherwise split the query and silently drop the rest of it.
+fn url_encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(char::from(byte))
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// Accept both the Deepgram (`results.channels[0].alternatives[0]`) and the
@@ -998,7 +1095,13 @@ fn truncate(value: &Value, max: usize) -> String {
     if rendered.len() <= max {
         rendered
     } else {
-        format!("{}…", &rendered[..max])
+        // A byte index can land inside a multi-byte character, and slicing
+        // there panics. Step back to the nearest boundary instead.
+        let end = (0..=max)
+            .rev()
+            .find(|index| rendered.is_char_boundary(*index))
+            .unwrap_or(0);
+        format!("{}…", &rendered[..end])
     }
 }
 
@@ -1014,16 +1117,30 @@ mod tests {
         }
     }
 
+    /// A stand-in helper: `sh` reads the PCM it is given and prints whatever
+    /// `body` says on stdout, which is the whole protocol contract the daemon
+    /// depends on. No binary, model, or temporary file is involved.
+    fn stub_config(body: &str) -> VoiceConfig {
+        let mut config = config(BackendKind::Local);
+        config.local.command = Some(std::path::PathBuf::from("/bin/sh"));
+        config.local.args = vec!["-c".to_string(), body.to_string()];
+        config
+    }
+
     #[tokio::test]
-    async fn fake_backend_reports_duration_and_final() {
+    async fn a_local_final_is_published_with_its_session() {
         let (bus, mut events) = broadcast::channel(16);
         let manager = Manager::new(bus);
         let start = manager
-            .start(&config(BackendKind::Fake), Some("s1".into()), None, None)
+            .start(
+                &stub_config("cat >/dev/null; echo '{\"type\":\"final\",\"text\":\"hello\"}'"),
+                Some("s1".into()),
+                None,
+                None,
+            )
             .await
             .expect("start");
         assert_eq!(start.format, PcmFormat::CANONICAL);
-        assert!(!start.caps.partials);
         // 3200 bytes = 1600 samples = 100 ms.
         manager
             .push(&start.utterance_id, vec![0; 3200])
@@ -1037,8 +1154,10 @@ mod tests {
             }
         };
         assert_eq!(notification.params["session_id"], "s1");
-        assert_eq!(notification.params["text"], "[voice] 100 ms");
+        assert_eq!(notification.params["text"], "hello");
         assert_eq!(notification.params["type"], "final");
+        // No refiner is configured, so the raw text is the only final.
+        assert_eq!(notification.params["refined"], false);
     }
 
     #[tokio::test]
@@ -1046,7 +1165,7 @@ mod tests {
         let (bus, _events) = broadcast::channel(16);
         let manager = Manager::new(bus);
         let start = manager
-            .start(&config(BackendKind::Fake), None, None, None)
+            .start(&stub_config("cat >/dev/null"), None, None, None)
             .await
             .expect("start");
         let err = manager
@@ -1054,6 +1173,7 @@ mod tests {
             .await
             .expect_err("reject odd length");
         assert_eq!(err.kind, AsrErrorKind::Format);
+        manager.cancel(&start.utterance_id).await.expect("cancel");
     }
 
     #[tokio::test]
@@ -1061,7 +1181,9 @@ mod tests {
         let (bus, mut events) = broadcast::channel(16);
         let manager = Manager::new(bus);
         let start = manager
-            .start(&config(BackendKind::Fake), None, None, None)
+            // A helper that answers nothing: the cancel path alone has to
+            // close the utterance, or the client would wait forever.
+            .start(&stub_config("cat >/dev/null"), None, None, None)
             .await
             .expect("start");
         manager.cancel(&start.utterance_id).await.expect("cancel");
@@ -1072,6 +1194,7 @@ mod tests {
             }
         };
         assert_eq!(notification.params["interim"], true);
+        assert_eq!(notification.params["text"], "");
     }
 
     #[tokio::test]
@@ -1105,9 +1228,10 @@ mod tests {
 
     #[test]
     fn every_backend_negotiates_caps() {
-        assert!(!caps_for(BackendKind::Fake).partials);
         assert!(caps_for(BackendKind::Local).stable_prefix);
         assert!(caps_for(BackendKind::Cloud).word_timestamps);
+        // Nothing fills `Final::speaker`, so cloud must not claim diarization.
+        assert_eq!(caps_for(BackendKind::Cloud).diarization, Support::No);
     }
 
     #[test]
@@ -1157,14 +1281,32 @@ mod tests {
 
     #[test]
     fn refine_prompt_keeps_extra_instructions() {
-        let messages = refine_messages("hello wrold", "Prefer British spelling.");
+        let messages = refine_messages("hello wrold", "Prefer British spelling.", &[]);
         assert_eq!(messages.len(), 2);
         assert!(messages[0].content.contains("Prefer British spelling."));
         assert!(messages[0].content.contains("speech-to-text"));
         assert_eq!(messages[1].content, "hello wrold");
 
         // Empty extras do not leave an empty heading behind.
-        let messages = refine_messages("hi", "  ");
+        let messages = refine_messages("hi", "  ", &[]);
         assert!(!messages[0].content.contains("Additional instructions"));
+    }
+
+    #[test]
+    fn vocabulary_is_named_in_the_rewrite_prompt() {
+        let vocabulary = [
+            "eixd".to_string(),
+            "  ".to_string(),
+            "SenseVoice".to_string(),
+        ];
+        let messages = refine_messages("run eix dee", "", &vocabulary);
+        let system = &messages[0].content;
+        assert!(system.contains("- eixd"));
+        assert!(system.contains("- SenseVoice"));
+        // Blank entries would render as an empty bullet.
+        assert!(!system.contains("- \n"));
+
+        let messages = refine_messages("hi", "", &[]);
+        assert!(!messages[0].content.contains("Spell these exactly"));
     }
 }

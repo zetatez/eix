@@ -9,6 +9,7 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTOCOL: &str = "eix-asr/1";
@@ -23,20 +24,28 @@ Usage:
   eix-asr --wav FILE [OPTIONS]   read a WAV file instead of stdin
 
 Options:
-  --engine NAME    fake | whisper | command | sherpa   [default: fake]
+  --engine NAME    whisper | sherpa | command         [default: whisper]
   --protocol ID    must be eix-asr/1
   --rate HZ        input sample rate                   [default: 16000]
   --language CODE  language hint passed to the engine
   --model PATH     model file or directory
   --command CMD    binary (whisper) or shell template (command, sherpa)
+  --threads N      decoder threads; 0 keeps the engine default
+  --hotwords LIST  comma-separated names the recogniser should prefer
   --partial-ms MS  how often partials are reported     [default: 300]
   --format FMT     ndjson | text                       [default: ndjson]
   --keep-audio     keep the temporary WAV
   --list-engines   print the known engines
   -h, --help       print this help
 
-Shell templates get {wav}, {model}, {language} and {rate} substituted. Without
-{wav} the file is appended as the last argument.
+Shell templates get {wav}, {model}, {language}, {rate}, {threads} and {hotwords}
+substituted. Without {wav} the file is appended as the last argument.
+
+whisper and sherpa are batch engines: they only produce text once the audio
+ends. To give the client something to show while the speaker talks, the helper
+re-runs them over the audio so far, one child process at a time. A shell
+template is the user's own command, so its cost is unknown and it is never run
+speculatively.
 ";
 
 fn main() {
@@ -49,7 +58,7 @@ fn main() {
         return;
     }
     if args.list_engines {
-        println!("fake\nwhisper\ncommand\nsherpa");
+        println!("whisper\nsherpa\ncommand");
         return;
     }
     let mut out = Out {
@@ -78,12 +87,12 @@ fn fail(kind: &'static str, message: &str) -> ! {
 
 fn run(args: &Args, out: &mut Out) -> Result<(), Failure> {
     let engine = Engine::resolve(args)?;
-    let mut previous = String::new();
+    let preview = Previewer::spawn(engine.clone(), args.clone(), out.text_only);
     let mut audio = Vec::new();
     match &args.wav {
         Some(path) => {
             let pcm = read_wav(path, args.rate)?;
-            feed(&engine, args, out, &mut previous, &mut audio, &pcm)?;
+            feed(args, &preview, &mut audio, &pcm)?;
         }
         None => {
             let mut stdin = io::stdin().lock();
@@ -95,29 +104,23 @@ fn run(args: &Args, out: &mut Out) -> Result<(), Failure> {
                 if read == 0 {
                     break;
                 }
-                feed(
-                    &engine,
-                    args,
-                    out,
-                    &mut previous,
-                    &mut audio,
-                    &chunk[..read],
-                )?;
+                feed(args, &preview, &mut audio, &chunk[..read])?;
             }
         }
     }
+    // Closes the preview channel first, so a speculative run that finishes
+    // during the real decode cannot print a partial after the final.
+    preview.finish();
     let text = engine.transcribe(args, &audio)?;
     out.final_(&text, engine.name());
     Ok(())
 }
 
-/// Consume one chunk: accumulate it, and let streaming engines report in
-/// between chunks so the client has something to show while the speaker talks.
+/// Accumulate one chunk, asking the previewer for an interim hypothesis once
+/// every `--partial-ms` of new audio.
 fn feed(
-    engine: &Engine,
     args: &Args,
-    out: &mut Out,
-    previous: &mut String,
+    preview: &Previewer,
     audio: &mut Vec<u8>,
     chunk: &[u8],
 ) -> Result<(), Failure> {
@@ -128,21 +131,91 @@ fn feed(
             "utterance is longer than five minutes",
         ));
     }
-    if !engine.streams() {
+    // A file is transcribed immediately after it is read, so a preview would
+    // only duplicate that decode.
+    if args.wav.is_some() || !preview.wanted() {
         return Ok(());
     }
     let step = (args.rate as usize / 1000).max(1) * 2 * args.partial_ms.max(50) as usize;
     if audio.len() / step <= (audio.len() - chunk.len()) / step {
         return Ok(());
     }
-    let text = engine.preview(args, audio);
-    if text.is_empty() || text == *previous {
-        return Ok(());
-    }
-    let stable = common_prefix(previous, &text);
-    out.partial(&text, stable);
-    *previous = text;
+    preview.request(audio);
     Ok(())
+}
+
+/// Speculative decodes run on their own thread so reading stdin never stalls
+/// behind a model. A request is dropped when the previous one is still
+/// running: falling behind is expected, and the newest audio is the one worth
+/// decoding.
+struct Previewer {
+    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wanted: bool,
+}
+
+impl Previewer {
+    fn spawn(engine: Engine, args: Args, text_only: bool) -> Self {
+        let wanted = engine.streams() && !text_only;
+        if !wanted {
+            return Self {
+                tx: None,
+                done: Default::default(),
+                wanted,
+            };
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = done.clone();
+        let thread = std::thread::Builder::new()
+            .name("eix-asr-preview".into())
+            .spawn(move || {
+                let mut out = Out { text_only };
+                let mut previous = String::new();
+                while let Ok(mut audio) = rx.recv() {
+                    // Only the freshest audio matters: skip everything queued
+                    // behind it, which is what makes a slow model keep up.
+                    while let Ok(newer) = rx.try_recv() {
+                        audio = newer;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let text = engine.preview(&args, &audio);
+                    if text.is_empty() || text == previous {
+                        continue;
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let stable = common_prefix(&previous, &text);
+                    out.partial(&text, stable);
+                    previous = text;
+                }
+            });
+        Self {
+            // A thread that cannot start only costs partials, never the final.
+            tx: thread.ok().map(|_| tx),
+            done,
+            wanted: true,
+        }
+    }
+
+    fn wanted(&self) -> bool {
+        self.wanted
+    }
+
+    fn request(&self, audio: &[u8]) {
+        if let Some(tx) = &self.tx {
+            // Full channel means a decode is in flight; skipping this snapshot
+            // is cheaper than queueing work that is already stale.
+            let _ = tx.try_send(audio.to_vec());
+        }
+    }
+
+    fn finish(&self) {
+        self.done.store(true, Ordering::Relaxed);
+    }
 }
 
 fn common_prefix(earlier: &str, later: &str) -> usize {
@@ -158,7 +231,6 @@ fn common_prefix(earlier: &str, later: &str) -> usize {
 
 #[derive(Clone)]
 enum Engine {
-    Fake,
     Whisper {
         command: PathBuf,
         model: Option<PathBuf>,
@@ -179,7 +251,6 @@ enum Engine {
 impl Engine {
     fn resolve(args: &Args) -> Result<Self, Failure> {
         match args.engine.as_str() {
-            "fake" => Ok(Self::Fake),
             "whisper" => Ok(Self::Whisper {
                 command: args
                     .command
@@ -212,31 +283,30 @@ impl Engine {
             }
             other => Err(Failure::new(
                 "unavailable",
-                format!("unknown engine {other:?}; try fake, whisper, sherpa or command"),
+                format!("unknown engine {other:?}; try whisper, sherpa or command"),
             )),
         }
     }
 
     fn name(&self) -> &'static str {
         match self {
-            Self::Fake => "fake",
             Self::Whisper { .. } => "whisper",
             Self::Sherpa { .. } => "sherpa",
             Self::Shell { .. } => "command",
         }
     }
 
-    /// Only the fake engine can speak before the utterance ends. Batch engines
-    /// need the whole file before they produce their first token.
+    /// Batch engines need the whole file before they produce their first token,
+    /// so the only way to preview is to re-run them over the audio so far.
     fn streams(&self) -> bool {
-        matches!(self, Self::Fake)
+        // A shell template is the user's own command: its cost is unknown, so
+        // it is never run speculatively.
+        !matches!(self, Self::Shell { .. })
     }
 
     fn preview(&self, args: &Args, audio: &[u8]) -> String {
-        match self {
-            Self::Fake => fake_text(args.rate, audio.len()),
-            _ => String::new(),
-        }
+        // A failed preview is not a failed utterance: the finish still runs.
+        self.transcribe(args, audio).unwrap_or_default()
     }
 
     fn transcribe(&self, args: &Args, audio: &[u8]) -> Result<String, Failure> {
@@ -244,7 +314,6 @@ impl Engine {
             return Err(Failure::new("format", "no audio was received"));
         }
         match self {
-            Self::Fake => Ok(fake_text(args.rate, audio.len())),
             Self::Whisper { command, model } => {
                 let model = model.as_ref().ok_or_else(|| {
                     Failure::new("unavailable", "the whisper engine needs --model <ggml.bin>")
@@ -268,6 +337,15 @@ impl Engine {
                     .arg(&prefix);
                 if !args.language.is_empty() {
                     cmd.arg("-l").arg(&args.language);
+                }
+                if args.threads > 0 {
+                    cmd.arg("-t").arg(args.threads.to_string());
+                }
+                // Whisper's `--prompt` biases decoding towards the names and
+                // spellings in it, which is the closest thing it has to a
+                // vocabulary.
+                if !args.hotwords.is_empty() {
+                    cmd.arg("--prompt").arg(&args.hotwords);
                 }
                 let output = run_command(&mut cmd, "whisper")?;
                 let text = std::fs::read_to_string(format!("{prefix}.txt"))
@@ -308,12 +386,13 @@ impl Engine {
                     // Inverse text normalization turns spoken numbers and dates
                     // into digits and punctuation, which is what dictating into
                     // a prompt needs.
-                    .arg("--sense-voice-use-itn=true")
-                    // Two threads: measured ~0.02 RTF, so decoding a 5 s
-                    // utterance costs about 120 ms. The daemon spawns one
-                    // helper per utterance, so each sentence also pays model
-                    // load (~0.7 s), which dominates on short speech.
-                    .arg("--num-threads=2");
+                    .arg("--sense-voice-use-itn=true");
+                // Two threads by default: measured ~0.02 RTF, so decoding a
+                // 5 s utterance costs about 120 ms. The daemon spawns one
+                // helper per utterance, so each sentence also pays model load
+                // (~0.7 s), which dominates on short speech.
+                let threads = if args.threads == 0 { 2 } else { args.threads };
+                cmd.arg(format!("--num-threads={threads}"));
                 if !args.language.is_empty() {
                     cmd.arg(format!("--sense-voice-language={}", args.language));
                 }
@@ -396,11 +475,6 @@ fn unescape_json_string(input: &str) -> Option<String> {
         }
     }
     None
-}
-
-fn fake_text(rate: u32, bytes: usize) -> String {
-    let ms = bytes as u64 * 1000 / (rate as u64 * 2).max(1);
-    format!("[voice] {ms} ms")
 }
 
 fn expand(template: &str, wav: &Path, model: Option<&Path>, args: &Args) -> String {
@@ -629,13 +703,15 @@ fn json_str(value: &str) -> String {
     out
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct Args {
     engine: String,
     rate: u32,
     language: String,
     model: Option<PathBuf>,
     command: Option<PathBuf>,
+    threads: u32,
+    hotwords: String,
     partial_ms: u32,
     wav: Option<PathBuf>,
     text_only: bool,
@@ -647,7 +723,7 @@ struct Args {
 impl Args {
     fn parse(mut argv: impl Iterator<Item = String>) -> Result<Self, String> {
         let mut args = Args {
-            engine: "fake".into(),
+            engine: "whisper".into(),
             rate: 16_000,
             partial_ms: 300,
             ..Args::default()
@@ -668,6 +744,8 @@ impl Args {
                 "--language" => args.language = value("--language")?,
                 "--model" => args.model = Some(PathBuf::from(value("--model")?)),
                 "--command" => args.command = Some(PathBuf::from(value("--command")?)),
+                "--threads" => args.threads = parse_num(&value("--threads")?, "--threads")?,
+                "--hotwords" => args.hotwords = value("--hotwords")?,
                 "--partial-ms" => {
                     args.partial_ms = parse_num(&value("--partial-ms")?, "--partial-ms")?
                 }
@@ -735,8 +813,44 @@ mod tests {
     }
 
     #[test]
-    fn fake_text_counts_milliseconds() {
-        assert_eq!(fake_text(16_000, 32_000), "[voice] 1000 ms");
+    fn only_batch_engines_preview_and_never_a_shell_template() {
+        let whisper = Engine::Whisper {
+            command: PathBuf::from("whisper-cli"),
+            model: None,
+        };
+        assert!(whisper.streams());
+        // The template is the user's own command: running it speculatively
+        // would multiply whatever it costs.
+        let shell = Engine::Shell {
+            template: "engine".into(),
+            model: None,
+        };
+        assert!(!shell.streams());
+    }
+
+    #[test]
+    fn engine_flags_are_parsed() {
+        let args = Args::parse(
+            [
+                "--engine",
+                "sherpa",
+                "--threads",
+                "4",
+                "--hotwords",
+                "eixd,SenseVoice",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        )
+        .expect("parse");
+        assert_eq!(args.engine, "sherpa");
+        assert_eq!(args.threads, 4);
+        assert_eq!(args.hotwords, "eixd,SenseVoice");
+        // The batch default is whisper now that the fake engine is gone.
+        assert_eq!(
+            Args::parse(std::iter::empty()).expect("default").engine,
+            "whisper"
+        );
     }
 
     #[test]
