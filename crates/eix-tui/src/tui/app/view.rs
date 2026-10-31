@@ -95,10 +95,11 @@ impl App {
     }
 
     /// Compact status icon shared by the pane title and the prompt header.
-    /// Running sessions animate; idle sessions use a small static dot.
+    /// Running sessions animate; idle sessions show the hollow square that
+    /// marks the end of a proof.
     pub(super) fn status_icon(&self, status: SessionStatus) -> String {
         match status {
-            SessionStatus::Idle => "⠶".to_string(),
+            SessionStatus::Idle => "□".to_string(),
             SessionStatus::Running => {
                 RUNNING_SPINNER[(self.tick as usize) % RUNNING_SPINNER.len()].to_string()
             }

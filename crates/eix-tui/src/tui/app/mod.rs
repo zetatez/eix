@@ -93,7 +93,8 @@ const HELP_KEY_MAX: usize = 28;
 const THEME_DEFAULT_VALUE: &str = super::prefs::DEFAULT_THEME;
 
 /// Running sessions rotate through the braille dots opencode uses; idle
-/// sessions show a static dot. One full turn takes about a second.
+/// sessions show a hollow square, the mark that ends a proof. One full turn
+/// takes about a second.
 const RUNNING_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// How long each spinner frame stays on screen. The event loop shortens its

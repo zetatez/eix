@@ -7173,7 +7173,7 @@ fn status_bar_keeps_every_session_mode_aligned() {
     let reference = left(&app);
     assert_eq!(
         reference,
-        " N · Build · ⠶ · deepseek-v4.1-flash · llmgate · high"
+        " N · Build · □ · deepseek-v4.1-flash · llmgate · high"
     );
     let first_dot = reference.find('·').expect("separator");
 
@@ -7312,7 +7312,7 @@ fn selection_highlight_keeps_text_readable_in_every_theme() {
 #[test]
 fn prompt_header_uses_icon_for_idle_and_animated_running() {
     let mut app = App::new(None);
-    assert_eq!(app.status_glyph(SessionStatus::Idle), "⠶");
+    assert_eq!(app.status_glyph(SessionStatus::Idle), "□");
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠋");
     app.tick = 1;
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠙");
@@ -7372,7 +7372,7 @@ fn running_pane_icon_rotates_and_uses_status_color() {
     let icons: Vec<_> = buffer
         .content
         .iter()
-        .filter(|cell| cell.symbol() == "⠶")
+        .filter(|cell| cell.symbol() == "□")
         .collect();
     assert!(!icons.is_empty(), "idle icon missing");
     assert!(
