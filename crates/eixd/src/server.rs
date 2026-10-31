@@ -1321,6 +1321,9 @@ impl Daemon {
     ) -> Result<Session> {
         let created = crate::worktree::create_from_base(&session.cwd, name, Some(base)).await?;
         let cwd = worktree_session_cwd(repo, &session.cwd, &created.path);
+        // A cwd-derived default follows the worktree directory, so first-turn
+        // auto-naming still recognises the session as unnamed.
+        let follows_default = session.name == default_name(&session.cwd);
         let updated = match self
             .store
             .set_session_cwd(&session.id, &cwd, Some(&created.path))
@@ -1334,6 +1337,17 @@ impl Daemon {
                 let _ = crate::worktree::remove(&created.path, true).await;
                 return Err(err);
             }
+        };
+        let updated = if follows_default && updated.name != default_name(&updated.cwd) {
+            match self
+                .store
+                .rename_session(&updated.id, &default_name(&updated.cwd))
+            {
+                Ok(Some(renamed)) => renamed,
+                _ => updated,
+            }
+        } else {
+            updated
         };
         let state = self
             .store
@@ -4741,11 +4755,12 @@ impl Daemon {
             None if origin == Origin::Remote => self.remote_workspace_root()?,
             None => std::env::current_dir().context("cannot determine current directory")?,
         };
-        let name = params
+        let requested_name = params
             .name
             .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| default_name(&cwd));
+            .filter(|name| !name.is_empty());
+        let name_is_default = requested_name.is_none();
+        let name = requested_name.unwrap_or_else(|| default_name(&cwd));
         let mut session = Session::new(Uuid::new_v4().to_string(), name, cwd);
         session.model = params
             .model
@@ -4781,6 +4796,12 @@ impl Daemon {
                 crate::worktree::create_from_base(&session.cwd, &session.name, Some(&base)).await?;
             session.cwd = created.path.clone();
             session.worktree = Some(created.path);
+            // A generated name follows the workspace directory. The worktree
+            // slug may differ from the original basename, which would hide the
+            // session from first-turn auto-naming.
+            if name_is_default {
+                session.name = default_name(&session.cwd);
+            }
             base_branch = Some(base);
         } else if !disabled {
             // Lazy worktrees are created on the first prompt, but the base
@@ -4919,10 +4940,21 @@ impl Daemon {
             .as_ref()
             .filter(|worktree| cwd.starts_with(worktree))
             .map(PathBuf::as_path);
+        // A session still carrying its cwd-derived default keeps following the
+        // directory, so an early `cd` does not make auto-naming think the user
+        // chose the title by hand. A manual rename never matches this.
+        let follows_default = session.name == default_name(&session.cwd);
         let updated = self
             .store
             .set_session_cwd(&session.id, &cwd, worktree)?
             .ok_or_else(|| rpc("not_found", format!("unknown session {}", session.id)))?;
+        let updated = if follows_default && updated.name != default_name(&updated.cwd) {
+            self.store
+                .rename_session(&updated.id, &default_name(&updated.cwd))?
+                .unwrap_or(updated)
+        } else {
+            updated
+        };
         self.emit_session(&updated);
         Ok(updated)
     }
@@ -12472,7 +12504,7 @@ fn clean_generated_name(text: &str) -> String {
 }
 
 impl Daemon {
-    /// After the second user turn, ask the model for a short title and update
+    /// After the first user turn, ask the model for a short title and update
     /// the session row. A manually renamed session is never overwritten.
     async fn maybe_auto_name_session(&self, session_id: &str) {
         let Ok(session) = self.require_session(session_id) else {
@@ -12527,7 +12559,7 @@ impl Daemon {
                 _ => {}
             }
         }
-        if user_count < 2 {
+        if user_count < 1 {
             return;
         }
         let fallback = sanitize_session_name(&auto_name(if first_user.trim().is_empty() {

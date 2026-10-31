@@ -471,7 +471,7 @@ async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts() -> anyho
 }
 
 #[tokio::test]
-async fn auto_names_an_unnamed_session_after_two_turns() -> anyhow::Result<()> {
+async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<()> {
     let dir = temp_dir("auto-name");
     std::fs::create_dir_all(&dir)?;
 
@@ -496,7 +496,7 @@ async fn auto_names_an_unnamed_session_after_two_turns() -> anyhow::Result<()> {
     let original_name = created.session.name.clone();
     assert!(!original_name.is_empty());
 
-    for text in ["first request", "second request"] {
+    for text in ["first request"] {
         client
             .request::<SubmitResult>(
                 "prompt.submit",
@@ -517,7 +517,7 @@ async fn auto_names_an_unnamed_session_after_two_turns() -> anyhow::Result<()> {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let session = renamed.expect("the second turn should generate a session name");
+    let session = renamed.expect("the first turn should generate a session name");
     assert_ne!(session.name, original_name);
     assert!(
         session
@@ -1498,6 +1498,19 @@ async fn session_cd_moves_the_workspace() -> anyhow::Result<()> {
         .await?;
     let expected = dir.join("sub").canonicalize()?;
     assert_eq!(updated.session.cwd, expected);
+
+    // An unnamed session keeps following the directory default, so an early
+    // cd does not make auto-naming think the title was chosen by hand.
+    let unnamed: SessionResult = client
+        .request("session.create", json!({"cwd": dir}))
+        .await?;
+    let moved: SessionResult = client
+        .request(
+            "session.cd",
+            json!({"session_id": unnamed.session.id, "path": "sub"}),
+        )
+        .await?;
+    assert_eq!(moved.session.name, "sub");
 
     let code = client
         .request_error(
