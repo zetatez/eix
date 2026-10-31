@@ -204,13 +204,22 @@ def summarize_events(events: list[dict]) -> dict:
     errors = []
     model = None
     tool_log: list[tuple[str, str]] = []
+    prev_ts = None
     for event in events:
         payload = event["payload"]
+        ts = event.get("ts")
+        # Wall time since the preceding event. A step that follows a slow tool
+        # run and one that follows a long model call look the same in tokens
+        # alone; this is what tells a prefix rewrite from a provider timeout.
+        gap_ms = (
+            ts - prev_ts if isinstance(ts, int) and isinstance(prev_ts, int) else None
+        )
         if event["kind"] == "assistant_message":
             model = model or payload.get("model")
             usage = payload.get("usage") or {}
             step = {
                 "seq": event["seq"],
+                "elapsed_ms": gap_ms,
                 "prompt_tokens": usage.get("prompt_tokens", 0),
                 "completion_tokens": usage.get("completion_tokens", 0),
                 "cache_read_tokens": usage.get("cache_read_tokens", 0),
@@ -233,6 +242,8 @@ def summarize_events(events: list[dict]) -> dict:
             tool_log.append((name, json.dumps(args, sort_keys=True)))
         elif event["kind"] == "error":
             errors.append(str(payload.get("message") or "")[:300])
+        if isinstance(ts, int):
+            prev_ts = ts
     total_prompt = prompt
     uncached = max(0, prompt - cache_read)
 
@@ -323,6 +334,8 @@ def summarize_events(events: list[dict]) -> dict:
             if steps
             else 0.0
         ),
+        "peak_prompt_tokens": max((step["prompt_tokens"] for step in steps), default=0),
+        "compactions": kinds.get("context_compacted", 0),
         "tool_calls": tool_calls,
         "tools": dict(tools),
         "event_kinds": dict(kinds),
@@ -702,6 +715,10 @@ def aggregate(results: list[dict]) -> dict:
         "total_cache_read_tokens": cache_read,
         "usage_coverage": round(steps_with_usage / steps, 4) if steps else 0.0,
         "cache_hit_rate": round(cache_read / prompt, 4) if prompt else 0.0,
+        "peak_prompt_tokens": max(
+            (r["metrics"].get("peak_prompt_tokens", 0) for r in runs), default=0
+        ),
+        "total_compactions": sum(r["metrics"].get("compactions", 0) for r in runs),
         "mean_duration_s": (
             round(sum(r.get("duration_s", 0) for r in results) / len(results), 3)
             if results
@@ -748,6 +765,8 @@ def markdown_report(
         f"- completion tokens: **{summary['total_completion_tokens']}**",
         f"- usage coverage: **{summary['usage_coverage']:.0%}** of model steps",
         f"- cache hit rate: **{summary['cache_hit_rate']:.1%}**",
+        f"- peak prompt: **{summary['peak_prompt_tokens']}** tokens",
+        f"- compactions: **{summary['total_compactions']}** across all runs",
         "",
         "## Runs",
         "",

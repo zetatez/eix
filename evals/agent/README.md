@@ -251,8 +251,15 @@ Cost:
 - `cache_read_tokens`: prompt tokens served from the provider prefix cache
 - `uncached_prompt_tokens`: prompt tokens billed without a cache hit
 - `cache_hit_rate`: `cache_read_tokens / prompt_tokens`
+- `peak_prompt_tokens`: the largest single-step prompt, which is the real
+  context pressure. The summed `prompt_tokens` grows with the step count and
+  hides how close a run came to the compaction trigger.
+- `compactions`: number of `context_compacted` events, i.e. whether the context
+  machinery ran at all. A run at 0 says nothing about that code path.
 - per-step usage in `metrics.steps`, so cache misses can be traced to the step
-  where the prefix changed
+  where the prefix changed. Each step also carries `elapsed_ms`, the wall time
+  since the previous event: a prefix rewrite shows up as a short step with a
+  smaller cached prefix, while a provider cache expiry shows up as a long one.
 
 The primary score is `pass_rate`. Efficiency is only compared between runs with
 the same pass rate; a cheaper run that fails a hidden test is a regression.

@@ -66,6 +66,66 @@ class ScaleTests(unittest.TestCase):
 
 
 class RunScoreTests(unittest.TestCase):
+
+    # -- step instrumentation -------------------------------------------
+
+    def test_elapsed_ms_measures_the_gap_since_the_previous_event(self):
+        events = [
+            {"seq": 1, "ts": 1000, "kind": "user_message", "payload": {}},
+            {
+                "seq": 2,
+                "ts": 3500,
+                "kind": "assistant_message",
+                "payload": {"usage": {"prompt_tokens": 100, "cache_read_tokens": 0}},
+            },
+            {
+                "seq": 3,
+                "ts": 9000,
+                "kind": "assistant_message",
+                "payload": {"usage": {"prompt_tokens": 200, "cache_read_tokens": 100}},
+            },
+        ]
+        steps = run_eval.summarize_events(events)["steps"]
+        self.assertEqual([s["elapsed_ms"] for s in steps], [2500, 5500])
+
+    def test_first_step_has_no_elapsed_when_time_is_unknown(self):
+        events = [
+            {
+                "seq": 1,
+                "kind": "assistant_message",
+                "payload": {"usage": {"prompt_tokens": 10}},
+            }
+        ]
+        steps = run_eval.summarize_events(events)["steps"]
+        self.assertIsNone(steps[0]["elapsed_ms"])
+
+    def test_peak_prompt_is_the_max_not_the_sum(self):
+        events = [
+            {
+                "seq": 1,
+                "ts": 0,
+                "kind": "assistant_message",
+                "payload": {"usage": {"prompt_tokens": 1000}},
+            },
+            {
+                "seq": 2,
+                "ts": 1,
+                "kind": "assistant_message",
+                "payload": {"usage": {"prompt_tokens": 9000}},
+            },
+        ]
+        metrics = run_eval.summarize_events(events)
+        self.assertEqual(metrics["prompt_tokens"], 10000)
+        self.assertEqual(metrics["peak_prompt_tokens"], 9000)
+
+    def test_compactions_counts_context_compacted_events(self):
+        events = [
+            {"seq": 1, "ts": 0, "kind": "context_compacted", "payload": {}},
+            {"seq": 2, "ts": 1, "kind": "context_compacted", "payload": {}},
+            {"seq": 3, "ts": 2, "kind": "user_message", "payload": {}},
+        ]
+        self.assertEqual(run_eval.summarize_events(events)["compactions"], 2)
+
     def test_warm_cache_hit_ignores_the_first_step(self):
         steps = [
             {"seq": 3, "prompt_tokens": 1000, "cache_read_tokens": 0},
