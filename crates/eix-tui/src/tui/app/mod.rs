@@ -4966,7 +4966,7 @@ fn composer_mode_color(mode: Mode, theme: Theme) -> Color {
     match mode {
         Mode::Insert => composer_success(theme),
         Mode::Normal => composer_accent(theme),
-        Mode::Visual | Mode::VisualLine => composer_warn(theme),
+        Mode::Visual | Mode::VisualLine | Mode::VisualBlock => composer_warn(theme),
     }
 }
 

@@ -3099,6 +3099,25 @@ fn yanking_in_the_prompt_copies_to_the_system_clipboard() {
 }
 
 #[test]
+fn visual_yank_in_the_prompt_copies_to_the_system_clipboard() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.input.set_text("hello");
+    app.input.enter_normal();
+    app.focus = Focus::Input;
+
+    for ch in ['0', 'v', 'l', 'l', 'y'] {
+        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+    }
+
+    assert_eq!(app.take_clipboard().as_deref(), Some("hel"));
+    assert_eq!(
+        app.toasts.last().map(|toast| toast.text.as_str()),
+        Some("Copied 3 chars")
+    );
+}
+
+#[test]
 fn toasts_stack_and_expire_independently() {
     let mut app = App::new(None);
     app.push_toast("first".into(), ToastTone::Success, Duration::from_secs(10));

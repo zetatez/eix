@@ -11,8 +11,12 @@
 //! * motions: `h j k l w W b B e E 0 ^ $ gg G f F t T ; ,`
 //! * operators: `d c y` with the motions above, doubled (`dd cc yy`) and text
 //!   objects (`iw aw`)
-//! * edits: `i a I A o O x X D C s S r ~ J p P u Ctrl-r`
-//! * visual: `v V` + motions, then `d x y c p ~ o`
+//! * edits: `i a I A o O x X D C s S r ~ J p P u Ctrl-r`, plus `.` (repeat
+//!   the last change), `Ctrl-a`/`Ctrl-x` (increment/decrement a number) and
+//!   `zz` (center the cursor row)
+//! * visual: `v V Ctrl-v` + motions, then `d x y c p ~ o J` and `>`/`<`
+//!   (indent/outdent whole lines); in a block, `I`/`A` replay the typed text
+//!   on every row
 //! * `Ctrl-j`/`Ctrl-k` browse the prompt's submitted history; `j`/`k` stay
 //!   Vim line motions in normal mode
 //! * `<Space>` is the leader for TUI actions, so plain letters stay native.
@@ -34,6 +38,7 @@ pub enum Mode {
     Insert,
     Visual,
     VisualLine,
+    VisualBlock,
 }
 
 impl Mode {
@@ -44,6 +49,7 @@ impl Mode {
             Self::Insert => "I",
             Self::Visual => "V",
             Self::VisualLine => "VL",
+            Self::VisualBlock => "VB",
         }
     }
 }
@@ -58,14 +64,19 @@ pub enum Outcome {
     /// Browse previously submitted prompts (negative = older, positive =
     /// newer). The host owns the history list; the editor only reports intent.
     History(isize),
+    /// Paste the desktop clipboard. The host owns the platform helper.
+    PasteClipboard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Selection {
-    /// Inclusive start and end, in buffer order.
+    /// Inclusive start and end, in buffer order. For a block selection these
+    /// are the top-left and bottom-right corners.
     pub start: Pos,
     pub end: Pos,
     pub linewise: bool,
+    /// Rectangular selection (`Ctrl-v`): both rows and columns are bounded.
+    pub block: bool,
 }
 
 /// One rendered row: a slice of a buffer line, since long lines wrap.
@@ -122,6 +133,14 @@ enum Range {
         start: usize,
         end: usize,
     },
+    /// Rectangular selection: inclusive rows and columns. Rows shorter than
+    /// `left` contribute nothing; `right` past the end stops at the line end.
+    Block {
+        top: usize,
+        bottom: usize,
+        left: usize,
+        right: usize,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -133,12 +152,25 @@ enum Motion {
 struct Register {
     lines: Vec<String>,
     linewise: bool,
+    /// True when the text came from a rectangular selection, so a later paste
+    /// can put each line back at the same column.
+    block: bool,
 }
 
 impl Register {
     fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
+}
+
+/// State for a Vim-style block insert (`I`/`A` in visual-block mode). The text
+/// typed into the first line is replayed at the same column on the rows below
+/// when insert mode ends.
+#[derive(Debug, Clone)]
+struct BlockInsert {
+    top: usize,
+    bottom: usize,
+    before: Vec<char>,
 }
 
 fn register_from_text(text: &str) -> Option<Register> {
@@ -152,7 +184,11 @@ fn register_from_text(text: &str) -> Option<Register> {
     if lines.is_empty() {
         lines.push(String::new());
     }
-    Some(Register { lines, linewise })
+    Some(Register {
+        lines,
+        linewise,
+        block: false,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +196,15 @@ struct Snapshot {
     lines: Vec<String>,
     row: usize,
     col: usize,
+}
+
+/// Key sequence of an in-progress change, plus the buffer text before it so
+/// motions that never edit anything are discarded instead of becoming `.`
+/// repeats.
+#[derive(Debug, Clone)]
+struct Record {
+    keys: Vec<KeyEvent>,
+    before: String,
 }
 
 #[derive(Debug, Clone)]
@@ -177,6 +222,7 @@ pub struct Editor {
     count: Option<usize>,
     op: Option<Op>,
     pending_g: bool,
+    pending_z: bool,
     pending_find: Option<FindKind>,
     pending_replace: bool,
     pending_object: Option<bool>,
@@ -184,6 +230,16 @@ pub struct Editor {
     anchor: Option<Pos>,
     last_find: Option<(FindKind, char)>,
     register: Register,
+    /// Active block insert (`Ctrl-v` then `I`/`A`), replayed on insert exit.
+    block_insert: Option<BlockInsert>,
+    /// Last completed change, replayed by `.`.
+    last_change: Option<Vec<KeyEvent>>,
+    /// Change currently being typed, finalized once normal mode is idle again.
+    recording: Option<Record>,
+    /// True while `.` replays a recording, so the replay is not recorded again.
+    replaying: bool,
+    /// Set by `zz`, consumed by the next real `fit` to center the cursor row.
+    center_next: Cell<bool>,
     /// Text yanked by the latest key, waiting for the host to copy it to the
     /// system clipboard. Cleared on every key so a stale yank is never copied
     /// twice.
@@ -210,6 +266,7 @@ impl Editor {
             count: None,
             op: None,
             pending_g: false,
+            pending_z: false,
             pending_find: None,
             pending_replace: false,
             pending_object: None,
@@ -217,6 +274,11 @@ impl Editor {
             anchor: None,
             last_find: None,
             register: Register::default(),
+            block_insert: None,
+            last_change: None,
+            recording: None,
+            replaying: false,
+            center_next: Cell::new(false),
             yanked: None,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -239,6 +301,7 @@ impl Editor {
             && self.op.is_none()
             && self.count.is_none()
             && !self.pending_g
+            && !self.pending_z
             && self.pending_find.is_none()
             && !self.pending_replace
             && self.pending_object.is_none()
@@ -274,7 +337,7 @@ impl Editor {
         let Some(register) = register_from_text(text) else {
             return;
         };
-        self.paste_lines(&register.lines, register.linewise, after, 1);
+        self.paste_lines(&register.lines, register.linewise, register.block, after, 1);
     }
 
     pub fn text(&self) -> String {
@@ -340,12 +403,21 @@ impl Editor {
     }
 
     pub fn selection(&self) -> Option<Selection> {
-        if !matches!(self.mode, Mode::Visual | Mode::VisualLine) {
+        if !matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
             return None;
         }
         let anchor = self.anchor?;
         let cursor = (self.row, self.col);
-        let (start, end) = if anchor <= cursor {
+        let block = self.mode == Mode::VisualBlock;
+        let (start, end) = if block {
+            (
+                (anchor.0.min(cursor.0), anchor.1.min(cursor.1)),
+                (anchor.0.max(cursor.0), anchor.1.max(cursor.1)),
+            )
+        } else if anchor <= cursor {
             (anchor, cursor)
         } else {
             (cursor, anchor)
@@ -354,6 +426,7 @@ impl Editor {
             start,
             end,
             linewise: self.mode == Mode::VisualLine,
+            block,
         })
     }
 
@@ -361,7 +434,12 @@ impl Editor {
         let Some(selection) = self.selection() else {
             return false;
         };
-        if selection.linewise {
+        if selection.block {
+            row >= selection.start.0
+                && row <= selection.end.0
+                && col >= selection.start.1
+                && col <= selection.end.1
+        } else if selection.linewise {
             row >= selection.start.0 && row <= selection.end.0
         } else {
             (row, col) >= selection.start && (row, col) <= selection.end
@@ -369,8 +447,86 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        if self.replaying {
+            return self.handle_key_inner(key);
+        }
+        let was_normal = self.mode == Mode::Normal;
+        let dot = was_normal && key.code == KeyCode::Char('.');
+        let undo_redo = was_normal && is_undo_redo(&key);
+        if dot || undo_redo {
+            // `.` is never part of a recording, and undo/redo are not changes
+            // themselves. Drop any count prefix captured before them.
+            self.recording = None;
+        }
+        let start = self.recording.is_none()
+            && !dot
+            && !undo_redo
+            && key.code != KeyCode::Esc
+            && matches!(self.mode, Mode::Normal | Mode::Insert);
+        // Insert mode can be entered by the host (focus, history recall) with
+        // no `i`/`a` key to record. Replay it as `i` so `.` still works.
+        let implicit_insert = self.mode == Mode::Insert;
+        let before = start.then(|| self.text());
+        let outcome = self.handle_key_inner(key);
+        if let Some(before) = before {
+            let mut keys = Vec::with_capacity(2);
+            if implicit_insert {
+                keys.push(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+            }
+            keys.push(key);
+            self.recording = Some(Record { keys, before });
+        } else if let Some(record) = self.recording.as_mut() {
+            if !dot && !undo_redo {
+                record.keys.push(key);
+            }
+        }
+        if outcome == Outcome::PasteClipboard {
+            // The host performs the paste outside the editor, so the recorded
+            // keys would not reproduce it. Drop the partial recording rather
+            // than replay a change that silently loses the pasted text.
+            self.recording = None;
+        }
+        self.finalize_record();
+        outcome
+    }
+
+    /// Finish a recording once the change is over: normal mode, no pending
+    /// count/operator/prefix, and the buffer actually changed.
+    fn finalize_record(&mut self) {
+        let Some(record) = self.recording.as_ref() else {
+            return;
+        };
+        if self.mode != Mode::Normal || !self.normal_idle() {
+            return;
+        }
+        let copy = Record {
+            keys: record.keys.clone(),
+            before: record.before.clone(),
+        };
+        self.recording = None;
+        if self.text() != copy.before {
+            self.last_change = Some(copy.keys);
+        }
+    }
+
+    /// `.`: replay the last completed change. A count before `.` replaces the
+    /// original count instead of stacking with it.
+    fn repeat_last_change(&mut self, count: Option<usize>) {
+        let Some(keys) = self.last_change.clone() else {
+            return;
+        };
+        let keys = replace_repeat_count(keys, count);
+        self.replaying = true;
+        for key in keys {
+            self.handle_key_inner(key);
+        }
+        self.replaying = false;
+    }
+
+    fn handle_key_inner(&mut self, key: KeyEvent) -> Outcome {
         self.yanked = None;
         if key.code == KeyCode::Esc {
+            self.finish_block_insert();
             self.cancel();
             return Outcome::Ignored;
         }
@@ -419,11 +575,19 @@ impl Editor {
             }
             return Outcome::Ignored;
         }
+        if self.pending_z {
+            self.pending_z = false;
+            if matches!(key.code, KeyCode::Char('z')) {
+                self.center_next.set(true);
+            }
+            self.count = None;
+            return Outcome::Ignored;
+        }
 
         match self.mode {
             Mode::Insert => self.insert_key(key),
             Mode::Normal => self.normal_key(key),
-            Mode::Visual | Mode::VisualLine => self.visual_key(key),
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock => self.visual_key(key),
         }
     }
 
@@ -514,6 +678,16 @@ impl Editor {
     pub fn fit(&self, layout: &mut Layout, height: usize) {
         let height = height.max(1);
         let max_offset = layout.segments.len().saturating_sub(height);
+        if height > 1 && self.center_next.replace(false) {
+            // `zz`: put the cursor row in the middle of the viewport.
+            let offset = layout
+                .cursor_line
+                .saturating_sub(height / 2)
+                .min(max_offset);
+            layout.offset = offset;
+            self.scroll.set(offset);
+            return;
+        }
         layout.offset = if height <= 1 {
             // The host probes with height 1 to measure the draft; don't let
             // that probe move the real viewport.
@@ -534,6 +708,19 @@ impl Editor {
     // ----------------------------------------------------------------- modes
 
     fn insert_key(&mut self, key: KeyEvent) -> Outcome {
+        // Ctrl-Shift-V pastes the desktop clipboard. Terminals disagree on
+        // whether the shifted key arrives as `v`+SHIFT or as `V` (sometimes
+        // without SHIFT), so accept both; plain Ctrl-V stays untouched.
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+            && match key.code {
+                KeyCode::Char('v') => key.modifiers.contains(KeyModifiers::SHIFT),
+                KeyCode::Char('V') => true,
+                _ => false,
+            }
+        {
+            return Outcome::PasteClipboard;
+        }
         if key.code == KeyCode::Enter
             && key
                 .modifiers
@@ -579,6 +766,15 @@ impl Editor {
                 KeyCode::Char('r') => self.redo(),
                 KeyCode::Char('k') => return Outcome::History(-1),
                 KeyCode::Char('j') => return Outcome::History(1),
+                KeyCode::Char('v') | KeyCode::Char('V') => self.enter_visual_block(),
+                KeyCode::Char('a') => {
+                    let n = self.take_count();
+                    self.adjust_number(n as isize);
+                }
+                KeyCode::Char('x') => {
+                    let n = self.take_count();
+                    self.adjust_number(-(n as isize));
+                }
                 _ => {}
             }
             return Outcome::Ignored;
@@ -674,6 +870,11 @@ impl Editor {
         }
 
         match c {
+            '.' => {
+                let count = self.count.take();
+                self.repeat_last_change(count);
+            }
+            'z' => self.pending_z = true,
             'h' | 'l' | 'j' | 'k' | 'w' | 'W' | 'b' | 'B' | 'e' | 'E' | '0' | '^' | '$' | 'f'
             | 'F' | 't' | 'T' | ';' | ',' => self.motion_char(c),
             'g' => self.pending_g = true,
@@ -769,15 +970,18 @@ impl Editor {
 
     fn visual_key(&mut self, key: KeyEvent) -> Outcome {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
+            if matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V')) {
+                self.enter_visual_block();
+            }
             return Outcome::Ignored;
         }
         match key.code {
             KeyCode::Esc => self.cancel(),
             KeyCode::Char('v') => {
-                if self.mode == Mode::VisualLine {
-                    self.mode = Mode::Visual;
-                } else {
+                if self.mode == Mode::Visual {
                     self.cancel();
+                } else {
+                    self.mode = Mode::Visual;
                 }
             }
             KeyCode::Char('V') => {
@@ -798,6 +1002,11 @@ impl Editor {
             KeyCode::Char('c') => self.visual_operator(Op::Change),
             KeyCode::Char('p') | KeyCode::Char('P') => self.visual_paste(),
             KeyCode::Char('~') => self.visual_toggle_case(),
+            KeyCode::Char('J') => self.visual_join(),
+            KeyCode::Char('>') => self.visual_indent(false),
+            KeyCode::Char('<') => self.visual_indent(true),
+            KeyCode::Char('I') if self.mode == Mode::VisualBlock => self.block_insert(false),
+            KeyCode::Char('A') if self.mode == Mode::VisualBlock => self.block_insert(true),
             KeyCode::Left => self.motion_char('h'),
             KeyCode::Right => self.motion_char('l'),
             KeyCode::Up => self.motion_char('k'),
@@ -1097,6 +1306,7 @@ impl Editor {
 
     fn apply_operator(&mut self, op: Op, range: Range) {
         let (text, linewise, start) = self.range_snapshot(range);
+        let block = matches!(range, Range::Block { .. });
         if op == Op::Yank {
             let mut yanked = text.join("\n");
             // Vim's linewise yank ends with a newline, so pasting it into the
@@ -1109,6 +1319,7 @@ impl Editor {
         self.register = Register {
             lines: text,
             linewise,
+            block,
         };
         match op {
             Op::Yank => {
@@ -1123,10 +1334,24 @@ impl Editor {
             }
             Op::Change => {
                 self.begin_change();
-                if linewise {
+                if block {
+                    let (top, bottom) = match range {
+                        Range::Block { top, bottom, .. } => (top, bottom),
+                        _ => unreachable!("block range"),
+                    };
+                    self.delete_range(range);
+                    self.set_pos(start);
+                    self.col = self.col.min(self.line_len());
+                    self.block_insert = Some(BlockInsert {
+                        top,
+                        bottom,
+                        before: self.lines[top].chars().collect(),
+                    });
+                    self.mode = Mode::Insert;
+                } else if linewise {
                     let (start_row, end_row) = match range {
                         Range::Lines { start, end } => (start.min(end), start.max(end)),
-                        Range::Chars { .. } => unreachable!("linewise range"),
+                        Range::Chars { .. } | Range::Block { .. } => unreachable!("linewise range"),
                     };
                     self.change_lines(start_row, end_row);
                 } else {
@@ -1158,6 +1383,23 @@ impl Editor {
                     (start, self.first_non_blank(start)),
                 )
             }
+            Range::Block {
+                top,
+                bottom,
+                left,
+                right,
+            } => {
+                let top = top.min(self.lines.len() - 1);
+                let bottom = bottom.max(top).min(self.lines.len() - 1);
+                let mut lines = Vec::new();
+                for row in top..=bottom {
+                    let chars: Vec<char> = self.lines[row].chars().collect();
+                    let from = left.min(chars.len());
+                    let to = (right + 1).min(chars.len()).max(from);
+                    lines.push(chars[from..to].iter().collect());
+                }
+                (lines, false, (top, left))
+            }
         }
     }
 
@@ -1172,6 +1414,28 @@ impl Editor {
                 self.delete_chars_between(start, end);
             }
             Range::Lines { start, end } => self.delete_lines(start, end),
+            Range::Block {
+                top,
+                bottom,
+                left,
+                right,
+            } => self.delete_block(top, bottom, left, right),
+        }
+    }
+
+    /// Remove the selected columns from each row, leaving rows shorter than
+    /// `left` alone. Block deletes never join lines.
+    fn delete_block(&mut self, top: usize, bottom: usize, left: usize, right: usize) {
+        let bottom = bottom.min(self.lines.len().saturating_sub(1));
+        for row in top.min(bottom)..=bottom {
+            let len = self.line_len_at(row);
+            if left >= len {
+                continue;
+            }
+            let end = (right + 1).min(len);
+            let from = char_to_byte(&self.lines[row], left);
+            let to = char_to_byte(&self.lines[row], end);
+            self.lines[row].replace_range(from..to, "");
         }
     }
 
@@ -1301,12 +1565,29 @@ impl Editor {
         self.reset_pending();
     }
 
-    fn visual_operator(&mut self, op: Op) {
-        let Some(selection) = self.selection() else {
-            self.cancel();
-            return;
-        };
-        let range = if selection.linewise {
+    fn enter_visual_block(&mut self) {
+        // From normal mode start a rectangle at the cursor; from another
+        // visual mode convert the existing selection in place.
+        if !matches!(
+            self.mode,
+            Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
+            self.anchor = Some((self.row, self.col));
+        }
+        self.mode = Mode::VisualBlock;
+        self.reset_pending();
+        // `reset_pending` clears counts but not the anchor.
+    }
+
+    fn selection_range(&self, selection: Selection) -> Range {
+        if selection.block {
+            Range::Block {
+                top: selection.start.0,
+                bottom: selection.end.0,
+                left: selection.start.1,
+                right: selection.end.1,
+            }
+        } else if selection.linewise {
             Range::Lines {
                 start: selection.start.0,
                 end: selection.end.0,
@@ -1317,7 +1598,15 @@ impl Editor {
                 end: selection.end,
                 inclusive: true,
             }
+        }
+    }
+
+    fn visual_operator(&mut self, op: Op) {
+        let Some(selection) = self.selection() else {
+            self.cancel();
+            return;
         };
+        let range = self.selection_range(selection);
         self.apply_operator(op, range);
         self.anchor = None;
         if op != Op::Change {
@@ -1330,18 +1619,7 @@ impl Editor {
         let Some(selection) = self.selection() else {
             return;
         };
-        let range = if selection.linewise {
-            Range::Lines {
-                start: selection.start.0,
-                end: selection.end.0,
-            }
-        } else {
-            Range::Chars {
-                start: selection.start,
-                end: selection.end,
-                inclusive: true,
-            }
-        };
+        let range = self.selection_range(selection);
         let register = self.register.clone();
         self.apply_operator(Op::Delete, range);
         self.register = register;
@@ -1356,36 +1634,35 @@ impl Editor {
             return;
         };
         self.begin_change();
-        let (start, end) = if selection.linewise {
-            (
-                (selection.start.0, 0),
-                (
-                    selection.end.0,
-                    self.lines[selection.end.0]
-                        .chars()
-                        .count()
-                        .saturating_sub(1),
-                ),
-            )
-        } else {
-            (selection.start, selection.end)
-        };
-        for row in start.0..=end.0 {
-            let from = if row == start.0 { start.1 } else { 0 };
-            let mut chars: Vec<char> = self.lines[row].chars().collect();
-            let to = if row == end.0 {
-                (end.1 + 1).min(chars.len())
+        for row in selection.start.0..=selection.end.0 {
+            let chars_len = self.line_len_at(row);
+            let from = if selection.block {
+                selection.start.1
+            } else if selection.linewise {
+                0
+            } else if row == selection.start.0 {
+                selection.start.1
             } else {
-                chars.len()
+                0
             };
-            for ch in chars.iter_mut().take(to).skip(from) {
+            let to = if selection.block {
+                (selection.end.1 + 1).min(chars_len)
+            } else if selection.linewise {
+                chars_len
+            } else if row == selection.end.0 {
+                (selection.end.1 + 1).min(chars_len)
+            } else {
+                chars_len
+            };
+            let mut chars: Vec<char> = self.lines[row].chars().collect();
+            for ch in chars.iter_mut().take(to).skip(from.min(to)) {
                 *ch = toggle_case(*ch);
             }
             self.lines[row] = chars.into_iter().collect();
         }
         self.mode = Mode::Normal;
         self.anchor = None;
-        self.set_pos(start);
+        self.set_pos(selection.start);
         self.clamp_normal();
     }
 
@@ -1602,6 +1879,96 @@ impl Editor {
         self.col = end.saturating_sub(1);
     }
 
+    /// `Ctrl-a`/`Ctrl-x`: add `delta` to the number at or after the cursor on
+    /// the current line. Leading zeros keep their width and an explicit sign is
+    /// preserved, so `007` → `008` and `-5` → `-4`.
+    fn adjust_number(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let chars: Vec<char> = self.line().chars().collect();
+        let Some(digit_start) = (self.col..chars.len()).find(|&i| chars[i].is_ascii_digit()) else {
+            return;
+        };
+        let mut begin = digit_start;
+        while begin > 0 && chars[begin - 1].is_ascii_digit() {
+            begin -= 1;
+        }
+        let mut end = digit_start;
+        while end < chars.len() && chars[end].is_ascii_digit() {
+            end += 1;
+        }
+        let (sign, explicit_plus) = match begin.checked_sub(1).map(|i| chars[i]) {
+            Some('-') => {
+                begin -= 1;
+                (-1i128, false)
+            }
+            Some('+') => {
+                begin -= 1;
+                (1i128, true)
+            }
+            _ => (1i128, false),
+        };
+        let digits: String = chars[digit_start..end].iter().collect();
+        let Ok(value) = digits.parse::<u128>() else {
+            return;
+        };
+        let signed = sign * value as i128 + delta as i128;
+        let pad = digits.len() > 1 && digits.starts_with('0');
+        let mut body = signed.unsigned_abs().to_string();
+        if pad && body.len() < digits.len() {
+            body = format!("{}{body}", "0".repeat(digits.len() - body.len()));
+        }
+        let mut replacement = String::new();
+        if signed < 0 {
+            replacement.push('-');
+        } else if explicit_plus {
+            replacement.push('+');
+        }
+        replacement.push_str(&body);
+
+        self.begin_change();
+        let from = char_to_byte(&self.lines[self.row], begin);
+        let to = char_to_byte(&self.lines[self.row], end);
+        self.lines[self.row].replace_range(from..to, &replacement);
+        // Keep the cursor on the first digit of the updated number.
+        self.col = begin + usize::from(signed < 0 || explicit_plus);
+        self.clamp_normal();
+    }
+
+    /// `>`/`<` in visual mode: shift every covered line by four spaces. This is
+    /// only reachable from visual mode; normal `>`/`<` stay pane actions.
+    fn visual_indent(&mut self, outdent: bool) {
+        let Some(selection) = self.selection() else {
+            return;
+        };
+        let start = selection.start.0;
+        let end = selection.end.0.min(self.lines.len() - 1);
+        self.begin_change();
+        for row in start..=end {
+            if outdent {
+                let leading = self.lines[row]
+                    .chars()
+                    .take_while(|ch| *ch == ' ')
+                    .count()
+                    .min(4);
+                if leading > 0 {
+                    let to = char_to_byte(&self.lines[row], leading);
+                    self.lines[row].replace_range(..to, "");
+                }
+            } else if !self.lines[row].is_empty() {
+                self.lines[row].insert_str(0, "    ");
+            }
+        }
+        self.mode = Mode::Normal;
+        self.anchor = None;
+        self.preferred = None;
+        self.row = start.min(self.lines.len() - 1);
+        self.col = self.first_non_blank(self.row);
+        self.clamp_normal();
+        self.reset_pending();
+    }
+
     fn join_lines(&mut self, count: usize) {
         let count = count.max(2);
         let end = (self.row + count - 1).min(self.lines.len() - 1);
@@ -1609,17 +1976,103 @@ impl Editor {
             return;
         }
         self.begin_change();
-        let mut joined = self.lines[self.row].trim_end().to_string();
-        for row in self.row + 1..=end {
+        let start = self.row;
+        self.join_from(start, end);
+        self.col = self.first_non_blank(self.row);
+    }
+
+    /// Join `start..=end` into one line with single spaces, as Vim's `J` does.
+    fn join_from(&mut self, start: usize, end: usize) {
+        let end = end.min(self.lines.len() - 1);
+        if start >= end {
+            return;
+        }
+        let mut joined = self.lines[start].trim_end().to_string();
+        for row in start + 1..=end {
             let next = self.lines[row].trim_start();
             if !joined.is_empty() && !joined.ends_with(' ') && !next.is_empty() {
                 joined.push(' ');
             }
             joined.push_str(next);
         }
-        self.lines[self.row] = joined;
-        self.lines.drain(self.row + 1..=end);
-        self.col = self.first_non_blank(self.row);
+        self.lines[start] = joined;
+        self.lines.drain(start + 1..=end);
+    }
+
+    /// `J` in visual mode joins every line the selection touches.
+    fn visual_join(&mut self) {
+        let Some(selection) = self.selection() else {
+            return;
+        };
+        let start = selection.start.0;
+        let end = selection.end.0;
+        if start >= end {
+            self.mode = Mode::Normal;
+            self.anchor = None;
+            self.clamp_normal();
+            return;
+        }
+        self.begin_change();
+        self.join_from(start, end);
+        self.row = start;
+        self.col = self.first_non_blank(start);
+        self.mode = Mode::Normal;
+        self.anchor = None;
+        self.clamp_normal();
+    }
+
+    /// `I`/`A` in visual-block mode: type once, replay the insertion on every
+    /// row of the rectangle when insert mode ends.
+    fn block_insert(&mut self, after: bool) {
+        let Some(selection) = self.selection() else {
+            return;
+        };
+        let top = selection.start.0;
+        let bottom = selection.end.0;
+        let at = if after {
+            selection.end.1 + 1
+        } else {
+            selection.start.1
+        };
+        self.begin_change();
+        self.row = top;
+        let len = self.line_len();
+        if at > len {
+            let pad = " ".repeat(at - len);
+            self.lines[top].push_str(&pad);
+        }
+        self.col = at.min(self.line_len());
+        self.block_insert = Some(BlockInsert {
+            top,
+            bottom,
+            before: self.lines[top].chars().collect(),
+        });
+        self.anchor = None;
+        self.mode = Mode::Insert;
+        self.reset_pending();
+    }
+
+    fn finish_block_insert(&mut self) {
+        let Some(state) = self.block_insert.take() else {
+            return;
+        };
+        if self.mode != Mode::Insert {
+            return;
+        }
+        let after: Vec<char> = self.lines[state.top].chars().collect();
+        let (at, inserted) = inserted_segment(&state.before, &after);
+        if inserted.is_empty() {
+            return;
+        }
+        let bottom = state.bottom.min(self.lines.len().saturating_sub(1));
+        for row in state.top + 1..=bottom {
+            let len = self.line_len_at(row);
+            let pad = at.saturating_sub(len);
+            let text = format!("{}{inserted}", " ".repeat(pad));
+            let col = at.min(len);
+            let index = char_to_byte(&self.lines[row], col);
+            self.lines[row].insert_str(index, &text);
+        }
     }
 
     fn paste_register(&mut self, after: bool, count: usize) {
@@ -1627,15 +2080,52 @@ impl Editor {
             return;
         }
         let lines = self.register.lines.clone();
-        self.paste_lines(&lines, self.register.linewise, after, count);
+        self.paste_lines(
+            &lines,
+            self.register.linewise,
+            self.register.block,
+            after,
+            count,
+        );
     }
 
-    fn paste_lines(&mut self, lines: &[String], linewise: bool, after: bool, count: usize) {
+    fn paste_lines(
+        &mut self,
+        lines: &[String],
+        linewise: bool,
+        block: bool,
+        after: bool,
+        count: usize,
+    ) {
         if lines.is_empty() || count == 0 {
             return;
         }
         self.begin_change();
-        if linewise {
+        if block {
+            let start = if after && self.line_len() > 0 {
+                self.col + 1
+            } else {
+                self.col
+            };
+            let mut row = self.row;
+            for _ in 0..count.max(1) {
+                for line in lines {
+                    while row >= self.lines.len() {
+                        self.lines.push(String::new());
+                    }
+                    let len = self.line_len_at(row);
+                    let col = start.min(len);
+                    let pad = start.saturating_sub(len);
+                    let text = format!("{}{line}", " ".repeat(pad));
+                    let index = char_to_byte(&self.lines[row], col);
+                    self.lines[row].insert_str(index, &text);
+                    row += 1;
+                }
+            }
+            self.row = row.saturating_sub(1).min(self.lines.len() - 1);
+            self.col = start.min(self.line_len());
+            self.clamp_normal();
+        } else if linewise {
             let at = if after { self.row + 1 } else { self.row };
             for repeat in 0..count {
                 for (offset, line) in lines.iter().enumerate() {
@@ -1727,6 +2217,7 @@ impl Editor {
         self.count = None;
         self.op = None;
         self.pending_g = false;
+        self.pending_z = false;
         self.pending_find = None;
         self.pending_replace = false;
         self.pending_object = None;
@@ -1736,7 +2227,11 @@ impl Editor {
     fn cancel(&mut self) {
         self.reset_pending();
         self.anchor = None;
-        if matches!(self.mode, Mode::Insert | Mode::Visual | Mode::VisualLine) {
+        self.block_insert = None;
+        if matches!(
+            self.mode,
+            Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
+        ) {
             self.mode = Mode::Normal;
         }
         self.clamp_normal();
@@ -1802,6 +2297,7 @@ impl Editor {
         if self.lines.is_empty() {
             self.lines.push(String::new());
         }
+        self.block_insert = None;
         self.row = snapshot.row.min(self.lines.len() - 1);
         self.col = snapshot.col;
         self.mode = Mode::Normal;
@@ -1865,6 +2361,63 @@ fn toggle_case(ch: char) -> char {
     } else {
         ch.to_uppercase().next().unwrap_or(ch)
     }
+}
+
+/// Keys that walk the undo tree rather than editing: they never start or join
+/// a `.` recording.
+fn is_undo_redo(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('u') => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        KeyCode::Char('r') => key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    }
+}
+
+/// Replace a recorded leading count with the count typed before `.`. Vim
+/// applies the new count to the whole change, so `3x` followed by `2.`
+/// deletes two characters, not five.
+fn replace_repeat_count(mut keys: Vec<KeyEvent>, count: Option<usize>) -> Vec<KeyEvent> {
+    let Some(count) = count else {
+        return keys;
+    };
+    let starts_with_count = keys
+        .first()
+        .is_some_and(|key| matches!(key.code, KeyCode::Char('1'..='9')));
+    if starts_with_count {
+        while keys
+            .first()
+            .is_some_and(|key| matches!(key.code, KeyCode::Char('0'..='9')))
+        {
+            keys.remove(0);
+        }
+    }
+    let mut prefix: Vec<KeyEvent> = count
+        .to_string()
+        .chars()
+        .map(|ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE))
+        .collect();
+    prefix.extend(keys);
+    prefix
+}
+
+/// The insertion between `before` and `after`, as (char column, text).
+/// Used to replay a block insert: the prefix/suffix are unchanged edits.
+fn inserted_segment(before: &[char], after: &[char]) -> (usize, String) {
+    let mut prefix = 0;
+    while prefix < before.len() && prefix < after.len() && before[prefix] == after[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < before.len() - prefix
+        && suffix < after.len() - prefix
+        && before[before.len() - 1 - suffix] == after[after.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let inserted = after[prefix..after.len() - suffix].iter().collect();
+    (prefix, inserted)
 }
 
 fn char_to_byte(text: &str, char_index: usize) -> usize {
@@ -2084,6 +2637,192 @@ mod tests {
         let mut editor = editor_with("abc");
         press(&mut editor, "dw");
         assert_eq!(editor.take_yanked(), None);
+    }
+
+    #[test]
+    fn ctrl_shift_v_requests_a_clipboard_paste_in_insert_mode() {
+        let mut editor = Editor::new();
+        assert_eq!(
+            editor.handle_key(KeyEvent::new(
+                KeyCode::Char('v'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            )),
+            Outcome::PasteClipboard
+        );
+        // Terminals that apply Shift to the character and drop the modifier.
+        assert_eq!(
+            editor.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::CONTROL)),
+            Outcome::PasteClipboard
+        );
+        // Plain Ctrl-V keeps its old no-op, so the shortcut stays shift-only.
+        assert_eq!(ctrl(&mut editor, 'v'), Outcome::Ignored);
+
+        // In normal mode `v` still enters visual mode.
+        let mut editor = editor_with("abc");
+        press(&mut editor, "v");
+        assert_eq!(editor.mode(), Mode::Visual);
+    }
+
+    #[test]
+    fn ctrl_v_selects_a_rectangle_and_deletes_columns() {
+        let mut editor = editor_with("abc\ndef\nghi");
+        press(&mut editor, "l");
+        editor.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        assert_eq!(editor.mode(), Mode::VisualBlock);
+        // Rows 0-1, columns 1-2.
+        press(&mut editor, "jl");
+        let selection = editor.selection().expect("block selection");
+        assert!(selection.block);
+        assert!(editor.is_selected(0, 1));
+        assert!(editor.is_selected(1, 2));
+        assert!(!editor.is_selected(0, 0));
+        assert!(!editor.is_selected(2, 1));
+
+        press(&mut editor, "d");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.text(), "a\nd\nghi");
+    }
+
+    #[test]
+    fn block_yank_feeds_the_clipboard_as_columns() {
+        let mut editor = editor_with("abc\ndef");
+        editor.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        press(&mut editor, "jl");
+        press(&mut editor, "y");
+        assert_eq!(editor.take_yanked().as_deref(), Some("ab\nde"));
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn block_insert_replays_the_text_on_every_row() {
+        let mut editor = editor_with("aa\nbb\ncc");
+        editor.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL));
+        press(&mut editor, "j");
+        press(&mut editor, "I");
+        assert_eq!(editor.mode(), Mode::Insert);
+        press(&mut editor, "//");
+        editor.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.text(), "//aa\n//bb\ncc");
+    }
+
+    #[test]
+    fn visual_join_joins_every_selected_line() {
+        let mut editor = editor_with("one\ntwo\nthree\nfour");
+        press(&mut editor, "vjj");
+        press(&mut editor, "J");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.text(), "one two three\nfour");
+
+        let mut editor = editor_with("a\nb\nc");
+        press(&mut editor, "Vj");
+        press(&mut editor, "J");
+        assert_eq!(editor.text(), "a b\nc");
+    }
+
+    #[test]
+    fn dot_repeats_the_last_change() {
+        let mut editor = editor_with("abcdefgh");
+        press(&mut editor, "3x");
+        assert_eq!(editor.text(), "defgh");
+        // The count before `.` replaces the recorded count.
+        press(&mut editor, "2.");
+        assert_eq!(editor.text(), "fgh");
+
+        // Insert-mode text is part of the change and is replayed.
+        let mut editor = editor_with("one\ntwo");
+        press(&mut editor, "iX");
+        key(&mut editor, KeyCode::Esc);
+        assert_eq!(editor.text(), "Xone\ntwo");
+        press(&mut editor, "j0.");
+        assert_eq!(editor.text(), "Xone\nXtwo");
+    }
+
+    #[test]
+    fn dot_repeats_an_implicit_insert_session() {
+        // The prompt starts in insert mode; there is no `i` key to record, but
+        // `.` should still replay what was typed.
+        let mut editor = Editor::new();
+        press(&mut editor, "ab");
+        key(&mut editor, KeyCode::Esc);
+        press(&mut editor, ".");
+        assert_eq!(editor.text(), "aabb");
+    }
+
+    #[test]
+    fn motions_do_not_become_dot_repeats() {
+        let mut editor = editor_with("abc");
+        press(&mut editor, "x");
+        assert_eq!(editor.text(), "bc");
+        press(&mut editor, "w");
+        press(&mut editor, ".");
+        // The repeat still deletes a character, not the motion.
+        assert_eq!(editor.text(), "b");
+    }
+
+    #[test]
+    fn ctrl_a_and_ctrl_x_adjust_numbers() {
+        let mut editor = editor_with("n = 41");
+        press(&mut editor, "ww");
+        assert_eq!(editor.col, 4);
+        assert_eq!(ctrl(&mut editor, 'a'), Outcome::Ignored);
+        assert_eq!(editor.text(), "n = 42");
+        ctrl(&mut editor, 'x');
+        assert_eq!(editor.text(), "n = 41");
+        press(&mut editor, "3");
+        ctrl(&mut editor, 'a');
+        assert_eq!(editor.text(), "n = 44");
+
+        let mut editor = editor_with("007");
+        ctrl(&mut editor, 'a');
+        assert_eq!(editor.text(), "008");
+
+        let mut editor = editor_with("-5");
+        ctrl(&mut editor, 'a');
+        assert_eq!(editor.text(), "-4");
+    }
+
+    #[test]
+    fn zz_centers_the_cursor_row() {
+        let text = (0..40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut editor = editor_with(&text);
+        press(&mut editor, "10G");
+        press(&mut editor, "zz");
+        let layout = editor.layout(80, 5);
+        assert_eq!(layout.cursor_line, 9);
+        assert_eq!(layout.offset, 7);
+    }
+
+    #[test]
+    fn visual_shift_indents_and_outdents_lines() {
+        let mut editor = editor_with("a\nb\nc");
+        press(&mut editor, "Vj>");
+        assert_eq!(editor.mode(), Mode::Normal);
+        assert_eq!(editor.text(), "    a\n    b\nc");
+        press(&mut editor, "Vj<");
+        assert_eq!(editor.text(), "a\nb\nc");
+
+        // Visual block shifts whole lines too.
+        let mut editor = editor_with("aa\nbb");
+        ctrl(&mut editor, 'v');
+        press(&mut editor, "j>");
+        assert_eq!(editor.text(), "    aa\n    bb");
+    }
+
+    #[test]
+    fn normal_shift_keys_still_switch_panes() {
+        let mut editor = editor_with("x");
+        assert_eq!(
+            key(&mut editor, KeyCode::Char('>')),
+            Outcome::Action("pane-next")
+        );
+        assert_eq!(
+            key(&mut editor, KeyCode::Char('<')),
+            Outcome::Action("pane-prev")
+        );
     }
 
     #[test]

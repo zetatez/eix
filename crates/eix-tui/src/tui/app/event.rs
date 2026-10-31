@@ -34,6 +34,19 @@ impl App {
         self.input.paste(text);
     }
 
+    /// Paste from the desktop clipboard through the same path as a terminal
+    /// paste, so a copied image path attaches instead of becoming text.
+    fn paste_clipboard(&mut self) {
+        let Some(text) = crate::tui::read_clipboard() else {
+            self.status = "clipboard is empty or unavailable".into();
+            return;
+        };
+        // `handle_paste` overwrites this for image attachments; for plain text
+        // it leaves the status alone.
+        self.status = format!("pasted {} chars", text.chars().count());
+        self.handle_paste(&text);
+    }
+
     /// Mouse clicks focus a pane; dragging selects transcript text and copies
     /// it on release. A click without a drag still toggles the block under the
     /// cursor, except that clicking a subagent card opens its session. The
@@ -1781,6 +1794,7 @@ impl App {
             Outcome::Submit => self.submit(tx),
             Outcome::FilePicker => self.open_picker(PickerKind::Files, tx),
             Outcome::History(delta) => self.navigate_history(delta),
+            Outcome::PasteClipboard => self.paste_clipboard(),
             Outcome::Action(id) if self.overlay_closed() => {
                 // The editor still knows the old Vim-adjacent TUI shortcuts
                 // (`q`, `Z`, `<`, `>`, Tab). They are only allowed when the
