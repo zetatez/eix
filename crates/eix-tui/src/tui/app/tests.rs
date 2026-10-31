@@ -9197,6 +9197,125 @@ fn submitting_while_busy_queues_and_flushes_when_idle() {
 }
 
 #[test]
+fn cancelling_a_turn_discards_its_queue_and_keeps_it_struck_through() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    for text in ["first queued", "second queued"] {
+        app.input.set_text(text);
+        app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    }
+    assert_eq!(app.queue_len("s1"), 2);
+    while rx.try_recv().is_ok() {}
+
+    app.cancel(&tx);
+
+    assert!(matches!(rx.try_recv(), Ok(Command::Cancel(id)) if id == "s1"));
+    assert_eq!(app.queue_len("s1"), 0, "the queue is discarded");
+    assert_eq!(app.status, "cancelling · 2 queued prompt(s) dropped");
+    let kept = app.queues.get("s1").expect("kept only for display");
+    assert_eq!(kept.len(), 2);
+    assert!(kept.iter().all(|prompt| prompt.cancelled));
+
+    // The discarded prompts must never reach the daemon, not even when the
+    // session reports idle again: that is what polluted the next turn.
+    app.views[0].session.status = SessionStatus::Idle;
+    app.tick(&tx);
+    while let Ok(command) = rx.try_recv() {
+        assert!(
+            !matches!(command, Command::Submit { .. }),
+            "a discarded prompt was sent after the cancel"
+        );
+    }
+
+    // The next turn replaces them, so the struck-through rows do not linger.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "turn.started",
+            serde_json::json!({"session_id": "s1", "turn_id": "turn-1"}),
+        )),
+        &tx,
+    );
+    assert!(
+        app.queues.get("s1").is_none_or(VecDeque::is_empty),
+        "a new turn clears the cancelled rows"
+    );
+}
+
+#[test]
+fn a_discarded_queue_row_renders_struck_through() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("do the thing");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.cancel(&tx);
+    app.views[0].session.status = SessionStatus::Idle;
+
+    let rendered = render_text(&mut app, 70, 20);
+    assert!(rendered.contains("cancelled"), "{rendered}");
+    assert!(!rendered.contains("⏳ queued"), "{rendered}");
+
+    let backend = ratatui::backend::TestBackend::new(70, 20);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .any(|cell| cell.modifier.contains(Modifier::CROSSED_OUT)),
+        "the discarded prompt is struck through"
+    );
+}
+
+#[test]
+fn cancelling_also_drops_the_prompt_already_handed_to_the_daemon() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.views[0].session.status = SessionStatus::Running;
+    app.queued_inflight = Some(("s1".into(), "in flight".into()));
+
+    app.cancel(&tx);
+
+    assert!(app.queued_inflight.is_none());
+    assert_eq!(app.queue_len("s1"), 0);
+    // The busy race must not put the cancelled prompt back into the queue.
+    app.handle_event(
+        Event::Error {
+            context: "submit".into(),
+            message: "session s1 is already running".into(),
+        },
+        &tx,
+    );
+    assert_eq!(app.queue_len("s1"), 0);
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(command, Command::Submit { .. }));
+    }
+}
+
+#[test]
+fn a_cancelled_queue_row_cannot_be_recalled() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("dropped");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.cancel(&tx);
+
+    assert_eq!(app.take_queued("s1", 0), None);
+    assert!(app.input.is_empty());
+}
+
+#[test]
 fn double_clicking_a_queued_prompt_restores_it_to_the_input() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = app_with_panes(&["s1"]);

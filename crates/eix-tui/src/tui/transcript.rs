@@ -275,7 +275,7 @@ enum Block {
 pub fn render_with_subagents(
     events: &[SessionEvent],
     live: Option<Live<'_>>,
-    queued: &[String],
+    queued: &[QueuedPrompt],
     folds: &HashMap<FoldId, bool>,
     width: usize,
     theme: Theme,
@@ -364,7 +364,7 @@ pub fn render_history_with_subagents(
 /// every frame because it only looks at text that is still changing.
 pub fn render_tail(
     live: Option<Live<'_>>,
-    queued: &[String],
+    queued: &[QueuedPrompt],
     folds: &HashMap<FoldId, bool>,
     width: usize,
     theme: Theme,
@@ -782,7 +782,7 @@ pub(crate) fn waiting_dots(tick: u64) -> &'static str {
 fn append_tail(
     out: &mut Transcript,
     live: Option<Live<'_>>,
-    queued: &[String],
+    queued: &[QueuedPrompt],
     folds: &HashMap<FoldId, bool>,
     width: usize,
     theme: Theme,
@@ -822,10 +822,19 @@ fn append_tail(
     }
     if !queued.is_empty() {
         out.blank();
-        for (index, text) in queued.iter().enumerate() {
-            queued_prompt(out, index, text, width, theme);
+        for (index, prompt) in queued.iter().enumerate() {
+            queued_prompt(out, index, prompt, width, theme);
         }
     }
+}
+
+/// A prompt parked under the live turn until its session goes idle. When the
+/// user cancels the turn the queue is discarded: those entries stay on screen
+/// struck through so the drop is visible, but they are never sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueuedPrompt {
+    pub text: String,
+    pub cancelled: bool,
 }
 
 /// One collected block plus the event sequence that last changed it. The
@@ -2411,23 +2420,37 @@ fn agent_result_body(output: &str) -> &str {
 
 /// A queued prompt waits here until the running turn finishes. Every wrapped
 /// row records the queue entry it belongs to, so the whole prompt is clickable.
-fn queued_prompt(out: &mut Transcript, index: usize, text: &str, width: usize, theme: Theme) {
-    let prefix = "  ⏳ queued  ";
+/// Entries a cancel discarded are struck through: they are shown once, then
+/// cleared when the next turn starts.
+fn queued_prompt(
+    out: &mut Transcript,
+    index: usize,
+    prompt: &QueuedPrompt,
+    width: usize,
+    theme: Theme,
+) {
+    let prefix = if prompt.cancelled {
+        "  ⏳ cancelled  "
+    } else {
+        "  ⏳ queued  "
+    };
     let prefix_width = UnicodeWidthStr::width(prefix);
-    let style = Style::default().fg(theme.function.unwrap_or(WARN));
-    let wrapped = wrap_text(text, width.saturating_sub(prefix_width).max(1));
+    let mut head = Style::default().fg(theme.function.unwrap_or(WARN));
+    let mut body = dim(theme);
+    if prompt.cancelled {
+        head = head.add_modifier(Modifier::CROSSED_OUT);
+        body = body.add_modifier(Modifier::CROSSED_OUT);
+    }
+    let wrapped = wrap_text(&prompt.text, width.saturating_sub(prefix_width).max(1));
     for (part, segment) in wrapped.into_iter().enumerate() {
         let lead = if part == 0 {
-            Span::styled(prefix, style)
+            Span::styled(prefix, head)
         } else {
             Span::raw(" ".repeat(prefix_width))
         };
         let line = out.lines.len();
         out.push(
-            right_align(
-                Line::from(vec![lead, Span::styled(segment, dim(theme))]),
-                width,
-            ),
+            right_align(Line::from(vec![lead, Span::styled(segment, body)]), width),
             None,
         );
         out.queued_lines.push((line, index));

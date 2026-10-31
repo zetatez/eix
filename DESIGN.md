@@ -403,7 +403,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `/fzf` / `/grep` / `/git` | picker；`/fzf` 插入 `@路径`（旧名 `/files` 仍可用），`/grep [query]` 搜索内容并插入 `@路径:行号`，`/git` 插入 worktree 路径或分支名（旧名 `/worktrees`、`/branches` 仍可用） |
 | `/processes` / `/approvals` | 进程 / 审批收件箱 |
 | `/mcp` / `/todos` | MCP server picker / 任务列表 picker（均可搜索和预览；`/mcp` 中 `Space` 启用/停用 server） |
-| `/cancel` | 取消运行 |
+| `/cancel` | 取消运行（同时丢弃该 session 的排队 prompt） |
 | `/perm` | picker 搜索并选择 `plan` / `build` / `auto` / `full`；也可直接带 mode；旧名 `/mode` 仍可用 |
 | `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
@@ -428,6 +428,9 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 折叠摘要给出，不再重复 `input` / `output` 标签；摘要因宽度截断时，展开后会在正文补回完整命令。
 `thinking` 与工具块都可用鼠标点击折叠；排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
 双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
+取消 turn（`/cancel`、`Esc Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
+prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们以删除线样式的 `⏳ cancelled`
+行留在原处，下一次 turn 开始时清除。
 消息正文（用户消息与 agent 输出）经 `tui/markdown.rs` 渲染：pulldown-cmark 解析 CommonMark
 与 GFM 表格/任务列表/删除线，转成保留样式的 `Line`；链接显示目标地址，点击链接文字
 或地址会用系统 opener 打开（仅 `http://` / `https://` / `mailto:` / `file://`），相对
@@ -1401,7 +1404,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/grep [query]` | 内容 picker：搜索 workspace 文件内容，选中后插入 `@path:line`；可直接带初始查询 |
 | `/git` | git picker：worktrees + branches，选中后插入 worktree 路径或分支名（旧名 `/worktrees`、`/branches` 仍可用） |
 | `/processes` / `/approvals` | 背景进程列表 / 审批收件箱 |
-| `/cancel` | 取消运行 |
+| `/cancel` | 取消运行（同时丢弃该 session 的排队 prompt） |
 | `/model [id]` | 打开可搜索的模型 picker：合并默认 provider 的 model、所有 `providers.*` 自动拉取的 `/models` 和 `models:`（含变体行）；直接 `/model provider/model#variant` 可固定到某个模型 |
 | `/model-plan [id]` | 为当前 session 固定 Plan 模式模型（同样支持 picker 与 `id#variant`）；`default` 清除，回退到 `model_roles.plan` 或 `/model` |
 | `/agents [name]` | 选择当前 session 的 primary agent；`build` / `plan` 是内置的 |

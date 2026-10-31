@@ -1291,7 +1291,12 @@ impl App {
                             // The daemon still considered the turn busy (the
                             // completion notification and the turns map race).
                             // Put it back at the head and retry on the next tick.
-                            self.queues.entry(session_id).or_default().push_front(text);
+                            self.queues.entry(session_id).or_default().push_front(
+                                transcript::QueuedPrompt {
+                                    text,
+                                    cancelled: false,
+                                },
+                            );
                         } else if let Some((session_id, draft)) = self.pending_draft.take() {
                             if message.contains("already running") {
                                 // The local status was stale: queue the prompt
@@ -2006,13 +2011,21 @@ impl App {
     }
 
     pub(super) fn cancel(&mut self, tx: &UnboundedSender<Command>) {
-        if let Some(view) = self.focused_view() {
-            let session_id = view.session.id.clone();
-            self.status = "cancelling…".into();
-            let _ = tx.send(Command::Cancel(session_id));
-        } else {
+        let Some(view) = self.focused_view() else {
             self.status = "no session".into();
-        }
+            return;
+        };
+        let session_id = view.session.id.clone();
+        // Cancelling the turn also discards everything parked behind it: those
+        // prompts never reach a turn, so the next question is not polluted by
+        // them. The pane keeps the texts struck through to show the drop.
+        let dropped = self.discard_queue(&session_id);
+        self.status = if dropped > 0 {
+            format!("cancelling · {dropped} queued prompt(s) dropped")
+        } else {
+            "cancelling…".into()
+        };
+        let _ = tx.send(Command::Cancel(session_id));
     }
 }
 

@@ -166,6 +166,9 @@ impl App {
                 // so adopt its id here; otherwise the stream stays keyed on
                 // the previous turn and drops every delta.
                 if let Ok(started) = serde_json::from_value::<TurnRef>(notification.params) {
+                    // A new turn replaces the prompts an earlier cancel
+                    // discarded, so their struck-through rows do not linger.
+                    self.clear_cancelled(&started.session_id);
                     if let Some(view) = self
                         .views
                         .iter_mut()

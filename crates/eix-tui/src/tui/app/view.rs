@@ -382,7 +382,7 @@ impl App {
         // Stored history is rendered once and cached; only the live tail is
         // rebuilt on each frame. This keeps streaming cheap for long sessions.
         self.views[index].ensure_history(inner_width.max(1), theme);
-        let queued: Vec<String> = self
+        let queued: Vec<transcript::QueuedPrompt> = self
             .queues
             .get(&session_id)
             .map(|queue| queue.iter().cloned().collect())

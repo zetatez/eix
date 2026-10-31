@@ -380,6 +380,9 @@ impl App {
         from_prompt: bool,
         images: Vec<String>,
     ) {
+        // A fresh submit starts a new turn, so prompts an earlier cancel
+        // discarded no longer need their struck-through rows.
+        self.clear_cancelled(session_id);
         self.submitting = true;
         self.submitting_session = Some(session_id.to_string());
         self.error = None;
@@ -408,8 +411,11 @@ impl App {
         tx: &UnboundedSender<Command>,
     ) {
         let queue = self.queues.entry(session_id.clone()).or_default();
-        queue.push_back(text.to_string());
-        let pending = queue.len();
+        queue.push_back(transcript::QueuedPrompt {
+            text: text.to_string(),
+            cancelled: false,
+        });
+        let pending = queue.iter().filter(|prompt| !prompt.cancelled).count();
         let insert = self.input.mode() == Mode::Insert;
         self.input.clear();
         if insert {
@@ -426,7 +432,8 @@ impl App {
     }
 
     /// Drain at most one queued prompt for an idle session. Called on every
-    /// tick, which also retries after a transient `busy` race.
+    /// tick, which also retries after a transient `busy` race. Entries a
+    /// cancel discarded are skipped for good, so they never reach a turn.
     pub(super) fn flush_queues(&mut self, tx: &UnboundedSender<Command>) {
         if self.submitting {
             return;
@@ -434,15 +441,25 @@ impl App {
         let Some(session_id) = self
             .queues
             .iter()
-            .find(|(id, queue)| !queue.is_empty() && !self.session_busy(id))
+            .find(|(id, queue)| {
+                queue.iter().any(|prompt| !prompt.cancelled) && !self.session_busy(id)
+            })
             .map(|(id, _)| id.clone())
+        else {
+            return;
+        };
+        let Some(index) = self
+            .queues
+            .get(&session_id)
+            .and_then(|queue| queue.iter().position(|prompt| !prompt.cancelled))
         else {
             return;
         };
         let Some(text) = self
             .queues
             .get_mut(&session_id)
-            .and_then(VecDeque::pop_front)
+            .and_then(|queue| queue.remove(index))
+            .map(|prompt| prompt.text)
         else {
             return;
         };
@@ -450,18 +467,73 @@ impl App {
     }
 
     pub(super) fn queue_len(&self, session_id: &str) -> usize {
-        self.queues.get(session_id).map(VecDeque::len).unwrap_or(0)
+        self.queues
+            .get(session_id)
+            .map(|queue| queue.iter().filter(|prompt| !prompt.cancelled).count())
+            .unwrap_or(0)
     }
 
     /// Remove one queued prompt and return its text. The caller puts it back
-    /// into the prompt so the user can edit or resend it.
+    /// into the prompt so the user can edit or resend it. A discarded entry
+    /// has already been dropped, so it cannot be recalled.
     pub(super) fn take_queued(&mut self, session_id: &str, index: usize) -> Option<String> {
         let queue = self.queues.get_mut(session_id)?;
-        let text = queue.remove(index)?;
+        if queue.get(index).is_none_or(|prompt| prompt.cancelled) {
+            return None;
+        }
+        let text = queue.remove(index)?.text;
         if queue.is_empty() {
             self.queues.remove(session_id);
         }
         Some(text)
+    }
+
+    /// Cancel discards everything parked behind `session_id`. The texts stay in
+    /// the queue (struck through) so the pane can show what was dropped, but
+    /// `flush_queues` never sends them. Returns how many were discarded.
+    pub(super) fn discard_queue(&mut self, session_id: &str) -> usize {
+        let mut dropped = 0;
+        if let Some(queue) = self.queues.get_mut(session_id) {
+            for prompt in queue.iter_mut() {
+                if !prompt.cancelled {
+                    prompt.cancelled = true;
+                    dropped += 1;
+                }
+            }
+        }
+        // A prompt already handed to the daemon (the busy race) is in the
+        // daemon queue; the cancel request drops it there. Mirror it here so
+        // the "already running" error cannot put it back after the cancel.
+        let inflight = match self.queued_inflight.take() {
+            Some((id, text)) if id == session_id => Some(text),
+            other => {
+                self.queued_inflight = other;
+                None
+            }
+        };
+        if let Some(text) = inflight {
+            self.queues
+                .entry(session_id.to_string())
+                .or_default()
+                .push_front(transcript::QueuedPrompt {
+                    text,
+                    cancelled: true,
+                });
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// Forget the prompts a cancel discarded. A new turn replaces them, so the
+    /// struck-through rows do not linger under it.
+    pub(super) fn clear_cancelled(&mut self, session_id: &str) {
+        let Some(queue) = self.queues.get_mut(session_id) else {
+            return;
+        };
+        queue.retain(|prompt| !prompt.cancelled);
+        if queue.is_empty() {
+            self.queues.remove(session_id);
+        }
     }
 
     /// Schedule an interrupted turn for automatic continuation. The session

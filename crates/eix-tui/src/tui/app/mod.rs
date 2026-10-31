@@ -570,7 +570,7 @@ struct TailKey {
     text_len: usize,
     reasoning_len: usize,
     reasoning_open: Option<bool>,
-    queued: Vec<String>,
+    queued: Vec<transcript::QueuedPrompt>,
     /// Waiting dots advance with the 200 ms tick and only matter while the
     /// model has produced nothing yet.
     dots: Option<&'static str>,
@@ -810,7 +810,13 @@ impl SessionView {
 
     /// Render the in-flight turn only when its inputs changed. A 200 ms tick or
     /// an unrelated notification no longer re-parses a streaming message.
-    fn ensure_tail(&mut self, width: usize, theme: Theme, tick: u64, queued: &[String]) {
+    fn ensure_tail(
+        &mut self,
+        width: usize,
+        theme: Theme,
+        tick: u64,
+        queued: &[transcript::QueuedPrompt],
+    ) {
         let (text_len, reasoning_len) = self
             .stream
             .as_ref()
@@ -2337,8 +2343,9 @@ pub struct App {
     /// every Ctrl-J/Ctrl-K.
     history_entries: Option<(String, u64, Rc<Vec<String>>)>,
     /// Prompts submitted while their session was busy, keyed by session id.
-    /// `tick` drains one at a time as sessions go idle.
-    queues: HashMap<String, VecDeque<String>>,
+    /// `tick` drains one at a time as sessions go idle. Entries a cancel
+    /// discarded stay here struck through until the next turn clears them.
+    queues: HashMap<String, VecDeque<transcript::QueuedPrompt>>,
     /// Interrupted turns noticed while attaching. `tick` continues them one at
     /// a time once no other submit is in flight.
     pending_resumes: VecDeque<String>,
