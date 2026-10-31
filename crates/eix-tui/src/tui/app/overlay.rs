@@ -510,8 +510,8 @@ impl App {
         self.theme = Theme::from_config(&self.theme_config);
         self.status = if value == THEME_DEFAULT_VALUE {
             "colorscheme → default".into()
-        } else if let Some(preset) = theme_preset(value) {
-            format!("colorscheme → {} ({})", preset.name, preset.description)
+        } else if let Some(source) = self.theme_config.source() {
+            format!("colorscheme → {} ({})", source.name(), source.description())
         } else {
             format!("colorscheme → {value}")
         };
@@ -1163,7 +1163,7 @@ impl App {
             self.status = "todos: loading…".into();
             let _ = tx.send(Command::ListTodos { session_id });
         } else if kind == PickerKind::Themes {
-            picker.set_items(theme_picker_items());
+            picker.set_items(theme_picker_items(&self.theme_config.custom));
             let current = self.theme.preset.unwrap_or(THEME_DEFAULT_VALUE);
             picker.selected = picker
                 .items

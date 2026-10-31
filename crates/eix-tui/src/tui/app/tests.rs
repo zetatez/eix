@@ -5068,7 +5068,9 @@ fn theme_preview_waits_for_the_tick_so_a_held_key_reflows_once() {
 
     app.tick(&tx);
     let landed = app.picker.as_ref().expect("picker open").selected;
-    let expected = theme_picker_items()[landed].value.clone();
+    let expected = theme_picker_items(&app.theme_config.custom)[landed]
+        .value
+        .clone();
     assert_eq!(
         app.theme.preset,
         (expected != THEME_DEFAULT_VALUE).then_some(expected.as_str())
@@ -5096,7 +5098,7 @@ fn cancelled_theme_preview_leaves_no_staged_palette() {
 
 #[test]
 fn theme_picker_lists_default_then_sorted_presets() {
-    let items = theme_picker_items();
+    let items = theme_picker_items(&Default::default());
     let values: Vec<&str> = items.iter().map(|item| item.value.as_str()).collect();
     let mut presets: Vec<&str> = THEME_PRESETS.iter().map(|preset| preset.name).collect();
     // Light palettes first, then dark, each group alphabetical by scheme.
@@ -5109,6 +5111,48 @@ fn theme_picker_lists_default_then_sorted_presets() {
         .collect();
     assert_eq!(values, expected);
     assert_eq!(values[0], THEME_DEFAULT_VALUE);
+}
+
+#[test]
+fn theme_picker_appends_custom_palettes_after_presets() {
+    let custom = std::collections::BTreeMap::from([
+        (
+            "zebra".to_string(),
+            eix_core::CustomTheme {
+                normal: Some("#dddddd".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "paper".to_string(),
+            eix_core::CustomTheme {
+                background: Some("#fbfaf6".into()),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let items = theme_picker_items(&custom);
+    let values: Vec<&str> = items.iter().map(|item| item.value.as_str()).collect();
+
+    // Built-ins keep their grouped order; user palettes follow, sorted by name.
+    let builtin_end = 1 + THEME_PRESETS.len();
+    let mut presets: Vec<&str> = THEME_PRESETS.iter().map(|preset| preset.name).collect();
+    presets.sort_by_key(|name| {
+        let (brightness, scheme) = name.split_once('-').expect("brightness prefix");
+        (brightness == "dark", scheme)
+    });
+    assert_eq!(&values[builtin_end..], ["paper", "zebra"]);
+    assert_eq!(&values[1..builtin_end], presets);
+
+    // The preview shows the palette's own slots so two custom themes are
+    // distinguishable before applying them.
+    let paper = items.iter().find(|item| item.value == "paper").unwrap();
+    let preview = paper
+        .preview
+        .as_deref()
+        .expect("custom theme has a preview");
+    assert!(preview.contains("#fbfaf6"), "{preview}");
+    assert_eq!(paper.detail.as_deref(), Some("[theme.custom]"));
 }
 
 #[test]

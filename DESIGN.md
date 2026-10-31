@@ -437,11 +437,15 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 恢复打开前的配色；不再通过 `/colorscheme <name>` 直接切换。内置 preset 统一命名为
 `<light|dark>-<scheme>`（如 `dark-github`、`light-github`），覆盖 GitHub、One、Monokai、
 Breakers、Gruvbox、Catppuccin、Rosé Pine、Sixteen、Solarized 以及 Vim 的 Delek、Ron、Desert 的
-亮色/暗色版本；`light-eink` 提供墨水屏纸感配色。`light-eix` / `dark-eix` 是 eix 自有配色：
-暖纸/深墨底配近黑墨色正文，靛蓝、赭黄、绛红三组低饱和强调色只用于标示结构，正文与数学公式
-保持期刊排版式的克制对比。亮色主题下
+亮色/暗色版本；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色，
+按彩色墨水屏（Kaleido）的思路取色：暖新闻纸/深色卡纸底、柔炭墨正文，强调色用雾面
+鼠尾草绿、靛蓝、赤陶三组粉彩，公式与标题像纸上的印花墨色而不是发光的语法色。亮色主题下
 模式徽标会保留色相并自动压暗，保证至少 3:1 的对比度。预设里的 `background` 会同时应用到转录区、
-colorscheme picker 和其他浮层；默认配色和没有 `background` 的自定义配色继续使用终端背景。
+colorscheme picker 和其他浮层；默认配色继续使用终端背景。
+`[theme.custom.<name>]` 定义具名自定义主题（九个槽位全部可选，未填的槽位回落到该元素的默认色），
+`preset` 先查内置表再查 `custom`，同名遮蔽内置预设、颜色解析失败都在加载时报错而不是静默回退；
+自定义主题同样出现在 picker 末尾并按名字排序。`[theme]` 不再接受散落的槽位覆盖键，
+避免同一套配色出现两套互相覆盖的来源。
 输入框不再使用独立的 `panel` 填充，始终跟随主题 `background`（默认即终端背景）。
 picker 里选定的 preset 会在退出（含 `Ctrl-C` / `Ctrl-D`）时写入 `<data_dir>/prefs.json`，下次启动
 自动恢复并覆盖 `[theme] preset`；选 `default` 也会被记住（清除 preset），不会回落到配置文件里的

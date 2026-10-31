@@ -26,14 +26,15 @@ pub mod skills;
 pub use agents::{find_agent, load_agents, AgentRole, AgentSpec};
 pub use commands::{expand as expand_command, load_commands, CustomCommand};
 pub use config::{
-    load_cli_config, models_endpoint, subagent_concurrency_supported, theme_preset, CliConfig,
-    CompatConfig, Config, ConfigError, ContextConfig, FormatterConfig, FormattersConfig,
-    ImagesConfig, IntegrationConfig, LspConfig, LspServerConfig, MathConfig, McpConfig,
-    McpServerConfig, ModelConfig, ModelInfo, ModelRole, ModelRolesConfig, ModelRoute,
-    NotificationsConfig, PermissionAction, PermissionRule, PromptProfile, ProviderConfig,
-    ProviderKind, ProviderOAuthConfig, ProviderSource, RepoIntegrationConfig, RuleSource,
-    SandboxMode, ServerConfig, ThemeConfig, ThemePreset, ToolsConfig, WorktreeConfig,
-    DEFAULT_MAX_PARALLEL_SUBAGENTS, SUBAGENT_CONCURRENCY_OPTIONS, THEME_PRESETS,
+    load_cli_config, models_endpoint, normalize_theme_name, subagent_concurrency_supported,
+    theme_preset, CliConfig, CompatConfig, Config, ConfigError, ContextConfig, CustomTheme,
+    FormatterConfig, FormattersConfig, ImagesConfig, IntegrationConfig, LspConfig, LspServerConfig,
+    MathConfig, McpConfig, McpServerConfig, ModelConfig, ModelInfo, ModelRole, ModelRolesConfig,
+    ModelRoute, NotificationsConfig, PermissionAction, PermissionRule, PromptProfile,
+    ProviderConfig, ProviderKind, ProviderOAuthConfig, ProviderSource, RepoIntegrationConfig,
+    RuleSource, SandboxMode, ServerConfig, ThemeColor, ThemeConfig, ThemePreset, ThemeSource,
+    ToolsConfig, WorktreeConfig, DEFAULT_MAX_PARALLEL_SUBAGENTS, SUBAGENT_CONCURRENCY_OPTIONS,
+    THEME_PRESETS,
 };
 pub use context::{
     ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,

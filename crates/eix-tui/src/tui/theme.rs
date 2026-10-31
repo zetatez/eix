@@ -5,14 +5,18 @@
 //! optional palette: every consumer falls back to a fixed color when a field is
 //! `None`.
 
+use std::collections::HashSet;
+use std::sync::{Mutex, OnceLock};
+
 use ratatui::style::Color;
 
-use eix_core::{theme_preset, ThemeConfig, ThemePreset};
+use eix_core::{ThemeColor, ThemeConfig};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Theme {
-    /// Whole-terminal background. Only set by a built-in preset, so the
-    /// fallback stays "whatever the terminal is already using".
+    /// Whole-terminal background. Only set when the chosen palette has a
+    /// `background` slot, so the fallback stays "whatever the terminal is
+    /// already using".
     pub background: Option<Color>,
     pub normal: Option<Color>,
     pub comment: Option<Color>,
@@ -23,77 +27,80 @@ pub struct Theme {
     pub diff_delete: Option<Color>,
     /// Bubble/menu background.
     pub panel: Option<Color>,
-    /// Name of the preset this palette came from, if any.
+    /// Name of the preset or custom palette this came from, if any.
     pub preset: Option<&'static str>,
 }
 
 impl Theme {
-    /// Build a palette from config: the `preset` (if any) first, then explicit
-    /// per-slot overrides. Unknown colors fall back to the default `None`,
-    /// which makes each consumer use its built-in color.
+    /// Build a palette from config. `preset` names a built-in palette or an
+    /// entry in `[theme.custom]`; a slot the chosen palette leaves unset falls
+    /// back to the color its consumer uses without any theme.
+    ///
+    /// Colors are parsed by `[theme]` validation at load time, so a typo is a
+    /// startup error rather than a slot that keeps its fallback.
     pub fn from_config(config: &ThemeConfig) -> Self {
-        let preset = config.preset.as_deref().and_then(theme_preset);
-        let base = |slot: fn(&ThemePreset) -> Option<&'static str>| {
-            preset.and_then(slot).and_then(parse_color)
+        let source = config.source();
+        let slot = |name: &str| {
+            source
+                .as_ref()
+                .and_then(|source| source.slot(name))
+                .and_then(parse_color)
         };
-        let effective =
-            |value: &Option<String>, slot: fn(&ThemePreset) -> Option<&'static str>| match value
-                .as_deref()
-            {
-                Some(value) => parse_color(value).or_else(|| base(slot)),
-                None => base(slot),
-            };
         Self {
-            background: base(|preset| preset.background),
-            normal: effective(&config.normal, |preset| preset.normal),
-            comment: effective(&config.comment, |preset| preset.comment),
-            string: effective(&config.string, |preset| preset.string),
-            function: effective(&config.function, |preset| preset.function),
-            error: effective(&config.error, |preset| preset.error),
-            diff_add: effective(&config.diff_add, |preset| preset.diff_add),
-            diff_delete: effective(&config.diff_delete, |preset| preset.diff_delete),
-            panel: effective(&config.panel, |preset| preset.panel),
-            preset: preset.map(|preset| preset.name),
+            background: slot("background"),
+            normal: slot("normal"),
+            comment: slot("comment"),
+            string: slot("string"),
+            function: slot("function"),
+            error: slot("error"),
+            diff_add: slot("diff_add"),
+            diff_delete: slot("diff_delete"),
+            panel: slot("panel"),
+            preset: source.as_ref().map(|source| intern(source.name())),
         }
     }
 }
 
+/// `Theme` is `Copy` and travels by value through every draw call, so the name
+/// stays a `&'static str` even when it came from `[theme.custom]`. Names are
+/// interned once each, which bounds the leak to the number of distinct palettes
+/// a session ever selects.
+fn intern(name: &str) -> &'static str {
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(name) = names.get(name) {
+        return name;
+    }
+    let leaked: &'static str = Box::leak(name.to_string().into_boxed_str());
+    names.insert(leaked);
+    leaked
+}
+
 /// Parse `#rrggbb`, an ANSI index, or a common color name.
 pub fn parse_color(value: &str) -> Option<Color> {
-    let value = value.trim();
-    if let Some(hex) = value.strip_prefix('#') {
-        if hex.len() == 6 {
-            let red = u8::from_str_radix(&hex[0..2], 16).ok()?;
-            let green = u8::from_str_radix(&hex[2..4], 16).ok()?;
-            let blue = u8::from_str_radix(&hex[4..6], 16).ok()?;
-            return Some(Color::Rgb(red, green, blue));
-        }
-        return None;
-    }
-    if let Ok(index) = value.parse::<u8>() {
-        return Some(Color::Indexed(index));
-    }
-    Some(
-        match value.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
-            "black" => Color::Black,
-            "red" => Color::Red,
-            "green" => Color::Green,
-            "yellow" => Color::Yellow,
-            "blue" => Color::Blue,
-            "magenta" => Color::Magenta,
-            "cyan" => Color::Cyan,
-            "gray" | "grey" => Color::Gray,
-            "darkgray" | "darkgrey" => Color::DarkGray,
-            "white" => Color::White,
-            "lightred" => Color::LightRed,
-            "lightgreen" => Color::LightGreen,
-            "lightyellow" => Color::LightYellow,
-            "lightblue" => Color::LightBlue,
-            "lightmagenta" => Color::LightMagenta,
-            "lightcyan" => Color::LightCyan,
-            _ => return None,
-        },
-    )
+    Some(match ThemeColor::parse(value)? {
+        ThemeColor::Black => Color::Black,
+        ThemeColor::Red => Color::Red,
+        ThemeColor::Green => Color::Green,
+        ThemeColor::Yellow => Color::Yellow,
+        ThemeColor::Blue => Color::Blue,
+        ThemeColor::Magenta => Color::Magenta,
+        ThemeColor::Cyan => Color::Cyan,
+        ThemeColor::Gray => Color::Gray,
+        ThemeColor::DarkGray => Color::DarkGray,
+        ThemeColor::White => Color::White,
+        ThemeColor::LightRed => Color::LightRed,
+        ThemeColor::LightGreen => Color::LightGreen,
+        ThemeColor::LightYellow => Color::LightYellow,
+        ThemeColor::LightBlue => Color::LightBlue,
+        ThemeColor::LightMagenta => Color::LightMagenta,
+        ThemeColor::LightCyan => Color::LightCyan,
+        ThemeColor::Rgb(red, green, blue) => Color::Rgb(red, green, blue),
+        ThemeColor::Indexed(index) => Color::Indexed(index),
+    })
 }
 
 #[cfg(test)]
@@ -131,5 +138,37 @@ mod tests {
                 assert!(color.is_some(), "{} did not resolve {slot}", preset.name);
             }
         }
+    }
+
+    #[test]
+    fn custom_palettes_resolve_without_inventing_slots() {
+        let custom = eix_core::CustomTheme {
+            background: Some("#fbfaf6".into()),
+            normal: Some("#1b1a17".into()),
+            function: Some("blue".into()),
+            panel: Some("235".into()),
+            ..Default::default()
+        };
+        let theme = Theme::from_config(&ThemeConfig {
+            preset: Some("Journal".into()),
+            custom: std::collections::BTreeMap::from([("journal".to_string(), custom)]),
+        });
+
+        // The configured key is what the picker and status line show.
+        assert_eq!(theme.preset, Some("journal"));
+        assert_eq!(theme.background, Some(Color::Rgb(251, 250, 246)));
+        assert_eq!(theme.function, Some(Color::Blue));
+        assert_eq!(theme.panel, Some(Color::Indexed(235)));
+        // Unset slots keep the consumer's own fallback rather than a made-up
+        // color, so a partial palette still looks like a deliberate choice.
+        assert_eq!(theme.comment, None);
+        assert_eq!(theme.error, None);
+
+        // An unknown preset is transparent, not a silent black-on-black theme.
+        let missing = Theme::from_config(&ThemeConfig {
+            preset: Some("nope".into()),
+            ..Default::default()
+        });
+        assert_eq!(missing, Theme::default());
     }
 }

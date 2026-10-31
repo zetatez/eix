@@ -404,14 +404,21 @@ enabled = true
 # dark-ron, light-rose-pine, light-sixteen, dark-solarized.
 [theme]
 preset = "dark-github"
-# normal = "#c0caf5"
-# comment = "#565f89"
-# string = "#9ece6a"
-# function = "#7aa2f7"
-# error = "#f7768e"
-# diff_add = "#9ece6a"
-# diff_delete = "#f7768e"
-# panel = "#1f2335"
+
+# Define your own named palettes under [theme.custom.<name>] and select one
+# with `preset`. Every slot takes a color name, `#rrggbb`, or a 0-255 ANSI
+# index; an omitted slot falls back to that element's built-in color. Custom
+# palettes appear in the /colorscheme picker next to the built-in presets.
+# [theme.custom.paper]
+# background = "#f4f2ec"
+# normal = "#23231f"
+# comment = "#7d7a70"
+# string = "#46574a"
+# function = "#2c4657"
+# error = "#8a3a30"
+# diff_add = "#46574a"
+# diff_delete = "#8a3a30"
+# panel = "#e9e6dc"
 
 # --- Keys -------------------------------------------------------------------
 # Overrides replace that action's defaults; a comma-separated value binds

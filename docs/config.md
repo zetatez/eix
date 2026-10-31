@@ -257,16 +257,34 @@ event contract is in [Voice input](./voice.md).
 
 ## 13. Interface: theme and keys
 
-`[theme]` picks a preset and may override individual tokens:
+`[theme] preset` picks a built-in palette or one you define yourself:
 
 ```toml
 [theme]
 preset = "dark-github"
+
+[theme.custom.paper]
+background = "#f4f2ec"
+normal = "#23231f"
+comment = "#7d7a70"
+string = "#46574a"
+function = "#2c4657"
+error = "#8a3a30"
+diff_add = "#46574a"
+diff_delete = "#8a3a30"
+panel = "#e9e6dc"
 ```
 
-Tokens: `normal`, `comment`, `string`, `function`, `error`, `diff_add`, `diff_delete`, `panel`.
-Anything you leave out keeps the preset's colour. The authoritative list of presets is the comment
-block above `[theme]` in [`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.
+Slots: `background`, `normal`, `comment`, `string`, `function`, `error`, `diff_add`, `diff_delete`,
+`panel`. Each takes a color name, `#rrggbb`, or a 0-255 ANSI index. A slot you leave out keeps the
+colour that element uses without a theme, so a partial palette still works. `preset` matches
+case-insensitively and treats `_` and spaces as `-`; it looks at the built-in table first, then at
+`custom`. Names that collide with a built-in preset, two custom names that differ only in case or
+separators, and any unparsable color are configuration errors. Custom palettes also appear at the
+end of the `/colorscheme` picker.
+
+The authoritative list of built-in presets is the comment block above `[theme]` in
+[`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.
 
 `[keys]` overrides bindings. A comma-separated value binds several keys, and leader chords are
 written as `leader X`:

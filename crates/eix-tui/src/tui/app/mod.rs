@@ -3,7 +3,7 @@
 //! The prompt is a self-contained Vim-style editor (see [`super::editor`]);
 //! there is no embedded editor process.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -11,7 +11,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use eix_core::{
-    theme_preset, ApprovalDecision, ApprovalRequiredPayload, AssistantMessagePayload, AttachResult,
+    ApprovalDecision, ApprovalRequiredPayload, AssistantMessagePayload, AttachResult,
     ContextCompactedPayload, Event as SessionEvent, EventKind, HelloResult, HunkInfo,
     InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState, IntegrationStatus,
     ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo, ProcessList, ProcessOutput,
@@ -2270,7 +2270,7 @@ pub struct App {
     /// Colors used by the transcript and approval cards.
     pub(crate) theme: Theme,
     /// `[theme]` as loaded from config, kept so `/colorscheme` can re-derive a
-    /// palette from a different preset without losing explicit slot overrides.
+    /// palette from another preset or from `[theme.custom]`.
     pub(crate) theme_config: eix_core::ThemeConfig,
     /// `[math]` as loaded from config, used by `/math reload`.
     pub(crate) math_config: eix_core::MathConfig,
@@ -2494,15 +2494,15 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
     .collect()
 }
 
-/// Rows for the `/colorscheme` picker. The first row clears the preset;
-/// the rest group light palettes before dark ones, sorted by scheme name
-/// within each group.
-fn theme_picker_items() -> Vec<PickerItem> {
+/// Rows for the `/colorscheme` picker. The first row clears the preset; built-in
+/// palettes follow, grouped light before dark and sorted by scheme name; user
+/// palettes from `[theme.custom]` come last, alphabetically.
+fn theme_picker_items(custom: &BTreeMap<String, eix_core::CustomTheme>) -> Vec<PickerItem> {
     let mut items = vec![PickerItem::new(THEME_DEFAULT_VALUE)
         .with_label("default")
         .with_detail("transparent · terminal palette")
         .with_preview(
-            "default\n\nUse the terminal background and palette. The prompt has no separate fill; explicit [theme] slot overrides still apply.",
+            "default\n\nUse the terminal background and palette. The prompt has no separate fill.",
         )];
     let mut presets: Vec<_> = THEME_PRESETS.iter().collect();
     presets.sort_by_key(|preset| {
@@ -2513,30 +2513,41 @@ fn theme_picker_items() -> Vec<PickerItem> {
         (brightness == "dark", scheme)
     });
     items.extend(presets.into_iter().map(|preset| {
-        let preview = format!(
-            "{}\n\n{}\n\nnormal      {}\ncomment     {}\nstring      {}\nfunction    {}\nerror       {}\ndiff_add    {}\ndiff_delete {}\npanel       {}\nbackground  {}",
-            preset.name,
-            preset.description,
-            theme_slot(preset.normal),
-            theme_slot(preset.comment),
-            theme_slot(preset.string),
-            theme_slot(preset.function),
-            theme_slot(preset.error),
-            theme_slot(preset.diff_add),
-            theme_slot(preset.diff_delete),
-            theme_slot(preset.panel),
-            theme_slot(preset.background),
-        );
+        let slots = [
+            ("normal", preset.normal),
+            ("comment", preset.comment),
+            ("string", preset.string),
+            ("function", preset.function),
+            ("error", preset.error),
+            ("diff_add", preset.diff_add),
+            ("diff_delete", preset.diff_delete),
+            ("panel", preset.panel),
+            ("background", preset.background),
+        ];
         PickerItem::new(preset.name)
             .with_label(preset.name)
             .with_detail(preset.description)
-            .with_preview(preview)
+            .with_preview(theme_preview(preset.name, preset.description, slots))
+    }));
+    items.extend(custom.iter().map(|(name, palette)| {
+        PickerItem::new(name)
+            .with_label(name)
+            .with_detail("[theme.custom]")
+            .with_preview(theme_preview(name, "custom palette", palette.slots()))
     }));
     items
 }
 
-fn theme_slot(value: Option<&'static str>) -> &'static str {
-    value.unwrap_or("—")
+fn theme_preview(
+    name: &str,
+    description: &str,
+    slots: [(&'static str, Option<&str>); 9],
+) -> String {
+    let mut preview = format!("{name}\n\n{description}");
+    for (slot, value) in slots {
+        preview.push_str(&format!("\n{slot:<12}{}", value.unwrap_or("—")));
+    }
+    preview
 }
 
 /// Rows for `/model` and `/model-plan`. `@default` clears the session's pin.
@@ -5072,8 +5083,8 @@ fn composer_mode_style(mode: Mode, focused: bool, theme: Theme) -> Style {
         .add_modifier(Modifier::BOLD)
 }
 
-/// True when the palette is the built-in transparent default: no preset, no
-/// explicit background and no accent slot, so nothing should be filled.
+/// True when the palette is the transparent default: no preset, no background
+/// and no accent slot, so nothing should be filled.
 fn uses_terminal_palette(theme: Theme) -> bool {
     theme.preset.is_none() && theme.background.is_none() && theme.function.is_none()
 }

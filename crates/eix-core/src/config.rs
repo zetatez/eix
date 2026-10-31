@@ -782,17 +782,105 @@ impl Default for ToolsConfig {
 }
 
 /// How the daemon assembles the provider context.
-/// TUI colors. Values are color names (`cyan`, `darkgray`, `lightblue`),
-/// `#rrggbb`, or a 0-255 ANSI index; unknown values are ignored.
+/// One palette entry: a color name (`cyan`, `darkgray`, `lightblue`),
+/// `#rrggbb`, or a 0-255 ANSI index. Parsed when the config loads, so a typo
+/// is a startup error instead of a slot that silently keeps its fallback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemeColor {
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    Gray,
+    DarkGray,
+    White,
+    LightRed,
+    LightGreen,
+    LightYellow,
+    LightBlue,
+    LightMagenta,
+    LightCyan,
+    Rgb(u8, u8, u8),
+    Indexed(u8),
+}
+
+impl ThemeColor {
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if let Some(hex) = value.strip_prefix('#') {
+            if hex.len() != 6 {
+                return None;
+            }
+            let channel =
+                |range: std::ops::Range<usize>| u8::from_str_radix(hex.get(range)?, 16).ok();
+            return Some(Self::Rgb(channel(0..2)?, channel(2..4)?, channel(4..6)?));
+        }
+        if let Ok(index) = value.parse::<u8>() {
+            return Some(Self::Indexed(index));
+        }
+        Some(
+            match value.to_ascii_lowercase().replace(['-', '_'], "").as_str() {
+                "black" => Self::Black,
+                "red" => Self::Red,
+                "green" => Self::Green,
+                "yellow" => Self::Yellow,
+                "blue" => Self::Blue,
+                "magenta" => Self::Magenta,
+                "cyan" => Self::Cyan,
+                "gray" | "grey" => Self::Gray,
+                "darkgray" | "darkgrey" => Self::DarkGray,
+                "white" => Self::White,
+                "lightred" => Self::LightRed,
+                "lightgreen" => Self::LightGreen,
+                "lightyellow" => Self::LightYellow,
+                "lightblue" => Self::LightBlue,
+                "lightmagenta" => Self::LightMagenta,
+                "lightcyan" => Self::LightCyan,
+                _ => return None,
+            },
+        )
+    }
+}
+
+/// TUI colors. `[theme] preset` names either a built-in palette or an entry in
+/// `[theme.custom]`; without a preset the terminal palette is used
+/// (transparent background). Per-slot keys outside `custom` are rejected, so a
+/// typo cannot silently keep a fallback color.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
-    /// Built-in palette name (`dark-github`, `light-one`, `light-eix`,
-    /// `dark-monokai`, `dark-gruvbox`, `light-catppuccin`, …). Names are
-    /// `<light|dark>-<scheme>`. Explicit fields
-    /// below override individual slots of the preset; without a preset the
-    /// terminal palette is used (transparent background).
+    /// Palette name (`dark-github`, `light-eix`, or a key of `custom`). Built-in
+    /// names are `<light|dark>-<scheme>`.
     pub preset: Option<String>,
+    /// User-defined palettes keyed by name: `[theme.custom.<name>]`.
+    pub custom: BTreeMap<String, CustomTheme>,
+}
+
+impl ThemeConfig {
+    /// Resolve `preset` against the built-in table first, then `custom`.
+    /// Matching ignores case and `-`/`_`/space spelling, like `theme_preset`.
+    pub fn source(&self) -> Option<ThemeSource<'_>> {
+        let name = normalize_theme_name(self.preset.as_deref()?);
+        if let Some(preset) = THEME_PRESETS.iter().find(|preset| preset.name == name) {
+            return Some(ThemeSource::Builtin(preset));
+        }
+        self.custom
+            .iter()
+            .find(|(key, _)| normalize_theme_name(key) == name)
+            .map(|(key, theme)| ThemeSource::Custom { name: key, theme })
+    }
+}
+
+/// A user-defined palette from `[theme.custom.<name>]`. Every slot is
+/// optional; an unset slot falls back to the color the consumer uses without a
+/// theme, exactly like a built-in preset with a missing slot.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CustomTheme {
+    pub background: Option<String>,
     pub normal: Option<String>,
     pub comment: Option<String>,
     pub string: Option<String>,
@@ -801,6 +889,70 @@ pub struct ThemeConfig {
     pub diff_add: Option<String>,
     pub diff_delete: Option<String>,
     pub panel: Option<String>,
+}
+
+impl CustomTheme {
+    pub fn slot(&self, name: &str) -> Option<&str> {
+        match name {
+            "background" => self.background.as_deref(),
+            "normal" => self.normal.as_deref(),
+            "comment" => self.comment.as_deref(),
+            "string" => self.string.as_deref(),
+            "function" => self.function.as_deref(),
+            "error" => self.error.as_deref(),
+            "diff_add" => self.diff_add.as_deref(),
+            "diff_delete" => self.diff_delete.as_deref(),
+            "panel" => self.panel.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Slots in the order the theme picker previews them.
+    pub fn slots(&self) -> [(&'static str, Option<&str>); 9] {
+        [
+            ("normal", self.normal.as_deref()),
+            ("comment", self.comment.as_deref()),
+            ("string", self.string.as_deref()),
+            ("function", self.function.as_deref()),
+            ("error", self.error.as_deref()),
+            ("diff_add", self.diff_add.as_deref()),
+            ("diff_delete", self.diff_delete.as_deref()),
+            ("panel", self.panel.as_deref()),
+            ("background", self.background.as_deref()),
+        ]
+    }
+}
+
+/// What a `[theme] preset` name resolved to.
+pub enum ThemeSource<'a> {
+    Builtin(&'static ThemePreset),
+    Custom {
+        name: &'a str,
+        theme: &'a CustomTheme,
+    },
+}
+
+impl<'a> ThemeSource<'a> {
+    pub fn name(&self) -> &'a str {
+        match self {
+            Self::Builtin(preset) => preset.name,
+            Self::Custom { name, .. } => name,
+        }
+    }
+
+    pub fn description(&self) -> &'a str {
+        match self {
+            Self::Builtin(preset) => preset.description,
+            Self::Custom { .. } => "custom palette",
+        }
+    }
+
+    pub fn slot(&self, slot: &str) -> Option<&'a str> {
+        match self {
+            Self::Builtin(preset) => preset.slot(slot),
+            Self::Custom { theme, .. } => theme.slot(slot),
+        }
+    }
 }
 
 /// A built-in `[theme] preset` palette. `None` slots mean "use the color the
@@ -926,36 +1078,37 @@ pub const THEME_PRESETS: [ThemePreset; 19] = [
     },
     ThemePreset {
         name: "light-eix",
-        description: "eix Journal Light",
-        // The house palette: warm journal paper, near-black ink, and the three
-        // low-saturation accents a typeset paper would use. Body text carries
-        // the most weight so prose and TeX-style math both read as set type
-        // rather than as code; colour only marks structure.
-        background: Some("#fbfaf6"),
-        normal: Some("#1b1a17"),
-        comment: Some("#6d6a61"),
-        string: Some("#7a5a22"),
-        function: Some("#1f4c77"),
-        error: Some("#9c2b2b"),
-        diff_add: Some("#2e6b3c"),
-        diff_delete: Some("#9c2b2b"),
-        panel: Some("#f1eee5"),
+        description: "eix Kaleido Light",
+        // The house palette is colour e-ink, not LCD: warm newsprint paper and
+        // a soft charcoal ink rather than pure black. Accents are washed
+        // pastel (sage, indigo, terracotta), so a formula or heading reads as
+        // toned ink on paper instead of a glowing syntax colour. Nothing drops
+        // below 4.4:1 against the page.
+        background: Some("#f2efe8"),
+        normal: Some("#3e3b34"),
+        comment: Some("#736d60"),
+        string: Some("#5a6b46"),
+        function: Some("#48678c"),
+        error: Some("#a0524c"),
+        diff_add: Some("#4d7154"),
+        diff_delete: Some("#a0524c"),
+        panel: Some("#e9e5db"),
     },
     ThemePreset {
         name: "dark-eix",
-        description: "eix Journal Dark",
-        // The same palette inverted onto dark card stock. Hues stay identical
-        // in role (indigo accents, ochre literals, crimson errors) and every
-        // slot keeps at least 4.9:1 contrast against the background.
-        background: Some("#1a1916"),
-        normal: Some("#ede9e1"),
-        comment: Some("#8c887e"),
-        string: Some("#d7a85a"),
-        function: Some("#7fb2d8"),
-        error: Some("#e3695f"),
-        diff_add: Some("#7fbf8a"),
-        diff_delete: Some("#e3695f"),
-        panel: Some("#262420"),
+        description: "eix Kaleido Dark",
+        // The same washed palette on dark card stock: an inverted e-ink page,
+        // not OLED black. Hue roles are unchanged (sage literals, indigo
+        // structure, terracotta errors); every slot stays above 4.5:1.
+        background: Some("#211f1c"),
+        normal: Some("#dcd7c9"),
+        comment: Some("#8d877a"),
+        string: Some("#b5c894"),
+        function: Some("#9cbcd9"),
+        error: Some("#e09b92"),
+        diff_add: Some("#a6c79b"),
+        diff_delete: Some("#e09b92"),
+        panel: Some("#2b2925"),
     },
     ThemePreset {
         name: "light-github",
@@ -1113,10 +1266,17 @@ pub const THEME_PRESETS: [ThemePreset; 19] = [
 /// Latte is `light-catppuccin`. Older names such as `github-dark` or
 /// `catppuccin-latte` are intentionally gone.
 pub fn theme_preset(name: &str) -> Option<&'static ThemePreset> {
-    let normalized = name.trim().to_ascii_lowercase().replace(['_', ' '], "-");
+    let normalized = normalize_theme_name(name);
     THEME_PRESETS
         .iter()
         .find(|preset| preset.name == normalized)
+}
+
+/// Theme names are matched case-insensitively, with `_` and spaces read as `-`.
+/// Built-in names and `[theme.custom]` keys share the same spelling rules, so a
+/// preset name can move between the two without an edit.
+pub fn normalize_theme_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase().replace(['_', ' '], "-")
 }
 
 /// Run a command after a file tool writes real content. `$1` is appended to
@@ -2835,9 +2995,42 @@ impl Config {
                 )));
             }
         }
+        for (key, theme) in &self.theme.custom {
+            let normalized = normalize_theme_name(key);
+            if normalized.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "theme.custom has an empty palette name".into(),
+                ));
+            }
+            if THEME_PRESETS.iter().any(|preset| preset.name == normalized) {
+                return Err(ConfigError::Invalid(format!(
+                    "theme.custom {key:?} shadows the built-in preset of the same name"
+                )));
+            }
+            for (slot, value) in theme.slots() {
+                let Some(value) = value else {
+                    continue;
+                };
+                if ThemeColor::parse(value).is_none() {
+                    return Err(ConfigError::Invalid(format!(
+                        "theme.custom {key:?} {slot}: {:?} is not a color name, #rrggbb, or 0-255 index",
+                        value
+                    )));
+                }
+            }
+        }
+        let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+        for key in self.theme.custom.keys() {
+            if let Some(other) = seen.insert(normalize_theme_name(key), key.as_str()) {
+                return Err(ConfigError::Invalid(format!(
+                    "theme.custom {other:?} and {key:?} differ only in case or separators"
+                )));
+            }
+        }
         if let Some(preset) = self.theme.preset.as_deref() {
-            if theme_preset(preset).is_none() {
-                let names: Vec<&str> = THEME_PRESETS.iter().map(|item| item.name).collect();
+            if self.theme.source().is_none() {
+                let mut names: Vec<&str> = THEME_PRESETS.iter().map(|item| item.name).collect();
+                names.extend(self.theme.custom.keys().map(String::as_str));
                 return Err(ConfigError::Invalid(format!(
                     "theme.preset {:?} is unknown (available: {})",
                     preset,
@@ -4396,6 +4589,120 @@ persistent_mode = true
                 !scheme.starts_with("dark-") && !scheme.starts_with("light-"),
                 "{} repeats the brightness prefix",
                 preset.name
+            );
+        }
+    }
+
+    #[test]
+    fn custom_themes_are_named_palettes_selected_by_preset() {
+        let config: Config = toml::from_str(
+            r##"
+[theme]
+preset = "Journal"
+
+[theme.custom.journal]
+background = "#fbfaf6"
+normal = "#1b1a17"
+function = "blue"
+panel = "235"
+"##,
+        )
+        .expect("custom themes parse");
+        config.validate().expect("custom theme validates");
+
+        let source = config.theme.source().expect("preset resolves");
+        // Case and separators are ignored, but the configured key is kept for
+        // display and persistence.
+        assert_eq!(source.name(), "journal");
+        assert_eq!(source.slot("background"), Some("#fbfaf6"));
+        assert_eq!(source.slot("function"), Some("blue"));
+        assert_eq!(source.slot("panel"), Some("235"));
+        // An unset slot stays unset so the consumer keeps its own fallback.
+        assert_eq!(source.slot("error"), None);
+
+        // A built-in name still wins over a same-named custom entry; validation
+        // rejects the collision before it can happen at runtime.
+        assert_eq!(
+            ThemeConfig {
+                preset: Some("Light_Eix".into()),
+                ..ThemeConfig::default()
+            }
+            .source()
+            .map(|source| source.name().to_string()),
+            Some("light-eix".into())
+        );
+    }
+
+    #[test]
+    fn custom_theme_slots_reject_typos_and_shadowing() {
+        let unknown_color: Config = toml::from_str(
+            r##"
+[theme]
+preset = "paper"
+
+[theme.custom.paper]
+normal = "#xyzxyz"
+"##,
+        )
+        .unwrap();
+        let error = unknown_color.validate().unwrap_err().to_string();
+        assert!(error.contains("theme.custom \"paper\" normal"), "{error}");
+
+        let shadows: Config = toml::from_str(
+            r##"
+[theme]
+preset = "dark-github"
+
+[theme.custom.dark-github]
+normal = "#ffffff"
+"##,
+        )
+        .unwrap();
+        let error = shadows.validate().unwrap_err().to_string();
+        assert!(error.contains("shadows the built-in preset"), "{error}");
+
+        let ambiguous: Config = toml::from_str(
+            r##"
+[theme.custom.paper]
+normal = "#ffffff"
+
+[theme.custom.Paper]
+normal = "#000000"
+"##,
+        )
+        .unwrap();
+        let error = ambiguous.validate().unwrap_err().to_string();
+        assert!(error.contains("differ only in case"), "{error}");
+
+        let unknown_preset: Config = toml::from_str(
+            r#"
+[theme]
+preset = "nope"
+"#,
+        )
+        .unwrap();
+        let error = unknown_preset.validate().unwrap_err().to_string();
+        assert!(error.contains("is unknown"), "{error}");
+    }
+
+    #[test]
+    fn theme_config_rejects_per_slot_overrides() {
+        // Overrides were a second, competing source for the same palette; they
+        // are gone so a single named theme owns every slot.
+        for key in [
+            "normal",
+            "comment",
+            "string",
+            "function",
+            "error",
+            "diff_add",
+            "diff_delete",
+            "panel",
+        ] {
+            let text = format!("[theme]\n{key} = \"#ffffff\"\n");
+            assert!(
+                toml::from_str::<Config>(&text).is_err(),
+                "theme.{key} should be rejected"
             );
         }
     }
