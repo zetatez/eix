@@ -1,0 +1,18 @@
+{
+  "id": "agentic_diff_stats",
+  "category": "agentic-coding",
+  "prompt": "Work autonomously and do not ask questions. Implement `diff_stats` in src/lib.rs. It takes the text of a unified diff and returns one `FileStat` per changed file, in order of appearance. A `+++ ` line opens a file entry: strip a leading `b/` from the path when present, and skip the entry entirely when the target is `/dev/null`. Only body lines count: a line starting with `+` adds one to `added`, a line starting with `-` adds one to `removed`; `+++` and `---` header lines, `@@` hunk headers and `\\ No newline at end of file` markers never count. Keep the public API and the existing tests unchanged. Run `cargo test` and finish only when the tests pass.",
+  "verify": [
+    "cargo",
+    "test",
+    "--quiet"
+  ],
+  "editable": [
+    "src/lib.rs"
+  ],
+  "budgets": {
+    "steps": [5, 15],
+    "tokens": [35000, 120000],
+    "seconds": [25, 120]
+  }
+}

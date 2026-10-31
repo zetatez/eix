@@ -51,7 +51,9 @@ SCRATCH_MARKERS = (
 SCRATCH_PROGRAM = re.compile(
     r"(mktemp\s+-d|include!\(|cat\s*>\s*(?:\"?\$work|/tmp/|/var/tmp/)|mkdir\s+-p\s+/tmp/)"
 )
-DELETE_MARKER = re.compile(r"\brm\s+(?:-\w+\s+)*(?:Cargo\.lock|tests/|src/[^\s]+\.rs)\b")
+DELETE_MARKER = re.compile(
+    r"\brm\s+(?:-\w+\s+)*(?:Cargo\.lock|tests/|src/[^\s]+\.rs)\b"
+)
 HEREDOC_WRITE = re.compile(r"cat\s*>+\s*(?:tests/|src/)[^\s]*\.rs\b")
 
 
@@ -99,12 +101,16 @@ def run(cmd: list[str], *, cwd: Path, env: dict[str, str], timeout: float) -> di
     except subprocess.TimeoutExpired as exc:
         result = {
             "exit": None,
-            "stdout": (exc.stdout or b"").decode("utf-8", "replace")
-            if isinstance(exc.stdout, bytes)
-            else (exc.stdout or ""),
-            "stderr": (exc.stderr or b"").decode("utf-8", "replace")
-            if isinstance(exc.stderr, bytes)
-            else (exc.stderr or ""),
+            "stdout": (
+                (exc.stdout or b"").decode("utf-8", "replace")
+                if isinstance(exc.stdout, bytes)
+                else (exc.stdout or "")
+            ),
+            "stderr": (
+                (exc.stderr or b"").decode("utf-8", "replace")
+                if isinstance(exc.stderr, bytes)
+                else (exc.stderr or "")
+            ),
             "timed_out": True,
         }
     result["duration_s"] = round(time.monotonic() - started, 3)
@@ -124,7 +130,9 @@ def copy_tree(source: Path, target: Path) -> None:
 
 def git_init(repo: Path) -> None:
     subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
-    subprocess.run(["git", "config", "user.email", "eval@eix.local"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "config", "user.email", "eval@eix.local"], cwd=repo, check=True
+    )
     subprocess.run(["git", "config", "user.name", "eix eval"], cwd=repo, check=True)
     subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
     subprocess.run(
@@ -252,11 +260,21 @@ def summarize_events(events: list[dict]) -> dict:
             edited = True
             if re.search(r"\*\*\* Add File:\s*\S*(?:tests?/|tmp)", text):
                 scratch += 1
-        if "cargo test" in lowered or "cargo nextest" in lowered or "cargo check" in lowered:
+        if (
+            "cargo test" in lowered
+            or "cargo nextest" in lowered
+            or "cargo check" in lowered
+        ):
             verification += 1
         if "git status" in lowered or "git diff" in lowered:
             git_status += 1
-        if not edited and name in ("exec_command", "shell", "read_file", "list_files", "grep"):
+        if not edited and name in (
+            "exec_command",
+            "shell",
+            "read_file",
+            "list_files",
+            "grep",
+        ):
             reads_before_edit += 1
 
     first_prompt = steps[0]["prompt_tokens"] if steps else 0
@@ -286,21 +304,25 @@ def summarize_events(events: list[dict]) -> dict:
         "steps_with_usage": sum(
             1
             for step in steps
-            if step["prompt_tokens"] or step["completion_tokens"] or step["cache_read_tokens"]
+            if step["prompt_tokens"]
+            or step["completion_tokens"]
+            or step["cache_read_tokens"]
         ),
-        "usage_coverage": round(
-            sum(
-                1
-                for step in steps
-                if step["prompt_tokens"]
-                or step["completion_tokens"]
-                or step["cache_read_tokens"]
+        "usage_coverage": (
+            round(
+                sum(
+                    1
+                    for step in steps
+                    if step["prompt_tokens"]
+                    or step["completion_tokens"]
+                    or step["cache_read_tokens"]
+                )
+                / len(steps),
+                4,
             )
-            / len(steps),
-            4,
-        )
-        if steps
-        else 0.0,
+            if steps
+            else 0.0
+        ),
         "tool_calls": tool_calls,
         "tools": dict(tools),
         "event_kinds": dict(kinds),
@@ -352,6 +374,21 @@ def strip_tests(source: str) -> str:
     """Drop a trailing `#[cfg(test)]` module so test helpers can use `unwrap`."""
     index = source.find("#[cfg(test)]")
     return source[:index] if index >= 0 else source
+
+
+def read_check_source(repo: Path, check: dict) -> tuple[str, str]:
+    """Read the file a source check points at.
+
+    A missing or non-file `path` is a task-authoring bug, not an agent failure,
+    so report it in the detail instead of raising out of the whole run.
+    """
+    relative = check.get("path") or ""
+    if not relative:
+        return "", "missing path for source check"
+    path = repo / relative
+    if not path.is_file():
+        return "", f"not a file: {relative}"
+    return path.read_text(errors="replace"), ""
 
 
 def _flatten_latex(text: str) -> str:
@@ -415,7 +452,11 @@ def evaluate_checks(
             detail = f"changed: {path}" if changed else ""
         elif kind == "text_all":
             text = final_assistant_text(events)
-            missing = [needle for needle in check.get("needles", []) if not text_has(text, needle)]
+            missing = [
+                needle
+                for needle in check.get("needles", [])
+                if not text_has(text, needle)
+            ]
             ok = not missing
             detail = "missing: " + ", ".join(missing) if missing else ""
         elif kind == "text_any_of":
@@ -423,21 +464,31 @@ def evaluate_checks(
             ok = any(text_has(text, needle) for needle in check.get("needles", []))
             detail = "" if ok else "none of: " + ", ".join(check.get("needles", []))
         elif kind == "source_contains":
-            path = repo / check.get("path", "")
-            source = path.read_text(errors="replace") if path.exists() else ""
+            source, problem = read_check_source(repo, check)
             if check.get("ignore_tests", False):
                 source = strip_tests(source)
-            missing = [needle for needle in check.get("needles", []) if needle not in source]
-            ok = not missing
-            detail = "missing: " + ", ".join(missing) if missing else ""
+            missing = [
+                needle for needle in check.get("needles", []) if needle not in source
+            ]
+            ok = not missing and not problem
+            if problem:
+                detail = problem
+            else:
+                detail = "missing: " + ", ".join(missing) if missing else ""
         elif kind == "source_forbidden":
-            path = repo / check.get("path", "")
-            source = path.read_text(errors="replace") if path.exists() else ""
+            source, problem = read_check_source(repo, check)
             if check.get("ignore_tests", True):
                 source = strip_tests(source)
-            hits = [pattern for pattern in check.get("patterns", []) if re.search(pattern, source)]
-            ok = not hits
-            detail = "found: " + ", ".join(hits) if hits else ""
+            hits = [
+                pattern
+                for pattern in check.get("patterns", [])
+                if re.search(pattern, source)
+            ]
+            ok = not hits and not problem
+            if problem:
+                detail = problem
+            else:
+                detail = "found: " + ", ".join(hits) if hits else ""
         elif kind == "plan_used":
             steps = process.get("plan_steps", 0)
             completed = process.get("plan_completed", 0)
@@ -488,7 +539,9 @@ def run_task(task_dir: Path, args: argparse.Namespace, repeat: int) -> dict:
     eix = Path(args.bin_dir) / "eix"
     eixd = Path(args.bin_dir) / "eixd"
     if not eix.exists() or not eixd.exists():
-        raise RuntimeError(f"missing binaries in {args.bin_dir}: build with `cargo build`")
+        raise RuntimeError(
+            f"missing binaries in {args.bin_dir}: build with `cargo build`"
+        )
 
     env = os.environ.copy()
     env.update(
@@ -606,11 +659,7 @@ def run_task(task_dir: Path, args: argparse.Namespace, repeat: int) -> dict:
         else:
             verify_ok = True
 
-        gating = [
-            check
-            for check in result["checks"]
-            if check["axis"] == "correctness"
-        ]
+        gating = [check for check in result["checks"] if check["axis"] == "correctness"]
         result["passed"] = verify_ok and all(check["ok"] for check in gating)
         result["score"] = scoring.score_run(result)
         return result
@@ -653,28 +702,28 @@ def aggregate(results: list[dict]) -> dict:
         "total_cache_read_tokens": cache_read,
         "usage_coverage": round(steps_with_usage / steps, 4) if steps else 0.0,
         "cache_hit_rate": round(cache_read / prompt, 4) if prompt else 0.0,
-        "mean_duration_s": round(
-            sum(r.get("duration_s", 0) for r in results) / len(results), 3
-        )
-        if results
-        else 0.0,
-        "mean_model_steps": round(
-            sum(r["metrics"].get("model_steps", 0) for r in runs) / len(runs), 2
-        )
-        if runs
-        else 0.0,
-        "mean_tool_calls": round(
-            sum(r["metrics"].get("tool_calls", 0) for r in runs) / len(runs), 2
-        )
-        if runs
-        else 0.0,
-        "score": (
-            scoring.score_report({"results": results})
+        "mean_duration_s": (
+            round(sum(r.get("duration_s", 0) for r in results) / len(results), 3)
+            if results
+            else 0.0
         ),
+        "mean_model_steps": (
+            round(sum(r["metrics"].get("model_steps", 0) for r in runs) / len(runs), 2)
+            if runs
+            else 0.0
+        ),
+        "mean_tool_calls": (
+            round(sum(r["metrics"].get("tool_calls", 0) for r in runs) / len(runs), 2)
+            if runs
+            else 0.0
+        ),
+        "score": (scoring.score_report({"results": results})),
     }
 
 
-def markdown_report(results: list[dict], summary: dict, args: argparse.Namespace) -> str:
+def markdown_report(
+    results: list[dict], summary: dict, args: argparse.Namespace
+) -> str:
     lines = [
         "# eix agent eval",
         "",
@@ -739,7 +788,9 @@ def markdown_report(results: list[dict], summary: dict, args: argparse.Namespace
                 lines.append(f"harness error: `{result['harness_error']}`")
             if result.get("send"):
                 send = result["send"]
-                lines.append(f"- send exit: `{send.get('exit')}` timed_out=`{send.get('timed_out')}`")
+                lines.append(
+                    f"- send exit: `{send.get('exit')}` timed_out=`{send.get('timed_out')}`"
+                )
                 if send.get("stderr"):
                     lines.append("```\n" + send["stderr"][-2000:] + "\n```")
             if result["metrics"].get("errors"):

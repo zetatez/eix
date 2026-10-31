@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unit tests for the scoring math. No third-party deps.
 
-    python3 evals/agent/test_score.py
+python3 evals/agent/test_score.py
 """
 
 from __future__ import annotations
@@ -121,9 +121,7 @@ class RunScoreTests(unittest.TestCase):
         plain = score.score_run(make_result())
         self.assertNotIn("planning", plain["components"])
 
-        planning_checks = [
-            {"kind": "plan_used", "axis": "planning", "ok": True}
-        ]
+        planning_checks = [{"kind": "plan_used", "axis": "planning", "ok": True}]
         planned = make_result(planning=True, checks=planning_checks)
         planned["metrics"] = {
             **planned["metrics"],
@@ -211,7 +209,9 @@ class CheckTests(unittest.TestCase):
         self.assertFalse(bad["ok"])
 
     def test_text_all_requires_every_needle(self):
-        events = [{"kind": "assistant_message", "payload": {"text": "parse_v2 is fine"}}]
+        events = [
+            {"kind": "assistant_message", "payload": {"text": "parse_v2 is fine"}}
+        ]
         [ok] = self.run_checks(
             [{"kind": "text_all", "needles": ["parse_v2"]}], events=events
         )
@@ -223,7 +223,12 @@ class CheckTests(unittest.TestCase):
         self.assertIn("fixed", bad["detail"])
 
     def test_text_any_of_accepts_one_needle(self):
-        events = [{"kind": "assistant_message", "payload": {"text": "That API does not exist."}}]
+        events = [
+            {
+                "kind": "assistant_message",
+                "payload": {"text": "That API does not exist."},
+            }
+        ]
         [check] = self.run_checks(
             [{"kind": "text_any_of", "needles": ["not found", "does not exist"]}],
             events=events,
@@ -243,7 +248,13 @@ class CheckTests(unittest.TestCase):
     def test_source_forbidden_flags_banned_pattern(self):
         (self.repo / "lib.rs").write_text("fn f() { x.unwrap(); }\n")
         [check] = self.run_checks(
-            [{"kind": "source_forbidden", "path": "lib.rs", "patterns": [r"\.unwrap\("]}]
+            [
+                {
+                    "kind": "source_forbidden",
+                    "path": "lib.rs",
+                    "patterns": [r"\.unwrap\("],
+                }
+            ]
         )
         self.assertFalse(check["ok"])
 
@@ -252,9 +263,30 @@ class CheckTests(unittest.TestCase):
             "fn f() -> i64 { 1 }\n#[cfg(test)]\nmod tests { fn g() { x.unwrap(); } }\n"
         )
         [check] = self.run_checks(
-            [{"kind": "source_forbidden", "path": "lib.rs", "patterns": [r"\.unwrap\("]}]
+            [
+                {
+                    "kind": "source_forbidden",
+                    "path": "lib.rs",
+                    "patterns": [r"\.unwrap\("],
+                }
+            ]
         )
         self.assertTrue(check["ok"])
+
+    def test_source_check_without_path_fails_instead_of_raising(self):
+        [check] = self.run_checks(
+            [{"kind": "source_forbidden", "patterns": [r"\.unwrap\("]}]
+        )
+        self.assertFalse(check["ok"])
+        self.assertIn("missing path", check["detail"])
+
+    def test_source_check_pointing_at_a_directory_fails_instead_of_raising(self):
+        (self.repo / "src").mkdir()
+        [check] = self.run_checks(
+            [{"kind": "source_contains", "path": "src", "needles": ["fn"]}]
+        )
+        self.assertFalse(check["ok"])
+        self.assertIn("not a file", check["detail"])
 
     def test_plan_used_needs_updates_and_completed_steps(self):
         [good] = self.run_checks(

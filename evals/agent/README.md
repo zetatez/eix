@@ -19,7 +19,7 @@ tasks/<id>/
 The hidden tests are the quality gate. The visible tests in `template/` tell the
 agent what is broken without revealing every edge case.
 
-Current tasks (127, grouped by category):
+Current tasks (130, grouped by category):
 
 | id | category | what it exercises |
 | --- | --- | --- |
@@ -63,6 +63,8 @@ Current tasks (127, grouped by category):
 | `agentic_kmp` | agentic-coding | overlapping pattern matches, Unicode byte offsets |
 | `agentic_spiral` | agentic-coding | clockwise spiral traversal of rectangular matrices |
 | `agentic_trap_rain` | agentic-coding | trapped rainwater with prefix/suffix maxima |
+| `agentic_bitfield` | agentic-coding | LSB-first bit packing, width and 64-bit budget checks |
+| `agentic_diff_stats` | agentic-coding | unified-diff parsing: header lines, `/dev/null`, per-file counts |
 | `math_rational` | mathematical-reasoning | exact reduced fractions, overflow-safe add/mul |
 | `math_combinatorics` | mathematical-reasoning | exact factorial/binomial without intermediate overflow |
 | `math_gcd_lcm` | mathematical-reasoning | signed gcd, zero cases, `u64` overflow in lcm |
@@ -78,6 +80,7 @@ Current tasks (127, grouped by category):
 | `math_prime_factors` | mathematical-reasoning | grouped prime factorization with exponents |
 | `math_determinant` | mathematical-reasoning | 3x3 determinant with checked `i64` overflow |
 | `math_isqrt` | mathematical-reasoning | integer square root over the full `u64` range |
+| `math_mod_inverse` | mathematical-reasoning | modular inverse, negative inputs, non-coprime rejection |
 | `math_triangle` | mathematical-reasoning | strict triangle inequality, classification, Heron area |
 | `math_angle` | mathematical-reasoning | normalise to `[0, 360)` and unit conversions |
 | `math_crt` | mathematical-reasoning | Chinese remainder theorem with coprimality and overflow checks |

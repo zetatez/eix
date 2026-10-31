@@ -5204,6 +5204,25 @@ mod tests {
     }
 
     #[test]
+    fn descriptor_duplication_is_not_a_file_write() {
+        for command in [
+            "cargo test 2>&1",
+            "cargo test >&2",
+            "cargo test > log.txt 2>&1",
+            "cargo test 2>&1 | tail -20",
+        ] {
+            let analysis = analyze_command(command);
+            assert!(
+                !analysis.redirections.iter().any(|target| target == "1"),
+                "{command} was parsed as writing a file named 1: {:?}",
+                analysis.redirections
+            );
+        }
+        let with_log = analyze_command("cargo test > log.txt 2>&1");
+        assert_eq!(with_log.redirections, vec!["log.txt".to_string()]);
+    }
+
+    #[test]
     fn compound_commands_do_not_contain_empty_tokens() {
         let analysis = analyze_command("echo hi && rm -rf build | cat ; true");
         let argv: Vec<_> = analysis
