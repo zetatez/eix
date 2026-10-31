@@ -460,6 +460,7 @@ colorscheme = "leader c"
 layout_horizontal = "leader v"
 layout_tabby = "leader t"
 layout_fibonacci = "leader r"
+layout_hacker = "leader d"
 layout_cycle = "leader l"
 
 # --- MCP --------------------------------------------------------------------

@@ -2082,6 +2082,9 @@ enum PaneLayout {
     Tabby,
     /// A tab bar plus a spiral tiling that gives the active pane the most space.
     Fibonacci,
+    /// dwm's `layout_hacker`: equally sized cards cascading from the top-left,
+    /// with the focused card on top.
+    Hacker,
 }
 
 impl PaneLayout {
@@ -2090,12 +2093,14 @@ impl PaneLayout {
             Self::Horizontal => "horizontal",
             Self::Tabby => "tabby",
             Self::Fibonacci => "fibonacci",
+            Self::Hacker => "hacker",
         }
     }
 
     fn next(self) -> Self {
         match self {
-            Self::Fibonacci => Self::Tabby,
+            Self::Fibonacci => Self::Hacker,
+            Self::Hacker => Self::Tabby,
             Self::Tabby => Self::Horizontal,
             Self::Horizontal => Self::Fibonacci,
         }
@@ -2106,6 +2111,7 @@ impl PaneLayout {
             Self::Horizontal => WorkspaceLayout::Horizontal,
             Self::Tabby => WorkspaceLayout::Tabby,
             Self::Fibonacci => WorkspaceLayout::Fibonacci,
+            Self::Hacker => WorkspaceLayout::Hacker,
         }
     }
 
@@ -2114,6 +2120,7 @@ impl PaneLayout {
             WorkspaceLayout::Horizontal => Self::Horizontal,
             WorkspaceLayout::Tabby => Self::Tabby,
             WorkspaceLayout::Fibonacci => Self::Fibonacci,
+            WorkspaceLayout::Hacker => Self::Hacker,
         }
     }
 }
@@ -3675,8 +3682,12 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "horizontal / tabby / fibonacci layout",
             },
             HelpEntry {
+                key: "Space d",
+                description: "hacker layout: dwm-style cascading cards",
+            },
+            HelpEntry {
                 key: "Space l",
-                description: "cycle fibonacci / tabby / horizontal layout",
+                description: "cycle fibonacci / hacker / tabby / horizontal layout",
             },
             HelpEntry {
                 key: "Space b",
@@ -3979,8 +3990,22 @@ fn layout_pane_rects(layout: PaneLayout, area: Rect, count: usize) -> Vec<Rect> 
     match layout {
         PaneLayout::Horizontal => horizontal_pane_rects(area, count),
         PaneLayout::Fibonacci => fibonacci_pane_rects(area, count),
+        PaneLayout::Hacker => hacker_pane_rects(area, count),
         PaneLayout::Tabby => vec![area],
     }
+}
+
+/// Order panes are painted in. Cascading cards overlap, so the focused pane
+/// goes last to stay on top; the other layouts are disjoint and keep their
+/// stable order.
+fn pane_draw_order(layout: PaneLayout, mut indices: Vec<usize>, focused: usize) -> Vec<usize> {
+    if layout == PaneLayout::Hacker {
+        if let Some(position) = indices.iter().position(|index| *index == focused) {
+            let focused = indices.remove(position);
+            indices.push(focused);
+        }
+    }
+    indices
 }
 
 /// One column, with the first pane taking over half the height.
@@ -4049,6 +4074,45 @@ fn fibonacci_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
         }
     }
     rects
+}
+
+/// dwm's `layout_hacker`: each pane is a card three fifths of the body wide
+/// and tall. The newest card sits near the top-left and older cards cascade
+/// back toward it, step by step; a card whose cascade would leave the body
+/// snaps to the center so nothing is drawn off screen.
+fn hacker_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let width = i32::from(area.width);
+    let height = i32::from(area.height);
+    let card_width = (width * 3 / 5).max(4).min(width);
+    let card_height = (height * 3 / 5).max(1).min(height);
+    let left = i32::from(area.x);
+    let top = i32::from(area.y);
+    let center_x = left + (width - card_width) / 2;
+    let center_y = top + (height - card_height) / 2;
+    let initial_x = left + (width / 100).max(1);
+    let initial_y = top + (height / 100).max(1);
+    let step_x = (width / 32).max(1);
+    let step_y = (height / 32).max(1);
+    (0..count)
+        .map(|index| {
+            let back = (count - index - 1) as i32;
+            let mut x = initial_x + back * step_x;
+            let mut y = initial_y + back * step_y;
+            if y + card_height > top + height || x + card_width > left + width {
+                x = center_x;
+                y = center_y;
+            }
+            Rect::new(
+                x.max(left) as u16,
+                y.max(top) as u16,
+                card_width as u16,
+                card_height as u16,
+            )
+        })
+        .collect()
 }
 
 /// Line index where each hunk starts in the review body.

@@ -43,10 +43,7 @@ impl App {
         self.restore_leader_status();
         self.pending_leader = false;
         let (x, y) = (mouse.column, mouse.row);
-        let pane = self.pane_areas.iter().position(|rect| {
-            x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height
-        });
-        let pane = pane.filter(|index| *index < self.views.len());
+        let pane = self.pane_at(x, y).filter(|index| *index < self.views.len());
         if let Some(index) = pane {
             match mouse.kind {
                 MouseEventKind::ScrollUp => {
@@ -1928,6 +1925,7 @@ impl App {
             KeyAction::LayoutHorizontal => self.run_action("layout-horizontal", tx),
             KeyAction::LayoutTabby => self.run_action("layout-tabby", tx),
             KeyAction::LayoutFibonacci => self.run_action("layout-fibonacci", tx),
+            KeyAction::LayoutHacker => self.run_action("layout-hacker", tx),
             KeyAction::LayoutCycle => self.run_action("layout-cycle", tx),
             KeyAction::CycleMode => self.toggle_mode(tx),
             KeyAction::CycleModeBack => self.cycle_mode(-1, tx),

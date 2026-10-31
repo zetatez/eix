@@ -290,8 +290,10 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 - 布局模式：`horizontal`（单列，第一个 pane 固定占 55% 高度；pane 超过 5 个
   时只渲染第一个 pane + 后续 4 个，其余隐藏，焦点移入隐藏 pane 时窗口滑动；空间不足时压缩为
   标题行/单行内容，不退回 tabby）、`tabby`（输入框
-  上方显示 tab，只渲染当前 session）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）。用 leader
-  `<Space>v/t/r` 切换，`<Space>l` 按 fibonacci → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
+  上方显示 tab，只渲染当前 session）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）、
+  `hacker`（dwm 风格的层叠卡片：每块占窗口 3/5 宽高，最新 pane 在左上偏移处，其余向后下方逐级错开，
+  放不下的卡片落到中央；focused pane 始终画在最上层）。用 leader
+  `<Space>v/t/r/d` 切换，`<Space>l` 按 fibonacci → hacker → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
   在 `tabby` 下即切换到第 N 个 tab。TUI 启动时请求 kitty 键盘协议（CSI-u），否则传统终端
   会把 `Ctrl-2`/`Ctrl-3` 等编码成 NUL/Esc；不支持该协议时用 `<` / `>` 或
   `Ctrl-W Ctrl-W` 移动焦点。
@@ -343,8 +345,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `<C-t>` | 任意模式：reasoning low / medium / high |
 | `<C-/>` / `<C-_>` / `<C-7>` | 任意模式：模型 picker |
 | `Ctrl-1…9` | 聚焦第 N 个已打开 session（`tabby` 下为第 N 个 tab；需 kitty 键盘协议；`Ctrl-7` 通常留给模型 picker） |
-| `<Space>v/t/r` | horizontal / tabby / fibonacci 布局 |
-| `<Space>l` | 循环 fibonacci → tabby → horizontal |
+| `<Space>v/t/r/d` | horizontal / tabby / fibonacci / hacker 布局 |
+| `<Space>l` | 循环 fibonacci → hacker → tabby → horizontal |
 | `q` | 转录区 / 输入框 normal：关闭当前 pane（最后一个 pane 保持打开） |
 | `<` / `>` | 转录区 / 输入框 normal：上一个 / 下一个 pane |
 | `Ctrl-W Ctrl-W` | 转录区 / 输入框 normal 模式 1 秒内连按两次：聚焦下一个 pane，最后一个回绕到第一个 |
@@ -1307,6 +1309,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 | `Space v` | horizontal 布局 |
 | `Space t` | tabby 布局 |
 | `Space r` | fibonacci 布局 |
+| `Space d` | hacker 布局（dwm 层叠卡片） |
 | `Space l` | 循环切换布局 |
 
 #### 审批 / 问题卡片

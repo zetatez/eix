@@ -637,6 +637,95 @@ fn fibonacci_layout_spirals_from_the_first_pane() {
     }
 }
 
+#[test]
+fn hacker_layout_cascades_three_fifths_cards() {
+    let area = Rect::new(0, 0, 100, 40);
+    let rects = layout_pane_rects(PaneLayout::Hacker, area, 3);
+    assert_eq!(rects.len(), 3);
+    let (card_width, card_height) = (area.width * 3 / 5, area.height * 3 / 5);
+    for rect in &rects {
+        assert_eq!((rect.width, rect.height), (card_width, card_height));
+        assert!(rect.x >= area.x && rect.y >= area.y);
+        assert!(rect.x + rect.width <= area.x + area.width);
+        assert!(rect.y + rect.height <= area.y + area.height);
+    }
+    let start_x = area.x + (area.width / 100).max(1);
+    let start_y = area.y + (area.height / 100).max(1);
+    let step_x = area.width / 32;
+    let step_y = area.height / 32;
+    // The oldest card is furthest down the cascade; the newest sits at the
+    // initial offset.
+    assert_eq!(
+        (rects[0].x, rects[0].y),
+        (start_x + 2 * step_x, start_y + 2 * step_y)
+    );
+    assert_eq!(
+        (rects[1].x, rects[1].y),
+        (start_x + step_x, start_y + step_y)
+    );
+    assert_eq!((rects[2].x, rects[2].y), (start_x, start_y));
+}
+
+#[test]
+fn hacker_layout_centers_cards_that_would_leave_the_body() {
+    let area = Rect::new(0, 0, 100, 40);
+    let count = 20;
+    let rects = layout_pane_rects(PaneLayout::Hacker, area, count);
+    let (card_width, card_height) = (area.width * 3 / 5, area.height * 3 / 5);
+    let centered = Rect::new(
+        area.x + (area.width - card_width) / 2,
+        area.y + (area.height - card_height) / 2,
+        card_width,
+        card_height,
+    );
+    assert_eq!(rects[0], centered);
+    // The newest card still sits at the initial offset.
+    assert_eq!(rects[count - 1].x, area.x + (area.width / 100).max(1));
+}
+
+#[test]
+fn hacker_layout_keeps_the_focused_pane_on_top() {
+    let indices = vec![0, 1, 2];
+    assert_eq!(
+        pane_draw_order(PaneLayout::Hacker, indices.clone(), 1),
+        vec![0, 2, 1]
+    );
+    // Disjoint layouts keep their stable order.
+    assert_eq!(
+        pane_draw_order(PaneLayout::Fibonacci, indices, 1),
+        vec![0, 1, 2]
+    );
+}
+
+#[test]
+fn clicking_overlapping_hacker_cards_prefers_the_topmost_pane() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.layout = PaneLayout::Hacker;
+    app.focused = 0;
+    // The focused pane is painted last, then the highest index of the rest.
+    app.pane_areas = vec![
+        Rect::new(10, 5, 40, 20),
+        Rect::new(6, 3, 40, 20),
+        Rect::new(2, 1, 40, 20),
+    ];
+    let click = |column, row| MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse(click(12, 6), &tx);
+    assert_eq!(app.focused, 0, "the focused card covers the others");
+    app.handle_mouse(click(7, 4), &tx);
+    assert_eq!(app.focused, 2, "later cards sit above earlier ones");
+    app.handle_mouse(click(44, 4), &tx);
+    assert_eq!(app.focused, 1, "a card outside the top ones is reachable");
+    app.handle_mouse(click(3, 2), &tx);
+    assert_eq!(app.focused, 2, "clicks outside the focused card reach it");
+}
+
 fn app_with_panes(ids: &[&str]) -> App {
     let mut app = App::new(None);
     for id in ids {
@@ -765,16 +854,17 @@ fn ctrl_digits_switch_tabby_tabs_in_insert_mode() {
 }
 
 #[test]
-fn layout_cycle_walks_fibonacci_tabby_horizontal() {
+fn layout_cycle_walks_fibonacci_hacker_tabby_horizontal() {
     let mut layout = PaneLayout::Fibonacci;
     let mut seen = Vec::new();
-    for _ in 0..3 {
+    for _ in 0..4 {
         layout = layout.next();
         seen.push(layout);
     }
     assert_eq!(
         seen,
         vec![
+            PaneLayout::Hacker,
             PaneLayout::Tabby,
             PaneLayout::Horizontal,
             PaneLayout::Fibonacci,
@@ -804,6 +894,7 @@ fn ctrl_digits_and_leader_letters_switch_panes_and_layouts() {
         ('v', PaneLayout::Horizontal),
         ('t', PaneLayout::Tabby),
         ('r', PaneLayout::Fibonacci),
+        ('d', PaneLayout::Hacker),
         ('l', PaneLayout::Tabby),
     ] {
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
@@ -833,6 +924,7 @@ fn every_layout_renders_a_three_pane_session_set() {
         PaneLayout::Horizontal,
         PaneLayout::Tabby,
         PaneLayout::Fibonacci,
+        PaneLayout::Hacker,
     ] {
         let mut app = app_with_panes(&["a", "b", "c"]);
         app.layout = layout;

@@ -43,6 +43,7 @@ pub enum KeyAction {
     LayoutHorizontal,
     LayoutTabby,
     LayoutFibonacci,
+    LayoutHacker,
     LayoutCycle,
     CycleMode,
     CycleModeBack,
@@ -97,6 +98,7 @@ impl KeyAction {
             "layout_horizontal" => Self::LayoutHorizontal,
             "layout_tabby" => Self::LayoutTabby,
             "layout_fibonacci" => Self::LayoutFibonacci,
+            "layout_hacker" => Self::LayoutHacker,
             "layout_cycle" => Self::LayoutCycle,
             "cycle_mode" | "toggle_mode" => Self::CycleMode,
             "cycle_mode_back" => Self::CycleModeBack,
@@ -301,6 +303,7 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutHorizontal, "v"),
         (KeyAction::LayoutTabby, "t"),
         (KeyAction::LayoutFibonacci, "r"),
+        (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
     ] {
         push_leader(&mut bindings, action, spec);

@@ -18,6 +18,8 @@ const FILE_NAME: &str = "workspaces.json";
 pub enum WorkspaceLayout {
     Horizontal,
     Tabby,
+    /// dwm-style cascade of equally sized cards.
+    Hacker,
     #[default]
     #[serde(alias = "grid")]
     Fibonacci,
@@ -176,6 +178,21 @@ mod tests {
         let active: ActiveWorkspace =
             serde_json::from_str(r#"{"sessions":["s1"],"layout":"grid"}"#).unwrap();
         assert_eq!(active.layout, WorkspaceLayout::Fibonacci);
+    }
+
+    #[test]
+    fn hacker_layout_round_trips_through_json() {
+        let active = ActiveWorkspace {
+            sessions: vec!["s1".into()],
+            focused: Some("s1".into()),
+            layout: WorkspaceLayout::Hacker,
+        };
+        let json = serde_json::to_string(&active).unwrap();
+        assert!(json.contains("\"hacker\""), "{json}");
+        assert_eq!(
+            serde_json::from_str::<ActiveWorkspace>(&json).unwrap(),
+            active
+        );
     }
 
     #[test]

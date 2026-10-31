@@ -261,9 +261,30 @@ impl App {
             areas[*index] = *rect;
         }
         self.pane_areas = areas;
-        for (rect, index) in rects.into_iter().zip(indices) {
+        for index in pane_draw_order(layout, indices, self.focused) {
+            let rect = self.pane_areas[index];
             self.draw_pane(frame, rect, index);
         }
+    }
+
+    /// Pane under the cursor. Cascading cards overlap, so the focused pane
+    /// wins (it is drawn last); otherwise the highest index is on top.
+    pub(super) fn pane_at(&self, x: u16, y: u16) -> Option<usize> {
+        let contains = |rect: &Rect| {
+            x >= rect.x
+                && x < rect.x.saturating_add(rect.width)
+                && y >= rect.y
+                && y < rect.y.saturating_add(rect.height)
+        };
+        if self.layout != PaneLayout::Hacker {
+            return self.pane_areas.iter().position(contains);
+        }
+        if self.pane_areas.get(self.focused).is_some_and(contains) {
+            return Some(self.focused);
+        }
+        (0..self.pane_areas.len())
+            .rev()
+            .find(|index| *index != self.focused && contains(&self.pane_areas[*index]))
     }
 
     pub(super) fn draw_pane(&mut self, frame: &mut Frame, area: Rect, index: usize) {
@@ -280,12 +301,16 @@ impl App {
                 || self.inputs.contains_key(&session_id));
         let unread = !focused && self.views[index].unread;
         let theme = self.theme;
-        let borders = if self.effective_layout(area) == PaneLayout::Tabby {
-            let mut borders = Borders::ALL;
-            borders.remove(Borders::BOTTOM);
-            borders
-        } else {
-            pane_borders(&self.pane_areas, index)
+        let borders = match self.effective_layout(area) {
+            PaneLayout::Tabby => {
+                let mut borders = Borders::ALL;
+                borders.remove(Borders::BOTTOM);
+                borders
+            }
+            // Cascading cards float over each other, so each one owns a full
+            // box instead of sharing edges with a neighbour.
+            PaneLayout::Hacker => Borders::ALL,
+            _ => pane_borders(&self.pane_areas, index),
         };
         let border_cols = u16::from(borders.contains(Borders::LEFT))
             + u16::from(borders.contains(Borders::RIGHT));

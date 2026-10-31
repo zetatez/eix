@@ -1311,6 +1311,7 @@ impl App {
             "layout-horizontal" => self.set_layout(PaneLayout::Horizontal),
             "layout-tabby" => self.set_layout(PaneLayout::Tabby),
             "layout-fibonacci" => self.set_layout(PaneLayout::Fibonacci),
+            "layout-hacker" => self.set_layout(PaneLayout::Hacker),
             "layout-cycle" => {
                 let next = self.layout.next();
                 self.set_layout(next);

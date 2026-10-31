@@ -1891,6 +1891,7 @@ pub(super) fn leader_action(ch: char) -> Option<&'static str> {
         'v' => "layout-horizontal",
         't' => "layout-tabby",
         'r' => "layout-fibonacci",
+        'd' => "layout-hacker",
         'l' => "layout-cycle",
         'x' => "cancel",
         _ => return None,
@@ -2182,6 +2183,7 @@ mod tests {
             ('v', "layout-horizontal"),
             ('t', "layout-tabby"),
             ('r', "layout-fibonacci"),
+            ('d', "layout-hacker"),
             ('l', "layout-cycle"),
         ] {
             let _ = key(&mut editor, KeyCode::Char(' '));
