@@ -318,6 +318,13 @@ impl SecretRedactor {
             if is_code_like_secret(secret) {
                 continue;
             }
+            // A short or numeric value learned from one assignment (a version,
+            // a token count, a directory name) is too ambiguous to replace
+            // globally. Keep the local redaction; only skip the process-wide
+            // scrub that would corrupt unrelated text.
+            if secret.chars().count() < 5 || is_numeric_value(secret) {
+                continue;
+            }
             if out.contains(secret) {
                 out = replace_standalone(&out, secret, placeholder);
             }
@@ -334,16 +341,16 @@ impl SecretRedactor {
         // This catches a model copying a bare password into a patch or shell
         // command without repeating the `PASSWORD=` key.
         let mut out = self.replace_known(text);
-        out = self.scrub_group(&out, &patterns.pem, true, false, false);
-        out = self.scrub_group(&out, &patterns.authorization, false, false, false);
-        out = self.scrub_group(&out, &patterns.url_credentials, false, false, false);
-        out = self.scrub_group(&out, &patterns.cli_secret, false, false, false);
-        out = self.scrub_group(&out, &patterns.quoted_assignment, false, false, false);
-        out = self.scrub_group(&out, &patterns.assignment, false, false, true);
-        out = self.scrub_group(&out, &patterns.prose_quoted, false, false, false);
-        out = self.scrub_group(&out, &patterns.prose_secret, false, true, false);
-        out = self.scrub_group(&out, &patterns.bearer, false, false, false);
-        out = self.scrub_group(&out, &patterns.tokens, true, false, false);
+        out = self.scrub_group(&out, &patterns.pem, true, false, false, false);
+        out = self.scrub_group(&out, &patterns.authorization, false, false, false, false);
+        out = self.scrub_group(&out, &patterns.url_credentials, false, false, false, false);
+        out = self.scrub_group(&out, &patterns.cli_secret, false, false, false, false);
+        out = self.scrub_group(&out, &patterns.quoted_assignment, false, false, false, true);
+        out = self.scrub_group(&out, &patterns.assignment, false, false, true, true);
+        out = self.scrub_group(&out, &patterns.prose_quoted, false, false, false, false);
+        out = self.scrub_group(&out, &patterns.prose_secret, false, true, false, false);
+        out = self.scrub_group(&out, &patterns.bearer, false, false, false, false);
+        out = self.scrub_group(&out, &patterns.tokens, true, false, false, false);
         out
     }
 
@@ -354,6 +361,7 @@ impl SecretRedactor {
         whole_match: bool,
         prose: bool,
         assignment: bool,
+        keyed: bool,
     ) -> String {
         let mut out = String::with_capacity(text.len());
         let mut cursor = 0;
@@ -382,6 +390,21 @@ impl SecretRedactor {
             }
             if prose && is_benign_prose_value(value) {
                 continue;
+            }
+            // The assignment patterns are intentionally broad so `.env` files
+            // are covered. Keyed groups re-check the key with the same rules
+            // JSON objects use, so `max_output_tokens = 4000` and
+            // `token_count = 3` are configuration, not credentials.
+            if keyed {
+                let Some(key) = captures
+                    .name("prefix")
+                    .and_then(|prefix| key_from_prefix(prefix.as_str()))
+                else {
+                    continue;
+                };
+                if !is_sensitive_key(key) || is_noise_assignment_value(value) {
+                    continue;
+                }
             }
             out.push_str(&text[cursor..matched.start()]);
             out.push_str(&self.placeholder_for(value));
@@ -757,14 +780,57 @@ fn is_benign_prose_value(value: &str) -> bool {
     )
 }
 
+/// Scalar values that are configuration knobs rather than credentials.
+/// Version strings and counters are the common false positives: a `0.10`
+/// learned from a sensitive-looking key must not replace every version in a
+/// lockfile.
+fn is_numeric_value(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-' | '+'))
+}
+
+/// True when an unquoted assignment value is too generic to treat as a
+/// credential. The key filter already removes `*_tokens`; this catches
+/// `token = 4000` and values too short to be meaningful.
+fn is_noise_assignment_value(value: &str) -> bool {
+    is_numeric_value(value) || value.chars().count() < 3
+}
+
+/// Extract the key from an assignment prefix such as `KEY=`, `api key: ` or
+/// `"password": "`. The regex already scoped the prefix, so this stays correct
+/// for keys that contain a space (`api key`).
+fn key_from_prefix(prefix: &str) -> Option<&str> {
+    let mut key = prefix.trim();
+    key = key
+        .strip_suffix('"')
+        .or_else(|| key.strip_suffix('\''))
+        .unwrap_or(key);
+    key = key.trim_end();
+    key = key
+        .strip_suffix(':')
+        .or_else(|| key.strip_suffix('='))?
+        .trim_end();
+    key = key.trim_start_matches(|ch| ch == '"' || ch == '\'').trim();
+    (!key.is_empty()).then_some(key)
+}
+
 fn is_sensitive_key(key: &str) -> bool {
     let normalized: String = key
         .chars()
         .filter(|ch| ch.is_ascii_alphanumeric())
         .collect::<String>()
         .to_ascii_lowercase();
-    [
+    if normalized.is_empty() {
+        return false;
+    }
+    // Match whole words or suffixes only. `max_output_tokens`, `context_tokens`
+    // and `token_count` are counters, not credentials; `access_token`,
+    // `client_secret` and `openai_api_key` still match.
+    const SENSITIVE: &[&str] = &[
         "password",
+        "passphrase",
         "passwd",
         "pwd",
         "secret",
@@ -772,12 +838,21 @@ fn is_sensitive_key(key: &str) -> bool {
         "apikey",
         "accesskey",
         "privatekey",
+        "secretkey",
+        "clientsecret",
         "credential",
+        "credentials",
         "authorization",
+        "authorizationheader",
         "cookie",
-    ]
-    .iter()
-    .any(|needle| normalized.contains(needle))
+    ];
+    // Exact plural keys usually hold a map of secrets. They are matched
+    // exactly, not as suffixes, so `max_output_tokens` stays a counter.
+    const PLURAL: &[&str] = &["tokens", "secrets", "passwords", "apikeys", "cookies"];
+    PLURAL.contains(&normalized.as_str())
+        || SENSITIVE
+            .iter()
+            .any(|needle| normalized == *needle || normalized.ends_with(needle))
 }
 
 const PEM_PATTERN: &str =
@@ -1219,5 +1294,55 @@ struct Credentials {
             assert!(!scrubbed.contains(secret), "{text} -> {scrubbed}");
             assert!(scrubbed.contains("{{eix_secret_"), "{text} -> {scrubbed}");
         }
+    }
+
+    #[test]
+    fn config_knobs_are_not_secrets() {
+        let mut redactor = SecretRedactor::new("test-salt");
+        for text in [
+            "max_output_tokens = 4000",
+            "context_tokens = 128000",
+            "budget_tokens = 96000",
+            "token_count = 3",
+            "max_tokens: 8192",
+            "reserve_tokens=16384",
+            "max_output_tokens = \"4000\"",
+        ] {
+            assert_eq!(redactor.redact(text), text);
+        }
+
+        let json = json!({
+            "max_output_tokens": 4000,
+            "context_tokens": 128000,
+            "token_count": 3,
+            "api_key": "sk-live-abcdef1234567890",
+            "tokens": {"access": "tok-abcdefgh"},
+        })
+        .to_string();
+        let scrubbed = redactor.redact(&json);
+        assert!(
+            scrubbed.contains("\"max_output_tokens\":4000"),
+            "{scrubbed}"
+        );
+        assert!(scrubbed.contains("\"token_count\":3"), "{scrubbed}");
+        assert!(!scrubbed.contains("sk-live-abcdef1234567890"), "{scrubbed}");
+        assert!(!scrubbed.contains("tok-abcdefgh"), "{scrubbed}");
+    }
+
+    #[test]
+    fn short_learned_values_are_not_replaced_globally() {
+        // Local redaction still happens, but a four-character value must not
+        // rewrite unrelated prose. This is the failure that turned a directory
+        // named `eix` into a placeholder in later commands.
+        let mut redactor = SecretRedactor::new("test-salt");
+        let local = redactor.redact("password=pass");
+        assert!(local.contains("{{eix_secret_"), "{local}");
+        assert_eq!(redactor.redact("pass the salt"), "pass the salt");
+
+        // A numeric value learned from JSON stays local too: replacing every
+        // `4000` (or `0`) corrupts versions and line counts.
+        let mut redactor = SecretRedactor::new("test-salt");
+        redactor.redact(r#"{"token": "4000"}"#);
+        assert_eq!(redactor.redact("max 4000 items"), "max 4000 items");
     }
 }
