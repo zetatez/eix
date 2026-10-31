@@ -9086,7 +9086,27 @@ impl Daemon {
                 };
                 match ledger.auto_compact_range_tokens(keep_tokens) {
                     Some(range) => range,
-                    None => return Ok(false),
+                    None => {
+                        // Nothing older than the retention window is left to
+                        // fold. Say so: the pressure notice keeps firing and a
+                        // silent return makes compaction indistinguishable from
+                        // a no-op.
+                        eprintln!(
+                            "eixd: auto-compaction skipped: no summarizable range ({} of {} used)",
+                            info.untrimmed_tokens, info.budget_tokens
+                        );
+                        self.emit_value(
+                            "context.compact_skipped",
+                            json!({
+                                "session_id": session_id,
+                                "reason": "no summarizable range",
+                                "untrimmed_tokens": info.untrimmed_tokens,
+                                "budget_tokens": info.budget_tokens,
+                                "auto": !request.manual,
+                            }),
+                        );
+                        return Ok(false);
+                    }
                 }
             }
         };
@@ -9361,6 +9381,10 @@ impl Daemon {
             config.context.auto_compact_keep_tokens
         };
         let Some((from_seq, to_seq)) = ledger.auto_compact_range_tokens(keep_tokens) else {
+            eprintln!(
+                "eixd: auto-compaction skipped: no summarizable range ({} of {})",
+                info.untrimmed_tokens, info.budget_tokens
+            );
             return (ledger, false);
         };
         if ledger.overlaps_compaction(from_seq, to_seq) {

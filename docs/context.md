@@ -50,8 +50,9 @@ factory defaults**. Before changing anything, read the `[context]` comment block
 
 The cut point is token-based: eix walks backwards until it has kept roughly
 `auto_compact_keep_tokens` of the newest conversation, and always keeps the newest user turn. There
-is no separate minimum-turn setting; a single oversized turn is kept whole rather than split across
-the summary boundary.
+is no separate minimum-turn setting. When the whole conversation is one turn that outgrew the
+budget, the middle of that turn is summarized instead and the instruction plus the newest steps are
+kept, so a long tool loop can still be reclaimed.
 
 ## 3. Instruction files
 

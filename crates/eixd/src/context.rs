@@ -667,7 +667,9 @@ impl Ledger {
     /// `keep_tokens` of the newest conversation. The cut lands on a user-turn
     /// boundary so a tool call is never separated from its result. When the
     /// retention budget covers the whole conversation, everything before the
-    /// newest turn is summarized.
+    /// newest turn is summarized. A single turn that grew past the budget has
+    /// no older turn to reclaim, so the middle of that turn is summarized
+    /// instead and the instruction itself is kept.
     pub fn auto_compact_range_tokens(&self, keep_tokens: usize) -> Option<(u64, u64)> {
         let users: Vec<u64> = self
             .entries
@@ -676,10 +678,47 @@ impl Ledger {
             .filter(|entry| entry.info.kind == "user")
             .filter_map(|entry| entry.seq)
             .collect();
-        // The newest turn must stay in context, so there is nothing to
-        // summarize when it is the only turn.
+        let (from, _) = self.message_range()?;
         if users.len() < 2 {
-            return None;
+            // One instruction, many tool calls: reclaiming the middle of the
+            // turn is the only way to free room without dropping the task.
+            let user_seq = *users.first()?;
+            let live: Vec<(u64, &str, usize)> = self
+                .entries
+                .iter()
+                .filter(|entry| in_conversation(entry))
+                .filter_map(|entry| {
+                    entry
+                        .seq
+                        .map(|seq| (seq, entry.info.kind.as_str(), entry.info.tokens))
+                })
+                .collect();
+            // Always keep the newest entry, even with a zero retention budget:
+            // recovery passes `keep_tokens = 0` and summarizing the
+            // request's own tail would leave nothing to answer.
+            let newest = live.len().checked_sub(1)?;
+            let mut start = newest;
+            let mut kept = live[newest].2;
+            for index in (0..newest).rev() {
+                if kept >= keep_tokens {
+                    break;
+                }
+                kept = kept.saturating_add(live[index].2);
+                start = index;
+            }
+            // A tool result at the head of the kept window belongs to an
+            // assistant call one entry earlier. Keep both rather than
+            // summarizing the call and leaving an orphan result, and stop at
+            // the instruction so it is never absorbed into the summary.
+            while start > 0 && live[start].1 == "tool" {
+                start -= 1;
+            }
+            if start == 0 {
+                return None;
+            }
+            let to = live[start - 1].0;
+            let from = from.max(user_seq.saturating_add(1));
+            return (to >= from).then_some((from, to));
         }
 
         let mut kept_tokens = 0usize;
@@ -701,7 +740,6 @@ impl Ledger {
         // free room when the request is over budget, so keep the newest turn.
         let cutoff = token_cutoff.unwrap_or(users[users.len() - 1]);
         let mut to = cutoff.saturating_sub(1);
-        let (from, _) = self.message_range()?;
         if to < from {
             // The token budget would cut before the first message. Reclaim the
             // oldest turn instead, keeping the two newest turns, so one
@@ -3021,6 +3059,27 @@ mod tests {
         // The token cut would land on the first user turn (nothing before it),
         // so reclaim the two oldest turns instead and keep the newest two.
         assert_eq!(ledger.auto_compact_range_tokens(6_000), Some((1, 4)));
+    }
+
+    #[test]
+    fn auto_compact_reclaims_the_middle_of_a_single_turn() {
+        let filler = "x".repeat(4_000);
+        let events = vec![
+            user(1, "go"),
+            tool_step(2, "a", vec![call("c1")]),
+            tool_result(3, "c1", &filler),
+            tool_step(4, "a", vec![call("c2")]),
+            tool_result(5, "c2", &filler),
+            tool_step(6, "a", vec![call("c3")]),
+            tool_result(7, "c3", &filler),
+        ];
+        let ledger = Ledger::assemble("sys".into(), vec![], None, &events, 1_000_000);
+        // One instruction that looped over tools has no older turn to fold, so
+        // the middle of that turn is summarized while the instruction (seq 1)
+        // and the newest step (seq 6) stay verbatim.
+        assert_eq!(ledger.auto_compact_range_tokens(100), Some((2, 4)));
+        // A window that already covers the whole turn leaves nothing to fold.
+        assert_eq!(ledger.auto_compact_range_tokens(usize::MAX), None);
     }
 
     #[test]
