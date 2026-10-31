@@ -290,7 +290,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 - 布局模式：`horizontal`（单列，第一个 pane 固定占 55% 高度；pane 超过 5 个
   时只渲染第一个 pane + 后续 4 个，其余隐藏，焦点移入隐藏 pane 时窗口滑动；空间不足时压缩为
   标题行/单行内容，不退回 tabby）、`tabby`（输入框
-  上方显示 tab，只渲染当前 session）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，不显示 tab）。用 leader
+  上方显示 tab，只渲染当前 session）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）。用 leader
   `<Space>v/t/r` 切换，`<Space>l` 按 fibonacci → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
   在 `tabby` 下即切换到第 N 个 tab。TUI 启动时请求 kitty 键盘协议（CSI-u），否则传统终端
   会把 `Ctrl-2`/`Ctrl-3` 等编码成 NUL/Esc；不支持该协议时用 `<` / `>` 或

@@ -4013,8 +4013,9 @@ fn horizontal_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
 }
 
 /// Spiral tiling: each pane takes a slice of the remaining rectangle. Cuts
-/// cycle left, top, right, bottom, so the first pane gets the largest,
-/// full-height pane and the rest spiral inward.
+/// cycle left, top, right, bottom and every split halves the remaining
+/// rectangle, so the first pane gets a full-height half and the rest spiral
+/// inward.
 fn fibonacci_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
@@ -4032,19 +4033,12 @@ fn fibonacci_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
             2 => (true, true),
             _ => (false, true),
         };
-        let first = if index == 0 { 55 } else { 50 };
         let parts = if vertical {
-            Layout::horizontal([
-                Constraint::Percentage(first),
-                Constraint::Percentage(100 - first),
-            ])
-            .split(remaining)
+            Layout::horizontal([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(remaining)
         } else {
-            Layout::vertical([
-                Constraint::Percentage(first),
-                Constraint::Percentage(100 - first),
-            ])
-            .split(remaining)
+            Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)])
+                .split(remaining)
         };
         if take_second {
             rects.push(parts[1]);

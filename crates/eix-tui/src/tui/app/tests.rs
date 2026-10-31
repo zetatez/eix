@@ -624,7 +624,9 @@ fn fibonacci_layout_spirals_from_the_first_pane() {
         }
         if count > 1 {
             assert_eq!(rects[0].height, area.height);
-            assert!(rects[0].width > rects[1].width);
+            // Every cut halves the remaining rectangle, including the first.
+            assert_eq!(rects[0].width, area.width / 2);
+            assert_eq!(rects[1].width, area.width / 2);
             assert_eq!(rects[1].x, rects[0].x + rects[0].width);
             assert_eq!(rects[1].y, area.y);
         }
