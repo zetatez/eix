@@ -221,9 +221,10 @@ Outputs:
 - `<output>.json`: full records, including per-model-step usage and daemon logs
 - `<output>.md`: concise table for comparing iterations
 
-See [`reports/REPORT.md`](reports/REPORT.md) for the consolidated iteration
-report and [`reports/SUMMARY.md`](reports/SUMMARY.md) for the detailed log and
-baseline-vs-final comparison.
+See [`HISTORY.md`](HISTORY.md) for every arm run so far: scores, what each one
+changed, cost, variance, and what did not work. New runs are written to
+`reports/`, which is not tracked; fold a finished arm into `HISTORY.md` and
+delete its files.
 
 ## Metrics
 
@@ -289,7 +290,7 @@ old reports that predate the axis.
 Re-score any report without re-running:
 
 ```sh
-python3 evals/agent/score.py evals/agent/reports/baseline.json
+python3 evals/agent/score.py evals/agent/reports/iter.json
 ```
 
 Compare two runs task by task, with regressions and noise called out:

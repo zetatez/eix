@@ -25,7 +25,7 @@ The pair is `[target, worst]`. At or below the target the component scores 1;
 at or above worst it scores 0; between them it falls linearly.
 
 Usage:
-    python3 evals/agent/score.py reports/iter-final-prompt.json
+    python3 evals/agent/score.py reports/iter.json
     python3 evals/agent/score.py reports/a.json reports/b.json
 """
 

@@ -7,7 +7,7 @@ flags the two cases that matter: a lost pass, and a change that is within
 normal model noise.
 
 Usage:
-    python3 evals/agent/compare.py reports/baseline.json reports/iter.json
+    python3 evals/agent/compare.py reports/iter16.json reports/iter17.json
 """
 
 from __future__ import annotations
@@ -40,7 +40,14 @@ def load(name: str) -> dict:
 
 def task_summary(runs: list[dict]) -> dict:
     if not runs:
-        return {"runs": 0, "passed": 0, "score": 0.0, "steps": 0.0, "tokens": 0.0, "cache": 0.0}
+        return {
+            "runs": 0,
+            "passed": 0,
+            "score": 0.0,
+            "steps": 0.0,
+            "tokens": 0.0,
+            "cache": 0.0,
+        }
     scores = [r.get("score", {}).get("total", 0.0) for r in runs]
     return {
         "runs": len(runs),
@@ -121,7 +128,9 @@ def main() -> int:
         if old is None or new is None:
             print(f"| {axis} | {old or 'n/a'} | {new or 'n/a'} | n/a |")
             continue
-        print(f"| {axis} | {old * 100:.0f} | {new * 100:.0f} | {(new - old) * 100:+.0f} |")
+        print(
+            f"| {axis} | {old * 100:.0f} | {new * 100:.0f} | {(new - old) * 100:+.0f} |"
+        )
 
     if regressions:
         print()

@@ -10,7 +10,7 @@ config directly, and every run gets its own data dir and Unix socket.
 
 Usage:
     python3 evals/agent/run_eval.py --tasks fix_pagination
-    python3 evals/agent/run_eval.py --repeats 2 --output reports/baseline.json
+    python3 evals/agent/run_eval.py --repeats 2 --output reports/iter17.json
 
 Exit status is 0 when every run passes, 1 when a task fails or the harness
 itself errors.
