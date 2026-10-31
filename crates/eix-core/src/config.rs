@@ -992,23 +992,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 19] = [
-    ThemePreset {
-        name: "light-breakers",
-        description: "Sublime Text Breakers",
-        // Sublime's Breakers: warm paper-white canvas, near-black ink, and
-        // muted sea-green/teal accents. Values come from the shipped
-        // Breakers.sublime-color-scheme variables.
-        background: Some("#fcfdfd"),
-        normal: Some("#333333"),
-        comment: Some("#999999"),
-        string: Some("#80b979"),
-        function: Some("#5fb4b4"),
-        error: Some("#ec5f66"),
-        diff_add: Some("#80b979"),
-        diff_delete: Some("#ec5f66"),
-        panel: Some("#ebeeef"),
-    },
+pub const THEME_PRESETS: [ThemePreset; 17] = [
     ThemePreset {
         name: "light-catppuccin",
         description: "Catppuccin Latte",
@@ -1078,37 +1062,35 @@ pub const THEME_PRESETS: [ThemePreset; 19] = [
     },
     ThemePreset {
         name: "light-eix",
-        description: "eix Kaleido Light",
-        // The house palette is colour e-ink, not LCD: warm newsprint paper and
-        // a soft charcoal ink rather than pure black. Accents are washed
-        // pastel (sage, indigo, terracotta), so a formula or heading reads as
-        // toned ink on paper instead of a glowing syntax colour. Nothing drops
-        // below 4.4:1 against the page.
-        background: Some("#f2efe8"),
-        normal: Some("#3e3b34"),
-        comment: Some("#736d60"),
-        string: Some("#5a6b46"),
-        function: Some("#48678c"),
-        error: Some("#a0524c"),
-        diff_add: Some("#4d7154"),
-        diff_delete: Some("#a0524c"),
-        panel: Some("#e9e5db"),
+        description: "eix Light",
+        // The house light palette: a paper-white page with near-black ink and
+        // muted sea-green and teal accents, so long English text and formulas
+        // read like print rather than a glowing syntax theme.
+        background: Some("#fcfdfd"),
+        normal: Some("#333333"),
+        comment: Some("#999999"),
+        string: Some("#80b979"),
+        function: Some("#5fb4b4"),
+        error: Some("#ec5f66"),
+        diff_add: Some("#80b979"),
+        diff_delete: Some("#ec5f66"),
+        panel: Some("#ebeeef"),
     },
     ThemePreset {
         name: "dark-eix",
-        description: "eix Kaleido Dark",
-        // The same washed palette on dark card stock: an inverted e-ink page,
-        // not OLED black. Hue roles are unchanged (sage literals, indigo
-        // structure, terracotta errors); every slot stays above 4.5:1.
-        background: Some("#211f1c"),
-        normal: Some("#dcd7c9"),
-        comment: Some("#8d877a"),
-        string: Some("#b5c894"),
-        function: Some("#9cbcd9"),
-        error: Some("#e09b92"),
-        diff_add: Some("#a6c79b"),
-        diff_delete: Some("#e09b92"),
-        panel: Some("#2b2925"),
+        description: "eix Dark",
+        // The same hue roles and accent values as `light-eix`, on a deep
+        // blue-grey page instead of white: paper-white ink, muted grey
+        // comments, and sea-green/teal/coral accents, every slot above 5:1.
+        background: Some("#171b1c"),
+        normal: Some("#d8dad8"),
+        comment: Some("#99a09e"),
+        string: Some("#80b979"),
+        function: Some("#5fb4b4"),
+        error: Some("#ec5f66"),
+        diff_add: Some("#80b979"),
+        diff_delete: Some("#ec5f66"),
+        panel: Some("#202627"),
     },
     ThemePreset {
         name: "light-github",
@@ -1135,19 +1117,6 @@ pub const THEME_PRESETS: [ThemePreset; 19] = [
         diff_add: Some("#3fb950"),
         diff_delete: Some("#f85149"),
         panel: Some("#161b22"),
-    },
-    ThemePreset {
-        name: "light-gruvbox",
-        description: "Gruvbox Light",
-        background: Some("#fbf1c7"),
-        normal: Some("#3c3836"),
-        comment: Some("#928374"),
-        string: Some("#b57614"),
-        function: Some("#076678"),
-        error: Some("#9d0006"),
-        diff_add: Some("#79740e"),
-        diff_delete: Some("#9d0006"),
-        panel: Some("#ebdbb2"),
     },
     ThemePreset {
         name: "dark-gruvbox",
@@ -4501,6 +4470,8 @@ persistent_mode = true
             "dark-tokyo",
             "light-peachpuff",
             "light-solarized",
+            "light-breakers",
+            "light-gruvbox",
         ] {
             assert!(theme_preset(old).is_none(), "{old} should be gone");
         }

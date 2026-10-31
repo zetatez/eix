@@ -436,10 +436,10 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 `/colorscheme` 打开带实时预览的 colorscheme picker：上下移动立即重绘界面，`Enter` 应用，`Esc`
 恢复打开前的配色；不再通过 `/colorscheme <name>` 直接切换。内置 preset 统一命名为
 `<light|dark>-<scheme>`（如 `dark-github`、`light-github`），覆盖 GitHub、One、Monokai、
-Breakers、Gruvbox、Catppuccin、Rosé Pine、Sixteen、Solarized 以及 Vim 的 Delek、Ron、Desert 的
-亮色/暗色版本；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色，
-按彩色墨水屏（Kaleido）的思路取色：暖新闻纸/深色卡纸底、柔炭墨正文，强调色用雾面
-鼠尾草绿、靛蓝、赤陶三组粉彩，公式与标题像纸上的印花墨色而不是发光的语法色。亮色主题下
+Gruvbox Dark、Catppuccin、Rosé Pine、Sixteen、Solarized 以及 Vim 的 Delek、Ron、Desert 的
+亮色/暗色版本；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色：
+纸白底配近黑正文、雾面海绿与蓝绿强调色，`dark-eix` 沿用同一组色相并换成深蓝灰底色，
+让公式与标题像纸上的印刷墨色而不是发光的语法色。亮色主题下
 模式徽标会保留色相并自动压暗，保证至少 3:1 的对比度。预设里的 `background` 会同时应用到转录区、
 colorscheme picker 和其他浮层；默认配色继续使用终端背景。
 `[theme.custom.<name>]` 定义具名自定义主题（九个槽位全部可选，未填的槽位回落到该元素的默认色），
