@@ -1689,9 +1689,20 @@ struct PatchChunk {
 }
 
 fn is_hunk_header(line: &str) -> bool {
-    line.starts_with("*** Add File: ")
-        || line.starts_with("*** Delete File: ")
-        || line.starts_with("*** Update File: ")
+    line.starts_with("*** Add File:")
+        || line.starts_with("*** Delete File:")
+        || line.starts_with("*** Update File:")
+}
+
+/// Read a hunk path, accepting both `*** Update File: path` and the
+/// `*** Update File:path` form some models emit.
+fn hunk_path<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+    let raw = line.strip_prefix(prefix)?.trim();
+    (!raw.is_empty()).then_some(raw)
+}
+
+fn patch_targets_path(op: &PatchOp, path: &Path) -> bool {
+    op.path == path || op.move_to.as_deref() == Some(path)
 }
 
 /// Parse and validate an apply_patch document against the current workspace.
@@ -1711,16 +1722,15 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
     let lines = &all[1..all.len() - 1];
     let mut index = 0;
     let mut ops = Vec::new();
-    let mut targets = std::collections::HashSet::new();
     while index < lines.len() {
         let line = lines[index];
         if line.trim().is_empty() {
             index += 1;
             continue;
         }
-        if let Some(raw) = line.strip_prefix("*** Add File: ") {
-            let path = resolve_path_in(cwd, raw.trim(), config)?;
-            if !targets.insert(path.clone()) {
+        if let Some(raw) = hunk_path(line, "*** Add File:") {
+            let path = resolve_path_in(cwd, raw, config)?;
+            if ops.iter().any(|op| patch_targets_path(op, &path)) {
                 bail!("multiple operations target {}", display(&path, cwd));
             }
             index += 1;
@@ -1757,9 +1767,9 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
             });
             continue;
         }
-        if let Some(raw) = line.strip_prefix("*** Delete File: ") {
-            let path = resolve_path_in(cwd, raw.trim(), config)?;
-            if !targets.insert(path.clone()) {
+        if let Some(raw) = hunk_path(line, "*** Delete File:") {
+            let path = resolve_path_in(cwd, raw, config)?;
+            if ops.iter().any(|op| patch_targets_path(op, &path)) {
                 bail!("multiple operations target {}", display(&path, cwd));
             }
             let old = tokio::fs::read(&path)
@@ -1778,21 +1788,14 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
             index += 1;
             continue;
         }
-        if let Some(raw) = line.strip_prefix("*** Update File: ") {
-            let path = resolve_path_in(cwd, raw.trim(), config)?;
-            if !targets.insert(path.clone()) {
-                bail!("multiple operations target {}", display(&path, cwd));
-            }
-            let old = tokio::fs::read(&path)
-                .await
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .with_context(|| format!("Failed to read {}", display(&path, cwd)))?;
+        if let Some(raw) = hunk_path(line, "*** Update File:") {
+            let path = resolve_path_in(cwd, raw, config)?;
             index += 1;
             let mut move_to = None;
             if index < lines.len() {
-                if let Some(raw) = lines[index].strip_prefix("*** Move to: ") {
-                    let dest = resolve_path_in(cwd, raw.trim(), config)?;
-                    if !targets.insert(dest.clone()) {
+                if let Some(raw) = hunk_path(lines[index], "*** Move to:") {
+                    let dest = resolve_path_in(cwd, raw, config)?;
+                    if dest == path || ops.iter().any(|op| patch_targets_path(op, &dest)) {
                         bail!("multiple operations target {}", display(&dest, cwd));
                     }
                     move_to = Some(dest);
@@ -1875,21 +1878,38 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
                     display(&path, cwd)
                 );
             }
-            let mut current = old.clone();
-            for chunk in &chunks {
-                current = apply_patch_chunk(&current, chunk)
-                    .with_context(|| format!("cannot apply hunk to {}", display(&path, cwd)))?;
+            let label = display(&path, cwd);
+            if ops
+                .iter()
+                .any(|op| op.path != path && op.move_to.as_deref() == Some(path.as_path()))
+            {
+                bail!("multiple operations target {label}");
             }
-            let move_label = move_to.as_ref().map(|dest| display(dest, cwd));
-            ops.push(PatchOp {
-                label: display(&path, cwd),
-                path,
-                old,
-                new: current,
-                delete: false,
-                move_to,
-                move_label,
-            });
+            if let Some(existing) = ops.iter_mut().find(|op| op.path == path) {
+                // Models often split one file into several `*** Update File:`
+                // sections. Apply them in order to the already-updated body
+                // instead of rejecting the whole patch.
+                if existing.delete || existing.move_to.is_some() || move_to.is_some() {
+                    bail!("multiple operations target {label}");
+                }
+                existing.new = apply_chunks(&existing.new, &chunks, &label)?;
+            } else {
+                let old = tokio::fs::read(&path)
+                    .await
+                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                    .with_context(|| format!("Failed to read {label}"))?;
+                let new = apply_chunks(&old, &chunks, &label)?;
+                let move_label = move_to.as_ref().map(|dest| display(dest, cwd));
+                ops.push(PatchOp {
+                    label,
+                    path,
+                    old,
+                    new,
+                    delete: false,
+                    move_to,
+                    move_label,
+                });
+            }
             continue;
         }
         bail!("'{line}' is not a valid hunk header");
@@ -1898,6 +1918,58 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
         bail!("patch contains no Add/Update/Delete File sections");
     }
     Ok(ops)
+}
+
+fn apply_chunks(content: &str, chunks: &[PatchChunk], label: &str) -> Result<String> {
+    let mut current = content.to_string();
+    for chunk in chunks {
+        match apply_patch_chunk(&current, chunk) {
+            Ok(next) => current = next,
+            Err(err) => {
+                let hint = hunk_hint(&current, chunk)
+                    .map(|hint| format!("\n{hint}"))
+                    .unwrap_or_default();
+                return Err(err).with_context(|| format!("cannot apply hunk to {label}{hint}"));
+            }
+        }
+    }
+    Ok(current)
+}
+
+/// Point at the closest matching lines when a hunk misses, so the model can
+/// correct the patch without re-reading the file.
+fn hunk_hint(content: &str, chunk: &PatchChunk) -> Option<String> {
+    let needle = chunk.old.first()?.trim();
+    if needle.chars().count() < 4 {
+        return None;
+    }
+    let lines: Vec<&str> = content.lines().collect();
+    let index = lines
+        .iter()
+        .position(|line| line.trim() == needle)
+        .or_else(|| {
+            lines
+                .iter()
+                .position(|line| line.trim().eq_ignore_ascii_case(needle))
+        })
+        .or_else(|| {
+            lines.iter().position(|line| {
+                let candidate = line.trim();
+                !candidate.is_empty()
+                    && (candidate.starts_with(needle) || needle.starts_with(candidate))
+            })
+        })?;
+    let start = index.saturating_sub(1);
+    let end = (index + 2).min(lines.len());
+    let snippet = lines[start..end]
+        .iter()
+        .enumerate()
+        .map(|(offset, line)| format!("{:>5}: {line}", start + offset + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "hunk did not match; nearest lines:\n{snippet}\nCheck the exact text and indentation before retrying."
+    ))
 }
 
 /// Accept the heredoc wrapper some models learned from Codex shell examples.
@@ -3760,6 +3832,82 @@ mod tests {
         )
         .await;
         assert!(!missing.ok);
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_merges_repeated_updates_for_one_file() {
+        let cwd = temp_cwd("patch-merge");
+        std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        let config = Config::default();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+ one
+-two
++TWO
+*** Update File: a.txt
+@@
+-TWO
++2
+ three
+*** End Patch
+";
+        let applied = execute("apply_patch", &json!({"patchText": text}), &cwd, &config).await;
+        assert!(applied.ok, "{}", applied.output);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            "one\n2\nthree\n"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_accepts_headers_without_a_space() {
+        let cwd = temp_cwd("patch-no-space");
+        std::fs::write(cwd.join("a.txt"), "one\ntwo\n").unwrap();
+        let config = Config::default();
+        let text = "\
+*** Begin Patch
+*** Update File:a.txt
+@@
+-two
++TWO
+*** Add File:note.txt
++hi
+*** End Patch
+";
+        let applied = execute("apply_patch", &json!({"patchText": text}), &cwd, &config).await;
+        assert!(applied.ok, "{}", applied.output);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            "one\nTWO\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("note.txt")).unwrap(),
+            "hi\n"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_miss_reports_nearest_context() {
+        let cwd = temp_cwd("patch-hint");
+        std::fs::write(cwd.join("a.txt"), "alpha\nbeta\ngamma\n").unwrap();
+        let config = Config::default();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-Beta
++BETA
+*** End Patch
+";
+        let failed = execute("apply_patch", &json!({"patchText": text}), &cwd, &config).await;
+        assert!(!failed.ok, "{}", failed.output);
+        assert!(failed.output.contains("nearest lines"), "{}", failed.output);
+        assert!(failed.output.contains("2: beta"), "{}", failed.output);
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
