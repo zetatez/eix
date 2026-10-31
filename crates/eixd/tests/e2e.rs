@@ -7518,6 +7518,141 @@ async fn a_summary_that_does_not_shrink_history_is_rejected() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn rolling_compaction_sends_only_the_delta_and_previous_summary() -> anyhow::Result<()> {
+    let dir = temp_dir("incremental-compact");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.budget_tokens = 100_000;
+    // Every round is over the threshold, so the second compaction runs as soon
+    // as a summarizable turn exists.
+    config.context.auto_compact_threshold = 0.0001;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "incremental", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "alpha original"}),
+        )
+        .await?;
+    wait_turn(&mut client).await?;
+
+    // Establish a baseline summary manually. Rolling auto-compaction should
+    // build on it instead of replaying this history again.
+    let accepted: eix_core::ContextCompactResult = client
+        .request(
+            "context.compact",
+            json!({"session_id": session_id, "generate": true}),
+        )
+        .await?;
+    assert!(accepted.accepted);
+    let manual = wait_notification(&mut client, "context.compacted").await?;
+    assert_eq!(manual["auto"], false);
+
+    // Beta alone has no older turn to fold.
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "beta delta"}),
+        )
+        .await?;
+    wait_turn(&mut client).await?;
+
+    // Gamma gives the automatic path an older turn. Collect the compaction
+    // notification even when it lands before `turn.completed`.
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "gamma delta"}),
+        )
+        .await?;
+    let mut compacted = None;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "context.compacted" {
+            compacted = Some(notification.params.clone());
+        }
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(notification.params["error"].is_null());
+            break;
+        }
+    }
+    while compacted.is_none() {
+        let notification = client.next_notification().await?;
+        if notification.method == "context.compacted" {
+            compacted = Some(notification.params);
+        }
+    }
+    let compacted = compacted.expect("auto compaction notification");
+    assert_eq!(compacted["auto"], true);
+
+    let bodies = bodies.lock().await;
+    let parsed: Vec<Value> = bodies
+        .iter()
+        .map(|body| serde_json::from_str(body))
+        .collect::<Result<_, _>>()?;
+    let incremental = parsed
+        .iter()
+        .find(|body| {
+            body["messages"]
+                .to_string()
+                .contains("Previous rolling summary")
+        })
+        .expect("incremental summary request");
+    let messages = incremental["messages"].as_array().expect("messages");
+    let text = incremental["messages"].to_string();
+    assert!(
+        text.contains("beta delta"),
+        "the new turns are summarized: {text}"
+    );
+    assert!(
+        text.contains("Hello from mock"),
+        "the previous summary is carried forward: {text}"
+    );
+    assert!(
+        !text.contains("alpha original"),
+        "old history must not be replayed on every compaction: {text}"
+    );
+    assert!(
+        messages.iter().all(|message| message["role"] != "system"),
+        "incremental input must not replay the stable prefix: {text}"
+    );
+    assert!(
+        incremental["tools"]
+            .as_array()
+            .is_none_or(|tools| tools.is_empty()),
+        "tool schemas are dead weight in an incremental summary: {}",
+        incremental["tools"]
+    );
+
+    drop(bodies);
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn auto_compaction_summarizes_old_turns_before_overflow() -> anyhow::Result<()> {
     let dir = temp_dir("auto-compact");
     std::fs::create_dir_all(&dir)?;

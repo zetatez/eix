@@ -569,6 +569,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         token_scales: std::sync::Mutex::new(HashMap::new()),
         tool_caps: std::sync::Mutex::new(HashMap::new()),
         compactions: std::sync::Mutex::new(HashMap::new()),
+        compaction_guards: std::sync::Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(ModelCatalogCache::default()),
         classifier_cache: Mutex::new(HashMap::new()),
         read_cache: Mutex::new(ReadCache::default()),
@@ -918,6 +919,10 @@ pub(crate) struct Daemon {
     /// that arrives meanwhile is merged into the pending slot instead of
     /// starting a second call against the same conversation.
     compactions: std::sync::Mutex<HashMap<SessionId, CompactionSlot>>,
+    /// Per-session attempt marker for automatic compaction, in memory only. A
+    /// failed or non-shrinking summary leaves the context over the threshold;
+    /// without this the next round would retry the same input immediately.
+    compaction_guards: std::sync::Mutex<HashMap<SessionId, CompactionGuard>>,
     /// Cached merged model catalog. `/model` may be opened repeatedly; don't
     /// hit every provider on each open.
     model_catalog: Mutex<ModelCatalogCache>,
@@ -956,6 +961,22 @@ struct PairingCode {
 struct PairingFailures {
     window: Option<Instant>,
     count: u32,
+}
+
+/// The newest conversation sequence already covered by an automatic attempt.
+#[derive(Debug, Clone, Copy)]
+struct CompactionGuard {
+    through_seq: u64,
+}
+
+/// Whether an automatic compaction may run now. The previous attempt already
+/// covered everything up to `through_seq`, so if no new conversation arrived
+/// since then, retrying would resend the same input and fail or shrink little
+/// in exactly the same way. New messages, tool results, or a manual request
+/// make it needed again immediately. There is deliberately no time-based
+/// cooldown.
+fn compaction_guard_allows(guard: &CompactionGuard, newest_seq: u64) -> bool {
+    newest_seq > guard.through_seq
 }
 
 /// One request for the background compaction worker.
@@ -9166,6 +9187,38 @@ impl Daemon {
         }
     }
 
+    fn auto_compaction_allowed(&self, session_id: &str, newest_seq: u64) -> bool {
+        let guards = self
+            .compaction_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guards
+            .get(session_id)
+            .is_none_or(|guard| compaction_guard_allows(guard, newest_seq))
+    }
+
+    /// Record the newest sequence an automatic attempt covered, so a provider
+    /// failure or a summary that does not shrink the context retries only
+    /// after new messages or tool results arrive.
+    fn note_auto_compaction_attempt(&self, session_id: &str, newest_seq: u64) {
+        self.compaction_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(
+                session_id.to_string(),
+                CompactionGuard {
+                    through_seq: newest_seq,
+                },
+            );
+    }
+
+    fn clear_compaction_guard(&self, session_id: &str) {
+        self.compaction_guards
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+
     /// Summarize one range and append `ContextCompacted`. Returns whether an
     /// event was written. The caller may await this (context-length recovery)
     /// or run it in the background (normal automatic and manual compaction).
@@ -9176,6 +9229,18 @@ impl Daemon {
         let threshold = config.context.auto_compact_threshold;
         let over_threshold = info.budget_tokens > 0
             && (info.untrimmed_tokens as f64) > threshold * info.budget_tokens as f64;
+
+        // Automatic attempts share one marker whichever caller selected the
+        // range. Record before choosing it so an attempt that finds nothing to
+        // summarize, fails, or produces a non-shrinking summary is not repeated
+        // until the conversation actually moves on.
+        let newest_seq = ledger.message_range().map(|(_, to)| to).unwrap_or(0);
+        if !request.manual && !request.force {
+            if !self.auto_compaction_allowed(session_id, newest_seq) {
+                return Ok(false);
+            }
+            self.note_auto_compaction_attempt(session_id, newest_seq);
+        }
 
         let (from_seq, to_seq) = match (request.from_seq, request.to_seq) {
             (Some(from), Some(to)) => (from, to),
@@ -9234,12 +9299,6 @@ impl Daemon {
             return Ok(false);
         }
 
-        let tools = if request.tools.is_empty() {
-            let session = self.require_session(session_id)?;
-            self.standard_tool_definitions(&session).await
-        } else {
-            request.tools.clone()
-        };
         let explicit = request
             .summary
             .as_deref()
@@ -9248,23 +9307,39 @@ impl Daemon {
         let summary = match explicit {
             Some(text) => text.to_string(),
             None if request.generate || !request.manual => {
-                // Replay the whole live conversation. This is the same prefix
-                // the turn just sent, so the provider can serve it from its
-                // prompt cache, and the model sees the recent details it needs
-                // to write a coherent summary. Forced recovery keeps the
-                // narrower range: the provider already rejected the full
-                // conversation once, so the auxiliary call must be smaller.
+                // A rolling auto-compaction already has a summary. Send only
+                // the messages added since that compaction and pass the
+                // previous summary once, in the instruction: replaying the
+                // whole live conversation would pay for the same tokens again
+                // on every compaction and grow without bound. The first
+                // compaction has no previous summary, so it still sends the
+                // live conversation. Forced recovery uses the narrower
+                // prefix + range because the provider already rejected the
+                // full request once.
+                let previous = if request.manual || request.force {
+                    None
+                } else {
+                    ledger.latest_summary()
+                };
+                let incremental = previous.is_some();
                 let input = if request.force {
                     let mut input = ledger.prefix_before(from_seq);
                     input.extend(ledger.messages_in_range(from_seq, to_seq));
                     input
+                } else if incremental {
+                    ledger.messages_in_range(from_seq, to_seq)
                 } else {
                     ledger.messages()
                 };
-                let previous = if request.manual {
-                    None
+                // An incremental request already carries the prior context in
+                // the summary, so tool schemas are dead weight.
+                let tools = if incremental {
+                    Vec::new()
+                } else if request.tools.is_empty() {
+                    let session = self.require_session(session_id)?;
+                    self.standard_tool_definitions(&session).await
                 } else {
-                    ledger.latest_summary()
+                    request.tools.clone()
                 };
                 // The summary instruction is appended as the last user turn
                 // by `summarize_messages`.
@@ -9274,6 +9349,7 @@ impl Daemon {
                     previous.as_deref(),
                     &tools,
                     request.guidance.as_deref(),
+                    incremental,
                 )
                 .await?
             }
@@ -9318,6 +9394,11 @@ impl Daemon {
             }),
         )?;
         self.emit_event(&event);
+        if request.manual || request.force {
+            // A deliberate compaction resets the automatic back-off; the next
+            // attempt should be judged against the new, smaller context.
+            self.clear_compaction_guard(session_id);
+        }
         if !request.manual {
             // The summary freed room; a reduced tool-output cap from an earlier
             // prune would keep new results unnecessarily small.
@@ -9342,7 +9423,9 @@ impl Daemon {
     /// Summarize the provided prefix + range. The conversation prefix is
     /// replayed byte-for-byte and the instruction is appended as the final
     /// user message, so the auxiliary call reuses the provider's warm prefix
-    /// cache instead of rewriting the system prompt at the head.
+    /// cache instead of rewriting the system prompt at the head. An incremental
+    /// rolling summary sends only the messages added since the previous
+    /// compaction and passes that summary in the instruction.
     async fn summarize_messages(
         &self,
         session_id: &str,
@@ -9350,6 +9433,7 @@ impl Daemon {
         previous: Option<&str>,
         tools: &[ToolDefinition],
         guidance: Option<&str>,
+        incremental: bool,
     ) -> Result<String> {
         let todos = self
             .todos
@@ -9358,11 +9442,17 @@ impl Daemon {
             .get(session_id)
             .cloned()
             .unwrap_or_default();
-        let mut instruction = String::from(
+        let mut instruction = String::from(if incremental {
+            "You are updating the rolling summary of a coding-agent conversation. The messages \
+             above are only the new turns since the previous summary below. Merge them into that \
+             summary so the agent can continue without re-reading the log. Use these sections:\n"
+        } else {
             "You are compacting a coding-agent conversation. The earlier messages above are the \
              exact conversation prefix. Write a summary that replaces the older messages, so the \
-             agent can continue without re-reading the log. Use these sections:\n\
-             1. Goal and constraints (including explicit user preferences)\n\
+             agent can continue without re-reading the log. Use these sections:\n"
+        });
+        instruction.push_str(
+            "1. Goal and constraints (including explicit user preferences)\n\
              2. Decisions and rejected alternatives\n\
              3. Files, symbols, and code changes (exact paths)\n\
              4. Commands and important results/errors\n\
@@ -9396,10 +9486,14 @@ impl Daemon {
             instruction.push_str("\n\nThe user asked for this compaction to focus on:\n");
             instruction.push_str(&cap_text(guidance, 4_000));
         }
-        instruction.push_str(
+        instruction.push_str(if incremental {
+            "\n\nUpdate the summary now, covering both the previous summary and the new turns, so \
+             one fresh context window can continue the work. Do not call tools. Return only the \
+             summary."
+        } else {
             "\n\nSummarize the conversation so far for a fresh context window. Do not call tools. \
-             Write the compacted summary now. Return only the summary.",
-        );
+             Write the compacted summary now. Return only the summary."
+        });
         // Keep the conversation as the exact prefix and append the instruction
         // as a user turn. This is deliberately not a new system message.
         messages.push(ChatMessage::user(instruction));
@@ -9484,6 +9578,14 @@ impl Daemon {
                 }
                 Err(err) => eprintln!("eixd: pressure prune failed: {err:#}"),
             }
+        }
+        // A summary that did not free enough room, or a provider failure,
+        // leaves the context over the threshold. Don't repeat it until new
+        // conversation arrives. Manual compaction and forced recovery bypass
+        // this.
+        let newest_seq = ledger.message_range().map(|(_, to)| to).unwrap_or(0);
+        if !force && !self.auto_compaction_allowed(session_id, newest_seq) {
+            return (ledger, false);
         }
         // Recovery keeps only the newest turn; normal pressure keeps roughly
         // `auto_compact_keep_tokens` verbatim.
@@ -9623,6 +9725,7 @@ impl Daemon {
         self.staging.clear_session(&params.session_id);
         self.remove_spill(&params.session_id);
         self.clear_tool_output_cap(&params.session_id);
+        self.clear_compaction_guard(&params.session_id);
         self.memory.clear(&session.cwd).await?;
         let ledger = self.build_ledger(&params.session_id).await?;
         self.emit_context(&params.session_id, &ledger);
@@ -13264,6 +13367,20 @@ mod tests {
             Some("live")
         );
         assert!(duplicate_running(&processes, "tail -f log", "/missing").is_none());
+    }
+
+    #[test]
+    fn compaction_guard_waits_for_new_conversation_content() {
+        let guard = CompactionGuard { through_seq: 7 };
+        assert!(
+            !compaction_guard_allows(&guard, 7),
+            "the same input must not be summarized again"
+        );
+        assert!(!compaction_guard_allows(&guard, 3));
+        assert!(
+            compaction_guard_allows(&guard, 8),
+            "new messages or tool results make compaction needed immediately"
+        );
     }
 
     #[test]

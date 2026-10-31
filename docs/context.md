@@ -77,6 +77,12 @@ Automatic compaction is checked before each turn and after every tool batch. It 
 into a summary and keeps the most recent `auto_compact_keep_tokens` verbatim, with the newest user
 turn always retained.
 
+Rolling compaction is **incremental**: once a summary exists, the next automatic summary sends only
+the messages added since that compaction plus the previous summary, instead of replaying the whole
+session. The first compaction still sends the live conversation. Automatic attempts are not time
+limited: if a summary frees little or fails, it is retried as soon as new messages or tool results
+arrive; `/compact` and context-length recovery run immediately regardless.
+
 Both automatic and manual compaction are **asynchronous**. The turn keeps running while the summary
 model works; the `ContextCompacted` event is appended when it finishes, and the next ledger rebuild
 (the next tool round or the next turn) loads it. `/compact` returns as soon as the request is
