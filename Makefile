@@ -41,12 +41,15 @@ BREW_CLASS := $(if $(filter x86_64,$(PKG_ARCH)),EixX8664,$(if $(filter arm64,$(P
 # Artifact names use host labels (x86_64/arm64); DEBIAN/control keeps Debian
 # architecture names (amd64/arm64/armhf) so dpkg accepts the package.
 DEB_FILE = $(DIST_DIR)/eix_$(VERSION)_$(PKG_ARCH).deb
+# RPM spells arm64/armv7 its own way.
+RPM_ARCH := $(if $(filter x86_64,$(PKG_ARCH)),x86_64,$(if $(filter arm64,$(PKG_ARCH)),aarch64,$(if $(filter armv7,$(PKG_ARCH)),armv7hl,$(PKG_ARCH))))
+RPM_BUILDDIR = $(abspath $(DIST_DIR))/rpm
 
 .DEFAULT_GOAL := help
 
 .PHONY: help build build-release test run install release package package-arch \
-	package-deb package-darwin package-brew package-tar \
-	dist dist-linux dist-darwin clean
+	package-deb package-rpm package-darwin package-brew package-tar \
+	compat dist dist-linux dist-darwin clean
 
 help: ## Show this help
 	@printf 'Usage: make [target]\n\nTargets:\n'
@@ -108,13 +111,34 @@ package-deb: build-release ## Build a Debian/Ubuntu .deb for this arch
 	install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(STAGE_DIR)/deb/usr/bin/eixd'
 	install -m 0644 README.md '$(STAGE_DIR)/deb/usr/share/doc/eix/README.md'
 	install -m 0644 DESIGN.md '$(STAGE_DIR)/deb/usr/share/doc/eix/DESIGN.md'
-	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6, libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
+	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6 (>= 2.35), libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
 		'$(VERSION)' '$(DEB_ARCH)' > '$(STAGE_DIR)/deb/DEBIAN/control'
 	@chmod 0644 '$(STAGE_DIR)/deb/DEBIAN/control'
 	dpkg-deb --root-owner-group --build '$(STAGE_DIR)/deb' '$(DEB_FILE)'
 	@rm -rf '$(STAGE_DIR)/deb'
 	@rmdir '$(STAGE_DIR)' 2>/dev/null || true
 	@printf 'Debian package: %s\n' '$(DEB_FILE)'
+
+package-rpm: package-tar ## Build a Fedora/RHEL RPM (rpmbuild, or a Fedora container)
+	@rm -rf '$(RPM_BUILDDIR)'
+	@mkdir -p '$(RPM_BUILDDIR)/BUILD' '$(RPM_BUILDDIR)/RPMS' \
+		'$(RPM_BUILDDIR)/SOURCES' '$(RPM_BUILDDIR)/SPECS' '$(RPM_BUILDDIR)/SRPMS'
+	@cp '$(ARCHIVE)' '$(RPM_BUILDDIR)/SOURCES/eix-$(VERSION).tar.gz'
+	@sed -e 's|@VERSION@|$(VERSION)|g' -e 's|@RPM_ARCH@|$(RPM_ARCH)|g' \
+		packaging/rpm/eix.spec.in > '$(RPM_BUILDDIR)/SPECS/eix.spec'
+	@if command -v rpmbuild >/dev/null 2>&1; then \
+		rpmbuild --define '_topdir $(RPM_BUILDDIR)' -bb '$(RPM_BUILDDIR)/SPECS/eix.spec' >/dev/null; \
+	elif command -v docker >/dev/null 2>&1 || command -v podman >/dev/null 2>&1; then \
+		engine=$$(command -v docker || command -v podman); \
+		"$$engine" run --rm -e HOST_UID=$$(id -u) -e HOST_GID=$$(id -g) \
+			-v '$(RPM_BUILDDIR):/rpm' fedora:latest \
+			bash -c 'dnf install -y -q rpm-build >/dev/null && rpmbuild --define "_topdir /rpm" -bb /rpm/SPECS/eix.spec; s=$$?; chown -Rh $$HOST_UID:$$HOST_GID /rpm 2>/dev/null; exit $$s' >/dev/null; \
+	else \
+		printf 'rpmbuild not found (install rpm, or run on Fedora/RHEL)\n' >&2; exit 1; \
+	fi
+	@cp '$(RPM_BUILDDIR)'/RPMS/*/*.rpm '$(DIST_DIR)/'
+	@rm -rf '$(RPM_BUILDDIR)'
+	@printf 'RPM package: %s\n' "$$(ls '$(DIST_DIR)'/*.rpm | tail -n 1)"
 
 package-tar: build-release ## Build a portable tar.gz for this OS/arch
 	@mkdir -p '$(DIST_DIR)'
@@ -168,7 +192,13 @@ dist-linux:
 	@if command -v dpkg-deb >/dev/null 2>&1; then \
 		$(MAKE) package-deb; \
 	fi
+	@if command -v rpmbuild >/dev/null 2>&1; then \
+		$(MAKE) package-rpm; \
+	fi
 	@$(MAKE) package-tar
+
+compat: build-release ## Smoke-test the release binaries on supported distributions
+	@scripts/compat.sh '$(CARGO_TARGET_DIR)/release'
 
 dist-darwin: package-darwin
 	@:

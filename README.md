@@ -47,10 +47,37 @@ replaceable frontends. Closing the terminal does not stop a running turn.
   HTTP/SSE, Rust SDK, TCP, Neovim, and ACP frontends. Worktrees plus `ready` run the
   rebase → test → merge loop.
 
-## Quick start
+## Supported platforms
 
-**Requirements:** Rust stable 1.89+, Cargo, Linux or macOS (Windows is not supported). Optional:
-`bwrap` for command sandboxing.
+eix links only `libc`, `libm`, and `libgcc_s`: SQLite is bundled, TLS uses
+rustls, and configuration reload polls file mtimes. There is no OpenSSL,
+system SQLite, systemd, dbus, or inotify dependency, so the **glibc version of
+the target is the only hard requirement**. Prebuilt Linux binaries require
+**glibc 2.35 or newer**; they are built on Ubuntu 22.04 in CI because Rust
+records weak libc symbols such as `pidfd_spawnp` as hard `GLIBC_2.39` version
+requirements.
+
+| Platform | glibc | Install |
+| --- | --- | --- |
+| Ubuntu 22.04 LTS and newer | 2.35+ | `.deb` or `.tar.gz` |
+| Debian 12 (bookworm) and newer | 2.36+ | `.tar.gz` |
+| Fedora 39 and newer | 2.38+ | `.rpm` or `.tar.gz` |
+| Gentoo (glibc) | rolling | source, or `packaging/gentoo/eix-9999.ebuild` |
+| Arch / Manjaro / EndeavourOS | rolling | `PKGBUILD` (`make package-arch`) |
+| macOS 11+ (Intel, Apple Silicon) | — | Homebrew formula or `.tar.gz` |
+
+Older glibc distributions (RHEL 8, Debian 11, Ubuntu 20.04) and musl
+distributions (Alpine, Void-musl) are not supported; build from source in a
+glibc 2.35+ environment if you need them. Windows is not supported — use WSL2.
+
+Optional runtime helpers: `bwrap` for command sandboxing, `git` for worktrees,
+and a Rust toolchain (1.89+) only when building from source.
+
+`make compat` runs the release binaries through a container matrix
+(Ubuntu, Debian, Fedora, Gentoo) and is what CI executes on every push; set
+`EIX_COMPAT_IMAGES` to change the list.
+
+## Quick start
 
 ```sh
 git clone https://github.com/zetatez/eix.git
@@ -375,10 +402,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Requires Rust stable, `cargo`, and `make`. Packaging needs `dpkg-deb` on Debian/Ubuntu;
-macOS packages must be built on macOS. Artifacts go to `dist/`. CI runs the same checks on Linux
-and macOS, verifies the 1.89 MSRV, and builds releases for Linux x86_64/aarch64, macOS Intel/Apple
-Silicon, and Arch x86_64. When changing the protocol, update
+Requires Rust stable, `cargo`, and `make`. Packaging needs `dpkg-deb` for `.deb`
+and `rpmbuild` for `.rpm` (the target falls back to a Fedora container when
+`rpmbuild` is missing); macOS packages must be built on macOS. Artifacts go to `dist/`. CI runs
+the same checks on Linux and macOS, verifies the 1.89 MSRV, smoke-tests the
+binaries on Ubuntu/Debian/Fedora/Gentoo, and builds releases for Linux
+x86_64/aarch64 (`.deb`, `.rpm`, `.tar.gz`), macOS Intel/Apple Silicon, and Arch
+x86_64. When changing the protocol, update
 `crates/eix-core/src/protocol.rs` and [DESIGN.md](./DESIGN.md).
 
 The core loop is usable: daemon, SQLite event log, streaming providers, the multi-pane TUI, the

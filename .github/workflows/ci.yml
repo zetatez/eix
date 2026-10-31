@@ -24,6 +24,26 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
+  distro:
+    name: Distribution compatibility
+    # Build on the oldest glibc we support. Rust emits hard DT_VERNEED entries
+    # for weak libc symbols (pidfd_spawnp, pidfd_getpid), so a newer build host
+    # silently raises the runtime floor above the distributions listed in the
+    # README. Keep this pinned to ubuntu-22.04 (glibc 2.35).
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: distro
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+      - name: Build release binaries and Linux packages
+        run: make dist-linux
+      - name: Smoke-test on supported distributions
+        run: scripts/compat.sh target/release
+
   math:
     name: Math rendering
     runs-on: ubuntu-latest

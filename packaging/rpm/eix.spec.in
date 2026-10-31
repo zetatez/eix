@@ -1,0 +1,44 @@
+Name:           eix
+Version:        @VERSION@
+# No dist tag: one RPM is built per architecture and installed on every
+# supported Fedora, so the release stays identical no matter which host built it.
+Release:        1
+Summary:        Daemon-backed coding agent with a multi-session TUI
+License:        Proprietary
+URL:            https://github.com/zetatez/eix
+Source0:        %{name}-%{version}.tar.gz
+BuildArch:      @RPM_ARCH@
+
+# The payload is already compiled, so there is no build step and no
+# debuginfo/debugsource subpackages to generate.
+%global debug_package %{nil}
+
+# The binaries are built on Ubuntu 22.04 (glibc 2.35) and only link libc,
+# libm, and libgcc_s: SQLite is bundled and TLS uses rustls, so there is no
+# OpenSSL or sqlite-libs dependency. rpm generates the library Requires from
+# the ELF headers; only the glibc floor is spelled out here.
+Requires:       glibc >= 2.35
+Recommends:     git-core
+Recommends:     bubblewrap
+
+%description
+eix runs a long-lived daemon (eixd) plus a frontend (eix). Sessions, event
+logs, tools, approvals, and context live in the daemon; the TUI, CLI, HTTP/SDK
+clients, and Neovim are replaceable frontends. Closing the terminal does not
+stop a running turn.
+
+%prep
+%setup -q
+
+%install
+install -Dpm0755 eix %{buildroot}%{_bindir}/eix
+install -Dpm0755 eixd %{buildroot}%{_bindir}/eixd
+
+%files
+%{_bindir}/eix
+%{_bindir}/eixd
+%doc README.md DESIGN.md
+
+%changelog
+* Sun Nov 01 2026 eix contributors <noreply@github.com> - @VERSION@-1
+- Release @VERSION@.
