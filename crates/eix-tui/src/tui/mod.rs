@@ -107,6 +107,7 @@ pub async fn run(
     app.theme = Theme::from_config(&loaded.theme);
     app.theme_config = loaded.theme.clone();
     app.keybinds = Keybinds::from_config(&loaded.keys);
+    app.set_layout_order(&loaded.layout.enabled);
     let cli_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
     app.restore_workspace(saved_workspace.clone());

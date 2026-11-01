@@ -1413,10 +1413,7 @@ impl App {
             "layout-tabby" => self.set_layout(PaneLayout::Tabby),
             "layout-fibonacci" => self.set_layout(PaneLayout::Fibonacci),
             "layout-hacker" => self.set_layout(PaneLayout::Hacker),
-            "layout-cycle" => {
-                let next = self.layout.next();
-                self.set_layout(next);
-            }
+            "layout-cycle" => self.cycle_layout(),
             "help" => self.open_help(),
             "quit" => {
                 self.sync_draft(tx);

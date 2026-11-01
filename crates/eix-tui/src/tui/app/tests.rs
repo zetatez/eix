@@ -998,12 +998,27 @@ fn ctrl_digits_switch_tabby_tabs_in_insert_mode() {
 }
 
 #[test]
-fn layout_cycle_walks_fibonacci_hacker_tabby_horizontal() {
-    let mut layout = PaneLayout::Fibonacci;
+fn layout_cycle_walks_the_configured_order() {
+    let mut app = App::new(None);
+    app.set_layout_order(&["tabby".into(), "horizontal".into()]);
+
+    // Fibonacci is not enabled, so applying the list starts at its first entry.
+    assert_eq!(app.layout, PaneLayout::Tabby);
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        app.cycle_layout();
+        seen.push(app.layout);
+    }
+    assert_eq!(seen, vec![PaneLayout::Horizontal, PaneLayout::Tabby]);
+}
+
+#[test]
+fn layout_cycle_defaults_to_fibonacci_hacker_tabby_horizontal() {
+    let mut app = App::new(None);
     let mut seen = Vec::new();
     for _ in 0..4 {
-        layout = layout.next();
-        seen.push(layout);
+        app.cycle_layout();
+        seen.push(app.layout);
     }
     assert_eq!(
         seen,
@@ -1014,6 +1029,70 @@ fn layout_cycle_walks_fibonacci_hacker_tabby_horizontal() {
             PaneLayout::Fibonacci,
         ]
     );
+}
+
+#[test]
+fn disabled_layouts_are_not_selected_by_leader_keys() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.focus = Focus::Transcript;
+    app.set_layout_order(&["tabby".into()]);
+    app.set_layout(PaneLayout::Tabby);
+    let toasts = app.toasts.len();
+
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+
+    assert_eq!(app.layout, PaneLayout::Tabby);
+    assert_eq!(app.status, "layout horizontal is disabled");
+    assert_eq!(app.toasts.len(), toasts);
+}
+
+#[test]
+fn layout_order_ignores_unknown_names_and_empty_lists() {
+    let mut app = App::new(None);
+    app.set_layout_order(&[
+        "grid".into(),
+        "TABBY".into(),
+        "bogus".into(),
+        "tabby".into(),
+    ]);
+    assert_eq!(
+        app.layout_order,
+        vec![PaneLayout::Fibonacci, PaneLayout::Tabby]
+    );
+    let warning = app
+        .config_problem
+        .as_deref()
+        .expect("unknown layout warning");
+    assert!(warning.contains("bogus"), "{warning}");
+
+    let mut app = App::new(None);
+    app.set_layout_order(&[]);
+    assert_eq!(app.layout_order, PaneLayout::default_order());
+
+    let mut app = App::new(None);
+    app.set_layout_order(&["bogus".into()]);
+    assert_eq!(app.layout_order, PaneLayout::default_order());
+}
+
+#[test]
+fn restoring_a_disabled_layout_keeps_the_first_enabled_one() {
+    let mut app = App::new(None);
+    app.set_layout_order(&["tabby".into(), "horizontal".into()]);
+    app.restore_workspace(ActiveWorkspace {
+        sessions: Vec::new(),
+        focused: None,
+        layout: WorkspaceLayout::Hacker,
+    });
+    assert_eq!(app.layout, PaneLayout::Tabby);
+
+    app.restore_workspace(ActiveWorkspace {
+        sessions: Vec::new(),
+        focused: None,
+        layout: WorkspaceLayout::Horizontal,
+    });
+    assert_eq!(app.layout, PaneLayout::Horizontal);
 }
 
 #[test]
@@ -5697,7 +5776,7 @@ fn help_key_descriptions_align() {
     };
     assert_eq!(
         column(long, "horizontal"),
-        column(short, "cycle fibonacci"),
+        column(short, "cycle the enabled"),
         "{text}"
     );
 }

@@ -255,7 +255,7 @@ See [Plugins](./plugins.md) and [dylib plugins](./plugin-dylib.md).
 model placement, and the cloud credential path are in [Voice setup](./voice-setup.md); the RPC and
 event contract is in [Voice input](./voice.md).
 
-## 13. Interface: theme and keys
+## 13. Interface: theme, layout and keys
 
 `[theme] preset` picks a built-in palette or one you define yourself:
 
@@ -299,6 +299,29 @@ their background.
 `preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.
+
+`[layout] enabled` chooses which pane layouts are available and the order `Space l` cycles
+through them. The list is both the enabled set and the walk order; names are matched
+case-insensitively and `grid` is accepted as an alias for `fibonacci`. All four layouts are
+enabled by default, in this order:
+
+```toml
+[layout]
+enabled = ["fibonacci", "hacker", "tabby", "horizontal"]
+```
+
+Remove entries to disable those layouts. For example, this keeps only tabby and horizontal:
+
+```toml
+[layout]
+enabled = ["tabby", "horizontal"]
+```
+
+The direct leader keys (`Space v` / `t` / `r` / `d`) only switch to an enabled layout; selecting a
+disabled one shows a message instead. Leaving the list out, or giving an empty or all-unknown list,
+keeps every layout in the default order `fibonacci, hacker, tabby, horizontal`. Unknown names are
+ignored with a warning, and a restored workspace whose saved layout is disabled falls back to the
+first enabled entry.
 
 `[keys]` overrides bindings. A comma-separated value binds several keys, and leader chords are
 written as `leader X`:

@@ -21,6 +21,7 @@ impl App {
             views: Vec::new(),
             focused: 0,
             layout: PaneLayout::Fibonacci,
+            layout_order: PaneLayout::default_order(),
             pending_attach: None,
             initial_session,
             restore_sessions: Vec::new(),
@@ -143,7 +144,12 @@ impl App {
         self.restore_sessions = active.sessions;
         self.restore_focused = active.focused;
         if self.initial_session.is_none() {
-            self.layout = PaneLayout::from_workspace_layout(active.layout);
+            let layout = PaneLayout::from_workspace_layout(active.layout);
+            // A layout disabled in `[layout] enabled` is not restored; the
+            // configured first entry is already active.
+            if self.layout_order.contains(&layout) {
+                self.layout = layout;
+            }
         }
     }
 

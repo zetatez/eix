@@ -95,7 +95,9 @@ running 为逐帧旋转的 opencode
   `Z` / `/quit` / `/exit` 退出时保存 pane 顺序、焦点与 layout，下次启动依次重新 attach；
   `:q` / `:qa` / `:wq` / `:x` 或最后一个 pane 的 `/close` 退出时清除记录。记录为空或 session
   已失效时，回退到该目录最近更新的 user session；旧记录缺少 layout（或仍写着已删除的
-  `grid`）时按 fibonacci 处理。显式 session 参数忽略保存的 pane、焦点与 layout。
+  `grid`）时按 fibonacci 处理。`[layout] enabled` 同时决定启用哪些 layout 和 `Space l`
+  的遍历顺序（大小写不敏感，`grid` 是 fibonacci 的别名）；保存的 layout 已被禁用时回退到
+  列表中的第一个。显式 session 参数忽略保存的 pane、焦点与 layout。
 - 同一 session 可被多 client 观察，但**只有一个输入所有者（controller）**。
 - 所有者断开 → 自动转移给最早的 watcher；显式抢占用 `<leader>a C`（claim）。
 - draft 由 daemon 持有，client 只是视图；所有权切换时重新加载 draft。

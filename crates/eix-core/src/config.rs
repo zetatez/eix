@@ -91,6 +91,8 @@ pub struct Config {
     pub integration: IntegrationConfig,
     /// Optional TUI palette overrides. Empty values keep the built-in colors.
     pub theme: ThemeConfig,
+    /// Pane layouts offered by the TUI, in the order they cycle.
+    pub layout: LayoutConfig,
     /// Transcript-mode key overrides (`action = "C-x"`). Empty keeps defaults.
     pub keys: std::collections::BTreeMap<String, String>,
     /// Speech-to-text: local helper process or a cloud websocket.
@@ -132,6 +134,7 @@ impl Default for Config {
             worktree: WorktreeConfig::default(),
             integration: IntegrationConfig::default(),
             theme: ThemeConfig::default(),
+            layout: LayoutConfig::default(),
             keys: std::collections::BTreeMap::new(),
             voice: crate::asr::VoiceConfig::default(),
             explicit_path: None,
@@ -2155,6 +2158,27 @@ impl Default for MathConfig {
             min_scale: 0.5,
             max_rows: 60,
             preamble: String::new(),
+        }
+    }
+}
+
+/// Pane layouts the TUI exposes. The list is both the enabled set and the
+/// cycle order used by `Space l`; names are matched case-insensitively.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayoutConfig {
+    pub enabled: Vec<String>,
+}
+
+impl Default for LayoutConfig {
+    fn default() -> Self {
+        Self {
+            enabled: vec![
+                "fibonacci".to_string(),
+                "hacker".to_string(),
+                "tabby".to_string(),
+                "horizontal".to_string(),
+            ],
         }
     }
 }

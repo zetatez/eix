@@ -2193,13 +2193,22 @@ impl PaneLayout {
         }
     }
 
-    fn next(self) -> Self {
-        match self {
-            Self::Fibonacci => Self::Hacker,
-            Self::Hacker => Self::Tabby,
-            Self::Tabby => Self::Horizontal,
-            Self::Horizontal => Self::Fibonacci,
+    /// Parse a `[layout] enabled` entry. `grid` is the old workspace spelling
+    /// for Fibonacci.
+    fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "horizontal" => Some(Self::Horizontal),
+            "tabby" => Some(Self::Tabby),
+            "fibonacci" | "grid" => Some(Self::Fibonacci),
+            "hacker" => Some(Self::Hacker),
+            _ => None,
         }
+    }
+
+    /// Cycle order used when `[layout] enabled` is absent: the historical
+    /// Fibonacci → Hacker → Tabby → Horizontal walk.
+    fn default_order() -> Vec<Self> {
+        vec![Self::Fibonacci, Self::Hacker, Self::Tabby, Self::Horizontal]
     }
 
     fn workspace_layout(self) -> WorkspaceLayout {
@@ -2242,6 +2251,9 @@ pub struct App {
     focused: usize,
     /// Session pane arrangement. Session order is always `views` order.
     layout: PaneLayout,
+    /// Enabled layouts in `Space l` cycle order. Always non-empty; when
+    /// `[layout] enabled` is absent this is `PaneLayout::default_order()`.
+    layout_order: Vec<PaneLayout>,
     pending_attach: Option<PendingAttach>,
     initial_session: Option<String>,
     /// Session ids to re-open as panes after the first session list arrives.
@@ -3879,7 +3891,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "Space l",
-                description: "cycle fibonacci / hacker / tabby / horizontal layout",
+                description: "cycle the enabled layouts in configured order",
             },
             HelpEntry {
                 key: "Space b",

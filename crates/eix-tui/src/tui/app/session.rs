@@ -743,10 +743,67 @@ impl App {
     }
 
     pub(super) fn set_layout(&mut self, layout: PaneLayout) {
+        if !self.layout_order.contains(&layout) {
+            self.status = format!("layout {} is disabled", layout.label());
+            return;
+        }
         self.layout = layout;
         let status = format!("layout: {}", layout.label());
         self.status.clone_from(&status);
         self.push_toast(status, ToastTone::Success, LAYOUT_TOAST_DISPLAY);
+    }
+
+    /// Apply `[layout] enabled`: the list is both the enabled set and the
+    /// order `Space l` walks. Unknown names are ignored with a config warning;
+    /// an empty (or all-unknown) list keeps every layout in the default order.
+    pub(crate) fn set_layout_order(&mut self, names: &[String]) {
+        let mut order = Vec::new();
+        let mut unknown = Vec::new();
+        for name in names {
+            match PaneLayout::from_name(name) {
+                Some(layout) => {
+                    if !order.contains(&layout) {
+                        order.push(layout);
+                    }
+                }
+                None => unknown.push(name.trim().to_string()),
+            }
+        }
+        if !unknown.is_empty() {
+            let message = format!(
+                "[layout] enabled: ignoring unknown layout(s): {}",
+                unknown.join(", ")
+            );
+            if let Some(existing) = self.config_problem.as_mut() {
+                existing.push_str("\n\n");
+                existing.push_str(&message);
+                self.status = "config warning".into();
+            } else {
+                self.report_config_problem(message, false);
+            }
+        }
+        if order.is_empty() {
+            order = PaneLayout::default_order();
+        }
+        self.layout_order = order;
+        // Keep the current layout when it is still enabled; otherwise start
+        // from the first entry so every cycle step lands on an enabled pane.
+        if !self.layout_order.contains(&self.layout) {
+            self.layout = self.layout_order[0];
+        }
+    }
+
+    /// `Space l`: walk the configured layout order.
+    pub(super) fn cycle_layout(&mut self) {
+        let next = match self
+            .layout_order
+            .iter()
+            .position(|layout| *layout == self.layout)
+        {
+            Some(index) => self.layout_order[(index + 1) % self.layout_order.len()],
+            None => self.layout_order[0],
+        };
+        self.set_layout(next);
     }
 
     /// Focus the Nth open session (`Ctrl-1` is the first pane). In tabby
