@@ -402,7 +402,8 @@ enabled = true
 # dark-dracula, light-eink, light-eix, dark-eix, light-everforest, dark-everforest,
 # light-github, dark-github, dark-gruvbox, dark-kanagawa, light-modus, dark-modus,
 # dark-monokai, light-one, dark-one, light-papercolor,
-# dark-ron, light-rose-pine, light-sixteen, dark-solarized.
+# dark-ron, light-rose-pine, light-sixteen, dark-solarized, dark-vesper,
+# dark-zenwritten.
 # `inherit` keeps the terminal's own colors and a transparent background.
 [theme]
 preset = "light-eix"

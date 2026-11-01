@@ -996,7 +996,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 25] = [
+pub const THEME_PRESETS: [ThemePreset; 27] = [
     ThemePreset {
         name: "light-ayu",
         description: "Ayu Light (readability adapted)",
@@ -1345,6 +1345,37 @@ pub const THEME_PRESETS: [ThemePreset; 25] = [
         diff_add: Some("#859900"),
         diff_delete: Some("#dc322f"),
         panel: Some("#073642"),
+    },
+    ThemePreset {
+        name: "dark-vesper",
+        description: "Vesper (readability adapted)",
+        // raunofreiberg/vesper themes/Vesper-dark-color-theme.json.
+        // Use opaque, readable comments instead of the upstream alpha color.
+        background: Some("#101010"),
+        normal: Some("#ffffff"),
+        comment: Some("#8b8b8b"),
+        string: Some("#99ffe4"),
+        function: Some("#ffc799"),
+        error: Some("#ff8080"),
+        diff_add: Some("#99ffe4"),
+        diff_delete: Some("#ff8080"),
+        panel: Some("#1c1c1c"),
+    },
+    ThemePreset {
+        name: "dark-zenwritten",
+        description: "Zenwritten Dark (readability adapted)",
+        // mcchrish/zenbones.nvim extras/kitty/zenwritten_dark.conf.
+        // Keep syntax monochrome; reserve the terminal palette's hues for
+        // errors and diff text, with a quiet grey panel and readable comments.
+        background: Some("#191919"),
+        normal: Some("#bbbbbb"),
+        comment: Some("#8e8e8e"),
+        string: Some("#bbbbbb"),
+        function: Some("#c9c9c9"),
+        error: Some("#de6e7c"),
+        diff_add: Some("#819b69"),
+        diff_delete: Some("#de6e7c"),
+        panel: Some("#303030"),
     },
 ];
 
@@ -4778,6 +4809,8 @@ persistent_mode = true
             "dark-ayu",
             "dark-kanagawa",
             "light-papercolor",
+            "dark-vesper",
+            "dark-zenwritten",
         ] {
             let preset = theme_preset(name).expect("new preset resolves");
             let mut config = Config::default();

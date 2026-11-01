@@ -450,6 +450,8 @@ prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们�
 Gruvbox Dark、Catppuccin、Rosé Pine、Sixteen、Solarized、Modus、Everforest、Ayu、Kanagawa、PaperColor 以及 Vim 的 Delek、Ron、Desert 的
 亮色/暗色版本；Modus 使用 Operandi / Vivendi，Everforest 使用 Medium，Ayu 使用 Light / Dark 而非 Mirage。
 Kanagawa 使用 Wave 暗色版，PaperColor 使用默认亮色版。
+`dark-vesper` 使用中性黑底、暖桃色与薄荷绿；`dark-zenwritten` 的正文与语法保持近单色，
+只在错误和 diff 使用红绿语义色。两者的文本槽位均保证对背景至少 4.5:1 的对比度。
 Ayu、Everforest、Kanagawa 和 PaperColor 的部分文本色为可读性做了调整；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色：
 纸白底配近黑正文、雾面海绿与亮蓝强调色，`dark-eix` 沿用同一组色相并换成深蓝灰底色，
 让公式与标题像纸上的印刷墨色而不是发光的语法色。亮色主题下
