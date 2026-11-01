@@ -8,6 +8,17 @@ impl App {
         self.open_help_scoped(None, "");
     }
 
+    /// F1 toggles the overlay: pressing it again closes the help the first
+    /// press opened, so one key both reveals and dismisses the reference.
+    pub(super) fn toggle_help(&mut self) {
+        if self.help {
+            self.help = false;
+            self.help_scope = None;
+        } else {
+            self.open_help();
+        }
+    }
+
     /// Open only the key map. Used by the key-map action and palette, and keeps
     /// the same interactive filter/selection as the full help overlay.
     pub(super) fn open_keys_help(&mut self, query: &str) {

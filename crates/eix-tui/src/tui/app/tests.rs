@@ -5335,6 +5335,27 @@ fn theme_picker_appends_custom_palettes_after_presets() {
 }
 
 #[test]
+fn f1_toggles_the_help_overlay() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), &tx);
+    assert!(app.help, "the first F1 opens help");
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), &tx);
+    assert!(!app.help, "the second F1 closes it again");
+    assert!(app.help_scope.is_none());
+
+    // A third press starts over with a fresh filter.
+    app.open_help();
+    app.help_query = "approval".into();
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), &tx);
+    assert!(!app.help);
+    app.handle_key(KeyEvent::new(KeyCode::F(1), KeyModifiers::NONE), &tx);
+    assert!(app.help);
+    assert!(app.help_query.is_empty(), "reopening resets the filter");
+}
+
+#[test]
 fn help_overlay_filters_and_selects_key_entries() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
@@ -9496,7 +9517,7 @@ fn cancelling_also_drops_the_prompt_already_handed_to_the_daemon() {
 }
 
 #[test]
-fn a_cancelled_queue_row_cannot_be_recalled() {
+fn a_cancelled_queue_row_can_be_recalled() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = app_with_panes(&["s1"]);
     app.focused = 0;
@@ -9506,8 +9527,68 @@ fn a_cancelled_queue_row_cannot_be_recalled() {
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     app.cancel(&tx);
 
-    assert_eq!(app.take_queued("s1", 0), None);
-    assert!(app.input.is_empty());
+    assert_eq!(
+        app.take_queued("s1", 0),
+        Some(("dropped".to_string(), true))
+    );
+    assert_eq!(app.queue_len("s1"), 0, "the recalled row is gone");
+    assert!(
+        app.queues.get("s1").is_none(),
+        "an emptied queue is removed"
+    );
+}
+
+#[test]
+fn double_clicking_a_cancelled_prompt_restores_it_to_the_input() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("dropped");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.cancel(&tx);
+    while rx.try_recv().is_ok() {}
+
+    let _ = render_text(&mut app, 80, 24);
+    app.views[0].ensure_text_lines();
+    let line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|line| line.contains("cancelled"))
+        .expect("cancelled prompt row");
+    assert_eq!(app.views[0].queued_at(line), Some(0));
+    let rect = app.pane_areas[0];
+    let borders = pane_borders(&app.pane_areas, 0);
+    let row =
+        rect.y + u16::from(borders.contains(Borders::TOP)) + (line - app.views[0].scroll) as u16;
+    let column = rect.x + u16::from(borders.contains(Borders::LEFT)) + 2;
+    let click = |kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+
+    assert_eq!(app.input.text(), "dropped");
+    assert!(
+        app.queues.get("s1").is_none(),
+        "the cancelled row is removed after recall"
+    );
+    assert!(matches!(app.focus, Focus::Input));
+    let mut saved = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::DraftSet { session_id, text } = command {
+            assert_eq!(session_id, "s1");
+            saved = Some(text);
+        }
+    }
+    assert_eq!(saved.as_deref(), Some("dropped"));
 }
 
 #[test]

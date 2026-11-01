@@ -342,7 +342,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 
 | 键 | 行为 |
 |---|---|
-| `F1` | 任意模式：可搜索帮助 |
+| `F1` | 任意模式：打开/关闭可搜索帮助（已打开时再次按下关闭） |
 | `<Space>n` | 转录区 / 输入框 normal：新建 session（有 worktree 则复用） |
 | `<Space>W` | 把当前 session 移入新的 git worktree |
 | `<Space>o` | 转录区 / 输入框 normal：session picker（已打开则聚焦，否则开新 pane） |
@@ -434,7 +434,7 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
 取消 turn（`/cancel`、`Esc Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
 prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们以删除线样式的 `⏳ cancelled`
-行留在原处，下一次 turn 开始时清除。
+行留在原处，双击同样可放回输入框继续编辑，下一次 turn 开始时清除。
 消息正文（用户消息与 agent 输出）经 `tui/markdown.rs` 渲染：pulldown-cmark 解析 CommonMark
 与 GFM 表格/任务列表/删除线，转成保留样式的 `Line`；链接显示目标地址，点击链接文字
 或地址会用系统 opener 打开（仅 `http://` / `https://` / `mailto:` / `file://`），相对
@@ -1285,7 +1285,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 快捷键 | 功能 |
 | --- | --- |
-| `F1` | 打开可搜索帮助（任意模式） |
+| `F1` | 打开/关闭可搜索帮助（任意模式） |
 | `Ctrl-T` | 切换 reasoning：low / medium / high（任意模式） |
 | `Ctrl-/` | 模型 picker（任意模式；部分终端为 `Ctrl-_` / `Ctrl-7`） |
 | `Ctrl-1` … `Ctrl-9` | 跳到第 N 个已打开 session / tabby tab（`Ctrl-7` 通常留给模型 picker） |

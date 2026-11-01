@@ -473,19 +473,16 @@ impl App {
             .unwrap_or(0)
     }
 
-    /// Remove one queued prompt and return its text. The caller puts it back
-    /// into the prompt so the user can edit or resend it. A discarded entry
-    /// has already been dropped, so it cannot be recalled.
-    pub(super) fn take_queued(&mut self, session_id: &str, index: usize) -> Option<String> {
+    /// Remove one queued prompt and return its text plus whether a cancel had
+    /// discarded it. The caller puts it back into the prompt so the user can
+    /// edit or resend it, including rows a cancel struck through.
+    pub(super) fn take_queued(&mut self, session_id: &str, index: usize) -> Option<(String, bool)> {
         let queue = self.queues.get_mut(session_id)?;
-        if queue.get(index).is_none_or(|prompt| prompt.cancelled) {
-            return None;
-        }
-        let text = queue.remove(index)?.text;
+        let prompt = queue.remove(index)?;
         if queue.is_empty() {
             self.queues.remove(session_id);
         }
-        Some(text)
+        Some((prompt.text, prompt.cancelled))
     }
 
     /// Cancel discards everything parked behind `session_id`. The texts stay in

@@ -105,7 +105,7 @@ eix [--session ID]
 
 | Key | Action |
 | --- | --- |
-| `F1` | Searchable help |
+| `F1` | Toggle searchable help |
 | `Ctrl-o` (hold) | Hold to talk; release to stop and transcribe |
 | `Ctrl-p` | Command palette |
 | `Ctrl-t` | Cycle reasoning level |

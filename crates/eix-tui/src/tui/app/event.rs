@@ -197,7 +197,9 @@ impl App {
                         if let Some(queue_index) = self.views[index].queued_at(line) {
                             self.views[index].selection = None;
                             let session_id = self.views[index].session.id.clone();
-                            if let Some(text) = self.take_queued(&session_id, queue_index) {
+                            if let Some((text, cancelled)) =
+                                self.take_queued(&session_id, queue_index)
+                            {
                                 // Keep anything the user was already typing; the
                                 // recalled prompt joins it as an editable block.
                                 let recalled = if self.input.is_empty() {
@@ -207,8 +209,12 @@ impl App {
                                 };
                                 self.replace_prompt_text(&recalled);
                                 self.focus = Focus::Input;
-                                self.status =
-                                    "queued prompt moved to the input · edit and send again".into();
+                                self.status = if cancelled {
+                                    "cancelled prompt restored to the input · edit and send again"
+                                        .into()
+                                } else {
+                                    "queued prompt moved to the input · edit and send again".into()
+                                };
                                 let _ = tx.send(Command::DraftSet {
                                     session_id,
                                     text: recalled.clone(),
@@ -1438,7 +1444,7 @@ impl App {
         }
         if self.keybinds.global_action(key) == Some(KeyAction::Help) {
             self.pending_leader = false;
-            self.open_help();
+            self.toggle_help();
             return;
         }
 

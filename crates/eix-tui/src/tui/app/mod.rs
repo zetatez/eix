@@ -3602,7 +3602,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "F1",
-                description: "open this searchable help anywhere",
+                description: "toggle this searchable help anywhere",
             },
             HelpEntry {
                 key: "help search",
