@@ -574,6 +574,8 @@ struct TailKey {
     theme: Theme,
     text_len: usize,
     reasoning_len: usize,
+    /// Length of the compaction summary streaming into the tail.
+    compaction_len: usize,
     reasoning_open: Option<bool>,
     queued: Vec<transcript::QueuedPrompt>,
     /// Waiting dots advance with the 200 ms tick and only matter while the
@@ -618,6 +620,10 @@ struct SessionView {
     /// the viewport keeps its place when the new page is rendered.
     history_anchor: Option<(usize, usize)>,
     stream: Option<StreamState>,
+    /// Summary being written by an in-flight compaction, streamed from the
+    /// daemon. Cleared when the `ContextCompacted` event lands and the stored
+    /// block takes over.
+    compaction: Option<String>,
     scroll: usize,
     follow: bool,
     /// Explicit open/closed state for collapsible Thinking and tool blocks.
@@ -669,6 +675,7 @@ impl SessionView {
             history_armed: true,
             history_anchor: None,
             stream: None,
+            compaction: None,
             scroll: 0,
             follow: true,
             folds: HashMap::new(),
@@ -745,6 +752,7 @@ impl SessionView {
         self.history_armed = true;
         self.history_anchor = None;
         self.stream = None;
+        self.compaction = None;
         self.scroll = 0;
         self.follow = true;
         self.folds.clear();
@@ -800,15 +808,20 @@ impl SessionView {
     /// still needs a placeholder: after a tool result is stored the stream is
     /// cleared, and the model can spend a while producing the next step.
     fn live(&self) -> Option<transcript::Live<'_>> {
+        let compaction = self.compaction.as_deref();
         match self.stream.as_ref() {
             Some(stream) => Some(transcript::Live {
                 reasoning: &stream.reasoning,
                 text: &stream.text,
+                compaction,
             }),
-            None if self.session.status == SessionStatus::Running => Some(transcript::Live {
-                reasoning: "",
-                text: "",
-            }),
+            None if self.session.status == SessionStatus::Running || compaction.is_some() => {
+                Some(transcript::Live {
+                    reasoning: "",
+                    text: "",
+                    compaction,
+                })
+            }
             None => None,
         }
     }
@@ -827,9 +840,11 @@ impl SessionView {
             .as_ref()
             .map(|stream| (stream.text.len(), stream.reasoning.len()))
             .unwrap_or((0, 0));
+        let compaction_len = self.compaction.as_ref().map(String::len).unwrap_or(0);
         let dots = if self
             .live()
             .is_some_and(|live| live.text.is_empty() && live.reasoning.is_empty())
+            && self.compaction.is_none()
         {
             Some(transcript::waiting_dots(tick))
         } else {
@@ -841,6 +856,7 @@ impl SessionView {
                 && key.theme == theme
                 && key.text_len == text_len
                 && key.reasoning_len == reasoning_len
+                && key.compaction_len == compaction_len
                 && key.reasoning_open == reasoning_open
                 && key.dots == dots
                 && key.queued.as_slice() == queued
@@ -869,6 +885,7 @@ impl SessionView {
             theme,
             text_len,
             reasoning_len,
+            compaction_len,
             reasoning_open,
             queued: queued.to_vec(),
             dots,

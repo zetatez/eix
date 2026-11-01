@@ -360,6 +360,7 @@ impl App {
                             // Compaction is asynchronous now, so this is the
                             // completion signal. The transcript block is built
                             // separately from the same event.
+                            view.compaction = None;
                             if let Ok(payload) = serde_json::from_value::<ContextCompactedPayload>(
                                 event.payload.clone(),
                             ) {
@@ -393,7 +394,34 @@ impl App {
                     }
                 }
             }
+            "context.compacting" => {
+                // The summary the model writes replaces the compacted range, so
+                // it is shown while it is written instead of appearing as a
+                // finished block seconds later.
+                let Some(session_id) = notification.params["session_id"].as_str() else {
+                    return;
+                };
+                let delta = notification.params["delta"].as_str().unwrap_or_default();
+                if let Some(view) = self
+                    .views
+                    .iter_mut()
+                    .find(|view| view.session.id == session_id)
+                {
+                    view.compaction
+                        .get_or_insert_with(String::new)
+                        .push_str(delta);
+                }
+            }
             "context.compact_failed" => {
+                if let Some(session_id) = notification.params["session_id"].as_str() {
+                    if let Some(view) = self
+                        .views
+                        .iter_mut()
+                        .find(|view| view.session.id == session_id)
+                    {
+                        view.compaction = None;
+                    }
+                }
                 // Automatic summaries are best-effort; the daemon logs them and
                 // the turn continues. Only a user-requested compaction should
                 // surface an error banner.
@@ -403,6 +431,20 @@ impl App {
                         .unwrap_or("the summary model failed");
                     self.error = Some(format!("compaction failed: {message}"));
                     self.status = "compaction failed".into();
+                }
+            }
+            "context.compact_skipped" => {
+                // The summary was written but rejected for freeing too little,
+                // so the block must not stay on screen as if it had replaced
+                // anything.
+                if let Some(session_id) = notification.params["session_id"].as_str() {
+                    if let Some(view) = self
+                        .views
+                        .iter_mut()
+                        .find(|view| view.session.id == session_id)
+                    {
+                        view.compaction = None;
+                    }
                 }
             }
             "agent.spawned" => {

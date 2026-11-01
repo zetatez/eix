@@ -2390,15 +2390,25 @@ fn transcript_marks_context_events() {
                 "to_seq": 1,
                 "messages": 1,
                 "tokens": 10,
-                "summary": "we talked",
+                // Stored summaries carry the instruction addressed to the next
+                // model; the transcript must show only the summary itself.
+                "summary": format!("{}\n\nwe talked", eix_core::event::COMPACTION_PREFIX),
             }),
         ),
         SessionEvent::new("s1", 3, EventKind::ContextCleared, serde_json::json!({})),
     ];
     let view = SessionView::new(session, events);
     let rendered = render_transcript(&view, 60);
-    assert!(rendered.contains("context compacted · 1 message(s)"));
+    assert!(rendered.contains("context compacted"));
+    assert!(
+        !rendered.contains("message(s)"),
+        "the note no longer counts messages: {rendered}"
+    );
     assert!(rendered.contains("we talked"));
+    assert!(
+        !rendered.contains("Another model started"),
+        "the instruction prefix is not part of the summary: {rendered}"
+    );
     assert!(rendered.contains("context cleared"));
     // A legacy context-cleared event stays visible in the transcript.
     assert!(rendered.contains("old question"));
@@ -2442,7 +2452,7 @@ fn clear_resets_the_session_in_place() {
 }
 
 #[test]
-fn automatic_compaction_keeps_the_summary_compact() {
+fn automatic_compaction_shows_the_summary_it_wrote() {
     let session = Session::new("s1", "ctx", "/tmp");
     let events = vec![SessionEvent::new(
         "s1",
@@ -2459,8 +2469,197 @@ fn automatic_compaction_keeps_the_summary_compact() {
     )];
     let view = SessionView::new(session, events);
     let rendered = render_transcript(&view, 60);
-    assert!(rendered.contains("context compacted · 1 message(s)"));
-    assert!(!rendered.contains("internal rolling summary"));
+    assert!(rendered.contains("context compacted"));
+    // An automatic compaction shows the text the next model continues from:
+    // hiding it left the user unable to tell what had been replaced.
+    assert!(rendered.contains("internal rolling summary"));
+}
+
+#[test]
+fn a_rolling_compaction_replaces_the_summary_it_absorbed() {
+    let session = Session::new("s1", "ctx", "/tmp");
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::ContextCompacted,
+            serde_json::json!({
+                "from_seq": 1,
+                "to_seq": 1,
+                "messages": 1,
+                "tokens": 10,
+                "summary": "early notes",
+            }),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::ContextCompacted,
+            serde_json::json!({
+                "from_seq": 1,
+                "to_seq": 2,
+                "messages": 2,
+                "tokens": 20,
+                "summary": "later notes, which include the early ones",
+                "rolling": true,
+            }),
+        ),
+    ];
+    let view = SessionView::new(session, events);
+    let rendered = render_transcript(&view, 60);
+    // The rolling summary already contains the earlier one; repeating it would
+    // print the same state twice, and the newer block is what the model uses.
+    assert!(rendered.contains("later notes"));
+    assert!(!rendered.contains("early notes"), "{rendered}");
+    assert_eq!(rendered.matches("context compacted").count(), 1);
+}
+
+#[test]
+fn a_compaction_summary_streams_into_the_transcript() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "ctx", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+
+    // The daemon streams the summary while the summary model writes it, so
+    // `/compact` is visible as it happens instead of after several seconds.
+    for delta in ["1. Goal: ship the ", "compaction view\n"] {
+        app.handle_event(
+            Event::Notification(eix_core::Notification::new(
+                "context.compacting",
+                serde_json::json!({ "session_id": "s1", "delta": delta }),
+            )),
+            &tx,
+        );
+    }
+    let rendered = render_text(&mut app, 60, 16);
+    assert!(rendered.contains("context compacted"), "{rendered}");
+    assert!(
+        rendered.contains("Goal: ship the compaction view"),
+        "{rendered}"
+    );
+    assert!(
+        !app.views[0]
+            .tail
+            .lines
+            .iter()
+            .any(|line| line_text(line).contains("...")),
+        "a compaction in flight must not show the waiting dots"
+    );
+
+    // The stored event takes over from the streamed text.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(SessionEvent::new(
+                "s1",
+                1,
+                EventKind::ContextCompacted,
+                serde_json::json!({
+                    "from_seq": 1,
+                    "to_seq": 1,
+                    "messages": 3,
+                    "tokens": 30,
+                    "summary": "1. Goal: ship the compaction view",
+                }),
+            ))
+            .unwrap(),
+        )),
+        &tx,
+    );
+    assert!(app.views[0].compaction.is_none());
+    let rendered = render_text(&mut app, 60, 16);
+    assert_eq!(
+        rendered.matches("context compacted").count(),
+        1,
+        "the streamed copy is replaced, not appended: {rendered}"
+    );
+}
+
+#[test]
+fn a_failed_compaction_drops_the_streamed_summary() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "ctx", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "context.compacting",
+            serde_json::json!({ "session_id": "s1", "delta": "half a summary" }),
+        )),
+        &tx,
+    );
+    assert!(app.views[0].compaction.is_some());
+
+    // A summary that barely shrinks the history is thrown away, so the block
+    // must not stay on screen as if it had replaced anything.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "context.compact_skipped",
+            serde_json::json!({ "session_id": "s1", "auto": true }),
+        )),
+        &tx,
+    );
+    assert!(app.views[0].compaction.is_none());
+    let rendered = render_text(&mut app, 60, 16);
+    assert!(!rendered.contains("half a summary"), "{rendered}");
+}
+
+#[test]
+fn a_superseded_summary_does_not_detach_tool_results() {
+    let session = Session::new("s1", "ctx", "/tmp");
+    let call = |seq: u64, id: &str, cmd: &str| {
+        SessionEvent::new(
+            "s1",
+            seq,
+            EventKind::ToolCall,
+            serde_json::json!({ "call_id": id, "tool": "exec_command", "arguments": {"cmd": cmd} }),
+        )
+    };
+    let result = |seq: u64, id: &str| {
+        SessionEvent::new(
+            "s1",
+            seq,
+            EventKind::ToolResult,
+            serde_json::json!({ "call_id": id, "tool": "exec_command", "ok": true, "output": "done" }),
+        )
+    };
+    let events = vec![
+        call(1, "c1", "one"),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::ContextCompacted,
+            serde_json::json!({
+                "from_seq": 1, "to_seq": 1, "messages": 1, "tokens": 10,
+                "summary": "early notes",
+            }),
+        ),
+        call(3, "c2", "two"),
+        SessionEvent::new(
+            "s1",
+            4,
+            EventKind::ContextCompacted,
+            serde_json::json!({
+                "from_seq": 1, "to_seq": 3, "messages": 2, "tokens": 20,
+                "summary": "later notes", "rolling": true,
+            }),
+        ),
+        result(5, "c1"),
+        result(6, "c2"),
+    ];
+    let view = SessionView::new(session, events);
+    let rendered = render_transcript(&view, 60);
+    // Dropping the absorbed block shifts later slots; a stale call-id index
+    // would merge these results into the wrong card (or none at all).
+    assert_eq!(rendered.matches("ok").count(), 2, "{rendered}");
+    assert!(!rendered.contains("running"), "{rendered}");
 }
 
 #[test]

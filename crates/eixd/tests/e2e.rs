@@ -1354,7 +1354,24 @@ async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
         )
         .await?;
     assert!(accepted.accepted);
-    let compacted = wait_notification(&mut client, "context.compacted").await?;
+    // The summary is written by the model, so it streams to the client while it
+    // is generated instead of appearing only when the block is stored.
+    let mut streamed = String::new();
+    let compacted = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "context.compacting" => {
+                assert_eq!(notification.params["session_id"], session_id);
+                streamed.push_str(notification.params["delta"].as_str().unwrap_or_default());
+            }
+            "context.compacted" => break notification.params,
+            _ => {}
+        }
+    };
+    assert_eq!(
+        streamed, "Hello from mock",
+        "the whole summary reached the client before it was stored"
+    );
     assert_eq!(compacted["session_id"], session_id);
     assert_eq!(compacted["auto"], false);
 

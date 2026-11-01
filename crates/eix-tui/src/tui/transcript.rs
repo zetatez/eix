@@ -73,6 +73,9 @@ pub enum FoldId {
 pub struct Live<'a> {
     pub reasoning: &'a str,
     pub text: &'a str,
+    /// Summary an in-flight compaction has written so far. It describes the
+    /// history being replaced, so it renders above the live turn.
+    pub compaction: Option<&'a str>,
 }
 
 /// Runtime state of a child agent spawned by `spawn_agent`.
@@ -255,11 +258,9 @@ enum Block {
     Note {
         text: String,
     },
-    /// A manual `/compact` summary. Unlike an automatic compaction, the
-    /// generated summary is user-visible so the result of the command is not
-    /// hidden behind a one-line status note.
+    /// A compaction summary. Automatic and manual compactions both render it,
+    /// so the user can read what replaced the history instead of a count.
     Compaction {
-        messages: usize,
         summary: String,
     },
     Error {
@@ -467,8 +468,8 @@ fn render_block(
             }
         }
         Block::Note { text } => note(&mut out, '◇', text, comment(theme), width),
-        Block::Compaction { messages, summary } => {
-            compaction_summary(&mut out, *messages, summary, width, theme, images, base)
+        Block::Compaction { summary } => {
+            compaction_summary(&mut out, summary, width, theme, images, base)
         }
         Block::Error { text } => note(&mut out, '!', text, theme.error.unwrap_or(DANGER), width),
     }
@@ -790,6 +791,9 @@ fn append_tail(
     base: Option<&Path>,
 ) {
     if let Some(live) = live {
+        if let Some(summary) = live.compaction.filter(|text| !text.trim().is_empty()) {
+            compaction_summary(out, summary, width, theme, true, base);
+        }
         if !live.reasoning.is_empty() {
             // The box is live only until the answer starts streaming; after
             // that the reasoning block collapses like a stored one, while a
@@ -807,7 +811,11 @@ fn append_tail(
         }
         if !live.text.is_empty() {
             assistant_message(out, live.text, &[], false, width, theme, true, base);
-        } else if live.reasoning.is_empty() {
+        } else if live.reasoning.is_empty()
+            && live.compaction.is_none_or(|text| text.trim().is_empty())
+        {
+            // A compaction in flight is the only thing on screen; the dots
+            // would claim the model is answering when it is summarizing.
             assistant_message(
                 out,
                 waiting_dots(tick),
@@ -1071,26 +1079,30 @@ fn collect_into(
             EventKind::ContextCompacted => {
                 if let Ok(payload) = ContextCompactedPayload::deserialize(&event.payload) {
                     let summary = payload.summary.trim();
-                    // Automatic compactions happen mid-turn and roll previous
-                    // summaries forward. Keep those as a short note; only a
-                    // manual `/compact` should expand the generated summary in
-                    // the conversation.
-                    if !payload.rolling && !summary.is_empty() {
+                    if !summary.is_empty() {
+                        // A rolling summary already contains the previous one,
+                        // so the earlier block would repeat text that is inside
+                        // this one. Manual compactions leave the previous
+                        // summary alone and keep both blocks.
+                        if payload.rolling {
+                            let before = blocks.len();
+                            blocks.retain(|block| !matches!(block.block, Block::Compaction { .. }));
+                            if blocks.len() != before {
+                                // Dropping blocks shifts every later slot, so
+                                // the call-id index must be rebuilt or a later
+                                // tool result would merge into the wrong card.
+                                tool_index.clear();
+                                for (index, collected) in blocks.iter().enumerate() {
+                                    if let Block::Tool(block) = &collected.block {
+                                        tool_index.push((block.call_id.clone(), index));
+                                    }
+                                }
+                            }
+                        }
                         push_block!(
                             event.seq,
                             Block::Compaction {
-                                messages: payload.messages,
                                 summary: summary.to_string(),
-                            }
-                        );
-                    } else {
-                        push_block!(
-                            event.seq,
-                            Block::Note {
-                                text: format!(
-                                    "context compacted · {} message(s) replaced by a summary",
-                                    payload.messages
-                                ),
                             }
                         );
                     }
@@ -1580,31 +1592,41 @@ fn note(out: &mut Transcript, marker: char, text: &str, color: Color, width: usi
     out.blank();
 }
 
-/// A manual compaction shows both the bookkeeping line and the summary that
-/// replaced the compacted messages. The summary is Markdown, like an assistant
-/// message, because that is what the model generated.
+/// A compaction shows the bookkeeping line and the summary that replaced the
+/// compacted messages, so the user can read what the next model continues
+/// from. The summary is Markdown because that is what the model generated.
 fn compaction_summary(
     out: &mut Transcript,
-    messages: usize,
     summary: &str,
     width: usize,
     theme: Theme,
     images: bool,
     base: Option<&Path>,
 ) {
-    note(
-        out,
-        '◇',
-        &format!("context compacted · {messages} message(s) replaced by this summary"),
-        comment(theme),
-        width,
-    );
+    note(out, '◇', "context compacted", comment(theme), width);
     let indent = "    ";
     let content_width = width.saturating_sub(indent.len()).max(1);
-    let rendered =
-        markdown::render_with_indent_detailed(summary, content_width, theme, indent, images, base);
+    let rendered = markdown::render_with_indent_detailed(
+        display_summary(summary),
+        content_width,
+        theme,
+        indent,
+        images,
+        base,
+    );
     out.push_rendered(rendered);
     out.blank();
+}
+
+/// Stored summaries start with the instruction addressed to the model that
+/// continues the task. The user-facing summary is everything after it; without
+/// stripping it, the text would also gain the prefix the moment the live
+/// (prefix-free) block is replaced by the stored one.
+fn display_summary(summary: &str) -> &str {
+    summary
+        .strip_prefix(eix_core::event::COMPACTION_PREFIX)
+        .map(str::trim_start)
+        .unwrap_or(summary)
 }
 
 /// The "Thinking" module: a collapsible, quietly styled header over the chain

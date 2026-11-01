@@ -20,6 +20,7 @@ use crate::lsp::LspSet;
 use crate::memory::MemoryStore;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
+use eix_core::event::COMPACTION_PREFIX;
 use eix_core::{
     now_ms, payload, AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams,
     ApprovalListResult, ApprovalRequiredPayload, ApprovalRespondParams, ApprovalResult,
@@ -203,6 +204,60 @@ impl<'a> DeltaBatcher<'a> {
             "delta": delta,
         });
         let _ = self.bus.send(Notification::from_value(method, params));
+    }
+}
+
+/// Streams a compaction summary while the summary model writes it. A
+/// compaction used to appear as a finished block seconds after `/compact` (or
+/// silently, in the middle of a turn), so the client had nothing to show in the
+/// meantime. Batched like turn deltas: the summary is long, and one notification
+/// per provider chunk would flood the bus.
+struct CompactionStream<'a> {
+    bus: &'a broadcast::Sender<Notification>,
+    session_id: &'a str,
+    text: String,
+    last_flush: Option<Instant>,
+}
+
+impl<'a> CompactionStream<'a> {
+    fn new(bus: &'a broadcast::Sender<Notification>, session_id: &'a str) -> Self {
+        Self {
+            bus,
+            session_id,
+            text: String::new(),
+            last_flush: None,
+        }
+    }
+
+    fn push(&mut self, delta: &str) {
+        self.text.push_str(delta);
+        if self.text.len() >= STREAM_DELTA_BATCH_BYTES
+            || self
+                .last_flush
+                .is_none_or(|at| at.elapsed() >= STREAM_DELTA_BATCH_INTERVAL)
+        {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.text.is_empty() {
+            return;
+        }
+        let delta = std::mem::take(&mut self.text);
+        let params = json!({ "session_id": self.session_id, "delta": delta });
+        let _ = self
+            .bus
+            .send(Notification::from_value("context.compacting", params));
+        self.last_flush = Some(Instant::now());
+    }
+}
+
+impl Drop for CompactionStream<'_> {
+    /// The summary call can also fail after streaming most of its text; the
+    /// client clears the block on `context.compact_failed`.
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -10010,10 +10065,25 @@ impl Daemon {
         let cancel = AtomicBool::new(false);
         let route = config.route(&model);
         let provider = self.provider.load_full();
+        let mut streamed = CompactionStream::new(&self.bus, session_id);
         let completion = provider
-            .stream_chat(&messages, &route, tools, &cancel, |_| {}, |_| {})
+            .stream_chat(
+                &messages,
+                &route,
+                tools,
+                &cancel,
+                |delta| {
+                    if let crate::provider::StreamDelta::Content(text) = delta {
+                        streamed.push(text);
+                    }
+                },
+                |_| {},
+            )
             .await
             .map_err(|err| rpc("provider", format!("summary failed: {err}")))?;
+        // Send the last batch before the `ContextCompacted` event, which is
+        // what replaces the live block with the stored one.
+        streamed.flush();
         let summary = completion.text.trim().to_string();
         if summary.is_empty() {
             return Err(rpc("provider", "the model returned an empty summary"));
@@ -13739,9 +13809,6 @@ impl Daemon {
     }
 }
 
-/// Tells the next model that the summary is a continuation, not a new task.
-const COMPACTION_PREFIX: &str = "Another model started this task. The summary below replaces earlier messages; tool state is available. Continue from it, do not restart completed work, and verify assumptions before acting.";
-
 const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's terminal.
 
 ## Working agreement
@@ -14218,6 +14285,26 @@ mod tests {
             truncated: false,
             log: String::new(),
         }
+    }
+
+    #[test]
+    fn compaction_deltas_reach_the_bus_and_flush_on_drop() {
+        let (bus, mut rx) = broadcast::channel(16);
+        {
+            let mut streamed = CompactionStream::new(&bus, "s1");
+            // The first fragment flushes at once so the client sees the block
+            // start without waiting for the batch interval.
+            streamed.push("goal: ");
+            let first = rx.try_recv().unwrap();
+            assert_eq!(first.method, "context.compacting");
+            assert_eq!(first.params["session_id"], "s1");
+            assert_eq!(first.params["delta"], "goal: ");
+            // The tail arrives on drop, which is also the failure path.
+            streamed.push("finish the view");
+        }
+        let tail = rx.try_recv().unwrap();
+        assert_eq!(tail.params["delta"], "finish the view");
+        assert!(rx.try_recv().is_err(), "nothing is sent twice");
     }
 
     #[test]
