@@ -615,20 +615,20 @@ fn focused_pane_border_uses_the_accent_color() {
     );
     assert_eq!(
         outer.fg,
-        composer_inactive_border(app.theme),
-        "the outer frame should be muted"
+        composer_outer_border(app.theme),
+        "the outer frame should fade into the page"
     );
     assert_eq!(outer.symbol(), "┊");
     let corner = &buffer[(left.x, left.y)];
     assert_eq!(
         corner.fg,
-        composer_inactive_border(app.theme),
-        "the outer corner should be muted"
+        composer_outer_border(app.theme),
+        "the outer corner should fade into the page"
     );
     assert_eq!(corner.symbol(), "╭");
     assert_eq!(
         inactive.fg,
-        composer_inactive_border(app.theme),
+        composer_pane_border(app.theme),
         "inactive pane border should stay muted"
     );
     assert_eq!(inactive.symbol(), "│");
@@ -645,6 +645,20 @@ fn focused_pane_border_uses_the_accent_color() {
         focused_name.fg,
         composer_focus(app.theme),
         "the title should keep its accent color"
+    );
+
+    let inactive_name = (right.x..right.x + right.width)
+        .map(|x| &buffer[(x, right.y)])
+        .find(|cell| cell.symbol() == "b")
+        .expect("inactive pane name");
+    assert_eq!(
+        inactive_name.fg,
+        composer_muted(app.theme),
+        "an inactive title stays readable even though its frame fades"
+    );
+    assert!(
+        !inactive_name.modifier.contains(Modifier::DIM),
+        "the muted title should not also be dimmed"
     );
 }
 
@@ -11233,12 +11247,81 @@ fn default_theme_keeps_the_prompt_transparent() {
 }
 
 #[test]
+fn themed_pane_borders_fade_towards_the_page() {
+    let theme = Theme::from_config(&eix_core::ThemeConfig {
+        preset: Some("light-eix".into()),
+        ..Default::default()
+    });
+    let background = theme.background.expect("light palette has a page");
+    let pane = composer_pane_border(theme);
+    let outer = composer_outer_border(theme);
+
+    assert!(matches!(pane, Color::Rgb(..)));
+    assert_ne!(pane, background, "the divider should still be a seam");
+    assert_ne!(
+        pane,
+        composer_border(theme),
+        "the divider should not be text"
+    );
+    assert!(
+        color_distance(pane, background) < color_distance(composer_border(theme), background) / 2,
+        "the divider should sit much closer to the page than the muted text tone"
+    );
+    assert!(
+        color_distance(outer, background) < color_distance(pane, background),
+        "the terminal edge should fade further than an internal divider"
+    );
+}
+
+#[test]
+fn prompt_border_keeps_only_a_trace_of_the_accent() {
+    let theme = Theme::from_config(&eix_core::ThemeConfig {
+        preset: Some("light-eix".into()),
+        ..Default::default()
+    });
+    let background = theme.background.expect("light palette has a page");
+    let focused = composer_input_border(theme, true);
+    let blurred = composer_input_border(theme, false);
+
+    assert!(matches!(focused, Color::Rgb(..)));
+    assert_ne!(
+        focused,
+        composer_focus(theme),
+        "the focused prompt should not paint the full accent"
+    );
+    assert!(
+        color_distance(focused, background) < color_distance(composer_focus(theme), background),
+        "the prompt frame should sit closer to the page than the raw accent"
+    );
+    assert!(
+        color_distance(blurred, background)
+            < color_distance(composer_pane_border(theme), background),
+        "a blurred prompt fades further than an internal pane divider"
+    );
+}
+
+fn color_distance(a: Color, b: Color) -> i32 {
+    match (a, b) {
+        (Color::Rgb(ar, ag, ab), Color::Rgb(br, bg, bb)) => {
+            (i32::from(ar) - i32::from(br)).abs()
+                + (i32::from(ag) - i32::from(bg)).abs()
+                + (i32::from(ab) - i32::from(bb)).abs()
+        }
+        _ => 0,
+    }
+}
+
+#[test]
 fn default_theme_defers_borders_and_accents_to_the_terminal() {
     let theme = Theme::default();
     assert_eq!(composer_accent(theme), Color::Reset);
     assert_eq!(composer_focus(theme), Color::Reset);
     assert_eq!(composer_border(theme), Color::DarkGray);
     assert_eq!(composer_inactive_border(theme), Color::DarkGray);
+    assert_eq!(composer_pane_border(theme), Color::DarkGray);
+    assert_eq!(composer_outer_border(theme), Color::DarkGray);
+    assert_eq!(composer_input_border(theme, true), Color::Reset);
+    assert_eq!(composer_input_border(theme, false), Color::DarkGray);
 
     // Presets still paint their own accent hue.
     let preset = Theme::from_config(&eix_core::ThemeConfig {

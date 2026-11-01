@@ -110,11 +110,7 @@ impl App {
         let panel = composer_background(self.theme);
         let text = composer_text(self.theme);
         let muted = composer_muted(self.theme);
-        let border_color = if focused {
-            composer_focus(self.theme)
-        } else {
-            composer_inactive_border(self.theme)
-        };
+        let border_color = composer_input_border(self.theme, focused);
 
         // Deny reasons render in their own dialog that takes over this slot;
         // the caller skips this prompt entirely while that editor is open, so

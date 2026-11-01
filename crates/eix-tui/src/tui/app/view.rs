@@ -544,23 +544,24 @@ impl App {
             ""
         };
         let border_color = if focused {
-            // The active pane needs to read as the input target at a glance;
-            // the muted border used for inactive panes is too subtle once
-            // several sessions are tiled together.
+            // Only the focused pane gets a colored frame; every other pane
+            // melts into the page. Attention and unread state still ride on
+            // the status glyph and marker in the title.
             composer_focus(theme)
-        } else if attention {
-            composer_warn(theme)
-        } else if unread {
-            composer_success(theme)
         } else {
-            composer_inactive_border(theme)
+            composer_pane_border(theme)
+        };
+        let title_color = if focused {
+            composer_focus(theme)
+        } else {
+            // Keep the session name readable even though its frame is almost
+            // invisible; DIM would sink the muted tone into the background.
+            composer_muted(theme)
         };
         let mut border_style = Style::default().fg(border_color);
-        let mut title_style = Style::default().fg(border_color);
+        let mut title_style = Style::default().fg(title_color);
         if focused || unread {
             title_style = title_style.add_modifier(Modifier::BOLD);
-        } else {
-            title_style = title_style.add_modifier(Modifier::DIM);
         }
         let mut block = Block::default().borders(borders);
         if focused {
@@ -857,7 +858,7 @@ fn soften_outer_border(frame: &mut Frame, area: Rect, theme: Theme) {
     if area.width < 2 || area.height < 2 {
         return;
     }
-    let muted = composer_inactive_border(theme);
+    let muted = composer_outer_border(theme);
     let top = area.top();
     let bottom = area.bottom().saturating_sub(1);
     let left = area.left();

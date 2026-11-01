@@ -5396,6 +5396,41 @@ fn composer_inactive_border(theme: Theme) -> Color {
     theme.comment.unwrap_or(COMPOSER_INACTIVE_BORDER)
 }
 
+/// A quiet seam: the border tone mixed into the page background. `amount` is
+/// how much of the border tone survives, so smaller values fade further.
+fn seam_color(theme: Theme, amount: f32) -> Color {
+    match theme.background {
+        Some(background) => blend_color(background, composer_border(theme), amount),
+        None => COMPOSER_INACTIVE_BORDER,
+    }
+}
+
+/// Border for panes that do not own focus. Internal dividers separate two
+/// transcripts, so they keep slightly more of the border tone than the outer
+/// frame: visible as a seam, never as a drawn line.
+fn composer_pane_border(theme: Theme) -> Color {
+    seam_color(theme, 0.22)
+}
+
+/// The body's outer edge sits against the terminal itself, so it can fade even
+/// further than the dividers between panes.
+fn composer_outer_border(theme: Theme) -> Color {
+    seam_color(theme, 0.08)
+}
+
+/// Frame for the prompt box. Focus keeps a trace of the accent so the caret's
+/// target is still obvious, but well under full strength; a blurred prompt can
+/// fade further than a pane divider because nothing is being separated.
+fn composer_input_border(theme: Theme, focused: bool) -> Color {
+    if !focused {
+        return seam_color(theme, 0.16);
+    }
+    match theme.background {
+        Some(background) => blend_color(background, composer_focus(theme), 0.45),
+        None => composer_focus(theme),
+    }
+}
+
 /// Selected rows get a low-alpha accent tint so both light and dark presets
 /// stay readable. The default transparent palette keeps its fixed slate.
 fn composer_selection(theme: Theme) -> Color {
