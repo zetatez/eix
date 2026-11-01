@@ -1150,8 +1150,8 @@ impl App {
                     text.push_str(warning);
                 }
                 self.open_text_view(title, &text);
-                crate::tui::copy_to_clipboard(&created.url);
-                self.status = "share created · URL copied · Esc closes".into();
+                crate::tui::copy_to_clipboard(&text);
+                self.status = "share created · details copied · Esc closes".into();
             }
             Event::ShareStopped { revoked } => {
                 self.status = if revoked == 0 {
