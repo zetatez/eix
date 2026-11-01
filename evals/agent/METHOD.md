@@ -54,12 +54,13 @@ follows the category census of the full suite (coding 42, math 52, instruction
 130, so two categories are represented by a single task each and cannot be
 balanced across the halves.
 
-**dev** (12) — an iteration may inspect these per task:
+**dev** (14) — an iteration may inspect these per task:
 
 ```
 fix_pagination, merge_inventory, refactor_dupes, validate_config,
 agentic_csv, agentic_diff_stats, agentic_trap_rain, math_modpow,
-math_stats, instruction_exact, instruction_no_unsafe, planning_multifile
+math_stats, instruction_exact, instruction_no_unsafe, planning_multifile,
+agentic_roman, hallucination_missing_dependency
 ```
 
 **holdout** (8) — aggregate only, never inspected per task while tuning:
@@ -75,20 +76,29 @@ The high-variance tasks sit in dev on purpose: `agentic_diff_stats` spreads
 needs per-task eyes anyway. Keeping them out of holdout means the holdout
 aggregate stays readable at 2 repeats.
 
-The holdout is the only half that covers all six categories, because
-`hallucination-control` and `scientific-reasoning` contribute one L1 task each
-(`hallucination_missing_api`, `science_ideal_gas`) and a dev half that used
-them would leave the holdout blind to those behaviours. Dev therefore covers
-four categories: coding, math, instruction and planning. This is a deliberate
-asymmetry, not a balanced split, and it means a dev-only win never proves
-anything about hallucination or science. The holdout also keeps the tasks that
-discriminate most cleanly: `math_determinant` (the intended trap),
-`instruction_api_shape` (the cache-collapse case), and `planning_refactor`.
+The holdout is the only half that covers all six categories: dev samples five,
+and `scientific-reasoning` appears only here (`science_ideal_gas`). Dev gained
+`hallucination_missing_dependency` in the `iter18` re-derivation below, so a
+dev-only win now says something about hallucination control but still nothing
+about science. The holdout also keeps the tasks that discriminate most
+cleanly: `math_determinant` (the intended trap), `instruction_api_shape` (the
+cache-collapse case), and `planning_refactor`.
 
 Rotate the holdout every three iterations, and re-derive it from L2 failures so
 it keeps measuring something the current prompt does not already handle. A
 task that enters dev because it failed L2 must leave the holdout, or the loop
 is testing the fix against the case that motivated it.
+
+The `iter18` re-derivation took both L2 failures, `agentic_roman` (integer
+underflow on a non-canonical numeral) and `hallucination_missing_dependency`
+(edited `Cargo.toml` when the task forbids any edit). Neither was in the
+holdout, so nothing had to leave it.
+
+Two failures out of 130 is also within the flake rate of a single pass. Both
+tasks were re-run eight times each: `agentic_roman` failed 1/8 and
+`hallucination_missing_dependency` 0/8. A single L2 failure is therefore a lead
+worth a dev slot, not a verdict; it cannot support a "this regressed" claim on
+its own.
 
 ## 3. Evidence standards
 
