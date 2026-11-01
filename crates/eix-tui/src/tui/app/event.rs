@@ -66,6 +66,12 @@ impl App {
             self.picker_mouse(mouse, tx);
             return;
         }
+        // The file tree owns clicks and scrolls inside its own columns, so they
+        // never reach the transcript selection or pane focus below. An open
+        // overlay draws over the tree, so it keeps the mouse to itself.
+        if self.overlay_closed() && self.sidebar_mouse(mouse) {
+            return;
+        }
         let pane = self.pane_at(x, y).filter(|index| *index < self.views.len());
         if let Some(index) = pane {
             match mouse.kind {
@@ -1620,11 +1626,20 @@ impl App {
             return;
         }
 
-        if self.focus == Focus::Input {
-            self.handle_input_key(key, tx);
-        } else {
-            self.handle_transcript_key(key, tx);
+        match self.focus {
+            Focus::Input => self.handle_input_key(key, tx),
+            Focus::Transcript => self.handle_transcript_key(key, tx),
+            Focus::Sidebar => self.handle_sidebar_key(key, tx),
         }
+    }
+
+    /// Arm the leader chord. Shared so the prompt, the transcript and the file
+    /// tree all offer the same hint.
+    pub(super) fn begin_leader(&mut self) {
+        self.pending_leader = true;
+        self.leader_status_backup = Some(std::mem::take(&mut self.status));
+        self.status = "leader: f/g/s · n new · o sessions · e files tree · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
+            .into();
     }
 
     /// TUI actions shared by transcript focus and the prompt's normal mode.
@@ -1649,10 +1664,7 @@ impl App {
             // A blocking card owns the keyboard; never start a hidden leader
             // under it, and never let the editor start a second one either.
             if available {
-                self.pending_leader = true;
-                self.leader_status_backup = Some(std::mem::take(&mut self.status));
-                self.status = "leader: f/g/s · n new · o sessions · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
-                    .into();
+                self.begin_leader();
             }
             return true;
         }
@@ -2056,6 +2068,7 @@ impl App {
             KeyAction::LayoutFibonacci => self.run_action("layout-fibonacci", tx),
             KeyAction::LayoutHacker => self.run_action("layout-hacker", tx),
             KeyAction::LayoutCycle => self.run_action("layout-cycle", tx),
+            KeyAction::Sidebar => self.toggle_sidebar(),
             KeyAction::CycleMode => self.toggle_mode(tx),
             KeyAction::CycleModeBack => self.cycle_mode(-1, tx),
             KeyAction::CycleReasoning => self.cycle_reasoning(tx),

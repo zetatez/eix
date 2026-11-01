@@ -27,6 +27,9 @@ pub struct Prefs {
     /// picked one, so `[theme] preset` from config still decides.
     #[serde(default)]
     pub theme: Option<String>,
+    /// The workspace file tree stays how the user last left it.
+    #[serde(default)]
+    pub sidebar: bool,
 }
 
 impl Prefs {
@@ -92,6 +95,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some("dark-github".into()),
+                sidebar: true,
             },
         )
         .unwrap();
@@ -99,16 +103,19 @@ mod tests {
             load(&data).preset_override(),
             Some(Some("dark-github".into()))
         );
+        assert!(load(&data).sidebar, "the tree stays open across runs");
 
         // Picking `inherit` must override a preset that config still has.
         save(
             &data,
             &Prefs {
                 theme: Some(INHERIT_THEME.into()),
+                sidebar: false,
             },
         )
         .unwrap();
         assert_eq!(load(&data).preset_override(), Some(None));
+        assert!(!load(&data).sidebar);
 
         std::fs::remove_dir_all(&data).ok();
     }
@@ -120,6 +127,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some(LEGACY_DEFAULT_THEME.into()),
+                sidebar: false,
             },
         )
         .unwrap();

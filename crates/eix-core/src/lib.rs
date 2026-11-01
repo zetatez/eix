@@ -32,9 +32,9 @@ pub use config::{
     LspConfig, LspServerConfig, MathConfig, McpConfig, McpServerConfig, ModelConfig, ModelInfo,
     ModelRole, ModelRolesConfig, ModelRoute, NotificationsConfig, PermissionAction, PermissionRule,
     PromptProfile, ProviderConfig, ProviderKind, ProviderOAuthConfig, ProviderSource,
-    RepoIntegrationConfig, RuleSource, SandboxMode, ServerConfig, ThemeColor, ThemeConfig,
-    ThemePreset, ThemeSource, ToolsConfig, WorktreeConfig, DEFAULT_MAX_PARALLEL_SUBAGENTS,
-    SUBAGENT_CONCURRENCY_OPTIONS, THEME_INHERIT, THEME_PRESETS,
+    RepoIntegrationConfig, RuleSource, SandboxMode, ServerConfig, SidebarConfig, SidebarPosition,
+    ThemeColor, ThemeConfig, ThemePreset, ThemeSource, ToolsConfig, WorktreeConfig,
+    DEFAULT_MAX_PARALLEL_SUBAGENTS, SUBAGENT_CONCURRENCY_OPTIONS, THEME_INHERIT, THEME_PRESETS,
 };
 pub use context::{
     ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,

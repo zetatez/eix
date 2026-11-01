@@ -163,9 +163,25 @@ impl App {
     }
 
     pub(super) fn draw_body(&mut self, frame: &mut Frame, area: Rect) {
-        // Sessions live in the floating picker (`Space o` / `/sessions`), not in
-        // a permanent sidebar: panes get the whole body.
         self.tab_areas.clear();
+        // The optional file tree takes its columns from the body, so every pane
+        // rect below is measured against `area` without it.
+        let area = if let Some((tree_area, pane_area)) = self.sidebar_body_split(area) {
+            self.draw_sidebar(frame, tree_area);
+            // While the panel has focus the panes hand their columns to the
+            // diff preview, so `j/k` can be read against the change itself.
+            // Losing focus (`Esc`, `i` or `q`) brings the sessions straight
+            // back, so no extra state has to be unwound.
+            if self.sidebar_preview_active() {
+                self.refresh_sidebar_preview();
+                self.draw_sidebar_preview(frame, pane_area);
+                return;
+            }
+            pane_area
+        } else {
+            self.clear_sidebar_geometry();
+            area
+        };
         if self.views.is_empty()
             || self.effective_layout(area) != PaneLayout::Tabby
             || area.height <= 1

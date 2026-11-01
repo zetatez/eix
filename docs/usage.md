@@ -116,6 +116,7 @@ eix [--session ID]
 | `Space a` / `Space b` | Approval inbox / background processes |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabbed / Fibonacci layout |
 | `Space l` / `Space x` | Cycle layout / abort the current turn |
+| `Space e` | Open and focus the git panel; while focused the panes preview the entry under the cursor and `Esc`/`i` returns to the session. Four panels share the frame, switched with `1` files / `2` branches / `3` commits / `4` stash or `]`/`[`: files (branch, ahead/behind and linked worktree in the title; staged / unstaged / untracked nested into directories; `j/k` move, `Ctrl-f`/`Ctrl-b` page, `s` stage, `u` unstage, `d` discard after confirming, `c` commit the index, `Tab` folds a directory, `z` folds a stage, `/` filters, `p` puts the path in the prompt), branches (`Enter` checks out, `n` creates, `d` deletes), commits and stash (`a` apply, `x` pop, `d` drop). `Enter`/`o` opens the full text, `F` fetches, `L` pulls, `P` pushes, `r` rescans. |
 | `Tab` / `Shift-Tab` | Switch execution mode |
 | `Ctrl-1…9` | Focus the Nth session (requires the kitty keyboard protocol) |
 | `Enter` / `Esc Esc Esc` | Send or queue the prompt / abort and return to the transcript |
@@ -279,6 +280,7 @@ expansion does not apply, and executable-policy tables (`plugins`, `integration`
 | `[context]` | Token budget, compaction threshold, `AGENTS.md` and other instruction files |
 | `[integration]` / `[worktree]` | Integration queue and worktree policy |
 | `[keys]` / `[theme]` | Key bindings and colors |
+| `[sidebar]` | Git changes panel edge (`left`/`right`) and width in columns |
 | `[notifications]` | Bell or external command when attention is needed |
 | `[voice]` / `[voice.*]` | Voice toggle, capture thresholds, engine, models |
 | `[mcp.servers.*]` / `[plugins.*]` | MCP servers; out-of-process plugins |

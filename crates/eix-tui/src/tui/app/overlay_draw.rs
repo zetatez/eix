@@ -640,12 +640,23 @@ impl App {
                 danger: composer_danger(theme),
             })
         });
+        let scroll = view.scroll;
+        // A diff owns pre-highlighted rows; every other overlay is plain text
+        // (or `/doctor`'s structured report).
         let body: Vec<Line> = if let Some(styled) = styled {
-            styled.into_iter().skip(view.scroll).take(height).collect()
+            styled.into_iter().skip(scroll).take(height).collect()
+        } else if view.diff.is_some() {
+            let highlighted = view.highlighted(theme, dialog_bg);
+            highlighted
+                .iter()
+                .skip(scroll)
+                .take(height)
+                .cloned()
+                .collect()
         } else {
             view.lines
                 .iter()
-                .skip(view.scroll)
+                .skip(scroll)
                 .take(height)
                 .map(|line| Line::from(line.clone()))
                 .collect()

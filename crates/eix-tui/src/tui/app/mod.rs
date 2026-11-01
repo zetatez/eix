@@ -15,8 +15,8 @@ use eix_core::{
     ContextCompactedPayload, Event as SessionEvent, EventKind, HelloResult, HunkInfo,
     InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState, IntegrationStatus,
     ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo, ProcessList, ProcessOutput,
-    ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult, TodoItem, ToolResultPayload,
-    UserMessagePayload, THEME_PRESETS,
+    ProcessStatus, Session, SessionMode, SessionStatus, SidebarPosition, SubmitResult, TodoItem,
+    ToolResultPayload, UserMessagePayload, THEME_PRESETS,
 };
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -55,6 +55,7 @@ mod prompt;
 mod prompts;
 mod search;
 mod session;
+mod sidebar;
 mod status;
 mod view;
 
@@ -65,6 +66,8 @@ mod tests;
 enum Focus {
     Transcript,
     Input,
+    /// The optional git changes panel beside the panes.
+    Sidebar,
 }
 
 /// Three `Esc` presses within this window abort the focused turn (or leave
@@ -2052,6 +2055,21 @@ struct TextView {
     /// Structured diagnostics, when this is the `/doctor` overlay. The plain
     /// `lines` stay authoritative for scrolling; drawing swaps in styled rows.
     doctor: Option<crate::tui::doctor::DoctorReport>,
+    /// Syntax-highlighted rows, when this is a diff. `lines` stay authoritative
+    /// for scrolling and only the visible page is copied out of `rows`.
+    diff: Option<DiffBody>,
+}
+
+/// A highlighted diff, plus the palette it was built with. Highlighting costs a
+/// syntect parse per line, so it runs once per open (and once per palette
+/// change) instead of once per frame.
+struct DiffBody {
+    /// Palette the rows were built with; `None` before the first draw.
+    theme: Option<Theme>,
+    /// File the whole body belongs to, used when the text is one untracked
+    /// file's contents rather than a patch with its own headers.
+    path_hint: Option<String>,
+    rows: Vec<Line<'static>>,
 }
 
 impl TextView {
@@ -2065,7 +2083,36 @@ impl TextView {
             lines,
             scroll: 0,
             doctor: None,
+            diff: None,
         }
+    }
+
+    /// Highlight this view as a unified diff. `path_hint` names the file when
+    /// the text carries no `---`/`+++` headers of its own.
+    fn with_diff(mut self, path_hint: Option<String>) -> Self {
+        self.diff = Some(DiffBody {
+            theme: None,
+            path_hint,
+            rows: Vec::new(),
+        });
+        self
+    }
+
+    /// Highlighted rows for `theme`, rebuilt only when the palette moved.
+    fn highlighted(&mut self, theme: Theme, base: Color) -> &[Line<'static>] {
+        let Some(diff) = self.diff.as_mut() else {
+            return &[];
+        };
+        if diff.theme != Some(theme) {
+            diff.theme = Some(theme);
+            diff.rows = crate::tui::diff::highlight_diff(
+                &self.lines,
+                diff.path_hint.as_deref(),
+                theme,
+                base,
+            );
+        }
+        &diff.rows
     }
 }
 
@@ -2313,6 +2360,12 @@ pub struct App {
     /// Visible picker rows from the last draw, as `(rect, filtered index)`.
     /// Mouse clicks resolve against these while a picker is open.
     picker_row_areas: Vec<(Rect, usize)>,
+    /// Optional git changes panel beside the panes.
+    sidebar: sidebar::Sidebar,
+    /// In-flight background `git status` for the sidebar.
+    sidebar_scan: Option<sidebar::Scan>,
+    /// When the changes were scanned, so `tick` can refresh them on a timer.
+    sidebar_scanned_at: Option<Instant>,
     /// Latest integration state keyed by session id, fed by daemon events.
     integrations: HashMap<String, IntegrationState>,
     /// Tool calls waiting on a decision, keyed by session id.
@@ -3776,6 +3829,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "@ (in prompt)",
                 description: "workspace file picker",
+            },
+            HelpEntry {
+                key: "Space e",
+                description: "toggle the git panel and focus it; the panes then preview the entry under the cursor until Esc/i (panels: 1 files · 2 branches · 3 commits · 4 stash, or ]/[ · files: j/k move, s stage, u unstage, d discard, c commit, Tab folds a directory, z folds a stage, / filters, p puts the path in the prompt · branches: Enter checks out, n new, d delete · stash: a apply, x pop, d drop · F fetch, L pull, P push, r refresh, Enter/o opens the full text)",
             },
         ],
     },

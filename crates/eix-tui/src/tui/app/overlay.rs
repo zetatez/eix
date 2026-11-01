@@ -113,6 +113,19 @@ impl App {
         self.text_view = Some(TextView::new(title, text));
     }
 
+    /// Diff variant of [`App::open_text_view`]: the same scrollable overlay,
+    /// with each line syntax highlighted. `path_hint` names the file when the
+    /// text has no `---`/`+++` headers of its own (an untracked file).
+    pub(super) fn open_highlighted_diff(
+        &mut self,
+        title: impl Into<String>,
+        text: &str,
+        path_hint: Option<String>,
+    ) {
+        self.plugin_panel = None;
+        self.text_view = Some(TextView::new(title, text).with_diff(path_hint));
+    }
+
     /// `/doctor` uses the same scrollable overlay with section styling.
     pub(super) fn open_doctor_view(&mut self, lines: &[String]) {
         self.plugin_panel = None;

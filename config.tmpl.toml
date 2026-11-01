@@ -479,6 +479,24 @@ layout_tabby = "leader t"
 layout_fibonacci = "leader r"
 layout_hacker = "leader d"
 layout_cycle = "leader l"
+sidebar = "leader e"
+
+# --- Sidebar -----------------------------------------------------------------
+# The git panel for the focused session's workspace, laid out like lazygit's
+# left column: `1` files, `2` branches, `3` commits, `4` stash (or `]`/`[`).
+# Files are grouped staged / unstaged / untracked and nested into directories,
+# with the branch, its ahead/behind counts and the linked worktree in the
+# title. `position` docks it to the left or right edge and `width` is the
+# number of columns it takes from the panes (16-80). While the panel has focus
+# the panes preview the entry under the cursor: `j/k` move, `Ctrl-f`/`Ctrl-b`
+# (or PageDown/PageUp) page, `Enter`/`o` opens the full text, `Esc`/`i` returns
+# to the prompt. Files: `s` stage, `u` unstage, `d` discard (asks first), `c`
+# commit the index, `Tab`/`z` fold, `/` filter, `p` hands the path to the
+# prompt. Branches: `Enter` checks out, `n` creates, `d` deletes. Stash: `a`
+# applies, `x` pops, `d` drops. `F`/`L`/`P` fetch/pull/push, `r` rescans.
+[sidebar]
+position = "left"
+width = 40
 
 # --- MCP --------------------------------------------------------------------
 # stdio servers start lazily and need Node.js / npx.

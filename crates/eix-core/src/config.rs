@@ -91,6 +91,8 @@ pub struct Config {
     pub integration: IntegrationConfig,
     /// Optional TUI palette overrides. Empty values keep the built-in colors.
     pub theme: ThemeConfig,
+    /// Workspace file tree: which edge it docks to and how wide it is.
+    pub sidebar: SidebarConfig,
     /// Pane layouts offered by the TUI, in the order they cycle.
     pub layout: LayoutConfig,
     /// Transcript-mode key overrides (`action = "C-x"`). Empty keeps defaults.
@@ -134,6 +136,7 @@ impl Default for Config {
             worktree: WorktreeConfig::default(),
             integration: IntegrationConfig::default(),
             theme: ThemeConfig::default(),
+            sidebar: SidebarConfig::default(),
             layout: LayoutConfig::default(),
             keys: std::collections::BTreeMap::new(),
             voice: crate::asr::VoiceConfig::default(),
@@ -2162,6 +2165,52 @@ impl Default for MathConfig {
     }
 }
 
+/// Which body edge the workspace file tree docks to.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SidebarPosition {
+    #[default]
+    Left,
+    Right,
+}
+
+impl SidebarPosition {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+/// The git changes panel: where it sits and how many columns it takes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SidebarConfig {
+    pub position: SidebarPosition,
+    /// Columns taken from the body. Narrower panels truncate paths harder,
+    /// wider ones leave the panes less room.
+    pub width: u16,
+}
+
+impl Default for SidebarConfig {
+    fn default() -> Self {
+        Self {
+            position: SidebarPosition::Left,
+            // One path plus the `+added -removed` suffix fits without truncating
+            // most paths; the file tree this replaced needed less.
+            width: 40,
+        }
+    }
+}
+
+impl SidebarConfig {
+    /// Width bounds the TUI accepts; two segments plus a status letter need
+    /// the floor, and past the ceiling the panes stop being readable.
+    pub const MIN_WIDTH: u16 = 16;
+    pub const MAX_WIDTH: u16 = 80;
+}
+
 /// Pane layouts the TUI exposes. The list is both the enabled set and the
 /// cycle order used by `Space l`; names are matched case-insensitively.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -3525,6 +3574,14 @@ impl Config {
                     "server.http is {http:?} but server.token is empty; HTTP requires a token"
                 )));
             }
+        }
+        if !(SidebarConfig::MIN_WIDTH..=SidebarConfig::MAX_WIDTH).contains(&self.sidebar.width) {
+            return Err(ConfigError::Invalid(format!(
+                "sidebar.width must be between {} and {} (got {})",
+                SidebarConfig::MIN_WIDTH,
+                SidebarConfig::MAX_WIDTH,
+                self.sidebar.width
+            )));
         }
         Ok(())
     }

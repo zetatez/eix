@@ -133,6 +133,9 @@ impl App {
             cmdline_history_index: None,
             cmdline_history_draft: String::new(),
             btw: None,
+            sidebar: sidebar::Sidebar::default(),
+            sidebar_scan: None,
+            sidebar_scanned_at: None,
         }
     }
 
@@ -386,6 +389,7 @@ impl App {
             view.expire_auto_folds(now);
         }
         self.refresh_git_branch();
+        self.refresh_sidebar();
         self.sync_draft(tx);
         self.flush_picker_query(tx);
         self.flush_queues(tx);

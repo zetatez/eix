@@ -36,6 +36,153 @@ pub(super) enum DiffRow {
     },
 }
 
+/// Syntax highlighting for a whole unified diff shown in the read-only text
+/// overlay, one row per input line so the caller's scroll offsets stay valid.
+///
+/// Unlike the side-by-side renderer there is a single column, so deletions and
+/// additions are tinted instead of placed next to each other. Each side keeps
+/// its own parser state: the left field consumes `-` and context lines, the
+/// right one `+` and context lines, and both restart at every file header.
+pub(super) fn highlight_diff(
+    lines: &[String],
+    path_hint: Option<&str>,
+    theme: Theme,
+    base: Color,
+) -> Vec<Line<'static>> {
+    let (add_bg, delete_bg) = diff_backgrounds(base);
+    let text_fg = theme.normal.unwrap_or(Color::Gray);
+    let muted = theme.comment.unwrap_or(Color::DarkGray);
+    let add_fg = theme.diff_add.unwrap_or(Color::Green);
+    let delete_fg = theme.diff_delete.unwrap_or(Color::Red);
+    let header_fg = theme.function.unwrap_or(Color::Cyan);
+    // An untracked file is shown as bare `+`-prefixed contents, so the caller
+    // passes its path; tracked diffs name their file in the headers below.
+    let mut old = path_hint.map(|path| CodeHighlighter::new(path, theme));
+    let mut new = path_hint.map(|path| CodeHighlighter::new(path, theme));
+    let mut rows = Vec::with_capacity(lines.len());
+    for raw in lines {
+        let expanded = raw.replace('\t', "    ");
+        let line = expanded.as_str();
+        // File header for one untracked file, written by the sidebar as
+        // `── ? src/a.rs`; the path is what the highlighter needs.
+        if let Some(rest) = line.strip_prefix("── ") {
+            if let Some(path) = rest.split_whitespace().last() {
+                old = Some(CodeHighlighter::new(path, theme));
+                new = Some(CodeHighlighter::new(path, theme));
+            }
+            rows.push(plain_row(
+                line,
+                Style::default().fg(header_fg).add_modifier(Modifier::BOLD),
+                base,
+            ));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            reset_highlighters(&mut old, &mut new, rest, theme);
+            rows.push(plain_row(line, Style::default().fg(delete_fg), base));
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            reset_highlighters(&mut old, &mut new, rest, theme);
+            rows.push(plain_row(line, Style::default().fg(add_fg), base));
+            continue;
+        }
+        if line.starts_with("@@") {
+            rows.push(plain_row(line, Style::default().fg(header_fg), base));
+            continue;
+        }
+        if is_meta_line(line) {
+            rows.push(plain_row(line, Style::default().fg(muted), base));
+            continue;
+        }
+        let Some(marker) = line.chars().next() else {
+            rows.push(plain_row(line, Style::default().fg(text_fg), base));
+            continue;
+        };
+        let text = &line[1..];
+        let (marker_fg, background, highlighter) = match marker {
+            '+' => (add_fg, add_bg, Some(&mut new)),
+            '-' => (delete_fg, delete_bg, Some(&mut old)),
+            ' ' => {
+                // A context line feeds both sides so neither parser drifts.
+                if let Some(old) = old.as_mut() {
+                    old.spans(text);
+                }
+                (muted, base, Some(&mut new))
+            }
+            // Not diff syntax at all, e.g. "git diff failed".
+            _ => {
+                rows.push(plain_row(line, Style::default().fg(text_fg), base));
+                continue;
+            }
+        };
+        let mut spans = Vec::new();
+        spans.push(Span::styled(
+            marker.to_string(),
+            Style::default().fg(marker_fg).bg(background),
+        ));
+        spans.extend(content_spans(highlighter, text, text_fg, background));
+        rows.push(Line::from(spans));
+    }
+    rows
+}
+
+fn reset_highlighters(
+    old: &mut Option<CodeHighlighter>,
+    new: &mut Option<CodeHighlighter>,
+    header_path: &str,
+    theme: Theme,
+) {
+    let path = diff_file_name(header_path);
+    if path.is_empty() || path == "/dev/null" {
+        return;
+    }
+    *old = Some(CodeHighlighter::new(&path, theme));
+    *new = Some(CodeHighlighter::new(&path, theme));
+}
+
+fn is_meta_line(line: &str) -> bool {
+    const PREFIXES: [&str; 13] = [
+        "diff --git ",
+        "index ",
+        "new file mode ",
+        "deleted file mode ",
+        "old mode ",
+        "new mode ",
+        "similarity index ",
+        "rename from ",
+        "rename to ",
+        "copy from ",
+        "copy to ",
+        "Binary files ",
+        "\\ No newline",
+    ];
+    PREFIXES.iter().any(|prefix| line.starts_with(prefix))
+}
+
+fn plain_row(text: &str, style: Style, base: Color) -> Line<'static> {
+    Line::from(Span::styled(text.to_string(), style.bg(base)))
+}
+
+fn content_spans(
+    highlighter: Option<&mut Option<CodeHighlighter>>,
+    text: &str,
+    fallback: Color,
+    background: Color,
+) -> Vec<Span<'static>> {
+    let Some(highlighter) = highlighter.and_then(Option::as_mut) else {
+        return vec![Span::styled(
+            text.to_string(),
+            Style::default().fg(fallback).bg(background),
+        )];
+    };
+    highlighter
+        .spans(text)
+        .into_iter()
+        .map(|span| Span::styled(span.content.into_owned(), span.style.bg(background)))
+        .collect()
+}
+
 /// Build aligned rows for a review card. Hunk previews are authoritative when
 /// present; otherwise parse the raw unified diff.
 pub(super) fn rows(hunks: &[HunkInfo], diff: Option<&str>) -> Vec<DiffRow> {
@@ -865,5 +1012,105 @@ mod tests {
         let hunk = hunk("@@ -1,1 +1,1 @@", &["-a", "+b"]);
         let rows = rows(&[hunk], None);
         assert!(DiffRenderer::new(&rows, 12, "a.rs", Theme::default(), "", Color::Black).is_none());
+    }
+
+    fn lines(raw: &[&str]) -> Vec<String> {
+        raw.iter().map(|line| (*line).to_string()).collect()
+    }
+
+    fn colors(row: &Line<'static>) -> Vec<Option<Color>> {
+        row.spans.iter().map(|span| span.style.fg).collect()
+    }
+
+    #[test]
+    fn highlight_diff_keeps_a_row_per_line_and_tints_both_sides() {
+        let raw = lines(&[
+            "diff --git a/src/lib.rs b/src/lib.rs",
+            "--- a/src/lib.rs",
+            "+++ b/src/lib.rs",
+            "@@ -1,1 +1,1 @@",
+            "-let old = 1;",
+            "+let new = 2;",
+        ]);
+        let base = Color::Rgb(18, 18, 18);
+        let rows = highlight_diff(&raw, None, Theme::default(), base);
+        // One row per input line keeps the overlay's scroll offsets valid.
+        assert_eq!(rows.len(), raw.len());
+        let (add_bg, delete_bg) = diff_backgrounds(base);
+        assert_eq!(rows[4].spans[0].content.as_ref(), "-");
+        assert_eq!(rows[4].spans[0].style.bg, Some(delete_bg));
+        assert_eq!(rows[5].spans[0].content.as_ref(), "+");
+        assert_eq!(rows[5].spans[0].style.bg, Some(add_bg));
+        // The marker is decoration; the code itself still reads as a diff.
+        assert_eq!(text(&rows[4]), "-let old = 1;");
+        assert_eq!(text(&rows[5]), "+let new = 2;");
+    }
+
+    #[test]
+    fn highlight_diff_colors_code_with_syntax_colors() {
+        let raw = lines(&[
+            "--- a/src/lib.rs",
+            "+++ b/src/lib.rs",
+            "@@ -1,1 +1,1 @@",
+            "-let old = 1;",
+            "+let new = 2;",
+        ]);
+        let rows = highlight_diff(&raw, None, Theme::default(), Color::Black);
+        // Syntect resolves bundled themes to real RGB colors; the unstyled
+        // fallback is a named color, so any RGB foreground proves the parse.
+        let syntax = |row: &Line<'static>| {
+            row.spans
+                .iter()
+                .filter_map(|span| span.style.fg)
+                .any(|color| matches!(color, Color::Rgb(..)))
+        };
+        assert!(syntax(&rows[3]), "deleted code should be highlighted");
+        assert!(syntax(&rows[4]), "added code should be highlighted");
+    }
+
+    #[test]
+    fn highlight_diff_uses_the_path_hint_for_headerless_text() {
+        // An untracked file arrives as bare `+` lines with no `+++` header, so
+        // the path passed by the sidebar is the only syntax signal.
+        let raw = lines(&["+fn main() {}", "+let answer = 1;"]);
+        let hinted = highlight_diff(&raw, Some("src/lib.rs"), Theme::default(), Color::Black);
+        assert!(
+            colors(&hinted[0])
+                .iter()
+                .any(|color| matches!(color, Some(Color::Rgb(..)))),
+            "the path hint should select a syntax"
+        );
+        let plain = highlight_diff(&raw, None, Theme::default(), Color::Black);
+        assert!(
+            colors(&plain[0])
+                .iter()
+                .all(|color| !matches!(color, Some(Color::Rgb(..)))),
+            "without a syntax the row stays on the fallback color"
+        );
+    }
+
+    #[test]
+    fn highlight_diff_restarts_the_parser_at_each_file() {
+        // The first file opens a block comment it never closes. The second
+        // file must not inherit that state.
+        let multi = lines(&[
+            "--- a/src/a.rs",
+            "+++ b/src/a.rs",
+            "@@ -1,1 +1,1 @@",
+            "+/* open comment",
+            "--- a/src/b.rs",
+            "+++ b/src/b.rs",
+            "@@ -1,1 +1,1 @@",
+            "+fn second() {}",
+        ]);
+        let solo = lines(&[
+            "--- a/src/b.rs",
+            "+++ b/src/b.rs",
+            "@@ -1,1 +1,1 @@",
+            "+fn second() {}",
+        ]);
+        let multi = highlight_diff(&multi, None, Theme::default(), Color::Black);
+        let solo = highlight_diff(&solo, None, Theme::default(), Color::Black);
+        assert_eq!(colors(&multi[7]), colors(&solo[3]));
     }
 }

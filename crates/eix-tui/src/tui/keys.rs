@@ -45,6 +45,8 @@ pub enum KeyAction {
     LayoutFibonacci,
     LayoutHacker,
     LayoutCycle,
+    /// Toggle the workspace git changes panel beside the panes.
+    Sidebar,
     CycleMode,
     CycleModeBack,
     CycleReasoning,
@@ -100,6 +102,7 @@ impl KeyAction {
             "layout_fibonacci" => Self::LayoutFibonacci,
             "layout_hacker" => Self::LayoutHacker,
             "layout_cycle" => Self::LayoutCycle,
+            "sidebar" | "files_tree" | "tree" => Self::Sidebar,
             "cycle_mode" | "toggle_mode" => Self::CycleMode,
             "cycle_mode_back" => Self::CycleModeBack,
             "cycle_reasoning" | "reasoning" => Self::CycleReasoning,
@@ -307,6 +310,7 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutFibonacci, "r"),
         (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
+        (KeyAction::Sidebar, "e"),
     ] {
         push_leader(&mut bindings, action, spec);
     }
@@ -593,6 +597,10 @@ mod tests {
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('h'), KeyModifiers::NONE)),
             Some(KeyAction::Timeline)
+        );
+        assert_eq!(
+            binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            Some(KeyAction::Sidebar)
         );
         // The git picker moved from Space G to Space g with the sessions merge.
         assert_eq!(
