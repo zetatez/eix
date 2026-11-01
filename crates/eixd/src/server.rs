@@ -28,8 +28,8 @@ use eix_core::{
     ChatMessage, ClassifierAuditPayload, Config, ContextClearParams, ContextCompactParams,
     ContextCompactResult, ContextCompactedPayload, ContextInfoParams, CreateSessionParams,
     DoctorReport, DraftParams, DraftResult, ErrorPayload, Event, EventKind, EventsParams,
-    EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult, ImagePart,
-    InputAnsweredPayload, InputRequiredPayload, InputRespondParams, InputResult,
+    EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult, ImageAttachment,
+    ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams, InputResult,
     IntegrationContinueParams, IntegrationListParams, IntegrationListResult, IntegrationState,
     IntegrationStatus, LspWorkspaceParams, McpListResult, McpServerInfo, ModeParams,
     ModelListResult, ModelRole, ModelUseParams, ModelUseResult, Notification, PatchApplyParams,
@@ -44,7 +44,8 @@ use eix_core::{
     ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session,
     SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult,
     SessionId, SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
-    SessionReadyParams, SessionRef, SessionResult, SessionStatus, ShellRunParams, ShellRunResult,
+    SessionReadyParams, SessionRef, SessionResult, SessionStatus, ShareCreateParams, ShareCreated,
+    ShareInfo, ShareListResult, ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult,
     SnapshotPayload, StatsResult, StatusChangedPayload, SubagentConcurrencyParams, SubmitParams,
     SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult, ToolCall,
     ToolCallPayload, ToolDefinition, ToolResultPayload, UndoResult, UserMessagePayload,
@@ -635,6 +636,8 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         self_config_write: AtomicBool::new(false),
         pairing: std::sync::Mutex::new(HashMap::new()),
         pairing_failures: std::sync::Mutex::new(PairingFailures::default()),
+        share_sessions: std::sync::Mutex::new(HashMap::new()),
+        share_failures: std::sync::Mutex::new(HashMap::new()),
     });
     let restored = daemon.staging.load();
     if restored > 0 {
@@ -1012,6 +1015,12 @@ pub(crate) struct Daemon {
     pairing: std::sync::Mutex<HashMap<String, PairingCode>>,
     /// Failed redemptions in the current window, so guessing stays expensive.
     pairing_failures: std::sync::Mutex<PairingFailures>,
+    /// Browser login sessions for active shares, keyed by the SHA-256 of the
+    /// cookie token. In-memory: restarting the daemon forces guests to log in
+    /// again, while the share password stays valid.
+    share_sessions: std::sync::Mutex<HashMap<String, ShareSession>>,
+    /// Failed share logins per share id, so guessing stays expensive.
+    share_failures: std::sync::Mutex<HashMap<String, PairingFailures>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1026,6 +1035,41 @@ struct PairingCode {
 struct PairingFailures {
     window: Option<Instant>,
     count: u32,
+}
+
+/// One browser guest that presented the right password. The cookie only holds
+/// an opaque token; this map is the whole session store.
+#[derive(Debug, Clone)]
+struct ShareSession {
+    share_id: String,
+    expires_at: i64,
+}
+
+/// Browser login sessions last half a day. The password itself does not
+/// expire, so a guest can log in again after the cookie lapses.
+const SHARE_SESSION_TTL_MS: i64 = 12 * 60 * 60 * 1000;
+const SHARE_MAX_FAILURES: u32 = 20;
+const SHARE_PAGE_LIMIT: usize = 500;
+
+/// One projected message sent to the browser. Only user prompts and finished
+/// assistant text cross this boundary; tool calls, reasoning, system prompts
+/// and raw events stay inside the daemon.
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ShareMessage {
+    pub seq: u64,
+    pub ts: i64,
+    pub role: &'static str,
+    pub text: String,
+    /// Images attached to this message. Blob-backed images use the share's
+    /// authenticated image endpoint; only the URL crosses the boundary, never
+    /// the local path or the raw bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ShareImage>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub(crate) struct ShareImage {
+    pub url: String,
 }
 
 /// The newest conversation sequence already covered by an automatic attempt.
@@ -3284,6 +3328,336 @@ impl Daemon {
         Ok((token, client))
     }
 
+    /// Base URL for share links plus a warning when guests probably cannot
+    /// reach it. `[server] public_url` wins; otherwise the HTTP listener is
+    /// reused with a detected LAN address for wildcard binds.
+    fn share_base(&self) -> Result<(String, Option<String>)> {
+        let config = self.config.load();
+        let Some(addr) = config
+            .server
+            .http
+            .as_deref()
+            .map(str::trim)
+            .filter(|addr| !addr.is_empty())
+        else {
+            return Err(rpc(
+                "failed_precondition",
+                "sharing needs the HTTP listener; set [server] http (and [server] public_url \
+                 when guests use a hostname or TLS proxy)",
+            ));
+        };
+        if let Some(public_url) = config
+            .server
+            .public_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            return Ok((public_url.trim_end_matches('/').to_string(), None));
+        }
+        let Some((host, port)) = addr.rsplit_once(':') else {
+            return Err(rpc(
+                "failed_precondition",
+                format!("server.http {addr:?} must be an address like 127.0.0.1:7421"),
+            ));
+        };
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        let (host, warning) = if host == "0.0.0.0" || host == "::" {
+            match lan_address() {
+                Some(ip) => (
+                    format_host(&ip.to_string()),
+                    Some(
+                        "Generated from the listen address; set [server] public_url if guests \
+                         should use another hostname."
+                            .to_string(),
+                    ),
+                ),
+                None => (
+                    "127.0.0.1".to_string(),
+                    Some(
+                        "This link only works on this machine. Set [server] public_url to an \
+                         address guests can reach."
+                            .to_string(),
+                    ),
+                ),
+            }
+        } else {
+            let loopback = host
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
+            let warning = loopback.then(|| {
+                "This link only works on this machine. Set [server] public_url to an address \
+                 guests can reach."
+                    .to_string()
+            });
+            (format_host(host), warning)
+        };
+        Ok((format!("http://{host}:{port}"), warning))
+    }
+
+    /// Mint a share link and return its password once. Existing shares for the
+    /// session are revoked first so only the newest password works.
+    fn share_create(&self, params: ShareCreateParams) -> Result<ShareCreated> {
+        let session = self.require_session(&params.session_id)?;
+        // Resolve the URL before touching the database; a missing HTTP
+        // listener must not revoke the previous share.
+        let (base, warning) = self.share_base()?;
+        self.store.revoke_shares_for_session(&session.id)?;
+        let password = new_share_password();
+        let salt = random_hex(16);
+        let record =
+            self.store
+                .create_share(&session.id, &hash_share_password(&salt, &password), &salt)?;
+        self.forget_share_sessions(std::slice::from_ref(&record.id));
+        Ok(ShareCreated {
+            url: format!("{base}/share/{}", record.id),
+            id: record.id,
+            session_id: session.id,
+            password,
+            created_at: record.created_at,
+            warning,
+        })
+    }
+
+    fn share_stop(&self, params: ShareStopParams) -> Result<ShareStopResult> {
+        let mut ids = Vec::new();
+        let mut revoked = 0usize;
+        if let Some(share_id) = params
+            .share_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            if let Some(share) = self.store.share(share_id)? {
+                if !share.revoked && self.store.revoke_share(share_id)? {
+                    ids.push(share_id.to_string());
+                    revoked = 1;
+                }
+            }
+        } else if let Some(session_id) = params.session_id.as_deref() {
+            for share in self.store.list_shares(Some(session_id))? {
+                if !share.revoked && self.store.revoke_share(&share.id)? {
+                    ids.push(share.id);
+                    revoked += 1;
+                }
+            }
+        } else {
+            return Err(rpc(
+                "invalid_params",
+                "share.stop needs a share_id or a session_id",
+            ));
+        }
+        self.forget_share_sessions(&ids);
+        Ok(ShareStopResult { revoked })
+    }
+
+    fn share_list(&self) -> Result<ShareListResult> {
+        let (base, _) = self.share_base().unwrap_or_default();
+        let shares = self
+            .store
+            .list_shares(None)?
+            .into_iter()
+            .map(|share| ShareInfo {
+                url: format!("{base}/share/{}", share.id),
+                id: share.id,
+                session_id: share.session_id,
+                created_at: share.created_at,
+                last_used_at: share.last_used_at,
+                active: !share.revoked,
+            })
+            .collect();
+        Ok(ShareListResult { shares })
+    }
+
+    /// Verify a share password and mint an in-memory browser session. The
+    /// cookie token is returned once; only its hash stays in memory.
+    pub(crate) fn share_login(&self, share_id: &str, password: &str) -> Result<String> {
+        let share = self
+            .store
+            .share(share_id)?
+            .filter(|share| !share.revoked)
+            .ok_or_else(|| rpc("unauthorized", "invalid share or password"))?;
+        self.check_share_attempts(share_id)?;
+        let expected = hash_share_password(&share.password_salt, password);
+        if !secret_eq(&expected, &share.password_hash) {
+            if let Ok(mut failures) = self.share_failures.lock() {
+                let entry = failures.entry(share_id.to_string()).or_default();
+                entry.count = entry.count.saturating_add(1);
+            }
+            return Err(rpc("unauthorized", "invalid share or password"));
+        }
+        if let Ok(mut failures) = self.share_failures.lock() {
+            failures.remove(share_id);
+        }
+        self.store.touch_share(share_id)?;
+        let token = random_token();
+        let now = now_ms();
+        let mut sessions = self
+            .share_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        sessions.retain(|_, session| session.expires_at > now);
+        sessions.insert(
+            hash_token(&token),
+            ShareSession {
+                share_id: share.id,
+                expires_at: now.saturating_add(SHARE_SESSION_TTL_MS),
+            },
+        );
+        Ok(token)
+    }
+
+    fn check_share_attempts(&self, share_id: &str) -> Result<()> {
+        let mut failures = self
+            .share_failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entry = failures.entry(share_id.to_string()).or_default();
+        let now = Instant::now();
+        if entry
+            .window
+            .is_none_or(|start| now.duration_since(start) > PAIRING_WINDOW)
+        {
+            entry.window = Some(now);
+            entry.count = 0;
+        }
+        if entry.count >= SHARE_MAX_FAILURES {
+            return Err(rpc(
+                "rate_limited",
+                "too many password attempts; wait a minute and try again",
+            ));
+        }
+        Ok(())
+    }
+
+    /// True when the cookie belongs to this share, the share is still active,
+    /// and the in-memory login session has not expired.
+    pub(crate) fn share_authorized(&self, share_id: &str, token: Option<&str>) -> bool {
+        let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
+            return false;
+        };
+        let key = hash_token(token);
+        let now = now_ms();
+        let session = {
+            let mut sessions = self
+                .share_sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sessions.retain(|_, session| session.expires_at > now);
+            sessions.get(&key).cloned()
+        };
+        let Some(session) = session else {
+            return false;
+        };
+        if session.share_id != share_id {
+            return false;
+        }
+        match self.store.share(share_id) {
+            Ok(Some(share)) if !share.revoked => {
+                let _ = self.store.touch_share(share_id);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn share_session(&self, share_id: &str) -> Result<Session> {
+        let share = self
+            .store
+            .share(share_id)?
+            .filter(|share| !share.revoked)
+            .ok_or_else(|| rpc("unauthorized", "share is not active"))?;
+        self.require_session(&share.session_id)
+    }
+
+    /// Project stored events into user/assistant text and image URLs for the
+    /// browser. The third tuple item is the last event sequence covered, so
+    /// polling does not re-read skipped tool events.
+    pub(crate) async fn share_messages(
+        &self,
+        share_id: &str,
+        after_seq: u64,
+    ) -> Result<(Vec<ShareMessage>, bool, u64)> {
+        let share = self
+            .store
+            .share(share_id)?
+            .filter(|share| !share.revoked)
+            .ok_or_else(|| rpc("unauthorized", "share is not active"))?;
+        let (events, has_more) = self
+            .store
+            .events_after_page_async(&share.session_id, after_seq, SHARE_PAGE_LIMIT)
+            .await?;
+        let mut next_seq = after_seq;
+        let mut messages = Vec::new();
+        for event in events {
+            next_seq = next_seq.max(event.seq);
+            if let Some(message) = share_message(share_id, &event) {
+                messages.push(message);
+            }
+        }
+        Ok((messages, has_more, next_seq))
+    }
+
+    /// Read one image attached to a shared conversation. The caller has
+    /// already checked the share cookie; `BlobStore` validates the id, so a
+    /// guest cannot read arbitrary files.
+    pub(crate) async fn share_image(&self, blob: &str) -> Option<Vec<u8>> {
+        self.blobs.get(blob).await.ok()
+    }
+
+    /// Submit a guest prompt through the normal queue. The session keeps its
+    /// own mode and permission rules; full mode is refused because a browser
+    /// guest is not the local owner.
+    pub(crate) async fn share_prompt(
+        self: &Arc<Self>,
+        share_id: &str,
+        text: &str,
+    ) -> Result<SubmitResult> {
+        let session = self.share_session(share_id)?;
+        if self.session_mode(&session) == SessionMode::Full {
+            return Err(rpc(
+                "forbidden",
+                "full-mode sessions cannot accept prompts from a share link",
+            ));
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return Err(rpc("invalid_params", "prompt must not be empty"));
+        }
+        self.submit_or_queue(
+            SubmitParams {
+                session_id: session.id,
+                text,
+                images: Vec::new(),
+            },
+            Origin::Local,
+        )
+        .await
+    }
+
+    pub(crate) fn share_cookie_secure(&self) -> bool {
+        self.config
+            .load()
+            .server
+            .public_url
+            .as_deref()
+            .is_some_and(|url| url.trim().starts_with("https://"))
+    }
+
+    fn forget_share_sessions(&self, ids: &[String]) {
+        if ids.is_empty() {
+            return;
+        }
+        if let Ok(mut sessions) = self.share_sessions.lock() {
+            sessions.retain(|_, session| !ids.contains(&session.share_id));
+        }
+        if let Ok(mut failures) = self.share_failures.lock() {
+            for id in ids {
+                failures.remove(id);
+            }
+        }
+    }
+
     pub(crate) async fn handle_remote(self: &Arc<Self>, request: &Request) -> Response {
         self.handle_from(request, Origin::Remote).await
     }
@@ -3359,6 +3733,13 @@ impl Daemon {
                     return Err(rpc(
                         "forbidden",
                         "pairing is only available over the local Unix socket",
+                    ))
+                }
+                // A guest link must not mint, enumerate or revoke other links.
+                "share.create" | "share.list" | "share.stop" => {
+                    return Err(rpc(
+                        "forbidden",
+                        "sharing is only available over the local Unix socket",
                     ))
                 }
                 _ => {}
@@ -3820,6 +4201,15 @@ impl Daemon {
                     .ok_or_else(|| rpc("invalid_params", "pair.revoke needs `id`"))?;
                 Ok(json!({ "revoked": self.store.revoke_client_token(id)? }))
             }
+            "share.create" => {
+                let params: ShareCreateParams = parse_params(request.params.clone())?;
+                Ok(serde_json::to_value(self.share_create(params)?)?)
+            }
+            "share.stop" => {
+                let params: ShareStopParams = parse_params(request.params.clone())?;
+                Ok(serde_json::to_value(self.share_stop(params)?)?)
+            }
+            "share.list" => Ok(serde_json::to_value(self.share_list()?)?),
             "plugin.list" => {
                 let list: PluginListResult = self.plugins.list().await;
                 Ok(serde_json::to_value(list)?)
@@ -12948,6 +13338,72 @@ fn notification_session_id(notification: &Notification) -> Option<SessionId> {
         .map(str::to_string)
 }
 
+/// Turn one stored event into the narrow shape a guest may see. Tool calls,
+/// results, reasoning, system prompts and other event kinds are dropped here.
+fn share_message(share_id: &str, event: &Event) -> Option<ShareMessage> {
+    let (text, images) = match event.kind {
+        EventKind::UserMessage => {
+            let payload =
+                serde_json::from_value::<UserMessagePayload>(event.payload.clone()).ok()?;
+            (payload.text, share_images(share_id, &payload.images))
+        }
+        EventKind::AssistantMessage => {
+            let payload =
+                serde_json::from_value::<eix_core::AssistantMessagePayload>(event.payload.clone())
+                    .ok()?;
+            (payload.text, share_images(share_id, &payload.images))
+        }
+        _ => return None,
+    };
+    if text.trim().is_empty() && images.is_empty() {
+        return None;
+    }
+    Some(ShareMessage {
+        seq: event.seq,
+        ts: event.ts,
+        role: if event.kind == EventKind::UserMessage {
+            "user"
+        } else {
+            "assistant"
+        },
+        text,
+        images,
+    })
+}
+
+/// Blob URLs keep the payload small and let the browser cache immutable
+/// content. Legacy inline images stay data URIs because they are already in
+/// the event and have no blob id.
+fn share_images(share_id: &str, images: &[ImageAttachment]) -> Vec<ShareImage> {
+    images
+        .iter()
+        .filter_map(|image| {
+            if let Some(blob) = image
+                .blob
+                .as_deref()
+                .map(str::trim)
+                .filter(|blob| is_blob_id(blob))
+            {
+                return Some(ShareImage {
+                    url: format!("/share/{share_id}/api/image/{blob}"),
+                });
+            }
+            let data = image.data.trim();
+            if data.is_empty() {
+                None
+            } else {
+                Some(ShareImage {
+                    url: format!("data:{};base64,{data}", image.mime.trim()),
+                })
+            }
+        })
+        .collect()
+}
+
+fn is_blob_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T> {
     serde_json::from_value(params).map_err(|err| rpc("invalid_params", err.to_string()))
 }
@@ -13023,6 +13479,70 @@ fn new_pairing_code() -> String {
         .map(|chunk| std::str::from_utf8(chunk).unwrap_or_default())
         .collect::<Vec<_>>()
         .join("-")
+}
+
+/// Share passwords are grouped for reading. Dashes and case are ignored when
+/// a guest retypes one, just like pairing codes.
+fn new_share_password() -> String {
+    const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
+    let bytes = random_bytes();
+    let mut password = String::with_capacity(19);
+    for (index, byte) in bytes.iter().take(16).enumerate() {
+        if index > 0 && index % 4 == 0 {
+            password.push('-');
+        }
+        password.push(ALPHABET[*byte as usize % ALPHABET.len()] as char);
+    }
+    password
+}
+
+fn canonical_share_password(password: &str) -> String {
+    password
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn random_hex(bytes: usize) -> String {
+    let random = random_bytes();
+    random[..bytes.min(random.len())]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Salted SHA-256. The generated password carries enough entropy that a slow
+/// KDF is not needed, and keeping this dependency-free keeps the daemon small.
+fn hash_share_password(salt: &str, password: &str) -> String {
+    let canonical = canonical_share_password(password);
+    let mut hasher = Sha256::new();
+    hasher.update(salt.as_bytes());
+    hasher.update(b":");
+    hasher.update(canonical.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Best-effort LAN address for a wildcard HTTP bind. UDP connect does not send
+/// a packet; it only asks the routing table which local address it would use.
+fn lan_address() -> Option<std::net::IpAddr> {
+    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    socket.connect("8.8.8.8:80").ok()?;
+    let ip = socket.local_addr().ok()?.ip();
+    (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+}
+
+/// Bracket IPv6 literals so they can be pasted into a URL.
+fn format_host(host: &str) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
 }
 
 /// 32 random bytes, base64url without padding: 43 URL-safe characters.
@@ -14419,6 +14939,100 @@ mod tests {
             strip_template_tags("see <template> above"),
             "see <template> above"
         );
+    }
+
+    #[test]
+    fn share_projection_keeps_text_and_images_only() {
+        let blob = "a".repeat(64);
+        let image = ImageAttachment {
+            path: "/home/me/private/photo.png".into(),
+            mime: "image/png".into(),
+            data: String::new(),
+            blob: Some(blob.clone()),
+            bytes: Some(3),
+        };
+        let user = Event::new(
+            "s1",
+            1,
+            EventKind::UserMessage,
+            serde_json::to_value(UserMessagePayload {
+                text: "look at this".into(),
+                images: vec![image.clone()],
+            })
+            .unwrap(),
+        );
+        let message = share_message("sh_test", &user).expect("user message");
+        assert_eq!(message.text, "look at this");
+        assert_eq!(
+            message.images[0].url,
+            format!("/share/sh_test/api/image/{blob}")
+        );
+
+        // Image-only prompts are still delivered, and the local path never is.
+        let only_image = Event::new(
+            "s1",
+            2,
+            EventKind::UserMessage,
+            serde_json::to_value(UserMessagePayload {
+                text: String::new(),
+                images: vec![image],
+            })
+            .unwrap(),
+        );
+        let message = share_message("sh_test", &only_image).expect("image-only message");
+        assert!(message.text.is_empty());
+        assert_eq!(message.images.len(), 1);
+
+        // Legacy inline images remain data URIs.
+        let inline = Event::new(
+            "s1",
+            3,
+            EventKind::UserMessage,
+            serde_json::to_value(UserMessagePayload {
+                text: String::new(),
+                images: vec![ImageAttachment {
+                    path: "photo.png".into(),
+                    mime: "image/png".into(),
+                    data: "aGk=".into(),
+                    blob: None,
+                    bytes: None,
+                }],
+            })
+            .unwrap(),
+        );
+        let message = share_message("sh_test", &inline).expect("inline message");
+        assert_eq!(message.images[0].url, "data:image/png;base64,aGk=");
+
+        // Assistant reasoning, tool calls and the original event stay hidden.
+        let assistant = Event::new(
+            "s1",
+            4,
+            EventKind::AssistantMessage,
+            serde_json::to_value(eix_core::AssistantMessagePayload {
+                text: "done".into(),
+                model: "m".into(),
+                reasoning: Some("secret thought".into()),
+                reasoning_signature: Some("sig".into()),
+                cancelled: false,
+                usage: None,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let message = share_message("sh_test", &assistant).expect("assistant message");
+        let encoded = serde_json::to_string(&message).unwrap();
+        assert!(encoded.contains("done"));
+        assert!(!encoded.contains("secret thought"));
+        assert!(!encoded.contains("sig"));
+
+        let tool = Event::new(
+            "s1",
+            5,
+            EventKind::ToolResult,
+            json!({"output": "secret tool output"}),
+        );
+        assert!(share_message("sh_test", &tool).is_none());
     }
 
     #[test]

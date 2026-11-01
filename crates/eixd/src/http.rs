@@ -100,6 +100,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     let mut expect_continue = false;
     let mut chunked = false;
     let mut auth: Option<String> = None;
+    let mut cookie: Option<String> = None;
     for line in lines {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -121,12 +122,34 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
                 );
             }
             "x-eix-token" => auth = Some(value.to_string()),
+            "cookie" => cookie = Some(value.to_string()),
             _ => {}
         }
     }
 
     if method == "OPTIONS" {
         return write_empty(&mut writer, 204).await;
+    }
+
+    // Share links authenticate with their own cookie, not the daemon token, so
+    // they are routed before the bearer check below.
+    if let Some(route) = path.strip_prefix("/share/") {
+        return share_route(
+            daemon,
+            &mut reader,
+            &mut writer,
+            &body_prefix,
+            content_length,
+            expect_continue,
+            &method,
+            route,
+            &query,
+            cookie.as_deref(),
+        )
+        .await;
+    }
+    if path == "/share" {
+        return write_status(&mut writer, 404, "not found").await;
     }
 
     if path == "/health" && method == "GET" {
@@ -282,6 +305,508 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     let response = daemon.handle_remote(&request).await;
     write_json(&mut writer, 200, &response).await
 }
+
+/// Routes under `/share/<id>`. Authentication is the share cookie, not the
+/// daemon bearer token, because guests must never receive the owner's token.
+#[allow(clippy::too_many_arguments)]
+async fn share_route(
+    daemon: Arc<Daemon>,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    body_prefix: &[u8],
+    content_length: usize,
+    expect_continue: bool,
+    method: &str,
+    route: &str,
+    query: &BTreeMap<String, Vec<String>>,
+    cookie: Option<&str>,
+) -> Result<()> {
+    let (share_id, action) = match route.split_once('/') {
+        Some((id, rest)) => (id, rest.trim_end_matches('/')),
+        None => (route, ""),
+    };
+    if share_id.is_empty()
+        || !share_id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return write_status(writer, 404, "not found").await;
+    }
+    let cookie_name = format!("eix_share_{share_id}");
+    let token = cookie_value(cookie, &cookie_name);
+
+    if action.is_empty() && method == "GET" {
+        return write_html(writer, 200, &share_page(share_id)).await;
+    }
+
+    if action == "login" && method == "POST" {
+        let Some(body) =
+            read_body(reader, writer, body_prefix, content_length, expect_continue).await?
+        else {
+            return Ok(());
+        };
+        let value: Value = match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(err) => {
+                return write_json(
+                    writer,
+                    400,
+                    &json!({ "error": "invalid JSON body", "message": err.to_string() }),
+                )
+                .await
+            }
+        };
+        let password = value
+            .get("password")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        return match daemon.share_login(share_id, password) {
+            Ok(token) => {
+                let cookie = share_cookie_header(share_id, &token, daemon.share_cookie_secure());
+                write_json_with_headers(
+                    writer,
+                    200,
+                    &json!({ "ok": true, "share_id": share_id }),
+                    &cookie,
+                )
+                .await
+            }
+            Err(err) => {
+                let (status, code) = share_error(&err);
+                eprintln!("http: share login rejected: {err:#}");
+                write_json(
+                    writer,
+                    status,
+                    &json!({ "error": code, "message": format!("{err:#}") }),
+                )
+                .await
+            }
+        };
+    }
+
+    if !daemon.share_authorized(share_id, token.as_deref()) {
+        return write_json(
+            writer,
+            401,
+            &json!({ "error": "unauthorized", "message": "enter the share password" }),
+        )
+        .await;
+    }
+
+    if method == "GET" {
+        if let Some(blob) = action.strip_prefix("api/image/") {
+            let Some(bytes) = daemon.share_image(blob).await else {
+                return write_status(writer, 404, "not found").await;
+            };
+            let Some(mime) = image_mime(&bytes) else {
+                return write_status(writer, 415, "unsupported image").await;
+            };
+            return write_image(writer, mime, &bytes).await;
+        }
+    }
+
+    match (method, action) {
+        ("GET", "api/session") => match daemon.share_session(share_id) {
+            Ok(session) => {
+                write_json_with_headers(
+                    writer,
+                    200,
+                    &json!({
+                        "session_id": session.id,
+                        "name": session.name,
+                        "status": session.status.as_str(),
+                        "mode": session.mode.as_str(),
+                        "created_at": session.created_at,
+                    }),
+                    "Cache-Control: no-store\r\n",
+                )
+                .await
+            }
+            Err(err) => write_share_error(writer, &err).await,
+        },
+        ("GET", "api/messages") => {
+            let after_seq = query
+                .get("after_seq")
+                .and_then(|values| values.first())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(0);
+            match daemon.share_messages(share_id, after_seq).await {
+                Ok((messages, has_more, next_seq)) => {
+                    write_json_with_headers(
+                        writer,
+                        200,
+                        &json!({
+                            "messages": messages,
+                            "has_more": has_more,
+                            "next_seq": next_seq,
+                        }),
+                        "Cache-Control: no-store\r\n",
+                    )
+                    .await
+                }
+                Err(err) => write_share_error(writer, &err).await,
+            }
+        }
+        ("POST", "api/prompt") => {
+            let Some(body) =
+                read_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            let value: Value = match serde_json::from_slice(&body) {
+                Ok(value) => value,
+                Err(err) => {
+                    return write_json(
+                        writer,
+                        400,
+                        &json!({ "error": "invalid JSON body", "message": err.to_string() }),
+                    )
+                    .await
+                }
+            };
+            let text = value
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match daemon.share_prompt(share_id, text).await {
+                Ok(result) => {
+                    write_json_with_headers(
+                        writer,
+                        200,
+                        &json!({
+                            "ok": true,
+                            "queued": result.queued,
+                            "turn_id": result.turn_id,
+                        }),
+                        "Cache-Control: no-store\r\n",
+                    )
+                    .await
+                }
+                Err(err) => write_share_error(writer, &err).await,
+            }
+        }
+        _ => write_status(writer, 404, "not found").await,
+    }
+}
+
+async fn write_share_error(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    err: &anyhow::Error,
+) -> Result<()> {
+    let (status, code) = share_error(err);
+    if status == 500 {
+        eprintln!("http: share: {err:#}");
+    }
+    write_json(
+        writer,
+        status,
+        &json!({ "error": code, "message": format!("{err:#}") }),
+    )
+    .await
+}
+
+fn share_error(err: &anyhow::Error) -> (u16, &'static str) {
+    match err.downcast_ref::<crate::server::RpcError>() {
+        Some(rpc) if rpc.code == "rate_limited" => (429, "rate_limited"),
+        Some(rpc) if rpc.code == "unauthorized" => (401, "unauthorized"),
+        Some(rpc) if rpc.code == "forbidden" => (403, "forbidden"),
+        Some(rpc) if rpc.code == "not_found" => (404, "not_found"),
+        Some(rpc) if rpc.code == "busy" => (409, "busy"),
+        Some(rpc) if rpc.code == "invalid_params" || rpc.code == "failed_precondition" => {
+            (400, "invalid_request")
+        }
+        _ => (500, "internal"),
+    }
+}
+
+fn cookie_value(header: Option<&str>, name: &str) -> Option<String> {
+    header?.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        (key.trim() == name).then(|| value.trim().to_string())
+    })
+}
+
+fn share_cookie_header(share_id: &str, token: &str, secure: bool) -> String {
+    let mut header = format!(
+        "Set-Cookie: eix_share_{share_id}={token}; Path=/share/{share_id}; \
+         HttpOnly; SameSite=Lax; Max-Age=43200"
+    );
+    if secure {
+        header.push_str("; Secure");
+    }
+    header.push_str("\r\n");
+    header
+}
+
+/// The share page is a self-contained login + chat client. It never injects
+/// daemon data into HTML: every message is rendered with `textContent`.
+fn share_page(share_id: &str) -> String {
+    let id = serde_json::to_string(share_id).unwrap_or_else(|_| "\"\"".to_string());
+    SHARE_PAGE.replace("__SHARE_ID_JSON__", &id)
+}
+
+const SHARE_PAGE: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>eix share</title>
+<style>
+  :root { color-scheme: dark; --bg:#0b0f14; --panel:#121820; --line:#26313d; --text:#e6edf3;
+          --muted:#8b98a5; --accent:#4da3ff; --user:#16324a; --error:#ff7b72; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--text);
+         font:15px/1.55 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { width:min(860px, calc(100% - 32px)); margin:0 auto; padding:28px 0 96px; }
+  .hidden { display:none !important; }
+  .card { max-width:420px; margin:16vh auto 0; background:var(--panel); border:1px solid var(--line);
+          border-radius:14px; padding:26px; }
+  h1 { margin:0 0 6px; font-size:22px; letter-spacing:.2px; }
+  .muted { color:var(--muted); }
+  .error { color:var(--error); min-height:1.4em; margin:10px 0 0; white-space:pre-wrap; }
+  input, textarea { width:100%; background:#0e141b; color:var(--text); border:1px solid var(--line);
+                    border-radius:10px; padding:11px 12px; font:inherit; outline:none; }
+  input:focus, textarea:focus { border-color:var(--accent); }
+  button { background:var(--accent); color:#07121d; border:0; border-radius:10px;
+           padding:11px 18px; font:inherit; font-weight:650; cursor:pointer; }
+  button:disabled { opacity:.55; cursor:default; }
+  form#login-form { display:flex; gap:10px; margin-top:18px; }
+  form#login-form input { flex:1; }
+  .bar { display:flex; align-items:center; justify-content:space-between; gap:12px;
+         border-bottom:1px solid var(--line); padding-bottom:12px; margin-bottom:18px; }
+  #title { font-weight:650; }
+  .pill { margin-left:10px; font-size:12px; color:var(--muted); border:1px solid var(--line);
+          border-radius:999px; padding:2px 9px; }
+  #messages { display:flex; flex-direction:column; gap:14px; }
+  .msg { border:1px solid var(--line); background:var(--panel); border-radius:12px; padding:12px 14px; }
+  .msg.user { background:var(--user); border-color:#24527a; }
+  .meta { color:var(--muted); font-size:11.5px; text-transform:uppercase; letter-spacing:.08em;
+          margin-bottom:5px; }
+  .body { white-space:pre-wrap; overflow-wrap:anywhere; }
+  .msg img { display:block; max-width:100%; height:auto; border:1px solid var(--line);
+             border-radius:8px; margin-top:9px; }
+  .empty { color:var(--muted); text-align:center; padding:42px 0; }
+  .composer { display:flex; gap:10px; align-items:flex-end; position:fixed; left:50%;
+              transform:translateX(-50%); bottom:0; width:min(860px, calc(100% - 32px));
+              padding:12px 0 18px; background:linear-gradient(transparent, var(--bg) 30%); }
+  .composer textarea { flex:1; resize:vertical; min-height:48px; max-height:180px; }
+  .composer button { min-height:48px; }
+</style>
+</head>
+<body>
+<main>
+  <section id="login" class="card">
+    <h1>eix share</h1>
+    <p class="muted">Enter the password the host gave you.</p>
+    <form id="login-form">
+      <input id="password" type="password" autocomplete="current-password" placeholder="password" autofocus>
+      <button type="submit">Open</button>
+    </form>
+    <p id="login-error" class="error"></p>
+  </section>
+
+  <section id="chat" class="hidden">
+    <header class="bar">
+      <div><span id="title">session</span><span id="state" class="pill">…</span></div>
+      <div class="muted">guest view</div>
+    </header>
+    <div id="messages"></div>
+    <p id="empty" class="empty">No messages yet. Ask the first question.</p>
+    <form id="prompt-form" class="composer">
+      <textarea id="prompt" rows="2" placeholder="Ask a question… (Enter sends, Shift+Enter adds a line)"></textarea>
+      <button id="send" type="submit">Send</button>
+    </form>
+    <p id="error" class="error"></p>
+  </section>
+</main>
+<script>
+const SHARE_ID = __SHARE_ID_JSON__;
+const BASE = "/share/" + encodeURIComponent(SHARE_ID);
+const $ = (id) => document.getElementById(id);
+let lastSeq = 0;
+let polling = false;
+let waiting = false;
+let sessionState = "idle";
+let timer = null;
+
+function setState() {
+  $("state").textContent = waiting ? "waiting for reply…" : sessionState;
+}
+
+function showLogin(message) {
+  if (timer) { clearInterval(timer); timer = null; }
+  $("chat").classList.add("hidden");
+  $("login").classList.remove("hidden");
+  $("login-error").textContent = message || "";
+  $("password").focus();
+}
+
+function showChat() {
+  $("login").classList.add("hidden");
+  $("chat").classList.remove("hidden");
+}
+
+async function api(path, options) {
+  const response = await fetch(BASE + path, Object.assign({ cache: "no-store" }, options || {}));
+  if (response.status === 401) {
+    showLogin("Session expired. Enter the password again.");
+    throw new Error("unauthorized");
+  }
+  return response;
+}
+
+async function loadSession() {
+  const response = await api("/api/session");
+  if (!response.ok) throw new Error("HTTP " + response.status);
+  const session = await response.json();
+  $("title").textContent = session.name || "session";
+  document.title = (session.name || "session") + " · eix share";
+  sessionState = session.status || "idle";
+  if (waiting && sessionState === "error") {
+    waiting = false;
+    $("error").textContent = "The turn ended with an error. Check the host terminal.";
+  }
+  setState();
+}
+
+function appendMessage(message) {
+  const article = document.createElement("article");
+  article.className = "msg " + (message.role === "assistant" ? "assistant" : "user");
+  const meta = document.createElement("div");
+  meta.className = "meta";
+  const when = message.ts ? new Date(message.ts).toLocaleTimeString() : "";
+  meta.textContent = (message.role === "assistant" ? "assistant" : "user") +
+    (when ? " · " + when : "");
+  const body = document.createElement("div");
+  body.className = "body";
+  body.textContent = message.text;
+  article.appendChild(meta);
+  if (message.text) article.appendChild(body);
+  for (const image of message.images || []) {
+    const img = document.createElement("img");
+    img.src = image.url;
+    img.alt = "attached image";
+    img.loading = "lazy";
+    article.appendChild(img);
+  }
+  const nearBottom = window.innerHeight + window.scrollY >= document.body.offsetHeight - 140;
+  $("messages").appendChild(article);
+  if (nearBottom || waiting) article.scrollIntoView({ block: "end" });
+}
+
+async function loadMessages() {
+  if (polling) return;
+  polling = true;
+  try {
+    const response = await api("/api/messages?after_seq=" + lastSeq);
+    if (!response.ok) throw new Error("HTTP " + response.status);
+    const data = await response.json();
+    const messages = data.messages || [];
+    for (const message of messages) {
+      appendMessage(message);
+      lastSeq = Math.max(lastSeq, message.seq || 0);
+    }
+    if (typeof data.next_seq === "number") lastSeq = Math.max(lastSeq, data.next_seq);
+    if (waiting && messages.some((message) => message.role === "assistant")) {
+      waiting = false;
+    }
+    $("empty").classList.toggle("hidden", $("messages").childElementCount > 0);
+    setState();
+  } catch (error) {
+    if (String(error.message) !== "unauthorized") {
+      $("error").textContent = "Cannot load messages: " + error.message;
+    }
+  } finally {
+    polling = false;
+  }
+}
+
+async function start() {
+  lastSeq = 0;
+  $("messages").replaceChildren();
+  await loadSession();
+  await loadMessages();
+  if (!timer) {
+    timer = setInterval(async () => {
+      try {
+        await loadMessages();
+        await loadSession();
+      } catch (_) { /* showLogin already ran for 401 */ }
+    }, 1500);
+  }
+}
+
+$("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  $("login-error").textContent = "";
+  const password = $("password").value;
+  if (!password) return;
+  try {
+    const response = await fetch(BASE + "/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ password }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      $("login-error").textContent = data.message || "Wrong password.";
+      return;
+    }
+    $("password").value = "";
+    showChat();
+    await start();
+  } catch (error) {
+    $("login-error").textContent = "Cannot reach the daemon: " + error.message;
+  }
+});
+
+$("prompt-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const text = $("prompt").value.trim();
+  if (!text) return;
+  $("error").textContent = "";
+  $("send").disabled = true;
+  try {
+    const response = await api("/api/prompt", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.message || "HTTP " + response.status);
+    $("prompt").value = "";
+    waiting = true;
+    setState();
+    await loadMessages();
+  } catch (error) {
+    if (String(error.message) !== "unauthorized") {
+      $("error").textContent = error.message;
+    }
+  } finally {
+    $("send").disabled = false;
+  }
+});
+
+$("prompt").addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $("prompt-form").requestSubmit();
+  }
+});
+
+(async function init() {
+  try {
+    await loadSession();
+    showChat();
+    await start();
+  } catch (_) {
+    showLogin("");
+  }
+})();
+</script>
+</body>
+</html>
+"#;
 
 /// Append PCM16 to one utterance. Accepts both `Content-Length` bodies and
 /// `Transfer-Encoding: chunked`, because a capture loop does not know the
@@ -636,6 +1161,7 @@ async fn write_event(
 /// stays dependency-free; keep it in sync with the routes above.
 fn openapi_document() -> Value {
     let secured = json!([{ "bearer": [] }, { "eixToken": [] }]);
+    let share_secured = json!([{ "shareCookie": [] }]);
     json!({
         "openapi": "3.1.0",
         "info": {
@@ -649,7 +1175,13 @@ fn openapi_document() -> Value {
         "components": {
             "securitySchemes": {
                 "bearer": { "type": "http", "scheme": "bearer" },
-                "eixToken": { "type": "apiKey", "in": "header", "name": "X-Eix-Token" }
+                "eixToken": { "type": "apiKey", "in": "header", "name": "X-Eix-Token" },
+                "shareCookie": {
+                    "type": "apiKey",
+                    "in": "cookie",
+                    "name": "eix_share_<share_id>",
+                    "description": "Cookie minted by `POST /share/{share_id}/login`."
+                }
             },
             "schemas": {
                 "Error": {
@@ -842,6 +1374,121 @@ fn openapi_document() -> Value {
                         "401": { "description": "Missing or invalid token" }
                     }
                 }
+            },
+            "/share/{share_id}": {
+                "get": {
+                    "summary": "Self-contained share login and chat page",
+                    "security": [],
+                    "parameters": [
+                        { "name": "share_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "HTML page", "content": { "text/html": {} } },
+                        "404": { "description": "Malformed share id" }
+                    }
+                }
+            },
+            "/share/{share_id}/login": {
+                "post": {
+                    "summary": "Exchange the share password for an HttpOnly cookie",
+                    "security": [],
+                    "parameters": [
+                        { "name": "share_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["password"],
+                                    "properties": { "password": { "type": "string" } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Cookie set", "content": { "application/json": {} } },
+                        "401": { "description": "Invalid password" },
+                        "429": { "description": "Too many attempts in the current window" }
+                    }
+                }
+            },
+            "/share/{share_id}/api/session": {
+                "get": {
+                    "summary": "Session name, status and mode for the share page",
+                    "security": share_secured,
+                    "parameters": [
+                        { "name": "share_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Session summary", "content": { "application/json": {} } },
+                        "401": { "description": "Missing or expired share cookie" }
+                    }
+                }
+            },
+            "/share/{share_id}/api/messages": {
+                "get": {
+                    "summary": "Projected user/assistant history",
+                    "security": share_secured,
+                    "parameters": [
+                        { "name": "share_id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        {
+                            "name": "after_seq",
+                            "in": "query",
+                            "required": false,
+                            "description": "Return events newer than this sequence (polling).",
+                            "schema": { "type": "integer" }
+                        }
+                    ],
+                    "responses": {
+                        "200": { "description": "Message page", "content": { "application/json": {} } },
+                        "401": { "description": "Missing or expired share cookie" }
+                    }
+                }
+            },
+            "/share/{share_id}/api/prompt": {
+                "post": {
+                    "summary": "Submit a guest prompt through the session's normal queue",
+                    "security": share_secured,
+                    "parameters": [
+                        { "name": "share_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["text"],
+                                    "properties": { "text": { "type": "string" } }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": { "description": "Prompt started or queued", "content": { "application/json": {} } },
+                        "400": { "description": "Empty prompt or full-mode session" },
+                        "401": { "description": "Missing or expired share cookie" },
+                        "403": { "description": "Full-mode sessions cannot be shared" }
+                    }
+                }
+            },
+            "/share/{share_id}/api/image/{blob}": {
+                "get": {
+                    "summary": "Image attached to a shared conversation",
+                    "security": share_secured,
+                    "parameters": [
+                        { "name": "share_id", "in": "path", "required": true, "schema": { "type": "string" } },
+                        { "name": "blob", "in": "path", "required": true, "schema": { "type": "string" } }
+                    ],
+                    "responses": {
+                        "200": { "description": "Image bytes", "content": { "image/png": {}, "image/jpeg": {}, "image/gif": {}, "image/webp": {} } },
+                        "401": { "description": "Missing or expired share cookie" },
+                        "404": { "description": "Unknown blob" },
+                        "415": { "description": "Unsupported image format" }
+                    }
+                }
             }
         }
     })
@@ -860,25 +1507,103 @@ async fn write_json<T: serde::Serialize>(
     status: u16,
     value: &T,
 ) -> Result<()> {
+    write_json_with_headers(writer, status, value, "").await
+}
+
+/// JSON plus caller-supplied headers. `extra` must use CRLF line endings.
+async fn write_json_with_headers<T: serde::Serialize>(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    value: &T,
+    extra: &str,
+) -> Result<()> {
     let body = serde_json::to_vec(value).context("cannot encode response")?;
-    let reason = match status {
-        200 => "OK",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        413 => "Payload Too Large",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        _ => "Error",
-    };
+    let reason = status_reason(status);
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{CORS}\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{CORS}{extra}\r\n",
         body.len()
     );
     let mut response = head.into_bytes();
     response.extend_from_slice(&body);
     write_bytes(writer, &response).await
+}
+
+async fn write_html(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    html: &str,
+) -> Result<()> {
+    let body = html.as_bytes();
+    let reason = status_reason(status);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/html; charset=utf-8\r\n\
+         Content-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\
+         Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; \
+         script-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data:\r\n\
+         X-Content-Type-Options: nosniff\r\n\r\n",
+        body.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(body);
+    write_bytes(writer, &response).await
+}
+
+async fn write_image(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    mime: &str,
+    body: &[u8],
+) -> Result<()> {
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\n\
+         Connection: close\r\nCache-Control: private, max-age=86400, immutable\r\n\
+         X-Content-Type-Options: nosniff\r\n{CORS}\r\n",
+        body.len()
+    );
+    let mut response = head.into_bytes();
+    response.extend_from_slice(body);
+    write_bytes(writer, &response).await
+}
+
+/// Sniff a small set of raster formats instead of trusting the request. The
+/// blob has no stored MIME, and query parameters must not let a guest choose a
+/// type such as `text/html`.
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        match &bytes[8..12] {
+            b"avif" | b"avis" => Some("image/avif"),
+            b"heic" | b"heix" | b"mif1" | b"msf1" => Some("image/heic"),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+fn status_reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        415 => "Unsupported Media Type",
+        429 => "Too Many Requests",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
 }
 
 async fn write_empty(writer: &mut tokio::net::tcp::OwnedWriteHalf, status: u16) -> Result<()> {
@@ -898,6 +1623,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn image_mime_detects_common_raster_formats_without_trusting_a_query() {
+        assert_eq!(image_mime(b"\x89PNG\r\n\x1a\nrest"), Some("image/png"));
+        assert_eq!(image_mime(&[0xFF, 0xD8, 0xFF, 0x00]), Some("image/jpeg"));
+        assert_eq!(image_mime(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(image_mime(b"RIFF\x00\x00\x00\x00WEBP"), Some("image/webp"));
+        assert_eq!(image_mime(b"BM...."), Some("image/bmp"));
+        assert_eq!(image_mime(b"\x00\x00\x00\x20ftypavif"), Some("image/avif"));
+        assert_eq!(image_mime(b"<html>not an image</html>"), None);
+    }
+
+    #[test]
     fn openapi_document_describes_every_route() {
         let doc = openapi_document();
         assert_eq!(doc["openapi"], "3.1.0");
@@ -908,12 +1644,28 @@ mod tests {
             "/stats",
             "/rpc",
             "/events",
+            "/share/{share_id}",
+            "/share/{share_id}/login",
+            "/share/{share_id}/api/session",
+            "/share/{share_id}/api/messages",
+            "/share/{share_id}/api/prompt",
+            "/share/{share_id}/api/image/{blob}",
         ] {
             assert!(doc["paths"].get(path).is_some(), "missing {path}");
         }
         // The unauthenticated routes must not inherit the global requirement.
-        for path in ["/health", "/openapi.json", "/pair"] {
-            let method = if path == "/pair" { "post" } else { "get" };
+        for path in [
+            "/health",
+            "/openapi.json",
+            "/pair",
+            "/share/{share_id}",
+            "/share/{share_id}/login",
+        ] {
+            let method = if path == "/pair" || path.ends_with("/login") {
+                "post"
+            } else {
+                "get"
+            };
             assert_eq!(doc["paths"][path][method]["security"], json!([]));
         }
         assert!(doc["components"]["securitySchemes"]["bearer"].is_object());

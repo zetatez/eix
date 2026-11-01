@@ -54,6 +54,20 @@ pub struct ClientToken {
     pub revoked: bool,
 }
 
+/// A browser share for one session. The password hash is salted so two shares
+/// with the same password do not share a lookup value; the plaintext is never
+/// stored.
+#[derive(Debug, Clone, Serialize)]
+pub struct ShareRecord {
+    pub id: String,
+    pub session_id: String,
+    pub password_hash: String,
+    pub password_salt: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub revoked: bool,
+}
+
 impl Store {
     /// Recover the connection after a panic instead of poisoning every later
     /// query. A transaction is rolled back when its guard drops, so the
@@ -230,6 +244,23 @@ impl Store {
                 last_used_at INTEGER,
                 revoked_at   INTEGER
             );
+
+            -- Browser shares. A session has at most one active row in
+            -- practice; the password is stored as a salted SHA-256 hash and
+            -- `revoked_at` keeps an audit trail. Deleting the session removes
+            -- its shares.
+            CREATE TABLE IF NOT EXISTS session_shares (
+                id            TEXT PRIMARY KEY,
+                session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                password_hash TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                created_at    INTEGER NOT NULL,
+                last_used_at  INTEGER,
+                revoked_at    INTEGER
+            );
+
+            CREATE INDEX IF NOT EXISTS session_shares_active
+                ON session_shares(session_id, revoked_at);
             "#,
         )?;
         // Databases created before fork/rewind lack the lineage columns.
@@ -1774,6 +1805,122 @@ impl Store {
         )?;
         Ok(changed > 0)
     }
+
+    /// Create a browser share. The caller has already hashed the generated
+    /// password; only the hash and salt reach the database.
+    pub fn create_share(
+        &self,
+        session_id: &str,
+        password_hash: &str,
+        password_salt: &str,
+    ) -> Result<ShareRecord> {
+        let id = format!("sh_{}", &Uuid::new_v4().simple().to_string()[..16]);
+        let now = now_ms();
+        self.conn().execute(
+            "INSERT INTO session_shares
+                (id, session_id, password_hash, password_salt, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, session_id, password_hash, password_salt, now],
+        )?;
+        Ok(ShareRecord {
+            id,
+            session_id: session_id.to_string(),
+            password_hash: password_hash.to_string(),
+            password_salt: password_salt.to_string(),
+            created_at: now,
+            last_used_at: None,
+            revoked: false,
+        })
+    }
+
+    pub fn share(&self, id: &str) -> Result<Option<ShareRecord>> {
+        Ok(self
+            .read_conn()
+            .query_row(
+                "SELECT id, session_id, password_hash, password_salt, created_at,
+                        last_used_at, revoked_at
+                 FROM session_shares WHERE id = ?1",
+                params![id],
+                row_to_share,
+            )
+            .optional()?)
+    }
+
+    /// Newest active share for a session. Revoked rows are ignored.
+    pub fn active_share(&self, session_id: &str) -> Result<Option<ShareRecord>> {
+        Ok(self
+            .read_conn()
+            .query_row(
+                "SELECT id, session_id, password_hash, password_salt, created_at,
+                        last_used_at, revoked_at
+                 FROM session_shares
+                 WHERE session_id = ?1 AND revoked_at IS NULL
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![session_id],
+                row_to_share,
+            )
+            .optional()?)
+    }
+
+    /// All shares, optionally narrowed to one session, newest first.
+    pub fn list_shares(&self, session_id: Option<&str>) -> Result<Vec<ShareRecord>> {
+        let conn = self.read_conn();
+        let (sql, filter) = match session_id {
+            Some(id) => (
+                "SELECT id, session_id, password_hash, password_salt, created_at,
+                        last_used_at, revoked_at
+                 FROM session_shares WHERE session_id = ?1
+                 ORDER BY created_at DESC, rowid DESC",
+                Some(id),
+            ),
+            None => (
+                "SELECT id, session_id, password_hash, password_salt, created_at,
+                        last_used_at, revoked_at
+                 FROM session_shares ORDER BY created_at DESC, rowid DESC",
+                None,
+            ),
+        };
+        let mut statement = conn.prepare(sql)?;
+        let rows = match filter {
+            Some(id) => statement.query_map(params![id], row_to_share)?,
+            None => statement.query_map([], row_to_share)?,
+        };
+        let mut shares = Vec::new();
+        for row in rows {
+            shares.push(row?);
+        }
+        Ok(shares)
+    }
+
+    pub fn revoke_share(&self, id: &str) -> Result<bool> {
+        let changed = self.conn().execute(
+            "UPDATE session_shares SET revoked_at = ?1
+             WHERE id = ?2 AND revoked_at IS NULL",
+            params![now_ms(), id],
+        )?;
+        Ok(changed > 0)
+    }
+
+    pub fn revoke_shares_for_session(&self, session_id: &str) -> Result<usize> {
+        let changed = self.conn().execute(
+            "UPDATE session_shares SET revoked_at = ?1
+             WHERE session_id = ?2 AND revoked_at IS NULL",
+            params![now_ms(), session_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Record guest activity. HTTP polls would otherwise write a row per
+    /// request; a minute of granularity is enough for `share list`.
+    pub fn touch_share(&self, id: &str) -> Result<()> {
+        let now = now_ms();
+        self.conn().execute(
+            "UPDATE session_shares SET last_used_at = ?1
+             WHERE id = ?2 AND (last_used_at IS NULL OR last_used_at < ?3)",
+            params![now, id, now - 60_000],
+        )?;
+        Ok(())
+    }
 }
 
 fn row_to_client_token(row: &Row<'_>) -> rusqlite::Result<ClientToken> {
@@ -1783,6 +1930,18 @@ fn row_to_client_token(row: &Row<'_>) -> rusqlite::Result<ClientToken> {
         created_at: row.get(2)?,
         last_used_at: row.get(3)?,
         revoked: row.get::<_, Option<i64>>(4)?.is_some(),
+    })
+}
+
+fn row_to_share(row: &Row<'_>) -> rusqlite::Result<ShareRecord> {
+    Ok(ShareRecord {
+        id: row.get(0)?,
+        session_id: row.get(1)?,
+        password_hash: row.get(2)?,
+        password_salt: row.get(3)?,
+        created_at: row.get(4)?,
+        last_used_at: row.get(5)?,
+        revoked: row.get::<_, Option<i64>>(6)?.is_some(),
     })
 }
 
@@ -2781,6 +2940,66 @@ mod tests {
 
         // Hash uniqueness is enforced by the schema.
         assert!(store.create_client_token("dupe", &hash_b).is_err());
+    }
+
+    #[test]
+    fn shares_are_scoped_and_revocable() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        store.create_session(&session("s2")).unwrap();
+
+        let first = store.create_share("s1", "hash-a", "salt-a").unwrap();
+        assert!(first.id.starts_with("sh_"));
+        assert_eq!(first.session_id, "s1");
+        assert!(!first.revoked);
+        assert!(first.last_used_at.is_none());
+        assert_eq!(store.active_share("s1").unwrap().unwrap().id, first.id);
+
+        let second = store.create_share("s1", "hash-b", "salt-b").unwrap();
+        let other = store.create_share("s2", "hash-c", "salt-c").unwrap();
+        assert_ne!(first.id, second.id);
+        assert_eq!(
+            store.active_share("s1").unwrap().unwrap().id,
+            second.id,
+            "the newest active share wins"
+        );
+
+        store.touch_share(&second.id).unwrap();
+        assert!(store
+            .share(&second.id)
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_some());
+
+        assert_eq!(store.list_shares(Some("s1")).unwrap().len(), 2);
+        assert_eq!(store.list_shares(None).unwrap().len(), 3);
+
+        assert!(store.revoke_share(&second.id).unwrap());
+        assert!(
+            !store.revoke_share(&second.id).unwrap(),
+            "revoking twice is a no-op"
+        );
+        assert_eq!(
+            store.active_share("s1").unwrap().unwrap().id,
+            first.id,
+            "revoking the newest share falls back to the older active one"
+        );
+        assert!(store.share(&second.id).unwrap().unwrap().revoked);
+        assert_eq!(store.active_share("s2").unwrap().unwrap().id, other.id);
+
+        assert!(store.revoke_share(&first.id).unwrap());
+        assert!(store.active_share("s1").unwrap().is_none());
+
+        // Revoking every share for one session leaves the other session alone.
+        store.create_share("s1", "hash-d", "salt-d").unwrap();
+        assert_eq!(store.revoke_shares_for_session("s1").unwrap(), 1);
+        assert_eq!(store.revoke_shares_for_session("s1").unwrap(), 0);
+        assert!(store.active_share("s2").unwrap().is_some());
+
+        // Deleting the session cascades to its share rows.
+        store.delete_session("s2").unwrap();
+        assert!(store.share(&other.id).unwrap().is_none());
     }
 
     #[test]

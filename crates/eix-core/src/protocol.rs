@@ -1081,6 +1081,59 @@ pub struct EventsResult {
     pub has_more: bool,
 }
 
+/// `share.create`: mint a browser link for one session. Any previous active
+/// share for the session is revoked first, so the password shown by this call
+/// is the only one that works afterwards.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareCreateParams {
+    pub session_id: SessionId,
+}
+
+/// `share.create` result. The plaintext password is shown once; the daemon
+/// stores only a salted hash.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareCreated {
+    pub id: String,
+    pub session_id: SessionId,
+    pub url: String,
+    pub password: String,
+    pub created_at: i64,
+    /// Set when the URL is only reachable from this machine, for example
+    /// because `[server] public_url` is unset and the listener is loopback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+/// One share row without the password. Used by `share.list`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareInfo {
+    pub id: String,
+    pub session_id: SessionId,
+    pub url: String,
+    pub created_at: i64,
+    pub last_used_at: Option<i64>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareListResult {
+    pub shares: Vec<ShareInfo>,
+}
+
+/// `share.stop`: revoke one share by id, or every active share of a session.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareStopParams {
+    #[serde(default)]
+    pub share_id: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShareStopResult {
+    pub revoked: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HelloResult {
     pub protocol: u32,

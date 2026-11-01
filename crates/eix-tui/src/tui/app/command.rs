@@ -946,6 +946,24 @@ impl App {
                 self.command_mode(args, tx);
                 true
             }
+            "share" => {
+                let Some(session_id) = self.focused_session_id() else {
+                    self.status = "share: no session".into();
+                    return true;
+                };
+                match args {
+                    "" => {
+                        let _ = tx.send(Command::Share { session_id });
+                        self.status = "share: creating link…".into();
+                    }
+                    value if value.eq_ignore_ascii_case("stop") => {
+                        let _ = tx.send(Command::StopShare { session_id });
+                        self.status = "share: revoking link…".into();
+                    }
+                    _ => self.error = Some("usage: /share [stop]".into()),
+                }
+                true
+            }
             "fork" => {
                 if args.is_empty() {
                     self.open_picker(PickerKind::Fork, tx);

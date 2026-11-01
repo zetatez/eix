@@ -11895,6 +11895,31 @@ fn diff_command_opens_a_loading_picker_and_requests_the_workspace_diff() {
 }
 
 #[test]
+fn share_command_creates_and_stops_a_web_link() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+
+    assert!(app.handle_command_text("/share", &tx, true));
+    let sent = drain_commands(&mut rx);
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        Command::Share { session_id } if session_id == "s1"
+    )));
+    assert_eq!(app.status, "share: creating link…");
+
+    assert!(app.handle_command_text("/share stop", &tx, true));
+    let sent = drain_commands(&mut rx);
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        Command::StopShare { session_id } if session_id == "s1"
+    )));
+    assert_eq!(app.status, "share: revoking link…");
+
+    assert!(app.handle_command_text("/share list", &tx, true));
+    assert_eq!(app.error.as_deref(), Some("usage: /share [stop]"));
+}
+
+#[test]
 fn delete_removes_the_session_without_a_second_confirmation() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();

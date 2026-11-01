@@ -222,6 +222,14 @@ pub enum Command {
     },
     /// Collect daemon diagnostics for `/doctor`.
     Doctor,
+    /// Mint a browser share link for the focused session.
+    Share {
+        session_id: String,
+    },
+    /// Revoke the session's active share link.
+    StopShare {
+        session_id: String,
+    },
     /// Rename a session.
     RenameSession {
         session_id: String,
@@ -391,6 +399,8 @@ impl Command {
             Self::ContextInfo { .. } => "context",
             Self::WorkspaceDiff { .. } => "diff",
             Self::Doctor => "doctor",
+            Self::Share { .. } => "share",
+            Self::StopShare { .. } => "share stop",
             Self::RenameSession { .. } => "rename",
             Self::Goal { .. } => "goal",
             Self::ListSchedules { .. }
@@ -572,6 +582,10 @@ pub enum Event {
         staged: bool,
     },
     Doctor(Vec<String>),
+    ShareCreated(eix_core::ShareCreated),
+    ShareStopped {
+        revoked: usize,
+    },
     Goal(Option<eix_core::Goal>),
     Schedules {
         session_id: Option<String>,
@@ -1309,6 +1323,24 @@ async fn dispatch(
             let value = requester.request("doctor.report", Value::Null).await?;
             let report: eix_core::DoctorReport = decode(value)?;
             send(events, Event::Doctor(report.lines))
+        }
+        Command::Share { session_id } => {
+            let value = requester
+                .request("share.create", json!({ "session_id": session_id }))
+                .await?;
+            send(events, Event::ShareCreated(decode(value)?))
+        }
+        Command::StopShare { session_id } => {
+            let value = requester
+                .request("share.stop", json!({ "session_id": session_id }))
+                .await?;
+            let result: eix_core::ShareStopResult = decode(value)?;
+            send(
+                events,
+                Event::ShareStopped {
+                    revoked: result.revoked,
+                },
+            )
         }
         Command::RenameSession { session_id, name } => {
             let value = requester

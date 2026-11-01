@@ -1130,6 +1130,36 @@ impl App {
                 self.open_doctor_view(&lines);
                 self.status = "doctor · j/k scroll · Esc close".into();
             }
+            Event::ShareCreated(created) => {
+                let title = self
+                    .views
+                    .iter()
+                    .find(|view| view.session.id == created.session_id)
+                    .map(|view| format!("share · {}", view.session.name))
+                    .unwrap_or_else(|| "share".to_string());
+                let mut text = format!(
+                    "URL\n  {}\n\nPassword\n  {}\n\n\
+                     Anyone with this link and password can read user and assistant\n\
+                     messages and send prompts into this session. Tool calls, reasoning\n\
+                     and system context stay private; the session's mode and permission\n\
+                     rules still apply.\n\nStop sharing with /share stop.",
+                    created.url, created.password
+                );
+                if let Some(warning) = created.warning.as_deref() {
+                    text.push_str("\n\nWarning\n  ");
+                    text.push_str(warning);
+                }
+                self.open_text_view(title, &text);
+                crate::tui::copy_to_clipboard(&created.url);
+                self.status = "share created · URL copied · Esc closes".into();
+            }
+            Event::ShareStopped { revoked } => {
+                self.status = if revoked == 0 {
+                    "share: no active link".to_string()
+                } else {
+                    format!("share: revoked {revoked} link(s)")
+                };
+            }
             Event::Goal(goal) => {
                 self.status = match goal {
                     Some(goal) if goal.done => {

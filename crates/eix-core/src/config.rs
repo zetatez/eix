@@ -198,6 +198,10 @@ pub struct ServerConfig {
     /// Shared secret every TCP/HTTP client must present. Required whenever
     /// `tcp` or `http` is set.
     pub token: Option<String>,
+    /// Base URL guests should use for `/share` links, e.g.
+    /// `https://eix.example.com`. When omitted, links reuse `http`; a loopback
+    /// or unspecified listen address is not reachable from other machines.
+    pub public_url: Option<String>,
 }
 
 /// Worktree policy for new sessions. `auto` creates a worktree lazily on the
@@ -3576,6 +3580,19 @@ impl Config {
             if token_missing {
                 return Err(ConfigError::Invalid(format!(
                     "server.http is {http:?} but server.token is empty; HTTP requires a token"
+                )));
+            }
+        }
+        if let Some(public_url) = self
+            .server
+            .public_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            if !(public_url.starts_with("http://") || public_url.starts_with("https://")) {
+                return Err(ConfigError::Invalid(format!(
+                    "server.public_url must start with http:// or https:// (got {public_url:?})"
                 )));
             }
         }

@@ -385,7 +385,12 @@ as soon as either address is set.
 tcp = "127.0.0.1:7420"
 http = "127.0.0.1:7421"
 token = "$EIX_TCP_TOKEN"
+public_url = "https://eix.example.com"
 ```
+
+`public_url` is optional and only used by `/share`: it is the base URL guests should open, for
+example a TLS reverse proxy in front of the HTTP listener. Without it, links reuse `http` and warn
+when the address is loopback or a wildcard bind. `/share` requires `http` to be set.
 
 Endpoints, pairing, and the SDK are documented in [HTTP API and SDK](./http-api.md). Keep the
 listeners on loopback and reach them through an SSH tunnel.

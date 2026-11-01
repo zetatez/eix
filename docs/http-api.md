@@ -11,10 +11,12 @@ third-party scripts) all speak the same JSON-RPC methods, defined in
 tcp = "127.0.0.1:7420"   # newline-delimited JSON-RPC
 http = "127.0.0.1:7421"   # JSON-RPC + SSE
 token = "<shared-secret>"
+public_url = "https://eix.example.com"  # optional: base URL for /share links
 ```
 
 Whenever `tcp` or `http` is non-empty, `token` is required. An empty string disables the
-corresponding listener.
+corresponding listener. `/share` needs `http`; `public_url` is the hostname guests should use
+(for example a TLS reverse proxy or an SSH-tunnel address).
 
 Connecting a client:
 
@@ -35,6 +37,12 @@ The equivalent environment variables are `EIX_TCP` and `EIX_TCP_TOKEN`.
 | `GET` | `/events` | yes | SSE event stream |
 | `POST` | `/rpc` | yes | Every JSON-RPC call |
 | `POST` | `/asr/<utterance>/pcm` | yes | Speech chunk upload, see [Voice input](./voice.md) |
+| `GET` | `/share/<share>` | no | Share login and chat page |
+| `POST` | `/share/<share>/login` | no (password) | Exchange the share password for a cookie |
+| `GET` | `/share/<share>/api/session` | share cookie | Session name, status and mode |
+| `GET` | `/share/<share>/api/messages` | share cookie | Projected user/assistant history and image URLs |
+| `POST` | `/share/<share>/api/prompt` | share cookie | Submit a guest prompt |
+| `GET` | `/share/<share>/api/image/<blob>` | share cookie | Image attached to a shared message |
 
 Two headers authenticate a request: `Authorization: Bearer <token>` or `X-Eix-Token`.
 
@@ -69,7 +77,38 @@ Filter semantics: events for sessions in the list arrive, and so do global notif
 are separated by a blank line and a single frame may be split across TCP segments, so parse on
 frame boundaries, never on chunk boundaries.
 
-## 5. Rust SDK
+## 5. Share links
+
+`/share` in the TUI (or the local-only `share.create` RPC) mints a browser link for one session:
+
+```json
+{
+  "id": "sh_…",
+  "session_id": "s-…",
+  "url": "https://eix.example.com/share/sh_…",
+  "password": "abcd-efgh-jkmn-pqrs",
+  "created_at": 1760000000000,
+  "warning": null
+}
+```
+
+The password is shown once and is stored only as a salted SHA-256 hash. Creating a new share for
+the same session revokes the previous one. `share.stop` accepts either `share_id` or `session_id`;
+`share.list` reports active and revoked links without the password. All three RPC methods are
+local-only: a paired client cannot mint, enumerate or revoke shares.
+
+Guests open the URL, enter the password, and receive an `HttpOnly; SameSite=Lax` cookie scoped to
+`/share/<share>`. Login failures are rate-limited. The page renders only `user_message` and
+`assistant_message` text and attached images; tool calls, tool output, reasoning and system context
+are never sent. Images reference an authenticated blob endpoint, so local paths and raw bytes stay
+inside the daemon (legacy inline images are sent as data URIs). Prompts go through the session's
+normal queue, so its mode and permission rules still apply. A full-mode session refuses guest
+prompts because a browser guest is not the local owner.
+
+Revoking a share invalidates existing cookies immediately. Restarting the daemon clears browser
+login sessions (guests log in again) while the share password stays valid until revoked.
+
+## 6. Rust SDK
 
 `crates/eix-sdk` is a thin wrapper over this HTTP surface. After `Client::new(base, token)`:
 
@@ -96,7 +135,7 @@ and `Rpc { code, message }` (protocol-level failure). An incomplete frame yields
 
 For the TypeScript client, see `clients/ts/README.md`.
 
-## 6. Security
+## 7. Security
 
 - `token` is the only credential and grants full control of the daemon: it can approve writes and
   read every session. Do not ship it in frontend code or shared scripts.
@@ -104,3 +143,7 @@ For the TypeScript client, see `clients/ts/README.md`.
   tunnel or a reverse proxy; never expose it directly to the internet.
 - After `/pair` issues a token, older tokens stay valid. Rotate by changing the config and
   restarting the daemon.
+- A share link is a second, narrower credential: it only reaches one session and only the
+  projected conversation. Treat the URL and password as sensitive, use HTTPS (`public_url` starting
+  with `https://` marks the cookie `Secure`), and revoke with `/share stop` when the conversation is
+  over.

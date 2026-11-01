@@ -317,6 +317,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
         ),
         builtin("doctor", "", "show daemon and config diagnostics"),
         builtin(
+            "share",
+            "[stop]",
+            "create a web link where guests can read and continue this session",
+        ),
+        builtin(
             "goal",
             "[text|done|reopen|clear]",
             "set a goal that persists across turns",
@@ -3130,9 +3135,8 @@ fn command_category(name: &str) -> CommandCategory {
         "processes" | "approvals" | "agents" | "mcp" | "plugins" | "skills" | "subagents"
         | "todos" | "voice" => CommandCategory::Tools,
         "code-review" | "security-review" | "simplify" | "verify" => CommandCategory::Review,
-        "effort" | "colorscheme" | "doctor" | "math" | "model" | "model-plan" | "reload" => {
-            CommandCategory::Settings
-        }
+        "effort" | "colorscheme" | "doctor" | "math" | "model" | "model-plan" | "reload"
+        | "share" => CommandCategory::Settings,
         _ => CommandCategory::Custom,
     }
 }
@@ -3760,6 +3764,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/doctor",
                 description: "show daemon, config, sandbox and snapshot diagnostics",
+            },
+            HelpEntry {
+                key: "/share [stop]",
+                description: "create a password-protected web link for guests, or revoke it",
             },
             HelpEntry {
                 key: "/reload",

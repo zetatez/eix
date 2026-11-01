@@ -9180,6 +9180,288 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
 }
 
 #[tokio::test]
+async fn share_links_require_the_generated_password_and_can_be_revoked() -> anyhow::Result<()> {
+    let dir = temp_dir("share");
+    std::fs::create_dir_all(&dir)?;
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.local_addr()?.port()
+    };
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let provider = TcpListener::bind("127.0.0.1:0").await?;
+    let provider_addr = provider.local_addr()?;
+    let mock = tokio::spawn(mock_provider(provider, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{provider_addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.server.http = Some(format!("127.0.0.1:{port}"));
+    config.server.token = Some("http-secret".to_string());
+    config.server.public_url = Some("https://eix.example.test".to_string());
+    config.load_cwd = dir.clone();
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut local = connect(&socket).await?;
+
+    let base = format!("http://127.0.0.1:{port}");
+    let http = reqwest::Client::new();
+    for _ in 0..100 {
+        if http
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .is_ok_and(|response| response.status().is_success())
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let session: SessionResult = local
+        .request(
+            "session.create",
+            json!({"name": "shared", "cwd": dir, "model": "mock-model"}),
+        )
+        .await?;
+    let session_id = session.session.id.clone();
+
+    // Attach one image before sharing so the guest view can prove it keeps
+    // attachments without exposing the local path or raw event payload.
+    std::fs::write(dir.join("pixel.png"), b"\x89PNG\r\n\x1a\nnot-a-real-png")?;
+    let submitted: SubmitResult = local
+        .request(
+            "prompt.submit",
+            json!({
+                "session_id": session_id,
+                "text": "what is this?",
+                "images": ["pixel.png"],
+            }),
+        )
+        .await?;
+    loop {
+        let notification = local.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break;
+        }
+    }
+
+    let share: Value = local
+        .request("share.create", json!({"session_id": session_id}))
+        .await?;
+    let share_id = share["id"].as_str().expect("share id").to_string();
+    let password = share["password"].as_str().expect("password").to_string();
+    assert_eq!(
+        share["url"],
+        format!("https://eix.example.test/share/{share_id}")
+    );
+    assert_eq!(password.len(), 19);
+    assert_eq!(password.matches('-').count(), 3);
+    assert!(password
+        .chars()
+        .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-'));
+
+    let listed: Value = local.request("share.list", json!({})).await?;
+    assert_eq!(listed["shares"][0]["id"], share_id);
+    assert_eq!(listed["shares"][0]["active"], true);
+
+    // The page is public, but its APIs are not.
+    let page = http.get(format!("{base}/share/{share_id}")).send().await?;
+    assert_eq!(page.status(), 200);
+    assert!(page
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.starts_with("text/html")));
+    let html = page.text().await?;
+    assert!(html.contains("eix share"));
+    assert!(!html.contains("__SHARE_ID_JSON__"));
+
+    let unauthorized = http
+        .get(format!("{base}/share/{share_id}/api/messages"))
+        .send()
+        .await?;
+    assert_eq!(unauthorized.status(), 401);
+
+    let wrong = http
+        .post(format!("{base}/share/{share_id}/login"))
+        .json(&json!({"password": "wrong-password"}))
+        .send()
+        .await?;
+    assert_eq!(wrong.status(), 401);
+
+    let login = http
+        .post(format!("{base}/share/{share_id}/login"))
+        .json(&json!({"password": password}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), 200);
+    let set_cookie = login
+        .headers()
+        .get("set-cookie")
+        .and_then(|value| value.to_str().ok())
+        .expect("share cookie")
+        .to_string();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert!(set_cookie.contains("SameSite=Lax"));
+    assert!(
+        set_cookie.contains("; Secure"),
+        "a https public_url must mark the cookie secure"
+    );
+    let cookie = set_cookie
+        .split(';')
+        .next()
+        .expect("name=value")
+        .to_string();
+
+    let summary: Value = http
+        .get(format!("{base}/share/{share_id}/api/session"))
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(summary["name"], "shared");
+    assert_eq!(summary["mode"], "build");
+
+    let history: Value = http
+        .get(format!("{base}/share/{share_id}/api/messages"))
+        .header("cookie", &cookie)
+        .send()
+        .await?
+        .json()
+        .await?;
+    let messages = history["messages"].as_array().expect("message list");
+    let image_message = messages
+        .iter()
+        .find(|message| message["role"] == "user" && message["text"] == "what is this?")
+        .expect("projected image prompt");
+    let image_url = image_message["images"][0]["url"]
+        .as_str()
+        .expect("image url")
+        .to_string();
+    assert!(
+        image_url.starts_with(&format!("/share/{share_id}/api/image/")),
+        "{image_url}"
+    );
+    assert!(
+        !image_url.contains("pixel.png"),
+        "the local path must not reach the guest"
+    );
+
+    // The blob endpoint needs the share cookie and sniffs the content type.
+    assert_eq!(
+        http.get(format!("{base}{image_url}"))
+            .send()
+            .await?
+            .status(),
+        401
+    );
+    let image = http
+        .get(format!("{base}{image_url}"))
+        .header("cookie", &cookie)
+        .send()
+        .await?;
+    assert_eq!(image.status(), 200);
+    assert_eq!(image.headers()["content-type"], "image/png");
+    assert_eq!(
+        image.bytes().await?.as_ref(),
+        b"\x89PNG\r\n\x1a\nnot-a-real-png"
+    );
+
+    // A guest prompt goes through the normal turn path and appears as a
+    // projected user/assistant pair, never as raw events or tool calls.
+    let submitted = http
+        .post(format!("{base}/share/{share_id}/api/prompt"))
+        .header("cookie", &cookie)
+        .json(&json!({"text": "hello from the web"}))
+        .send()
+        .await?;
+    assert_eq!(submitted.status(), 200);
+    let submitted: Value = submitted.json().await?;
+    assert_eq!(submitted["ok"], true);
+
+    let mut messages = Vec::new();
+    for _ in 0..100 {
+        let page: Value = http
+            .get(format!("{base}/share/{share_id}/api/messages"))
+            .header("cookie", &cookie)
+            .send()
+            .await?
+            .json()
+            .await?;
+        messages = page["messages"].as_array().cloned().unwrap_or_default();
+        if messages
+            .iter()
+            .any(|message| message["role"] == "assistant")
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        messages
+            .iter()
+            .any(|message| message["role"] == "user" && message["text"] == "hello from the web"),
+        "missing guest prompt: {messages:?}"
+    );
+    assert!(
+        messages.iter().any(|message| message["role"] == "assistant"
+            && message["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("Hello from mock"))),
+        "missing assistant reply: {messages:?}"
+    );
+
+    // A paired/remote client cannot mint, list or revoke shares.
+    let denied: Value = http
+        .post(format!("{base}/rpc"))
+        .bearer_auth("http-secret")
+        .json(&json!({
+            "id": 70,
+            "method": "share.create",
+            "params": {"session_id": session_id},
+        }))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(denied["error"]["code"], "forbidden");
+
+    let stopped: Value = local
+        .request("share.stop", json!({"session_id": session_id}))
+        .await?;
+    assert_eq!(stopped["revoked"], 1);
+    assert_eq!(
+        http.get(format!("{base}/share/{share_id}/api/messages"))
+            .header("cookie", &cookie)
+            .send()
+            .await?
+            .status(),
+        401,
+        "revocation must invalidate existing cookies"
+    );
+    let login = http
+        .post(format!("{base}/share/{share_id}/login"))
+        .json(&json!({"password": password}))
+        .send()
+        .await?;
+    assert_eq!(login.status(), 401, "the password must stop working too");
+
+    let listed: Value = local.request("share.list", json!({})).await?;
+    assert_eq!(listed["shares"][0]["active"], false);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn user_shell_commands_are_recorded_and_read_only_sessions_only_allow_safe_commands(
 ) -> anyhow::Result<()> {
     let dir = temp_dir("shell-run");

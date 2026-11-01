@@ -117,7 +117,7 @@ eix [--session ID]
 | `Space a` / `Space b` | Approval inbox / background processes |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabbed / Fibonacci layout |
 | `Space l` / `Space x` | Cycle layout (including fibonacci-diagonal / grid / stack-hori / stack-vert) / abort the current turn |
-| `Space e` | Open and focus the git panel; while focused the panes preview the entry under the cursor and `Esc`/`i` returns to the session. Three bands are always on screen, each showing one of its panels; `1` files / `2` branches / `3` commits focus a band and restore the panel it last showed, `]`/`[` cycle inside the focused band. Top: files (branch, ahead/behind and linked worktree in the title; staged / unstaged / untracked nested into directories; `j/k` move, `Ctrl-f`/`Ctrl-b` page, `s` stage, `u` unstage, `d` discard after confirming, `c` commit the index, `Tab` folds a directory, `z` folds a stage, `/` filters, `p` puts the path in the prompt), worktrees and submodules. Middle: branches (`Enter` checks out, `n` creates, `d` deletes), remote branches and tags (`d` deletes a tag). Bottom: commits (`c` copies the commit, `v` cherry-picks it onto the checked-out branch, `V` aborts a conflicted pick), reflog and stash (`a` apply, `x` pop, `d` drop). `Enter`/`o` opens the full text, `F` fetches, `L` pulls, `P` pushes, `r` rescans. |
+| `Space e` | Open and focus the git panel; while focused the panes preview the entry under the cursor and `Esc`/`i` returns to the session. Three bands are always on screen, each showing one of its panels; `1` files / `2` branches / `3` commits focus a band and restore the panel it last showed, `h`/`l` step to the band above/below and wrap around, `]`/`[` cycle inside the focused band. Top: files (branch, ahead/behind and linked worktree in the title; staged / unstaged / untracked nested into directories; `j/k` move, `Ctrl-f`/`Ctrl-b` page, `s` stage, `u` unstage, `d` discard after confirming, `c` commit the index, `Tab` folds a directory, `z` folds a stage, `/` filters, `p` puts the path in the prompt), worktrees and submodules. Middle: branches (`Enter` checks out, `n` creates, `d` deletes), remote branches and tags (`d` deletes a tag). Bottom: commits (`c` copies the commit, `v` cherry-picks it onto the checked-out branch, `V` aborts a conflicted pick), reflog and stash (`a` apply, `x` pop, `d` drop). `Enter`/`o` opens the full text, `F` fetches, `L` pulls, `P` pushes, `r` rescans. |
 | `Tab` / `Shift-Tab` | Switch execution mode |
 | `Ctrl-1…9` | Focus the Nth session (requires the kitty keyboard protocol) |
 | `Enter` / `Esc Esc Esc` | Send or queue the prompt / abort and return to the transcript |
@@ -141,7 +141,13 @@ as `new_session = "leader n"`.
 | `/ready`  `/integrate` | Queue for integration / show integration status |
 | `/new-worktree` | Move the current session into a new worktree |
 | `/doctor`  `/voice` | Self-check / voice input |
+| `/share`  `/share stop` | Create a password-protected web link for this session / revoke it |
 | `/code-review`  `/security-review`  `/simplify`  `/verify` | Built-in prompt templates |
+
+`/share` needs `[server] http` and prints a URL plus a generated password. Guests see user and
+assistant messages and attached images, and can send prompts; tool calls, reasoning and system
+context stay private.
+Set `[server] public_url` when guests reach the daemon through a hostname or TLS proxy.
 
 The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
 
