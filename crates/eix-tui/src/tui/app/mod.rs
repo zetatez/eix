@@ -3881,7 +3881,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "Space e",
-                description: "toggle the git panel and focus it; the panes then preview the entry under the cursor until Esc/i (panels: 1 files · 2 branches · 3 commits · 4 stash, or ]/[ · files: j/k move, s stage, u unstage, d discard, c commit, Tab folds a directory, z folds a stage, / filters, p puts the path in the prompt · branches: Enter checks out, n new, d delete · stash: a apply, x pop, d drop · F fetch, L pull, P push, r refresh, Enter/o opens the full text)",
+                description: "open the git changes window: the whole frame becomes the panel and the diff preview, with no prompt box; Esc/i/q or Space e again returns to the sessions (three bands are always on screen: top 1 files/worktrees/submodules, middle 2 branches/remote branches/tags, bottom 3 commits/reflog/stash; h/l step to the band above/below and wrap around; ]/[ cycles the band the cursor is in · files: j/k move, s stage, u unstage, d discard, c commit in a dialog, Tab folds a directory, z folds a stage, / filters, p puts the path in the prompt · worktrees: n adds one from a typed path, d removes it · branches: Enter/Space checks out, m merges, n new in a dialog, d delete · remote branches/tags/reflog: Enter previews, tags d deletes · commits: c copies the commit, v cherry-picks it onto the checked-out branch, V aborts a conflicted pick · stash: a apply, x pop, d drop, S stash · F fetch, L pull, P push, r refresh, Enter/o opens the full text)",
             },
         ],
     },

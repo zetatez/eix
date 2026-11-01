@@ -23,6 +23,10 @@ pub(super) const SIDEBAR_WIDTH: u16 = 40;
 const SIDEBAR_MIN_PANE_WIDTH: u16 = 36;
 /// How long a scan result is trusted before the next background refresh.
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
+/// Quiet time after the cursor stops before its preview is built. Without it
+/// every `j`/`k` shelled out to `git diff` between frames, which is what made
+/// scrolling a large working tree stutter.
+const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(120);
 /// Ceiling so a repository with a huge untracked tree cannot flood the panel.
 const MAX_FILES: usize = 2000;
 /// Commits the `Commits` panel keeps in memory.
@@ -41,36 +45,300 @@ pub(super) struct BranchInfo {
     pub behind: u32,
 }
 
-/// Which panel of the sidebar is on screen. Only one is visible at a time, the
-/// way lazygit stacks its left column.
+/// Paint the cursor's row with the selection background.
+fn highlight_line(line: &mut Line<'static>, theme: Theme) {
+    let style = Style::default().bg(composer_selection(theme));
+    for span in &mut line.spans {
+        span.style = span.style.patch(style);
+    }
+}
+
+/// Rows covered by a range select but not under the cursor get a dimmer wash
+/// than the cursor's own row, so the cursor stays findable inside the range.
+fn range_line(line: &mut Line<'static>, theme: Theme) {
+    let style = Style::default().bg(match theme.panel.or(theme.background) {
+        Some(base) => blend_color(base, composer_accent(theme), 0.10),
+        None => COMPOSER_SELECTION,
+    });
+    for span in &mut line.spans {
+        span.style = span.style.patch(style);
+    }
+}
+
+/// One row of a flat panel that carries a single preformatted label.
+fn line_row_line(row: &LineRow, width: usize, theme: Theme) -> Line<'static> {
+    let label = if row.detail.is_empty() {
+        row.text.clone()
+    } else {
+        format!("{}  {}", row.text, row.detail)
+    };
+    Line::from(Span::styled(
+        truncate(&label, width),
+        Style::default().fg(composer_text(theme)),
+    ))
+}
+
+/// A band's tab row: `1 files · 2 worktrees · 3 submodules`, the shown panel
+/// in the accent colour, the focused band bold.
+fn band_header(
+    section: Section,
+    shown: Panel,
+    focused: bool,
+    width: usize,
+    theme: Theme,
+) -> (Line<'static>, Vec<(u16, u16, Panel)>) {
+    let mut spans = Vec::new();
+    let mut tabs = Vec::new();
+    let mut column = 0u16;
+    spans.push(Span::styled(
+        format!("{} ", section.index() + 1),
+        Style::default().fg(if focused {
+            composer_accent(theme)
+        } else {
+            composer_muted(theme)
+        }),
+    ));
+    column += 2;
+    for (index, panel) in section.panels().iter().enumerate() {
+        if index > 0 {
+            spans.push(Span::styled(
+                " · ",
+                Style::default().fg(composer_muted(theme)),
+            ));
+            column += 3;
+        }
+        // Where this label starts and how wide it is, so a click on it can focus
+        // the panel without the caller re-deriving the spacing.
+        let label_width = UnicodeWidthStr::width(panel.label()) as u16;
+        tabs.push((column, label_width, *panel));
+        let style = if *panel == shown {
+            let style = Style::default().fg(composer_accent(theme));
+            if focused {
+                style.add_modifier(Modifier::BOLD)
+            } else {
+                style
+            }
+        } else {
+            Style::default().fg(composer_muted(theme))
+        };
+        spans.push(Span::styled(panel.label(), style));
+        column += label_width;
+    }
+    let used: usize = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    if used < width {
+        spans.push(Span::raw(" ".repeat(width - used)));
+    }
+    (Line::from(spans), tabs)
+}
+
+/// The share of the body each band asks for, in percent: the working tree half,
+/// refs a tenth, history the rest. Fixed, so the cursor never resizes a band.
+const BAND_SHARES: [usize; 3] = [50, 10, 40];
+/// A band needs its tab row plus one entry to say anything.
+const BAND_MIN_HEIGHT: usize = 2;
+
+/// Split the body over the three bands by `BAND_SHARES`. Rows the percentages
+/// leave over go to the largest remainders; on a body too short for every band
+/// to keep `BAND_MIN_HEIGHT` the taller bands lend a row rather than leave one
+/// band a bare header. The result always sums back to `available`.
+fn band_heights(available: usize) -> [usize; 3] {
+    let mut heights = [0; 3];
+    let mut remainder = [0; 3];
+    for (index, share) in BAND_SHARES.iter().enumerate() {
+        heights[index] = available * share / 100;
+        remainder[index] = available * share % 100;
+    }
+    for _ in heights.iter().sum::<usize>()..available {
+        let pick = (0..3).max_by_key(|index| remainder[*index]).unwrap_or(0);
+        heights[pick] += 1;
+        remainder[pick] = 0;
+    }
+    let floor = BAND_MIN_HEIGHT.min(available / 3);
+    while let Some(short) = (0..3).find(|index| heights[*index] < floor) {
+        let Some(donor) = (0..3)
+            .filter(|index| heights[*index] >= BAND_MIN_HEIGHT)
+            .max_by_key(|index| heights[*index])
+        else {
+            break;
+        };
+        heights[donor] -= 1;
+        heights[short] += 1;
+    }
+    heights
+}
+
+/// The three bands the sidebar stacks. Each one keeps its own tabs, and only
+/// the focused band follows the cursor, so the other two stay where they were.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Section {
+    #[default]
+    Top,
+    Middle,
+    Bottom,
+}
+
+impl Section {
+    const ALL: [Section; 3] = [Section::Top, Section::Middle, Section::Bottom];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Top => 0,
+            Self::Middle => 1,
+            Self::Bottom => 2,
+        }
+    }
+
+    /// Panels this band can show, in tab order.
+    fn panels(self) -> &'static [Panel] {
+        match self {
+            Self::Top => &[Panel::Files, Panel::Worktrees, Panel::Submodules],
+            Self::Middle => &[Panel::Branches, Panel::RemoteBranches, Panel::Tags],
+            Self::Bottom => &[Panel::Commits, Panel::Reflog, Panel::Stash],
+        }
+    }
+}
+
+/// One panel of the sidebar. The three bands are always on screen together,
+/// and each band shows one of its panels at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Panel {
     #[default]
     Files,
+    Worktrees,
+    Submodules,
     Branches,
+    RemoteBranches,
+    Tags,
     Commits,
+    Reflog,
     Stash,
 }
 
 impl Panel {
-    const ALL: [Panel; 4] = [Panel::Files, Panel::Branches, Panel::Commits, Panel::Stash];
+    const ALL: [Panel; 9] = [
+        Panel::Files,
+        Panel::Worktrees,
+        Panel::Submodules,
+        Panel::Branches,
+        Panel::RemoteBranches,
+        Panel::Tags,
+        Panel::Commits,
+        Panel::Reflog,
+        Panel::Stash,
+    ];
 
-    fn label(self) -> &'static str {
+    fn index(self) -> usize {
+        Self::ALL
+            .iter()
+            .position(|panel| *panel == self)
+            .unwrap_or(0)
+    }
+
+    fn section(self) -> Section {
         match self {
-            Self::Files => "Files",
-            Self::Branches => "Branches",
-            Self::Commits => "Commits",
-            Self::Stash => "Stash",
+            Self::Files | Self::Worktrees | Self::Submodules => Section::Top,
+            Self::Branches | Self::RemoteBranches | Self::Tags => Section::Middle,
+            Self::Commits | Self::Reflog | Self::Stash => Section::Bottom,
         }
     }
 
+    fn label(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Worktrees => "worktrees",
+            Self::Submodules => "submodules",
+            Self::Branches => "branches",
+            Self::RemoteBranches => "remote branches",
+            Self::Tags => "tags",
+            Self::Commits => "commits",
+            Self::Reflog => "reflog",
+            Self::Stash => "stash",
+        }
+    }
+
+    /// What the keys do in this panel, shown in the status line.
+    fn hint(self) -> &'static str {
+        match self {
+            Self::Files => "s stage · u unstage · d discard · c commit · v range",
+            Self::Worktrees => "n new · d remove",
+            Self::Submodules => "Enter previews the submodule",
+            Self::Branches => "Enter checkout · r rename · m merge · n new · d delete",
+            Self::RemoteBranches => "Enter previews it · F fetches",
+            Self::Tags => "Enter previews the tag · d deletes",
+            Self::Commits => "c copies a commit · v cherry-picks it",
+            Self::Reflog => "c copies a hash · v cherry-picks it",
+            Self::Stash => "a apply · x pop · d drop",
+        }
+    }
+
+    /// Next panel inside the same band: `]`/`[` never leave the band.
     fn next(self, step: isize) -> Self {
-        let index = Self::ALL
-            .iter()
-            .position(|panel| *panel == self)
-            .unwrap_or(0) as isize;
-        let len = Self::ALL.len() as isize;
-        Self::ALL[(index + step).rem_euclid(len) as usize]
+        let panels = self.section().panels();
+        let index = panels.iter().position(|panel| *panel == self).unwrap_or(0) as isize;
+        let len = panels.len() as isize;
+        panels[(index + step).rem_euclid(len) as usize]
+    }
+}
+
+/// Cursor and scroll of one flat panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FlatCursor {
+    selected: usize,
+    scroll: usize,
+}
+
+impl Sidebar {
+    fn cursor(&self, panel: Panel) -> FlatCursor {
+        self.flat[panel.index()]
+    }
+
+    fn cursor_mut(&mut self, panel: Panel) -> &mut FlatCursor {
+        &mut self.flat[panel.index()]
+    }
+
+    /// Rows the panel lists, which is also the bound of its cursor.
+    fn len(&self, panel: Panel) -> usize {
+        match panel {
+            Panel::Files => self.entries.len(),
+            Panel::Worktrees => self.worktree_rows.len(),
+            Panel::Submodules => self.submodule_rows.len(),
+            Panel::Branches => self.branch_rows.len(),
+            Panel::RemoteBranches => self.remote_branch_rows.len(),
+            Panel::Tags => self.tag_rows.len(),
+            Panel::Commits => self.commit_rows.len(),
+            Panel::Reflog => self.reflog_rows.len(),
+            Panel::Stash => self.stash_rows.len(),
+        }
+    }
+
+    /// Keep every cursor inside its own list after a scan.
+    fn clamp_cursors(&mut self) {
+        for panel in Panel::ALL {
+            let len = self.len(panel);
+            let cursor = self.cursor_mut(panel);
+            if len == 0 {
+                cursor.selected = 0;
+                cursor.scroll = 0;
+            } else {
+                cursor.selected = cursor.selected.min(len - 1);
+                // The window is clamped too: a jump to the end shrinks the list
+                // under it, and a stale offset would draw blank rows.
+                cursor.scroll = cursor.scroll.min(len - 1);
+            }
+        }
+    }
+
+    /// The panel a band displays: the focused one for its own band, otherwise
+    /// whatever that band was last switched to.
+    fn shown(&self, section: Section) -> Panel {
+        if self.panel.section() == section {
+            self.panel
+        } else {
+            self.band[section.index()]
+        }
     }
 }
 
@@ -456,6 +724,8 @@ fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32) {
 
 pub(super) struct Sidebar {
     pub enabled: bool,
+    /// True while `Space e` shows the panel over the whole frame.
+    pub fullscreen: bool,
     /// Body edge the panel docks to.
     pub position: SidebarPosition,
     /// Columns the panel takes from the panes.
@@ -464,20 +734,33 @@ pub(super) struct Sidebar {
     /// that are not folded.
     entries: Vec<ChangeRow>,
     changes: Vec<FileChange>,
-    /// Panel on screen: files, branches or commits.
+    /// Panel the cursor acts in. Every band stays on screen; this one is
+    /// highlighted and owns the keys.
     pub panel: Panel,
+    /// Panel displayed in each band, indexed by `Section::index`. A band keeps
+    /// showing the panel it was last switched to while another band has focus.
+    band: [Panel; 3],
     /// Local branches, as the last scan reported them.
     branch_rows: Vec<BranchRow>,
-    branch_selected: usize,
-    branch_scroll: usize,
+    /// Linked worktrees, main worktree first.
+    worktree_rows: Vec<LineRow>,
+    /// Submodules registered in `.gitmodules`.
+    submodule_rows: Vec<LineRow>,
+    /// Remote-tracking branches.
+    remote_branch_rows: Vec<LineRow>,
+    /// Tags, newest first.
+    tag_rows: Vec<LineRow>,
     /// Recent history, newest first.
     commit_rows: Vec<CommitRow>,
-    commit_selected: usize,
-    commit_scroll: usize,
+    /// `git reflog`, newest first.
+    reflog_rows: Vec<LineRow>,
     /// `git stash list`, newest first.
     stash_rows: Vec<StashRow>,
-    stash_selected: usize,
-    stash_scroll: usize,
+    /// Cursor and scroll of every flat panel, indexed by `Panel::index`.
+    flat: [FlatCursor; Panel::ALL.len()],
+    /// Commit yanked with `c` in the Commits panel, waiting for `v` to be
+    /// cherry-picked onto the checked-out branch.
+    cherry_pick: Option<CommitRow>,
     /// Destructive action waiting for `y`/`n`.
     confirm: Option<SidebarConfirm>,
     /// Commit message or branch name being typed at the bottom of the panel.
@@ -494,6 +777,15 @@ pub(super) struct Sidebar {
     query: String,
     /// True while `/` is being typed into.
     filtering: bool,
+    /// lazygit-style range select in `files`: the row `v` started on. The
+    /// selection is that anchor together with the cursor, so moving extends it.
+    /// Stored as a row key rather than an index: a rescan renumbers every row.
+    range_anchor: Option<RowKey>,
+    /// Old name of the branch being renamed in the dialog.
+    rename_base: Option<String>,
+    /// Writes waiting behind the running one: a mixed discard needs both a
+    /// `checkout` for tracked files and a `clean` for untracked ones.
+    queued_ops: Vec<Vec<String>>,
     selected: usize,
     scroll: usize,
     /// cwd the changes belong to, kept to reset the selection when the pane
@@ -508,11 +800,40 @@ pub(super) struct Sidebar {
     worktree: Option<String>,
     /// Drawn body of the sidebar; empty when the sidebar is hidden.
     area: Rect,
-    /// One rect per visible row, for click hit testing.
-    rows: Vec<Rect>,
+    /// One hit box per visible row, for click hit testing.
+    rows: Vec<SidebarHit>,
+    /// One hit box per band tab, so a click on `2 branches` focuses that panel.
+    tabs: Vec<SidebarTab>,
+    /// Drawn rect of each band, indexed by `Section::index`, for paging and
+    /// mouse routing.
+    section_areas: [Rect; 3],
     /// Change shown in the panes while the panel has focus, cached so `git`
     /// runs once per cursor move instead of once per frame.
     preview: Option<SidebarPreview>,
+    /// When the cursor last landed on a row with no preview yet. The preview is
+    /// built from `tick` once this is older than `PREVIEW_DEBOUNCE`, so a burst
+    /// of `j`/`k` costs one `git` run, not one per key.
+    preview_due: Option<Instant>,
+    /// Set when a scan or a write may have changed what the preview shows. The
+    /// old body stays on screen until the rebuild, so a periodic rescan cannot blink
+    /// the panes blank.
+    preview_stale: bool,
+}
+
+/// One clickable row: where it was drawn, the panel that owns it, and the
+/// index the cursor should take.
+#[derive(Clone, Copy)]
+struct SidebarHit {
+    rect: Rect,
+    panel: Panel,
+    index: usize,
+}
+
+/// One clickable band tab: the label `2 branches` drawn in the tab row.
+#[derive(Clone, Copy)]
+struct SidebarTab {
+    rect: Rect,
+    panel: Panel,
 }
 
 /// The pane preview: the row it was built for, the checkout it came from, and
@@ -531,26 +852,32 @@ enum PreviewKey {
     Branch(String),
     Commit(String),
     Stash(String),
+    /// Worktree, submodule, remote branch, tag or reflog: panel plus the ref
+    /// the preview was built for.
+    Generic(Panel, String),
 }
 
 impl Default for Sidebar {
     fn default() -> Self {
         Self {
             enabled: false,
+            fullscreen: false,
             position: SidebarPosition::Left,
             width: SIDEBAR_WIDTH,
             entries: Vec::new(),
             changes: Vec::new(),
             panel: Panel::Files,
+            band: [Panel::Files, Panel::Branches, Panel::Commits],
             branch_rows: Vec::new(),
-            branch_selected: 0,
-            branch_scroll: 0,
+            worktree_rows: Vec::new(),
+            submodule_rows: Vec::new(),
+            remote_branch_rows: Vec::new(),
+            tag_rows: Vec::new(),
             commit_rows: Vec::new(),
-            commit_selected: 0,
-            commit_scroll: 0,
+            reflog_rows: Vec::new(),
             stash_rows: Vec::new(),
-            stash_selected: 0,
-            stash_scroll: 0,
+            flat: [FlatCursor::default(); Panel::ALL.len()],
+            cherry_pick: None,
             confirm: None,
             input: None,
             op: None,
@@ -558,6 +885,9 @@ impl Default for Sidebar {
             folded: HashSet::new(),
             query: String::new(),
             filtering: false,
+            range_anchor: None,
+            rename_base: None,
+            queued_ops: Vec::new(),
             selected: 0,
             scroll: 0,
             cwd: None,
@@ -567,7 +897,11 @@ impl Default for Sidebar {
             worktree: None,
             area: Rect::new(0, 0, 0, 0),
             rows: Vec::new(),
+            tabs: Vec::new(),
+            section_areas: [Rect::new(0, 0, 0, 0); 3],
             preview: None,
+            preview_due: None,
+            preview_stale: false,
         }
     }
 }
@@ -583,14 +917,118 @@ struct ScanResult {
     branch: BranchInfo,
     worktree: Option<String>,
     branches: Vec<BranchRow>,
+    worktrees: Vec<LineRow>,
+    submodules: Vec<LineRow>,
+    remote_branches: Vec<LineRow>,
+    tags: Vec<LineRow>,
     commits: Vec<CommitRow>,
+    reflog: Vec<LineRow>,
     stashes: Vec<StashRow>,
 }
 
+/// One row of the worktree, submodule, remote-branch, tag or reflog panel.
+/// `key` is what git acts on, `text` is what the panel shows.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct LineRow {
+    pub key: String,
+    pub text: String,
+    pub detail: String,
+}
+
+impl Sidebar {
+    /// Rows of a flat panel that does not need a typed row.
+    fn rows_of(&self, panel: Panel) -> &[LineRow] {
+        match panel {
+            Panel::Worktrees => &self.worktree_rows,
+            Panel::Submodules => &self.submodule_rows,
+            Panel::RemoteBranches => &self.remote_branch_rows,
+            Panel::Tags => &self.tag_rows,
+            Panel::Reflog => &self.reflog_rows,
+            _ => &[],
+        }
+    }
+}
+
+/// Row under the cursor of a flat panel.
+fn row_of(sidebar: &Sidebar, panel: Panel) -> Option<&LineRow> {
+    sidebar
+        .rows_of(panel)
+        .get(sidebar.flat[panel.index()].selected)
+}
+
+fn empty_panel_text(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Files => "no uncommitted changes",
+        Panel::Worktrees => "no linked worktrees",
+        Panel::Submodules => "no submodules",
+        Panel::Branches => "no local branches",
+        Panel::RemoteBranches => "no remote branches",
+        Panel::Tags => "no tags",
+        Panel::Commits => "no commits yet",
+        Panel::Reflog => "no reflog entries",
+        Panel::Stash => "nothing stashed",
+    }
+}
+
+/// Preview of a worktree, submodule, remote branch, tag or reflog entry.
+fn row_preview(cwd: &Path, panel: Panel, row: &LineRow) -> (String, String, Option<String>) {
+    let key = row.key.as_str();
+    let (title, args): (String, Vec<String>) = match panel {
+        Panel::Worktrees => (
+            format!("worktree · {key}"),
+            vec!["worktree".into(), "list".into(), "--porcelain".into()],
+        ),
+        Panel::Submodules => (
+            format!("submodule · {key}"),
+            vec!["submodule".into(), "status".into(), "--recursive".into()],
+        ),
+        Panel::RemoteBranches => (
+            format!("remote · {key}"),
+            vec![
+                "log".into(),
+                "-n".into(),
+                COMMIT_LIMIT.to_string(),
+                "--format=%h %s (%an, %ar)".into(),
+                key.into(),
+            ],
+        ),
+        Panel::Tags => (
+            format!("tag · {key}"),
+            vec![
+                "show".into(),
+                "--stat".into(),
+                "--format=%H%n%an%n%ar%n%n%s".into(),
+                key.into(),
+            ],
+        ),
+        Panel::Reflog => (
+            format!("reflog · {}", row.text),
+            vec![
+                "show".into(),
+                "--stat".into(),
+                "--format=%H%n%an%n%ar%n%n%s".into(),
+                key.into(),
+            ],
+        ),
+        _ => (
+            panel.label().into(),
+            vec!["log".into(), "-n".into(), "1".into()],
+        ),
+    };
+    let borrowed: Vec<&str> = args.iter().map(String::as_str).collect();
+    let text = git_capture(cwd, &borrowed).unwrap_or_else(|| row.detail.clone());
+    let hint = matches!(panel, Panel::Tags | Panel::Reflog).then(|| "diff".to_string());
+    (title, text, hint)
+}
+
 /// A destructive action the panel asks about before running it.
+#[derive(Default)]
 struct SidebarConfirm {
     summary: String,
     args: Vec<String>,
+    /// Commands run in order once `args` succeeds. A discard needs two (`git
+    /// checkout` for tracked files, `git clean` for untracked ones).
+    then: Vec<Vec<String>>,
 }
 
 /// What the bottom-of-panel editor is collecting.
@@ -599,6 +1037,8 @@ enum SidebarInputKind {
     Commit,
     Amend,
     NewBranch,
+    RenameBranch,
+    NewWorktree,
     Stash,
 }
 
@@ -641,21 +1081,48 @@ impl App {
         if enabled {
             self.sidebar_scanned_at = None;
         } else {
+            // Closing is deliberate, so prompts left open go with the panel: the
+            // next window starts clean instead of resuming a half-typed name.
+            // A terminal that is merely too narrow keeps them (see
+            // `clear_sidebar_geometry`), so nothing typed is lost by resizing.
+            self.sidebar.input = None;
+            self.sidebar.confirm = None;
+            self.sidebar.query.clear();
+            self.sidebar.range_anchor = None;
+            self.sidebar.rename_base = None;
+            self.sidebar.queued_ops.clear();
             self.clear_sidebar_geometry();
         }
     }
 
     pub(super) fn toggle_sidebar(&mut self) {
-        let enabled = !self.sidebar.enabled;
-        self.set_sidebar_enabled(enabled);
-        if enabled {
-            // Opening the panel is a request to work in it: the next keystroke
-            // should move the cursor, not type into the draft.
-            self.focus_sidebar();
-            self.status = "git changes · j/k move · Enter diff · i back to the prompt".into();
-        } else {
-            self.status = "sidebar closed".into();
+        // From inside the panel `Space e` closes it, whether it was opened as a
+        // window or docked from config; from outside it opens the window.
+        if self.sidebar.enabled && (self.sidebar.fullscreen || self.focus == Focus::Sidebar) {
+            // Closing hands the frame back to the panes; the next `Space e`
+            // opens the window again.
+            self.sidebar.fullscreen = false;
+            self.set_sidebar_enabled(false);
+            self.focus_input();
+            self.status = "git window closed".into();
+            return;
         }
+        self.set_sidebar_enabled(true);
+        // `Space e` is a git window, not a strip: the three bands take the
+        // whole frame and the prompt box stays out of the way.
+        self.sidebar.fullscreen = true;
+        self.focus_sidebar();
+        self.status = "git changes · j/k move · Space e closes · Tab folds · h/l bands".into();
+    }
+
+    /// Leave the full-frame git window (Esc/i/q). A docked panel keeps its
+    /// columns; only the window gives the whole frame back.
+    fn close_git_window(&mut self) {
+        if self.sidebar.fullscreen {
+            self.sidebar.fullscreen = false;
+            self.set_sidebar_enabled(false);
+        }
+        self.focus_input();
     }
 
     /// The sidebar only takes columns it can spare: the panes keep a readable
@@ -663,7 +1130,10 @@ impl App {
     pub(super) fn sidebar_visible(&self, area: Rect) -> bool {
         self.sidebar.enabled
             && area.height >= 3
-            && area.width >= self.sidebar.width + SIDEBAR_MIN_PANE_WIDTH
+            // The full-frame window is asked for explicitly, so it does not have
+            // to leave the panes a readable width.
+            && (self.sidebar.fullscreen
+                || area.width >= self.sidebar.width + SIDEBAR_MIN_PANE_WIDTH)
     }
 
     /// True while the panel owns the keyboard: the panes then show the change
@@ -677,91 +1147,205 @@ impl App {
     /// panel re-rooted to another checkout. Caching matters: building a file's
     /// diff shells out to `git`, which must not happen on every frame.
     pub(super) fn refresh_sidebar_preview(&mut self) {
-        let cwd = self.sidebar.cwd.clone();
+        let (key, cwd) = self.sidebar_preview_key();
         let panel = self.sidebar.panel;
-        if panel != Panel::Files {
-            let key = match panel {
-                Panel::Branches => self
-                    .sidebar
-                    .branch_rows
-                    .get(self.sidebar.branch_selected)
-                    .map(|row| PreviewKey::Branch(row.name.clone())),
-                Panel::Commits => self
-                    .sidebar
-                    .commit_rows
-                    .get(self.sidebar.commit_selected)
-                    .map(|row| PreviewKey::Commit(row.hash.clone())),
-                Panel::Stash => self
-                    .sidebar
-                    .stash_rows
-                    .get(self.sidebar.stash_selected)
-                    .map(|row| PreviewKey::Stash(row.reference.clone())),
-                Panel::Files => None,
-            };
-            if self
+        if !self.sidebar.preview_stale
+            && self
                 .sidebar
                 .preview
                 .as_ref()
                 .is_some_and(|preview| preview.key == key && preview.cwd == cwd)
-            {
-                return;
-            }
-            let view = match (cwd.as_deref(), panel) {
-                (Some(cwd), Panel::Branches) => {
-                    match self.sidebar.branch_rows.get(self.sidebar.branch_selected) {
-                        Some(row) => {
-                            let (title, text, hint) = branch_preview(cwd, row);
-                            TextView::new(title, &text).with_diff(hint)
-                        }
-                        None => TextView::new("branches", "no local branches"),
-                    }
-                }
-                (Some(cwd), Panel::Commits) => {
-                    match self.sidebar.commit_rows.get(self.sidebar.commit_selected) {
-                        Some(row) => {
-                            let (title, text, hint) = commit_preview(cwd, row);
-                            TextView::new(title, &text).with_diff(hint)
-                        }
-                        None => TextView::new("commits", "no commits yet"),
-                    }
-                }
-                (Some(cwd), Panel::Stash) => {
-                    match self.sidebar.stash_rows.get(self.sidebar.stash_selected) {
-                        Some(row) => {
-                            let (title, text, hint) = stash_preview(cwd, row);
-                            TextView::new(title, &text).with_diff(hint)
-                        }
-                        None => TextView::new("stash", "nothing stashed"),
-                    }
-                }
-                _ => TextView::new(panel.label(), "j/k to preview an entry"),
-            };
-            self.sidebar.preview = Some(SidebarPreview { key, cwd, view });
-            return;
-        }
-        let row = self.sidebar.entries.get(self.sidebar.selected).cloned();
-        let key = match &row {
-            Some(row) => row_key(row, &self.sidebar.changes).map(PreviewKey::Files),
-            None => None,
-        };
-        if self
-            .sidebar
-            .preview
-            .as_ref()
-            .is_some_and(|preview| preview.key == key && preview.cwd == cwd)
         {
             return;
         }
-        let view = match change_preview(cwd.as_deref(), row.as_ref(), &self.sidebar.changes) {
-            Some((title, text, path_hint)) => TextView::new(title, &text).with_diff(path_hint),
-            // A stage header owns no diff of its own; say so instead of leaving
-            // the panes blank.
-            None => TextView::new(
-                "git changes",
-                "j/k to a file or a directory to preview its diff",
-            ),
+        let view = match (cwd.as_deref(), panel) {
+            (Some(cwd), Panel::Files) => {
+                let row = self.sidebar.entries.get(self.sidebar.selected).cloned();
+                match change_preview(Some(cwd), row.as_ref(), &self.sidebar.changes) {
+                    Some((title, text, hint)) => TextView::new(title, &text).with_diff(hint),
+                    // A stage header owns no diff of its own; say so instead of
+                    // leaving the panes blank.
+                    None => TextView::new(
+                        "git changes",
+                        "j/k to a file or a directory to preview its diff",
+                    ),
+                }
+            }
+            (Some(cwd), Panel::Branches) => {
+                match self
+                    .sidebar
+                    .branch_rows
+                    .get(self.sidebar.cursor(Panel::Branches).selected)
+                {
+                    Some(row) => {
+                        let (title, text, hint) = branch_preview(cwd, row);
+                        TextView::new(title, &text).with_diff(hint)
+                    }
+                    None => TextView::new("branches", "no local branches"),
+                }
+            }
+            (Some(cwd), Panel::Commits) => {
+                match self
+                    .sidebar
+                    .commit_rows
+                    .get(self.sidebar.cursor(Panel::Commits).selected)
+                {
+                    Some(row) => {
+                        let (title, text, hint) = commit_preview(cwd, row);
+                        TextView::new(title, &text).with_diff(hint)
+                    }
+                    None => TextView::new("commits", "no commits yet"),
+                }
+            }
+            (Some(cwd), Panel::Stash) => {
+                match self
+                    .sidebar
+                    .stash_rows
+                    .get(self.sidebar.cursor(Panel::Stash).selected)
+                {
+                    Some(row) => {
+                        let (title, text, hint) = stash_preview(cwd, row);
+                        TextView::new(title, &text).with_diff(hint)
+                    }
+                    None => TextView::new("stash", "nothing stashed"),
+                }
+            }
+            (Some(cwd), _) => match row_of(&self.sidebar, panel) {
+                Some(row) => {
+                    let (title, text, hint) = row_preview(cwd, panel, row);
+                    TextView::new(title, &text).with_diff(hint)
+                }
+                None => TextView::new(panel.label(), empty_panel_text(panel)),
+            },
+            _ => TextView::new(panel.label(), "j/k to preview an entry"),
         };
         self.sidebar.preview = Some(SidebarPreview { key, cwd, view });
+        self.sidebar.preview_stale = false;
+    }
+
+    /// What the panes are about to preview: the row under the cursor and the
+    /// checkout it was read from. Compared against the cached preview so a
+    /// cursor that did not move costs nothing.
+    fn sidebar_preview_key(&self) -> (Option<PreviewKey>, Option<std::path::PathBuf>) {
+        let cwd = self.sidebar.cwd.clone();
+        let panel = self.sidebar.panel;
+        let key = match panel {
+            Panel::Files => self
+                .sidebar
+                .entries
+                .get(self.sidebar.selected)
+                .and_then(|row| row_key(row, &self.sidebar.changes))
+                .map(PreviewKey::Files),
+            Panel::Branches => self
+                .sidebar
+                .branch_rows
+                .get(self.sidebar.cursor(Panel::Branches).selected)
+                .map(|row| PreviewKey::Branch(row.name.clone())),
+            Panel::Commits => self
+                .sidebar
+                .commit_rows
+                .get(self.sidebar.cursor(Panel::Commits).selected)
+                .map(|row| PreviewKey::Commit(row.hash.clone())),
+            Panel::Stash => self
+                .sidebar
+                .stash_rows
+                .get(self.sidebar.cursor(Panel::Stash).selected)
+                .map(|row| PreviewKey::Stash(row.reference.clone())),
+            _ => {
+                row_of(&self.sidebar, panel).map(|row| PreviewKey::Generic(panel, row.key.clone()))
+            }
+        };
+        (key, cwd)
+    }
+
+    /// Build the preview once the cursor settles. A held `j`/`k` moves the
+    /// cursor faster than `git diff` answers, so each move only starts the
+    /// timer; the diff is built after `PREVIEW_DEBOUNCE` of quiet, and the
+    /// previous diff stays on screen meanwhile instead of flashing empty.
+    pub(super) fn poll_sidebar_preview(&mut self) {
+        let (key, cwd) = self.sidebar_preview_key();
+        if !self.sidebar.preview_stale
+            && self
+                .sidebar
+                .preview
+                .as_ref()
+                .is_some_and(|preview| preview.key == key && preview.cwd == cwd)
+        {
+            self.sidebar.preview_due = None;
+            return;
+        }
+        // Opening the window has nothing to show yet, so the first diff is
+        // built at once; waiting would leave the panes blank for a frame. A
+        // stale diff is rebuilt at once too: it is already the wrong text.
+        if self.sidebar.preview.is_none() || self.sidebar.preview_stale {
+            self.sidebar.preview_due = None;
+            self.refresh_sidebar_preview();
+            return;
+        }
+        let due = *self.sidebar.preview_due.get_or_insert_with(Instant::now);
+        if due.elapsed() < PREVIEW_DEBOUNCE {
+            return;
+        }
+        self.sidebar.preview_due = None;
+        self.refresh_sidebar_preview();
+    }
+
+    /// The branch/worktree/commit prompt, centred over the panel. Rendering it
+    /// as a dialog keeps the three bands still while a name is typed, which an
+    /// inline row at the bottom of the panel could not do.
+    pub(super) fn draw_sidebar_input_popup(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(input) = self.sidebar.input.as_ref() else {
+            return;
+        };
+        let theme = self.theme;
+        let (title, hint) = match input.kind {
+            SidebarInputKind::Commit => ("commit", "Enter commits the index · Esc cancels"),
+            SidebarInputKind::Amend => ("amend", "Enter rewrites the last commit · Esc cancels"),
+            SidebarInputKind::NewBranch => (
+                "new branch",
+                "Enter creates and checks it out · Esc cancels",
+            ),
+            SidebarInputKind::RenameBranch => (
+                "rename branch",
+                "Enter renames it · Ctrl-u clears the line · Esc cancels",
+            ),
+            SidebarInputKind::NewWorktree => {
+                ("new worktree", "Enter adds the worktree · Esc cancels")
+            }
+            SidebarInputKind::Stash => ("stash", "Enter stashes · Esc cancels"),
+        };
+        let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
+        if width < 8 || area.height < 3 {
+            return;
+        }
+        let rect = centered(area, width, 3);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(composer_focus(theme)))
+            .style(Style::default().bg(dialog_background(theme)))
+            .title(Span::styled(
+                format!(" {title} "),
+                Style::default().fg(composer_accent(theme)),
+            ))
+            .title_bottom(Span::styled(
+                format!(" {hint} "),
+                Style::default().fg(composer_muted(theme)),
+            ));
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let text = format!("{}{}", input.input.prompt, input.input.text);
+        frame.render_widget(
+            Paragraph::new(truncate(&text, inner.width as usize))
+                .style(Style::default().fg(composer_text(theme))),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let cursor = UnicodeWidthStr::width(&text[..input.input.cursor_byte()]) as u16;
+        frame.set_cursor_position((inner.x + cursor.min(inner.width.saturating_sub(1)), inner.y));
     }
 
     /// Draw the cursor's change into the pane area, with the same syntax
@@ -835,7 +1419,12 @@ impl App {
         if !self.sidebar_visible(area) {
             return None;
         }
-        let panel = Constraint::Length(self.sidebar.width);
+        let panel = Constraint::Length(if self.sidebar.fullscreen {
+            // Half the frame goes to the bands, the rest to the preview.
+            (area.width / 2).max(self.sidebar.width.min(area.width / 2))
+        } else {
+            self.sidebar.width
+        });
         let panes = Constraint::Min(20);
         let chunks = match self.sidebar.position {
             SidebarPosition::Left => Layout::horizontal([panel, panes]).split(area),
@@ -851,6 +1440,7 @@ impl App {
         self.sidebar.area = Rect::new(0, 0, 0, 0);
         self.sidebar.rows.clear();
         self.sidebar.filtering = false;
+        self.sidebar.preview_due = None;
         // A hidden panel cannot own the keyboard; hand focus back to the prompt
         // so keys keep going somewhere the user can see.
         if self.focus == Focus::Sidebar {
@@ -885,14 +1475,52 @@ impl App {
             } else {
                 format!("{}: {}", result.summary, result.detail.trim())
             };
+            // A mixed discard queues its `clean` behind its `checkout`; the
+            // second half only runs once the first one succeeded.
+            if result.ok && !self.sidebar.queued_ops.is_empty() {
+                let next = self.sidebar.queued_ops.remove(0);
+                if let Some(cwd) = self.sidebar.cwd.clone() {
+                    self.run_sidebar_op(cwd, next);
+                }
+            } else {
+                self.sidebar.queued_ops.clear();
+            }
             self.sidebar_scanned_at = None;
-            self.sidebar.preview = None;
+            // A write can change a file's contents without moving its row
+            // (discarding a change, for one), so the cached diff is never
+            // trusted once git has written anything.
+            self.sidebar.preview_stale = true;
         }
         let result = self
             .sidebar_scan
             .as_ref()
             .and_then(|scan| scan.rx.try_recv().ok());
         if let Some(result) = result {
+            // Staging a change moves its row to another section, so the old
+            // index points at a different file afterwards. Remember the path
+            // and put the cursor back on it once the tree is rebuilt.
+            let re_rooted = self.sidebar.cwd.as_ref() != Some(&result.cwd);
+            let anchor = if re_rooted {
+                None
+            } else {
+                self.files_row_path(self.sidebar.selected)
+            };
+            // A content-only edit keeps every path, so the cached diff is still
+            // the right one: rebuilding it on each 2 s scan would fork `git`
+            // forever while the user reads.
+            let tree_changed = self.sidebar.changes.len() != result.changes.len()
+                || self
+                    .sidebar
+                    .changes
+                    .iter()
+                    .zip(&result.changes)
+                    .any(|(old, new)| {
+                        old.path != new.path
+                            || old.stage != new.stage
+                            || old.code != new.code
+                            || old.added != new.added
+                            || old.removed != new.removed
+                    });
             self.sidebar_scan = None;
             self.sidebar_scanned_at = Some(Instant::now());
             self.sidebar.loading = false;
@@ -900,30 +1528,32 @@ impl App {
                 self.sidebar.cwd = Some(result.cwd);
                 self.sidebar.selected = 0;
                 self.sidebar.scroll = 0;
+                self.sidebar.flat = [FlatCursor::default(); Panel::ALL.len()];
+                // A filter typed for the old checkout would hide everything in
+                // the new one, which reads as an empty repository.
+                self.sidebar.query.clear();
+                self.sidebar.filtering = false;
             }
             self.sidebar.changes = result.changes;
             self.sidebar.truncated = result.truncated;
             self.sidebar.branch = result.branch;
             self.sidebar.worktree = result.worktree;
             self.sidebar.branch_rows = result.branches;
+            self.sidebar.worktree_rows = result.worktrees;
+            self.sidebar.submodule_rows = result.submodules;
+            self.sidebar.remote_branch_rows = result.remote_branches;
+            self.sidebar.tag_rows = result.tags;
             self.sidebar.commit_rows = result.commits;
+            self.sidebar.reflog_rows = result.reflog;
             self.sidebar.stash_rows = result.stashes;
-            self.sidebar.branch_selected = self
-                .sidebar
-                .branch_selected
-                .min(self.sidebar.branch_rows.len().saturating_sub(1));
-            self.sidebar.commit_selected = self
-                .sidebar
-                .commit_selected
-                .min(self.sidebar.commit_rows.len().saturating_sub(1));
-            self.sidebar.stash_selected = self
-                .sidebar
-                .stash_selected
-                .min(self.sidebar.stash_rows.len().saturating_sub(1));
             self.rebuild_sidebar_rows();
-            // The tree moved under the preview: drop the cached diff so the
-            // panes show the file's current contents.
-            self.sidebar.preview = None;
+            self.sidebar.clamp_cursors();
+            if let Some(path) = anchor {
+                self.select_sidebar_path(&path);
+            }
+            // Sticky: a write reports stale before its forced rescan lands, and
+            // that rescan must not clear it just because the rows look the same.
+            self.sidebar.preview_stale |= tree_changed;
         }
         if !self.sidebar.enabled || self.sidebar_scan.is_some() {
             return;
@@ -935,6 +1565,11 @@ impl App {
             .is_some_and(|cwd| self.sidebar.cwd.as_ref() != Some(&cwd))
         {
             self.sidebar_scanned_at = None;
+        }
+        // Building a preview shells out to git, so it waits for the cursor to
+        // settle instead of running between every keystroke.
+        if self.sidebar_preview_active() && !self.sidebar.loading {
+            self.poll_sidebar_preview();
         }
         let stale = self
             .sidebar_scanned_at
@@ -965,7 +1600,12 @@ impl App {
                     branch: scan.branch,
                     worktree: scan.worktree,
                     branches: scan.branches,
+                    worktrees: scan.worktrees,
+                    submodules: scan.submodules,
+                    remote_branches: scan.remote_branches,
+                    tags: scan.tags,
                     commits: scan.commits,
+                    reflog: scan.reflog,
                     stashes: scan.stashes,
                 });
             })
@@ -1074,6 +1714,46 @@ impl App {
         }
     }
 
+    /// The path the files cursor is on, as a rebuild can still find it. A stage
+    /// header has no path of its own, so it anchors nothing.
+    fn files_row_path(&self, index: usize) -> Option<String> {
+        match row_key(self.sidebar.entries.get(index)?, &self.sidebar.changes)? {
+            RowKey::Dir(_, path) | RowKey::File(_, path) => Some(path),
+            RowKey::Header(_) => None,
+        }
+    }
+
+    /// Put the files cursor back on `path` after a rescan. Staging moves a file
+    /// from one stage to another, which renumbers every row: the path, not the
+    /// index, is what the user was looking at. A file that disappeared (staged
+    /// and committed, discarded) falls back to the nearest directory holding it.
+    fn select_sidebar_path(&mut self, path: &str) {
+        let mut file = None;
+        let mut dir = None;
+        for (index, row) in self.sidebar.entries.iter().enumerate() {
+            match row_key(row, &self.sidebar.changes) {
+                Some(RowKey::File(_, candidate)) if candidate == path => {
+                    file = Some(index);
+                    break;
+                }
+                Some(RowKey::Dir(_, candidate))
+                    if path
+                        .strip_prefix(candidate.as_str())
+                        .is_some_and(|rest| rest.starts_with('/')) =>
+                {
+                    // Deeper directories come later in the walk, so the last
+                    // match is the closest one to the file that vanished.
+                    dir = Some(index);
+                }
+                _ => {}
+            }
+        }
+        if let Some(index) = file.or(dir) {
+            self.sidebar.selected = index;
+            self.snap_sidebar_selection();
+        }
+    }
+
     fn focus_sidebar(&mut self) {
         self.focus = Focus::Sidebar;
         self.pending_leader = false;
@@ -1104,6 +1784,9 @@ impl App {
             }
         }
         self.sidebar.selected = index.max(0) as usize;
+        // Restart the preview timer: the row under the cursor changed, and the
+        // old deadline must not fire a diff for a row the user already left.
+        self.sidebar.preview_due = None;
     }
 
     /// Fold or unfold whatever the cursor is in: a directory folds itself, a
@@ -1163,16 +1846,38 @@ impl App {
                     None => return,
                 }
             }
-            Panel::Branches => match self.sidebar.branch_rows.get(self.sidebar.branch_selected) {
-                Some(row) => branch_preview(&cwd, row),
-                None => return,
-            },
-            Panel::Commits => match self.sidebar.commit_rows.get(self.sidebar.commit_selected) {
-                Some(row) => commit_preview(&cwd, row),
-                None => return,
-            },
-            Panel::Stash => match self.sidebar.stash_rows.get(self.sidebar.stash_selected) {
-                Some(row) => stash_preview(&cwd, row),
+            Panel::Branches => {
+                match self
+                    .sidebar
+                    .branch_rows
+                    .get(self.sidebar.cursor(Panel::Branches).selected)
+                {
+                    Some(row) => branch_preview(&cwd, row),
+                    None => return,
+                }
+            }
+            Panel::Commits => {
+                match self
+                    .sidebar
+                    .commit_rows
+                    .get(self.sidebar.cursor(Panel::Commits).selected)
+                {
+                    Some(row) => commit_preview(&cwd, row),
+                    None => return,
+                }
+            }
+            Panel::Stash => {
+                match self
+                    .sidebar
+                    .stash_rows
+                    .get(self.sidebar.cursor(Panel::Stash).selected)
+                {
+                    Some(row) => stash_preview(&cwd, row),
+                    None => return,
+                }
+            }
+            _ => match row_of(&self.sidebar, self.sidebar.panel) {
+                Some(row) => row_preview(&cwd, self.sidebar.panel, row),
                 None => return,
             },
         };
@@ -1191,61 +1896,166 @@ impl App {
         }
     }
 
-    /// Cursor movement, paging and jumps, routed to the visible panel.
-    fn move_panel(&mut self, delta: isize) {
-        match self.sidebar.panel {
-            Panel::Files => self.move_sidebar(delta),
-            Panel::Branches => {
-                let len = self.sidebar.branch_rows.len();
-                self.sidebar.branch_selected = step_index(self.sidebar.branch_selected, delta, len);
-                self.sidebar.preview = None;
+    /// Rows a `v` range covers, cursor included. `None` when no range is
+    /// active; a one-row range is the plain cursor and behaves like it.
+    fn range_bounds(&self) -> Option<(usize, usize)> {
+        let anchor_key = self.sidebar.range_anchor.as_ref()?;
+        // Resolve the anchor through its row key: a rescan can move the rows
+        // under the range (staging rewrites the list) without the user's
+        // selection following the wrong file.
+        let anchor = self
+            .sidebar
+            .entries
+            .iter()
+            .position(|row| row_key(row, &self.sidebar.changes).as_ref() == Some(anchor_key))?;
+        let last = self.sidebar.entries.len().saturating_sub(1);
+        let anchor = anchor.min(last);
+        let cursor = self.sidebar.selected.min(last);
+        Some((anchor.min(cursor), anchor.max(cursor)))
+    }
+
+    /// `v`: start a range on the cursor, or drop the one already open.
+    fn toggle_range_select(&mut self) {
+        if self.sidebar.range_anchor.take().is_some() {
+            self.status = "range off".into();
+            return;
+        }
+        if self.sidebar.entries.is_empty() {
+            return;
+        }
+        let anchor = row_key(
+            &self.sidebar.entries[self.sidebar.selected.min(self.sidebar.entries.len() - 1)],
+            &self.sidebar.changes,
+        );
+        let Some(anchor) = anchor.filter(|key| !matches!(key, RowKey::Header(_))) else {
+            self.status = "start the range on a file or a directory".into();
+            return;
+        };
+        self.sidebar.range_anchor = Some(anchor);
+        self.status = "range on · j/k extends · s stage · u unstage · d discard · Esc off".into();
+    }
+
+    fn clear_range_select(&mut self) {
+        self.sidebar.range_anchor = None;
+    }
+
+    /// Paths the cursor acts on: the single row, or every file and directory
+    /// the range covers. A directory row stands for everything below it, which
+    /// is exactly what `git add`/`checkout` accept.
+    fn target_paths(&self) -> Vec<(String, Stage)> {
+        let Some((first, last)) = self.range_bounds() else {
+            return self.selected_path().into_iter().collect();
+        };
+        let mut paths = Vec::new();
+        for row in self.sidebar.entries.iter().take(last + 1).skip(first) {
+            match row {
+                ChangeRow::File { index, .. } => {
+                    if let Some(change) = self.sidebar.changes.get(*index) {
+                        paths.push((change.path.clone(), change.stage));
+                    }
+                }
+                ChangeRow::Dir { stage, path, .. } => paths.push((path.clone(), *stage)),
+                ChangeRow::Header { .. } => {}
             }
-            Panel::Commits => {
-                let len = self.sidebar.commit_rows.len();
-                self.sidebar.commit_selected = step_index(self.sidebar.commit_selected, delta, len);
-                self.sidebar.preview = None;
-            }
-            Panel::Stash => {
-                let len = self.sidebar.stash_rows.len();
-                self.sidebar.stash_selected = step_index(self.sidebar.stash_selected, delta, len);
-                self.sidebar.preview = None;
-            }
+        }
+        paths
+    }
+
+    fn range_label(count: usize) -> String {
+        if count == 1 {
+            "1 change".into()
+        } else {
+            format!("{count} changes")
         }
     }
 
-    fn jump_panel(&mut self, last: bool) {
-        match self.sidebar.panel {
-            Panel::Files => {
-                self.sidebar.selected = if last {
-                    self.sidebar.entries.len().saturating_sub(1)
-                } else {
-                    0
-                };
-                self.snap_sidebar_selection();
-            }
-            Panel::Branches => {
-                self.sidebar.branch_selected = if last {
-                    self.sidebar.branch_rows.len().saturating_sub(1)
-                } else {
-                    0
-                };
-            }
-            Panel::Commits => {
-                self.sidebar.commit_selected = if last {
-                    self.sidebar.commit_rows.len().saturating_sub(1)
-                } else {
-                    0
-                };
-            }
-            Panel::Stash => {
-                self.sidebar.stash_selected = if last {
-                    self.sidebar.stash_rows.len().saturating_sub(1)
-                } else {
-                    0
-                };
-            }
+    /// True when a range is open and covers row `index`.
+    fn in_range(&self, index: usize) -> bool {
+        self.range_bounds()
+            .is_some_and(|(first, last)| index >= first && index <= last)
+    }
+
+    /// `c` on a ref: put its name on the clipboard.
+    fn copy_selected_name(&mut self) {
+        let name = match self.sidebar.panel {
+            Panel::Branches => self
+                .sidebar
+                .branch_rows
+                .get(self.sidebar.cursor(Panel::Branches).selected)
+                .map(|row| row.name.clone()),
+            panel => row_of(&self.sidebar, panel).map(|row| row.key.clone()),
+        };
+        let Some(name) = name else {
+            return;
+        };
+        crate::tui::copy_to_clipboard(&name);
+        self.status = format!("copied {name}");
+    }
+
+    /// `?`: the keys of the focused panel plus the ones shared by all of them.
+    fn open_sidebar_help(&mut self) {
+        let panel = self.sidebar.panel;
+        let mut text = String::new();
+        text.push_str(&format!("{}\n\n", panel.label()));
+        text.push_str(&format!("  {}\n\n", panel.hint()));
+        text.push_str("move\n");
+        text.push_str("  j k        down / up\n");
+        text.push_str("  Ctrl-e/y   half a page down / up\n");
+        text.push_str("  Ctrl-f/b   a page down / up\n");
+        text.push_str("  g G        first / last row\n");
+        text.push_str("  h l        band above / below\n");
+        text.push_str("  1 2 3      focus a band\n");
+        text.push_str("  ] [        next / previous panel in the band\n");
+        text.push_str("  Tab z      fold a directory / a stage\n");
+        text.push_str("  /          filter the working tree\n");
+        text.push_str("  r          rescan\n\n");
+        text.push_str("act\n");
+        text.push_str("  Enter o    open the entry; on a branch, check it out\n");
+        text.push_str("  s u d      stage / unstage / discard\n");
+        text.push_str("  a          stage everything\n");
+        text.push_str("  D          discard every unstaged change\n");
+        text.push_str("  v          range select (files) · paste a commit (commits)\n");
+        text.push_str("  c          commit (files) · copy a commit or a ref name\n");
+        text.push_str("  C          amend the last commit\n");
+        text.push_str("  R          rename a branch\n");
+        text.push_str("  m n        merge / create a branch\n");
+        text.push_str("  S          stash everything\n");
+        text.push_str("  F L P      fetch / pull / push\n\n");
+        text.push_str("window\n");
+        text.push_str("  Esc i q    back to the session\n");
+        text.push_str("  Space e    close the window\n");
+        self.open_text_view("git changes · keys", &text);
+    }
+
+    /// Cursor movement, paging and jumps, routed to the visible panel.
+    fn move_panel(&mut self, delta: isize) {
+        let panel = self.sidebar.panel;
+        if panel == Panel::Files {
+            self.move_sidebar(delta);
+            return;
         }
-        self.sidebar.preview = None;
+        let len = self.sidebar.len(panel);
+        let cursor = self.sidebar.cursor_mut(panel);
+        cursor.selected = step_index(cursor.selected, delta, len);
+        // The old diff stays on screen until the cursor settles: blanking it
+        // here would blank the panes on every step of a held `j`.
+        self.sidebar.preview_due = None;
+    }
+
+    fn jump_panel(&mut self, last: bool) {
+        let panel = self.sidebar.panel;
+        if panel == Panel::Files {
+            self.sidebar.selected = if last {
+                self.sidebar.entries.len().saturating_sub(1)
+            } else {
+                0
+            };
+            self.snap_sidebar_selection();
+        } else {
+            let len = self.sidebar.len(panel);
+            self.sidebar.cursor_mut(panel).selected = if last { len.saturating_sub(1) } else { 0 };
+        }
+        self.sidebar.preview_due = None;
     }
 
     fn select_panel(&mut self, panel: Panel) {
@@ -1253,77 +2063,201 @@ impl App {
             return;
         }
         self.sidebar.panel = panel;
-        self.sidebar.preview = None;
+        self.sidebar.range_anchor = None;
+        self.sidebar.band[panel.section().index()] = panel;
+        self.sidebar.preview_due = None;
         self.status = format!(
-            "{} · j/k move · Enter opens{}",
+            "{} · j/k move · Enter opens · {}",
             panel.label(),
-            match panel {
-                Panel::Files => " · s stage · u unstage · d discard",
-                Panel::Branches => " · Enter checks out · n new · d delete",
-                Panel::Commits => " · c commits the index",
-                Panel::Stash => " · a apply · x pop · d drop",
-            }
+            panel.hint()
         );
     }
 
+    /// `1`–`3`: focus a band, showing whichever panel it last had.
+    fn select_section(&mut self, section: Section) {
+        let panel = self.sidebar.band[section.index()];
+        self.sidebar.panel = panel;
+        self.sidebar.range_anchor = None;
+        self.sidebar.preview_due = None;
+        self.status = format!(
+            "{} · j/k move · Enter opens · {}",
+            panel.label(),
+            panel.hint()
+        );
+    }
+
+    /// `h`/`l`: move the focus to the band above/below, wrapping around, and
+    /// restore the panel that band was showing.
+    fn step_section(&mut self, delta: isize) {
+        let len = Section::ALL.len() as isize;
+        let index = self.sidebar.panel.section().index() as isize;
+        let section = Section::ALL[(index + delta).rem_euclid(len) as usize];
+        self.select_section(section);
+    }
+
     fn page_panel(&mut self, direction: isize) {
-        let page = (self.sidebar.area.height.saturating_sub(4) as isize).max(1);
+        let area = self.sidebar.section_areas[self.sidebar.panel.section().index()];
+        let page = (area.height.saturating_sub(2) as isize).max(1);
         self.move_panel(page * direction);
     }
 
-    /// Stage the cursor's file or directory.
+    /// `Ctrl-e`/`Ctrl-y`: half a screen, the page size lazygit scrolls by.
+    fn half_page_panel(&mut self, direction: isize) {
+        let area = self.sidebar.section_areas[self.sidebar.panel.section().index()];
+        let page = (area.height.saturating_sub(2) as isize).max(1);
+        self.move_panel((page / 2).max(1) * direction);
+    }
+
+    /// Stage every path the range covers. Already-staged rows are skipped, so a
+    /// range that straddles both halves does the useful thing instead of
+    /// failing on the first row.
     fn stage_selected(&mut self) {
         let Some(cwd) = self.sidebar.cwd.clone() else {
             return;
         };
-        let Some((path, stage)) = self.selected_path() else {
-            return;
-        };
-        if stage == Stage::Staged {
-            self.status = format!("{path} is already staged (u unstages it)");
+        let targets = self.target_paths();
+        if targets.is_empty() {
+            self.status = "pick a file or a directory to stage".into();
             return;
         }
-        self.run_sidebar_op(cwd, vec!["add".into(), "--".into(), path]);
+        let paths: Vec<String> = targets
+            .into_iter()
+            .filter(|(_, stage)| *stage != Stage::Staged)
+            .map(|(path, _)| path)
+            .collect();
+        if paths.is_empty() {
+            self.status = "already staged (u unstages it)".into();
+            return;
+        }
+        let label = Self::range_label(paths.len());
+        let mut args = vec!["add".into(), "--".into()];
+        args.extend(paths);
+        self.status = format!("staging {label}…");
+        self.clear_range_select();
+        self.run_sidebar_op(cwd, args);
     }
 
-    /// Take the cursor's file or directory back out of the index.
+    /// Take every staged path the range covers back out of the index.
     fn unstage_selected(&mut self) {
         let Some(cwd) = self.sidebar.cwd.clone() else {
             return;
         };
-        let Some((path, stage)) = self.selected_path() else {
+        let targets = self.target_paths();
+        if targets.is_empty() {
+            self.status = "pick a file or a directory to unstage".into();
             return;
-        };
-        if stage != Stage::Staged {
+        }
+        let paths: Vec<String> = targets
+            .into_iter()
+            .filter(|(_, stage)| *stage == Stage::Staged)
+            .map(|(path, _)| path)
+            .collect();
+        if paths.is_empty() {
             self.status = "only staged changes can be unstaged".into();
             return;
         }
+        let label = Self::range_label(paths.len());
         // A repository without commits has no HEAD to reset against.
-        let args = if git_capture(&cwd, &["rev-parse", "--verify", "HEAD"]).is_some() {
-            vec!["reset".into(), "HEAD".into(), "--".into(), path]
+        let mut args = if git_capture(&cwd, &["rev-parse", "--verify", "HEAD"]).is_some() {
+            vec!["reset".into(), "HEAD".into(), "--".into()]
         } else {
-            vec!["rm".into(), "--cached".into(), "--".into(), path]
+            vec!["rm".into(), "--cached".into(), "--".into()]
         };
+        args.extend(paths);
+        self.status = format!("unstaging {label}…");
+        self.clear_range_select();
         self.run_sidebar_op(cwd, args);
     }
 
-    /// Ask before throwing away the cursor's worktree change.
+    /// Ask before throwing away worktree changes. A range can mix tracked and
+    /// untracked rows, which need two different commands, so the confirmation
+    /// queues the second one behind the first.
     fn discard_selected(&mut self) {
-        let Some((path, stage)) = self.selected_path() else {
+        let targets = self.target_paths();
+        if targets.is_empty() {
+            self.status = "pick a file or a directory to discard".into();
             return;
-        };
-        if stage == Stage::Staged {
+        }
+        if targets.iter().any(|(_, stage)| *stage == Stage::Staged) {
             self.status = "unstage that change first (u), then discard it".into();
             return;
         }
-        let args = if stage == Stage::Untracked {
-            vec!["clean".into(), "-fd".into(), "--".into(), path.clone()]
+        let mut tracked = Vec::new();
+        let mut untracked = Vec::new();
+        for (path, stage) in targets {
+            if stage == Stage::Untracked {
+                untracked.push(path);
+            } else {
+                tracked.push(path);
+            }
+        }
+        let count = tracked.len() + untracked.len();
+        let summary = if count == 1 {
+            let path = tracked
+                .first()
+                .or_else(|| untracked.first())
+                .cloned()
+                .unwrap_or_default();
+            format!("discard changes in {path}? this cannot be undone")
         } else {
-            vec!["checkout".into(), "--".into(), path.clone()]
+            format!(
+                "discard {}? this cannot be undone",
+                Self::range_label(count)
+            )
         };
+        let mut then = Vec::new();
+        let args = if tracked.is_empty() {
+            let mut args = vec!["clean".into(), "-fd".into(), "--".into()];
+            args.extend(untracked);
+            args
+        } else {
+            let mut args = vec!["checkout".into(), "--".into()];
+            args.extend(tracked);
+            if !untracked.is_empty() {
+                let mut clean = vec!["clean".into(), "-fd".into(), "--".into()];
+                clean.extend(untracked);
+                then.push(clean);
+            }
+            args
+        };
+        self.clear_range_select();
         self.sidebar.confirm = Some(SidebarConfirm {
-            summary: format!("discard changes in {path}? this cannot be undone"),
+            summary,
             args,
+            then,
+        });
+    }
+
+    /// `a`: stage everything, like lazygit's stage-all. One `git add -A` is
+    /// both faster and atomic compared to adding each row in turn.
+    fn stage_all(&mut self) {
+        let Some(cwd) = self.sidebar.cwd.clone() else {
+            return;
+        };
+        self.clear_range_select();
+        self.run_sidebar_op(cwd, vec!["add".into(), "-A".into()]);
+    }
+
+    /// `D`: throw away every unstaged and untracked change, after asking.
+    fn discard_all(&mut self) {
+        if self
+            .sidebar
+            .changes
+            .iter()
+            .any(|change| change.stage == Stage::Staged)
+        {
+            self.status = "unstage the index first (u), then discard everything".into();
+            return;
+        }
+        if self.sidebar.changes.is_empty() {
+            self.status = "nothing to discard".into();
+            return;
+        }
+        self.clear_range_select();
+        self.sidebar.confirm = Some(SidebarConfirm {
+            summary: "discard every unstaged and untracked change? this cannot be undone".into(),
+            args: vec!["checkout".into(), "--".into(), ".".into()],
+            then: vec![vec!["clean".into(), "-fd".into()]],
         });
     }
 
@@ -1357,6 +2291,10 @@ impl App {
     }
 
     fn start_branch_input(&mut self) {
+        if self.sidebar.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
         self.sidebar.input = Some(SidebarInput {
             kind: SidebarInputKind::NewBranch,
             input: CmdLine::new('>'),
@@ -1364,12 +2302,55 @@ impl App {
         self.status = "new branch from HEAD · Enter creates and checks it out".into();
     }
 
+    /// `R` on a branch: type a new name, pre-filled with the old one so a typo
+    /// can be fixed instead of retyped.
+    fn start_rename_branch(&mut self) {
+        if self.sidebar.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self
+            .sidebar
+            .branch_rows
+            .get(self.sidebar.flat[Panel::Branches.index()].selected)
+            .cloned()
+        else {
+            self.status = "pick a branch to rename".into();
+            return;
+        };
+        let mut input = CmdLine::new('>');
+        input.insert_str(&row.name);
+        self.sidebar.rename_base = Some(row.name.clone());
+        self.sidebar.input = Some(SidebarInput {
+            kind: SidebarInputKind::RenameBranch,
+            input,
+        });
+        self.status = format!("rename {} · Enter renames it · Esc cancels", row.name);
+    }
+
     fn start_stash_input(&mut self) {
+        if self.sidebar.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
         self.sidebar.input = Some(SidebarInput {
             kind: SidebarInputKind::Stash,
             input: CmdLine::new('>'),
         });
         self.status = "stash message (optional) · Enter stashes · Esc cancels".into();
+    }
+
+    fn start_worktree_input(&mut self) {
+        if self.sidebar.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        self.sidebar.input = Some(SidebarInput {
+            kind: SidebarInputKind::NewWorktree,
+            input: CmdLine::new('>'),
+        });
+        self.status =
+            "new worktree path (git picks the branch name from it) · Enter adds it".into();
     }
 
     fn commit_input_done(&mut self) {
@@ -1405,6 +2386,25 @@ impl App {
                 }
                 vec!["switch".into(), "-c".into(), message]
             }
+            SidebarInputKind::RenameBranch => {
+                let old = self.sidebar.rename_base.take().unwrap_or_default();
+                if message.is_empty() {
+                    self.status = "empty branch name: cancelled".into();
+                    return;
+                }
+                if message == old {
+                    self.status = "name unchanged: nothing to rename".into();
+                    return;
+                }
+                vec!["branch".into(), "-m".into(), old, message]
+            }
+            SidebarInputKind::NewWorktree => {
+                if message.is_empty() {
+                    self.status = "empty worktree path: cancelled".into();
+                    return;
+                }
+                vec!["worktree".into(), "add".into(), message]
+            }
             SidebarInputKind::Stash => {
                 let mut args = vec!["stash".into(), "push".into(), "-u".into()];
                 if !message.is_empty() {
@@ -1423,6 +2423,7 @@ impl App {
             KeyCode::Enter => self.commit_input_done(),
             KeyCode::Esc => {
                 self.sidebar.input = None;
+                self.sidebar.rename_base = None;
                 self.status = "cancelled".into();
             }
             KeyCode::Backspace => {
@@ -1480,6 +2481,12 @@ impl App {
     }
 
     fn execute_sidebar_confirm(&mut self, yes: bool) {
+        // Answering while another write runs used to drop the confirmation on
+        // the floor. Keep it up so `y` can be pressed again once git is done.
+        if yes && self.sidebar.op.is_some() {
+            self.status = "git is still running: answer again once it finishes".into();
+            return;
+        }
         let Some(confirm) = self.sidebar.confirm.take() else {
             return;
         };
@@ -1490,12 +2497,19 @@ impl App {
         let Some(cwd) = self.sidebar.cwd.clone() else {
             return;
         };
+        self.sidebar.queued_ops = confirm.then;
         self.run_sidebar_op(cwd, confirm.args);
     }
 
     /// Run a git command on a scratch thread and report the result on the next
     /// tick, so the panel never blocks on the network or a big checkout.
     fn run_sidebar_op(&mut self, cwd: std::path::PathBuf, args: Vec<String>) {
+        // One write at a time. Replacing `op` would drop the running receiver,
+        // silently losing its result and any error it was about to report.
+        if self.sidebar.op.is_some() {
+            self.status = "git is still running: wait for it, then retry".into();
+            return;
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let shown = args.join(" ");
         let label = shown.clone();
@@ -1550,7 +2564,7 @@ impl App {
         let Some(row) = self
             .sidebar
             .branch_rows
-            .get(self.sidebar.branch_selected)
+            .get(self.sidebar.flat[Panel::Branches.index()].selected)
             .cloned()
         else {
             return;
@@ -1566,7 +2580,7 @@ impl App {
         let Some(row) = self
             .sidebar
             .branch_rows
-            .get(self.sidebar.branch_selected)
+            .get(self.sidebar.flat[Panel::Branches.index()].selected)
             .cloned()
         else {
             return;
@@ -1581,11 +2595,62 @@ impl App {
         );
     }
 
+    fn delete_selected_tag(&mut self) {
+        let Some(row) = row_of(&self.sidebar, Panel::Tags).cloned() else {
+            return;
+        };
+        self.ask_confirm(
+            format!("delete tag {}?", row.key),
+            vec!["tag".into(), "-d".into(), row.key],
+        );
+    }
+
+    /// `m`: merge the branch under the cursor into the checked-out one. The
+    /// checked-out branch itself is not a merge target, and a conflict is left
+    /// for the user to resolve rather than guessed at.
+    fn merge_selected_branch(&mut self) {
+        // The checkout is resolved when the confirmed merge runs, so this works
+        // even before the scan has reported a cwd.
+        let Some(row) = self
+            .sidebar
+            .branch_rows
+            .get(self.sidebar.flat[Panel::Branches.index()].selected)
+            .cloned()
+        else {
+            return;
+        };
+        if row.current {
+            self.status = "already on this branch: pick another one to merge".into();
+            return;
+        }
+        self.ask_confirm(
+            format!("merge {} into the checked-out branch?", row.name),
+            vec!["merge".into(), row.name],
+        );
+    }
+
+    /// `d` in the worktrees panel. `git worktree remove` refuses a dirty
+    /// worktree, so the confirmation here is about the checkout, not its
+    /// contents.
+    fn delete_selected_worktree(&mut self) {
+        let Some(row) = row_of(&self.sidebar, Panel::Worktrees).cloned() else {
+            return;
+        };
+        if row.text.starts_with('*') {
+            self.status = "cannot remove the worktree this session is in".into();
+            return;
+        }
+        self.ask_confirm(
+            format!("remove worktree {}?", row.key),
+            vec!["worktree".into(), "remove".into(), row.key],
+        );
+    }
+
     fn drop_selected_stash(&mut self) {
         let Some(row) = self
             .sidebar
             .stash_rows
-            .get(self.sidebar.stash_selected)
+            .get(self.sidebar.flat[Panel::Stash.index()].selected)
             .cloned()
         else {
             return;
@@ -1594,6 +2659,54 @@ impl App {
             format!("drop {}? this cannot be undone", row.reference),
             vec!["stash".into(), "drop".into(), row.reference],
         );
+    }
+
+    /// `c` in the Commits panel: remember the commit so `v` can replay it,
+    /// the same two-step lazygit uses.
+    fn copy_selected_commit(&mut self) {
+        let row = if self.sidebar.panel == Panel::Reflog {
+            row_of(&self.sidebar, Panel::Reflog).map(|row| CommitRow {
+                hash: row.key.clone(),
+                short: row.text.split_whitespace().next().unwrap_or("").to_string(),
+                subject: row.detail.clone(),
+                ..CommitRow::default()
+            })
+        } else {
+            self.sidebar
+                .commit_rows
+                .get(self.sidebar.cursor(Panel::Commits).selected)
+                .cloned()
+        };
+        let Some(row) = row else {
+            return;
+        };
+        let onto = self
+            .sidebar
+            .branch
+            .head
+            .clone()
+            .unwrap_or_else(|| "HEAD".into());
+        self.status = format!(
+            "copied {} · v cherry-picks it onto {onto} · V aborts a conflicted pick",
+            row.short
+        );
+        self.sidebar.cherry_pick = Some(row);
+    }
+
+    /// `v`: replay the copied commit onto the checked-out branch.
+    fn paste_cherry_pick(&mut self) {
+        if self.sidebar.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self.sidebar.cherry_pick.clone() else {
+            self.status = "nothing copied: press c on a commit first".into();
+            return;
+        };
+        let Some(cwd) = self.sidebar.cwd.clone() else {
+            return;
+        };
+        self.run_sidebar_op(cwd, vec!["cherry-pick".into(), row.hash]);
     }
 
     fn push_current_branch(&mut self) {
@@ -1613,7 +2726,11 @@ impl App {
 
     fn ask_confirm(&mut self, summary: String, args: Vec<String>) {
         self.status = format!("{summary} · y/n");
-        self.sidebar.confirm = Some(SidebarConfirm { summary, args });
+        self.sidebar.confirm = Some(SidebarConfirm {
+            summary,
+            args,
+            then: Vec::new(),
+        });
     }
 
     pub(super) fn handle_sidebar_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
@@ -1665,28 +2782,41 @@ impl App {
             }
             return;
         }
-        // `Space` stays the leader here, as everywhere else: folding is `Tab`,
-        // so `Space e` can close the panel from inside it.
         if self.keybinds.is_leader(key) {
+            // `Space` is the leader in every panel, including branches, so
+            // `Space e` closes the window from wherever the cursor is.
             self.begin_leader();
             return;
         }
-        // Panel tabs, the way lazygit numbers its left column.
-        if let KeyCode::Char(character @ '1'..='4') = key.code {
-            let panel = Panel::ALL[(character as u8 - b'1') as usize];
-            self.select_panel(panel);
+        // `1`–`3` focus a band, the way lazygit numbers its left column.
+        if let KeyCode::Char(character @ '1'..='3') = key.code {
+            let section = Section::ALL[(character as u8 - b'1') as usize];
+            self.select_section(section);
             return;
         }
         match key.code {
             // `i` is the vim-style way back into the draft; Esc and `q` keep
             // working so a stray keystroke never traps the cursor in the panel.
-            KeyCode::Char('i') | KeyCode::Esc | KeyCode::Char('q') if !ctrl => self.focus_input(),
+            KeyCode::Char('i') | KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
+                // Esc drops an open range before it drops the window, the way
+                // lazygit cancels a selection first.
+                if self.sidebar.range_anchor.is_some() {
+                    self.clear_range_select();
+                    self.status = "range off".into();
+                } else {
+                    self.close_git_window();
+                }
+            }
             KeyCode::Char('j') | KeyCode::Down if !ctrl => self.move_panel(1),
             KeyCode::Char('k') | KeyCode::Up if !ctrl => self.move_panel(-1),
             KeyCode::Char('f') if ctrl => self.page_panel(1),
             KeyCode::Char('b') if ctrl => self.page_panel(-1),
             KeyCode::PageDown => self.page_panel(1),
             KeyCode::PageUp => self.page_panel(-1),
+            // Half a screen up/down, lazygit's scroll unit. `Ctrl-d` is the
+            // global quit key here, so the pair sits on the neighbouring keys.
+            KeyCode::Char('e') if ctrl => self.half_page_panel(1),
+            KeyCode::Char('y') if ctrl => self.half_page_panel(-1),
             KeyCode::Char('g') if !ctrl => self.jump_panel(false),
             KeyCode::Char('G') => self.jump_panel(true),
             KeyCode::Char(']') if !ctrl => {
@@ -1697,11 +2827,19 @@ impl App {
                 let panel = self.sidebar.panel.next(-1);
                 self.select_panel(panel);
             }
+            // `h`/`l` walk the three bands themselves, wrapping around, so the
+            // cursor can leave a band without going back to its tabs.
+            KeyCode::Char('h') if !ctrl => self.step_section(-1),
+            KeyCode::Char('l') if !ctrl => self.step_section(1),
             KeyCode::Char('/') if !ctrl && self.sidebar.panel == Panel::Files => {
                 self.sidebar.filtering = true;
                 self.sidebar.query.clear();
                 self.rebuild_sidebar_rows();
             }
+            // `?` lists the keys of the focused panel plus the shared ones, in
+            // the same scrollable overlay as a diff, so it can be read without
+            // leaving the panel.
+            KeyCode::Char('?') => self.open_sidebar_help(),
             // `Tab` folds instead of `Space`: the leader owns the space bar, so
             // one keypress can no longer mean both.
             KeyCode::Tab => {
@@ -1724,24 +2862,61 @@ impl App {
             KeyCode::Char('s') if !ctrl && self.sidebar.panel == Panel::Files => {
                 self.stage_selected()
             }
+            // `a`/`A` stage everything, the two lazygit spellings both work.
+            KeyCode::Char('a') | KeyCode::Char('A')
+                if !ctrl && self.sidebar.panel == Panel::Files =>
+            {
+                self.stage_all()
+            }
             KeyCode::Char('u') if !ctrl && self.sidebar.panel == Panel::Files => {
                 self.unstage_selected()
             }
             KeyCode::Char('d') if !ctrl => match self.sidebar.panel {
                 Panel::Files => self.discard_selected(),
                 Panel::Branches => self.delete_selected_branch(),
+                Panel::Worktrees => self.delete_selected_worktree(),
                 Panel::Stash => self.drop_selected_stash(),
-                Panel::Commits => {}
+                Panel::Tags => self.delete_selected_tag(),
+                _ => {}
             },
-            KeyCode::Char('c') if !ctrl && self.sidebar.panel != Panel::Branches => {
-                self.start_commit_input(false)
-            }
+            KeyCode::Char('c') if !ctrl => match self.sidebar.panel {
+                Panel::Files => self.start_commit_input(false),
+                // Same as lazygit: `c` yanks the commit, `v` replays it.
+                Panel::Commits | Panel::Reflog => self.copy_selected_commit(),
+                // And `c` on a ref copies its name, ready to paste into a
+                // command or a chat.
+                Panel::Branches | Panel::RemoteBranches | Panel::Tags => self.copy_selected_name(),
+                Panel::Stash => self.start_commit_input(false),
+                _ => {}
+            },
+            // `v` is lazygit's range select in the working tree, and its
+            // "paste the yanked commit" everywhere the yank can be seen.
+            KeyCode::Char('v') if !ctrl => match self.sidebar.panel {
+                Panel::Files => self.toggle_range_select(),
+                Panel::Commits | Panel::Reflog => self.paste_cherry_pick(),
+                _ => {}
+            },
+            // A cherry-pick that stopped on a conflict can only be resolved in
+            // an editor, so offer the way out.
+            KeyCode::Char('V') => self.sidebar_remote_op(&["cherry-pick", "--abort"]),
             KeyCode::Char('C') if self.sidebar.panel == Panel::Files => {
                 self.start_commit_input(true)
             }
             KeyCode::Char('n') if !ctrl && self.sidebar.panel == Panel::Branches => {
                 self.start_branch_input()
             }
+            // Worktrees: `n` adds one, `d` removes it.
+            KeyCode::Char('n') if !ctrl && self.sidebar.panel == Panel::Worktrees => {
+                self.start_worktree_input()
+            }
+            // `m` merges the branch under the cursor into the checked-out one.
+            KeyCode::Char('m') if !ctrl && self.sidebar.panel == Panel::Branches => {
+                self.merge_selected_branch()
+            }
+            KeyCode::Char('R') if !ctrl && self.sidebar.panel == Panel::Branches => {
+                self.start_rename_branch()
+            }
+            KeyCode::Char('D') if !ctrl && self.sidebar.panel == Panel::Files => self.discard_all(),
             KeyCode::Char('S') => self.start_stash_input(),
             // Hand the path to the prompt, the same value the file picker
             // produces, so it can be asked about in place.
@@ -1758,13 +2933,21 @@ impl App {
             KeyCode::Char('L') => self.sidebar_remote_op(&["pull", "--ff-only"]),
             KeyCode::Char('P') => self.push_current_branch(),
             KeyCode::Char('a') if !ctrl && self.sidebar.panel == Panel::Stash => {
-                if let Some(row) = self.sidebar.stash_rows.get(self.sidebar.stash_selected) {
+                if let Some(row) = self
+                    .sidebar
+                    .stash_rows
+                    .get(self.sidebar.flat[Panel::Stash.index()].selected)
+                {
                     let reference = row.reference.clone();
                     self.sidebar_remote_op(&["stash", "apply", &reference]);
                 }
             }
             KeyCode::Char('x') if !ctrl && self.sidebar.panel == Panel::Stash => {
-                if let Some(row) = self.sidebar.stash_rows.get(self.sidebar.stash_selected) {
+                if let Some(row) = self
+                    .sidebar
+                    .stash_rows
+                    .get(self.sidebar.flat[Panel::Stash.index()].selected)
+                {
                     let reference = row.reference.clone();
                     self.sidebar_remote_op(&["stash", "pop", &reference]);
                 }
@@ -1788,46 +2971,55 @@ impl App {
         }
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let hit = self.sidebar.rows.iter().position(|rect| {
-                    mouse.column >= rect.x
-                        && mouse.column < rect.x + rect.width
-                        && mouse.row == rect.y
-                });
+                // A band tab is hit before the row beneath it: the tab row is
+                // not a row of the panel, and clicking `2 branches` switches the
+                // band the way `Tab` and the `2` key do.
+                let tab = self
+                    .sidebar
+                    .tabs
+                    .iter()
+                    .find(|tab| {
+                        mouse.column >= tab.rect.x
+                            && mouse.column < tab.rect.x + tab.rect.width
+                            && mouse.row == tab.rect.y
+                    })
+                    .copied();
+                let hit = self
+                    .sidebar
+                    .rows
+                    .iter()
+                    .find(|hit| {
+                        mouse.column >= hit.rect.x
+                            && mouse.column < hit.rect.x + hit.rect.width
+                            && mouse.row == hit.rect.y
+                    })
+                    .copied();
                 self.focus_sidebar();
-                if let Some(index) = hit {
-                    // Flat panels draw one line per entry, scrolled by their own
-                    // offset, so the hit is translated back to an entry index.
-                    match self.sidebar.panel {
-                        Panel::Files => {
-                            self.sidebar.selected = index;
-                            // A click on a header or a directory folds it, matching
-                            // what `Tab` does on the same row.
-                            let foldable = matches!(
-                                self.sidebar.entries.get(index),
-                                Some(ChangeRow::Header { .. }) | Some(ChangeRow::Dir { .. })
-                            );
-                            if foldable {
-                                self.toggle_sidebar_fold();
-                            }
+                if let Some(tab) = tab {
+                    self.select_panel(tab.panel);
+                    return true;
+                }
+                if let Some(hit) = hit {
+                    self.sidebar.panel = hit.panel;
+                    self.sidebar.band[hit.panel.section().index()] = hit.panel;
+                    if hit.panel == Panel::Files {
+                        self.sidebar.selected = hit.index;
+                        // A click moves the cursor just like `j`/`k`, so the
+                        // diff follows on the same debounce instead of being
+                        // thrown away and rebuilt inside the click handler.
+                        self.sidebar.preview_due = None;
+                        // A click on a header or a directory folds it, matching
+                        // what `Tab` does on the same row.
+                        let foldable = matches!(
+                            self.sidebar.entries.get(hit.index),
+                            Some(ChangeRow::Header { .. }) | Some(ChangeRow::Dir { .. })
+                        );
+                        if foldable {
+                            self.toggle_sidebar_fold();
                         }
-                        Panel::Branches => {
-                            let target = self.sidebar.branch_scroll + index;
-                            let len = self.sidebar.branch_rows.len();
-                            self.sidebar.branch_selected = target.min(len.saturating_sub(1));
-                            self.sidebar.preview = None;
-                        }
-                        Panel::Commits => {
-                            let target = self.sidebar.commit_scroll + index;
-                            let len = self.sidebar.commit_rows.len();
-                            self.sidebar.commit_selected = target.min(len.saturating_sub(1));
-                            self.sidebar.preview = None;
-                        }
-                        Panel::Stash => {
-                            let target = self.sidebar.stash_scroll + index;
-                            let len = self.sidebar.stash_rows.len();
-                            self.sidebar.stash_selected = target.min(len.saturating_sub(1));
-                            self.sidebar.preview = None;
-                        }
+                    } else {
+                        self.sidebar.cursor_mut(hit.panel).selected = hit.index;
+                        self.sidebar.preview_due = None;
                     }
                 }
                 true
@@ -1850,6 +3042,7 @@ impl App {
         let theme = self.theme;
         self.sidebar.area = area;
         self.sidebar.rows.clear();
+        self.sidebar.tabs.clear();
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -1902,12 +3095,19 @@ impl App {
             String::new()
         };
         let truncated = if self.sidebar.truncated { " ·" } else { "" };
+        // A committed filter outlives the `/` editor, so the title keeps saying
+        // it is on; otherwise a narrowed tree looks like the whole repository.
+        let filter = if self.sidebar.query.is_empty() {
+            String::new()
+        } else {
+            format!(" /{}", self.sidebar.query)
+        };
         let mut block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
             .title(Span::styled(
-                format!(" git{head}{totals}{truncated} "),
+                format!(" git{head}{totals}{truncated}{filter} "),
                 Style::default().fg(composer_muted(theme)),
             ));
         if let Some(background) = theme.background {
@@ -1921,217 +3121,210 @@ impl App {
 
         let width = inner.width as usize;
         let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
-        // Panel tabs, the way lazygit labels its left column: the active one
-        // keeps the accent colour, the others sit back in muted grey.
-        let mut tabs = Vec::with_capacity(Panel::ALL.len() * 2);
-        for (index, panel) in Panel::ALL.iter().enumerate() {
-            if index > 0 {
-                tabs.push(Span::styled(
-                    " ",
-                    Style::default().fg(composer_muted(theme)),
-                ));
+        // The confirm/filter line owns the last row, whatever the mode is, so
+        // the three bands keep both their height and their position. The
+        // branch/worktree/commit editor is a dialog instead (see
+        // `draw_sidebar_input_popup`), so typing a name never resizes a band.
+        let prompt = if let Some(confirm) = self.sidebar.confirm.as_ref() {
+            Some((format!("{} · y/n", confirm.summary), composer_warn(theme)))
+        } else if self.sidebar.filtering {
+            Some((format!("/{}", self.sidebar.query), composer_accent(theme)))
+        } else {
+            None
+        };
+        let available = (inner.height as usize).saturating_sub(1);
+        let heights = band_heights(available);
+        self.sidebar.section_areas = [Rect::new(0, 0, 0, 0); 3];
+        let mut y = inner.y;
+        for section in Section::ALL {
+            let height = heights[section.index()];
+            if height == 0 {
+                continue;
             }
-            tabs.push(Span::styled(
-                format!("{} {}", index + 1, panel.label()),
-                if *panel == self.sidebar.panel {
-                    Style::default()
-                        .fg(composer_accent(theme))
-                        .add_modifier(Modifier::BOLD)
-                } else {
-                    Style::default().fg(composer_muted(theme))
-                },
-            ));
+            let band = Rect::new(inner.x, y, inner.width, height as u16);
+            self.sidebar.section_areas[section.index()] = band;
+            self.draw_band(&mut lines, section, band, width, theme);
+            y += height as u16;
         }
-        lines.push(Line::from(tabs));
-        // The confirm prompt and the commit/branch editor take the row below
-        // the tabs, so the list under them never jumps around.
-        if let Some(confirm) = self.sidebar.confirm.as_ref() {
-            lines.push(Line::from(Span::styled(
-                truncate(&format!("{} · y/n", confirm.summary), width),
-                Style::default().fg(composer_warn(theme)),
-            )));
-        } else if let Some(input) = self.sidebar.input.as_ref() {
-            lines.push(Line::from(Span::styled(
-                truncate(
-                    &format!("{}{}", input.input.prompt, input.input.text),
-                    width,
-                ),
-                Style::default().fg(composer_accent(theme)),
-            )));
+        frame.render_widget(
+            Paragraph::new(lines),
+            Rect::new(inner.x, inner.y, inner.width, available as u16),
+        );
+        if let Some((text, style)) = prompt {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    truncate(&text, width),
+                    Style::default().fg(style),
+                ))),
+                Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+            );
         }
-        if self.sidebar.filtering {
-            lines.push(Line::from(Span::styled(
-                truncate(&format!("/{}", self.sidebar.query), width),
-                Style::default().fg(composer_accent(theme)),
-            )));
-        }
-        match self.sidebar.panel {
-            Panel::Files => self.draw_files_panel(&mut lines, width, theme),
-            Panel::Branches => {
-                let rows: Vec<Line> = self
-                    .sidebar
-                    .branch_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        branch_line(row, index == self.sidebar.branch_selected, width, theme)
-                    })
-                    .collect();
-                self.draw_flat_panel(&mut lines, rows, self.sidebar.branch_selected);
-            }
-            Panel::Commits => {
-                let rows: Vec<Line> = self
-                    .sidebar
-                    .commit_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        commit_line(row, index == self.sidebar.commit_selected, width, theme)
-                    })
-                    .collect();
-                self.draw_flat_panel(&mut lines, rows, self.sidebar.commit_selected);
-            }
-            Panel::Stash => {
-                let rows: Vec<Line> = self
-                    .sidebar
-                    .stash_rows
-                    .iter()
-                    .enumerate()
-                    .map(|(index, row)| {
-                        stash_line(row, index == self.sidebar.stash_selected, width, theme)
-                    })
-                    .collect();
-                self.draw_flat_panel(&mut lines, rows, self.sidebar.stash_selected);
-            }
-        }
-        frame.render_widget(Paragraph::new(lines), inner);
     }
 
-    /// The working tree panel: stage groups, directories and files.
-    fn draw_files_panel(&mut self, lines: &mut Vec<Line>, width: usize, theme: Theme) {
-        let available = (self.sidebar.area.height.saturating_sub(2) as usize)
-            .saturating_sub(lines.len())
-            .max(1);
-        if self.sidebar.entries.is_empty() {
+    /// One row of a band's panel, cursor row already highlighted. Only the rows
+    /// a band can actually show are built: a repository with thousands of
+    /// changed files no longer costs a styled `Line` per file per frame.
+    fn panel_row_line(
+        &self,
+        panel: Panel,
+        index: usize,
+        width: usize,
+        theme: Theme,
+    ) -> Line<'static> {
+        let selected = if panel == Panel::Files {
+            self.sidebar.selected
+        } else {
+            self.sidebar.cursor(panel).selected
+        };
+        let mut line = match panel {
+            Panel::Files => match &self.sidebar.entries[index] {
+                ChangeRow::Header { stage, count } => {
+                    let glyph = if self.sidebar.collapsed[stage.index()] {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    Line::from(Span::styled(
+                        truncate(&format!("{glyph} {} ({count})", stage.label()), width),
+                        Style::default()
+                            .fg(composer_muted(theme))
+                            .add_modifier(Modifier::BOLD),
+                    ))
+                }
+                ChangeRow::Dir {
+                    stage,
+                    path,
+                    depth,
+                    files,
+                    added,
+                    removed,
+                } => {
+                    let folded = self.sidebar.folded.contains(&(*stage, path.clone()));
+                    let stats = DirStats {
+                        files: *files,
+                        added: *added,
+                        removed: *removed,
+                    };
+                    dir_line(path, *depth, folded, stats, width, theme)
+                }
+                ChangeRow::File { index, depth } => {
+                    file_line(&self.sidebar.changes[*index], *depth, width, theme)
+                }
+            },
+            Panel::Branches => {
+                let row = &self.sidebar.branch_rows[index];
+                branch_line(row, index == selected, width, theme)
+            }
+            Panel::Commits => {
+                let row = &self.sidebar.commit_rows[index];
+                let yanked = self
+                    .sidebar
+                    .cherry_pick
+                    .as_ref()
+                    .is_some_and(|picked| picked.hash == row.hash);
+                commit_line(row, index == selected, yanked, width, theme)
+            }
+            Panel::Stash => {
+                let row = &self.sidebar.stash_rows[index];
+                stash_line(row, index == selected, width, theme)
+            }
+            _ => line_row_line(&self.sidebar.rows_of(panel)[index], width, theme),
+        };
+        if index == selected {
+            highlight_line(&mut line, theme);
+        } else if panel == Panel::Files && self.in_range(index) {
+            // The rest of a `v` range gets a lighter wash than the cursor row,
+            // so the cursor stays findable inside its own selection.
+            range_line(&mut line, theme);
+        }
+        line
+    }
+
+    /// One band: its tab row, then as many of the panel's rows as fit.
+    ///
+    /// The band always fills exactly `band.height` lines, padding with blanks,
+    /// so a short panel cannot pull the bands below it upwards.
+    fn draw_band(
+        &mut self,
+        lines: &mut Vec<Line<'static>>,
+        section: Section,
+        band: Rect,
+        width: usize,
+        theme: Theme,
+    ) {
+        let start = lines.len();
+        let panel = self.sidebar.shown(section);
+        let focused = self.focus == Focus::Sidebar;
+        let (header, tabs) = band_header(
+            section,
+            panel,
+            focused && self.sidebar.panel.section() == section,
+            width,
+            theme,
+        );
+        lines.push(header);
+        for (column, label_width, panel) in tabs {
+            self.sidebar.tabs.push(SidebarTab {
+                // The tab row is the band's first line, and the paragraph is
+                // drawn from `band.x`, so a span at `column` lands there.
+                rect: Rect::new(band.x + column, band.y, label_width, 1),
+                panel,
+            });
+        }
+        let height = band.height.saturating_sub(1) as usize;
+        if height == 0 {
+            return;
+        }
+        let total = self.sidebar.len(panel);
+        if total == 0 {
             let text = if self.sidebar.loading {
                 "reading git…"
-            } else if !self.sidebar.query.is_empty() {
-                "no match"
             } else {
-                "no uncommitted changes"
+                empty_panel_text(panel)
             };
             lines.push(Line::from(Span::styled(
                 text,
                 Style::default().fg(composer_muted(theme)),
             )));
         } else {
-            let height = available;
-            // Keep the selection inside the window before drawing, so a jump to
-            // the last row scrolls instead of disappearing.
-            if self.sidebar.selected < self.sidebar.scroll {
-                self.sidebar.scroll = self.sidebar.selected;
-            }
-            if self.sidebar.selected >= self.sidebar.scroll + height {
-                self.sidebar.scroll = self.sidebar.selected + 1 - height;
-            }
-            let end = (self.sidebar.scroll + height).min(self.sidebar.entries.len());
-            for index in self.sidebar.scroll..end {
-                let selected = index == self.sidebar.selected;
-                let mut line = match &self.sidebar.entries[index] {
-                    ChangeRow::Header { stage, count } => {
-                        let glyph = if self.sidebar.collapsed[stage.index()] {
-                            "▸"
-                        } else {
-                            "▾"
-                        };
-                        Line::from(Span::styled(
-                            truncate(&format!("{glyph} {} ({count})", stage.label()), width),
-                            Style::default()
-                                .fg(composer_muted(theme))
-                                .add_modifier(Modifier::BOLD),
-                        ))
-                    }
-                    ChangeRow::Dir {
-                        stage,
-                        path,
-                        depth,
-                        files,
-                        added,
-                        removed,
-                    } => {
-                        let folded = self.sidebar.folded.contains(&(*stage, path.clone()));
-                        let stats = DirStats {
-                            files: *files,
-                            added: *added,
-                            removed: *removed,
-                        };
-                        dir_line(path, *depth, folded, stats, width, theme)
-                    }
-                    ChangeRow::File { index, depth } => {
-                        file_line(&self.sidebar.changes[*index], *depth, width, theme)
-                    }
-                };
-                if selected {
-                    let style = Style::default().bg(composer_selection(theme));
-                    for span in &mut line.spans {
-                        span.style = span.style.patch(style);
-                    }
-                }
-                lines.push(line);
-                self.sidebar.rows.push(Rect::new(
-                    self.sidebar.area.x + 1,
-                    self.sidebar.area.y + lines.len() as u16,
-                    width as u16,
-                    1,
-                ));
-            }
-        }
-    }
-
-    /// Push one flat panel's rows into view and append the visible slice.
-    fn draw_flat_panel(
-        &mut self,
-        lines: &mut Vec<Line<'static>>,
-        rows: Vec<Line<'static>>,
-        selected: usize,
-    ) {
-        if rows.is_empty() {
-            let text = if self.sidebar.loading {
-                "reading git…"
+            let selected = if panel == Panel::Files {
+                self.sidebar.selected
             } else {
-                "nothing to show"
+                self.sidebar.cursor(panel).selected
             };
-            lines.push(Line::from(Span::styled(
-                text,
-                Style::default().fg(composer_muted(self.theme)),
-            )));
-            return;
+            // Keep the cursor inside the window before drawing, so a jump to the
+            // last row scrolls instead of disappearing. The window bounds are
+            // settled here and the panel is borrowed immutably from then on.
+            let (first, end) = {
+                let scroll = if panel == Panel::Files {
+                    &mut self.sidebar.scroll
+                } else {
+                    &mut self.sidebar.cursor_mut(panel).scroll
+                };
+                if selected < *scroll {
+                    *scroll = selected;
+                }
+                if selected >= *scroll + height {
+                    *scroll = selected + 1 - height;
+                }
+                // A rescan can shorten the list under the window.
+                let first = (*scroll).min(total.saturating_sub(1));
+                (first, (first + height).min(total))
+            };
+            for (offset, index) in (first..end).enumerate() {
+                lines.push(self.panel_row_line(panel, index, width, theme));
+                self.sidebar.rows.push(SidebarHit {
+                    rect: Rect::new(band.x + 1, band.y + 1 + offset as u16, width as u16, 1),
+                    panel,
+                    index,
+                });
+            }
         }
-        let available = (self.sidebar.area.height.saturating_sub(2) as usize)
-            .saturating_sub(lines.len())
-            .max(1);
-        let scroll = match self.sidebar.panel {
-            Panel::Branches => &mut self.sidebar.branch_scroll,
-            Panel::Commits => &mut self.sidebar.commit_scroll,
-            Panel::Stash => &mut self.sidebar.stash_scroll,
-            Panel::Files => return,
-        };
-        if selected < *scroll {
-            *scroll = selected;
-        }
-        if selected >= *scroll + available {
-            *scroll = selected + 1 - available;
-        }
-        let total = rows.len();
-        let end = (*scroll + available).min(total);
-        for line in rows.into_iter().take(end).skip(*scroll) {
-            lines.push(line);
-            self.sidebar.rows.push(Rect::new(
-                self.sidebar.area.x + 1,
-                self.sidebar.area.y + lines.len() as u16,
-                self.sidebar.area.width.saturating_sub(2),
-                1,
-            ));
+        // Pad to the band's full height: the next band starts on a fixed row
+        // whatever this panel holds.
+        let drawn = lines.len() - start;
+        for _ in drawn..band.height as usize {
+            lines.push(Line::default());
         }
     }
 }
@@ -2252,14 +3445,28 @@ fn branch_line(row: &BranchRow, selected: bool, width: usize, theme: Theme) -> L
     line
 }
 
-/// One commit: short hash, subject, then the author's relative date.
-fn commit_line(row: &CommitRow, selected: bool, width: usize, theme: Theme) -> Line<'static> {
+/// One commit: a marker while it is the copied one, short hash, subject, then
+/// the author's relative date.
+fn commit_line(
+    row: &CommitRow,
+    selected: bool,
+    yanked: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
     // The date is the optional tail; drop it before the subject when narrow.
+    let marker = if yanked { "● " } else { "  " };
     let date = truncate(&row.date, width / 3);
-    let hash_width = row.short.chars().count() + 1;
+    let hash_width = UnicodeWidthStr::width(marker) + row.short.chars().count() + 1;
     let date_width = UnicodeWidthStr::width(date.as_str()) + usize::from(!date.is_empty());
     let room = width.saturating_sub(hash_width + date_width).max(1);
-    let mut spans = vec![
+    let mut spans = Vec::with_capacity(4);
+    spans.push(if yanked {
+        Span::styled(marker, Style::default().fg(composer_warn(theme)))
+    } else {
+        Span::raw(marker)
+    });
+    spans.extend([
         Span::styled(
             format!("{} ", row.short),
             Style::default().fg(composer_accent(theme)),
@@ -2268,7 +3475,7 @@ fn commit_line(row: &CommitRow, selected: bool, width: usize, theme: Theme) -> L
             truncate(&row.subject, room),
             Style::default().fg(composer_text(theme)),
         ),
-    ];
+    ]);
     if !date.is_empty() && width > 24 {
         let shown = spans
             .iter()
@@ -2380,7 +3587,12 @@ struct ScanOutput {
     /// Linked worktree path, when this checkout is not the main one.
     worktree: Option<String>,
     branches: Vec<BranchRow>,
+    worktrees: Vec<LineRow>,
+    submodules: Vec<LineRow>,
+    remote_branches: Vec<LineRow>,
+    tags: Vec<LineRow>,
     commits: Vec<CommitRow>,
+    reflog: Vec<LineRow>,
     stashes: Vec<StashRow>,
 }
 
@@ -2403,7 +3615,12 @@ fn scan_changes(cwd: &Path) -> ScanOutput {
             branch: BranchInfo::default(),
             worktree: None,
             branches: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            remote_branches: Vec::new(),
+            tags: Vec::new(),
             commits: Vec::new(),
+            reflog: Vec::new(),
             stashes: Vec::new(),
         };
     };
@@ -2431,7 +3648,12 @@ fn scan_changes(cwd: &Path) -> ScanOutput {
         branch,
         worktree: linked_worktree(cwd),
         branches: scan_branches(cwd),
+        worktrees: scan_worktrees(cwd),
+        submodules: scan_submodules(cwd),
+        remote_branches: scan_remote_branches(cwd),
+        tags: scan_tags(cwd),
         commits: scan_commits(cwd),
+        reflog: scan_reflog(cwd),
         stashes: scan_stashes(cwd),
     }
 }
@@ -2544,6 +3766,166 @@ fn scan_stashes(cwd: &Path) -> Vec<StashRow> {
                     .and_then(|rest| rest.split_once(": "))
                     .map(|(_, message)| message.to_string())
                     .unwrap_or_else(|| message.to_string()),
+            })
+        })
+        .collect()
+}
+
+/// `git worktree list --porcelain`, main worktree first.
+fn scan_worktrees(cwd: &Path) -> Vec<LineRow> {
+    let Some(text) = git_capture(cwd, &["worktree", "list", "--porcelain"]) else {
+        return Vec::new();
+    };
+    let here = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let mut rows = Vec::new();
+    for block in text.split("\n\n") {
+        let mut path = None;
+        let mut head = String::new();
+        let mut branch = None;
+        let mut bare = false;
+        for line in block.lines() {
+            if let Some(rest) = line.strip_prefix("worktree ") {
+                path = Some(rest.to_string());
+            } else if let Some(rest) = line.strip_prefix("HEAD ") {
+                head = rest.chars().take(7).collect();
+            } else if let Some(rest) = line.strip_prefix("branch ") {
+                branch = Some(rest.trim_start_matches("refs/heads/").to_string());
+            } else if line == "bare" {
+                bare = true;
+            }
+        }
+        let Some(path) = path else { continue };
+        let current = std::fs::canonicalize(&path)
+            .map(|resolved| resolved == here)
+            .unwrap_or(false);
+        let name = path.rsplit('/').next().unwrap_or(&path).to_string();
+        let label = branch.clone().unwrap_or_else(|| {
+            if bare {
+                "bare".into()
+            } else {
+                format!("detached {head}")
+            }
+        });
+        rows.push(LineRow {
+            key: path.clone(),
+            text: format!("{}{name}  {label}", if current { "* " } else { "  " }),
+            detail: block.to_string(),
+        });
+    }
+    rows
+}
+
+/// `git submodule status --recursive`: one line per submodule.
+fn scan_submodules(cwd: &Path) -> Vec<LineRow> {
+    let Some(text) = git_capture(cwd, &["submodule", "status", "--recursive"]) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let state = line.chars().next()?;
+            let rest = line[state.len_utf8()..].trim();
+            let (hash, tail) = rest.split_once(' ')?;
+            let (path, describe) = match tail.split_once(' ') {
+                Some((path, describe)) => {
+                    (path, Some(describe.trim_matches(['(', ')']).to_string()))
+                }
+                None => (tail, None),
+            };
+            let glyph = match state {
+                '+' => "+",
+                '-' => "−",
+                'U' => "!",
+                _ => " ",
+            };
+            Some(LineRow {
+                key: path.to_string(),
+                text: format!(
+                    "{glyph} {path}  {}",
+                    describe
+                        .clone()
+                        .unwrap_or_else(|| hash[..7.min(hash.len())].to_string())
+                ),
+                detail: line.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Remote-tracking branches, without the `origin/HEAD` aliases.
+fn scan_remote_branches(cwd: &Path) -> Vec<LineRow> {
+    let Some(text) = git_capture(
+        cwd,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)\t%(subject)",
+            "refs/remotes",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (name, subject) = line.split_once('\t')?;
+            if name.ends_with("/HEAD") {
+                return None;
+            }
+            Some(LineRow {
+                key: name.to_string(),
+                text: name.to_string(),
+                detail: subject.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// Tags, newest first.
+fn scan_tags(cwd: &Path) -> Vec<LineRow> {
+    let Some(text) = git_capture(
+        cwd,
+        &[
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname:short)\t%(subject)",
+            "refs/tags",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let (name, subject) = line.split_once('\t')?;
+            Some(LineRow {
+                key: name.to_string(),
+                text: name.to_string(),
+                detail: subject.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// `HEAD` reflog, newest first: moving, resetting and rebasing all show up here.
+fn scan_reflog(cwd: &Path) -> Vec<LineRow> {
+    let Some(text) = git_capture(
+        cwd,
+        &[
+            "reflog",
+            "-n",
+            &COMMIT_LIMIT.to_string(),
+            "--format=%H%x1f%h%x1f%gs",
+        ],
+    ) else {
+        return Vec::new();
+    };
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\u{1f}');
+            let hash = fields.next()?.to_string();
+            let short = fields.next()?.to_string();
+            let subject = fields.next().unwrap_or_default().to_string();
+            (!hash.is_empty()).then_some(LineRow {
+                key: hash,
+                text: format!("{short} {subject}"),
+                detail: subject,
             })
         })
         .collect()
@@ -3516,14 +4898,117 @@ mod tests {
         };
         press(&mut app, KeyCode::Char('2'));
         assert_eq!(app.sidebar.panel, Panel::Branches);
+        // `]`/`[` stay inside the band they were pressed in.
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.sidebar.panel, Panel::Commits);
+        assert_eq!(app.sidebar.panel, Panel::RemoteBranches);
+        press(&mut app, KeyCode::Char(']'));
+        assert_eq!(app.sidebar.panel, Panel::Tags);
+        press(&mut app, KeyCode::Char('['));
+        assert_eq!(app.sidebar.panel, Panel::RemoteBranches);
         press(&mut app, KeyCode::Char('['));
         assert_eq!(app.sidebar.panel, Panel::Branches);
-        press(&mut app, KeyCode::Char('4'));
-        assert_eq!(app.sidebar.panel, Panel::Stash);
+        // `h`/`l` step between the bands themselves and wrap around.
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.sidebar.panel, Panel::Commits);
+        press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.sidebar.panel, Panel::Files);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.sidebar.panel, Panel::Commits);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.sidebar.panel, Panel::Branches);
+        // `3` returns to the bottom band with the panel it last showed.
+        press(&mut app, KeyCode::Char('3'));
+        assert_eq!(app.sidebar.panel, Panel::Commits);
+        assert_eq!(app.sidebar.band[2], Panel::Commits);
         press(&mut app, KeyCode::Char('1'));
         assert_eq!(app.sidebar.panel, Panel::Files);
+    }
+
+    #[test]
+    fn bands_keep_the_panel_each_one_last_showed() {
+        let mut app = app_with(Vec::new());
+        app.focus_sidebar();
+        app.select_panel(Panel::Reflog);
+        assert_eq!(app.sidebar.band[2], Panel::Reflog);
+        app.select_section(Section::Top);
+        assert_eq!(app.sidebar.panel, Panel::Files);
+        // The bottom band still shows reflog while the top band has focus.
+        assert_eq!(app.sidebar.shown(Section::Bottom), Panel::Reflog);
+        app.select_section(Section::Bottom);
+        assert_eq!(app.sidebar.panel, Panel::Reflog);
+    }
+
+    #[test]
+    fn the_bands_keep_fixed_shares() {
+        // 50 / 10 / 40, fixed: the shares never follow the cursor.
+        assert_eq!(band_heights(30), [15, 3, 12]);
+        assert_eq!(band_heights(20), [10, 2, 8]);
+        // A leftover row goes to the largest remainder, never to the cursor.
+        assert_eq!(band_heights(31), [16, 3, 12]);
+        // Too short for three usable bands: one row each beats a bare header.
+        assert_eq!(band_heights(3), [1, 1, 1]);
+        for available in 0..200 {
+            assert_eq!(
+                band_heights(available).iter().sum::<usize>(),
+                available,
+                "every row is used at {available}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_prompt_line_never_moves_the_bands() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.focus_sidebar();
+        let backend = ratatui::backend::TestBackend::new(60, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let area = Rect::new(0, 0, 40, 20);
+        terminal
+            .draw(|frame| app.draw_sidebar(frame, area))
+            .unwrap();
+        let plain = app.sidebar.section_areas;
+        assert!(plain[0].height > plain[1].height, "files get the most room");
+
+        // The confirm prompt, the editor and the filter take the last row
+        // instead of pushing the bands down.
+        app.sidebar.confirm = Some(SidebarConfirm {
+            summary: "discard a.txt".into(),
+            args: Vec::new(),
+            then: Vec::new(),
+        });
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.sidebar.section_areas, plain, "confirm keeps the bands");
+
+        app.sidebar.confirm = None;
+        app.sidebar.filtering = true;
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(app.sidebar.section_areas, plain, "filter keeps the bands");
+    }
+
+    #[test]
+    fn a_short_panel_never_pulls_the_bands_below_it_up() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.focus_sidebar();
+        let backend = ratatui::backend::TestBackend::new(60, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let area = Rect::new(0, 0, 40, 20);
+        terminal
+            .draw(|frame| app.draw_sidebar(frame, area))
+            .unwrap();
+        let plain = app.sidebar.section_areas;
+
+        // Every panel owns the same band rectangle whether it has rows or not:
+        // a one-row worktrees list must not lift branches/commits.
+        for panel in Panel::ALL {
+            app.select_panel(panel);
+            terminal
+                .draw(|frame| app.draw_sidebar(frame, area))
+                .unwrap();
+            assert_eq!(
+                app.sidebar.section_areas, plain,
+                "{panel:?} moved the bands"
+            );
+        }
     }
 
     #[test]
@@ -3543,11 +5028,12 @@ mod tests {
         let tx = tx();
         app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
         app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        assert_eq!(app.sidebar.branch_selected, 2, "clamped at the last branch");
+        let branch_cursor = |app: &App| app.sidebar.cursor(Panel::Branches).selected;
+        assert_eq!(branch_cursor(&app), 2, "clamped at the last branch");
         app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
-        assert_eq!(app.sidebar.branch_selected, 2);
+        assert_eq!(branch_cursor(&app), 2);
         app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-        assert_eq!(app.sidebar.branch_selected, 0);
+        assert_eq!(branch_cursor(&app), 0);
         assert_eq!(app.sidebar.selected, 1, "files kept their own cursor");
     }
 
@@ -3572,5 +5058,628 @@ mod tests {
         app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
         assert!(app.sidebar.input.is_none(), "nothing is staged");
         assert!(app.status.contains("nothing staged"));
+    }
+
+    #[test]
+    fn v_without_a_copied_commit_only_explains_itself() {
+        let mut app = app_with(Vec::new());
+        app.focus_sidebar();
+        app.select_panel(Panel::Commits);
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.op.is_none(), "nothing ran");
+        assert!(app.status.contains("nothing copied"));
+    }
+
+    #[test]
+    fn copied_commit_is_cherry_picked_onto_the_checkout() {
+        let dir = scratch_repo();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        };
+        // A commit that lives on another branch, so picking it changes `main`.
+        git(&["switch", "-q", "-c", "feature"]);
+        std::fs::write(dir.join("c.txt"), "picked\n").unwrap();
+        git(&["add", "c.txt"]);
+        git(&["commit", "-q", "-m", "feature commit"]);
+        let hash = git(&["rev-parse", "HEAD"]);
+        git(&["switch", "-q", "main"]);
+        // The replays run as a child of this process, which carries no author
+        // identity of its own.
+        git(&["config", "user.name", "t"]);
+        git(&["config", "user.email", "t@example.com"]);
+
+        let mut app = App::new(None);
+        app.sidebar.cwd = Some(dir.clone());
+        app.sidebar.commit_rows = vec![CommitRow {
+            hash: hash.clone(),
+            short: hash[..7].to_string(),
+            subject: "feature commit".into(),
+            author: "t".into(),
+            date: "now".into(),
+        }];
+        app.focus_sidebar();
+        app.select_panel(Panel::Commits);
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
+        assert_eq!(
+            app.sidebar.cherry_pick.as_ref().map(|row| row.hash.clone()),
+            Some(hash.clone())
+        );
+        assert!(app.status.contains("copied"));
+
+        let line = commit_line(
+            &app.sidebar.commit_rows[0],
+            false,
+            true,
+            60,
+            Theme::default(),
+        );
+        assert!(
+            line.spans[0].content.starts_with('●'),
+            "the copied commit is marked in the list"
+        );
+
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("cherry-pick"));
+        // The write runs off-thread; wait for it the way `tick` would.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.sidebar.op.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.refresh_sidebar();
+        }
+        assert!(app.sidebar.op.is_none(), "the pick finished");
+        assert!(dir.join("c.txt").exists(), "the picked file landed");
+        let picked = git(&["log", "-1", "--format=%s"]);
+        assert_eq!(picked, "feature commit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_e_opens_a_full_frame_window_with_no_prompt_box() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        let tx = tx();
+
+        app.toggle_sidebar();
+        assert!(app.sidebar.enabled);
+        assert!(app.sidebar.fullscreen, "Space e is a window, not a strip");
+        assert!(matches!(app.focus, Focus::Sidebar));
+        // Narrow terminals still show it: the panes are not sharing the frame.
+        assert!(app.sidebar_visible(Rect::new(0, 0, 40, 20)));
+        assert!(app.sidebar_body_split(Rect::new(0, 0, 40, 20)).is_some());
+
+        // The frame the prompt box used to own now belongs to the bands.
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        assert!(screen.contains("git"), "the panel owns the frame: {screen}");
+        assert!(
+            !screen.contains("╭─ prompt"),
+            "no prompt box in the git window: {screen}"
+        );
+
+        // `Space e` again hands the frame back.
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.sidebar.enabled);
+        assert!(!app.sidebar.fullscreen);
+        assert!(matches!(app.focus, Focus::Input));
+    }
+
+    #[test]
+    fn a_new_branch_name_is_typed_in_a_dialog_over_the_bands() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        // The dialog is part of the whole frame, so it only shows up through
+        // `draw`; the window also keeps the panel on a terminal this narrow.
+        app.sidebar.enabled = true;
+        app.sidebar.fullscreen = true;
+        app.focus_sidebar();
+        app.select_panel(Panel::Branches);
+        let backend = ratatui::backend::TestBackend::new(80, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let plain = app.sidebar.section_areas;
+        let tx = tx();
+
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            app.sidebar.input.as_ref().map(|input| input.kind),
+            Some(SidebarInputKind::NewBranch)
+        ));
+        for ch in "feature".chars() {
+            app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        assert_eq!(
+            app.sidebar
+                .input
+                .as_ref()
+                .map(|input| input.input.text.clone()),
+            Some("feature".into())
+        );
+
+        // Typing never reflows the panel, and the typed name is not inlined at
+        // the bottom of it: the dialog owns the text instead.
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(
+            app.sidebar.section_areas, plain,
+            "the dialog keeps the bands"
+        );
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        // The typed name lives in the dialog, under its own title and hint,
+        // instead of on the panel's last row.
+        assert!(screen.contains("new branch"), "dialog title: {screen}");
+        assert!(screen.contains("Enter creates"), "dialog hint: {screen}");
+        assert!(
+            screen.contains("╭ new branch"),
+            "the dialog is a bordered popup: {screen}"
+        );
+    }
+
+    #[test]
+    fn m_merges_a_branch_only_after_confirming() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.sidebar.branch_rows = vec![
+            BranchRow {
+                name: "main".into(),
+                current: true,
+                ..BranchRow::default()
+            },
+            BranchRow {
+                name: "feature".into(),
+                ..BranchRow::default()
+            },
+        ];
+        app.focus_sidebar();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+        assert!(
+            app.sidebar.confirm.is_none(),
+            "the current branch is no target"
+        );
+        assert!(app.status.contains("pick another"));
+
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+        let confirm = app.sidebar.confirm.as_ref().expect("a prompt");
+        assert_eq!(confirm.args, vec!["merge", "feature"]);
+    }
+
+    #[test]
+    fn enter_checks_out_the_branch_and_space_still_closes_the_window() {
+        let dir = scratch_repo();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["branch", "feature"]);
+
+        let mut app = App::new(None);
+        app.sidebar.cwd = Some(dir.clone());
+        app.sidebar.branch_rows = vec![
+            BranchRow {
+                name: "main".into(),
+                current: true,
+                ..BranchRow::default()
+            },
+            BranchRow {
+                name: "feature".into(),
+                ..BranchRow::default()
+            },
+        ];
+        app.sidebar.enabled = true;
+        app.focus_sidebar();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+
+        // `Space` never checks out: it is the leader here as everywhere else, so
+        // `Space e` closes the window even with the cursor in the branch band.
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        assert!(app.pending_leader, "Space arms the leader");
+        assert!(app.sidebar.op.is_none(), "arming the leader runs nothing");
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.sidebar.enabled, "Space e closed the window");
+        assert!(!app.pending_leader, "the chord was resolved");
+        app.sidebar.enabled = true;
+        app.focus_sidebar();
+        app.select_panel(Panel::Branches);
+
+        // Enter on the checked-out branch only says so.
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(
+            app.sidebar.op.is_none(),
+            "no checkout of the current branch"
+        );
+        assert!(app.status.contains("already on main"));
+
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.op.is_some(), "the switch is running");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.sidebar.op.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.refresh_sidebar();
+        }
+        assert!(app.sidebar.op.is_none(), "the switch finished");
+        assert_eq!(
+            scan_changes(&dir).branch.head.as_deref(),
+            Some("feature"),
+            "feature is checked out"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn n_adds_a_worktree_from_the_typed_path() {
+        let dir = scratch_repo();
+        let target = dir.join("linked");
+        let mut app = App::new(None);
+        app.sidebar.cwd = Some(dir.clone());
+        app.sidebar.enabled = true;
+        app.focus_sidebar();
+        app.select_panel(Panel::Worktrees);
+        let tx = tx();
+
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(matches!(
+            app.sidebar.input.as_ref().map(|input| input.kind),
+            Some(SidebarInputKind::NewWorktree)
+        ));
+        for ch in target.to_string_lossy().chars() {
+            app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+        }
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.input.is_none());
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.sidebar.op.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.refresh_sidebar();
+        }
+        assert!(app.sidebar.op.is_none(), "the worktree add finished");
+        assert!(target.join("a.txt").exists(), "the linked checkout landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_rows_that_fit_are_built() {
+        // A big working tree: building a styled line per file per frame is what
+        // made browsing stall. One band must only pay for what it shows.
+        let changes = (0..500)
+            .map(|index| change(&format!("src/f{index}.rs"), Stage::Unstaged, 'M'))
+            .collect();
+        let mut app = app_with(changes);
+        app.sidebar.enabled = true;
+        app.focus_sidebar();
+        let backend = ratatui::backend::TestBackend::new(40, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| app.draw_sidebar(frame, Rect::new(0, 0, 40, 20)))
+            .unwrap();
+        let visible = app.sidebar.section_areas[0].height.saturating_sub(1) as usize;
+        let hits = app
+            .sidebar
+            .rows
+            .iter()
+            .filter(|hit| hit.panel == Panel::Files)
+            .count();
+        assert!(visible > 0);
+        assert!(
+            hits <= visible,
+            "{hits} rows built for a {visible}-row band"
+        );
+        assert!(hits > 0, "the visible rows are still drawn");
+    }
+
+    #[test]
+    fn a_click_on_a_band_tab_switches_that_band() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.sidebar.branch_rows = vec![BranchRow {
+            name: "main".into(),
+            current: true,
+            ..BranchRow::default()
+        }];
+        app.set_sidebar_enabled(true);
+        app.focus_sidebar();
+        let backend = ratatui::backend::TestBackend::new(60, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| app.draw_sidebar(frame, Rect::new(0, 0, 40, 24)))
+            .unwrap();
+
+        let tab = app
+            .sidebar
+            .tabs
+            .iter()
+            .find(|tab| tab.panel == Panel::Branches)
+            .copied()
+            .expect("the branches tab is drawn");
+        assert!(tab.rect.width > 0, "the tab has a hit box");
+        assert!(
+            app.sidebar_mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: tab.rect.x,
+                row: tab.rect.y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            "the click landed in the panel"
+        );
+        assert_eq!(app.sidebar.panel, Panel::Branches);
+        assert_eq!(
+            app.sidebar.band[Section::Middle.index()],
+            Panel::Branches,
+            "the band remembers the panel the tab switched it to"
+        );
+    }
+
+    /// A scan result the panel can be handed without running git.
+    fn scan_result(cwd: &std::path::Path, changes: Vec<FileChange>) -> Scan {
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(ScanResult {
+            cwd: cwd.to_path_buf(),
+            changes,
+            truncated: false,
+            branch: BranchInfo::default(),
+            worktree: None,
+            branches: Vec::new(),
+            worktrees: Vec::new(),
+            submodules: Vec::new(),
+            remote_branches: Vec::new(),
+            tags: Vec::new(),
+            commits: Vec::new(),
+            reflog: Vec::new(),
+            stashes: Vec::new(),
+        })
+        .unwrap();
+        Scan { rx }
+    }
+
+    #[test]
+    fn a_rescan_keeps_the_cursor_on_the_same_path() {
+        let cwd = std::path::PathBuf::from("/tmp/eix-rescan-anchor");
+        let mut app = app_with(vec![
+            change("src/a.rs", Stage::Unstaged, 'M'),
+            change("src/b.rs", Stage::Unstaged, 'M'),
+        ]);
+        app.sidebar.cwd = Some(cwd.clone());
+        // Onto `src/b.rs`; staging it renumbers every row below `src/a.rs`.
+        let index = app
+            .sidebar
+            .entries
+            .iter()
+            .position(|row| {
+                row_key(row, &app.sidebar.changes)
+                    == Some(RowKey::File(Stage::Unstaged, "src/b.rs".into()))
+            })
+            .expect("the file row");
+        app.sidebar.selected = index;
+
+        app.sidebar_scan = Some(scan_result(
+            &cwd,
+            vec![
+                change("src/a.rs", Stage::Unstaged, 'M'),
+                change("src/b.rs", Stage::Staged, 'M'),
+            ],
+        ));
+        app.refresh_sidebar();
+
+        assert_eq!(
+            app.files_row_path(app.sidebar.selected).as_deref(),
+            Some("src/b.rs"),
+            "the cursor followed the path into its new stage"
+        );
+        assert!(
+            app.sidebar.preview_stale,
+            "a moved row invalidates the diff"
+        );
+    }
+
+    #[test]
+    fn a_rescan_with_unchanged_rows_keeps_the_cached_diff() {
+        let cwd = std::path::PathBuf::from("/tmp/eix-rescan-cache");
+        let mut app = app_with(vec![change("src/a.rs", Stage::Unstaged, 'M')]);
+        app.sidebar.cwd = Some(cwd.clone());
+        app.sidebar_scan = Some(scan_result(
+            &cwd,
+            vec![change("src/a.rs", Stage::Unstaged, 'M')],
+        ));
+        app.refresh_sidebar();
+        assert!(
+            !app.sidebar.preview_stale,
+            "an unchanged tree keeps the diff already on screen"
+        );
+
+        // The same path with a new status code is a different row.
+        app.sidebar_scan = Some(scan_result(
+            &cwd,
+            vec![change("src/a.rs", Stage::Staged, 'M')],
+        ));
+        app.refresh_sidebar();
+        assert!(app.sidebar.preview_stale);
+    }
+
+    #[test]
+    fn a_running_write_blocks_another_one_and_keeps_the_confirmation() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-op-in-flight"));
+        app.sidebar.confirm = Some(SidebarConfirm {
+            summary: "discard a.txt".into(),
+            args: vec!["checkout".into(), "a.txt".into()],
+            then: Vec::new(),
+        });
+        // A write that has not answered yet: `refresh_sidebar` would report it
+        // on the next tick, so the panel must not start a second one.
+        let (_tx, rx) = std::sync::mpsc::channel();
+        app.sidebar.op = Some(SidebarOp { rx });
+        app.focus_sidebar();
+
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+        assert!(
+            app.sidebar.confirm.is_some(),
+            "the confirmation survives so `y` can be pressed again"
+        );
+        assert!(app.status.contains("still running"));
+
+        app.sidebar.confirm = None;
+        app.start_branch_input();
+        assert!(app.sidebar.input.is_none(), "no dialog during a write");
+        app.start_stash_input();
+        assert!(app.sidebar.input.is_none());
+    }
+
+    #[test]
+    fn v_opens_a_range_and_escape_drops_it_before_the_window() {
+        let mut app = app_with(vec![
+            change("a.txt", Stage::Unstaged, 'M'),
+            change("b.txt", Stage::Unstaged, 'M'),
+        ]);
+        app.focus_sidebar();
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.range_anchor.is_some(), "v opens a range");
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.range_anchor.is_some(), "moving extends it");
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.range_anchor.is_none(), "Esc cancels the range");
+        assert!(app.status.contains("range off"));
+        assert!(
+            matches!(app.focus, Focus::Sidebar),
+            "the range closed, the window did not"
+        );
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(
+            matches!(app.focus, Focus::Input),
+            "a second Esc closes the window"
+        );
+    }
+
+    #[test]
+    fn a_range_covers_every_row_between_the_anchor_and_the_cursor() {
+        let mut app = app_with(vec![
+            change("a.txt", Stage::Unstaged, 'M'),
+            change("b.txt", Stage::Unstaged, 'M'),
+            change("c.txt", Stage::Untracked, '?'),
+        ]);
+        app.focus_sidebar();
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        let mut paths: Vec<String> = app
+            .target_paths()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, vec!["a.txt", "b.txt", "c.txt"]);
+        // The range only spans rows between anchor and cursor, so a `k` back
+        // to the middle narrows it again.
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
+        assert_eq!(app.target_paths().len(), 2);
+    }
+
+    #[test]
+    fn staging_a_range_runs_one_add_with_every_path() {
+        let mut app = app_with(vec![
+            change("a.txt", Stage::Unstaged, 'M'),
+            change("b.txt", Stage::Unstaged, 'M'),
+        ]);
+        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-range-stage"));
+        app.focus_sidebar();
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.op.is_some(), "one write was started");
+        assert_eq!(app.status, "git add -- a.txt b.txt…");
+        assert!(app.sidebar.range_anchor.is_none(), "the range is consumed");
+    }
+
+    #[test]
+    fn capital_a_stages_everything_and_discards_ask_first() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-stage-all"));
+        app.focus_sidebar();
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
+        assert_eq!(app.status, "git add -A…");
+
+        app.sidebar.op = None;
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE), &tx);
+        let confirm = app.sidebar.confirm.as_ref().expect("D asks first");
+        assert_eq!(confirm.args, vec!["checkout", "--", "."]);
+        assert_eq!(confirm.then, vec![vec!["clean", "-fd"]]);
+    }
+
+    #[test]
+    fn capital_r_prefills_the_branch_name_for_a_rename() {
+        let mut app = app_with(Vec::new());
+        app.sidebar.branch_rows = vec![BranchRow {
+            name: "feature".into(),
+            ..BranchRow::default()
+        }];
+        app.focus_sidebar();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE), &tx);
+        let input = app.sidebar.input.as_ref().expect("a dialog opens");
+        assert_eq!(input.kind, SidebarInputKind::RenameBranch);
+        assert_eq!(input.input.text, "feature");
+        assert_eq!(app.sidebar.rename_base.as_deref(), Some("feature"));
+
+        // The rename runs as `git branch -m old new`.
+        app.sidebar
+            .input
+            .as_mut()
+            .unwrap()
+            .input
+            .set_text("renamed".into());
+        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-rename"));
+        app.commit_input_done();
+        assert_eq!(app.status, "git branch -m feature renamed…");
+    }
+
+    #[test]
+    fn question_mark_lists_the_keys_of_the_panel() {
+        let mut app = app_with(Vec::new());
+        app.focus_sidebar();
+        let tx = tx();
+        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT), &tx);
+        let view = app.text_view.as_ref().expect("the help opens in a view");
+        assert!(view.title.contains("git changes"));
+        let body = view.lines.join("\n");
+        assert!(body.contains("range select"), "{body}");
+        assert!(body.contains("Space e"), "{body}");
     }
 }

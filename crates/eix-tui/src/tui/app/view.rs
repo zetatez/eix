@@ -17,12 +17,16 @@ impl App {
         // closed popup stops re-sending its old rectangle.
         clear_repaint_hints(frame);
 
+        // `Space e` hands the whole frame to the git panel: no prompt box, no
+        // status bar, so every row belongs to the three bands.
+        let fullscreen_git = self.sidebar.enabled && self.sidebar.fullscreen;
+
         // Grow with the draft up to a small cap so long command lines are
         // readable; beyond that the editor scrolls instead of taking the pane.
         // The status bar and the `:` line own the bottom two rows when the
         // terminal has room for them; very short terminals only show the
         // command line while it is open.
-        let show_cmdline = self.cmdline.is_some() || area.height >= 7;
+        let show_cmdline = !fullscreen_git && (self.cmdline.is_some() || area.height >= 7);
         let status_height = u16::from(area.height >= 7);
         let cmdline_height = u16::from(show_cmdline);
         let inner_width = area.width.saturating_sub(4).max(1) as usize;
@@ -30,7 +34,9 @@ impl App {
         // The deny-reason dialog reuses the prompt slot; it needs exactly one
         // input row plus its borders, so the draft's row count must not shrink
         // it off screen.
-        let input_height = if self.reason_prompt.is_some() {
+        let input_height = if fullscreen_git {
+            0
+        } else if self.reason_prompt.is_some() {
             3
         } else {
             prompt_input_height_for_rows(area.height, input_layout.segments.len())
@@ -48,7 +54,10 @@ impl App {
         // attention; keep its box glyphs muted while titles and internal
         // dividers stay at full contrast.
         soften_outer_border(frame, chunks[0], self.theme);
-        if self.reason_prompt.is_some() {
+        if fullscreen_git {
+            // The git window owns the frame; the prompt box stays hidden until
+            // the window is closed again.
+        } else if self.reason_prompt.is_some() {
             self.draw_reason_prompt(frame, chunks[1]);
         } else {
             self.draw_input(frame, chunks[1], input_layout);
@@ -98,6 +107,9 @@ impl App {
         if self.error.is_some() {
             self.draw_error_dialog(frame, area);
         }
+        // Typing a branch or worktree name happens in a dialog over the panel,
+        // so the three bands never reflow while the answer is typed.
+        self.draw_sidebar_input_popup(frame, area);
 
         let now = Instant::now();
         self.expire_toasts(now);
@@ -177,7 +189,10 @@ impl App {
             // Losing focus (`Esc`, `i` or `q`) brings the sessions straight
             // back, so no extra state has to be unwound.
             if self.sidebar_preview_active() {
-                self.refresh_sidebar_preview();
+                // The preview is built after the cursor settles (see
+                // `PREVIEW_DEBOUNCE`); drawing only reads what is cached, so a
+                // held `j` never queues a `git diff` per frame.
+                self.poll_sidebar_preview();
                 self.draw_sidebar_preview(frame, pane_area);
                 return;
             }
