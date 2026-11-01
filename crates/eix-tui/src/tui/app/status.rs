@@ -201,7 +201,9 @@ impl App {
             let (status, status_color) = if self.connected {
                 (
                     self.status_glyph(session.status),
-                    composer_status_color(session.status, theme),
+                    // The statusline only shows the focused session, so a
+                    // finished turn there has been seen: green, not orange.
+                    status_icon_color(session.status, false, theme),
                 )
             } else {
                 ("offline".to_string(), composer_danger(theme))

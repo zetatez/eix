@@ -7487,8 +7487,54 @@ fn running_pane_icon_rotates_and_uses_status_color() {
         .collect();
     assert!(!icons.is_empty(), "idle icon missing");
     assert!(
-        icons.iter().all(|cell| cell.fg == composer_warn(app.theme)),
-        "idle icon should be orange"
+        icons
+            .iter()
+            .all(|cell| cell.fg == composer_success(app.theme)),
+        "a finished turn the user is looking at turns green"
+    );
+}
+
+#[test]
+fn a_finished_background_session_shows_an_orange_icon_until_viewed() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b"]);
+    app.layout = PaneLayout::Tabby;
+    app.focused = 0;
+    app.notification(turn_completed("b", None, false), &tx);
+    assert!(app.views[1].unread);
+
+    let backend = ratatui::backend::TestBackend::new(80, 20);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let icons: Vec<_> = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .filter(|cell| cell.symbol() == "□")
+        .map(|cell| cell.fg)
+        .collect();
+    let unseen = status_icon_color(SessionStatus::Idle, true, app.theme);
+    let seen = status_icon_color(SessionStatus::Idle, false, app.theme);
+    assert_ne!(unseen, seen, "the two states need distinct colours");
+    assert!(
+        icons.contains(&unseen),
+        "the unseen finished session keeps the orange icon"
+    );
+    assert!(icons.contains(&seen), "the focused session's icon is green");
+
+    // Looking at the pane marks the turn as seen, so the orange goes away.
+    app.focus_pane(1);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .filter(|cell| cell.symbol() == "□")
+            .all(|cell| cell.fg == composer_success(app.theme)),
+        "viewing the finished session turns its icon green"
     );
 }
 

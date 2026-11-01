@@ -920,8 +920,11 @@ impl App {
                             pane,
                             Span::styled(
                                 format!("{} ", session.status.symbol()),
-                                Style::default()
-                                    .fg(composer_status_color(session.status, self.theme)),
+                                Style::default().fg(status_icon_color(
+                                    session.status,
+                                    unread,
+                                    self.theme,
+                                )),
                             ),
                             Span::styled(
                                 pad_to(&truncate(&session.name, 28), 28),

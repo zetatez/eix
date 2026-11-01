@@ -235,7 +235,7 @@ impl App {
             } else {
                 Style::default().fg(composer_muted(theme))
             };
-            let mut icon_style = Style::default().fg(composer_status_color(status, theme));
+            let mut icon_style = Style::default().fg(status_icon_color(status, unread, theme));
             if active {
                 icon_style = icon_style.add_modifier(Modifier::BOLD);
             }
@@ -547,10 +547,11 @@ impl App {
             title_style = title_style.bg(background);
             block = block.style(Style::default().bg(background));
         }
-        // Keep the session name in the border color, but make the running
-        // quadrant green and the idle glyph gray so the state is obvious.
+        // Keep the session name in the border color; the status glyph carries
+        // the state colour instead (blue while running, orange for a finished
+        // turn that has not been seen yet, green once it has).
         let status = view.session.status;
-        let icon_style = title_style.fg(composer_status_color(status, theme));
+        let icon_style = title_style.fg(status_icon_color(status, unread, theme));
         // Only the focused session name is underscored, so the title stays
         // quiet while the active window is easy to find.
         let name_style = if focused {

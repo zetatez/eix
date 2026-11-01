@@ -5021,15 +5021,26 @@ fn blend_color(base: Color, tint: Color, amount: f32) -> Color {
 /// transcript instead of the brighter ANSI colors.
 fn composer_status_color(status: SessionStatus, theme: Theme) -> Color {
     match status {
-        // The hollow square is the "turn finished" mark, so it carries the
-        // warning colour; the running spinner keeps the accent blue and reads
-        // as progress rather than as success.
-        SessionStatus::Idle => composer_warn(theme),
+        // The running spinner keeps the accent blue: progress should not read
+        // as success.
+        SessionStatus::Idle => composer_success(theme),
         SessionStatus::Running => composer_accent(theme),
         SessionStatus::AwaitingApproval => composer_warn(theme),
         SessionStatus::AwaitingInput => composer_accent(theme),
         SessionStatus::Error => composer_danger(theme),
         SessionStatus::Paused => composer_text(theme),
+    }
+}
+
+/// Colour for a session's status icon. The hollow square is the "turn
+/// finished" mark: it stays orange while the finished turn has not been looked
+/// at, and turns success green once the user has seen that pane. The orange is
+/// the house accent rather than the theme's `string` slot, because `light-eix`
+/// paints `string` and `diff_add` the same green.
+fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color {
+    match status {
+        SessionStatus::Idle if unread => readable_mode_color(COMPOSER_ORANGE, theme),
+        _ => composer_status_color(status, theme),
     }
 }
 
