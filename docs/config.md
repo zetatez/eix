@@ -286,11 +286,12 @@ end of the `/colorscheme` picker.
 The authoritative list of built-in presets is the comment block above `[theme]` in
 [`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.
 Modus uses the standard [Operandi / Vivendi palettes](https://github.com/protesilaos/modus-themes).
+Everforest uses the [Medium backgrounds](https://github.com/sainnhe/everforest), and
 Ayu uses [Light / Dark, not Mirage](https://github.com/ayu-theme/ayu-colors).
 Kanagawa uses [Wave](https://github.com/rebelot/kanagawa.nvim), and PaperColor uses the
 [default light palette](https://github.com/NLKNguyen/papercolor-theme).
-The Ayu presets, Kanagawa and PaperColor adapt some text colors for readability;
-all seven text slots in these six presets have at least 4.5:1 contrast against their background.
+The Ayu presets, light Everforest, Kanagawa and PaperColor adapt some text colors for readability;
+all seven text slots in these eight presets have at least 4.5:1 contrast against their background.
 `preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.

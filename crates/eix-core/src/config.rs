@@ -996,7 +996,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 23] = [
+pub const THEME_PRESETS: [ThemePreset; 25] = [
     ThemePreset {
         name: "light-ayu",
         description: "Ayu Light (readability adapted)",
@@ -1127,6 +1127,34 @@ pub const THEME_PRESETS: [ThemePreset; 23] = [
         diff_add: Some("#80b979"),
         diff_delete: Some("#ec5f66"),
         panel: Some("#202627"),
+    },
+    ThemePreset {
+        name: "light-everforest",
+        description: "Everforest Light Medium (readability adapted)",
+        // sainnhe/everforest autoload/everforest.vim, medium backgrounds.
+        // Muted light accents are darkened without changing their hue roles.
+        background: Some("#fdf6e3"),
+        normal: Some("#5c6a72"),
+        comment: Some("#606e5e"),
+        string: Some("#5c6b00"),
+        function: Some("#256b91"),
+        error: Some("#bc3937"),
+        diff_add: Some("#5c6b00"),
+        diff_delete: Some("#bc3937"),
+        panel: Some("#f4f0d9"),
+    },
+    ThemePreset {
+        name: "dark-everforest",
+        description: "Everforest Dark Medium",
+        background: Some("#2d353b"),
+        normal: Some("#d3c6aa"),
+        comment: Some("#9da9a0"),
+        string: Some("#a7c080"),
+        function: Some("#7fbbb3"),
+        error: Some("#e67e80"),
+        diff_add: Some("#a7c080"),
+        diff_delete: Some("#e67e80"),
+        panel: Some("#343f44"),
     },
     ThemePreset {
         name: "light-github",
@@ -4652,8 +4680,6 @@ persistent_mode = true
             "light-solarized",
             "light-breakers",
             "light-gruvbox",
-            "light-everforest",
-            "dark-everforest",
         ] {
             assert!(theme_preset(old).is_none(), "{old} should be gone");
         }
@@ -4746,6 +4772,8 @@ persistent_mode = true
         for name in [
             "light-modus",
             "dark-modus",
+            "light-everforest",
+            "dark-everforest",
             "light-ayu",
             "dark-ayu",
             "dark-kanagawa",
