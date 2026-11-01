@@ -7464,8 +7464,8 @@ fn running_pane_icon_rotates_and_uses_status_color() {
     assert!(
         icons
             .iter()
-            .all(|cell| cell.fg == composer_success(app.theme)),
-        "running icon should be green"
+            .all(|cell| cell.fg == composer_accent(app.theme)),
+        "running icon should be blue"
     );
 
     app.tick = 1;
@@ -7487,10 +7487,8 @@ fn running_pane_icon_rotates_and_uses_status_color() {
         .collect();
     assert!(!icons.is_empty(), "idle icon missing");
     assert!(
-        icons
-            .iter()
-            .all(|cell| cell.fg == composer_muted(app.theme)),
-        "idle icon should be gray"
+        icons.iter().all(|cell| cell.fg == composer_warn(app.theme)),
+        "idle icon should be orange"
     );
 }
 

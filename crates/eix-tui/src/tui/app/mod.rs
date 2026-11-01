@@ -5021,8 +5021,11 @@ fn blend_color(base: Color, tint: Color, amount: f32) -> Color {
 /// transcript instead of the brighter ANSI colors.
 fn composer_status_color(status: SessionStatus, theme: Theme) -> Color {
     match status {
-        SessionStatus::Idle => composer_muted(theme),
-        SessionStatus::Running => composer_success(theme),
+        // The hollow square is the "turn finished" mark, so it carries the
+        // warning colour; the running spinner keeps the accent blue and reads
+        // as progress rather than as success.
+        SessionStatus::Idle => composer_warn(theme),
+        SessionStatus::Running => composer_accent(theme),
         SessionStatus::AwaitingApproval => composer_warn(theme),
         SessionStatus::AwaitingInput => composer_accent(theme),
         SessionStatus::Error => composer_danger(theme),

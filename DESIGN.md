@@ -261,8 +261,9 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 - 输入框下方保留一条 Vim 风格 statusline：左侧依次是 `N/I/V/VL · SessionMode · <状态图标> ·
   模型 · provider · reasoning`（模式徽标 `I` 绿 / `N` 蓝 / `V` 琥珀，命令行激活时显示 `C`；
   失焦时降低对比度；
-  Plan 琥珀、Build 蓝色、Auto 淡橙、Full 粉红；idle 显示 `□`，running 显示盲文点旋转动画，
-  其他状态显示符号和状态名；四种模式固定 5 列宽（Build 最长），切换时状态栏不位移）。
+  Plan 琥珀、Build 蓝色、Auto 淡橙、Full 粉红；idle 显示橙色的 `□`（turn 已结束），
+  running 显示蓝色的盲文点旋转动画，其他状态显示符号和状态名；四处（statusline、pane 标题、
+  tab、session picker）共用同一套图标配色；四种模式固定 5 列宽（Build 最长），切换时状态栏不位移）。
   右侧靠右显示 `cwd（~ 缩写） · git 分支`；
   worktree/图片数、运行中的 integration 状态，以及多 pane 时的 `当前/总数`、排队数和 attention
   数在空间允许时出现在中部或右侧，变窄时优先保留 cwd/branch。只有没有其他可见反馈的失败、
