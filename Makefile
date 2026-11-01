@@ -1,19 +1,17 @@
-# eix workspace shortcuts.
+# eix workspace shortcuts. `make` lists targets plus host details.
 #
-#   make                  # show help (including detected distro and glibc)
-#   make build            # debug build
-#   make release          # release build + native package for this distro
-#   make dist             # every package format this host can build
-#   make dist-glibc       # build in a glibc-old container, then package
-#   make compat           # smoke-test the binaries on supported distros
-#   make test             # all workspace tests
-#   make run ARGS=doctor  # run eix with arguments
-#   make install          # install to ~/.local/bin (PREFIX overridable)
-#   make clean            # clean build and packaging artifacts
+#   make build            debug build
+#   make release          release build + native package for this distro
+#   make dist             every package format this host can build
+#   make dist-glibc       build in a glibc-old container, then package
+#   make compat           smoke-test the release binaries on supported distros
+#   make test             all workspace tests
+#   make run ARGS=doctor  run eix with arguments
+#   make install          install to ~/.local/bin (PREFIX overridable)
+#   make clean            remove build and packaging artifacts
 #
-# Package selection is distribution-aware: `ID`/`ID_LIKE` from
-# /etc/os-release chooses the native format (pacman on Arch, .deb on
-# Debian/Ubuntu, .rpm on Fedora/RHEL/openSUSE, tarball anywhere else), and
+# Packaging is distribution-aware: `ID`/`ID_LIKE` from /etc/os-release picks
+# the native format (pacman, .deb, .rpm, tarball), and
 # `make dist-linux DIST_FORMATS="deb rpm tar"` overrides what gets built.
 
 CARGO ?= cargo
@@ -25,80 +23,100 @@ BINDIR ?= $(PREFIX)/bin
 ARGS ?=
 DIST_DIR ?= dist
 STAGE_DIR = $(DIST_DIR)/stage
+RPM_BUILDDIR = $(abspath $(DIST_DIR))/rpm
 MAKEPKG_BUILDDIR = $(abspath $(DIST_DIR))/makepkg
 
 VERSION ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
-
 UNAME_S := $(shell uname -s 2>/dev/null || echo unknown)
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
 
-# Distribution facts. `ID_LIKE` covers derivatives (Linux Mint → ubuntu debian,
-# Rocky → rhel centos fedora, Manjaro → arch), so `make package` picks the
-# format the distribution actually uses instead of the first tool on PATH.
-OS_RELEASE := $(wildcard /etc/os-release)
-DISTRO_ID := $(if $(OS_RELEASE),$(shell . $(OS_RELEASE) 2>/dev/null && printf '%s' "$$ID"))
-DISTRO_LIKE := $(if $(OS_RELEASE),$(shell . $(OS_RELEASE) 2>/dev/null && printf '%s' "$$ID_LIKE"))
-DISTRO_NAME := $(if $(OS_RELEASE),$(shell . $(OS_RELEASE) 2>/dev/null && printf '%s' "$$PRETTY_NAME"))
-DISTRO_KEYS := $(DISTRO_ID) $(DISTRO_LIKE)
-# Empty on musl; `make dist-glibc` is the portable path when this is empty or
-# newer than GLIBC_FLOOR.
-LIBC_VERSION := $(shell getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $$2}')
+# Artifact names use host labels (x86_64/arm64/armv7); Debian, RPM, and the
+# Homebrew formula keep their own spellings. Unknown keys map to themselves,
+# so a new architecture still builds before its aliases are added here.
+pkg_x86_64  := x86_64
+pkg_amd64   := x86_64
+pkg_aarch64 := arm64
+pkg_armv7l  := armv7
+deb_x86_64  := amd64
+deb_armv7   := armhf
+rpm_arm64   := aarch64
+rpm_armv7   := armv7hl
+brew_x86_64 := EixX8664
+brew_arm64  := EixArm64
+brew_armv7  := EixArmv7
+os_Linux    := linux
+os_Darwin   := macos
 
-# Normalize host architecture for artifact names and Debian control files.
-PKG_ARCH := $(if $(filter x86_64 amd64,$(UNAME_M)),x86_64,$(if $(filter aarch64 arm64,$(UNAME_M)),arm64,$(if $(filter armv7l armv7,$(UNAME_M)),armv7,$(UNAME_M))))
-DEB_ARCH := $(if $(filter x86_64 amd64,$(UNAME_M)),amd64,$(if $(filter aarch64 arm64,$(UNAME_M)),arm64,$(if $(filter armv7l armv7,$(UNAME_M)),armhf,$(UNAME_M))))
-OS_NAME := $(if $(filter Linux,$(UNAME_S)),linux,$(if $(filter Darwin,$(UNAME_S)),macos,$(shell echo '$(UNAME_S)' | tr '[:upper:]' '[:lower:]')))
+# $(call table,prefix,key) -> $(prefix_key), falling back to the key itself.
+table = $(or $($(1)_$(2)),$(2))
+
+PKG_ARCH   := $(call table,pkg,$(UNAME_M))
+DEB_ARCH   := $(call table,deb,$(PKG_ARCH))
+RPM_ARCH   := $(call table,rpm,$(PKG_ARCH))
+BREW_CLASS := $(or $(brew_$(PKG_ARCH)),Eix)
+OS_NAME    := $(or $(os_$(UNAME_S)),$(shell printf '%s' '$(UNAME_S)' | tr '[:upper:]' '[:lower:]'))
+
+ARCHIVE      = $(DIST_DIR)/eix-$(VERSION)-$(OS_NAME)-$(PKG_ARCH).tar.gz
+DEB_FILE     = $(DIST_DIR)/eix_$(VERSION)_$(PKG_ARCH).deb
+BREW_FORMULA = $(DIST_DIR)/eix-$(PKG_ARCH).rb
 
 ifeq ($(UNAME_S),Darwin)
 MACOSX_DEPLOYMENT_TARGET ?= 11.0
 export MACOSX_DEPLOYMENT_TARGET
 endif
 
-ARCHIVE = $(DIST_DIR)/eix-$(VERSION)-$(OS_NAME)-$(PKG_ARCH).tar.gz
-BREW_FORMULA = $(DIST_DIR)/eix-$(PKG_ARCH).rb
-BREW_CLASS := $(if $(filter x86_64,$(PKG_ARCH)),EixX8664,$(if $(filter arm64,$(PKG_ARCH)),EixArm64,$(if $(filter armv7,$(PKG_ARCH)),EixArmv7,Eix)))
-# Artifact names use host labels (x86_64/arm64); DEBIAN/control keeps Debian
-# architecture names (amd64/arm64/armhf) so dpkg accepts the package.
-DEB_FILE = $(DIST_DIR)/eix_$(VERSION)_$(PKG_ARCH).deb
-# RPM spells arm64/armv7 its own way.
-RPM_ARCH := $(if $(filter x86_64,$(PKG_ARCH)),x86_64,$(if $(filter arm64,$(PKG_ARCH)),aarch64,$(if $(filter armv7,$(PKG_ARCH)),armv7hl,$(PKG_ARCH))))
-RPM_BUILDDIR = $(abspath $(DIST_DIR))/rpm
-# Used only when `rpmbuild` is missing on the host.
-RPM_IMAGE ?= fedora:latest
+# Distribution family from ID/ID_LIKE; derivatives match through ID_LIKE
+# (Mint -> debian, Rocky -> rhel, Manjaro -> arch).
+OS_RELEASE := $(wildcard /etc/os-release)
+osrel = $(if $(OS_RELEASE),$(shell . $(OS_RELEASE) 2>/dev/null && printf '%s' "$$$(1)"))
+DISTRO_ID := $(call osrel,ID)
+DISTRO_LIKE := $(call osrel,ID_LIKE)
+DISTRO_NAME := $(call osrel,PRETTY_NAME)
+fam_arch := arch manjaro endeavouros artix garuda
+fam_deb := debian ubuntu
+fam_rpm := fedora rhel centos rocky almalinux ol amzn suse opensuse sles
+DISTRO_FORMAT := $(or $(firstword $(foreach f,arch deb rpm, \
+	$(if $(filter $(fam_$(f)),$(DISTRO_ID) $(DISTRO_LIKE)),$(f)))),tar)
+NATIVE_FORMAT := $(if $(filter Darwin,$(UNAME_S)),darwin,$(DISTRO_FORMAT))
+DIST_FORMATS ?=
 
-# Oldest glibc a release artifact must run on. Keep in sync with README.md and
-# packaging/rpm/eix.spec.in. `make dist-glibc` builds inside GLIBC_IMAGE so the
-# ELF version requirements stay at or below this floor.
+# Oldest glibc a release artifact must run on. Empty on musl; `make dist-glibc`
+# is the portable path when this is empty or newer than the floor. Keep the
+# floor in sync with README.md and packaging/rpm/eix.spec.in.
+LIBC_VERSION := $(shell getconf GNU_LIBC_VERSION 2>/dev/null | awk '{print $$2}')
 GLIBC_FLOOR ?= 2.35
 GLIBC_IMAGE ?= ubuntu:22.04
 GLIBC_TARGET_DIR ?= $(abspath $(CARGO_TARGET_DIR))/glibc
 GLIBC_CACHE ?= eix-glibc-build
 
-# Native package format, and the formats `make dist-linux` builds by default
-# (empty = every format whose tooling is installed, plus the tarball).
-DISTRO_FORMAT := $(if $(filter arch manjaro endeavouros artix garuda,$(DISTRO_KEYS)),arch, \
-	$(if $(filter debian ubuntu,$(DISTRO_KEYS)),deb, \
-	$(if $(filter fedora rhel centos rocky almalinux ol amzn suse opensuse sles,$(DISTRO_KEYS)),rpm,tar)))
-NATIVE_FORMAT := $(if $(filter Darwin,$(UNAME_S)),darwin,$(DISTRO_FORMAT))
-DIST_FORMATS ?=
+# Used only when `rpmbuild` is missing on the host.
+RPM_IMAGE ?= fedora:latest
 
-# `make dist-glibc` reuses its container build; it must not rebuild on the host
-# (that would overwrite the portable binaries with host-glibc ones).
+# `make dist-glibc` packages the container build; it must not rebuild on the
+# host (that would replace the portable binaries with host-glibc ones).
 SKIP_BUILD ?=
 BUILD_DEPS = $(if $(SKIP_BUILD),,build-release)
+
+# $(call stage,bin_dir,doc_dir): install release binaries and docs into a tree.
+stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
+	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
+	&& install -m 0644 README.md DESIGN.md '$(2)/'
+
+# $(call unstage,dir): drop a staging tree, then the shared parent if empty.
+unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 
 .DEFAULT_GOAL := help
 
 .PHONY: help build build-release build-glibc test run deps install release package \
-	package-arch package-deb package-rpm package-darwin package-brew package-tar \
-	compat compat-glibc glibc-note dist dist-linux dist-darwin dist-glibc clean
+	package-arch package-deb package-rpm package-darwin package-tar \
+	compat compat-glibc dist dist-linux dist-glibc clean
 
 help: ## Show this help
 	@printf 'Usage: make [target]\n\nTargets:\n'
 	@awk 'BEGIN {FS = ":.*##"} /^[a-z0-9-]+:.*##/ {printf "  make %-15s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
 	@printf '\nVersion: %s\nHost: %s %s\nArtifacts: %s\nInstall prefix: %s\n' \
 		'$(VERSION)' '$(OS_NAME)' '$(PKG_ARCH)' '$(abspath $(DIST_DIR))' '$(PREFIX)'
-	@printf 'Distro: %s [%s]\n' '$(if $(DISTRO_NAME),$(DISTRO_NAME),unknown)' '$(or $(DISTRO_ID),n/a)'
+	@printf 'Distro: %s [%s]\n' '$(or $(DISTRO_NAME),unknown)' '$(or $(DISTRO_ID),n/a)'
 	@printf 'GLIBC: %s (supported floor %s)\n' '$(or $(LIBC_VERSION),n/a)' '$(GLIBC_FLOOR)'
 	@printf 'Native package: %s\n' '$(NATIVE_FORMAT)'
 	@printf 'Portable build: %s via `make dist-glibc`\n' '$(GLIBC_IMAGE)'
@@ -131,7 +149,7 @@ deps: ## Check build tools and print this distribution's install command
 		printf 'optional: bubblewrap (command sandbox)\n'; \
 		exit 1; \
 	fi; \
-	printf 'build tools present on %s\n' '$(if $(DISTRO_NAME),$(DISTRO_NAME),this host)'
+	printf 'build tools present on %s\n' '$(or $(DISTRO_NAME),this host)'
 
 release: package ## Build release and package for this OS/arch
 
@@ -143,9 +161,8 @@ install: build-release ## Build release and install eix/eixd to PREFIX/bin
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
-# Warn (never fail) when packaging on a host whose glibc is newer than the
-# supported floor: the binaries will still work here, but not on the oldest
-# distributions. `make dist-glibc` is the portable path.
+# Warn (never fail) when packaging against a newer glibc than the supported
+# floor: the binaries work here, but not on the oldest distributions.
 glibc-note:
 	@if [ '$(UNAME_S)' = Linux ] && [ -z '$(SKIP_BUILD)' ] && [ -n '$(LIBC_VERSION)' ]; then \
 		newest=$$(printf '%s\n%s\n' '$(LIBC_VERSION)' '$(GLIBC_FLOOR)' | sort -V | tail -n 1); \
@@ -162,26 +179,21 @@ package-arch: $(BUILD_DEPS) ## Build an Arch Linux package with makepkg
 	}
 	@mkdir -p '$(DIST_DIR)' '$(MAKEPKG_BUILDDIR)'
 	BUILDDIR='$(MAKEPKG_BUILDDIR)' PKGDEST='$(abspath $(DIST_DIR))' makepkg -f --noconfirm
-	@printf 'Arch package: %s\n' "$$(PKGDEST='$(abspath $(DIST_DIR))' makepkg --packagelist | head -n 1)"
+	@printf 'Arch package: %s\n' "$$(ls -t '$(DIST_DIR)'/*.pkg.tar.* | head -n 1)"
 
 package-deb: $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
 	@command -v dpkg-deb >/dev/null 2>&1 || { \
 		printf 'dpkg-deb not found (install dpkg or run on Debian/Ubuntu)\n' >&2; exit 1; \
 	}
 	@rm -rf '$(STAGE_DIR)/deb'
-	@mkdir -p '$(STAGE_DIR)/deb/DEBIAN' \
-		'$(STAGE_DIR)/deb/usr/bin' \
+	@mkdir -p '$(STAGE_DIR)/deb/DEBIAN' '$(STAGE_DIR)/deb/usr/bin' \
 		'$(STAGE_DIR)/deb/usr/share/doc/eix'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(STAGE_DIR)/deb/usr/bin/eix'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(STAGE_DIR)/deb/usr/bin/eixd'
-	install -m 0644 README.md '$(STAGE_DIR)/deb/usr/share/doc/eix/README.md'
-	install -m 0644 DESIGN.md '$(STAGE_DIR)/deb/usr/share/doc/eix/DESIGN.md'
-	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6 (>= 2.35), libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
-		'$(VERSION)' '$(DEB_ARCH)' > '$(STAGE_DIR)/deb/DEBIAN/control'
+	$(call stage,$(STAGE_DIR)/deb/usr/bin,$(STAGE_DIR)/deb/usr/share/doc/eix)
+	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6 (>= %s), libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
+		'$(VERSION)' '$(DEB_ARCH)' '$(GLIBC_FLOOR)' > '$(STAGE_DIR)/deb/DEBIAN/control'
 	@chmod 0644 '$(STAGE_DIR)/deb/DEBIAN/control'
 	dpkg-deb --root-owner-group --build '$(STAGE_DIR)/deb' '$(DEB_FILE)'
-	@rm -rf '$(STAGE_DIR)/deb'
-	@rmdir '$(STAGE_DIR)' 2>/dev/null || true
+	@$(call unstage,$(STAGE_DIR)/deb)
 	@printf 'Debian package: %s\n' '$(DEB_FILE)'
 
 package-rpm: package-tar ## Build a Fedora/RHEL RPM (rpmbuild, or a Fedora container)
@@ -209,20 +221,16 @@ package-tar: $(BUILD_DEPS) ## Build a portable tar.gz for this OS/arch
 	@mkdir -p '$(DIST_DIR)'
 	@rm -rf '$(STAGE_DIR)/tar' '$(ARCHIVE)'
 	@mkdir -p '$(STAGE_DIR)/tar/eix-$(VERSION)'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(STAGE_DIR)/tar/eix-$(VERSION)/eix'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(STAGE_DIR)/tar/eix-$(VERSION)/eixd'
-	install -m 0644 README.md '$(STAGE_DIR)/tar/eix-$(VERSION)/README.md'
-	install -m 0644 DESIGN.md '$(STAGE_DIR)/tar/eix-$(VERSION)/DESIGN.md'
-	tar -czf '$(ARCHIVE)' -C '$(STAGE_DIR)/tar' 'eix-$(VERSION)'
-	@rm -rf '$(STAGE_DIR)/tar'
-	@rmdir '$(STAGE_DIR)' 2>/dev/null || true
+	$(call stage,$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION))
+	@tar -czf '$(ARCHIVE)' -C '$(STAGE_DIR)/tar' 'eix-$(VERSION)'
+	@$(call unstage,$(STAGE_DIR)/tar)
 	@printf 'Portable archive: %s\n' '$(ARCHIVE)'
 
 package-darwin: ## Build Darwin/macOS tar.gz + Homebrew binary formula
 	@[ "$(UNAME_S)" = "Darwin" ] || { \
 		printf 'macOS packages must be built on macOS (current host: %s)\n' '$(UNAME_S)' >&2; exit 1; \
 	}
-	@$(MAKE) package-tar
+	@$(MAKE) --no-print-directory package-tar
 	@command -v shasum >/dev/null 2>&1 || command -v sha256sum >/dev/null 2>&1 || { \
 		printf 'shasum or sha256sum is required to build the Homebrew formula\n' >&2; exit 1; \
 	}
@@ -240,39 +248,30 @@ package-darwin: ## Build Darwin/macOS tar.gz + Homebrew binary formula
 	printf 'macOS package: %s\nHomebrew formula: %s\nInstall: brew install --formula %s\n' \
 		'$(ARCHIVE)' '$(BREW_FORMULA)' '$(BREW_FORMULA)'
 
-package-brew: package-darwin
-	@:
-
 dist: ## Build every package format this host can build
-	@case "$(UNAME_S)" in \
-		Linux) $(MAKE) dist-linux ;; \
-		Darwin) $(MAKE) dist-darwin ;; \
-		*) printf 'unsupported OS: %s\n' "$(UNAME_S)" >&2; exit 1 ;; \
+	@case '$(UNAME_S)' in \
+		Linux) $(MAKE) --no-print-directory dist-linux ;; \
+		Darwin) $(MAKE) --no-print-directory package-darwin ;; \
+		*) printf 'unsupported OS: %s\n' '$(UNAME_S)' >&2; exit 1 ;; \
 	esac
 
 dist-linux: glibc-note
-	@set -e; \
-	formats='$(DIST_FORMATS)'; \
-	skipped=''; \
+	@set -e; formats='$(DIST_FORMATS)'; \
 	if [ -z "$$formats" ]; then \
 		formats='tar'; \
-		if command -v makepkg >/dev/null 2>&1 && command -v pacman >/dev/null 2>&1; then \
-			formats="arch $$formats"; \
-		else skipped="$$skipped arch (makepkg)"; fi; \
-		if command -v dpkg-deb >/dev/null 2>&1; then \
-			formats="deb $$formats"; \
-		else skipped="$$skipped deb (dpkg-deb)"; fi; \
-		if command -v rpmbuild >/dev/null 2>&1; then \
-			formats="rpm $$formats"; \
-		else skipped="$$skipped rpm (rpmbuild)"; fi; \
+		for want in arch:makepkg deb:dpkg-deb rpm:rpmbuild; do \
+			name=$${want%%:*}; tool=$${want#*:}; \
+			if command -v $$tool >/dev/null 2>&1; then \
+				formats="$$name $$formats"; \
+			else \
+				printf 'skipping %s (no %s)\n' "$$name" "$$tool"; \
+			fi; \
+		done; \
 	fi; \
 	for format in $$formats; do \
 		printf '==> %s\n' "$$format"; \
 		$(MAKE) --no-print-directory package-$$format; \
 	done; \
-	if [ -n "$$skipped" ]; then \
-		printf 'skipped, tooling missing:%s\n' "$$skipped"; \
-	fi; \
 	printf 'artifacts in %s:\n' '$(abspath $(DIST_DIR))'; \
 	ls -1 '$(DIST_DIR)' | grep -E '\.(deb|rpm|tar\.gz|pkg\.tar\.[a-z]+)$$' | sed 's/^/  /' || true
 
@@ -309,9 +308,6 @@ compat: build-release ## Smoke-test the release binaries on supported distributi
 
 compat-glibc: build-glibc ## Smoke-test the GLIBC_FLOOR binaries on supported distributions
 	@scripts/compat.sh '$(GLIBC_TARGET_DIR)/release'
-
-dist-darwin: package-darwin
-	@:
 
 clean: ## Remove build and packaging artifacts
 	$(CARGO) clean
