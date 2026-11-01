@@ -399,7 +399,7 @@ enabled = true
 
 # --- Theme ------------------------------------------------------------------
 # Presets: light-ayu, dark-ayu, light-catppuccin, light-delek, dark-desert,
-# dark-dracula, light-eink, light-eix, dark-eix, light-everforest, dark-everforest,
+# dark-dracula, light-eink, light-eix, dark-eix,
 # light-github, dark-github, dark-gruvbox, dark-kanagawa, light-modus, dark-modus,
 # dark-monokai, light-one, dark-one, light-papercolor,
 # dark-ron, light-rose-pine, light-sixteen, dark-solarized.

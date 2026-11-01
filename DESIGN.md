@@ -447,10 +447,10 @@ prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们�
 `/colorscheme` 打开带实时预览的 colorscheme picker：上下移动立即重绘界面，`Enter` 应用，`Esc`
 恢复打开前的配色；不再通过 `/colorscheme <name>` 直接切换。内置 preset 统一命名为
 `<light|dark>-<scheme>`（如 `dark-github`、`light-github`），覆盖 GitHub、One、Monokai、
-Gruvbox Dark、Catppuccin、Rosé Pine、Sixteen、Solarized、Modus、Everforest、Ayu、Kanagawa、PaperColor 以及 Vim 的 Delek、Ron、Desert 的
-亮色/暗色版本；Modus 使用 Operandi / Vivendi，Everforest 使用 Medium，Ayu 使用 Light / Dark 而非 Mirage。
+Gruvbox Dark、Catppuccin、Rosé Pine、Sixteen、Solarized、Modus、Ayu、Kanagawa、PaperColor 以及 Vim 的 Delek、Ron、Desert 的
+亮色/暗色版本；Modus 使用 Operandi / Vivendi，Ayu 使用 Light / Dark 而非 Mirage。
 Kanagawa 使用 Wave 暗色版，PaperColor 使用默认亮色版。
-Ayu、Everforest、Kanagawa 和 PaperColor 的部分文本色为可读性做了调整；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色：
+Ayu、Kanagawa 和 PaperColor 的部分文本色为可读性做了调整；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色：
 纸白底配近黑正文、雾面海绿与亮蓝强调色，`dark-eix` 沿用同一组色相并换成深蓝灰底色，
 让公式与标题像纸上的印刷墨色而不是发光的语法色。亮色主题下
 模式徽标会保留色相并自动压暗，保证至少 3:1 的对比度。预设里的 `background` 会同时应用到转录区、
