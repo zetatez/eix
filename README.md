@@ -397,19 +397,34 @@ implementation reference live in [DESIGN.md](./DESIGN.md).
 ```sh
 make release                  # current OS/arch + native package
 make dist                     # all supported formats for this OS
+make dist-glibc               # portable packages built in ubuntu:22.04
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Requires Rust stable, `cargo`, and `make`. Packaging needs `dpkg-deb` for `.deb`
-and `rpmbuild` for `.rpm` (the target falls back to a Fedora container when
-`rpmbuild` is missing); macOS packages must be built on macOS. Artifacts go to `dist/`. CI runs
-the same checks on Linux and macOS, verifies the 1.89 MSRV, smoke-tests the
-binaries on Ubuntu/Debian/Fedora/Gentoo, and builds releases for Linux
-x86_64/aarch64 (`.deb`, `.rpm`, `.tar.gz`), macOS Intel/Apple Silicon, and Arch
-x86_64. When changing the protocol, update
-`crates/eix-core/src/protocol.rs` and [DESIGN.md](./DESIGN.md).
+Building requires Rust stable 1.89+, `cargo`, `make`, and a C toolchain; run
+`make deps` to check them and print the install command for the detected
+distribution. `make package` picks the native format from `/etc/os-release`
+(`pacman` on Arch, `.deb` on Debian/Ubuntu, `.rpm` on Fedora/RHEL/openSUSE, a
+tarball anywhere else); `make dist` builds every format whose tooling is
+installed, and `make dist-linux DIST_FORMATS="deb rpm tar"` overrides that list.
+Packaging needs `dpkg-deb` for `.deb` and `rpmbuild` for `.rpm` (the RPM target
+falls back to a Fedora container when `rpmbuild` is missing); macOS packages
+must be built on macOS. Artifacts go to `dist/`.
+
+The binaries must also start on the oldest supported distribution, which a
+build on a current workstation cannot guarantee — Rust records weak libc
+symbols as hard version requirements. `make dist-glibc` builds inside
+`ubuntu:22.04` (override with `GLIBC_IMAGE`) and packages those binaries;
+`make compat-glibc` smoke-tests them, and `make help` prints the detected
+distro, host glibc, and native format. CI runs the same checks on Linux and
+macOS, verifies the 1.89 MSRV, smoke-tests the binaries on
+Ubuntu/Debian/Fedora/Gentoo, and builds releases for Linux x86_64/aarch64
+(`.deb`, `.rpm`, `.tar.gz`), macOS Intel/Apple Silicon, and Arch x86_64.
+
+When changing the protocol, update `crates/eix-core/src/protocol.rs` and
+[DESIGN.md](./DESIGN.md).
 
 The core loop is usable: daemon, SQLite event log, streaming providers, the multi-pane TUI, the
 built-in Vim editor, tools and approvals, sandbox/snapshot/patch writes, automatic context,
