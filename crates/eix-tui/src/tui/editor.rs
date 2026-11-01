@@ -2484,7 +2484,7 @@ pub(super) fn leader_action(ch: char) -> Option<&'static str> {
         'r' => "layout-fibonacci",
         'd' => "layout-hacker",
         'l' => "layout-cycle",
-        'x' => "cancel",
+        'x' => "abort",
         _ => return None,
     })
 }

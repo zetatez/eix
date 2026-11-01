@@ -92,7 +92,7 @@ impl App {
         let text = self.input.text();
         let typed = text.strip_prefix('/').unwrap_or("").trim();
         // A complete command name must not be hijacked by a longer prefix
-        // match (`/perm` before `/permissions`, `/mode` alias before `/model`).
+        // match (`/perm` before `/permissions`).
         if let Some(spec) = matches
             .iter()
             .find(|spec| spec.name.eq_ignore_ascii_case(typed))

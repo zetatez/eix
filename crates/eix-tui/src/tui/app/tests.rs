@@ -3514,11 +3514,11 @@ fn pasting_into_the_command_line_keeps_it_on_one_line() {
     let mut app = App::new(None);
     app.open_cmdline();
 
-    app.handle_paste("/mode build\n/quit");
+    app.handle_paste("/perm build\n/quit");
 
     assert_eq!(
         app.cmdline.as_ref().map(|cmdline| cmdline.text.as_str()),
-        Some("/mode build /quit"),
+        Some("/perm build /quit"),
         "newlines cannot open a second command"
     );
 }
@@ -5956,7 +5956,7 @@ fn prompt_height_grows_for_long_drafts() {
 }
 
 #[test]
-fn esc_keeps_focus_in_the_prompt_until_a_double_press() {
+fn esc_keeps_focus_in_the_prompt_until_a_triple_press() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.focus = Focus::Input;
@@ -5971,14 +5971,21 @@ fn esc_keeps_focus_in_the_prompt_until_a_double_press() {
     app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(matches!(app.focus, Focus::Input));
     assert!(app.esc_at.is_some());
+    assert_eq!(app.esc_count, 1);
+
+    app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(matches!(app.focus, Focus::Input));
+    assert!(app.esc_at.is_some());
+    assert_eq!(app.esc_count, 2);
 
     app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(matches!(app.focus, Focus::Transcript));
     assert!(app.esc_at.is_none());
+    assert_eq!(app.esc_count, 0);
 }
 
 #[test]
-fn double_escape_after_insert_cancels_a_busy_session() {
+fn triple_escape_after_insert_aborts_a_busy_session() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     let mut session = Session::new("s1", "one", "/tmp");
@@ -5988,19 +5995,20 @@ fn double_escape_after_insert_cancels_a_busy_session() {
     app.focus = Focus::Input;
     app.input.enter_insert();
 
-    // One Esc leaves insert mode; the next two within the window cancel.
+    // One Esc leaves insert mode; the next three within the window abort.
     app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert_eq!(app.input.mode(), Mode::Normal);
-    app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-    app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-    match rx.try_recv().expect("cancel command") {
-        Command::Cancel(session_id) => assert_eq!(session_id, "s1"),
-        _ => panic!("expected a cancel command"),
+    for _ in 0..3 {
+        app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    }
+    match rx.try_recv().expect("abort command") {
+        Command::Abort(session_id) => assert_eq!(session_id, "s1"),
+        _ => panic!("expected an abort command"),
     }
 }
 
 #[test]
-fn double_escape_in_transcript_and_after_cmdline_cancels() {
+fn triple_escape_in_transcript_and_after_cmdline_aborts() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     let mut session = Session::new("s1", "one", "/tmp");
@@ -6015,11 +6023,12 @@ fn double_escape_in_transcript_and_after_cmdline_cancels() {
     assert!(app.cmdline.is_none());
     assert!(matches!(app.focus, Focus::Transcript));
 
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-    match rx.try_recv().expect("cancel command") {
-        Command::Cancel(session_id) => assert_eq!(session_id, "s1"),
-        _ => panic!("expected a cancel command"),
+    for _ in 0..3 {
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    }
+    match rx.try_recv().expect("abort command") {
+        Command::Abort(session_id) => assert_eq!(session_id, "s1"),
+        _ => panic!("expected an abort command"),
     }
 }
 
@@ -6462,14 +6471,22 @@ fn ctrl_c_and_ctrl_d_quit_from_any_mode() {
 }
 
 #[test]
-fn other_keys_break_the_double_esc_gesture() {
+fn other_keys_break_the_esc_gesture() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.focus = Focus::Input;
+    app.input.enter_normal();
 
-    app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-    app.handle_input_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
-    app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    let esc = || KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+    app.handle_input_key(esc(), &tx);
+    app.handle_input_key(esc(), &tx);
+    assert_eq!(app.esc_count, 2);
+
+    app.handle_input_key(KeyEvent::new(KeyCode::F(12), KeyModifiers::NONE), &tx);
+    assert_eq!(app.esc_count, 0, "a regular key restarts the streak");
+
+    app.handle_input_key(esc(), &tx);
+    assert_eq!(app.esc_count, 1);
     assert!(matches!(app.focus, Focus::Input));
 }
 
@@ -9092,6 +9109,28 @@ fn attention_queue_and_keys_are_no_longer_prompt_commands() {
 }
 
 #[test]
+fn cancel_is_no_longer_a_prompt_command() {
+    assert_eq!(command_alias("cancel"), None);
+    let names: Vec<String> = builtin_commands()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    assert!(names.iter().any(|name| name == "abort"));
+    assert!(!names.iter().any(|name| name == "cancel"));
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    assert!(app.handle_prompt_command("/cancel", &tx));
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("unknown command /cancel")),
+        "expected /cancel to be unknown, got {:?}",
+        app.error
+    );
+}
+
+#[test]
 fn fzf_command_opens_the_file_picker_and_files_stays_an_alias() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = app_with_panes(&["s1"]);
@@ -9628,11 +9667,11 @@ fn cancelling_a_turn_discards_its_queue_and_keeps_it_struck_through() {
     assert_eq!(app.queue_len("s1"), 2);
     while rx.try_recv().is_ok() {}
 
-    app.cancel(&tx);
+    app.abort(&tx);
 
-    assert!(matches!(rx.try_recv(), Ok(Command::Cancel(id)) if id == "s1"));
+    assert!(matches!(rx.try_recv(), Ok(Command::Abort(id)) if id == "s1"));
     assert_eq!(app.queue_len("s1"), 0, "the queue is discarded");
-    assert_eq!(app.status, "cancelling · 2 queued prompt(s) dropped");
+    assert_eq!(app.status, "aborting · 2 queued prompt(s) dropped");
     let kept = app.queues.get("s1").expect("kept only for display");
     assert_eq!(kept.len(), 2);
     assert!(kept.iter().all(|prompt| prompt.cancelled));
@@ -9671,7 +9710,7 @@ fn a_discarded_queue_row_renders_struck_through() {
     app.views[0].session.status = SessionStatus::Running;
     app.input.set_text("do the thing");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    app.cancel(&tx);
+    app.abort(&tx);
     app.views[0].session.status = SessionStatus::Idle;
 
     let rendered = render_text(&mut app, 70, 20);
@@ -9700,7 +9739,7 @@ fn cancelling_also_drops_the_prompt_already_handed_to_the_daemon() {
     app.views[0].session.status = SessionStatus::Running;
     app.queued_inflight = Some(("s1".into(), "in flight".into()));
 
-    app.cancel(&tx);
+    app.abort(&tx);
 
     assert!(app.queued_inflight.is_none());
     assert_eq!(app.queue_len("s1"), 0);
@@ -9727,7 +9766,7 @@ fn a_cancelled_queue_row_can_be_recalled() {
     app.views[0].session.status = SessionStatus::Running;
     app.input.set_text("dropped");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    app.cancel(&tx);
+    app.abort(&tx);
 
     assert_eq!(
         app.take_queued("s1", 0),
@@ -9749,7 +9788,7 @@ fn double_clicking_a_cancelled_prompt_restores_it_to_the_input() {
     app.views[0].session.status = SessionStatus::Running;
     app.input.set_text("dropped");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    app.cancel(&tx);
+    app.abort(&tx);
     while rx.try_recv().is_ok() {}
 
     let _ = render_text(&mut app, 80, 24);
@@ -9920,7 +9959,7 @@ fn leader_x_keeps_the_prompt_in_normal_mode() {
     app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
 
     assert_eq!(app.input.mode(), Mode::Normal);
-    assert!(matches!(rx.try_recv(), Ok(Command::Cancel(id)) if id == "s1"));
+    assert!(matches!(rx.try_recv(), Ok(Command::Abort(id)) if id == "s1"));
 
     // A delayed draft load must not push the prompt back into insert mode.
     app.input_session = Some("s1".to_string());
@@ -9936,7 +9975,7 @@ fn leader_x_keeps_the_prompt_in_normal_mode() {
 }
 
 #[test]
-fn double_esc_in_normal_mode_interrupts_a_running_turn() {
+fn triple_esc_in_normal_mode_aborts_a_running_turn() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(session_pane("s1", "one"));
@@ -9945,11 +9984,12 @@ fn double_esc_in_normal_mode_interrupts_a_running_turn() {
     app.focus_input();
     let esc = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
     app.handle_input_key(esc, &tx); // insert -> normal
-    app.handle_input_key(esc, &tx); // arm
-    app.handle_input_key(esc, &tx); // interrupt
+    app.handle_input_key(esc, &tx); // arm 1
+    app.handle_input_key(esc, &tx); // arm 2
+    app.handle_input_key(esc, &tx); // abort
     let mut cancelled = None;
     while let Ok(command) = rx.try_recv() {
-        if let Command::Cancel(id) = command {
+        if let Command::Abort(id) = command {
             cancelled = Some(id);
         }
     }
@@ -10240,7 +10280,7 @@ fn perm_command_opens_a_searchable_picker() {
 }
 
 #[test]
-fn mode_alias_does_not_compete_with_model_in_the_command_menu() {
+fn mode_is_no_longer_an_alias_for_perm() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(SessionView::new(
@@ -10250,23 +10290,26 @@ fn mode_alias_does_not_compete_with_model_in_the_command_menu() {
     app.focused = 0;
     app.focus_input();
 
-    // The old `/mode` spelling resolves straight to `/perm`, so Enter and
-    // Tab can no longer land on `/model` just because it shares a prefix.
+    // Without the hidden alias, `/mode` only matches the longer `/model`
+    // prefix instead of resolving to `/perm`.
     app.input.set_text("/mode");
     let names: Vec<&str> = app
         .command_matches()
         .iter()
         .map(|spec| spec.name.as_str())
         .collect();
-    assert_eq!(names, ["perm"]);
-    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    assert!(matches!(
-        app.picker.as_ref().map(|picker| picker.kind),
-        Some(PickerKind::Modes)
-    ));
+    assert_eq!(names, ["model", "model-plan"]);
 
-    // The canonical command itself still opens the same picker.
-    app.picker = None;
+    assert!(app.handle_prompt_command("/mode", &tx));
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("unknown command /mode")),
+        "expected /mode to be unknown, got {:?}",
+        app.error
+    );
+
+    // The canonical command still opens the mode picker.
     app.focus_input();
     app.input.set_text("/perm");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
@@ -11880,6 +11923,25 @@ fn clicking_a_picker_row_runs_it_directly() {
 fn message_action_picker_has_no_preview_pane() {
     assert!(!PickerKind::MessageActions.shows_preview());
     assert!(PickerKind::Files.shows_preview());
+}
+
+#[test]
+fn message_action_dialog_fits_its_three_rows() {
+    let area = Rect::new(0, 0, 100, 40);
+    let compact = search_dialog_rect_fitting(area, 3);
+    assert_eq!(compact.height, 7, "borders, search line and three rows");
+    assert!(compact.height < search_dialog_rect(area).height);
+    assert_eq!(compact.width, search_dialog_rect(area).width);
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    app.pending_message_seq = Some(3);
+    app.open_picker(PickerKind::MessageActions, &tx);
+    render_text(&mut app, area.width, area.height);
+    assert_eq!(app.picker_row_areas.len(), 3);
+    let first = app.picker_row_areas[0].0;
+    assert_eq!(first.y, compact.y + 3);
+    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 2);
 }
 
 #[test]

@@ -691,7 +691,13 @@ impl App {
         let preview_text = composer_text(theme);
         let dialog_bg = dialog_background(theme);
 
-        let rect = search_dialog_rect(area);
+        let rect = if kind == PickerKind::MessageActions {
+            // Three short rows: fit them instead of covering most of the
+            // transcript.
+            search_dialog_rect_fitting(area, filtered.len().max(1))
+        } else {
+            search_dialog_rect(area)
+        };
         frame.render_widget(Clear, rect);
         let provider_title = self
             .picker

@@ -1061,8 +1061,8 @@ impl App {
     }
 
     pub(super) fn open_picker(&mut self, kind: PickerKind, tx: &UnboundedSender<Command>) {
-        // A picker opening clears any half-finished double-Esc gesture.
-        self.esc_at = None;
+        // A picker opening clears any half-finished Esc gesture.
+        self.reset_esc();
         self.picker_query_due = false;
         // Switching from one picker to another must not keep a previewed theme.
         self.theme_preview = None;
@@ -1395,7 +1395,7 @@ impl App {
             "new-session" => self.new_session(tx),
             "new-worktree" => self.new_worktree(tx, None),
             "fork" => self.fork_focused(tx, None),
-            "cancel" => self.cancel(tx),
+            "abort" => self.abort(tx),
             "attention" => self.focus_next_attention(),
             "input" => self.focus_input(),
             "close-pane" => {

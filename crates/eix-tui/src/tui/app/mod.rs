@@ -66,9 +66,9 @@ enum Focus {
     Input,
 }
 
-/// Two `Esc` presses within this window interrupt the focused turn (or leave
-/// the prompt for the transcript when idle). Keep it forgiving: three presses
-/// (insert → normal → interrupt) can take a moment.
+/// Three `Esc` presses within this window abort the focused turn (or leave
+/// the prompt for the transcript when idle). Keep it forgiving: the presses
+/// can take a moment.
 const ESC_WINDOW: Duration = Duration::from_millis(1000);
 
 /// Two `Ctrl-W` presses within this window focus the next pane.
@@ -164,9 +164,8 @@ fn builtin_prompt(name: &str, args: &str, description: &str, template: &str) -> 
 
 /// Old slash-command spellings that stay accepted, mapped to the canonical
 /// name. Aliases are transparent in the menu: typing one shows only its
-/// canonical command, so `/mode` no longer competes with `/model`.
+/// canonical command.
 const COMMAND_ALIASES: &[(&str, &str)] = &[
-    ("mode", "perm"),
     ("worktrees", "git"),
     ("branches", "git"),
     ("undo", "rewind"),
@@ -218,7 +217,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "dictate with the microphone, or transcribe an audio file",
         ),
         builtin("approvals", "", "open the approval inbox"),
-        builtin("cancel", "", "cancel the focused session's running turn"),
+        builtin("abort", "", "abort the focused session's running turn"),
         builtin("clear", "", "delete this session's history, context and memory"),
         builtin(
             "compact",
@@ -2413,9 +2412,12 @@ pub struct App {
     theme_preview: Option<Theme>,
     /// Transcript-mode key overrides from `[keys]`.
     pub(crate) keybinds: Keybinds,
-    /// When the previous `Esc` reached the prompt, for the double-Esc
+    /// When the previous `Esc` reached the prompt, for the triple-Esc
     /// "leave the input" gesture.
     esc_at: Option<Instant>,
+    /// How many `Esc` presses arrived in the current streak. Reset by any
+    /// other key and by `reset_esc`.
+    esc_count: u8,
     /// When the previous normal-mode `Ctrl-W` arrived, for the double-press
     /// "focus the next pane" gesture.
     ctrl_w_at: Option<Instant>,
@@ -2629,28 +2631,16 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
 /// checkpoint: every action rolls back to the state before it was sent.
 fn message_action_picker_items() -> Vec<PickerItem> {
     [
-        (
-            "fork",
-            "fork",
-            "Copy the conversation before this message into a new session and open it in a new pane.",
-        ),
-        (
-            "revert",
-            "revert",
-            "Undo only this message's file changes; changes from later messages stay as they are.",
-        ),
+        ("fork", "fork", "copy the history before it into a new pane"),
+        ("revert", "revert", "undo only this message's file changes"),
         (
             "rewind",
             "rewind",
-            "Hide this message and everything after it, and put the conversation and files back.",
+            "roll the conversation and files back to here",
         ),
     ]
     .into_iter()
-    .map(|(value, label, detail)| {
-        PickerItem::new(value)
-            .with_label(label)
-            .with_detail(detail)
-    })
+    .map(|(value, label, detail)| PickerItem::new(value).with_label(label).with_detail(detail))
     .collect()
 }
 
@@ -3022,7 +3012,7 @@ impl CommandCategory {
 /// and plugin actions) fall into `custom`.
 fn command_category(name: &str) -> CommandCategory {
     match name {
-        "help" | "fzf" | "grep" | "git" | "sessions" | "cancel" | "perm" => CommandCategory::Common,
+        "help" | "fzf" | "grep" | "git" | "sessions" | "abort" | "perm" => CommandCategory::Common,
         "diff" | "image" => CommandCategory::Files,
         "btw" | "clear" | "compact" | "context" | "goal" | "init" | "loop" | "redo" | "rewind"
         | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
@@ -3433,12 +3423,12 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "search git worktrees and branches, insert a path or name",
             },
             HelpEntry {
-                key: "/cancel",
-                description: "cancel the focused session's running turn",
+                key: "/abort",
+                description: "abort the focused session's running turn",
             },
             HelpEntry {
                 key: "/perm",
-                description: "choose Plan · Build · Auto · Full in a search picker (alias: /mode)",
+                description: "choose Plan · Build · Auto · Full in a search picker",
             },
             HelpEntry {
                 key: "!<cmd>",
@@ -3683,8 +3673,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "prompt: normal mode (keeps focus)",
             },
             HelpEntry {
-                key: "Esc Esc",
-                description: "normal mode: interrupt the running turn, or leave for the transcript",
+                key: "Esc Esc Esc",
+                description: "normal mode: abort the running turn, or leave for the transcript",
             },
             HelpEntry {
                 key: "Enter",
@@ -3900,7 +3890,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "Space x",
-                description: "cancel focused turn",
+                description: "abort focused turn",
             },
             HelpEntry {
                 key: "[keys]",
@@ -4905,10 +4895,25 @@ fn draw_search_field(
 
 /// Shared size for searchable popups such as the theme picker and help/keys.
 fn search_dialog_rect(area: Rect) -> Rect {
+    search_dialog_rect_for(area, None)
+}
+
+/// A dialog that shrinks to `rows` instead of taking the usual 70% of the
+/// screen. Used by short lists such as the message-action menu.
+fn search_dialog_rect_fitting(area: Rect, rows: usize) -> Rect {
+    search_dialog_rect_for(area, Some(rows))
+}
+
+fn search_dialog_rect_for(area: Rect, rows: Option<usize>) -> Rect {
     let width = (area.width as u32 * 8 / 10).max(44).min(area.width as u32) as u16;
-    let height = (area.height as u32 * 7 / 10)
+    let mut height = (area.height as u32 * 7 / 10)
         .max(12)
         .min(area.height as u32) as u16;
+    if let Some(rows) = rows {
+        // Two borders, the search line and its separator take four rows.
+        let needed = rows.saturating_add(4).min(area.height as usize) as u16;
+        height = height.min(needed);
+    }
     centered(area, width, height)
 }
 

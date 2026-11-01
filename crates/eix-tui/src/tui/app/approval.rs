@@ -79,7 +79,7 @@ impl App {
                     return true;
                 }
                 KeyCode::Char('x') => {
-                    self.cancel(tx);
+                    self.abort(tx);
                     return true;
                 }
                 // Esc dismisses nothing: the question still blocks the turn,
@@ -148,7 +148,7 @@ impl App {
                     return true;
                 }
                 KeyCode::Char('x') => {
-                    self.cancel(tx);
+                    self.abort(tx);
                     return true;
                 }
                 KeyCode::Esc => return true,

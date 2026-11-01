@@ -278,8 +278,8 @@ impl App {
                 self.open_inbox();
                 true
             }
-            "cancel" => {
-                self.cancel(tx);
+            "abort" => {
+                self.abort(tx);
                 true
             }
             "cd" => {

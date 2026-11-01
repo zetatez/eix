@@ -265,7 +265,7 @@ pub enum Command {
         text: String,
         images: Vec<String>,
     },
-    Cancel(String),
+    Abort(String),
     Approval {
         session_id: String,
         approval_id: String,
@@ -399,7 +399,7 @@ impl Command {
             Self::Btw { .. } => "btw",
             Self::BtwCancel { .. } => "btw",
             Self::Submit { .. } => "submit",
-            Self::Cancel(_) => "cancel",
+            Self::Abort(_) => "abort",
             Self::Approval { .. } => "approval",
             Self::Input { .. } => "answer",
             Self::ProcessList { .. } => "processes",
@@ -452,7 +452,7 @@ pub enum Event {
         session_id: String,
     },
     Submitted(SubmitResult),
-    Cancelled(bool),
+    Aborted(bool),
     /// The single rewrite pass over a finished dictation came back. `refined`
     /// is false when the pass was disabled or failed, in which case `text` is
     /// the raw transcript and nothing is replaced.
@@ -1463,12 +1463,12 @@ async fn dispatch(
                 .await?;
             send(events, Event::Submitted(decode(value)?))
         }
-        Command::Cancel(session_id) => {
+        Command::Abort(session_id) => {
             let value = requester
                 .request("prompt.cancel", json!({ "session_id": session_id }))
                 .await?;
             let result: CancelResult = decode(value)?;
-            send(events, Event::Cancelled(result.cancelled))
+            send(events, Event::Aborted(result.cancelled))
         }
         Command::Approval {
             session_id,

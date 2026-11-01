@@ -2,7 +2,7 @@
 //!
 //! It talks to `eixd` over the Unix socket and starts the daemon on demand.
 //! Phase 0 commands are intentionally small: create/list sessions, send a
-//! prompt, stream the answer, inspect the persisted transcript, cancel.
+//! prompt, stream the answer, inspect the persisted transcript, abort.
 
 mod acp;
 mod client;
@@ -86,7 +86,7 @@ async fn main() -> Result<()> {
         Command::Chat { session } => chat(&cli, session).await,
         Command::Log { session } => log(&cli, session).await,
         Command::Rename { session, name } => rename(&cli, session, name).await,
-        Command::Cancel { session } => cancel(&cli, session).await,
+        Command::Abort { session } => abort(&cli, session).await,
         Command::Approve {
             session,
             hunks,
@@ -177,7 +177,7 @@ enum Command {
         session: Option<String>,
         name: String,
     },
-    Cancel {
+    Abort {
         session: Option<String>,
     },
     Approve {
@@ -543,10 +543,10 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
             }
             Ok(Command::Rename { session, name })
         }
-        "cancel" => {
+        "abort" | "cancel" => {
             let session = take_flag(&mut args, "--session")?;
             let session = session.or_else(|| args.first().cloned());
-            Ok(Command::Cancel { session })
+            Ok(Command::Abort { session })
         }
         "approve" => {
             let session = take_flag(&mut args, "--session")?;
@@ -1134,7 +1134,7 @@ async fn chat(cli: &Cli, session: Option<String>) -> Result<()> {
         match text {
             "/exit" | "/quit" | "/q" => break,
             "/help" => print_chat_help(),
-            "/cancel" => {
+            "/abort" | "/cancel" => {
                 let result: CancelResult = serde_json::from_value(
                     client
                         .request("prompt.cancel", json!({"session_id": session.id}))
@@ -1225,7 +1225,7 @@ async fn set_mode(cli: &Cli, session: Option<String>, mode: String, temporary: b
     Ok(())
 }
 
-async fn cancel(cli: &Cli, session: Option<String>) -> Result<()> {
+async fn abort(cli: &Cli, session: Option<String>) -> Result<()> {
     let mut client = cli.connect().await?;
     let session = resolve_session(&mut client, session.as_deref(), false).await?;
     let result: CancelResult = serde_json::from_value(
@@ -1234,7 +1234,7 @@ async fn cancel(cli: &Cli, session: Option<String>) -> Result<()> {
             .await?,
     )?;
     if result.cancelled {
-        println!("cancelling {}", session.name);
+        println!("aborting {}", session.name);
     } else {
         println!("{} is not running", session.name);
     }
@@ -3630,7 +3630,7 @@ fn print_chat_help() {
     println!(
         "\
 /help            this help
-/cancel          cancel the running turn
+/abort           abort the running turn
 /new             start a new session
 /log             reprint this session's transcript
 /exit, /quit     leave
@@ -3659,7 +3659,7 @@ COMMANDS:
                                set plan / build / auto / full for a session
     log [--session ID]         print the persisted transcript
     rename [--session ID] NAME
-    cancel [--session ID]      cancel the running turn
+    abort [--session ID]       abort the running turn
     approve [--session ID] [--hunks 0,2] [--reason TEXT]
                                approve the pending tool call (all or selected hunks)
     deny [--session ID] [--reason TEXT]

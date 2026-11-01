@@ -115,10 +115,10 @@ eix [--session ID]
 | `Space n` / `Space W` | New session / move into a new worktree |
 | `Space a` / `Space b` | Approval inbox / background processes |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabbed / Fibonacci layout |
-| `Space l` / `Space x` | Cycle layout / cancel the current turn |
+| `Space l` / `Space x` | Cycle layout / abort the current turn |
 | `Tab` / `Shift-Tab` | Switch execution mode |
 | `Ctrl-1…9` | Focus the Nth session (requires the kitty keyboard protocol) |
-| `Enter` / `Esc Esc` | Send or queue the prompt / interrupt and return to the transcript |
+| `Enter` / `Esc Esc Esc` | Send or queue the prompt / abort and return to the transcript |
 | `q` / `Z` / `Ctrl-c` / `Ctrl-d` | Close the pane / quit from normal mode / quit from any mode |
 
 The prompt is a native Vim modal editor with motions, operators, counts, undo, and leader chords,
@@ -130,7 +130,7 @@ as `new_session = "leader n"`.
 
 | Command | Action |
 | --- | --- |
-| `/help`  `/cancel`  `/exit` | Help / cancel the turn / quit |
+| `/help`  `/abort`  `/exit` | Help / abort the turn / quit |
 | `/new`  `/log` | New session / reprint the transcript |
 | `/model`  `/model-plan` | Pin this session's execution / planning model |
 | `/rewind`  `/undo`  `/redo` | Checkpoint rollback for files and conversation |
@@ -169,7 +169,7 @@ eix chat [--session ID]     # plain-text interaction (no TUI)
 eix send [--session ID] "..."  # send once and stream the reply
 eix log [--session ID]    # print the persisted transcript
 eix rename [--session ID] NAME
-eix cancel [--session ID]
+eix abort [--session ID]
 eix delete <session>
 eix archive <session> [--undo]   # hide but keep the events
 ```

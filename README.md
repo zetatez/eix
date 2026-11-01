@@ -176,10 +176,10 @@ eix [--session ID]
 | `Space n` / `Space W`             | New session / move into a new worktree                       |
 | `Space a` / `Space b`             | Approval inbox / background processes                        |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabby / Fibonacci layout                        |
-| `Space l` / `Space x`             | Cycle layouts / cancel the turn                              |
+| `Space l` / `Space x`             | Cycle layouts / abort the turn                               |
 | `Tab` / `Shift-Tab`               | Cycle execution mode forward / backward                      |
 | `Ctrl-1…9`                        | Focus the Nth open session (kitty keyboard protocol)         |
-| `Enter` / `Esc Esc`               | Send or queue the prompt / interrupt or return to transcript |
+| `Enter` / `Esc Esc Esc`           | Send or queue the prompt / abort or return to transcript    |
 | `q` / `Z` / `Ctrl-c` / `Ctrl-d`   | Close pane / quit from normal mode / quit from any mode      |
 
 Global, normal, and leader bindings are configurable in `[keys]`; overlay-internal navigation is

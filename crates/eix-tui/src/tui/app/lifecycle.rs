@@ -103,6 +103,7 @@ impl App {
             theme_preview: None,
             keybinds: Keybinds::default(),
             esc_at: None,
+            esc_count: 0,
             ctrl_w_at: None,
             last_click: None,
             history_index: None,

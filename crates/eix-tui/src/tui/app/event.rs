@@ -1254,9 +1254,9 @@ impl App {
                     self.status = "side question cancelled".into();
                 }
             }
-            Event::Cancelled(cancelled) => {
+            Event::Aborted(cancelled) => {
                 self.status = if cancelled {
-                    "cancel requested".into()
+                    "abort requested".into()
                 } else {
                     "nothing is running".into()
                 };
@@ -1764,7 +1764,7 @@ impl App {
                 self.input
                     .paste_external(&text, matches!(key.code, KeyCode::Char('p')));
                 self.status = format!("pasted {chars} chars");
-                self.esc_at = None;
+                self.reset_esc();
                 return;
             }
         }
@@ -1879,46 +1879,39 @@ impl App {
         }
 
         // A single Esc returns to normal mode and keeps the prompt focused.
-        // In normal mode, two Esc presses within the window interrupt a
+        // In normal mode, three Esc presses within the window abort a
         // running turn; when nothing is running they hand the keyboard back to
         // the transcript.
         if matches!(key.code, KeyCode::Esc) {
             // A running `/` or `?` search owns a single Esc: drop its
-            // highlights before the double-Esc focus gesture can fire.
+            // highlights before the Esc gesture can fire.
             if self.input.mode() == Mode::Normal && self.transcript_search.is_some() {
                 self.transcript_search = None;
-                self.esc_at = None;
+                self.reset_esc();
                 self.status = "search cleared".into();
                 return;
             }
             let editing = self.input.mode() != Mode::Normal;
             let _ = self.input.handle_key(key);
             if editing {
-                // Do not arm the double-Esc timer: after leaving insert the
-                // user must still tap Esc twice to interrupt.
-                self.esc_at = None;
+                // Do not arm the Esc timer: after leaving insert the user must
+                // still tap Esc three times to abort.
+                self.reset_esc();
                 self.command_dismissed = true;
                 return;
             }
-            let now = Instant::now();
-            let double = self
-                .esc_at
-                .is_some_and(|last| now.duration_since(last) < ESC_WINDOW);
-            if double {
-                self.esc_at = None;
+            if self.note_esc() {
                 if self.focused_session_busy() {
-                    self.cancel(tx);
+                    self.abort(tx);
                 } else {
                     self.focus = Focus::Transcript;
                 }
-            } else {
-                self.esc_at = Some(now);
             }
             self.command_dismissed = true;
             return;
         }
 
-        self.esc_at = None;
+        self.reset_esc();
         self.command_dismissed = false;
         match self.input.handle_key(key) {
             Outcome::Submit => self.submit(tx),
@@ -1958,7 +1951,7 @@ impl App {
     pub(super) fn focus_input(&mut self) {
         self.focus = Focus::Input;
         self.pending_leader = false;
-        self.esc_at = None;
+        self.reset_esc();
         self.input.enter_insert();
     }
 
@@ -1977,25 +1970,16 @@ impl App {
         }
         if key.code == KeyCode::Esc && self.transcript_search.is_some() {
             self.transcript_search = None;
-            self.esc_at = None;
+            self.reset_esc();
             self.status = "search cleared".into();
             return;
         }
         if key.code == KeyCode::Esc {
             // The transcript is also a valid start point: after `:` closes
-            // (which may have been opened from here), two Esc presses should
-            // interrupt the focused turn just like they do in the prompt.
-            let now = Instant::now();
-            let double = self
-                .esc_at
-                .is_some_and(|last| now.duration_since(last) < ESC_WINDOW);
-            if double {
-                self.esc_at = None;
-                if self.focused_session_busy() {
-                    self.cancel(tx);
-                }
-            } else {
-                self.esc_at = Some(now);
+            // (which may have been opened from here), three Esc presses should
+            // abort the focused turn just like they do in the prompt.
+            if self.note_esc() && self.focused_session_busy() {
+                self.abort(tx);
             }
             return;
         }
@@ -2041,7 +2025,7 @@ impl App {
             KeyAction::Inbox => self.run_action("approvals", tx),
             KeyAction::Fork => self.run_action("fork", tx),
             KeyAction::Attention => self.run_action("attention", tx),
-            KeyAction::Cancel => self.run_action("cancel", tx),
+            KeyAction::Abort => self.run_action("abort", tx),
             KeyAction::NextSession => self.cycle_session(1, tx),
             KeyAction::PrevSession => self.cycle_session(-1, tx),
             KeyAction::PaneNext => self.run_action("pane-next", tx),
@@ -2088,22 +2072,49 @@ impl App {
         }
     }
 
-    pub(super) fn cancel(&mut self, tx: &UnboundedSender<Command>) {
+    /// Record one `Esc` and return true once three arrived inside the window.
+    /// The streak restarts after the third press, so a fourth press is a new
+    /// gesture instead of keeping the trigger armed.
+    fn note_esc(&mut self) -> bool {
+        let now = Instant::now();
+        let continued = self
+            .esc_at
+            .is_some_and(|last| now.duration_since(last) < ESC_WINDOW);
+        self.esc_count = if continued {
+            self.esc_count.saturating_add(1)
+        } else {
+            1
+        };
+        self.esc_at = Some(now);
+        if self.esc_count >= 3 {
+            self.reset_esc();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn reset_esc(&mut self) {
+        self.esc_at = None;
+        self.esc_count = 0;
+    }
+
+    pub(super) fn abort(&mut self, tx: &UnboundedSender<Command>) {
         let Some(view) = self.focused_view() else {
             self.status = "no session".into();
             return;
         };
         let session_id = view.session.id.clone();
-        // Cancelling the turn also discards everything parked behind it: those
+        // Aborting the turn also discards everything parked behind it: those
         // prompts never reach a turn, so the next question is not polluted by
         // them. The pane keeps the texts struck through to show the drop.
         let dropped = self.discard_queue(&session_id);
         self.status = if dropped > 0 {
-            format!("cancelling · {dropped} queued prompt(s) dropped")
+            format!("aborting · {dropped} queued prompt(s) dropped")
         } else {
-            "cancelling…".into()
+            "aborting…".into()
         };
-        let _ = tx.send(Command::Cancel(session_id));
+        let _ = tx.send(Command::Abort(session_id));
     }
 }
 

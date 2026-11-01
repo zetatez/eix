@@ -415,8 +415,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `/fzf` / `/grep` / `/git` | picker；`/fzf` 插入 `@路径`（旧名 `/files` 仍可用），`/grep [query]` 搜索内容并插入 `@路径:行号`，`/git` 插入 worktree 路径或分支名（旧名 `/worktrees`、`/branches` 仍可用） |
 | `/processes` / `/approvals` | 进程 / 审批收件箱 |
 | `/mcp` / `/todos` | MCP server picker / 任务列表 picker（均可搜索和预览；`/mcp` 中 `Space` 启用/停用 server） |
-| `/cancel` | 取消运行（同时丢弃该 session 的排队 prompt） |
-| `/perm` | picker 搜索并选择 `plan` / `build` / `auto` / `full`；也可直接带 mode；旧名 `/mode` 仍可用 |
+| `/abort` | 中止运行（同时丢弃该 session 的排队 prompt） |
+| `/perm` | picker 搜索并选择 `plan` / `build` / `auto` / `full`；也可直接带 mode |
 | `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
 
@@ -443,7 +443,7 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 `rewind`（连对话带文件一起回退到这条消息之前）三个动作，每行可直接点击执行，弹窗不显示右侧
 预览；气泡右侧对齐留下的空白仍用于选区。排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
 双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
-取消 turn（`/cancel`、`Esc Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
+中止 turn（`/abort`、三次 `Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
 prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们以删除线样式的 `⏳ cancelled`
 行留在原处，双击同样可放回输入框继续编辑，下一次 turn 开始时清除。
 消息正文（用户消息与 agent 输出）经 `tui/markdown.rs` 渲染：pulldown-cmark 解析 CommonMark
@@ -541,7 +541,7 @@ attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加�
     默认 500、上限 5000；跳过 `.git` / `target` 等派生目录。
   - 动作：files → 在 prompt 光标处插入 `@path`；grep → 插入 `@path:line`；git → 插入 worktree 路径或分支名；sessions → 切换/新 pane；
     commands → 执行（session / files / grep / git /
-    processes / approvals / new / fork / cancel / help / quit）。
+    processes / approvals / new / fork / abort / help / quit）。
 - 仍待做：diff hunks provider、
   多选（多文件插入、多 session 开 pane、多 hunk 审批）、frecency 排序与 `#` 匹配度模式、外挂
   `agent pick`/`fzf`、file 语法高亮预览。
@@ -609,7 +609,7 @@ attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加�
 - [ ] Open file
 - [ ] Deny
 - [ ] Deny with reason…
-Ctrl-J/K or j/k select · Enter confirm · 1-9 jump · y/n · x cancel
+Ctrl-J/K or j/k select · Enter confirm · 1-9 jump · y/n · x abort
 ```
 
 - 卡片把动作排成 Markdown checkbox 列表（`- [ ]` / `- [x]`），`[x]` 是当前高亮项（单选），
@@ -948,7 +948,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 - 验收：完成 20 轮真实编码对话；关终端再 attach，对话与 draft 都在。
 
 > 实现快照（2026-10-18）：daemon（`eixd`）、SQLite 事件日志、OpenAI 兼容流式 provider、
-> CLI（`eix chat/send/log/ls/new/rename/cancel/doctor`）和 auto-start 已落地。
+> CLI（`eix chat/send/log/ls/new/rename/abort/doctor`）和 auto-start 已落地。
 > 未命名 session 在第一轮 user turn 完成后由 daemon 调模型生成短标题；标题保留 Unicode
 > 字母/数字和英文词间空格，截到 32 字符（含空格），其他标点会被去掉；手动重命名优先。
 > 实际协议以 `crates/eix-core/src/protocol.rs` 为准：Phase 0 的事件通知按连接广播
@@ -1307,7 +1307,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 | `Z` | normal / 转录区退出 |
 | `q` | normal / 转录区关闭当前 pane（最后一个 pane 保持打开） |
 | `Ctrl-C` / `Ctrl-D` | 任意模式退出（先保存草稿） |
-| `Esc Esc` | normal 模式：中断运行中的 turn，或进入转录区 |
+| `Esc Esc Esc` | normal 模式：中止运行中的 turn，或进入转录区 |
 
 #### 输入框 / 转录区
 
@@ -1423,7 +1423,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/grep [query]` | 内容 picker：搜索 workspace 文件内容，选中后插入 `@path:line`；可直接带初始查询 |
 | `/git` | git picker：worktrees + branches，选中后插入 worktree 路径或分支名（旧名 `/worktrees`、`/branches` 仍可用） |
 | `/processes` / `/approvals` | 背景进程列表 / 审批收件箱 |
-| `/cancel` | 取消运行（同时丢弃该 session 的排队 prompt） |
+| `/abort` | 中止运行（同时丢弃该 session 的排队 prompt） |
 | `/model [id]` | 打开可搜索的模型 picker：合并默认 provider 的 model、所有 `providers.*` 自动拉取的 `/models` 和 `models:`（含变体行）；直接 `/model provider/model#variant` 可固定到某个模型 |
 | `/model-plan [id]` | 为当前 session 固定 Plan 模式模型（同样支持 picker 与 `id#variant`）；`default` 清除，回退到 `model_roles.plan` 或 `/model` |
 | `/agents [name]` | 选择当前 session 的 primary agent；`build` / `plan` 是内置的 |
@@ -1454,7 +1454,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/simplify [scope]` | 内置 prompt：在不改变行为的前提下精简改动 |
 | `/verify [scope]` | 内置 prompt：跑格式化、构建、测试并实际验证改动，要求给出证据 |
 | `/fork [name]` | 不带参数打开用户消息 picker，选中后 fork 到该消息之前（末行可选整段对话）；带名字时 fork 当前 session（默认共享工作区；`worktree.auto = true` 时自动建 worktree） |
-| `/perm` | 弹窗搜索并选择执行模式：`plan` / `build` / `auto` / `full`；也可直接 `/perm <mode>`；旧名 `/mode` 仍可用 |
+| `/perm` | 弹窗搜索并选择执行模式：`plan` / `build` / `auto` / `full`；也可直接 `/perm <mode>` |
 | `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
 
@@ -1699,7 +1699,7 @@ daemon 仍保留 staging store，用于读取旧 pending 补丁并支持 `patch.
 - 重试发生在当前工具轮次内部，不会把整轮对话重新跑一遍；已经进入上下文的事件不变。
 - 如果失败前已经向 TUI 流式输出了部分文本，daemon 会先发 `message.reset` 清掉这部分，
   再发 `turn.retrying` 显示“第几次重试/等待多久”；重试成功后不会重复显示旧内容。
-- 取消（`Esc` / `eix cancel`）会立即打断退避等待；重试耗尽后才把 session 标为 error。
+- 中止（`Esc` / `eix abort`）会立即打断退避等待；重试耗尽后才把 session 标为 error。
 - `/btw` 和自动摘要目前不参与这套 turn 级重试。
 
 ### 19.4 扩展系统
@@ -2101,7 +2101,7 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
 - [x] 自研 Vim 风格输入框（normal / insert / visual、motion + operator + count、undo/redo、leader `<Space>xx`，无子进程；`y`/`yy` 与 `dd`/visual `d` 自动复制到系统剪贴板）
 - [x] daemon + OpenAI 兼容 provider（流式 SSE、取消、错误处理）
 - [x] session 事件日志 + SQLite 持久化 + attach 协议（事件流广播）
-- [x] `eix` CLI（chat / send / log / ls / new / rename / cancel / approve[--hunks] / deny / answer / doctor）
+- [x] `eix` CLI（chat / send / log / ls / new / rename / abort / approve[--hunks] / deny / answer / doctor）
 - [x] TUI v1（多 pane 自动平铺、焦点切换、转录、session 栏、fuzzy picker、多行输入、流式跟随）
 - [x] 转录 Markdown 渲染（强调、代码、列表、引用、表格、链接点击、终端图片缩略图/占位、Unicode 行内公式与 2D 块级公式）
 - [x] 转录鼠标选择 + 松开自动复制（native clipboard helper，失败时 OSC 52；右上角短暂确认）
