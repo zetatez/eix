@@ -94,9 +94,9 @@ running 为逐帧旋转的 opencode
 - TUI 按启动目录把仍打开的 pane 记录在 `<data_dir>/workspaces.json`：`Ctrl-C` / `Ctrl-D` /
   `Z` / `/quit` / `/exit` 退出时保存 pane 顺序、焦点与 layout，下次启动依次重新 attach；
   `:q` / `:qa` / `:wq` / `:x` 或最后一个 pane 的 `/close` 退出时清除记录。记录为空或 session
-  已失效时，回退到该目录最近更新的 user session；旧记录缺少 layout（或仍写着已删除的
-  `grid`）时按 fibonacci 处理。`[layout] enabled` 同时决定启用哪些 layout 和 `Space l`
-  的遍历顺序（大小写不敏感，`grid` 是 fibonacci 的别名）；保存的 layout 已被禁用时回退到
+  已失效时，回退到该目录最近更新的 user session；旧记录缺少 layout，或旧格式（没有 `schema`
+  标记）里写着已删除的 `grid` 时按 fibonacci 处理。`[layout] enabled` 同时决定启用哪些 layout 和
+  `Space l` 的遍历顺序（大小写不敏感，`_` 可代替 `-`）；保存的 layout 已被禁用时回退到
   列表中的第一个。显式 session 参数忽略保存的 pane、焦点与 layout。
 - 同一 session 可被多 client 观察，但**只有一个输入所有者（controller）**。
 - 所有者断开 → 自动转移给最早的 watcher；显式抢占用 `<leader>a C`（claim）。
@@ -312,9 +312,13 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   标题行/单行内容，不退回 tabby）、`tabby`（输入框
   上方显示 tab，只渲染当前 session；每个 tab 前带该 session 的状态图标，运行中的 tab 显示
   旋转 spinner，所以后台 session 的进度不用切过去也能看到）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）、
+  `fibonacci-diagonal`（另一种 fibonacci 分屏：每刀取剩余矩形的左上 50%，pane 向右下收缩）、
+  `grid`（居中网格：`ceil(sqrt(n))` 列，最后一行不足时整体右移居中）、
+  `stack-hori` / `stack-vert`（顶部一个 master pane 占 50% 高度，其余 pane 在下方按行 / 列均分）、
   `hacker`（dwm 风格的层叠卡片：每块占窗口 4/5 宽高，最新 pane 在左上偏移处，其余向后下方逐级错开，
   放不下的卡片落到中央；focused pane 始终画在最上层）。用 leader
-  `<Space>v/t/r/d` 切换，`<Space>l` 按 fibonacci → hacker → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
+  `<Space>v/t/r/d` 切换，`<Space>l` 按 fibonacci → fibonacci-diagonal → grid → stack-hori → stack-vert →
+  hacker → tabby → horizontal 循环；`fibonacci-diagonal` / `grid` / stack 布局没有直接快捷键。`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
   在 `tabby` 下即切换到第 N 个 tab。TUI 启动时请求 kitty 键盘协议（CSI-u），否则传统终端
   会把 `Ctrl-2`/`Ctrl-3` 等编码成 NUL/Esc，也分不清 `Shift-Enter` 和 `Enter`（tmux 里需要
   `set -s extended-keys on` 才会转发 CSI-u）；不支持该协议时用 `<` / `>` 或 `Ctrl-W Ctrl-W`
@@ -368,7 +372,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `<C-/>` / `<C-_>` / `<C-7>` | 任意模式：模型 picker |
 | `Ctrl-1…9` | 聚焦第 N 个已打开 session（`tabby` 下为第 N 个 tab；需 kitty 键盘协议；`Ctrl-7` 通常留给模型 picker） |
 | `<Space>v/t/r/d` | horizontal / tabby / fibonacci / hacker 布局 |
-| `<Space>l` | 循环 fibonacci → hacker → tabby → horizontal |
+| `<Space>l` | 循环 fibonacci → fibonacci-diagonal → grid → stack-hori → stack-vert → hacker → tabby → horizontal |
 | `q` | 转录区 / 输入框 normal：关闭当前 pane（最后一个 pane 保持打开） |
 | `<` / `>` | 转录区 / 输入框 normal：上一个 / 下一个 pane |
 | `Ctrl-W Ctrl-W` | 转录区 / 输入框 normal 模式 1 秒内连按两次：聚焦下一个 pane，最后一个回绕到第一个 |
@@ -1353,7 +1357,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 | `Space t` | tabby 布局 |
 | `Space r` | fibonacci 布局 |
 | `Space d` | hacker 布局（dwm 层叠卡片） |
-| `Space l` | 循环切换布局 |
+| `Space l` | 循环切换布局（`fibonacci-diagonal` / `grid` / `stack-hori` / `stack-vert` 也在这里） |
 
 #### 审批 / 问题卡片
 

@@ -759,6 +759,138 @@ fn fibonacci_layout_spirals_from_the_first_pane() {
 }
 
 #[test]
+fn fibonacci_diagonal_layout_takes_the_top_left_half_each_cut() {
+    let area = Rect::new(0, 0, 100, 40);
+    for count in 1..=7 {
+        let rects = layout_pane_rects(PaneLayout::FibonacciDiagonal, area, count);
+        assert_eq!(rects.len(), count);
+        for rect in &rects {
+            assert!(rect.x >= area.x);
+            assert!(rect.y >= area.y);
+            assert!(rect.x + rect.width <= area.x + area.width);
+            assert!(rect.y + rect.height <= area.y + area.height);
+        }
+        if count > 1 {
+            // First cut is vertical; the pane keeps the left half, and with
+            // only two panes the second fills what is left.
+            assert_eq!(rects[0], Rect::new(0, 0, 50, area.height));
+        }
+        if count > 2 {
+            // Second cut is horizontal; the pane keeps the top of what is
+            // left, not the top of the whole body.
+            assert_eq!(rects[1], Rect::new(50, 0, 50, 20));
+        }
+    }
+    // Unlike the spiral, the third pane stays on the left of the remaining
+    // rectangle instead of wrapping to its right edge.
+    let rects = layout_pane_rects(PaneLayout::FibonacciDiagonal, area, 4);
+    assert_eq!(rects[2], Rect::new(50, 20, 25, 20));
+}
+
+#[test]
+fn stack_hori_layout_puts_a_master_above_rows() {
+    let area = Rect::new(0, 0, 100, 40);
+    assert_eq!(
+        layout_pane_rects(PaneLayout::StackHori, area, 1),
+        vec![area]
+    );
+    let rects = layout_pane_rects(PaneLayout::StackHori, area, 4);
+    assert_eq!(rects.len(), 4);
+    // One master owns the top half of the body.
+    assert_eq!(rects[0], Rect::new(0, 0, 100, 20));
+    // The remaining three split the lower half into full-width rows; the last
+    // row takes the rounding remainder.
+    assert_eq!(rects[1], Rect::new(0, 20, 100, 6));
+    assert_eq!(rects[2], Rect::new(0, 26, 100, 7));
+    assert_eq!(rects[3], Rect::new(0, 33, 100, 7));
+}
+
+#[test]
+fn stack_vert_layout_puts_a_master_above_columns() {
+    let area = Rect::new(0, 0, 100, 40);
+    assert_eq!(
+        layout_pane_rects(PaneLayout::StackVert, area, 1),
+        vec![area]
+    );
+    let rects = layout_pane_rects(PaneLayout::StackVert, area, 4);
+    assert_eq!(rects.len(), 4);
+    assert_eq!(rects[0], Rect::new(0, 0, 100, 20));
+    // The remaining three share the lower half as columns.
+    assert_eq!(rects[1], Rect::new(0, 20, 33, 20));
+    assert_eq!(rects[2], Rect::new(33, 20, 33, 20));
+    assert_eq!(rects[3], Rect::new(66, 20, 34, 20));
+}
+
+#[test]
+fn grid_layout_centres_rows_of_cells() {
+    let area = Rect::new(0, 0, 100, 40);
+    assert_eq!(layout_pane_rects(PaneLayout::Grid, area, 1), vec![area]);
+    assert_eq!(
+        layout_pane_rects(PaneLayout::Grid, area, 4),
+        vec![
+            Rect::new(0, 0, 50, 20),
+            Rect::new(50, 0, 50, 20),
+            Rect::new(0, 20, 50, 20),
+            Rect::new(50, 20, 50, 20),
+        ]
+    );
+    // Three panes use two columns; the lone third pane is centred under them.
+    let three = layout_pane_rects(PaneLayout::Grid, area, 3);
+    assert_eq!(three[2], Rect::new(25, 20, 50, 20));
+    // Five panes use a 3x2 grid; the two-pane last row shifts right.
+    let five = layout_pane_rects(PaneLayout::Grid, area, 5);
+    assert_eq!(five[0], Rect::new(0, 0, 33, 20));
+    assert_eq!(five[3], Rect::new(16, 20, 33, 20));
+    assert_eq!(five[4], Rect::new(49, 20, 33, 20));
+    // An empty body must not divide by zero.
+    assert_eq!(
+        layout_pane_rects(PaneLayout::Grid, Rect::new(0, 0, 0, 0), 3).len(),
+        3
+    );
+}
+
+#[test]
+fn stack_layout_survives_a_zero_height_body() {
+    let area = Rect::new(0, 0, 100, 0);
+    for layout in [PaneLayout::StackHori, PaneLayout::StackVert] {
+        let rects = layout_pane_rects(layout, area, 4);
+        assert_eq!(rects.len(), 4);
+        for rect in &rects {
+            assert_eq!(rect.height, 0);
+        }
+        // Fewer rows than panes must not divide by zero either.
+        let tall = Rect::new(0, 0, 100, 2);
+        let rects = layout_pane_rects(layout, tall, 5);
+        assert_eq!(rects.len(), 5);
+        for rect in &rects {
+            assert!(rect.y + rect.height <= tall.y + tall.height);
+        }
+    }
+}
+
+#[test]
+fn layout_names_accept_void_spellings() {
+    assert_eq!(
+        PaneLayout::from_name("stack_hori"),
+        Some(PaneLayout::StackHori)
+    );
+    assert_eq!(
+        PaneLayout::from_name("stack-vertical"),
+        Some(PaneLayout::StackVert)
+    );
+    assert_eq!(
+        PaneLayout::from_name("fibonacci_diagonal"),
+        Some(PaneLayout::FibonacciDiagonal)
+    );
+    // The earlier spelling keeps working for configs written before the rename.
+    assert_eq!(
+        PaneLayout::from_name("dwindle"),
+        Some(PaneLayout::FibonacciDiagonal)
+    );
+    assert_eq!(PaneLayout::from_name("grid"), Some(PaneLayout::Grid));
+}
+
+#[test]
 fn hacker_layout_cascades_four_fifths_cards() {
     let area = Rect::new(0, 0, 100, 40);
     let rects = layout_pane_rects(PaneLayout::Hacker, area, 3);
@@ -1013,22 +1145,17 @@ fn layout_cycle_walks_the_configured_order() {
 }
 
 #[test]
-fn layout_cycle_defaults_to_fibonacci_hacker_tabby_horizontal() {
+fn layout_cycle_defaults_to_every_layout() {
     let mut app = App::new(None);
     let mut seen = Vec::new();
-    for _ in 0..4 {
+    for _ in PaneLayout::default_order() {
         app.cycle_layout();
         seen.push(app.layout);
     }
-    assert_eq!(
-        seen,
-        vec![
-            PaneLayout::Hacker,
-            PaneLayout::Tabby,
-            PaneLayout::Horizontal,
-            PaneLayout::Fibonacci,
-        ]
-    );
+    let order = PaneLayout::default_order();
+    let mut expected: Vec<PaneLayout> = order.iter().copied().skip(1).collect();
+    expected.push(order[0]);
+    assert_eq!(seen, expected);
 }
 
 #[test]
@@ -1057,10 +1184,7 @@ fn layout_order_ignores_unknown_names_and_empty_lists() {
         "bogus".into(),
         "tabby".into(),
     ]);
-    assert_eq!(
-        app.layout_order,
-        vec![PaneLayout::Fibonacci, PaneLayout::Tabby]
-    );
+    assert_eq!(app.layout_order, vec![PaneLayout::Grid, PaneLayout::Tabby]);
     let warning = app
         .config_problem
         .as_deref()
@@ -1147,6 +1271,10 @@ fn every_layout_renders_a_three_pane_session_set() {
         PaneLayout::Horizontal,
         PaneLayout::Tabby,
         PaneLayout::Fibonacci,
+        PaneLayout::FibonacciDiagonal,
+        PaneLayout::Grid,
+        PaneLayout::StackHori,
+        PaneLayout::StackVert,
         PaneLayout::Hacker,
     ] {
         let mut app = app_with_panes(&["a", "b", "c"]);

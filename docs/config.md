@@ -302,13 +302,19 @@ be used for a `[theme.custom]` entry.
 
 `[layout] enabled` chooses which pane layouts are available and the order `Space l` cycles
 through them. The list is both the enabled set and the walk order; names are matched
-case-insensitively and `grid` is accepted as an alias for `fibonacci`. All four layouts are
-enabled by default, in this order:
+case-insensitively and `_` works in place of `-`. All eight layouts are enabled by default, in
+this order:
 
 ```toml
 [layout]
-enabled = ["fibonacci", "hacker", "tabby", "horizontal"]
+enabled = ["fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal"]
 ```
+
+`fibonacci` and `fibonacci-diagonal` are the two tilings: the first spirals the panes inward,
+the second gives every pane the top-left half of what remains. `grid` lays panes out as a centred
+grid, `stack-hori` and `stack-vert` put one master pane across the top and split the rest of the
+body into rows or columns, `hacker` cascades overlapping cards, `tabby` shows one session below a
+tab strip, and `horizontal` is a single column.
 
 Remove entries to disable those layouts. For example, this keeps only tabby and horizontal:
 
@@ -318,10 +324,12 @@ enabled = ["tabby", "horizontal"]
 ```
 
 The direct leader keys (`Space v` / `t` / `r` / `d`) only switch to an enabled layout; selecting a
-disabled one shows a message instead. Leaving the list out, or giving an empty or all-unknown list,
-keeps every layout in the default order `fibonacci, hacker, tabby, horizontal`. Unknown names are
-ignored with a warning, and a restored workspace whose saved layout is disabled falls back to the
-first enabled entry.
+disabled one shows a message instead. The other layouts (`fibonacci-diagonal`, `grid`,
+`stack-hori`, `stack-vert`) have no direct key and are reached with `Space l` or by configuring
+the list. Leaving the list out, or giving an empty or all-unknown list, keeps every layout in the
+default order `fibonacci, fibonacci-diagonal, grid, stack-hori, stack-vert, hacker, tabby,
+horizontal`. Unknown names are ignored with a warning, and a restored workspace whose saved
+layout is disabled falls back to the first enabled entry.
 
 `[keys]` overrides bindings. A comma-separated value binds several keys, and leader chords are
 written as `leader X`:

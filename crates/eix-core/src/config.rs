@@ -2224,6 +2224,10 @@ impl Default for LayoutConfig {
         Self {
             enabled: vec![
                 "fibonacci".to_string(),
+                "fibonacci-diagonal".to_string(),
+                "grid".to_string(),
+                "stack-hori".to_string(),
+                "stack-vert".to_string(),
                 "hacker".to_string(),
                 "tabby".to_string(),
                 "horizontal".to_string(),
