@@ -996,7 +996,37 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 17] = [
+pub const THEME_PRESETS: [ThemePreset; 25] = [
+    ThemePreset {
+        name: "light-ayu",
+        description: "Ayu Light (readability adapted)",
+        // ayu-theme/ayu-colors themes/light.yaml; text accents are darkened
+        // for the TUI's small text while keeping the green/orange/red roles.
+        background: Some("#fcfcfc"),
+        normal: Some("#5c6166"),
+        comment: Some("#6c727b"),
+        string: Some("#587600"),
+        function: Some("#996000"),
+        error: Some("#bf3434"),
+        diff_add: Some("#387b28"),
+        diff_delete: Some("#bf344b"),
+        panel: Some("#f8f9fa"),
+    },
+    ThemePreset {
+        name: "dark-ayu",
+        description: "Ayu Dark (readability adapted)",
+        // ayu-theme/ayu-colors themes/dark.yaml, not the Mirage variant.
+        // Comments are lifted so they remain readable on the dark page.
+        background: Some("#10141c"),
+        normal: Some("#bfbdb6"),
+        comment: Some("#858f9b"),
+        string: Some("#aad94c"),
+        function: Some("#ffb454"),
+        error: Some("#f07178"),
+        diff_add: Some("#70bf56"),
+        diff_delete: Some("#f26d78"),
+        panel: Some("#141821"),
+    },
     ThemePreset {
         name: "light-catppuccin",
         description: "Catppuccin Latte",
@@ -1099,6 +1129,34 @@ pub const THEME_PRESETS: [ThemePreset; 17] = [
         panel: Some("#202627"),
     },
     ThemePreset {
+        name: "light-everforest",
+        description: "Everforest Light Medium (readability adapted)",
+        // sainnhe/everforest autoload/everforest.vim, medium backgrounds.
+        // Muted light accents are darkened without changing their hue roles.
+        background: Some("#fdf6e3"),
+        normal: Some("#5c6a72"),
+        comment: Some("#606e5e"),
+        string: Some("#5c6b00"),
+        function: Some("#256b91"),
+        error: Some("#bc3937"),
+        diff_add: Some("#5c6b00"),
+        diff_delete: Some("#bc3937"),
+        panel: Some("#f4f0d9"),
+    },
+    ThemePreset {
+        name: "dark-everforest",
+        description: "Everforest Dark Medium",
+        background: Some("#2d353b"),
+        normal: Some("#d3c6aa"),
+        comment: Some("#9da9a0"),
+        string: Some("#a7c080"),
+        function: Some("#7fbbb3"),
+        error: Some("#e67e80"),
+        diff_add: Some("#a7c080"),
+        diff_delete: Some("#e67e80"),
+        panel: Some("#343f44"),
+    },
+    ThemePreset {
         name: "light-github",
         description: "GitHub Light / Primer",
         background: Some("#ffffff"),
@@ -1138,6 +1196,48 @@ pub const THEME_PRESETS: [ThemePreset; 17] = [
         panel: Some("#3c3836"),
     },
     ThemePreset {
+        name: "dark-kanagawa",
+        description: "Kanagawa Wave (readability adapted)",
+        // rebelot/kanagawa.nvim lua/kanagawa/colors.lua, Wave palette.
+        // Lift comments and diff text; diff slots are foregrounds, not fills.
+        background: Some("#1f1f28"),
+        normal: Some("#dcd7ba"),
+        comment: Some("#96958b"),
+        string: Some("#98bb6c"),
+        function: Some("#7e9cd8"),
+        error: Some("#ff5d62"),
+        diff_add: Some("#90ad82"),
+        diff_delete: Some("#e46876"),
+        panel: Some("#2a2a37"),
+    },
+    ThemePreset {
+        name: "light-modus",
+        description: "Modus Operandi",
+        // protesilaos/modus-themes modus-themes.el, standard palettes.
+        background: Some("#ffffff"),
+        normal: Some("#000000"),
+        comment: Some("#595959"),
+        string: Some("#006800"),
+        function: Some("#0031a9"),
+        error: Some("#a60000"),
+        diff_add: Some("#316500"),
+        diff_delete: Some("#a60000"),
+        panel: Some("#f2f2f2"),
+    },
+    ThemePreset {
+        name: "dark-modus",
+        description: "Modus Vivendi",
+        background: Some("#000000"),
+        normal: Some("#ffffff"),
+        comment: Some("#989898"),
+        string: Some("#44bc44"),
+        function: Some("#2fafff"),
+        error: Some("#ff5f59"),
+        diff_add: Some("#70b900"),
+        diff_delete: Some("#ff5f59"),
+        panel: Some("#1e1e1e"),
+    },
+    ThemePreset {
         name: "dark-monokai",
         description: "Sublime Text Monokai",
         background: Some("#272822"),
@@ -1175,6 +1275,21 @@ pub const THEME_PRESETS: [ThemePreset; 17] = [
         diff_add: Some("#98c379"),
         diff_delete: Some("#e06c75"),
         panel: Some("#21252b"),
+    },
+    ThemePreset {
+        name: "light-papercolor",
+        description: "PaperColor Light (readability adapted)",
+        // NLKNguyen/papercolor-theme colors/PaperColor.vim, default light.
+        // Darken grey comments and green text for the light paper background.
+        background: Some("#eeeeee"),
+        normal: Some("#444444"),
+        comment: Some("#6c6c6c"),
+        string: Some("#4f7100"),
+        function: Some("#005f87"),
+        error: Some("#af0000"),
+        diff_add: Some("#007000"),
+        diff_delete: Some("#af0000"),
+        panel: Some("#e4e4e4"),
     },
     ThemePreset {
         name: "dark-ron",
@@ -4635,6 +4750,56 @@ persistent_mode = true
             }
         }
         assert_eq!(names.len(), THEME_PRESETS.len());
+    }
+
+    #[test]
+    fn readability_presets_have_readable_text_on_their_backgrounds() {
+        fn luminance(value: &str) -> f64 {
+            let Some(ThemeColor::Rgb(red, green, blue)) = ThemeColor::parse(value) else {
+                panic!("expected RGB color, got {value}");
+            };
+            let linear = |channel: u8| {
+                let channel = f64::from(channel) / 255.0;
+                if channel <= 0.04045 {
+                    channel / 12.92
+                } else {
+                    ((channel + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
+        }
+
+        for name in [
+            "light-modus",
+            "dark-modus",
+            "light-everforest",
+            "dark-everforest",
+            "light-ayu",
+            "dark-ayu",
+            "dark-kanagawa",
+            "light-papercolor",
+        ] {
+            let preset = theme_preset(name).expect("new preset resolves");
+            let mut config = Config::default();
+            config.theme.preset = Some(name.into());
+            config.validate().expect("new preset is valid in config");
+            let background = luminance(preset.background.expect("background"));
+            assert_ne!(preset.background, preset.panel, "{name} panel is distinct");
+            for slot in [
+                "normal",
+                "comment",
+                "string",
+                "function",
+                "error",
+                "diff_add",
+                "diff_delete",
+            ] {
+                let foreground = luminance(preset.slot(slot).expect("text slot"));
+                let contrast =
+                    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
+                assert!(contrast >= 4.5, "{name} {slot} contrast is {contrast:.2}:1");
+            }
+        }
     }
 
     #[test]
