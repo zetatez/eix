@@ -9,12 +9,14 @@ use std::fmt::Write as _;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const PROTOCOL: &str = "eix-asr/1";
 /// Five minutes at 16 kHz mono, matching `eix_core::asr::MAX_UTTERANCE_SECS`.
 const MAX_AUDIO_BYTES: usize = 16_000 * 2 * 300;
+/// Audio a preview needs before a batch engine can say anything useful.
+const MIN_PREVIEW_MS: usize = 600;
 
 const USAGE: &str = "\
 eix-asr - offline speech to text for eix
@@ -108,12 +110,27 @@ fn run(args: &Args, out: &mut Out) -> Result<(), Failure> {
             }
         }
     }
-    // Closes the preview channel first, so a speculative run that finishes
-    // during the real decode cannot print a partial after the final.
-    preview.finish();
-    let text = engine.transcribe(args, &audio)?;
+    // Make sure the whole utterance is the last thing decoded, then reuse that
+    // hypothesis as the final: a second decode would pay the model load again,
+    // which is most of the wait after the speaker stops.
+    preview.request(&audio);
+    let text = match reuse_preview(preview.finish(), audio.len()) {
+        Some(text) => text,
+        None => engine.transcribe(args, &audio)?,
+    };
     out.final_(&text, engine.name());
     Ok(())
+}
+
+/// The decode the previewer ran over the whole utterance, when it covers
+/// exactly that audio: the preview text and the final come from one call, so
+/// reusing it removes a model load, which is most of the wait after the last
+/// partial. An empty result means the preview failed and the final must run.
+fn reuse_preview(candidate: Option<(usize, String)>, audio_len: usize) -> Option<String> {
+    match candidate {
+        Some((len, text)) if len == audio_len && !text.is_empty() => Some(text),
+        _ => None,
+    }
 }
 
 /// Accumulate one chunk, asking the previewer for an interim hypothesis once
@@ -131,9 +148,14 @@ fn feed(
             "utterance is longer than five minutes",
         ));
     }
-    // A file is transcribed immediately after it is read, so a preview would
-    // only duplicate that decode.
-    if args.wav.is_some() || !preview.wanted() {
+    if !preview.wanted() {
+        return Ok(());
+    }
+    // A batch engine given a fraction of a second usually hears nothing, and
+    // each speculative run pays the model load again, so previews start once
+    // there is enough speech to decode.
+    let min = (args.rate as usize).max(1) * 2 * MIN_PREVIEW_MS / 1000;
+    if audio.len() < min {
         return Ok(());
     }
     let step = (args.rate as usize / 1000).max(1) * 2 * args.partial_ms.max(50) as usize;
@@ -149,54 +171,88 @@ fn feed(
 /// running: falling behind is expected, and the newest audio is the one worth
 /// decoding.
 struct Previewer {
-    tx: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    shared: Option<Arc<Shared>>,
+    thread: Option<std::thread::JoinHandle<Option<(usize, String)>>>,
     wanted: bool,
+}
+
+/// The handoff between the reader and the preview thread. A channel would lose
+/// the newest snapshot when the queue is full, and the final could then no
+/// longer tell what the thread actually decoded; a shared slot always holds the
+/// freshest audio and `running` says which decode is in flight.
+struct Shared {
+    state: Mutex<PreviewState>,
+    wake: Condvar,
+}
+
+#[derive(Default)]
+struct PreviewState {
+    /// Audio waiting for a decode. Overwritten by newer audio, never queued.
+    pending: Option<Vec<u8>>,
+    /// Length of the audio being decoded right now, if any.
+    running: Option<usize>,
+    /// What the most recent decode covered and what it heard.
+    last: Option<(usize, String)>,
+    /// Input ended: finish what is pending, then stop.
+    done: bool,
 }
 
 impl Previewer {
     fn spawn(engine: Engine, args: Args, text_only: bool) -> Self {
-        let wanted = engine.streams() && !text_only;
+        // A file is transcribed straight after it is read, so a preview would
+        // only duplicate that decode.
+        let wanted = engine.streams() && !text_only && args.wav.is_none();
         if !wanted {
             return Self {
-                tx: None,
-                done: Default::default(),
+                shared: None,
+                thread: None,
                 wanted,
             };
         }
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(1);
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop = done.clone();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(PreviewState::default()),
+            wake: Condvar::new(),
+        });
+        let worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
             .name("eix-asr-preview".into())
             .spawn(move || {
                 let mut out = Out { text_only };
                 let mut previous = String::new();
-                while let Ok(mut audio) = rx.recv() {
-                    // Only the freshest audio matters: skip everything queued
-                    // behind it, which is what makes a slow model keep up.
-                    while let Ok(newer) = rx.try_recv() {
-                        audio = newer;
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        break;
-                    }
+                loop {
+                    let audio = {
+                        let mut state = worker.state.lock().ok()?;
+                        loop {
+                            // Pending first: audio queued before the end still
+                            // has to be decoded, and that decode is the final.
+                            if let Some(audio) = state.pending.take() {
+                                state.running = Some(audio.len());
+                                break audio;
+                            }
+                            if state.done {
+                                return state.last.clone();
+                            }
+                            state = worker.wake.wait(state).ok()?;
+                        }
+                    };
                     let text = engine.preview(&args, &audio);
+                    if let Ok(mut state) = worker.state.lock() {
+                        state.running = None;
+                        state.last = Some((audio.len(), text.clone()));
+                    }
                     if text.is_empty() || text == previous {
                         continue;
-                    }
-                    if stop.load(Ordering::Relaxed) {
-                        break;
                     }
                     let stable = common_prefix(&previous, &text);
                     out.partial(&text, stable);
                     previous = text;
                 }
-            });
+            })
+            .ok();
         Self {
             // A thread that cannot start only costs partials, never the final.
-            tx: thread.ok().map(|_| tx),
-            done,
+            shared: thread.is_some().then_some(shared),
+            thread,
             wanted: true,
         }
     }
@@ -206,15 +262,31 @@ impl Previewer {
     }
 
     fn request(&self, audio: &[u8]) {
-        if let Some(tx) = &self.tx {
-            // Full channel means a decode is in flight; skipping this snapshot
-            // is cheaper than queueing work that is already stale.
-            let _ = tx.try_send(audio.to_vec());
+        let Some(shared) = &self.shared else { return };
+        let Ok(mut state) = shared.state.lock() else {
+            return;
+        };
+        // A decode running over this audio is about to publish the same answer,
+        // and a finished one already holds it. Both are the snapshot the final
+        // waits for at the end of an utterance, so neither is worth repeating.
+        let decoded = state.last.as_ref().map(|(len, _)| *len) == Some(audio.len());
+        if state.running == Some(audio.len()) || (state.running.is_none() && decoded) {
+            return;
         }
+        state.pending = Some(audio.to_vec());
+        shared.wake.notify_one();
     }
 
-    fn finish(&self) {
-        self.done.store(true, Ordering::Relaxed);
+    /// Stop the thread once it has drained the pending snapshot, and return the
+    /// last decode: its length says which audio it covered. A partial that is
+    /// still decoding must print before the final that follows it.
+    fn finish(mut self) -> Option<(usize, String)> {
+        let shared = self.shared.take()?;
+        if let Ok(mut state) = shared.state.lock() {
+            state.done = true;
+            shared.wake.notify_all();
+        }
+        self.thread.take()?.join().ok().flatten()
     }
 }
 
@@ -790,6 +862,21 @@ mod tests {
     #[test]
     fn text_is_joined_and_trimmed() {
         assert_eq!(clean("  hello \n\n world  \n"), "hello world");
+    }
+
+    #[test]
+    fn a_preview_becomes_the_final_only_when_it_covers_every_byte() {
+        // The whole utterance was decoded: reusing it saves a model load.
+        assert_eq!(
+            reuse_preview(Some((64, "hello".into())), 64),
+            Some("hello".into())
+        );
+        // The last decode was shorter than the utterance, so its text is a
+        // truncated transcript and must not become the final.
+        assert_eq!(reuse_preview(Some((32, "hel".into())), 64), None);
+        // A failed decode leaves nothing to reuse.
+        assert_eq!(reuse_preview(Some((64, String::new())), 64), None);
+        assert_eq!(reuse_preview(None, 64), None);
     }
 
     #[test]

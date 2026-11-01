@@ -233,6 +233,9 @@ pub enum CloudProvider {
     Deepgram,
     /// OpenAI's `realtime` transcription session (`gpt-4o-transcribe`).
     OpenAi,
+    /// OpenAI's one-shot `POST /v1/audio/transcriptions`: the whole utterance
+    /// is uploaded when the speaker stops, so no hypothesis arrives early.
+    Transcribe,
     /// Any endpoint that speaks the same query-parameter/`Message` shape.
     Custom,
 }
@@ -243,6 +246,7 @@ impl CloudProvider {
         match self {
             Self::Deepgram => "asr.deepgram",
             Self::OpenAi => "asr.openai",
+            Self::Transcribe => "asr.transcribe",
             Self::Custom => "asr.custom",
         }
     }
@@ -251,8 +255,15 @@ impl CloudProvider {
         match self {
             Self::Deepgram => "wss://api.deepgram.com/v1/listen",
             Self::OpenAi => "wss://api.openai.com/v1/realtime",
+            Self::Transcribe => "https://api.openai.com/v1/audio/transcriptions",
             Self::Custom => "",
         }
+    }
+
+    /// Transcription endpoints answer one upload with one transcript, so they
+    /// cannot publish a hypothesis while the speaker is still talking.
+    pub fn streams(self) -> bool {
+        !matches!(self, Self::Transcribe)
     }
 }
 
@@ -296,7 +307,8 @@ pub struct CloudAsrConfig {
     pub provider: CloudProvider,
     pub model: String,
     /// Overrides the provider default. Must be `wss://` (or `ws://` for a
-    /// local gateway).
+    /// local gateway), unless the provider uploads over HTTP, which takes
+    /// `https://` (or `http://`).
     pub endpoint: Option<String>,
     /// Credential slot; defaults to [`CloudProvider::credential_key`].
     pub credential: Option<String>,
@@ -469,9 +481,22 @@ impl VoiceConfig {
                 .endpoint
                 .clone()
                 .unwrap_or_else(|| self.cloud.provider.default_endpoint().to_string());
-            if !(endpoint.starts_with("wss://") || endpoint.starts_with("ws://")) {
+            // A streaming provider listens on a socket; a transcription provider
+            // takes one HTTP upload per utterance.
+            let (schemes, ok) = if self.cloud.provider.streams() {
+                (
+                    "ws:// or wss://",
+                    endpoint.starts_with("wss://") || endpoint.starts_with("ws://"),
+                )
+            } else {
+                (
+                    "http:// or https://",
+                    endpoint.starts_with("https://") || endpoint.starts_with("http://"),
+                )
+            };
+            if !ok {
                 return Err(AsrError::unavailable(format!(
-                    "cloud endpoint must be ws:// or wss://, got {endpoint:?}"
+                    "cloud endpoint must be {schemes}, got {endpoint:?}"
                 )));
             }
         }
@@ -550,6 +575,25 @@ mod tests {
             config.validate().unwrap_err().kind,
             AsrErrorKind::Unavailable
         );
+    }
+
+    #[test]
+    fn an_upload_provider_requires_an_http_endpoint() {
+        let mut config = VoiceConfig {
+            enabled: true,
+            backend: BackendKind::Cloud,
+            ..VoiceConfig::default()
+        };
+        config.cloud.provider = CloudProvider::Transcribe;
+        // The default is already the HTTPS transcription route.
+        assert!(config.validate().is_ok());
+        config.cloud.endpoint = Some("wss://api.openai.com/v1/realtime".into());
+        assert_eq!(
+            config.validate().unwrap_err().kind,
+            AsrErrorKind::Unavailable
+        );
+        config.cloud.endpoint = Some("http://127.0.0.1:3210/v1/audio/transcriptions".into());
+        assert!(config.validate().is_ok());
     }
 
     #[test]

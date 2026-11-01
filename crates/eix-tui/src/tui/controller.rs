@@ -333,6 +333,10 @@ pub enum Command {
     },
     /// Stop dictation and close any open utterance.
     VoiceStop,
+    /// Run the one rewrite pass for a finished dictation.
+    VoiceRefine {
+        text: String,
+    },
 }
 
 impl Command {
@@ -404,6 +408,7 @@ impl Command {
             Self::PatchRevise { .. } => "patch",
             Self::VoiceStart { .. } => "voice",
             Self::VoiceStop => "voice",
+            Self::VoiceRefine { .. } => "voice",
         }
     }
 }
@@ -442,6 +447,13 @@ pub enum Event {
     },
     Submitted(SubmitResult),
     Cancelled(bool),
+    /// The single rewrite pass over a finished dictation came back. `refined`
+    /// is false when the pass was disabled or failed, in which case `text` is
+    /// the raw transcript and nothing is replaced.
+    VoiceRefined {
+        text: String,
+        refined: bool,
+    },
     Approval {
         approval_id: String,
         accepted: bool,
@@ -1652,6 +1664,16 @@ async fn dispatch(
                 )
                 .await?;
             Ok(())
+        }
+        // One rewrite for the whole dictation: the daemon is asked for no
+        // per-utterance pass, so this is the only call that costs tokens.
+        Command::VoiceRefine { text } => {
+            let value = requester
+                .request("voice.refine", json!({ "text": text }))
+                .await?;
+            let refined = value["refined"].as_bool().unwrap_or(false);
+            let text = value["text"].as_str().unwrap_or_default().to_string();
+            send(events, Event::VoiceRefined { text, refined })
         }
         // Dictation is driven by `run` directly: it owns the capture task and
         // its stop handle, so there is nothing to dispatch here.

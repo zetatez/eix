@@ -3983,7 +3983,14 @@ impl Daemon {
                     .and_then(|credential| credential.api_key);
                 // The rewrite pass is opt-in and separate from the ASR backend:
                 // a local engine plus a cloud model is the usual combination.
-                let refiner = voice.refine.enabled.then(|| {
+                // A client that refines once per dictation opts out here; the
+                // default keeps the per-utterance pass for everyone else.
+                let per_utterance = request
+                    .params
+                    .get("refine")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let refiner = (per_utterance && voice.refine.enabled).then(|| {
                     let route = config.route(voice.refine.model.trim());
                     crate::asr::Refiner::new(
                         self.provider.load_full(),
@@ -4049,6 +4056,40 @@ impl Daemon {
                     .and_then(Value::as_str)
                     .ok_or_else(|| rpc("invalid_params", "asr.status needs `utterance_id`"))?;
                 Ok(self.asr.status(utterance_id).await.unwrap_or(Value::Null))
+            }
+            // One rewrite for a whole dictation, for clients that split the
+            // audio into several utterances: refining each of them would send
+            // the same instructions once per pause.
+            "voice.refine" => {
+                let text = request
+                    .params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let config = self.config.load();
+                let voice = &config.voice;
+                if !voice.refine.enabled || text.is_empty() {
+                    return Ok(json!({ "text": text, "refined": false }));
+                }
+                let route = config.route(voice.refine.model.trim());
+                let refiner = crate::asr::Refiner::new(
+                    self.provider.load_full(),
+                    route,
+                    &voice.refine,
+                    &voice.vocabulary,
+                );
+                Ok(match refiner.rewrite(&text).await {
+                    crate::asr::Rewrite::Edited(edited) => {
+                        json!({ "text": edited, "refined": true })
+                    }
+                    // A failed pass keeps the raw text, exactly as the
+                    // per-utterance path does.
+                    crate::asr::Rewrite::Unchanged | crate::asr::Rewrite::Failed => {
+                        json!({ "text": text, "refined": false, "degraded": true })
+                    }
+                })
             }
             "lsp.workspace" => {
                 let params: LspWorkspaceParams = parse_params(request.params.clone())?;

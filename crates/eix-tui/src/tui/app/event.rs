@@ -1277,7 +1277,26 @@ impl App {
                 };
             }
             Event::Notification(notification) => self.notification(notification, tx),
-            Event::Voice(event) => self.voice_event(event),
+            Event::Voice(event) => self.voice_event(event, tx),
+            // The one rewrite for a finished dictation. Only the text this
+            // dictation inserted is replaced, so a draft typed around it survives.
+            Event::VoiceRefined { text, refined } => {
+                if let Some(raw) = self.voice_refining.take() {
+                    if refined && !text.is_empty() {
+                        let mut buffer = self.input.text();
+                        if let Some(rest) = buffer.strip_suffix(&raw) {
+                            buffer.truncate(rest.trim_end().len());
+                            buffer.push_str(&text);
+                            self.input.set_text(&buffer);
+                        }
+                    }
+                    self.status = if refined {
+                        "voice: transcript refined".into()
+                    } else {
+                        "voice: stopped".into()
+                    };
+                }
+            }
             Event::Error { context, message } => {
                 self.error = Some(message.clone());
                 self.status = format!("{context} failed");

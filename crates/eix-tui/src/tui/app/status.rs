@@ -109,6 +109,7 @@ impl App {
         let focused = self.focus == Focus::Input;
         let panel = composer_background(self.theme);
         let text = composer_text(self.theme);
+        let muted = composer_muted(self.theme);
         let border_color = if focused {
             composer_focus(self.theme)
         } else {
@@ -130,13 +131,28 @@ impl App {
         let inner_width = area.width.saturating_sub(4).max(1) as usize;
         let inner_height = area.height.saturating_sub(2).max(1) as usize;
         self.input.fit(&mut layout, inner_height);
-        let lines: Vec<Line> = layout
+        // The hypothesis needs one row of its own, so the draft gives one up
+        // while it is showing instead of scrolling the preview out of sight.
+        let preview = self.voice_preview.clone();
+        let draft_rows = inner_height
+            .saturating_sub(usize::from(preview.is_some()))
+            .max(1);
+        let mut lines: Vec<Line> = layout
             .segments
             .iter()
             .skip(layout.offset)
-            .take(inner_height)
+            .take(draft_rows)
             .map(|segment| self.input_line(segment))
             .collect();
+        // A live hypothesis is shown, not inserted: it may still be revised, so
+        // writing it into the draft would leave duplicates behind. The agreed
+        // prefix is painted as normal text and the tail dimmer.
+        if let Some((preview, stable)) = &preview {
+            lines.push(Line::from(vec![
+                Span::styled(preview[..*stable].to_string(), Style::default().fg(text)),
+                Span::styled(preview[*stable..].to_string(), Style::default().fg(muted)),
+            ]));
+        }
         let paragraph = Paragraph::new(lines)
             .block(block)
             .style(Style::default().fg(text).bg(panel));
@@ -144,7 +160,11 @@ impl App {
 
         // The error dialog covers the prompt; don't leave a blinking input
         // cursor on top of it. The reason dialog owns the cursor while open.
-        if focused && self.error.is_none() && self.cmdline.is_none() && self.reason_prompt.is_none()
+        if focused
+            && preview.is_none()
+            && self.error.is_none()
+            && self.cmdline.is_none()
+            && self.reason_prompt.is_none()
         {
             let x = area.x + 2 + layout.cursor_col.min(inner_width.saturating_sub(1)) as u16;
             let row = layout

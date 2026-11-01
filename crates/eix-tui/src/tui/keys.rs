@@ -257,10 +257,12 @@ fn default_bindings() -> Vec<Binding> {
     }
 
     push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Normal);
-    // Hold to dictate. F2 is unbound everywhere else (F1 is help) and, unlike a
-    // Ctrl letter, cannot collide with a normal-mode command such as `g` or the
-    // `<leader>g` chord.
-    push_direct(&mut bindings, KeyAction::Voice, "F2", KeyScope::Global);
+    // Hold to dictate. Ctrl-O is unbound everywhere else and, unlike a bare
+    // letter, cannot collide with a normal-mode command such as `g` or the
+    // `<leader>g` chord. It also reaches the process as its own control byte,
+    // so terminals without keyboard disambiguation still report it, unlike
+    // Ctrl-M and Ctrl-I, which share Enter and Tab.
+    push_direct(&mut bindings, KeyAction::Voice, "C-o", KeyScope::Global);
     push_direct(&mut bindings, KeyAction::PageUp, "PageUp", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-b", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-u", KeyScope::Normal);
@@ -531,7 +533,7 @@ mod tests {
             Some(KeyAction::Quit)
         );
         assert_eq!(
-            binds.global_action(key(KeyCode::F(2), KeyModifiers::NONE)),
+            binds.global_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             Some(KeyAction::Voice)
         );
         assert_eq!(

@@ -15,6 +15,27 @@ impl App {
         self.handle_command_text(text, tx, true)
     }
 
+    /// Run the rewrite pass once for the whole dictation, and only when the
+    /// microphone is closed and every transcript has landed. A pause in the
+    /// middle of dictation costs nothing: refining per utterance would send the
+    /// same instructions once per sentence.
+    pub(super) fn refine_dictation(&mut self, tx: &UnboundedSender<Command>) -> bool {
+        if !self.voice_utterances.is_empty() || self.voice.is_some() {
+            return false;
+        }
+        if self.voice_dictation.is_empty() {
+            return false;
+        }
+        let text = std::mem::take(&mut self.voice_dictation);
+        self.voice_refining = Some(text.clone());
+        if tx.send(Command::VoiceRefine { text }).is_err() {
+            self.voice_refining = None;
+            return false;
+        }
+        self.status = "voice: refining transcript".into();
+        true
+    }
+
     /// `/voice` starts dictation into the prompt, `/voice off` stops it, and
     /// `/voice file PATH` transcribes an existing recording.
     pub(super) fn command_voice(&mut self, args: &str, tx: &UnboundedSender<Command>) {
@@ -73,13 +94,21 @@ impl App {
         // first frame arrives.
         self.voice = file.is_none().then_some(0.0);
         self.voice_hold = hold && file.is_none();
+        // A new dictation starts its own rewrite batch, so text left over from
+        // the previous one must not be refined again.
+        self.voice_dictation.clear();
+        self.voice_refining = None;
         self.status = match file {
             Some(path) => format!("voice: transcribing {}", path.display()),
             None => "voice: listening (release to stop)".into(),
         };
     }
 
-    pub(super) fn voice_event(&mut self, event: super::super::voice::VoiceEvent) {
+    pub(super) fn voice_event(
+        &mut self,
+        event: super::super::voice::VoiceEvent,
+        tx: &UnboundedSender<Command>,
+    ) {
         use super::super::voice::VoiceEvent;
         match event {
             VoiceEvent::Speech { utterance_id } => {
@@ -103,6 +132,9 @@ impl App {
                 self.voice_hold = false;
                 // Capture is over but the transcripts may still be in flight,
                 // so the status must not claim the session is finished.
+                if self.refine_dictation(tx) {
+                    return;
+                }
                 self.status = if self.voice_utterances.is_empty() {
                     "voice: stopped".into()
                 } else {
@@ -114,6 +146,8 @@ impl App {
                 self.voice_hold = false;
                 self.voice_utterances.clear();
                 self.voice_inserted.clear();
+                self.voice_dictation.clear();
+                self.voice_refining = None;
                 self.error = Some(message);
                 self.status = "voice failed".into();
             }

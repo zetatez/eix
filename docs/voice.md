@@ -20,10 +20,14 @@ backend = "local"  # or "cloud"
 For the cloud backend, keep the key out of the config file:
 
 ```sh
-eix auth login asr.deepgram
+eix auth login asr.transcribe
 ```
 
-`[voice.cloud] credential` overrides the default slot.
+The slot follows `[voice.cloud] provider` (`asr.deepgram`, `asr.openai`,
+`asr.transcribe`, `asr.custom`), and `[voice.cloud] credential` overrides it.
+Pick the provider from what your gateway actually routes: `deepgram` and
+`openai` need a vendor channel for their own models, while `transcribe` needs
+only a one-shot transcription route.
 
 ## Backends
 
@@ -44,12 +48,19 @@ agreed on. The UI renders that prefix normally and the rest dimmer; a helper
 that cannot report it sends `0`, and the client replaces the whole line each
 time.
 
+The local engines are batch decoders, so a partial is a re-decode of the audio
+heard so far, about one per second with SenseVoice. The final reuses the last
+re-decode when it covered the whole utterance, which is why stopping costs one
+model load less than re-decoding from scratch.
+
 Nothing needs configuring beyond `[voice] enabled = true`. The helper is found
 on `PATH`, next to `eixd`, or in `~/.local/bin`. The engine follows what is
 installed: SenseVoice (`<data-dir>/models/sense-voice/model.int8.onnx`) when
 present, because it is far stronger on Chinese than a whisper model small
 enough to dictate with, otherwise the largest `ggml-*.bin` in
-`<data-dir>/models`. The language is detected. `[voice.local] command`,
+`<data-dir>/models`. A `model_dir` ending in `.onnx` selects SenseVoice even
+when that default is absent, so a configured model is never handed to whisper.
+The language is detected. `[voice.local] command`,
 `model_dir`, `engine` and `args` each override one of those guesses. `args`
 replaces the arguments derived from `engine`, but `--model` and `--language`
 are still appended when missing, so a stale `args` cannot leave the helper
@@ -90,23 +101,70 @@ is what lets the default build stay free of C++ toolchains.
 
 ### `cloud`
 
-One HTTPS request per utterance. The query asks for the canonical layout
-(`encoding=linear16`,  `sample_rate=16000`,  `channels=1`,  `punctuate=true`) so the
-endpoint does not fall back to telephony audio, and a configured `wss://`
-listen endpoint has its scheme rewritten for the request. Two response shapes
-are understood:
+Two transports, picked by `[voice.cloud] provider`. `deepgram`, `openai` and
+`custom` open one WebSocket per utterance and forward audio as it arrives: raw
+PCM16 frames for Deepgram, `input_audio_buffer.append` messages for the
+OpenAI-shaped providers, and the audio end marker (`CloseStream` or
+`input_audio_buffer.commit`) at `finish`. A `Cancel` closes the socket at once
+and publishes the hypothesis heard so far as an interim final, so cancelling
+keeps the words already on screen.
 
-- Deepgram: `results.channels[0].alternatives[0].transcript` and `.words`.
-- OpenAI-compatible: a top-level `text`.
+Both socket providers are vendor-shaped, so they need an upstream channel that
+carries that vendor's models. A gateway that routes only file transcription has
+neither: `deepgram` answers `404 no deepgram channel` on `/v1/listen`, and
+`openai` fails the handshake (`502 websocket: bad handshake`) unless a
+`gpt-realtime`-class model is configured. Check the routed models before
+choosing a provider; where only one-shot transcription is available,
+`transcribe` is the path that works.
 
-There are no partials; the capability flags returned by `asr.start` say so.
+The query asks for the canonical layout (`encoding=linear16`,
+`sample_rate=16000`, `channels=1`, `punctuate=true`) so the endpoint does not
+fall back to telephony audio. The provider protocol decides the shape:
+
+- Deepgram: `Results` events, where `is_final` commits a segment; final
+  transcripts also carry `results.channels[0].alternatives[0].transcript` and
+  `.words`.
+- OpenAI realtime: `transcription_session.update` sets `pcm16` input and the
+  model, `input_audio_transcription.delta` extends the hypothesis and
+  `.completed` ends the utterance.
+- A plain HTTP gateway (the `custom` provider) speaks the OpenAI shape.
+
+`transcribe` is the other transport: the audio is buffered and uploaded once, as
+a WAV form field on `POST /v1/audio/transcriptions`, when the speaker stops. It
+is what a gateway without a listening socket can serve, so `caps.partials` is
+false for it: the transcript arrives a few seconds after release, with no
+preview while talking. `model` and `language` travel in the form, and the
+endpoint is used exactly as configured, so a gateway that matches the path
+strictly still routes it.
+
+```toml
+[voice]
+backend = "cloud"
+
+[voice.cloud]
+provider = "transcribe"
+endpoint = "http://127.0.0.1:3210/v1/audio/transcriptions"
+model = "qwen/qwen3-asr-flash"
+# The key comes from `eix auth login asr.transcribe` unless `credential` names
+# another slot.
+```
+
+`qwen/qwen3-asr-flash` is the one-shot model this has been exercised against.
+The TUI's `/model` picker lists what the gateway routes; any ASR route there
+works as long as it accepts the WAV upload on that path.
+
+`asr.partial` is published for every hypothesis, so `caps.partials` is true for
+the socket providers and the local backend. `stable_len` counts the characters
+earlier partials already agreed on: the UI paints that prefix normally and the
+rest dimmer. Partials never enter the input buffer; only `asr.final` writes
+there.
 
 ## Rewriting the transcript
 
 A small local engine is fast and cheap but mishears identifiers, file names and
 punctuation, and dictation itself repeats words, abandons sentences and jumps
-between topics. `[voice.refine] enabled = true` sends each finished transcript
-through a chat model before `asr.final` is published, so the input box receives
+between topics. `[voice.refine] enabled = true` sends a finished dictation
+through a chat model once the microphone closes, so the input box receives
 cleaned text without a bigger acoustic model:
 
 ```toml
@@ -147,10 +205,12 @@ text you see is either the model's edit or the transcript it agreed with.
 There is no separate voice client: the normal TUI owns the microphone and
 writes into the prompt like typing does.
 
-- Holding `F2` dictates while the key is down and stops on release. It
+- Holding `Ctrl-o` dictates while the key is down and stops on release. It
   needs the kitty keyboard protocol's event-type reporting; without it the key
   falls back to a toggle (second press stops) and `max_utterance_ms` bounds a
-  session left running by accident.
+  session left running by accident. `Ctrl-o` travels as its own control byte,
+  so terminals without keyboard disambiguation still deliver it, unlike
+  `Ctrl-m` and `Ctrl-i`, which arrive as `Enter` and `Tab`.
 - `/voice` starts listening. Speech opens an utterance (`asr.start`), audio is
   sent in 100 ms batches (`asr.pcm`), silence closes it (`asr.finish`), and the
   next sentence starts a new one without re-arming.

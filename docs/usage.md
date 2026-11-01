@@ -106,7 +106,7 @@ eix [--session ID]
 | Key | Action |
 | --- | --- |
 | `F1` | Searchable help |
-| `F2` (hold) | Hold to talk; release to stop and transcribe |
+| `Ctrl-o` (hold) | Hold to talk; release to stop and transcribe |
 | `Ctrl-p` | Command palette |
 | `Ctrl-t` | Cycle reasoning level |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
@@ -246,9 +246,9 @@ Editor side:
 
 `[voice]` is enabled by default, but audio is **only captured when you ask for it**:
 
-- `F2` holds to talk and stops and transcribes on release (this needs key-release reporting, that
-  is, the kitty keyboard protocol; terminals without it degrade to press-once-to-toggle, with a
-  60-second ceiling as a backstop).
+- `Ctrl-o` holds to talk and stops and transcribes on release (this needs key-release reporting,
+  that is, the kitty keyboard protocol; terminals without it degrade to press-once-to-toggle, with
+  a 60-second ceiling as a backstop).
 - `/voice` starts and stops manually, which suits long passages.
 
 The engine is chosen automatically: `sherpa` when SenseVoice is installed, otherwise `whisper`.

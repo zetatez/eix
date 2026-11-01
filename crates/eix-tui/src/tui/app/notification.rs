@@ -940,7 +940,43 @@ impl App {
             }
             // Dictation arrives as events rather than as a request result, so a
             // finished utterance is pasted at the cursor like any other text.
+            // Hypotheses only preview: the buffer is written by `asr.final`, so
+            // a revised partial never leaves duplicated words behind.
+            "asr.partial" => {
+                let Some(utterance_id) = notification
+                    .params
+                    .get("utterance_id")
+                    .and_then(Value::as_str)
+                else {
+                    return;
+                };
+                if !self.voice_utterances.iter().any(|id| id == utterance_id) {
+                    return;
+                }
+                let text = notification
+                    .params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if text.is_empty() {
+                    return;
+                }
+                let stable = notification
+                    .params
+                    .get("stable_len")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                // `stable_len` may count bytes; the renderer slices by char.
+                let stable = (0..=stable.min(text.len()))
+                    .rev()
+                    .find(|i| text.is_char_boundary(*i))
+                    .unwrap_or(0);
+                self.voice_preview = Some((text, stable));
+            }
             "asr.final" => {
+                self.voice_preview = None;
                 let text = notification
                     .params
                     .get("text")
@@ -994,12 +1030,22 @@ impl App {
                     self.voice_utterances.remove(position);
                 }
                 if text.is_empty() {
+                    // Nothing to insert, but this may have been the last
+                    // transcript of a closed dictation, and the single rewrite
+                    // still owes the draft a pass.
+                    self.refine_dictation(tx);
                     return;
                 }
                 self.focus = Focus::Input;
                 let spacer = (!self.input.is_empty()).then_some(" ");
                 let inserted = format!("{}{text}", spacer.unwrap_or_default());
                 self.input.insert_text(&inserted);
+                if !interim {
+                    if !self.voice_dictation.is_empty() {
+                        self.voice_dictation.push(' ');
+                    }
+                    self.voice_dictation.push_str(text);
+                }
                 if let Some(id) = utterance_id {
                     self.voice_inserted.insert(id.to_string(), inserted);
                 }
@@ -1008,8 +1054,13 @@ impl App {
                 } else {
                     "voice: transcript inserted".into()
                 };
+                // Capture may already have stopped while this transcript was
+                // in flight; that was the last one, so the dictation is whole
+                // and the single rewrite pass can run.
+                self.refine_dictation(tx);
             }
             "asr.error" => {
+                self.voice_preview = None;
                 // A failed utterance never produces a transcript, so stop
                 // waiting for it; otherwise the id would block nothing but
                 // linger in the status line.
@@ -1028,6 +1079,9 @@ impl App {
                     .to_string();
                 self.error = Some(message);
                 self.status = "voice failed".into();
+                // The failed utterance is no longer awaited, so this may have
+                // been the last one of a closed dictation.
+                self.refine_dictation(tx);
             }
             _ => {}
         }

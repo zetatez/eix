@@ -295,7 +295,7 @@ written as `leader X`:
 ```toml
 [keys]
 leader = "Space"
-voice = "F2"
+voice = "Ctrl-o"
 new_session = "leader n"
 ```
 

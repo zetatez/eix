@@ -432,7 +432,7 @@ models = "Ctrl-/, Ctrl-_, Ctrl-7"
 cycle_reasoning = "Ctrl-t"
 # Hold to dictate, release to stop. Needs a terminal that reports key release
 # events (kitty keyboard protocol); elsewhere the second press stops instead.
-voice = "F2"
+voice = "Ctrl-o"
 palette = "Ctrl-p"
 page_up = "PageUp, Ctrl-b, Ctrl-u"
 page_down = "PageDown, Ctrl-f"
@@ -527,7 +527,7 @@ threads = 0               # default: 0. Decoder threads; 0 keeps the engine defa
 # command, model_dir, args are unset by default: eix finds the helper, picks
 # the model and derives the arguments. See docs/voice-setup.md.
 
-# One extra pass over each transcript by a chat model; it never summarises.
+# One extra pass over a finished dictation by a chat model; it never summarises.
 [voice.refine]
 enabled = true            # default: true. false sends the engine text unchanged
 model = ""                # default: "". Empty uses the default chat model
@@ -535,6 +535,11 @@ prompt = ""               # default: "". Extra rules appended to the built-ins
 timeout_ms = 8000         # default: 8000. Past it the raw transcript is kept
 
 [voice.cloud]
-provider = "deepgram"     # default: "deepgram". deepgram | openai | custom
+provider = "deepgram"     # default: "deepgram". deepgram | openai | transcribe | custom
+# deepgram, openai and custom stream over a WebSocket; transcribe uploads the
+# whole utterance to POST /v1/audio/transcriptions and reports no preview.
+# deepgram and openai need an upstream channel carrying those exact models: a
+# gateway without one answers 404 on /v1/listen and 502 on the realtime socket.
+# Where only one-shot transcription is routed, use provider = "transcribe".
 # model, endpoint, credential follow the provider unless set; keys live in
 # `eix auth`, not here.

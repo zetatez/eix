@@ -125,6 +125,10 @@ default; only the keys you are likely to touch are listed.
 | `[voice] enabled` | `true` | When off, `/voice` reports `voice is disabled in [voice]`. |
 | `[voice] backend` | `"local"` | `local` or `cloud`. |
 | `[voice] language` | `""` | Empty means auto-detect; `zh`, `en`, and so on force the engine language. |
+| `[voice.cloud] provider` | `"deepgram"` | `deepgram`, `openai` and `custom` stream over a WebSocket; `transcribe` uploads the utterance to `POST /v1/audio/transcriptions` and reports no preview. The socket providers need a routed channel of that vendor, so check yours first: a gateway that only routes file transcription must use `transcribe`. |
+| `[voice.cloud] endpoint` | provider default | A socket endpoint must be `ws://`/`wss://`; `transcribe` takes `http://`/`https://`. |
+| `[voice.cloud] model` | provider default | Model id sent in the socket query, or as the form's `model` field. |
+| `[voice.cloud] credential` | `asr.<provider>` | Credential slot read by the daemon; create it with `eix auth login`. |
 | `[voice.local] engine` | `""` | Empty means automatic: `sherpa` when SenseVoice is installed, otherwise `whisper`. |
 | `[voice.local] command` | unset | Path to `eix-asr`. When unset, eix tries `PATH`, then the `eixd` directory, then `~/.local/bin`. |
 | `[voice.local] model_dir` | unset | Explicit `model.int8.onnx` or `ggml-*.bin`; `~` is not expanded. |
@@ -176,7 +180,7 @@ base_url = "https://api.deepgram.com"
 ```
 
 ```sh
-eix auth login asr.deepgram     # likewise asr.openai or asr.custom, each with its own [providers."…"]
+eix auth login asr.deepgram     # likewise asr.openai, asr.transcribe or asr.custom
 ```
 
 The key lands in `<data dir>/auth/asr_deepgram.json` (dots become underscores) and is readable only
@@ -191,7 +195,7 @@ In the TUI these are all the entry points:
 | `/voice` | Start listening; 800 ms of silence ends an utterance, and you can keep talking. |
 | `/voice off` (or `/voice stop`) | Stop. |
 | `/voice file PATH` | Transcribe an existing recording through the same path. |
-| `F2` | Hold to talk, release to stop; on terminals without key-release events it toggles on and off. |
+| `Ctrl-o` | Hold to talk, release to stop; on terminals without key-release events it toggles on and off. |
 
 Results are written into the prompt, not sent directly, so you can edit them before pressing
 `Enter`.

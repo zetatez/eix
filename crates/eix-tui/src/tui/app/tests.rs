@@ -71,7 +71,7 @@ fn app_starts_in_normal_mode() {
 fn holding_the_dictation_key_opens_and_closes_the_microphone() {
     let mut app = App::new(None);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let key = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
 
     app.handle_key(key, &tx);
     assert!(matches!(
@@ -82,14 +82,22 @@ fn holding_the_dictation_key_opens_and_closes_the_microphone() {
 
     // Auto-repeat while the key stays down must not stop the capture.
     app.handle_key(
-        KeyEvent::new_with_kind(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Repeat),
+        KeyEvent::new_with_kind(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        ),
         &tx,
     );
     assert!(app.voice_hold);
     assert!(rx.try_recv().is_err());
 
     app.handle_key(
-        KeyEvent::new_with_kind(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Release),
+        KeyEvent::new_with_kind(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ),
         &tx,
     );
     assert!(!app.voice_hold);
@@ -104,7 +112,11 @@ fn a_release_without_a_press_does_not_stop_typed_dictation() {
     rx.try_recv().expect("VoiceStart");
 
     app.handle_key(
-        KeyEvent::new_with_kind(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Release),
+        KeyEvent::new_with_kind(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ),
         &tx,
     );
     // Typed dictation is not hold-to-dictate, so a stray release must not
@@ -117,7 +129,7 @@ fn a_release_without_a_press_does_not_stop_typed_dictation() {
 fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let key = KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE);
+    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
 
     app.handle_key(key, &tx);
     app.handle_event(
@@ -129,7 +141,11 @@ fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
     // Release and capture shutdown both precede `asr.final`: `asr.finish` is
     // acknowledged immediately and the transcript is computed afterwards.
     app.handle_key(
-        KeyEvent::new_with_kind(KeyCode::F(2), KeyModifiers::NONE, KeyEventKind::Release),
+        KeyEvent::new_with_kind(
+            KeyCode::Char('o'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ),
         &tx,
     );
     app.handle_event(Event::Voice(super::super::voice::VoiceEvent::Done), &tx);
@@ -152,6 +168,64 @@ fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
 }
 
 #[test]
+fn a_partial_previews_above_the_draft_without_inserting_it() {
+    let mut app = App::new(None);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+    app.input.insert_text("hello");
+    app.voice_utterances.push("u1".into());
+
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "asr.partial",
+            serde_json::json!({
+                "utterance_id": "u1",
+                "seq": 1,
+                "text": "run the tests",
+                "stable_len": 3,
+            }),
+        )),
+        &tx,
+    );
+    // The hypothesis is revised on every event, so it must not touch the draft.
+    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.voice_preview, Some(("run the tests".to_string(), 3)));
+
+    // A byte count from a helper must not split a character.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "asr.partial",
+            serde_json::json!({
+                "utterance_id": "u1",
+                "seq": 2,
+                "text": "你好",
+                "stable_len": 2,
+            }),
+        )),
+        &tx,
+    );
+    assert_eq!(app.voice_preview, Some(("你好".to_string(), 0)));
+
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "asr.final",
+            serde_json::json!({
+                "utterance_id": "u1",
+                "seq": 3,
+                "text": "run the tests",
+                "interim": false,
+            }),
+        )),
+        &tx,
+    );
+    assert!(
+        app.voice_preview.is_none(),
+        "the final replaces the preview"
+    );
+    assert_eq!(app.input.text(), "hello run the tests");
+}
+
+#[test]
 fn a_transcript_from_another_client_is_ignored() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -170,6 +244,44 @@ fn a_transcript_from_another_client_is_ignored() {
     );
 
     assert_eq!(app.input.text(), "");
+}
+
+#[test]
+fn one_rewrite_covers_the_whole_dictation_not_each_pause() {
+    let mut app = App::new(None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.voice_hold = true;
+    app.voice_utterances.push("u1".into());
+    app.voice_utterances.push("u2".into());
+
+    let final_ = |id: &str, text: &str| {
+        Event::Notification(eix_core::Notification::new(
+            "asr.final",
+            serde_json::json!({
+                "utterance_id": id,
+                "seq": 1,
+                "text": text,
+                "interim": false,
+            }),
+        ))
+    };
+    app.handle_event(final_("u1", "run the tests"), &tx);
+    // A pause inside one dictation is not the end of it: nothing is refined
+    // while an utterance is still awaited.
+    assert!(
+        !matches!(rx.try_recv(), Ok(Command::VoiceRefine { .. })),
+        "a pause must not cost a rewrite"
+    );
+
+    app.handle_event(final_("u2", "and commit"), &tx);
+    app.handle_event(Event::Voice(super::super::voice::VoiceEvent::Done), &tx);
+    match rx.try_recv() {
+        Ok(Command::VoiceRefine { text }) => {
+            assert_eq!(text, "run the tests and commit");
+        }
+        _ => panic!("expected exactly one rewrite for the whole dictation"),
+    }
+    assert!(rx.try_recv().is_err(), "exactly one rewrite pass");
 }
 
 #[test]

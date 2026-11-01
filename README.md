@@ -168,7 +168,7 @@ eix [--session ID]
 | ---                               | ---                                                          |
 | `F1`                              | Searchable help                                              |
 | `Ctrl-t`                          | Cycle reasoning effort                                       |
-| `F2` (hold)                       | Dictate while held; release stops and transcribes            |
+| `Ctrl-o` (hold)                   | Dictate while held; release stops and transcribes            |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                 |
 | `Ctrl-p`                          | Command palette                                              |
 | `Space o` / `Space h`             | Session picker / input timeline                              |
@@ -247,13 +247,13 @@ proxying, and editor-supplied `mcpServers` are not supported yet.
 
 ### Voice input
 
-Holding `F2` dictates for as long as the key is down and stops on release; `/voice` starts the
+Holding `Ctrl-o` dictates for as long as the key is down and stops on release; `/voice` starts the
 same capture without a key to hold, `/voice off` stops it, and `/voice file PATH` transcribes an
 existing 16 kHz mono PCM16 or WAV recording. Voice is enabled by default but never records on its
 own: the microphone opens only after one of those, so an idle session never touches it.
 
 Release events come from the kitty keyboard protocol, which every terminal in the kitty/modern-xterm
-lineage can send. Where they are missing, `F2` behaves as a toggle: the second press stops, and
+lineage can send. Where they are missing, `Ctrl-o` behaves as a toggle: the second press stops, and
 the one-minute utterance cap bounds a forgotten session.
 
 Recognition runs locally. The daemon spawns `eix-asr` once per utterance and picks an engine from

@@ -196,7 +196,12 @@ async fn forward(
 
 async fn start(requester: &Requester, session_id: Option<String>) -> Result<String> {
     let value = requester
-        .request("asr.start", json!({ "session_id": session_id }))
+        // `refine: false`: the whole dictation is rewritten once when capture
+        // ends, so a pause in the middle must not cost another pass.
+        .request(
+            "asr.start",
+            json!({ "session_id": session_id, "refine": false }),
+        )
         .await
         .context("asr.start failed")?;
     value["utterance_id"]

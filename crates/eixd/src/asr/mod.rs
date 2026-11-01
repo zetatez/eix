@@ -10,14 +10,16 @@
 //! - `local`: an external helper process (`[voice.local] command`) speaking
 //!   newline-delimited JSON. Keeping ONNX/whisper out of this binary is what
 //!   lets the default build stay free of C++ toolchains.
-//! - `cloud`: one HTTPS POST per utterance against a streaming-transcription
-//!   REST endpoint, which both Deepgram and OpenAI-compatible gateways expose.
+//! - `cloud`: a WebSocket stream for the providers that document one
+//!   (Deepgram, OpenAI realtime), and one HTTPS POST per utterance for a
+//!   plain HTTP gateway.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
 use eix_core::asr::{
     AsrError, AsrErrorKind, AsrEvent, BackendKind, Caps, CloudProvider, PcmFormat, Support,
     VoiceConfig, Word, MAX_UTTERANCE_SECS, SAMPLE_RATE,
@@ -25,10 +27,17 @@ use eix_core::asr::{
 use eix_core::config::ModelRoute;
 use eix_core::ChatMessage;
 use eix_core::Notification;
+use futures_util::stream::{SplitSink, SplitStream};
+use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc, Mutex};
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 use crate::provider::Provider;
 
@@ -41,7 +50,15 @@ pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
 /// Hard cap on the audio kept for one utterance.
 const MAX_UTTERANCE_BYTES: usize = SAMPLE_RATE as usize * 2 * MAX_UTTERANCE_SECS as usize;
 
-const CLOUD_TIMEOUT: Duration = Duration::from_secs(60);
+/// Time the provider gets to report the last transcript after the audio end
+/// marker. It only starts at `Finish`, so a long dictation is never cut off.
+const CLOUD_FINAL_TIMEOUT: Duration = Duration::from_secs(20);
+/// Time an upload endpoint gets to answer. It starts at `Finish` and covers
+/// five minutes of audio, so it is generous rather than tight.
+const CLOUD_UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// Deepgram closes a socket that goes quiet for ten seconds, so a pause in
+/// dictation keeps it alive with no audio attached.
+const CLOUD_KEEPALIVE: Duration = Duration::from_secs(5);
 /// Decode time allowed once the client has said the utterance is over. Model
 /// load dominates on short speech, so this is generous; it starts at `Finish`,
 /// not at `Start`, so a long dictation is never cut off by it.
@@ -77,7 +94,6 @@ enum Cmd {
 /// hold a new utterance before the previous one's final arrives.
 pub struct Manager {
     bus: broadcast::Sender<Notification>,
-    client: reqwest::Client,
     sessions: Mutex<HashMap<String, Handle>>,
 }
 
@@ -112,7 +128,7 @@ impl Refiner {
         }
     }
 
-    async fn rewrite(&self, text: &str) -> Rewrite {
+    pub(crate) async fn rewrite(&self, text: &str) -> Rewrite {
         let messages = refine_messages(text, &self.prompt, &self.vocabulary);
         let cancel = AtomicBool::new(false);
         let completion = tokio::time::timeout(
@@ -130,7 +146,7 @@ impl Refiner {
 
 /// Outcome of one rewrite pass over a finished transcript.
 #[derive(Debug, PartialEq, Eq)]
-enum Rewrite {
+pub(crate) enum Rewrite {
     /// The model returned edited text to publish instead of the raw transcript.
     Edited(String),
     /// The model judged the transcript already correct. Not a failure.
@@ -258,10 +274,6 @@ impl Manager {
     pub fn new(bus: broadcast::Sender<Notification>) -> Self {
         Self {
             bus,
-            client: reqwest::Client::builder()
-                .timeout(CLOUD_TIMEOUT)
-                .build()
-                .unwrap_or_default(),
             sessions: Mutex::new(HashMap::new()),
         }
     }
@@ -275,7 +287,7 @@ impl Manager {
         refiner: Option<Refiner>,
     ) -> Result<StartInfo, AsrError> {
         config.validate()?;
-        let caps = caps_for(config.backend);
+        let caps = caps_for(config);
         let emitter = Emitter {
             bus: self.bus.clone(),
             utterance_id: String::new(),
@@ -294,10 +306,9 @@ impl Manager {
             utterance_id: utterance_id.clone(),
             ..emitter
         };
-        let client = self.client.clone();
         let drops = Arc::clone(&pending_drop);
         tokio::spawn(async move {
-            drive(engine, rx, emitter, caps, client, drops, refiner).await;
+            drive(engine, rx, emitter, caps, drops, refiner).await;
         });
         self.sessions.lock().await.insert(
             utterance_id.clone(),
@@ -421,8 +432,8 @@ impl Manager {
     }
 }
 
-fn caps_for(backend: BackendKind) -> Caps {
-    match backend {
+fn caps_for(config: &VoiceConfig) -> Caps {
+    match config.backend {
         BackendKind::Local => Caps {
             partials: true,
             stable_prefix: true,
@@ -432,9 +443,12 @@ fn caps_for(backend: BackendKind) -> Caps {
             max_stream_secs: None,
         },
         BackendKind::Cloud => Caps {
-            partials: false,
-            stable_prefix: false,
-            word_timestamps: true,
+            // A socket provider sends hypotheses while the speaker is still
+            // talking; an upload provider only answers once the audio ended.
+            partials: config.cloud.provider.streams(),
+            stable_prefix: config.cloud.provider.streams(),
+            // Only Deepgram reports word timings on the streaming socket.
+            word_timestamps: config.cloud.provider == CloudProvider::Deepgram,
             punctuation: true,
             // `Word` has no speaker field and `Final::speaker` is always
             // `None`, so claiming diarization here would be a promise the
@@ -542,12 +556,7 @@ impl LocalConfig {
         }
         let mut args = config.local.args.clone();
         let engine = if config.local.engine.trim().is_empty() {
-            // Auto: SenseVoice when it is installed, because it is far better
-            // on Chinese than a whisper model small enough to dictate with.
-            match sense_voice_model() {
-                Some(_) => "sherpa",
-                None => "whisper",
-            }
+            auto_engine(config.local.model_dir.as_deref())
         } else {
             config.local.engine.trim()
         };
@@ -590,6 +599,22 @@ impl LocalConfig {
             }
         }
         Ok(Self { command, args })
+    }
+}
+
+/// The engine to use when `[voice.local] engine` is unset.
+///
+/// The configured model wins: an ONNX file is a sherpa model, and handing it to
+/// whisper fails with `invalid model data (bad magic)` only after the model was
+/// loaded, which reads like a broken download rather than a wrong engine.
+/// Otherwise SenseVoice when it is installed, because it is far better on
+/// Chinese than a whisper model small enough to dictate with.
+fn auto_engine(model: Option<&std::path::Path>) -> &'static str {
+    let onnx = model.is_some_and(|path| path.extension().is_some_and(|ext| ext == "onnx"));
+    if onnx || sense_voice_model().is_some() {
+        "sherpa"
+    } else {
+        "whisper"
     }
 }
 
@@ -670,6 +695,11 @@ struct CloudConfig {
     url: String,
     api_key: String,
     provider: CloudProvider,
+    /// Model id sent in the provider query and in the session update.
+    model: String,
+    /// Language hint; a socket provider carries it in the query, an upload
+    /// provider in the form, so both need it after the URL is built.
+    language: String,
 }
 
 impl CloudConfig {
@@ -708,31 +738,56 @@ impl CloudConfig {
                 "cloud backend needs [voice.cloud] endpoint",
             ));
         }
-        // Providers document a WebSocket listen endpoint; the same path also serves
-        // one POST per utterance, which is what this adapter uses.
-        if let Some(rest) = url.strip_prefix("wss://") {
-            url = format!("https://{rest}");
-        } else if let Some(rest) = url.strip_prefix("ws://") {
-            url = format!("http://{rest}");
-        }
-        // Ask for the canonical PCM layout explicitly; the endpoint otherwise
-        // assumes 8 kHz mu-law for telephony clients.
-        let query =
-            format!("encoding=linear16&sample_rate={SAMPLE_RATE}&channels=1&punctuate=true",);
-        url.push(if url.contains('?') { '&' } else { '?' });
-        url.push_str(&query);
-        if !config.cloud.model.trim().is_empty() {
-            url.push_str("&model=");
-            url.push_str(&url_encode(config.cloud.model.trim()));
-        }
-        if !config.language.trim().is_empty() {
-            url.push_str("&language=");
-            url.push_str(&url_encode(config.language.trim()));
+        // The listen endpoint is a WebSocket; audio is framed by whichever
+        // provider protocol sits on it, so the scheme is kept as configured.
+        let model = {
+            let configured = config.cloud.model.trim();
+            if configured.is_empty() {
+                match provider {
+                    CloudProvider::Deepgram => "nova-3",
+                    CloudProvider::OpenAi | CloudProvider::Transcribe => "gpt-4o-transcribe",
+                    CloudProvider::Custom => "",
+                }
+                .to_string()
+            } else {
+                configured.to_string()
+            }
+        };
+        // An upload endpoint takes its parameters in the form, so the URL is
+        // left exactly as configured.
+        if provider.streams() {
+            // Ask for the canonical PCM layout explicitly; the endpoint
+            // otherwise assumes 8 kHz mu-law for telephony clients.
+            url.push(if url.contains('?') { '&' } else { '?' });
+            if provider == CloudProvider::OpenAi {
+                url.push_str("intent=transcription&");
+            } else {
+                url.push_str(&format!(
+                    "encoding=linear16&sample_rate={SAMPLE_RATE}&channels=1&punctuate=true&"
+                ));
+            }
+            if !model.is_empty() {
+                url.push_str("model=");
+                url.push_str(&url_encode(&model));
+                url.push('&');
+            }
+            // OpenAI carries the language inside the session update, not the
+            // query.
+            if provider != CloudProvider::OpenAi && !config.language.trim().is_empty() {
+                url.push_str("language=");
+                url.push_str(&url_encode(config.language.trim()));
+                url.push('&');
+            }
+            while url.ends_with('&') {
+                url.pop();
+            }
         }
         Ok(Self {
             url,
             api_key,
             provider,
+            model,
+            language: config.language.trim().to_string(),
         })
     }
 }
@@ -743,13 +798,12 @@ async fn drive(
     rx: mpsc::Receiver<Cmd>,
     emitter: Emitter,
     caps: Caps,
-    client: reqwest::Client,
     drops: Arc<AtomicU64>,
     refiner: Option<Refiner>,
 ) {
     match engine {
         Engine::Local(config) => run_local(config, rx, emitter, caps, drops, refiner).await,
-        Engine::Cloud(config) => run_cloud(config, rx, emitter, client, drops, refiner).await,
+        Engine::Cloud(config) => run_cloud(config, rx, emitter, drops, refiner).await,
     }
 }
 
@@ -949,99 +1003,419 @@ async fn run_local(
     writer.abort();
 }
 
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// How one streaming utterance ended.
+enum Outcome {
+    Final { text: String, words: Vec<Word> },
+    Cancelled { text: String },
+}
+
+/// What one provider message changed, if anything.
+#[derive(Debug)]
+enum Update {
+    Ignore,
+    Partial {
+        text: String,
+        stable: usize,
+    },
+    /// The provider will not add more text to this utterance.
+    Done,
+}
+
 async fn run_cloud(
     config: CloudConfig,
     mut rx: mpsc::Receiver<Cmd>,
     emitter: Emitter,
-    client: reqwest::Client,
     drops: Arc<AtomicU64>,
     refiner: Option<Refiner>,
 ) {
-    let mut audio = Vec::new();
     let mut seq = 0;
-    while let Some(command) = rx.recv().await {
-        match command {
-            Cmd::Audio(pcm) => {
-                audio.extend_from_slice(&pcm);
-                let dropped = take_dropped(&drops);
-                if dropped > 0 {
-                    seq += 1;
-                    emitter.overrun(seq, dropped);
-                }
-            }
-            Cmd::Cancel => {
-                seq += 1;
-                emitter.final_(seq, String::new(), Vec::new(), true, false, false);
-                return;
-            }
-            Cmd::Finish => break,
+    let outcome = if config.provider.streams() {
+        transcribe_stream(&config, &mut rx, &emitter, &drops, &mut seq).await
+    } else {
+        transcribe_upload(&config, &mut rx, &emitter, &drops, &mut seq).await
+    };
+    match outcome {
+        Ok(Outcome::Final { text, words }) => {
+            seq += 1;
+            publish(&emitter, seq, text, words, false, refiner.as_ref()).await;
         }
-    }
-    seq += 1;
-    match transcribe(&client, &config, audio).await {
-        Ok((text, words)) => publish(&emitter, seq, text, words, false, refiner.as_ref()).await,
-        Err(err) => emitter.error(seq, err),
+        // A cancelled utterance still owes the client a closing event, with any
+        // hypothesis heard so far so the words are not lost.
+        Ok(Outcome::Cancelled { text }) => {
+            seq += 1;
+            emitter.final_(seq, text, Vec::new(), true, false, false);
+        }
+        Err(err) => {
+            seq += 1;
+            emitter.error(seq, err);
+        }
     }
 }
 
-async fn transcribe(
-    client: &reqwest::Client,
+/// Open the provider stream, forward audio as it arrives, and publish each
+/// hypothesis. Returns the final transcript, or the last hypothesis on cancel.
+async fn transcribe_stream(
     config: &CloudConfig,
-    audio: Vec<u8>,
-) -> Result<(String, Vec<Word>), AsrError> {
-    // One retry covers a dropped keep-alive connection or a DNS hiccup; a
-    // provider rejection is not retried, since the same request would fail
-    // again and the user is waiting.
-    let mut attempt = 0;
-    let response = loop {
-        attempt += 1;
-        let request = client
-            .post(&config.url)
-            .header("Authorization", config.authorization())
-            .header("Content-Type", "application/octet-stream")
-            .body(audio.clone());
-        match request.send().await {
-            Ok(response) => break response,
-            // Transport failures are worth one more try; the reason is only
-            // reported if every attempt fails, which keeps the log honest.
-            Err(_) if attempt < 3 => {
-                tokio::time::sleep(Duration::from_millis(300 * attempt)).await;
-                continue;
+    rx: &mut mpsc::Receiver<Cmd>,
+    emitter: &Emitter,
+    drops: &AtomicU64,
+    seq: &mut u64,
+) -> Result<Outcome, AsrError> {
+    let (mut sink, mut stream) = connect(config).await?;
+    if config.provider != CloudProvider::Deepgram {
+        send_json(&mut sink, &session_update(config)).await?;
+    }
+    let mut committed = String::new();
+    let mut interim = String::new();
+    let mut words: Vec<Word> = Vec::new();
+    let mut keepalive = tokio::time::interval(CLOUD_KEEPALIVE);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // `None` means the speaker is still talking: no deadline applies yet.
+    let mut deadline: Option<tokio::time::Instant> = None;
+    let far = tokio::time::Instant::now() + Duration::from_secs(3600);
+    loop {
+        tokio::select! {
+            command = rx.recv() => match command {
+                Some(Cmd::Audio(pcm)) => {
+                    send_audio(&mut sink, config.provider, pcm).await?;
+                    let dropped = take_dropped(drops);
+                    if dropped > 0 {
+                        *seq += 1;
+                        emitter.overrun(*seq, dropped);
+                    }
+                }
+                Some(Cmd::Cancel) => {
+                    let _ = sink.send(WsMessage::Close(None)).await;
+                    return Ok(Outcome::Cancelled {
+                        text: join_transcript(&committed, &interim),
+                    });
+                }
+                // `Finish`, or the client disappeared: no more audio is coming.
+                Some(Cmd::Finish) | None => {
+                    end_audio(&mut sink, config.provider).await?;
+                    deadline = Some(tokio::time::Instant::now() + CLOUD_FINAL_TIMEOUT);
+                }
+            },
+            message = stream.next() => {
+                let Some(message) = message else { break };
+                let message = message.map_err(|err| {
+                    AsrError::new(AsrErrorKind::Transport, format!("cloud stream failed: {err}"))
+                })?;
+                let WsMessage::Text(text) = message else { continue };
+                let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else { continue };
+                match absorb(config.provider, &value, &mut committed, &mut interim, &mut words)? {
+                    Update::Ignore => {}
+                    // Before `Finish` a provider may report a segment boundary;
+                    // that only ends the utterance once the audio has ended.
+                    Update::Done => {
+                        if deadline.is_some() {
+                            break;
+                        }
+                    }
+                    Update::Partial { text, stable } => {
+                        if text.trim().is_empty() {
+                            continue;
+                        }
+                        *seq += 1;
+                        emitter.partial(*seq, text, stable);
+                    }
+                }
             }
-            Err(err) => {
+            _ = tokio::time::sleep_until(deadline.unwrap_or(far)), if deadline.is_some() => {
                 return Err(AsrError::new(
                     AsrErrorKind::Transport,
-                    format!("transcription request failed: {err}"),
-                ))
+                    "cloud stream timed out after the audio ended",
+                ));
+            }
+            _ = keepalive.tick() => {
+                if config.provider == CloudProvider::Deepgram && deadline.is_none() {
+                    send_json(&mut sink, &json!({ "type": "KeepAlive" })).await?;
+                }
             }
         }
-    };
-    let status = response.status();
-    let body: Value = response.json().await.map_err(|err| {
-        AsrError::new(
-            AsrErrorKind::Provider,
-            format!("cannot read transcription response: {err}"),
-        )
-    })?;
-    if !status.is_success() {
-        let message = body["error"]["message"]
-            .as_str()
-            .or_else(|| body["error"].as_str())
-            .unwrap_or("transcription rejected");
-        return Err(AsrError::new(
-            AsrErrorKind::Provider,
-            format!("{message} ({status})"),
-        ));
     }
-    parse_cloud(&body, config.provider).ok_or_else(|| {
-        AsrError::new(
-            AsrErrorKind::Provider,
-            format!("unexpected transcript payload: {}", truncate(&body, 200)),
-        )
+    Ok(Outcome::Final {
+        text: join_transcript(&committed, &interim).trim().to_string(),
+        words,
     })
 }
 
-/// Accept both the Deepgram (`results.channels[0].alternatives[0]`) and the
+/// Wrap canonical PCM in a WAV container. Upload endpoints sniff the container
+/// rather than trusting a MIME type, and each of them accepts WAV.
+fn wav_bytes(pcm: &[u8]) -> Vec<u8> {
+    let data_len = pcm.len() as u32;
+    let mut out = Vec::with_capacity(pcm.len() + 44);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    out.extend_from_slice(pcm);
+    out
+}
+
+/// Buffer the whole utterance, then upload it in one request. This is what a
+/// provider without a listening socket offers: nothing can be published before
+/// the speaker stops, which is why `caps_for` reports no partials.
+async fn transcribe_upload(
+    config: &CloudConfig,
+    rx: &mut mpsc::Receiver<Cmd>,
+    emitter: &Emitter,
+    drops: &AtomicU64,
+    seq: &mut u64,
+) -> Result<Outcome, AsrError> {
+    let mut audio: Vec<u8> = Vec::new();
+    let mut cancelled = false;
+    loop {
+        match rx.recv().await {
+            Some(Cmd::Audio(pcm)) => {
+                audio.extend_from_slice(&pcm);
+                let dropped = take_dropped(drops);
+                if dropped > 0 {
+                    *seq += 1;
+                    emitter.overrun(*seq, dropped);
+                }
+            }
+            Some(Cmd::Cancel) => {
+                cancelled = true;
+                break;
+            }
+            // `Finish`, or the client disappeared: no more audio is coming.
+            Some(Cmd::Finish) | None => break,
+        }
+    }
+    if cancelled {
+        return Ok(Outcome::Cancelled {
+            text: String::new(),
+        });
+    }
+    if audio.is_empty() {
+        return Err(AsrError::format("no audio was captured"));
+    }
+    let part = reqwest::multipart::Part::bytes(wav_bytes(&audio))
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(|err| AsrError::new(AsrErrorKind::Internal, err.to_string()))?;
+    let mut form = reqwest::multipart::Form::new().part("file", part);
+    if !config.model.is_empty() {
+        form = form.text("model", config.model.clone());
+    }
+    if !config.language.is_empty() {
+        form = form.text("language", config.language.clone());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(CLOUD_UPLOAD_TIMEOUT)
+        .build()
+        .map_err(|err| AsrError::new(AsrErrorKind::Internal, err.to_string()))?;
+    let response = client
+        .post(&config.url)
+        .header("Authorization", config.authorization())
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|err| {
+            AsrError::new(
+                AsrErrorKind::Transport,
+                format!("transcription upload failed: {err}"),
+            )
+        })?;
+    let status = response.status();
+    let body = response.text().await.map_err(|err| {
+        AsrError::new(
+            AsrErrorKind::Transport,
+            format!("transcription reply failed: {err}"),
+        )
+    })?;
+    if !status.is_success() {
+        return Err(AsrError::new(
+            AsrErrorKind::Provider,
+            format!("transcription returned {status}: {}", body.trim()),
+        ));
+    }
+    let value: Value = serde_json::from_str(&body).map_err(|err| {
+        AsrError::new(
+            AsrErrorKind::Format,
+            format!("transcription reply is not JSON: {err}"),
+        )
+    })?;
+    let Some((text, words)) = parse_cloud(&value, config.provider) else {
+        return Err(AsrError::format("transcription reply carries no text"));
+    };
+    Ok(Outcome::Final {
+        text: text.trim().to_string(),
+        words,
+    })
+}
+
+/// Connect with the provider's credential header. The key is inserted rather
+/// than logged, and a key that cannot be a header value is reported as config.
+async fn connect(
+    config: &CloudConfig,
+) -> Result<(SplitSink<Socket, WsMessage>, SplitStream<Socket>), AsrError> {
+    let mut request = config.url.as_str().into_client_request().map_err(|err| {
+        AsrError::new(
+            AsrErrorKind::Provider,
+            format!("invalid cloud endpoint {:?}: {err}", config.url),
+        )
+    })?;
+    let value = config.authorization().parse().map_err(|_| {
+        AsrError::new(
+            AsrErrorKind::Unavailable,
+            "the API key cannot be sent as a header value",
+        )
+    })?;
+    request.headers_mut().insert("Authorization", value);
+    let (socket, _) = connect_async(request).await.map_err(|err| {
+        AsrError::new(
+            AsrErrorKind::Transport,
+            format!("cannot open the cloud stream: {err}"),
+        )
+    })?;
+    Ok(socket.split())
+}
+
+/// OpenAI-style sessions need their audio format before the first frame.
+fn session_update(config: &CloudConfig) -> Value {
+    json!({
+        "type": "transcription_session.update",
+        "session": {
+            "input_audio_format": "pcm16",
+            "input_audio_transcription": { "model": config.model },
+            // The daemon decides when the utterance ends, so no VAD.
+            "turn_detection": Value::Null,
+        }
+    })
+}
+
+async fn send_json(sink: &mut SplitSink<Socket, WsMessage>, value: &Value) -> Result<(), AsrError> {
+    sink.send(WsMessage::text(value.to_string()))
+        .await
+        .map_err(|err| {
+            AsrError::new(
+                AsrErrorKind::Transport,
+                format!("cloud stream write failed: {err}"),
+            )
+        })
+}
+
+/// Deepgram takes raw frames; the OpenAI-shaped providers take base64 JSON.
+async fn send_audio(
+    sink: &mut SplitSink<Socket, WsMessage>,
+    provider: CloudProvider,
+    pcm: Vec<u8>,
+) -> Result<(), AsrError> {
+    match provider {
+        CloudProvider::Deepgram => sink.send(WsMessage::binary(pcm)).await.map_err(|err| {
+            AsrError::new(
+                AsrErrorKind::Transport,
+                format!("cloud stream write failed: {err}"),
+            )
+        }),
+        _ => {
+            let audio = base64::engine::general_purpose::STANDARD.encode(&pcm);
+            send_json(
+                sink,
+                &json!({ "type": "input_audio_buffer.append", "audio": audio }),
+            )
+            .await
+        }
+    }
+}
+
+async fn end_audio(
+    sink: &mut SplitSink<Socket, WsMessage>,
+    provider: CloudProvider,
+) -> Result<(), AsrError> {
+    match provider {
+        CloudProvider::Deepgram => send_json(sink, &json!({ "type": "CloseStream" })).await,
+        _ => send_json(sink, &json!({ "type": "input_audio_buffer.commit" })).await,
+    }
+}
+
+/// Fold one provider message into the running transcript.
+fn absorb(
+    provider: CloudProvider,
+    value: &Value,
+    committed: &mut String,
+    interim: &mut String,
+    words: &mut Vec<Word>,
+) -> Result<Update, AsrError> {
+    let kind = value["type"].as_str().unwrap_or_default();
+    if provider == CloudProvider::Deepgram {
+        if kind != "Results" {
+            // `Metadata` closes the stream; other events are informational.
+            return Ok(if kind == "Metadata" {
+                Update::Done
+            } else {
+                Update::Ignore
+            });
+        }
+        let Some((text, found)) = parse_cloud(value, provider) else {
+            return Ok(Update::Ignore);
+        };
+        if value["is_final"].as_bool().unwrap_or(false) {
+            if !committed.is_empty() && !text.trim().is_empty() {
+                committed.push(' ');
+            }
+            committed.push_str(text.trim());
+            words.extend(found);
+            interim.clear();
+        } else {
+            *interim = text;
+        }
+        return Ok(Update::Partial {
+            text: join_transcript(committed, interim),
+            stable: committed.trim_end().len(),
+        });
+    }
+    if kind.ends_with("input_audio_transcription.delta") {
+        if let Some(delta) = value["delta"].as_str() {
+            interim.push_str(delta);
+        }
+        Ok(Update::Partial {
+            text: join_transcript(committed, interim),
+            stable: committed.len(),
+        })
+    } else if kind.ends_with("input_audio_transcription.completed") {
+        let text = value["transcript"]
+            .as_str()
+            .unwrap_or(interim)
+            .trim()
+            .to_string();
+        *committed = text;
+        interim.clear();
+        Ok(Update::Done)
+    } else if kind.ends_with("input_audio_transcription.failed") || kind == "error" {
+        let message = value["error"]["message"]
+            .as_str()
+            .or_else(|| value["message"].as_str())
+            .unwrap_or("the cloud stream rejected the audio");
+        Err(AsrError::new(AsrErrorKind::Provider, message.to_string()))
+    } else {
+        Ok(Update::Ignore)
+    }
+}
+
+/// `committed` is final; `interim` is the segment still being spoken.
+fn join_transcript(committed: &str, interim: &str) -> String {
+    let committed = committed.trim();
+    let interim = interim.trim();
+    match (committed.is_empty(), interim.is_empty()) {
+        (true, _) => interim.to_string(),
+        (false, true) => committed.to_string(),
+        (false, false) => format!("{committed} {interim}"),
+    }
+}
+
 /// Percent-encode a query value. A model or language with `&`, `+` or a space
 /// would otherwise split the query and silently drop the rest of it.
 fn url_encode(value: &str) -> String {
@@ -1060,10 +1434,14 @@ fn url_encode(value: &str) -> String {
 /// Accept both the Deepgram (`results.channels[0].alternatives[0]`) and the
 /// OpenAI-compatible (`text`) shapes, so a custom gateway only needs one.
 fn parse_cloud(body: &Value, provider: CloudProvider) -> Option<(String, Vec<Word>)> {
-    let alternative = if provider == CloudProvider::OpenAi {
+    let alternative = if matches!(provider, CloudProvider::OpenAi | CloudProvider::Transcribe) {
         None
     } else {
-        body["results"]["channels"][0]["alternatives"][0].as_object()
+        // REST answers with `results.channels[0]`; the streaming socket sends
+        // the same object without the outer `results`.
+        body["results"]["channels"][0]["alternatives"][0]
+            .as_object()
+            .or_else(|| body["channel"]["alternatives"][0].as_object())
     };
     if let Some(alternative) = alternative {
         let text = alternative.get("transcript")?.as_str()?.to_string();
@@ -1088,21 +1466,6 @@ fn parse_cloud(body: &Value, provider: CloudProvider) -> Option<(String, Vec<Wor
     }
     let text = body["text"].as_str()?.to_string();
     Some((text, Vec::new()))
-}
-
-fn truncate(value: &Value, max: usize) -> String {
-    let rendered = value.to_string();
-    if rendered.len() <= max {
-        rendered
-    } else {
-        // A byte index can land inside a multi-byte character, and slicing
-        // there panics. Step back to the nearest boundary instead.
-        let end = (0..=max)
-            .rev()
-            .find(|index| rendered.is_char_boundary(*index))
-            .unwrap_or(0);
-        format!("{}…", &rendered[..end])
-    }
 }
 
 #[cfg(test)]
@@ -1208,6 +1571,96 @@ mod tests {
         assert_eq!(err.kind, AsrErrorKind::Unavailable);
     }
 
+    /// A one-shot HTTP server: it reads the upload, answers with a fixed
+    /// transcript, and hands the raw request back for inspection.
+    async fn upload_server() -> (String, tokio::task::JoinHandle<Vec<u8>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept");
+            let mut buf = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0u8; 1024];
+                let read = socket.read(&mut chunk).await.expect("read headers");
+                assert!(read > 0, "client closed before the headers ended");
+                buf.extend_from_slice(&chunk[..read]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let headers = String::from_utf8_lossy(&buf[..header_end]).to_ascii_lowercase();
+            let length: usize = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .expect("content-length");
+            while buf.len() < header_end + length {
+                let mut chunk = [0u8; 4096];
+                let read = socket.read(&mut chunk).await.expect("read body");
+                assert!(read > 0, "client closed mid-body");
+                buf.extend_from_slice(&chunk[..read]);
+            }
+            let body = br#"{"text":"run the tests"}"#;
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(reply.as_bytes()).await.expect("write");
+            socket.write_all(body).await.expect("write body");
+            buf
+        });
+        (format!("http://{addr}/v1/audio/transcriptions"), handle)
+    }
+
+    #[tokio::test]
+    async fn an_upload_backend_posts_one_wav_and_publishes_the_reply() {
+        let (endpoint, server) = upload_server().await;
+        let mut voice = config(BackendKind::Cloud);
+        voice.cloud.provider = CloudProvider::Transcribe;
+        voice.cloud.endpoint = Some(endpoint);
+        voice.cloud.model = "qwen/qwen3-asr-flash".into();
+        voice.language = "en".into();
+        let (bus, mut events) = broadcast::channel(16);
+        let manager = Manager::new(bus);
+        let start = manager
+            .start(&voice, Some("s1".into()), Some("k".into()), None)
+            .await
+            .expect("start");
+        // Nothing can be heard before the upload, so no preview is promised.
+        assert!(!start.caps.partials);
+        manager
+            .push(&start.utterance_id, vec![7; 3200])
+            .await
+            .expect("push");
+        manager.finish(&start.utterance_id).await.expect("finish");
+        let notification = loop {
+            let event = events.recv().await.expect("event");
+            if event.method == "asr.final" {
+                break event;
+            }
+        };
+        assert_eq!(notification.params["text"], "run the tests");
+        assert_eq!(notification.params["session_id"], "s1");
+
+        let request = server.await.expect("server");
+        let head = String::from_utf8_lossy(&request[..request.len().min(2048)]).to_lowercase();
+        assert!(head.starts_with("post /v1/audio/transcriptions "), "{head}");
+        assert!(head.contains("multipart/form-data"), "{head}");
+        // The key travels as a header, never in the URL or the form.
+        let auth = ["bearer", "k"].join(" ");
+        assert!(head.contains(&format!("authorization: {auth}")), "{head}");
+        // The audio travels as WAV, and the model and language ride in the form.
+        assert!(request.windows(4).any(|w| w == b"RIFF"), "WAV header");
+        let form = String::from_utf8_lossy(&request);
+        assert!(form.contains("qwen/qwen3-asr-flash"));
+        assert!(form.contains("name=\"language\""));
+        assert!(form.contains("audio.wav"));
+    }
+
     #[test]
     fn cloud_payload_shapes_are_both_understood() {
         let deepgram = json!({
@@ -1228,10 +1681,216 @@ mod tests {
 
     #[test]
     fn every_backend_negotiates_caps() {
-        assert!(caps_for(BackendKind::Local).stable_prefix);
-        assert!(caps_for(BackendKind::Cloud).word_timestamps);
+        let local = config(BackendKind::Local);
+        let cloud = config(BackendKind::Cloud);
+        assert!(caps_for(&local).stable_prefix);
+        // The default cloud provider streams over a WebSocket and the local
+        // helper re-decodes as audio arrives, so both have previews.
+        assert!(caps_for(&local).partials);
+        assert!(caps_for(&cloud).partials);
+        assert!(caps_for(&cloud).word_timestamps);
         // Nothing fills `Final::speaker`, so cloud must not claim diarization.
-        assert_eq!(caps_for(BackendKind::Cloud).diarization, Support::No);
+        assert_eq!(caps_for(&cloud).diarization, Support::No);
+    }
+
+    #[test]
+    fn an_onnx_model_never_reaches_the_whisper_engine() {
+        // The extension decides the engine, so a configured SenseVoice model
+        // cannot be loaded by whisper, which fails with `bad magic` only after
+        // it is loaded and so reads like a corrupt download.
+        assert_eq!(
+            auto_engine(Some(std::path::Path::new("/m/model.int8.onnx"))),
+            "sherpa"
+        );
+        // A whisper file does not force its engine: the installed SenseVoice
+        // still wins, exactly as it does with no model configured at all.
+        assert_eq!(
+            auto_engine(Some(std::path::Path::new("/m/ggml-base.bin"))),
+            auto_engine(None)
+        );
+    }
+
+    #[test]
+    fn an_upload_backend_promises_no_partials() {
+        let mut upload = config(BackendKind::Cloud);
+        upload.cloud.provider = CloudProvider::Transcribe;
+        // Nothing can be transcribed before the upload, so the UI must not be
+        // told to expect a preview it will never receive.
+        assert!(!caps_for(&upload).partials);
+        assert!(!caps_for(&upload).stable_prefix);
+        assert!(!caps_for(&upload).word_timestamps);
+
+        let mut socket = config(BackendKind::Cloud);
+        socket.cloud.provider = CloudProvider::OpenAi;
+        assert!(caps_for(&socket).partials);
+        let cloud = CloudConfig::from_voice(&socket, Some("k".into())).expect("config");
+        assert!(cloud
+            .url
+            .starts_with("wss://api.openai.com/v1/realtime?intent=transcription"));
+        assert!(cloud.url.contains("model=gpt-4o-transcribe"));
+    }
+
+    #[test]
+    fn an_upload_url_is_left_exactly_as_configured() {
+        let mut upload = config(BackendKind::Cloud);
+        upload.cloud.provider = CloudProvider::Transcribe;
+        upload.cloud.model = "qwen/qwen3-asr-flash".into();
+        upload.cloud.endpoint = Some("http://127.0.0.1:3210/v1/audio/transcriptions".into());
+        let cloud = CloudConfig::from_voice(&upload, Some("k".into())).expect("config");
+        // Model and language travel in the form, not in the query, so a
+        // gateway that matches the path exactly still routes the request.
+        assert_eq!(cloud.url, "http://127.0.0.1:3210/v1/audio/transcriptions");
+        assert_eq!(cloud.model, "qwen/qwen3-asr-flash");
+        assert_eq!(cloud.authorization(), "Bearer k");
+    }
+
+    #[test]
+    fn uploaded_audio_is_wrapped_in_a_wav_header() {
+        let pcm = vec![0u8; 320];
+        let wav = wav_bytes(&pcm);
+        assert_eq!(wav.len(), pcm.len() + 44);
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[36..40], b"data");
+        // One channel, 16 bits, 16 kHz: the layout the capture loop produces.
+        assert_eq!(u16::from_le_bytes([wav[22], wav[23]]), 1);
+        assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16);
+        assert_eq!(
+            u32::from_le_bytes([wav[24], wav[25], wav[26], wav[27]]),
+            SAMPLE_RATE
+        );
+        assert_eq!(
+            u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]),
+            320
+        );
+    }
+
+    #[test]
+    fn deepgram_segments_commit_and_extend_the_transcript() {
+        let mut committed = String::new();
+        let mut interim = String::new();
+        let mut words = Vec::new();
+        let segment = json!({
+            "type": "Results",
+            "is_final": false,
+            "channel": { "alternatives": [ { "transcript": "run the" } ] }
+        });
+        let update = absorb(
+            CloudProvider::Deepgram,
+            &segment,
+            &mut committed,
+            &mut interim,
+            &mut words,
+        )
+        .expect("partial");
+        assert!(matches!(update, Update::Partial { text, stable: 0 } if text == "run the"));
+
+        let final_segment = json!({
+            "type": "Results",
+            "is_final": true,
+            "channel": { "alternatives": [ {
+                "transcript": "run the tests",
+                "words": [ { "word": "tests", "start": 0.2, "end": 0.5 } ]
+            } ] }
+        });
+        absorb(
+            CloudProvider::Deepgram,
+            &final_segment,
+            &mut committed,
+            &mut interim,
+            &mut words,
+        )
+        .expect("final");
+        assert_eq!(committed, "run the tests");
+        assert_eq!(words[0].end_ms, 500);
+        // A committed segment is what later partials treat as stable.
+        assert_eq!(
+            join_transcript(&committed, &interim),
+            "run the tests".to_string()
+        );
+    }
+
+    #[test]
+    fn openai_deltas_accumulate_until_the_transcript_completes() {
+        let mut committed = String::new();
+        let mut interim = String::new();
+        let mut words = Vec::new();
+        for delta in ["run ", "the tests"] {
+            let value = json!({
+                "type": "conversation.item.input_audio_transcription.delta",
+                "delta": delta,
+            });
+            absorb(
+                CloudProvider::OpenAi,
+                &value,
+                &mut committed,
+                &mut interim,
+                &mut words,
+            )
+            .expect("delta");
+        }
+        assert_eq!(join_transcript(&committed, &interim), "run the tests");
+
+        let done = json!({
+            "type": "conversation.item.input_audio_transcription.completed",
+            "transcript": "run the tests.",
+        });
+        assert!(matches!(
+            absorb(
+                CloudProvider::OpenAi,
+                &done,
+                &mut committed,
+                &mut interim,
+                &mut words
+            )
+            .expect("completed"),
+            Update::Done
+        ));
+        assert_eq!(committed, "run the tests.");
+        assert!(interim.is_empty());
+    }
+
+    #[test]
+    fn a_provider_error_message_reaches_the_client() {
+        let value = json!({
+            "type": "conversation.item.input_audio_transcription.failed",
+            "error": { "message": "quota exceeded" },
+        });
+        let err = absorb(
+            CloudProvider::OpenAi,
+            &value,
+            &mut String::new(),
+            &mut String::new(),
+            &mut Vec::new(),
+        )
+        .expect_err("failed");
+        assert_eq!(err.kind, AsrErrorKind::Provider);
+        assert_eq!(err.message, "quota exceeded");
+    }
+
+    #[test]
+    fn a_cloud_session_asks_for_the_canonical_audio_layout() {
+        let mut voice = config(BackendKind::Cloud);
+        voice.cloud.provider = CloudProvider::Deepgram;
+        let cloud = CloudConfig::from_voice(&voice, Some("k".into())).expect("config");
+        assert!(
+            cloud.url.starts_with("wss://api.deepgram.com/v1/listen?"),
+            "{cloud_url}",
+            cloud_url = cloud.url
+        );
+        assert!(cloud.url.contains("sample_rate=16000"));
+        assert_eq!(cloud.model, "nova-3");
+        // The key stays out of the URL; it travels as a header.
+        assert!(!cloud.url.contains('k'));
+        assert_eq!(cloud.authorization(), "Token k");
+    }
+
+    #[test]
+    fn hard_breaks_between_partials_are_joined_once() {
+        assert_eq!(join_transcript("hi", "there"), "hi there");
+        assert_eq!(join_transcript("", "there"), "there");
+        assert_eq!(join_transcript("hi", ""), "hi");
+        assert_eq!(join_transcript("  hi  ", "  "), "hi");
     }
 
     #[test]
