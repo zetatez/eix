@@ -348,6 +348,7 @@ impl App {
                     self.picker = None;
                 }
                 self.pending_rewind = None;
+                self.pending_message_seq = None;
             }
             KeyCode::Up => self.move_picker(-1),
             KeyCode::Down => self.move_picker(1),
@@ -943,6 +944,37 @@ impl App {
                     Err(_) => self.error = Some("invalid fork point".into()),
                 }
             }
+            PickerKind::MessageActions => {
+                let at_seq = self.pending_message_seq.take();
+                self.picker = None;
+                let (Some(at_seq), Some(action), Some(session_id)) =
+                    (at_seq, value, self.focused_session_id())
+                else {
+                    return;
+                };
+                match action.as_str() {
+                    "revert" => {
+                        let scope = eix_core::RewindScope::Files;
+                        let _ = tx.send(Command::Rewind {
+                            session_id,
+                            at_seq,
+                            scope,
+                        });
+                        self.status = format!("reverting files to before e{at_seq}…");
+                    }
+                    "fork" => self.fork_focused(tx, Some(at_seq)),
+                    "rewind" => {
+                        let scope = eix_core::RewindScope::Both;
+                        let _ = tx.send(Command::Rewind {
+                            session_id,
+                            at_seq,
+                            scope,
+                        });
+                        self.status = format!("rewinding to e{at_seq} · {}", scope.label());
+                    }
+                    other => self.error = Some(format!("unknown message action {other:?}")),
+                }
+            }
             PickerKind::RewindScope => {
                 let at_seq = self.pending_rewind.take();
                 self.picker = None;
@@ -1134,6 +1166,13 @@ impl App {
                 "fork before a message · {} user message(s)",
                 picker.items.len() - 1
             );
+        } else if kind == PickerKind::MessageActions {
+            let Some(seq) = self.pending_message_seq else {
+                self.status = "no user message selected".into();
+                return;
+            };
+            picker.set_items(message_action_picker_items());
+            self.status = format!("e{seq}: revert files, fork before it, or rewind here");
         } else if kind == PickerKind::RewindScope {
             picker.set_items(rewind_scope_picker_items());
             self.status = "rewind: choose what to restore".into();

@@ -238,6 +238,16 @@ impl App {
                         self.back_to_parent(tx);
                         return;
                     }
+                    // Clicking anywhere in one of the user's own bubbles opens
+                    // the revert / fork / rewind menu for that turn.
+                    if self.overlay_closed() {
+                        if let Some(seq) = self.views[index].user_at(line, column) {
+                            self.views[index].selection = None;
+                            self.pending_message_seq = Some(seq);
+                            self.open_picker(PickerKind::MessageActions, tx);
+                            return;
+                        }
+                    }
                     let view = &self.views[index];
                     let candidate = view.slots.get(line).and_then(|slot| *slot);
                     if let Some(candidate) = candidate {

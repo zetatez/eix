@@ -989,6 +989,27 @@ impl SessionView {
         self.queued_lines.get(line).copied().flatten()
     }
 
+    /// User-message sequence whose bubble covers the cell at `line`/`column`.
+    /// Bubbles are contiguous and right-aligned, so the click must land inside
+    /// the box: a click on the empty space beside it stays a text selection.
+    fn user_at(&mut self, line: usize, column: usize) -> Option<u64> {
+        self.ensure_text_lines();
+        let text = self.text_lines.get(line)?;
+        let leading = text.len() - text.trim_start_matches(' ').len();
+        if column < leading {
+            return None;
+        }
+        self.user_lines.iter().rev().find_map(|(seq, start)| {
+            (*start <= line
+                && (*start..=line).all(|row| {
+                    self.text_lines
+                        .get(row)
+                        .is_some_and(|text| is_user_bubble_row(text))
+                }))
+            .then_some(*seq)
+        })
+    }
+
     /// The first clickable link covering `column` on `line`, if any.
     fn link_at(&self, line: usize, column: usize) -> Option<&str> {
         self.links
@@ -1369,6 +1390,9 @@ enum PickerKind {
     Plugin,
     /// Pick the user message to fork before.
     Fork,
+    /// Choose what to do with a clicked user message: revert its files, fork
+    /// before it, or rewind the session to it.
+    MessageActions,
     /// Pick the reasoning effort for the current model.
     Effort,
     /// Browse the workspace diff, one row per changed file.
@@ -1418,6 +1442,7 @@ impl PickerKind {
             | Self::Todos
             | Self::Plugin
             | Self::Fork
+            | Self::MessageActions
             | Self::Effort
             | Self::Diff => None,
         }
@@ -1456,6 +1481,7 @@ impl PickerKind {
             Self::Todos => "todos — model task list",
             Self::Plugin => "plugin picker",
             Self::Fork => "fork — pick a user message",
+            Self::MessageActions => "message — revert, fork or rewind here",
             Self::Effort => "effort — reasoning level",
             Self::Diff => "diff — changed files",
         }
@@ -1491,6 +1517,7 @@ impl PickerKind {
             Self::Todos => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Plugin => "type to search · Enter choose · Esc close",
             Self::Fork => "type to search · Enter fork before it · Esc close",
+            Self::MessageActions => "Enter run · ↑/↓ choose an action · Esc close",
             Self::Effort => "Enter apply · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Diff => "type to search · Enter open · preview on the right · Esc close",
         }
@@ -2210,6 +2237,8 @@ pub struct App {
     help_selected: usize,
     /// Checkpoint chosen in the `/rewind` picker, waiting for a scope choice.
     pending_rewind: Option<u64>,
+    /// User message whose bubble was clicked, waiting for an action choice.
+    pending_message_seq: Option<u64>,
     /// Sessions created by this client during this run. On quit, unused ones
     /// are deleted so opening a pane without typing does not pollute history.
     created_sessions: HashSet<String>,
@@ -2548,6 +2577,36 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
             "files",
             "files only",
             "Restore the workspace but keep the conversation visible.",
+        ),
+    ]
+    .into_iter()
+    .map(|(value, label, detail)| {
+        PickerItem::new(value)
+            .with_label(label)
+            .with_detail(detail)
+            .with_preview(detail)
+    })
+    .collect()
+}
+
+/// Actions offered after clicking a user message. The message itself is the
+/// checkpoint: every action rolls back to the state before it was sent.
+fn message_action_picker_items() -> Vec<PickerItem> {
+    [
+        (
+            "revert",
+            "revert files",
+            "Put the workspace back to before this message and keep the conversation.",
+        ),
+        (
+            "fork",
+            "fork before this message",
+            "Open a new pane with the history before it; the original session stays open.",
+        ),
+        (
+            "rewind",
+            "rewind here",
+            "Hide this message and everything after it, and restore the workspace.",
         ),
     ]
     .into_iter()
@@ -3614,7 +3673,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "mouse",
-                description: "click folds Thinking / tool blocks; click a subagent card to open it; click ← parent agent in a child to return; wheel scrolls",
+                description: "click folds Thinking / tool blocks; click your own message to revert, fork or rewind; click a subagent card to open it; click ← parent agent in a child to return; wheel scrolls",
             },
         ],
     },
@@ -5222,6 +5281,16 @@ fn text_line(line: &Line<'static>) -> String {
         .iter()
         .map(|span| span.content.as_ref())
         .collect()
+}
+
+/// Whether a rendered transcript row belongs to a user-message bubble. The
+/// bubble is a rounded box, so its rows start with a border glyph after the
+/// right-alignment padding.
+fn is_user_bubble_row(text: &str) -> bool {
+    let text = text.trim_start();
+    (text.starts_with('╭') && text.contains('╮'))
+        || (text.starts_with('│') && text.ends_with('│'))
+        || (text.starts_with('╰') && text.contains('╯'))
 }
 
 fn normalize_selection(selection: &TextSelection) -> ((usize, usize), (usize, usize)) {

@@ -430,7 +430,9 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 正文中保留文件名分隔，窄 pane 回退 unified。`apply_patch` 结束后默认保持展开；
 审批卡片对补丁使用可用的完整 diff 高度，其他工具仍只显示短预览。命令与路径已由
 折叠摘要给出，不再重复 `input` / `output` 标签；摘要因宽度截断时，展开后会在正文补回完整命令。
-`thinking` 与工具块都可用鼠标点击折叠；排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
+`thinking` 与工具块都可用鼠标点击折叠；点击用户消息气泡弹出 `revert`（只把文件回退到这条消息
+之前，对话保留）、`fork`（复制此前的对话并打开新 pane）、`rewind`（连对话带文件一起回退到
+这条消息之前）三个动作，气泡右侧对齐留下的空白仍用于选区。排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
 双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
 取消 turn（`/cancel`、`Esc Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
 prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们以删除线样式的 `⏳ cancelled`
@@ -472,7 +474,7 @@ attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加�
 
 | 键 | 行为 |
 |---|---|
-| 鼠标左键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制，右上角短暂显示 `Copied N chars`；点击 `Thinking` / 工具块折叠或展开；滚轮滚动转录 |
+| 鼠标左键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制，右上角短暂显示 `Copied N chars`；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 revert / fork / rewind 菜单；滚轮滚动转录 |
 | `j/k`、`PgUp/PgDn`、`<C-u>`、`gg/G`、`<C-f>/<C-b>` | 滚动（`Ctrl-D` 保留给退出） |
 | `/`、`n/N` | 搜索 |
 | `za`、`zR/zM` | 折叠当前/全部 |
@@ -1382,7 +1384,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 操作 | 功能 |
 | --- | --- |
-| 左键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
+| 左键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 revert / fork / rewind 菜单；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
 | 拖拽选择 | 复制转录文本，右上角显示 `Copied N chars` |
 | 滚轮 | 滚动转录 |
 

@@ -432,7 +432,7 @@ fn timeline_picker_lists_only_user_inputs_and_jumps() {
             "s1",
             2,
             EventKind::AssistantMessage,
-            serde_json::json!({"text": "first answer"}),
+            serde_json::json!({"text": "first answer", "model": "test"}),
         ),
         SessionEvent::new(
             "s1",
@@ -11141,7 +11141,7 @@ fn command_app_with_turns() -> App {
             "s1",
             2,
             EventKind::AssistantMessage,
-            serde_json::json!({"text": "first answer"}),
+            serde_json::json!({"text": "first answer", "model": "test"}),
         ),
         SessionEvent::new(
             "s1",
@@ -11153,7 +11153,7 @@ fn command_app_with_turns() -> App {
             "s1",
             4,
             EventKind::AssistantMessage,
-            serde_json::json!({"text": "second answer"}),
+            serde_json::json!({"text": "second answer", "model": "test"}),
         ),
         SessionEvent::new(
             "s1",
@@ -11515,6 +11515,132 @@ fn fork_picker_reaches_older_messages_and_a_full_fork() {
             name: None,
             ..
         }
+    )));
+}
+
+/// Click the transcript row at `line`, inside its content rather than the
+/// right-alignment padding, using the pane rect from the last draw.
+fn click_transcript_line(app: &mut App, line: usize, tx: &UnboundedSender<Command>) {
+    let rect = app.pane_areas[0];
+    let text = app.views[0]
+        .text_lines
+        .get(line)
+        .map(String::as_str)
+        .unwrap_or_default();
+    let leading = text.len() - text.trim_start_matches(' ').len();
+    let mouse = |kind| MouseEvent {
+        kind,
+        column: rect.x + 2 + leading as u16,
+        row: rect.y + 1 + line as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left)), tx);
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left)), tx);
+}
+
+#[test]
+fn clicking_a_user_message_opens_the_turn_action_picker() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    render_text(&mut app, 80, 30);
+    app.views[0].ensure_text_lines();
+
+    // An agent reply is not a checkpoint: clicking it must stay inert.
+    let answer_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("second answer"))
+        .expect("rendered answer");
+    click_transcript_line(&mut app, answer_line, &tx);
+    assert!(app.picker.is_none());
+
+    let request_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("second request"))
+        .expect("rendered request");
+    // The right-alignment padding beside the bubble is not a click target.
+    let rect = app.pane_areas[0];
+    let padding = |kind| MouseEvent {
+        kind,
+        column: rect.x + 1,
+        row: rect.y + 1 + request_line as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(padding(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(padding(MouseEventKind::Up(MouseButton::Left)), &tx);
+    assert!(app.picker.is_none());
+
+    click_transcript_line(&mut app, request_line, &tx);
+
+    let picker = app.picker.as_ref().expect("message action picker");
+    assert_eq!(picker.kind, PickerKind::MessageActions);
+    assert_eq!(
+        picker
+            .items
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["revert", "fork", "rewind"]
+    );
+    assert_eq!(app.pending_message_seq, Some(3));
+
+    // The first row restores that turn's files but keeps the conversation.
+    app.picker_enter(PickerKind::MessageActions, &tx);
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::Rewind {
+            session_id,
+            at_seq: 3,
+            scope: eix_core::RewindScope::Files,
+        } if session_id == "s1"
+    )));
+    assert!(app.picker.is_none());
+    assert_eq!(app.pending_message_seq, None);
+}
+
+#[test]
+fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    render_text(&mut app, 80, 30);
+    app.views[0].ensure_text_lines();
+    let request_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("third request"))
+        .expect("rendered request");
+
+    // Fork opens the new pane without touching the original conversation.
+    click_transcript_line(&mut app, request_line, &tx);
+    app.picker.as_mut().unwrap().selected = 1;
+    app.picker_enter(PickerKind::MessageActions, &tx);
+    let sent = drain_commands(&mut rx);
+    assert!(
+        sent.iter().any(|command| matches!(
+            command,
+            Command::Fork {
+                session_id,
+                at_seq: Some(5),
+                name: None,
+                branch: false,
+            } if session_id == "s1"
+        )),
+        "unexpected commands: {}",
+        sent.len()
+    );
+
+    // Rewind hides the message and everything after it, and restores files.
+    click_transcript_line(&mut app, request_line, &tx);
+    app.picker.as_mut().unwrap().selected = 2;
+    app.picker_enter(PickerKind::MessageActions, &tx);
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::Rewind {
+            session_id,
+            at_seq: 5,
+            scope: eix_core::RewindScope::Both,
+        } if session_id == "s1"
     )));
 }
 

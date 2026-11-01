@@ -40,6 +40,7 @@ impl App {
             help_query: String::new(),
             help_selected: 0,
             pending_rewind: None,
+            pending_message_seq: None,
             created_sessions: HashSet::new(),
             pending_images: Vec::new(),
             inflight_images: Vec::new(),
