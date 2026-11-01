@@ -2900,7 +2900,7 @@ fn diff_path(block: &ToolBlock) -> &str {
 /// to the unified view so both code columns stay readable.
 fn push_diff(out: &mut Transcript, path: &str, diff: &str, width: usize, theme: Theme, fold: Fold) {
     let rows = super::diff::rows(&[], Some(diff));
-    let base_bg = super::diff::base_background(theme);
+    let base_bg = super::diff::diff_base(theme);
     if !rows.is_empty() {
         if let Some(mut renderer) =
             super::diff::DiffRenderer::new(&rows, width, path, theme, BODY_INDENT, base_bg)

@@ -459,6 +459,16 @@ pub(super) fn base_background(theme: Theme) -> Color {
     })
 }
 
+/// Base for diff rows. The inherit theme has no palette of its own, so diffs
+/// keep the terminal background instead of painting an opaque one.
+pub(super) fn diff_base(theme: Theme) -> Color {
+    if theme == Theme::default() {
+        Color::Reset
+    } else {
+        base_background(theme)
+    }
+}
+
 fn layout(rows: &[DiffRow], width: usize, indent: &str) -> Option<(usize, usize)> {
     let indent_width = UnicodeWidthStr::width(indent);
     let available = width.saturating_sub(indent_width);
@@ -748,6 +758,11 @@ fn side_spans(
 }
 
 fn diff_backgrounds(base: Color) -> (Color, Color) {
+    // A reset base means the terminal background; tinting it would paint an
+    // opaque patch over the user's own background.
+    if base == Color::Reset {
+        return (Color::Reset, Color::Reset);
+    }
     let light = luminance(base) > 0.6;
     if light {
         (
@@ -1044,6 +1059,44 @@ mod tests {
         // The marker is decoration; the code itself still reads as a diff.
         assert_eq!(text(&rows[4]), "-let old = 1;");
         assert_eq!(text(&rows[5]), "+let new = 2;");
+    }
+
+    #[test]
+    fn reset_diff_backgrounds_do_not_tint_the_terminal() {
+        assert_eq!(diff_backgrounds(Color::Reset), (Color::Reset, Color::Reset));
+    }
+
+    #[test]
+    fn diff_base_is_transparent_only_for_the_inherit_theme() {
+        assert_eq!(diff_base(Theme::default()), Color::Reset);
+        let themed = Theme {
+            background: Some(Color::Rgb(18, 18, 18)),
+            ..Default::default()
+        };
+        assert_eq!(diff_base(themed), Color::Rgb(18, 18, 18));
+    }
+
+    #[test]
+    fn inherit_diffs_keep_the_terminal_background() {
+        let raw = lines(&[
+            "--- a/src/lib.rs",
+            "+++ b/src/lib.rs",
+            "@@ -1,1 +1,1 @@",
+            "-let old = 1;",
+            "+let new = 2;",
+        ]);
+        let rows = highlight_diff(&raw, None, Theme::default(), diff_base(Theme::default()));
+        let backgrounds: Vec<_> = rows
+            .iter()
+            .flat_map(|row| row.spans.iter().map(|span| span.style.bg))
+            .collect();
+        assert!(!backgrounds.is_empty());
+        assert!(
+            backgrounds
+                .iter()
+                .all(|bg| bg.is_none() || *bg == Some(Color::Reset)),
+            "inherit diffs must not paint a background: {backgrounds:?}"
+        );
     }
 
     #[test]
