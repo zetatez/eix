@@ -59,6 +59,13 @@ impl App {
         self.restore_leader_status();
         self.pending_leader = false;
         let (x, y) = (mouse.column, mouse.row);
+        // An open picker owns the mouse: its rows are directly clickable and
+        // the wheel moves the selection. Clicks behind the dialog must not
+        // start a selection or open another menu.
+        if self.picker.is_some() {
+            self.picker_mouse(mouse, tx);
+            return;
+        }
         let pane = self.pane_at(x, y).filter(|index| *index < self.views.len());
         if let Some(index) = pane {
             match mouse.kind {
@@ -74,6 +81,29 @@ impl App {
                 }
                 _ => {}
             }
+        }
+
+        // A right-click on one of the user's own bubbles opens the same
+        // revert / fork / rewind menu as a left click, without starting a text
+        // selection.
+        if let MouseEventKind::Down(MouseButton::Right) = mouse.kind {
+            let Some(index) = pane else {
+                return;
+            };
+            self.focused = index;
+            self.focus = Focus::Transcript;
+            let rect = self.pane_areas.get(index).copied().unwrap_or_default();
+            if rect.width < 3 || rect.height < 3 {
+                return;
+            }
+            if let Some((line, column)) = self.selection_position(index, rect, x, y, false) {
+                if let Some(seq) = self.views[index].user_at(line, column) {
+                    self.views[index].selection = None;
+                    self.pending_message_seq = Some(seq);
+                    self.open_picker(PickerKind::MessageActions, tx);
+                }
+            }
+            return;
         }
 
         // A click on the tab strip switches panes without moving the text
@@ -1058,6 +1088,13 @@ impl App {
                     });
                     let _ = tx.send(Command::Attach(session_id));
                     self.status = format!("{note} · history updated");
+                }
+            }
+            Event::Reverted { session_id, note } => {
+                // Only the working tree changed, so the transcript stays as it
+                // is and the panes do not need to reattach.
+                if self.views.iter().any(|view| view.session.id == session_id) {
+                    self.status = note;
                 }
             }
             Event::WorkspaceDiff { result, staged } => {

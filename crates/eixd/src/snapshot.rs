@@ -120,6 +120,13 @@ struct Entry {
     existed: bool,
 }
 
+/// One file recorded in a snapshot, as seen just before the captured write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotFile {
+    pub path: PathBuf,
+    pub existed: bool,
+}
+
 /// Snapshot storage rooted at `<data>/snapshots`.
 #[derive(Debug, Clone)]
 pub struct Snapshotter {
@@ -217,6 +224,51 @@ impl Snapshotter {
         tokio::task::spawn_blocking(move || restore_blocking(&dir, &cwd))
             .await
             .context("restore task panicked")?
+    }
+
+    /// Files recorded in a snapshot manifest, with their pre-capture
+    /// existence. Used to reconstruct what one turn changed.
+    pub async fn files(&self, session_id: &str, snapshot_id: &str) -> Result<Vec<SnapshotFile>> {
+        let dir = self.dir(session_id, snapshot_id);
+        tokio::task::spawn_blocking(move || {
+            let manifest = read_manifest(&dir)?;
+            Ok(manifest
+                .entries
+                .into_iter()
+                .filter(|entry| safe_relative(&entry.path).is_some())
+                .map(|entry| SnapshotFile {
+                    path: entry.path,
+                    existed: entry.existed,
+                })
+                .collect())
+        })
+        .await
+        .context("snapshot manifest task panicked")?
+    }
+
+    /// Saved pre-image bytes for `path` (relative to the manifest root), or
+    /// `None` when the file was not captured (it did not exist, or it was too
+    /// large / excluded).
+    pub async fn file_bytes(
+        &self,
+        session_id: &str,
+        snapshot_id: &str,
+        path: &Path,
+    ) -> Result<Option<Vec<u8>>> {
+        let dir = self.dir(session_id, snapshot_id);
+        let path = path.to_path_buf();
+        tokio::task::spawn_blocking(move || {
+            let Some(rel) = safe_relative(&path) else {
+                return Ok(None);
+            };
+            let saved = dir.join("files").join(rel);
+            if !saved.is_file() {
+                return Ok(None);
+            }
+            Ok(Some(std::fs::read(&saved)?))
+        })
+        .await
+        .context("snapshot file task panicked")?
     }
 
     /// Drop all but the newest `keep` snapshots for a session.
@@ -487,12 +539,15 @@ fn capture_tree_blocking(
     })
 }
 
-fn restore_blocking(dir: &Path, cwd: &Path) -> Result<RestoreReport> {
+fn read_manifest(dir: &Path) -> Result<Manifest> {
     let manifest_path = dir.join("manifest.json");
     let bytes = std::fs::read(&manifest_path)
         .with_context(|| format!("cannot read {}", manifest_path.display()))?;
-    let manifest: Manifest =
-        serde_json::from_slice(&bytes).context("cannot parse snapshot manifest")?;
+    serde_json::from_slice(&bytes).context("cannot parse snapshot manifest")
+}
+
+fn restore_blocking(dir: &Path, cwd: &Path) -> Result<RestoreReport> {
+    let manifest = read_manifest(dir)?;
     if manifest.version != 1 {
         bail!("unsupported snapshot version {}", manifest.version);
     }

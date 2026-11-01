@@ -3349,6 +3349,11 @@ fn render_events(events: &[Event]) {
                     println!("integration> {text}");
                 }
             }
+            EventKind::Revert => {
+                if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
+                    println!("revert> {text}");
+                }
+            }
             EventKind::Snapshot => {
                 if let Ok(payload) =
                     serde_json::from_value::<SnapshotPayload>(event.payload.clone())

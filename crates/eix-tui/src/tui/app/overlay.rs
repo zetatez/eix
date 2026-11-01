@@ -718,6 +718,35 @@ impl App {
             .cloned()
     }
 
+    /// Route a mouse event to the open picker. Every event is consumed: the
+    /// dialog is modal, so a click behind it must not reach the transcript.
+    pub(super) fn picker_mouse(&mut self, mouse: MouseEvent, tx: &UnboundedSender<Command>) {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let Some(index) = self.picker_row_areas.iter().find_map(|(rect, index)| {
+                    (mouse.column >= rect.x
+                        && mouse.column < rect.x.saturating_add(rect.width)
+                        && mouse.row >= rect.y
+                        && mouse.row < rect.y.saturating_add(rect.height))
+                    .then_some(*index)
+                }) else {
+                    return;
+                };
+                let Some(kind) = self.picker.as_ref().map(|picker| picker.kind) else {
+                    return;
+                };
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.selected = index;
+                }
+                // Run the clicked action instead of only highlighting it.
+                self.picker_enter(kind, tx);
+            }
+            MouseEventKind::ScrollUp => self.move_picker(-1),
+            MouseEventKind::ScrollDown => self.move_picker(1),
+            _ => {}
+        }
+    }
+
     pub(super) fn picker_enter(&mut self, kind: PickerKind, tx: &UnboundedSender<Command>) {
         let filtered = self.picker_filtered();
         let Some(selected) = self.picker.as_ref().map(|picker| picker.selected) else {
@@ -930,6 +959,25 @@ impl App {
                     }
                 }
             }
+            PickerKind::Revert => {
+                let Some(value) = value else {
+                    return;
+                };
+                self.picker = None;
+                let Some(session_id) = self.focused_session_id() else {
+                    return;
+                };
+                match value.parse::<u64>() {
+                    Ok(seq) => {
+                        let _ = tx.send(Command::RevertTurn {
+                            session_id,
+                            at_seq: seq,
+                        });
+                        self.status = format!("reverting e{seq}…");
+                    }
+                    Err(_) => self.error = Some("invalid user message".into()),
+                }
+            }
             PickerKind::Fork => {
                 let Some(value) = value else {
                     return;
@@ -954,13 +1002,8 @@ impl App {
                 };
                 match action.as_str() {
                     "revert" => {
-                        let scope = eix_core::RewindScope::Files;
-                        let _ = tx.send(Command::Rewind {
-                            session_id,
-                            at_seq,
-                            scope,
-                        });
-                        self.status = format!("reverting files to before e{at_seq}…");
+                        let _ = tx.send(Command::RevertTurn { session_id, at_seq });
+                        self.status = format!("reverting only e{at_seq}'s file changes…");
                     }
                     "fork" => self.fork_focused(tx, Some(at_seq)),
                     "rewind" => {
@@ -1139,6 +1182,25 @@ impl App {
             };
             picker.set_items(timeline_picker_items(&view.events));
             self.status = format!("rewind: {} checkpoint(s)", picker.items.len());
+        } else if kind == PickerKind::Revert {
+            let Some(view) = self.focused_view() else {
+                self.status = "attach a session first".into();
+                return;
+            };
+            let items: Vec<_> = timeline_picker_items(&view.events)
+                .into_iter()
+                .map(|item| {
+                    let label = format!("e{}  {}", item.value, item.label);
+                    item.with_label(label)
+                })
+                .collect();
+            if items.is_empty() {
+                self.status = "revert: no user message to pick from".into();
+                self.picker = None;
+                return;
+            }
+            picker.set_items(items);
+            self.status = format!("revert: search {} user message(s)", picker.items.len());
         } else if kind == PickerKind::Fork {
             let Some(view) = self.focused_view() else {
                 self.status = "attach a session first".into();
@@ -1172,7 +1234,7 @@ impl App {
                 return;
             };
             picker.set_items(message_action_picker_items());
-            self.status = format!("e{seq}: revert files, fork before it, or rewind here");
+            self.status = format!("e{seq}: fork, revert or rewind here");
         } else if kind == PickerKind::RewindScope {
             picker.set_items(rewind_scope_picker_items());
             self.status = "rewind: choose what to restore".into();

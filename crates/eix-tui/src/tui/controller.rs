@@ -204,6 +204,11 @@ pub enum Command {
         at_seq: u64,
         scope: eix_core::RewindScope,
     },
+    /// Undo only the file changes one user turn made.
+    RevertTurn {
+        session_id: String,
+        at_seq: u64,
+    },
     /// Read the session's context token ledger for `/context`.
     ContextInfo {
         session_id: String,
@@ -382,6 +387,7 @@ impl Command {
             Self::Undo { redo: false, .. } => "undo",
             Self::Undo { redo: true, .. } => "redo",
             Self::Rewind { .. } => "rewind",
+            Self::RevertTurn { .. } => "revert",
             Self::ContextInfo { .. } => "context",
             Self::WorkspaceDiff { .. } => "diff",
             Self::Doctor => "doctor",
@@ -552,6 +558,11 @@ pub enum Event {
     Archived(Session),
     Deleted(String),
     Rewritten {
+        session_id: String,
+        note: String,
+    },
+    /// One turn's file changes were undone; the conversation is unchanged.
+    Reverted {
         session_id: String,
         note: String,
     },
@@ -1249,6 +1260,26 @@ async fn dispatch(
                 note.push_str(&format!(" · {warning}"));
             }
             send(events, Event::Rewritten { session_id, note })
+        }
+        Command::RevertTurn { session_id, at_seq } => {
+            let value = requester
+                .request(
+                    "session.revert_turn",
+                    json!({ "session_id": session_id, "at_seq": at_seq }),
+                )
+                .await?;
+            let result: eix_core::RevertTurnResult = decode(value)?;
+            let mut note = format!("reverted e{}", result.at_seq);
+            if result.files_reverted > 0 {
+                note.push_str(&format!(" · {} file(s) restored", result.files_reverted));
+            }
+            if result.files_skipped > 0 {
+                note.push_str(&format!(" · {} file(s) left as-is", result.files_skipped));
+            }
+            if let Some(warning) = result.warnings.first() {
+                note.push_str(&format!(" · {warning}"));
+            }
+            send(events, Event::Reverted { session_id, note })
         }
         Command::ContextInfo { session_id, all } => {
             let value = requester

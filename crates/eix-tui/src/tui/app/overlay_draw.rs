@@ -654,6 +654,9 @@ impl App {
     }
 
     pub(super) fn draw_picker(&mut self, frame: &mut Frame, area: Rect) {
+        // Hit boxes are rebuilt from scratch: the rows move when the filter or
+        // the selection scrolls.
+        self.picker_row_areas.clear();
         let filtered = self.picker_filtered();
         let Some(kind) = self.picker.as_ref().map(|picker| picker.kind) else {
             return;
@@ -716,7 +719,7 @@ impl App {
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         let body = draw_search_field(frame, inner, &query, accent, preview_text, muted, dialog_bg);
-        let (list_area, preview_area) = if body.width >= 64 {
+        let (list_area, preview_area) = if body.width >= 64 && kind.shows_preview() {
             // The sub-agent picker is a live console: keep the child list a
             // narrow rail and let the activity preview take the rest.
             let list_width = if kind == PickerKind::SubagentActivity {
@@ -767,6 +770,24 @@ impl App {
                 }
                 (start, (start + height).min(filtered.len()))
             };
+            // Remember where each visible row was drawn so a click can select
+            // and run it directly. Rows are one line tall. This runs before the
+            // rows are built, because `picker_rows` borrows `self` for as long
+            // as the rendered list lives.
+            self.picker_row_areas = (start..end)
+                .enumerate()
+                .map(|(offset, index)| {
+                    (
+                        Rect::new(
+                            list_area.x,
+                            list_area.y.saturating_add(offset as u16),
+                            list_area.width,
+                            1,
+                        ),
+                        index,
+                    )
+                })
+                .collect();
             let rows = self.picker_rows(kind, &filtered[start..end], list_area.width as usize);
             let list = List::new(rows)
                 .style(Style::default().bg(dialog_bg))

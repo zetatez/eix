@@ -7291,6 +7291,76 @@ async fn tool_provider_with_content(
     }
 }
 
+/// Mock provider for a two-turn session over a two-line file. The first turn
+/// edits `alpha`, the second edits `beta`, so reverting one turn must leave
+/// the other line's change alone.
+async fn two_line_patch_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let messages = value["messages"].as_array();
+            // The daemon appends reminder messages after a tool result, so
+            // "the last message" is not the result. The last assistant message
+            // carrying tool calls means this turn is continuing after one.
+            let after_tool = messages
+                .and_then(|messages| {
+                    messages
+                        .iter()
+                        .rev()
+                        .find(|message| message["role"] == "assistant")
+                })
+                .and_then(|message| message["tool_calls"].as_array())
+                .is_some_and(|calls| !calls.is_empty());
+            let events = if after_tool {
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else {
+                let second = messages
+                    .map(|messages| {
+                        messages.iter().any(|message| {
+                            message["role"] == "user"
+                                && message["content"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains("second"))
+                        })
+                    })
+                    .unwrap_or(false);
+                let patch = if second {
+                    "*** Begin Patch\n*** Update File: out.txt\n@@\n-beta\n+BETA\n*** End Patch\n"
+                } else {
+                    "*** Begin Patch\n*** Update File: out.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n"
+                };
+                let arguments = json!({ "patchText": patch }).to_string();
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": arguments},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
 #[tokio::test]
 async fn skills_are_listed_in_the_prompt_and_loadable_with_use_skill() -> anyhow::Result<()> {
     let dir = temp_dir("skills");
@@ -9454,6 +9524,116 @@ async fn undo_and_redo_restore_workspace_files() -> anyhow::Result<()> {
         .await?;
     assert!(undone.files_restored >= 1, "{undone:?}");
     assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, "before");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revert_turn_keeps_later_turns_changes() -> anyhow::Result<()> {
+    let root = temp_dir("revert-turn");
+    let dir = root.join("workspace");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "alpha\nbeta\n")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(two_line_patch_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = root.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "revert-turn", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    let mut user_seqs = Vec::new();
+    for text in ["first turn", "second turn"] {
+        client
+            .request::<SubmitResult>(
+                "prompt.submit",
+                json!({"session_id": session_id, "text": text}),
+            )
+            .await?;
+        assert_eq!(wait_turn(&mut client).await?, "done");
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        let user = attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::UserMessage)
+            .find(|event| event.payload["text"] == text)
+            .expect("user event");
+        user_seqs.push(user.seq);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt"))?,
+        "ALPHA\nBETA\n"
+    );
+
+    // Undo only the first turn: the second turn's line stays as it is.
+    let reverted: Value = client
+        .request(
+            "session.revert_turn",
+            json!({"session_id": session_id, "at_seq": user_seqs[0]}),
+        )
+        .await?;
+    assert_eq!(reverted["at_seq"], user_seqs[0]);
+    assert_eq!(reverted["files_reverted"], 1, "{reverted}");
+    assert_eq!(reverted["files_skipped"], 0, "{reverted}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt"))?,
+        "alpha\nBETA\n"
+    );
+
+    // The conversation is untouched: both user messages are still visible.
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(attached.events.iter().any(
+        |event| event.kind == EventKind::UserMessage && event.payload["text"] == "second turn"
+    ));
+    // Like `git revert`, the only new record is an append-only marker.
+    let marker = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::Revert)
+        .expect("revert marker");
+    assert_eq!(marker.payload["at_seq"], user_seqs[0]);
+    assert_eq!(marker.payload["files_reverted"], 1);
+    assert_eq!(marker.payload["files_skipped"], 0);
+    let text = marker.payload["text"].as_str().unwrap_or_default();
+    assert!(text.contains("first turn"), "{text}");
+    assert!(text.contains("1 file(s) restored"), "{text}");
+    assert_eq!(
+        marker.seq,
+        attached
+            .events
+            .iter()
+            .map(|event| event.seq)
+            .max()
+            .unwrap_or(0),
+        "the marker must be appended at the end"
+    );
+
+    // Reverting an assistant event is not a turn checkpoint.
+    assert!(client
+        .request::<Value>(
+            "session.revert_turn",
+            json!({"session_id": session_id, "at_seq": user_seqs[0] + 1}),
+        )
+        .await
+        .is_err());
 
     daemon.abort();
     mock.abort();

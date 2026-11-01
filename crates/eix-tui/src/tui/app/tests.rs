@@ -4310,7 +4310,10 @@ fn command_line_menu_navigates_with_ctrl_keys() {
         .into_iter()
         .map(|spec| spec.name.as_str())
         .collect();
-    assert_eq!(names, vec!["ready", "reload", "rewind", "redo", "rename"]);
+    assert_eq!(
+        names,
+        vec!["ready", "reload", "rewind", "revert", "redo", "rename"]
+    );
     assert_eq!(app.cmdline_menu_cursor, None);
 
     app.handle_key(
@@ -11581,22 +11584,172 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
             .iter()
             .map(|item| item.value.as_str())
             .collect::<Vec<_>>(),
-        vec!["revert", "fork", "rewind"]
+        vec!["fork", "revert", "rewind"]
     );
+    assert_eq!(
+        picker
+            .items
+            .iter()
+            .map(|item| item.label.as_str())
+            .collect::<Vec<_>>(),
+        vec!["fork", "revert", "rewind"]
+    );
+    assert!(picker.items.iter().all(|item| item.preview.is_none()));
     assert_eq!(app.pending_message_seq, Some(3));
 
-    // The first row restores that turn's files but keeps the conversation.
+    // `revert` undoes only that turn's files and keeps the conversation.
+    app.picker.as_mut().unwrap().selected = 1;
     app.picker_enter(PickerKind::MessageActions, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
-        Command::Rewind {
+        Command::RevertTurn {
             session_id,
             at_seq: 3,
-            scope: eix_core::RewindScope::Files,
         } if session_id == "s1"
     )));
     assert!(app.picker.is_none());
     assert_eq!(app.pending_message_seq, None);
+}
+
+#[test]
+fn right_clicking_a_user_message_opens_the_same_picker() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    render_text(&mut app, 80, 30);
+    app.views[0].ensure_text_lines();
+    let request_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("second request"))
+        .expect("rendered request");
+    let rect = app.pane_areas[0];
+    let text = &app.views[0].text_lines[request_line];
+    let leading = text.len() - text.trim_start_matches(' ').len();
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Right),
+        column: rect.x + 2 + leading as u16,
+        row: rect.y + 1 + request_line as u16,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(mouse, &tx);
+
+    let picker = app.picker.as_ref().expect("message action picker");
+    assert_eq!(picker.kind, PickerKind::MessageActions);
+    assert_eq!(app.pending_message_seq, Some(3));
+    assert!(drain_commands(&mut rx).is_empty());
+}
+
+#[test]
+fn clicking_a_picker_row_runs_it_directly() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    render_text(&mut app, 80, 30);
+    app.views[0].ensure_text_lines();
+    let request_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("second request"))
+        .expect("rendered request");
+    click_transcript_line(&mut app, request_line, &tx);
+    // Lay the dialog out once so the rows have hit boxes.
+    render_text(&mut app, 80, 30);
+    let (row, index) = *app
+        .picker_row_areas
+        .iter()
+        .find(|(_, index)| *index == 1)
+        .expect("revert row");
+    assert_eq!(index, 1);
+    let mouse = MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: row.x + 2,
+        row: row.y,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(mouse, &tx);
+
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::RevertTurn {
+            session_id,
+            at_seq: 3,
+        } if session_id == "s1"
+    )));
+    assert!(app.picker.is_none());
+}
+
+#[test]
+fn message_action_picker_has_no_preview_pane() {
+    assert!(!PickerKind::MessageActions.shows_preview());
+    assert!(PickerKind::Files.shows_preview());
+}
+
+#[test]
+fn revert_command_searches_user_history_and_reverts_one_turn() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/revert", &tx, true));
+
+    let picker = app.picker.as_ref().expect("revert picker");
+    assert_eq!(picker.kind, PickerKind::Revert);
+    assert_eq!(
+        picker
+            .items
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["5", "3", "1"]
+    );
+    assert!(picker.items[0].label.contains("third request"));
+    assert!(!drain_commands(&mut rx)
+        .iter()
+        .any(|command| matches!(command, Command::RevertTurn { .. })));
+
+    // Typing searches the prompt text, not just the sequence number.
+    app.picker.as_mut().unwrap().query = "second".into();
+    let filtered = app.picker_filtered();
+    assert_eq!(filtered.len(), 1);
+    app.picker.as_mut().unwrap().selected = 0;
+    app.picker_enter(PickerKind::Revert, &tx);
+
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::RevertTurn {
+            session_id,
+            at_seq: 3,
+        } if session_id == "s1"
+    )));
+    assert!(app.picker.is_none());
+    assert!(app.status.contains("e3"));
+}
+
+#[test]
+fn revert_command_accepts_a_sequence_or_history_index() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+
+    // The second-newest user message is e3.
+    assert!(app.handle_command_text("/revert 2", &tx, true));
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::RevertTurn {
+            session_id,
+            at_seq: 3,
+        } if session_id == "s1"
+    )));
+
+    assert!(app.handle_command_text("/revert e1", &tx, true));
+    assert!(drain_commands(&mut rx)
+        .iter()
+        .any(|command| matches!(command, Command::RevertTurn { at_seq: 1, .. })));
+
+    assert!(app.handle_command_text("/revert 99", &tx, true));
+    assert!(!drain_commands(&mut rx)
+        .iter()
+        .any(|command| matches!(command, Command::RevertTurn { .. })));
+    assert!(app
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("99")));
 }
 
 #[test]
@@ -11613,7 +11766,7 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
 
     // Fork opens the new pane without touching the original conversation.
     click_transcript_line(&mut app, request_line, &tx);
-    app.picker.as_mut().unwrap().selected = 1;
+    app.picker.as_mut().unwrap().selected = 0;
     app.picker_enter(PickerKind::MessageActions, &tx);
     let sent = drain_commands(&mut rx);
     assert!(

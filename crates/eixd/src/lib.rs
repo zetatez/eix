@@ -21,6 +21,7 @@ pub mod picker;
 pub mod plugin;
 pub mod process;
 pub mod provider;
+pub mod revert;
 pub mod server;
 pub mod snapshot;
 pub mod staging;

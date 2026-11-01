@@ -38,17 +38,17 @@ use eix_core::{
     PluginListResult, PluginLogsParams, PluginSettingsResult, PluginUiActionParams,
     PluginUiPickParams, PluginUiRenderParams, ProcessKillParams, ProcessKillResult, ProcessList,
     ProcessListParams, ProcessOutputParams, ProviderAuthInfo, RenameParams, Request, Response,
-    RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult, RuleSource,
-    ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
-    ScheduleRemoveResult, ServerMessage, Session, SessionAgentParams, SessionArchiveParams,
-    SessionCdParams, SessionExport, SessionExportResult, SessionId, SessionImportParams,
-    SessionList, SessionMode, SessionModelParams, SessionOrigin, SessionReadyParams, SessionRef,
-    SessionResult, SessionStatus, ShellRunParams, ShellRunResult, SnapshotPayload, StatsResult,
-    StatusChangedPayload, SubagentConcurrencyParams, SubmitParams, SubmitResult, SubscribeParams,
-    SubscribeResult, TimelineItem, TimelineResult, ToolCall, ToolCallPayload, ToolDefinition,
-    ToolResultPayload, UndoResult, UserMessagePayload, WorkspaceDiffParams, WorkspaceDiffResult,
-    WorktreeCreateParams, WorktreeRemoveParams, WorktreeRemoveResult, PROTOCOL_VERSION,
-    SESSION_EXPORT_VERSION,
+    RevertPayload, RevertTurnParams, RevertTurnResult, RewindParams, RewindResult, RewindScope,
+    RewindToParams, RewindToResult, RuleSource, ScheduleAddParams, ScheduleListParams,
+    ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session,
+    SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult,
+    SessionId, SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
+    SessionReadyParams, SessionRef, SessionResult, SessionStatus, ShellRunParams, ShellRunResult,
+    SnapshotPayload, StatsResult, StatusChangedPayload, SubagentConcurrencyParams, SubmitParams,
+    SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult, ToolCall,
+    ToolCallPayload, ToolDefinition, ToolResultPayload, UndoResult, UserMessagePayload,
+    WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams, WorktreeRemoveParams,
+    WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -3383,6 +3383,11 @@ impl Daemon {
                 let result = self.rewind_to(params).await?;
                 Ok(serde_json::to_value(result)?)
             }
+            "session.revert_turn" => {
+                let params: RevertTurnParams = parse_params(request.params.clone())?;
+                let result = self.revert_turn(params).await?;
+                Ok(serde_json::to_value(result)?)
+            }
             "session.undo" | "session.redo" => {
                 let params: SessionRef = parse_params(request.params.clone())?;
                 if self.turns.lock().await.contains_key(&params.session_id) {
@@ -5578,6 +5583,369 @@ impl Daemon {
             result
                 .warnings
                 .push("the workspace may be partially rolled back".into());
+        }
+        Ok(result)
+    }
+
+    /// Undo only the file changes made by the turn that starts at `at_seq`,
+    /// then append a marker event. Like `git revert`, the original turn stays
+    /// in the log; the record only says what was undone.
+    async fn revert_turn(&self, params: RevertTurnParams) -> Result<RevertTurnResult> {
+        let mut result = self.revert_turn_files(&params).await?;
+        if let Err(err) = self.record_revert(&params.session_id, &result) {
+            result
+                .warnings
+                .push(format!("could not record the revert: {err:#}"));
+        }
+        Ok(result)
+    }
+
+    /// Append the transcript marker for a completed revert. This is chat
+    /// metadata, so it does not change provider context or hide the turn.
+    fn record_revert(&self, session_id: &str, result: &RevertTurnResult) -> Result<()> {
+        let prompt = self
+            .store
+            .event_at(session_id, result.at_seq)?
+            .and_then(|event| {
+                serde_json::from_value::<UserMessagePayload>(event.payload)
+                    .ok()
+                    .map(|payload| payload.text)
+            })
+            .map(|text| {
+                let text = text.trim();
+                if text.is_empty() {
+                    "[image]".to_string()
+                } else {
+                    truncate_ui(text.lines().next().unwrap_or(text), 80)
+                }
+            });
+        let mut text = match prompt {
+            Some(prompt) => format!("reverted e{} · \"{prompt}\"", result.at_seq),
+            None => format!("reverted e{}", result.at_seq),
+        };
+        if result.files_reverted > 0 {
+            text.push_str(&format!(" · {} file(s) restored", result.files_reverted));
+        } else {
+            text.push_str(" · no files changed");
+        }
+        if result.files_skipped > 0 {
+            text.push_str(&format!(" · {} file(s) left as-is", result.files_skipped));
+        }
+        let payload = payload(&RevertPayload {
+            at_seq: result.at_seq,
+            text,
+            files_reverted: result.files_reverted,
+            files_skipped: result.files_skipped,
+        });
+        let event = self
+            .store
+            .append_event(session_id, EventKind::Revert, payload)?;
+        self.emit_event(&event);
+        Ok(())
+    }
+
+    /// Undo only the file changes made by the turn that starts at `at_seq`.
+    ///
+    /// Later turns are left alone: the turn's diff is rebuilt from its
+    /// snapshots and reverse-applied hunk by hunk, and any hunk that no longer
+    /// matches the current file is skipped with a warning.
+    async fn revert_turn_files(&self, params: &RevertTurnParams) -> Result<RevertTurnResult> {
+        let session = self.require_session(&params.session_id)?;
+        if session.status.is_busy() {
+            return Err(rpc(
+                "busy",
+                format!("session {} is {}", session.id, session.status.as_str()),
+            ));
+        }
+        if !self
+            .store
+            .is_visible_user_turn(&session.id, params.at_seq)?
+        {
+            return Err(rpc(
+                "invalid_params",
+                format!(
+                    "e{} is not a visible user turn in session {}",
+                    params.at_seq, session.id
+                ),
+            ));
+        }
+        let mut result = RevertTurnResult {
+            at_seq: params.at_seq,
+            files_reverted: 0,
+            files_skipped: 0,
+            warnings: Vec::new(),
+        };
+        if !self.config.load().tools.snapshots {
+            result
+                .warnings
+                .push("tools.snapshots is disabled, so the files were not changed".into());
+            return Ok(result);
+        }
+
+        let next = self
+            .store
+            .next_visible_user_turn(&session.id, params.at_seq)?;
+        let end = next.unwrap_or(u64::MAX);
+
+        // Snapshots taken before this turn's writes, oldest first. The first
+        // snapshot that names a file holds that turn's pre-image.
+        let mut pre_files: BTreeMap<PathBuf, (String, bool)> = BTreeMap::new();
+        let mut skipped_files = 0usize;
+        for event in self
+            .store
+            .events_after_kind_async(
+                &session.id,
+                params.at_seq.saturating_sub(1),
+                EventKind::Snapshot,
+            )
+            .await?
+        {
+            if event.seq >= end {
+                break;
+            }
+            let Ok(snapshot) = serde_json::from_value::<SnapshotPayload>(event.payload) else {
+                continue;
+            };
+            if !snapshot.ok || snapshot.snapshot_id.is_empty() {
+                continue;
+            }
+            skipped_files += snapshot.skipped;
+            let files = match self
+                .snapshots
+                .files(&session.id, &snapshot.snapshot_id)
+                .await
+            {
+                Ok(files) => files,
+                Err(err) => {
+                    result.warnings.push(format!(
+                        "snapshot {} is no longer readable ({err:#}); its files were left alone",
+                        snapshot.snapshot_id
+                    ));
+                    continue;
+                }
+            };
+            for file in files {
+                pre_files
+                    .entry(file.path)
+                    .or_insert((snapshot.snapshot_id.clone(), file.existed));
+            }
+        }
+        if pre_files.is_empty() {
+            result.warnings.push(format!(
+                "no snapshots cover e{}; its files changed outside tool calls and were left as they are",
+                params.at_seq
+            ));
+            return Ok(result);
+        }
+
+        // A later snapshot's pre-image is the file's content just before that
+        // later write. The first one that mentions a file therefore holds this
+        // turn's post-image. When this is the newest turn there is no later
+        // turn; only the snapshots taken by an earlier revert/rewind (before
+        // they changed anything) can still say what it produced.
+        let mut post_files: BTreeMap<PathBuf, (String, bool)> = BTreeMap::new();
+        let after = match next {
+            Some(seq) => seq.saturating_sub(1),
+            None => params.at_seq,
+        };
+        for event in self
+            .store
+            .events_after_kind_async(&session.id, after, EventKind::Snapshot)
+            .await?
+        {
+            let Ok(snapshot) = serde_json::from_value::<SnapshotPayload>(event.payload) else {
+                continue;
+            };
+            if !snapshot.ok || snapshot.snapshot_id.is_empty() {
+                continue;
+            }
+            if next.is_none() && !matches!(snapshot.tool.as_str(), "revert" | "rewind") {
+                continue;
+            }
+            let files = match self
+                .snapshots
+                .files(&session.id, &snapshot.snapshot_id)
+                .await
+            {
+                Ok(files) => files,
+                Err(err) => {
+                    result.warnings.push(format!(
+                        "snapshot {} is no longer readable ({err:#}); its files were left alone",
+                        snapshot.snapshot_id
+                    ));
+                    continue;
+                }
+            };
+            for file in files {
+                post_files
+                    .entry(file.path)
+                    .or_insert((snapshot.snapshot_id.clone(), file.existed));
+            }
+        }
+
+        // Plan every write before touching the workspace, so a conflict in one
+        // file cannot leave the others half-reverted.
+        let mut plan: Vec<(PathBuf, TurnFilePlan)> = Vec::new();
+        for (path, (snapshot_id, existed)) in &pre_files {
+            if path.is_absolute()
+                || path
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+            {
+                result.files_skipped += 1;
+                result
+                    .warnings
+                    .push(format!("{} is outside the workspace", path.display()));
+                continue;
+            }
+            let pre = if *existed {
+                match self
+                    .snapshots
+                    .file_bytes(&session.id, snapshot_id, path)
+                    .await
+                {
+                    Ok(Some(bytes)) => Some(bytes),
+                    Ok(None) => {
+                        result.files_skipped += 1;
+                        result.warnings.push(format!(
+                            "{} was too large or excluded when the turn started",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                    Err(err) => {
+                        result.files_skipped += 1;
+                        result.warnings.push(format!(
+                            "{} cannot be read from snapshot {snapshot_id}: {err:#}",
+                            path.display()
+                        ));
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let current = tokio::fs::read(session.cwd.join(path)).await.ok();
+            let post = match post_files.get(path) {
+                Some((snapshot_id, true)) => {
+                    match self
+                        .snapshots
+                        .file_bytes(&session.id, snapshot_id, path)
+                        .await
+                    {
+                        Ok(Some(bytes)) => Some(bytes),
+                        Ok(None) => {
+                            result.files_skipped += 1;
+                            result.warnings.push(format!(
+                                "{} was not captured after the turn",
+                                path.display()
+                            ));
+                            continue;
+                        }
+                        Err(err) => {
+                            result.files_skipped += 1;
+                            result.warnings.push(format!(
+                                "{} cannot be read from snapshot {snapshot_id}: {err:#}",
+                                path.display()
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                Some((_, false)) => None,
+                // No later snapshot saw this file, so the current content is
+                // the turn's post-image.
+                None => current.clone(),
+            };
+            match plan_turn_file(pre.as_deref(), post.as_deref(), current.as_deref()) {
+                TurnFilePlan::Unchanged => {}
+                TurnFilePlan::Skip(reason) => {
+                    result.files_skipped += 1;
+                    result
+                        .warnings
+                        .push(format!("{}: {reason}", path.display()));
+                }
+                action => plan.push((path.clone(), action)),
+            }
+        }
+        if plan.is_empty() {
+            if skipped_files > 0 {
+                result.warnings.push(format!(
+                    "{skipped_files} file(s) were too large or excluded and were never captured"
+                ));
+            }
+            return Ok(result);
+        }
+
+        // Serialize with rewind/undo so the redo snapshot and round line up,
+        // then capture the current tree before changing it.
+        let _rewind_guard = self.rewind_lock.lock().await;
+        let round = self.store.next_rewind_round(&session.id)?;
+        let (redo_snapshot, capture_warning) = {
+            let _guard = self.snapshot_lock.lock().await;
+            let call_id = format!("revert-{}", Uuid::new_v4());
+            let capture = self
+                .snapshots
+                .capture_tree(&session.id, "revert", &call_id, &session.cwd)
+                .await;
+            self.record_snapshot(&session.id, "revert", &call_id, Scope::Tree, capture)
+                .await?
+        };
+        if let Some(warning) = capture_warning {
+            result.warnings.push(format!(
+                "the pre-revert snapshot failed, so /redo cannot restore these files: {warning}"
+            ));
+        }
+        if let Some(snapshot_id) = redo_snapshot {
+            self.store
+                .record_undo_snapshot(&session.id, round, &snapshot_id)?;
+        }
+
+        for (path, action) in plan {
+            let target = session.cwd.join(&path);
+            match action {
+                TurnFilePlan::Write(bytes) => {
+                    if let Some(parent) = target.parent() {
+                        if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                            result.files_skipped += 1;
+                            result.warnings.push(format!(
+                                "{}: cannot create {}: {err}",
+                                path.display(),
+                                parent.display()
+                            ));
+                            continue;
+                        }
+                    }
+                    match tokio::fs::write(&target, bytes).await {
+                        Ok(()) => result.files_reverted += 1,
+                        Err(err) => {
+                            result.files_skipped += 1;
+                            result.warnings.push(format!("{}: {err}", path.display()));
+                        }
+                    }
+                }
+                TurnFilePlan::Remove => match tokio::fs::remove_file(&target).await {
+                    Ok(()) => result.files_reverted += 1,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        result.files_skipped += 1;
+                        result.warnings.push(format!("{}: {err}", path.display()));
+                    }
+                },
+                TurnFilePlan::Unchanged | TurnFilePlan::Skip(_) => {}
+            }
+        }
+        if skipped_files > 0 {
+            result.warnings.push(format!(
+                "{skipped_files} file(s) were too large or excluded and were never captured"
+            ));
+        }
+        if result.warnings.len() > 20 {
+            let extra = result.warnings.len() - 20;
+            result.warnings.truncate(20);
+            result
+                .warnings
+                .push(format!("… and {extra} more warning(s)"));
         }
         Ok(result)
     }
@@ -12865,6 +13233,7 @@ fn timeline_preview(kind: EventKind, payload: &Value) -> Option<String> {
             .to_string(),
         EventKind::ContextCompacted => "context compacted".to_string(),
         EventKind::Integration => payload.get("text")?.as_str()?.trim().to_string(),
+        EventKind::Revert => payload.get("text")?.as_str()?.trim().to_string(),
         _ => return None,
     };
     if text.is_empty() {
@@ -13781,6 +14150,51 @@ fn describe_rule(rule: &PermissionRule) -> String {
         "*".to_string()
     } else {
         parts.join(" ")
+    }
+}
+
+/// What reverting one turn means for a single file.
+enum TurnFilePlan {
+    Unchanged,
+    Write(Vec<u8>),
+    Remove,
+    Skip(&'static str),
+}
+
+/// Decide how to undo a turn's change to one file, given its content before
+/// the turn (`pre`), when the turn ended (`post`), and now (`current`). `None`
+/// means the file did not exist.
+fn plan_turn_file(pre: Option<&[u8]>, post: Option<&[u8]>, current: Option<&[u8]>) -> TurnFilePlan {
+    if current == pre {
+        return TurnFilePlan::Unchanged;
+    }
+    match (pre, post, current) {
+        (None, None, None) => TurnFilePlan::Unchanged,
+        // The turn created the file and nobody touched it afterwards.
+        (None, Some(after), Some(now)) if now == after => TurnFilePlan::Remove,
+        (None, Some(_), Some(_)) => TurnFilePlan::Skip("changed by a later turn"),
+        (None, Some(_), None) => TurnFilePlan::Unchanged,
+        (None, None, Some(_)) => TurnFilePlan::Skip("created by a later turn"),
+        // The turn deleted the file and it is still missing: restore it.
+        (Some(before), None, None) => TurnFilePlan::Write(before.to_vec()),
+        (Some(_), None, Some(_)) => TurnFilePlan::Skip("recreated by a later turn"),
+        (Some(_), Some(_), None) => TurnFilePlan::Skip("deleted by a later turn"),
+        (Some(before), Some(after), Some(now)) => {
+            if now == after {
+                return TurnFilePlan::Write(before.to_vec());
+            }
+            let (Ok(base), Ok(post), Ok(current)) = (
+                std::str::from_utf8(before),
+                std::str::from_utf8(after),
+                std::str::from_utf8(now),
+            ) else {
+                return TurnFilePlan::Skip("binary or non-UTF-8 content");
+            };
+            match crate::revert::revert_text(base, post, current) {
+                Some(text) => TurnFilePlan::Write(text.into_bytes()),
+                None => TurnFilePlan::Skip("later changes overlap this turn's edits"),
+            }
+        }
     }
 }
 
@@ -15198,5 +15612,53 @@ mod tests {
             "an edit from before the turn leaked into the diff: {diff}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_file_plan_keeps_later_edits_and_skips_conflicts() {
+        // Turn changed the first line; a later turn changed the second one.
+        assert!(matches!(
+            plan_turn_file(Some(b"a\nb\n"), Some(b"A\nb\n"), Some(b"A\nB\n")),
+            TurnFilePlan::Write(ref bytes) if bytes == b"a\nB\n"
+        ));
+        // A later turn rewrote the same line: leave it alone.
+        assert!(matches!(
+            plan_turn_file(Some(b"a\nb\n"), Some(b"A\nb\n"), Some(b"AA\nb\n")),
+            TurnFilePlan::Skip(_)
+        ));
+        // Already back at the pre-turn state.
+        assert!(matches!(
+            plan_turn_file(Some(b"a\n"), Some(b"A\n"), Some(b"a\n")),
+            TurnFilePlan::Unchanged
+        ));
+        // The turn created this file and nothing touched it afterwards.
+        assert!(matches!(
+            plan_turn_file(None, Some(b"new\n"), Some(b"new\n")),
+            TurnFilePlan::Remove
+        ));
+        // A later turn created this file, so this turn did not.
+        assert!(matches!(
+            plan_turn_file(None, None, Some(b"new\n")),
+            TurnFilePlan::Skip(_)
+        ));
+        // The turn deleted this file and it is still gone: put it back.
+        assert!(matches!(
+            plan_turn_file(Some(b"gone\n"), None, None),
+            TurnFilePlan::Write(ref bytes) if bytes == b"gone\n"
+        ));
+        // A later turn deleted it; do not resurrect it.
+        assert!(matches!(
+            plan_turn_file(Some(b"old\n"), Some(b"old\n"), None),
+            TurnFilePlan::Skip(_)
+        ));
+        // Binary content without a post-image match cannot be merged.
+        assert!(matches!(
+            plan_turn_file(
+                Some(&[0xff, 0x00]),
+                Some(&[0xfe, 0x00]),
+                Some(&[0xfd, 0x00])
+            ),
+            TurnFilePlan::Skip(_)
+        ));
     }
 }

@@ -287,6 +287,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "roll back to an earlier checkpoint (conversation, files or both)",
         ),
         builtin(
+            "revert",
+            "",
+            "undo one earlier request's file changes and append a revert marker",
+        ),
+        builtin(
             "redo",
             "",
             "restore the most recently rewound turn and its files",
@@ -1376,6 +1381,8 @@ enum PickerKind {
     Timeline,
     /// Pick an earlier user turn to rewind to.
     Rewind,
+    /// Pick an earlier user turn whose file changes should be undone.
+    Revert,
     /// Pick what a rewind restores (conversation, files, or both).
     RewindScope,
     /// Browse installed skills, with a body preview.
@@ -1435,6 +1442,7 @@ impl PickerKind {
             | Self::Modes
             | Self::Timeline
             | Self::Rewind
+            | Self::Revert
             | Self::RewindScope
             | Self::Skills
             | Self::Themes
@@ -1457,6 +1465,12 @@ impl PickerKind {
         }
     }
 
+    /// Whether the picker splits into a list and a right-hand preview. The
+    /// message-action menu is three short rows, so it uses the full width.
+    fn shows_preview(self) -> bool {
+        !matches!(self, Self::MessageActions)
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Sessions => "sessions — focus or open in a new pane",
@@ -1474,6 +1488,7 @@ impl PickerKind {
             Self::Modes => "mode — choose session execution",
             Self::Timeline => "timeline — user input history",
             Self::Rewind => "rewind — pick a checkpoint",
+            Self::Revert => "revert — pick a user message to undo",
             Self::RewindScope => "rewind — what to restore",
             Self::Skills => "skills — preview and insert @mention",
             Self::Themes => "colorschemes — live preview",
@@ -1481,7 +1496,7 @@ impl PickerKind {
             Self::Todos => "todos — model task list",
             Self::Plugin => "plugin picker",
             Self::Fork => "fork — pick a user message",
-            Self::MessageActions => "message — revert, fork or rewind here",
+            Self::MessageActions => "message — fork, revert or rewind here",
             Self::Effort => "effort — reasoning level",
             Self::Diff => "diff — changed files",
         }
@@ -1510,6 +1525,7 @@ impl PickerKind {
             Self::Modes => "type to search · Enter apply · Esc close",
             Self::Timeline => "type to search · C-j/C-k or C-n/C-p · Enter jump · Esc close",
             Self::Rewind => "type to search · Enter choose checkpoint · Esc close",
+            Self::Revert => "type to search · Enter undo this request's files · Esc close",
             Self::RewindScope => "Enter rewind · ↑/↓ choose scope · Esc close",
             Self::Skills => "Enter insert @name · preview on the right · Esc close",
             Self::Themes => "Enter apply · ↑/↓ live preview · Esc cancel",
@@ -2265,6 +2281,9 @@ pub struct App {
     pane_areas: Vec<Rect>,
     /// Tab-strip hit boxes from the last draw, keyed by view index.
     tab_areas: Vec<(Rect, usize)>,
+    /// Visible picker rows from the last draw, as `(rect, filtered index)`.
+    /// Mouse clicks resolve against these while a picker is open.
+    picker_row_areas: Vec<(Rect, usize)>,
     /// Latest integration state keyed by session id, fed by daemon events.
     integrations: HashMap<String, IntegrationState>,
     /// Tool calls waiting on a decision, keyed by session id.
@@ -2594,19 +2613,19 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
 fn message_action_picker_items() -> Vec<PickerItem> {
     [
         (
-            "revert",
-            "revert files",
-            "Put the workspace back to before this message and keep the conversation.",
+            "fork",
+            "fork",
+            "Copy the conversation before this message into a new session and open it in a new pane.",
         ),
         (
-            "fork",
-            "fork before this message",
-            "Open a new pane with the history before it; the original session stays open.",
+            "revert",
+            "revert",
+            "Undo only this message's file changes; changes from later messages stay as they are.",
         ),
         (
             "rewind",
-            "rewind here",
-            "Hide this message and everything after it, and restore the workspace.",
+            "rewind",
+            "Hide this message and everything after it, and put the conversation and files back.",
         ),
     ]
     .into_iter()
@@ -2614,7 +2633,6 @@ fn message_action_picker_items() -> Vec<PickerItem> {
         PickerItem::new(value)
             .with_label(label)
             .with_detail(detail)
-            .with_preview(detail)
     })
     .collect()
 }
@@ -2990,7 +3008,7 @@ fn command_category(name: &str) -> CommandCategory {
         "help" | "fzf" | "grep" | "git" | "sessions" | "cancel" | "perm" => CommandCategory::Common,
         "diff" | "image" => CommandCategory::Files,
         "btw" | "clear" | "compact" | "context" | "goal" | "init" | "loop" | "redo" | "rewind"
-        | "schedule" | "timeline" => CommandCategory::Conversation,
+        | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
         "new" | "new-worktree" | "ready" | "integrate" | "cd" | "projects" | "rename"
         | "archive" | "delete" | "fork" | "branch" | "close" | "exit" | "quit" => {
             CommandCategory::Sessions
@@ -3454,6 +3472,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "roll back to an earlier checkpoint; /undo still works as an alias",
             },
             HelpEntry {
+                key: "/revert",
+                description: "search your earlier requests and undo only one request's file changes, keeping the conversation and appending a revert marker",
+            },
+            HelpEntry {
                 key: "/redo",
                 description: "restore the most recently rewound turn and its files",
             },
@@ -3673,7 +3695,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "mouse",
-                description: "click folds Thinking / tool blocks; click your own message to revert, fork or rewind; click a subagent card to open it; click ← parent agent in a child to return; wheel scrolls",
+                description: "click folds Thinking / tool blocks; left or right click your own message to fork, revert or rewind (rows are clickable); click a subagent card to open it; click ← parent agent in a child to return; wheel scrolls",
             },
         ],
     },

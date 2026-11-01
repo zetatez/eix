@@ -1130,6 +1130,18 @@ fn collect_into(
                     }
                 }
             }
+            EventKind::Revert => {
+                if let Some(text) = event.payload.get("text").and_then(Value::as_str) {
+                    if !text.trim().is_empty() {
+                        push_block!(
+                            event.seq,
+                            Block::Note {
+                                text: format!("↩ {text}"),
+                            }
+                        );
+                    }
+                }
+            }
             _ => {}
         }
     }

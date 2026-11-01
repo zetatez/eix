@@ -625,6 +625,22 @@ impl Store {
         Ok(found.is_some())
     }
 
+    /// Sequence of the next visible user message after `before`, if any. It
+    /// bounds the turn that starts at `before`.
+    pub fn next_visible_user_turn(&self, id: &str, before: u64) -> Result<Option<u64>> {
+        let conn = self.read_conn();
+        let seq: Option<i64> = conn
+            .query_row(
+                "SELECT seq FROM events
+                 WHERE session_id = ?1 AND undone = 0 AND kind = 'user_message' AND seq > ?2
+                 ORDER BY seq ASC LIMIT 1",
+                params![id, before],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(seq.map(|seq| seq as u64))
+    }
+
     /// Newest rewind round, or `None` when nothing has been rewound. Includes
     /// files-only rounds, which have a snapshot row but no hidden events.
     pub fn last_rewind_round(&self, id: &str) -> Result<Option<i64>> {
@@ -1216,6 +1232,35 @@ impl Store {
             events.push(row?);
         }
         Ok(events)
+    }
+
+    /// One visible event by sequence, for callers that only need its payload.
+    pub fn event_at(&self, id: &str, seq: u64) -> Result<Option<Event>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT seq, ts, kind, payload FROM events
+             WHERE session_id = ?1 AND seq = ?2 AND undone = 0",
+                params![id, seq],
+                |row| {
+                    let kind: String = row.get(2)?;
+                    let payload: String = row.get(3)?;
+                    Ok(Event {
+                        session_id: id.to_string(),
+                        seq: row.get::<_, i64>(0)? as u64,
+                        ts: row.get(1)?,
+                        kind: kind.parse::<EventKind>().map_err(|_| {
+                            rusqlite::Error::FromSqlConversionFailure(
+                                2,
+                                rusqlite::types::Type::Text,
+                                format!("unknown event kind {kind:?}").into(),
+                            )
+                        })?,
+                        payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Fetch up to `limit` events newer than `after_seq`, in ascending order.

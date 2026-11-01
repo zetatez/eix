@@ -354,6 +354,41 @@ impl App {
                 }
                 true
             }
+            "revert" => {
+                if args.is_empty() {
+                    self.open_picker(PickerKind::Revert, tx);
+                } else if let Some(session_id) = self.focused_session_id() {
+                    let turns: Vec<u64> = self
+                        .focused_view()
+                        .map(|view| {
+                            timeline_picker_items(&view.events)
+                                .into_iter()
+                                .filter_map(|item| item.value.parse::<u64>().ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let at_seq = if let Some(seq) = args.strip_prefix('e') {
+                        seq.parse::<u64>().ok().filter(|seq| turns.contains(seq))
+                    } else {
+                        args.parse::<usize>()
+                            .ok()
+                            .filter(|n| *n > 0)
+                            .and_then(|n| turns.get(n - 1).copied())
+                    };
+                    match at_seq {
+                        Some(at_seq) => {
+                            let _ = tx.send(Command::RevertTurn { session_id, at_seq });
+                            self.status = format!("reverting e{at_seq}…");
+                        }
+                        None => {
+                            self.error = Some(format!(
+                                "no user message {args:?} · /revert opens the picker"
+                            ));
+                        }
+                    }
+                }
+                true
+            }
             "context" => {
                 let all = match args {
                     "" => Some(false),

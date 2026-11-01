@@ -121,6 +121,14 @@ running 为逐帧旋转的 opencode
   `restored = false` 表示有快照恢复失败或文件缺失；被保留策略 prune 的旧快照、快照上限之外的大文件、
   以及 eix 之外的改动都无法察觉，`warnings` 里逐条说明，绝不假装成功。
 - busy 的 session 拒绝 rewind（`session_busy`）。
+- **turn 级 revert**：`session.revert_turn {session_id, at_seq}` 只撤销 `at_seq` 这一条提问引入的
+  文件改动，保留后续 turn 的改动与全部对话。daemon 用该 turn 内的快照还原 pre-image，用「之后
+  第一个提到该文件的快照」还原 turn 结束时的 post-image，再把 `pre -> post` 的 diff 反向套用到
+  当前文件；hunk 在当前文件里不再唯一匹配（后续改动重叠）时跳过并告警，绝不覆盖。
+  写文件前先抓整个工作区快照并记录 undo round，`/redo` 可恢复。旧 turn 的快照被 prune 后无法 revert。
+- `/revert` 打开可搜索的用户输入历史 picker，选中某条后调用 `session.revert_turn`。它像
+  `git revert` 一样**只追加记录**：原 user message 与后续对话都不隐藏，daemon 追加一条
+  `revert` 事件作为标记（payload 含 `at_seq` 与摘要），transcript 显示 `↩ reverted eN · "…"`。
 - 已实现（2026-10-18）：`session.fork` 仅复制历史，`session.rewind` 组合 fork + 快照回滚；
   CLI `eix rewind [--session ID] [--at SEQ] [--name NAME]` 走 rewind，`F` / `f` 仍是纯 fork。
   fork 默认共享源工作区；`worktree.auto = true` 时才在 git 仓库里同时起 worktree（见下）。
@@ -430,9 +438,10 @@ diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syn
 正文中保留文件名分隔，窄 pane 回退 unified。`apply_patch` 结束后默认保持展开；
 审批卡片对补丁使用可用的完整 diff 高度，其他工具仍只显示短预览。命令与路径已由
 折叠摘要给出，不再重复 `input` / `output` 标签；摘要因宽度截断时，展开后会在正文补回完整命令。
-`thinking` 与工具块都可用鼠标点击折叠；点击用户消息气泡弹出 `revert`（只把文件回退到这条消息
-之前，对话保留）、`fork`（复制此前的对话并打开新 pane）、`rewind`（连对话带文件一起回退到
-这条消息之前）三个动作，气泡右侧对齐留下的空白仍用于选区。排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
+`thinking` 与工具块都可用鼠标点击折叠；左键或右键点击用户消息气泡弹出 `fork`（复制此前的对话并
+打开新 pane）、`revert`（只撤销这一条提问引入的文件改动，后续提问的改动与对话都保留）、
+`rewind`（连对话带文件一起回退到这条消息之前）三个动作，每行可直接点击执行，弹窗不显示右侧
+预览；气泡右侧对齐留下的空白仍用于选区。排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
 双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
 取消 turn（`/cancel`、`Esc Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
 prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们以删除线样式的 `⏳ cancelled`
@@ -474,7 +483,7 @@ attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加�
 
 | 键 | 行为 |
 |---|---|
-| 鼠标左键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制，右上角短暂显示 `Copied N chars`；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 revert / fork / rewind 菜单；滚轮滚动转录 |
+| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制，右上角短暂显示 `Copied N chars`；点击 `Thinking` / 工具块折叠或展开；左键或右键点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；滚轮滚动转录 |
 | `j/k`、`PgUp/PgDn`、`<C-u>`、`gg/G`、`<C-f>/<C-b>` | 滚动（`Ctrl-D` 保留给退出） |
 | `/`、`n/N` | 搜索 |
 | `za`、`zR/zM` | 折叠当前/全部 |
@@ -855,7 +864,7 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
 
 - `hello`（版本握手）
 - `auth {token}`（仅 TCP：必须是第一个请求）
-- `session.list|create|attach|detach|rename|archive|fork|rewind`
+- `session.list|create|attach|detach|rename|archive|fork|rewind|revert_turn`
 - `session.worktree.create {session_id, name?}`
 - `session.worktree.remove {session_id, force?}`
 - `session.ready {session_id, auto_commit?}`
@@ -1205,7 +1214,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 > 渲染。`session.diff` / `doctor.report` 分别服务 `/diff` 和 `/doctor`；`session.goal` +
 > `session_goals` 表让 goal 跨轮注入上下文，`schedule.*` + `session_schedules` 表由 daemon
 > 每秒检查、仅在 session 空闲时提交（loop 先推进 `next_at`，once 先删除，避免失败后反复
-> 重试）。TUI 对应 `/rewind`（`/undo` 别名）、`/redo`、`/context`、`/effort`、`/branch`、
+> 重试）。TUI 对应 `/rewind`（`/undo` 别名）、`/revert`、`/redo`、`/context`、`/effort`、`/branch`、
 > `/rename`、`/diff`、`/doctor`、`/goal`、`/loop`、`/schedule`、`/timeline`、`/archive`、
 > `/delete`（立即删除）、`/todos`；JSON 导出/导入仅保留 CLI
 > 的 `eix export` / `eix import`。
@@ -1384,7 +1393,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 操作 | 功能 |
 | --- | --- |
-| 左键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 revert / fork / rewind 菜单；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
+| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
 | 拖拽选择 | 复制转录文本，右上角显示 `Copied N chars` |
 | 滚轮 | 滚动转录 |
 
@@ -1429,6 +1438,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/archive` | 归档当前 session（从 picker/列表隐藏，事件保留） |
 | `/delete` | 立即删除当前 session（不再二次确认） |
 | `/rewind [n\|both\|chat\|files]` | 回滚到第 n 个 user turn（从最新倒数）或 `e<seq>`：`both` 隐藏对话并回滚工作区文件，`chat` 只隐藏对话，`files` 只恢复文件；不带参数打开 checkpoint picker，选中后再选范围。`/undo` 是兼容别名 |
+| `/revert [n\|e\<seq>]` | 打开可搜索的用户输入历史 picker，选中后只撤销该次提问引入的文件改动，后续提问与全部对话保留；追加 `revert` 标记事件（不改写历史）。带参数时直接按倒数序号或 `e<seq>` 定位 |
 | `/redo` | 恢复最近一次 rewind 隐藏的对话和/或文件 |
 | `/context [all]` | 在 overlay 中显示 token 总量/预算、各 sector 占用和自动裁剪数；`all` 附带逐条 entry |
 | `/effort [low\|medium\|high]` | 不带参数打开 low/medium/high picker 并预选当前档位；带参数直接设置当前 session 的 reasoning effort |

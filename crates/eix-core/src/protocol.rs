@@ -267,6 +267,26 @@ pub struct RewindToResult {
     pub warnings: Vec<String>,
 }
 
+/// `session.revert_turn`: undo only the file changes one user turn made,
+/// leaving later turns' changes in place. The conversation is untouched.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertTurnParams {
+    pub session_id: SessionId,
+    /// Sequence of the user message whose file changes are undone.
+    pub at_seq: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertTurnResult {
+    pub at_seq: u64,
+    /// Files whose turn-local changes were undone.
+    pub files_reverted: usize,
+    /// Files that could not be reverted safely (later edits, missing bytes).
+    pub files_skipped: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
 /// Result of `session.rewind`. `restored` is false when at least one snapshot
 /// could not be applied; `warnings` explains why, including files whose bytes
 /// were never captured.

@@ -47,6 +47,10 @@ pub enum EventKind {
     /// A worktree integration lifecycle note. This is transcript metadata, not
     /// provider chat context.
     Integration,
+    /// An earlier user turn's file changes were undone. Like `git revert`, the
+    /// log only gains a record; the original turn and the rest of the
+    /// conversation stay in place.
+    Revert,
 }
 
 impl EventKind {
@@ -76,6 +80,7 @@ impl EventKind {
             Self::PermissionEvaluated => "permission_evaluated",
             Self::Error => "error",
             Self::Integration => "integration",
+            Self::Revert => "revert",
         }
     }
 
@@ -118,6 +123,7 @@ impl std::str::FromStr for EventKind {
             "permission_evaluated" => Self::PermissionEvaluated,
             "error" => Self::Error,
             "integration" => Self::Integration,
+            "revert" => Self::Revert,
             _ => return Err(()),
         })
     }
@@ -440,6 +446,20 @@ pub struct StatusChangedPayload {
     pub to: SessionStatus,
 }
 
+/// A marker for a completed turn-level revert. The original user message and
+/// the rest of the log stay untouched; this event only records what was undone.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevertPayload {
+    /// Sequence of the user message whose file changes were undone.
+    pub at_seq: u64,
+    /// One-line summary rendered in the transcript and CLI.
+    pub text: String,
+    #[serde(default)]
+    pub files_reverted: usize,
+    #[serde(default)]
+    pub files_skipped: usize,
+}
+
 /// A change to a session's execution mode. `temporary` marks an in-memory
 /// change that will not survive a daemon restart.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -557,6 +577,7 @@ mod tests {
             EventKind::PermissionEvaluated,
             EventKind::Error,
             EventKind::Integration,
+            EventKind::Revert,
         ];
         for kind in all {
             assert_eq!(kind.as_str().parse::<EventKind>(), Ok(kind));
