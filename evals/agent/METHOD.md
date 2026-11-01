@@ -142,20 +142,23 @@ Ordered by what unblocks the most decisions per line of code.
 3. **Cost per run.** `uncached_in * 0.15 + cache_read * 0.003 + out * 0.6` per
    million, from the prices already documented in `HISTORY.md`. Report it next
    to tokens so a token win that costs more is visible.
-4. **Failure class.** Split `passed: false` into `model` (wrong answer, wrong
-   diff), `harness` (daemon died, disk full, socket closed) and `upstream`
-   (interrupted stream). Exclude `harness` and `upstream` from the pass
-   denominator and report the rate separately. Right now one infra failure and
-   one wrong answer are the same row.
+4. **Failure class.** Done. `score.classify_failure` splits `passed: false`
+   into `model`, `harness` (a dead daemon, whatever the step count) and
+   `upstream` (a provider 5xx before the work started). Infra runs keep their
+   row but leave the pass denominator and the axis means; `run_eval.py`
+   retries them (`--retries`, default 2) and records the attempt count, and
+   `compare.py` excludes them so one flaky request cannot read as a regression.
+   The first instrumented arm is why this mattered: 10 of its 24 runs were
+   upstream 502/503 and dragged a 96.7 arm down to 68.3.
 5. **Reference solutions.** One `solution/` per code task, and an L0 check that
    runs the template (must fail), the solution (must pass) and the solution
    with the hidden tests removed (must not pass). This is what makes "the task
    measures the thing" a checked claim rather than a remembered one.
 
-Items 1-3 are additive fields in an existing dict. Item 4 changes a summary
-shape. Item 5 is per-task work and should be filled in as tasks are touched,
-not as a big-bang migration; tasks without a solution are marked `unverified`
-and excluded from L2 conclusions.
+Items 1-3 were additive fields in an existing dict; item 4 added summary fields
+and a retry around the run loop. Item 5 is per-task work and should be filled in
+as tasks are touched, not as a big-bang migration; tasks without a solution are
+marked `unverified` and excluded from L2 conclusions.
 
 ## 5. The iteration loop
 
@@ -252,8 +255,11 @@ Each step is independently verifiable, and each makes the next one checkable.
    event streams (`test_score.py`), including that `peak_prompt_tokens` is the
    max and not the sum. Historical runs cannot be back-filled: their databases
    are gone, so `elapsed_ms` starts with the next arm.
-2. Failure classes (item 4). Verify: a synthetic `harness` failure lands in the
-   new bucket and leaves the pass denominator unchanged.
+2. ~~Failure classes (item 4).~~ Done. Verified by five tests: a provider
+   refusal and a post-step daemon crash both land in the infra buckets, a
+   dead daemon before the first turn is `harness`, a retried 502 before a wrong
+   answer stays `model`, and infra runs leave the pass denominator
+   (`test_score.py`).
 3. Split L1 into dev and holdout; record which task set each arm used.
 4. `iterate.py` gate over what 1-3 now expose.
 5. Reference solutions for the 20 L1 tasks (item 5), then the rest.

@@ -261,6 +261,63 @@ def grade(total: float) -> str:
     return "F"
 
 
+# Text the provider or the OS emits when the request never reached the model.
+# Matched case-insensitively against the send's output and the daemon's errors.
+UPSTREAM_MARKERS = (
+    "provider returned http",
+    "upstream_error",
+    "no enabled key",
+    "cooling down",
+    "bad gateway",
+    "service unavailable",
+    "internal server error",
+    "connection refused",
+    "connection reset",
+    "too many requests",
+)
+
+INFRA_CLASSES = ("harness", "upstream")
+
+
+def classify_failure(result: dict) -> str | None:
+    """`None` when the run passed, else `model`, `harness` or `upstream`.
+
+    A wrong answer and an infrastructure failure were the same row before this:
+    both scored 40. The first instrumented arm made that expensive. Ten of its
+    twenty-four runs were upstream 502/503 where the model never took a turn,
+    and they dragged a ~96 arm to 68.3.
+
+    `upstream` needs the send to have failed or the model to have taken no
+    turn: a provider error that was retried and then followed by a wrong answer
+    is still a `model` failure. A failed send with no upstream text means the
+    daemon died, whatever the step count was.
+    """
+    if result.get("passed"):
+        return None
+    if result.get("harness_error"):
+        return "harness"
+    send = result.get("send") or {}
+    metrics = result.get("metrics") or {}
+    steps = int(metrics.get("model_steps") or 0)
+    text = " ".join(
+        str(part or "")
+        for part in (
+            send.get("stderr"),
+            send.get("stdout"),
+            " ".join(metrics.get("errors") or []),
+        )
+    ).lower()
+    send_failed = bool(send.get("timed_out")) or send.get("exit") not in (0, None)
+    if (send_failed or steps == 0) and any(m in text for m in UPSTREAM_MARKERS):
+        return "upstream"
+    if send_failed or steps == 0:
+        # Nothing upstream complained but the client never got a clean exit:
+        # the daemon died. `daemon closed the connection` lands here, which is
+        # how a crash after the first step used to be scored as a wrong answer.
+        return "harness"
+    return "model"
+
+
 def score_report(report: dict) -> dict:
     results = report.get("results") or []
     for result in results:
@@ -268,11 +325,22 @@ def score_report(report: dict) -> dict:
         # module is compared on the current rules.
         result["score"] = score_run(result)
 
+    # Runs the provider refused or the harness lost say nothing about the
+    # model. They stay in the pass counts, but never in a rate or an axis mean.
+    valid, infra = [], []
+    for result in results:
+        (infra if classify_failure(result) in INFRA_CLASSES else valid).append(result)
+    counts = {}
+    for result in results:
+        kind = classify_failure(result) or "pass"
+        counts[kind] = counts.get(kind, 0) + 1
+    base = valid or results
+
     by_axis = {}
     for axis in WEIGHTS:
         values = [
             r["score"]["components"][axis]
-            for r in results
+            for r in base
             if r.get("score") and axis in r["score"]["components"]
         ]
         if values:
@@ -280,7 +348,7 @@ def score_report(report: dict) -> dict:
 
     tasks: dict[str, list[dict]] = {}
     categories: dict[str, list[dict]] = {}
-    for result in results:
+    for result in valid:
         tasks.setdefault(result["task"], []).append(result)
         categories.setdefault(result.get("category") or "agentic", []).append(result)
 
@@ -291,12 +359,28 @@ def score_report(report: dict) -> dict:
         "runs": len(results),
         "passed": sum(1 for r in results if r.get("passed")),
         "pass_rate": (
+            round(sum(1 for r in base if r.get("passed")) / len(base), 4)
+            if base
+            else 0.0
+        ),
+        "pass_rate_all": (
             round(sum(1 for r in results if r.get("passed")) / len(results), 4)
             if results
             else 0.0
         ),
+        "valid_runs": len(valid),
+        "infra_runs": len(infra),
+        "failure_classes": counts,
         "pass_all_tasks": f"{pass_all}/{len(tasks)}",
         "mean_score": (
+            round(
+                sum(r["score"]["total"] for r in base if r.get("score")) / len(base),
+                1,
+            )
+            if base
+            else 0.0
+        ),
+        "mean_score_all": (
             round(
                 sum(r["score"]["total"] for r in results if r.get("score"))
                 / len(results),
@@ -337,6 +421,14 @@ def markdown(summary: dict, label: str) -> str:
         f"- score: **{summary['mean_score']:.1f}** / 100",
         f"- pass: **{summary['passed']}/{summary['runs']}** "
         f"(all repeats pass: {summary['pass_all_tasks']})",
+        f"- valid runs: **{summary['valid_runs']}/{summary['runs']}** "
+        f"(pass rate {summary['pass_rate']:.0%} over valid, "
+        f"{summary['pass_rate_all']:.0%} over all)",
+        f"- failure classes: "
+        + ", ".join(
+            f"{kind} {count}"
+            for kind, count in sorted(summary["failure_classes"].items())
+        ),
         "",
         "| axis | score |",
         "| --- | ---: |",

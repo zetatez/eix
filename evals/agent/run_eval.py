@@ -700,6 +700,17 @@ def run_task(task_dir: Path, args: argparse.Namespace, repeat: int) -> dict:
 def aggregate(results: list[dict]) -> dict:
     runs = [r for r in results if "metrics" in r and r["metrics"]]
     passed = [r for r in results if r["passed"]]
+    # The provider refusing a request is not the model getting it wrong. Those
+    # runs stay visible but are excluded from rates and axis means.
+    valid = [
+        r for r in results if scoring.classify_failure(r) not in scoring.INFRA_CLASSES
+    ]
+    infra = [r for r in results if scoring.classify_failure(r) in scoring.INFRA_CLASSES]
+    classes: dict[str, int] = {}
+    for result in results:
+        kind = scoring.classify_failure(result) or "pass"
+        classes[kind] = classes.get(kind, 0) + 1
+    base = valid or results
     prompt = sum(r["metrics"].get("prompt_tokens", 0) for r in runs)
     completion = sum(r["metrics"].get("completion_tokens", 0) for r in runs)
     cache_read = sum(r["metrics"].get("cache_read_tokens", 0) for r in runs)
@@ -708,7 +719,13 @@ def aggregate(results: list[dict]) -> dict:
     return {
         "runs": len(results),
         "passed": len(passed),
-        "pass_rate": round(len(passed) / len(results), 4) if results else 0.0,
+        "pass_rate": (
+            round(sum(1 for r in base if r["passed"]) / len(base), 4) if base else 0.0
+        ),
+        "pass_rate_all": (round(len(passed) / len(results), 4) if results else 0.0),
+        "valid_runs": len(valid),
+        "infra_runs": len(infra),
+        "failure_classes": classes,
         "total_prompt_tokens": prompt,
         "total_completion_tokens": completion,
         "total_tokens": prompt + completion,
@@ -753,6 +770,14 @@ def markdown_report(
         "",
         f"- score: **{summary['score']['mean_score']:.1f}** / 100",
         f"- pass: **{summary['passed']}/{summary['runs']}** ({summary['pass_rate']:.0%})",
+        f"- valid runs: **{summary['valid_runs']}/{summary['runs']}** "
+        f"(pass rate {summary['pass_rate']:.0%} over valid, "
+        f"{summary['pass_rate_all']:.0%} over all)",
+        f"- failure classes: "
+        + ", ".join(
+            f"{kind} {count}"
+            for kind, count in sorted(summary["failure_classes"].items())
+        ),
         f"- axes: "
         + ", ".join(
             f"{axis} {value * 100:.0f}"
@@ -846,6 +871,12 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--verify-timeout", type=float, default=180.0)
     parser.add_argument("--daemon-timeout", type=float, default=20.0)
+    parser.add_argument(
+        "--retries",
+        type=int,
+        default=2,
+        help="re-run a task when the failure is infra (upstream/harness), not the model",
+    )
     return parser.parse_args()
 
 
@@ -868,8 +899,24 @@ def main() -> int:
     results = []
     for task_dir in task_dirs:
         for repeat in range(1, args.repeats + 1):
-            eprint(f"==> {task_dir.name} repeat {repeat}/{args.repeats}")
-            result = run_task(task_dir, args, repeat)
+            attempt = 1
+            while True:
+                eprint(
+                    f"==> {task_dir.name} repeat {repeat}/{args.repeats}"
+                    + (f" (attempt {attempt})" if attempt > 1 else "")
+                )
+                result = run_task(task_dir, args, repeat)
+                kind = scoring.classify_failure(result)
+                # A provider outage or a daemon crash is not an observation of
+                # the model. Retrying costs less than losing the run; the
+                # attempt count is kept so a flaky arm stays visible.
+                if kind not in scoring.INFRA_CLASSES or attempt > args.retries:
+                    result["attempts"] = attempt
+                    if kind in scoring.INFRA_CLASSES:
+                        result["failure_class"] = kind
+                    break
+                eprint(f"    infra failure ({kind}), retrying")
+                attempt += 1
             score = result.get("score") or {}
             eprint(
                 "    {status} score {score} in {time:.1f}s ({steps} steps, {tools} tools, {tokens} tokens)".format(

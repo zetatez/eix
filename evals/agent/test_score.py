@@ -227,6 +227,76 @@ class RunScoreTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_a_provider_refusal_is_not_a_model_failure(self):
+        refused = make_result(
+            passed=False,
+            duration_s=0.2,
+            metrics={"model_steps": 0, "prompt_tokens": 0, "completion_tokens": 0},
+            send={
+                "exit": 1,
+                "timed_out": False,
+                "stderr": 'Error: provider returned HTTP 503: {"error": '
+                '{"message":"all channels for this model are cooling down"}}',
+            },
+        )
+        self.assertEqual(score.classify_failure(refused), "upstream")
+        self.assertIn(score.classify_failure(refused), score.INFRA_CLASSES)
+
+    def test_a_retried_provider_error_before_a_wrong_answer_is_the_model(self):
+        # The run reached the model and produced a wrong diff; the earlier
+        # 502 was retried. Attributing this to the provider would hide a bug.
+        wrong = make_result(
+            passed=False,
+            metrics={
+                "model_steps": 5,
+                "prompt_tokens": 9000,
+                "completion_tokens": 400,
+                "errors": ["provider returned HTTP 502: upstream_error"],
+            },
+            send={"exit": 0, "timed_out": False, "stderr": ""},
+        )
+        self.assertEqual(score.classify_failure(wrong), "model")
+
+    def test_a_dead_daemon_without_upstream_text_is_a_harness_failure(self):
+        dead = make_result(
+            passed=False,
+            metrics={"model_steps": 0},
+            send={"exit": 1, "timed_out": False, "stderr": "socket closed"},
+        )
+        self.assertEqual(score.classify_failure(dead), "harness")
+
+    def test_a_daemon_that_dies_after_one_step_is_not_a_wrong_answer(self):
+        # Observed twice in the iter17 baseline: the agent made a tool call,
+        # then the socket closed with no provider error. Counting that as a
+        # model failure sent two runs into the correctness axis.
+        crashed = make_result(
+            passed=False,
+            metrics={"model_steps": 1, "tool_calls": 1, "errors": []},
+            send={
+                "exit": 1,
+                "timed_out": False,
+                "stderr": "Error: daemon closed the connection",
+            },
+        )
+        self.assertEqual(score.classify_failure(crashed), "harness")
+
+    def test_infra_runs_leave_the_pass_denominator(self):
+        good = make_result(passed=True, repeat=1)
+        good["score"] = score.score_run(good)
+        refused = make_result(
+            passed=False,
+            repeat=2,
+            metrics={"model_steps": 0},
+            send={"exit": 1, "timed_out": False, "stderr": "HTTP 503 cooling down"},
+        )
+        summary = score.score_report({"results": [good, refused]})
+        self.assertEqual(summary["runs"], 2)
+        self.assertEqual(summary["valid_runs"], 1)
+        self.assertEqual(summary["infra_runs"], 1)
+        self.assertEqual(summary["pass_rate"], 1.0)
+        self.assertEqual(summary["pass_rate_all"], 0.5)
+        self.assertEqual(summary["failure_classes"], {"pass": 1, "upstream": 1})
+
     def test_axes_pass_all_and_categories(self):
         runs = [
             ("demo", "agentic-coding", score.score_run(make_result())),

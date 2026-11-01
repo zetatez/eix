@@ -25,15 +25,23 @@ NOISE_POINTS = 2.0
 def load(name: str) -> dict:
     report = json.loads(Path(name).read_text())
     tasks: dict[str, list[dict]] = {}
+    infra = 0
     for result in report["results"]:
         # Re-score with the current rules so reports produced by an older
         # version of score.py are still comparable.
         result["score"] = scoring.score_run(result)
+        # A provider outage or a dead daemon says nothing about the model.
+        # Counting it as a lost pass turns one flaky request into a reported
+        # regression, which is exactly what the gate must not do.
+        if scoring.classify_failure(result) in scoring.INFRA_CLASSES:
+            infra += 1
+            continue
         tasks.setdefault(result["task"], []).append(result)
     return {
         "label": Path(name).stem,
         "report": report,
         "tasks": tasks,
+        "infra": infra,
         "summary": scoring.score_report({"results": report["results"]}),
     }
 
@@ -87,6 +95,11 @@ def main() -> int:
 
     print(f"# {before['label']} -> {after['label']}")
     print()
+    if before["infra"] or after["infra"]:
+        print(
+            f"- infra runs excluded: before {before['infra']}, after {after['infra']}"
+        )
+        print()
     print("| task | pass | score | steps | tokens | cache |")
     print("| --- | --- | ---: | ---: | ---: | ---: |")
     regressions: list[str] = []
