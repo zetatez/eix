@@ -28,17 +28,21 @@ Scoring is seven axes (`score.py`, weights sum to 100):
 | loops | 12 | `model_steps` against the task budget |
 | tokens | 12 | prompt + completion tokens against the task budget |
 | time | 10 | wall seconds against the task budget |
-| cache | 8 | cache reuse from step two on (75%), prefix stability (25%) |
+| cache | 8 | prompt tokens re-sent per step that the prefix cache did not cover |
 
 Budget axes map linearly from each task's `[target, worst]` pair. `planning` is
 dropped and the remaining weights renormalised on non-planning tasks and on
 reports that predate plan tracking.
 
-The cache axis scores `warm_cache_hit` (reuse on steps 2..n) and
-`prefix_stability` (share of step pairs whose cached-prefix size did not shrink).
-Step one is excluded because it can only reuse a prefix an earlier run left
-behind, which pins it at ~0.82 regardless of harness quality; it is still
-reported as `first_step_cache_hit` for diagnosis.
+The cache axis scores `resend_tokens`: the median number of prompt tokens per
+step, from step two on, that the provider prefix cache did not serve. It is an
+absolute count, not a ratio. `cache_read / prompt` is `1 - constant / prompt`
+because every step re-sends a roughly fixed slice the cache does not cover, so
+the ratio rises with prompt length and rewards the long runs the loops and
+tokens axes penalise; an earlier version of this axis scored it and correlated
++0.47 with step count over 40 runs. Step one is excluded because it has no
+in-run prefix to reuse. `warm_cache_hit` and `first_step_cache_hit` stay in the
+detail block for diagnosis but are not scored.
 
 ## Arms
 
@@ -318,11 +322,12 @@ were tracked.
    pass rates stay flat. Measure correctness before cost.
 3. Mid-run cache collapses. Three drops appeared in ~200 steps
    (`instruction_api_shape` both repeats, `planning_multifile` once), where the
-   cached prefix shrank mid-run. `prefix_stability` now scores this, but the
-   cause is not identified: it is either a re-rendered plan / trimmed entry
-   rewriting history, or provider cache TTL expiring on a slow step. The
-   reports carry no per-step timestamps, so the two cannot be told apart from
-   existing data; collecting per-step durations would settle it.
+   cached prefix shrank mid-run. `resend_tokens` surfaces this as a jump in the
+   prompt tokens the cache did not cover, but the cause is not identified: it
+   is either a re-rendered plan / trimmed entry rewriting history, or provider
+   cache TTL expiring on a slow step. Each step now carries `elapsed_ms`, so a
+   long step that loses the prefix points at the TTL and a short one at a
+   rewrite; nobody has run that comparison yet.
 4. Context-compaction paths are untested. No arm has crossed the compaction
    trigger (~111.6k prompt tokens; the peak observed is 93.6k). The reserve,
    auto-compact threshold and keep-token settings have therefore never

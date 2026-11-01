@@ -51,6 +51,14 @@ def make_result(**overrides) -> dict:
     return result
 
 
+def with_steps(steps: list) -> dict:
+    """A passing run whose per-step usage is the given list."""
+    result = make_result()
+    result["metrics"]["steps"] = steps
+    result["metrics"]["model_steps"] = len(steps)
+    return result
+
+
 class ScaleTests(unittest.TestCase):
     def test_below_target_is_full(self):
         self.assertEqual(score.scale(3, 4, 12), 1.0)
@@ -126,21 +134,54 @@ class RunScoreTests(unittest.TestCase):
         ]
         self.assertEqual(run_eval.summarize_events(events)["compactions"], 2)
 
-    def test_warm_cache_hit_ignores_the_first_step(self):
+    def test_resend_counts_the_uncovered_prompt_from_the_second_step(self):
         steps = [
             {"seq": 3, "prompt_tokens": 1000, "cache_read_tokens": 0},
             {"seq": 9, "prompt_tokens": 1000, "cache_read_tokens": 900},
         ]
-        hit = score.warm_cache_hit(steps)
-        assert hit is not None
-        self.assertAlmostEqual(hit, 0.9)
+        # Step one has no in-run prefix to reuse, so its 1000 unserved tokens
+        # are not a miss; only step two's 100 count.
+        self.assertEqual(score.resend_tokens(steps), 100.0)
 
-    def test_shrinking_prefix_costs_stability(self):
-        steps = [
-            {"seq": 3, "prompt_tokens": 1000, "cache_read_tokens": 3712},
-            {"seq": 9, "prompt_tokens": 1000, "cache_read_tokens": 2048},
+    def test_a_rewritten_prefix_costs_more_than_a_bigger_prompt(self):
+        # Two runs whose prompts grow at the same rate. The first keeps its
+        # prefix cached; the second re-sends the first 2000 tokens at step two.
+        steady = [
+            {"seq": 3, "prompt_tokens": 4000, "cache_read_tokens": 3000},
+            {"seq": 9, "prompt_tokens": 5000, "cache_read_tokens": 4000},
+            {"seq": 15, "prompt_tokens": 6000, "cache_read_tokens": 5000},
         ]
-        self.assertEqual(score.prefix_stability(steps), 0.0)
+        rewritten = [
+            {"seq": 3, "prompt_tokens": 4000, "cache_read_tokens": 3000},
+            {"seq": 9, "prompt_tokens": 5000, "cache_read_tokens": 2000},
+            {"seq": 15, "prompt_tokens": 6000, "cache_read_tokens": 5000},
+        ]
+        self.assertEqual(score.resend_tokens(steady), 1000.0)
+        self.assertEqual(score.resend_tokens(rewritten), 2000.0)
+        self.assertGreater(
+            score.score_run(with_steps(steady))["components"]["cache"],
+            score.score_run(with_steps(rewritten))["components"]["cache"],
+            "re-sending a prefix it already paid for must score worse",
+        )
+
+    def test_the_cache_axis_does_not_reward_a_longer_conversation(self):
+        # The same per-step miss, spread over more steps: lengthening the run
+        # must not raise the axis. The ratio this replaces rose from 0.90 to
+        # 0.92 on these two runs purely because the prompt grew.
+        short = [
+            {"seq": 3, "prompt_tokens": 1000, "cache_read_tokens": 0},
+            {"seq": 9, "prompt_tokens": 1000, "cache_read_tokens": 900},
+            {"seq": 15, "prompt_tokens": 1200, "cache_read_tokens": 1100},
+        ]
+        long = short + [
+            {"seq": 21, "prompt_tokens": 1500, "cache_read_tokens": 1400},
+            {"seq": 28, "prompt_tokens": 1800, "cache_read_tokens": 1700},
+        ]
+        self.assertEqual(score.resend_tokens(short), score.resend_tokens(long))
+        self.assertEqual(
+            score.score_run(with_steps(short))["components"]["cache"],
+            score.score_run(with_steps(long))["components"]["cache"],
+        )
 
     def test_perfect_run_scores_high(self):
         result = score.score_run(make_result())
@@ -224,6 +265,15 @@ class RunScoreTests(unittest.TestCase):
         self.assertNotIn("adherence", result["components"])
         self.assertNotIn("planning", result["components"])
         self.assertIn("correctness", result["components"])
+
+    def test_legacy_report_without_per_step_usage_falls_back_to_the_hit_rate(self):
+        # Reports written before per-step usage existed cannot measure re-sent
+        # tokens, so the axis grades the whole-run hit rate they do carry.
+        result = score.score_run(
+            make_result(metrics={"model_steps": 4, "cache_hit_rate": 0.8})
+        )
+        self.assertIsNone(result["detail"]["resend_tokens"])
+        self.assertAlmostEqual(result["components"]["cache"], 0.8)
 
 
 class ReportTests(unittest.TestCase):

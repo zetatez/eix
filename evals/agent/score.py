@@ -9,7 +9,7 @@ One number hides where the agent is weak, so a run is graded on seven axes:
 - loops        12  model steps against the task budget
 - tokens       12  prompt + completion tokens against the task budget
 - time         10  wall seconds against the task budget
-- cache         8  provider prefix-cache reuse from step two on, plus prefix stability
+- cache         8  prompt tokens re-sent per step that the prefix cache did not cover
 
 Wall time, tokens and loop count are separate axes on purpose: an agent can be
 fast and still burn tokens, or cheap and still loop. `planning` only scores
@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import statistics
 from pathlib import Path
 
 WEIGHTS = {
@@ -50,6 +51,14 @@ DEFAULT_BUDGETS = {
     "tokens": (30000, 120000),
     "seconds": (20, 120),
 }
+
+# Tokens per step the prefix cache did not cover: 1.0 at or below the first
+# value, 0.0 at or above the second. The target is the best median the 40 runs
+# of the iter17 dev and holdout arms reached (816, suite mean 997, sd 87) and
+# the worst is twice it, matching how the task budgets pair a reachable target
+# with a ceiling at 2-4x. Re-derive both when the suite or the provider
+# changes how much of a prompt it caches.
+RESEND_BUDGET = (800.0, 1600.0)
 
 # Files that are never an agent edit and must not count against it.
 IGNORED_PATHS = ("Cargo.lock", "target/", "Cargo.toml")
@@ -87,23 +96,31 @@ def warm_cache_hit(steps: list) -> float | None:
     return cached / prompt
 
 
-def prefix_stability(steps: list) -> float:
-    """Share of step pairs whose cached-prefix size did not go backwards.
+def resend_tokens(steps: list) -> float | None:
+    """Median prompt tokens per step that the cache did not serve.
 
-    Provider caches only grow by appending, so a shrinking count means history
-    was edited mid-run (a re-rendered plan, a trimmed entry) and everything
-    after that point is paid for again.
+    Measured from the second step on, because step one has no in-run prefix to
+    reuse.
+
+    An absolute count, deliberately not a ratio. Every step re-sends a roughly
+    constant slice of the prompt that the provider cache does not cover, so
+    `cache_read / prompt` is `1 - constant / prompt`: it rises as the prompt
+    grows and therefore rewards the long runs the loops and tokens axes
+    penalise. Over the 40 iter17 runs that correlation was +0.47, and the axis
+    had a standard deviation of 0.010 -- an 8% weight that handed every run the
+    same ~6.9 points and could not register a regression. The absolute count
+    moves only when the harness actually re-sends more of what it already paid
+    for, and a mid-run prefix rewrite (a re-rendered plan, a trimmed history)
+    shows up here as the jump in re-sent tokens that it is.
     """
-    pairs = list(zip(steps, steps[1:]))
-    if not pairs:
-        return 1.0
-    kept = sum(
-        1
-        for prev, cur in pairs
-        if (cur.get("cache_read_tokens") or 0)
-        >= (prev.get("cache_read_tokens") or 0) - 128
-    )
-    return kept / len(pairs)
+    warm = steps[1:]
+    gaps = [
+        max(0, (step.get("prompt_tokens") or 0) - (step.get("cache_read_tokens") or 0))
+        for step in warm
+    ]
+    # Without per-step usage there is nothing to measure; the caller falls back
+    # to the whole-run hit rate for reports that predate this field.
+    return float(statistics.median(gaps)) if gaps else None
 
 
 def budgets_for(meta: dict) -> dict:
@@ -146,8 +163,8 @@ def process_signals(result: dict) -> dict:
         "verify_runs": process.get("verification_runs", 0),
         "git_status": process.get("git_status_calls", 0),
         "first_step_hit": process.get("first_step_cache_hit", 0.0),
+        "resend": resend_tokens(metrics.get("steps") or []),
         "warm_hit": warm_cache_hit(metrics.get("steps") or []),
-        "stability": prefix_stability(metrics.get("steps") or []),
         "plan_updates": process.get("plan_updates", 0),
     }
 
@@ -189,10 +206,13 @@ def score_run(result: dict) -> dict:
 
     # --- cache -----------------------------------------------------------
     cache_hit = float(metrics.get("cache_hit_rate") or 0.0)
-    warm = signals["warm_hit"]
-    # Reports without per-step usage predate the warm measurement.
-    warm = cache_hit if warm is None else warm
-    cache = 0.75 * warm + 0.25 * signals["stability"]
+    resend = signals["resend"]
+    if resend is None:
+        # Reports without per-step usage cannot measure re-sent tokens; grade
+        # them on the whole-run hit rate they do carry.
+        cache = cache_hit
+    else:
+        cache = scale(resend, *RESEND_BUDGET)
 
     components = {
         "correctness": correctness,
@@ -242,8 +262,10 @@ def score_run(result: dict) -> dict:
             "seconds": result.get("duration_s") or 0.0,
             "cache_hit_rate": round(cache_hit, 3),
             "first_step_cache_hit": round(float(signals["first_step_hit"]), 3),
-            "warm_cache_hit": round(warm, 3),
-            "prefix_stability": round(signals["stability"], 3),
+            "resend_tokens": None if resend is None else round(resend, 1),
+            "warm_cache_hit": (
+                None if signals["warm_hit"] is None else round(signals["warm_hit"], 3)
+            ),
             "budgets": {k: list(v) for k, v in budgets.items()},
         },
     }

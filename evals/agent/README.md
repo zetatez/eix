@@ -290,7 +290,7 @@ axes (`evals/agent/score.py`):
 | loops | 12 | `model_steps` against the task budget |
 | tokens | 12 | prompt + completion tokens against the task budget |
 | time | 10 | wall seconds against the task budget |
-| cache | 8 | cache reuse from step two on, and prefix stability across steps |
+| cache | 8 | prompt tokens per step that the prefix cache did not serve |
 
 Each budget component maps linearly from `target` (1.0) to `worst` (0.0) and is
 clamped. A failed run is capped at 40/100 regardless of its other axes: a wrong
