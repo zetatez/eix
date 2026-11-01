@@ -597,19 +597,35 @@ fn focused_pane_border_uses_the_accent_color() {
     let buffer = terminal.backend().buffer();
     let left = app.pane_areas[0];
     let right = app.pane_areas[1];
-    let focused = &buffer[(left.x, left.y + 2)];
+    // The shared edge belongs to the focused left pane; the terminal-edge
+    // frame is muted by `soften_outer_border`.
+    let focused = &buffer[(left.x + left.width - 1, left.y + 2)];
+    let outer = &buffer[(left.x, left.y + 2)];
     let inactive = &buffer[(right.x + right.width - 1, right.y + 2)];
 
     assert_eq!(
         focused.fg,
         composer_focus(app.theme),
-        "focused pane border should be brighter"
+        "shared focused pane border should be brighter"
     );
     assert_eq!(
         focused.symbol(),
         "┊",
         "focused pane border should use the fine dashed line"
     );
+    assert_eq!(
+        outer.fg,
+        composer_inactive_border(app.theme),
+        "the outer frame should be muted"
+    );
+    assert_eq!(outer.symbol(), "┊");
+    let corner = &buffer[(left.x, left.y)];
+    assert_eq!(
+        corner.fg,
+        composer_inactive_border(app.theme),
+        "the outer corner should be muted"
+    );
+    assert_eq!(corner.symbol(), "╭");
     assert_eq!(
         inactive.fg,
         composer_inactive_border(app.theme),
@@ -624,6 +640,11 @@ fn focused_pane_border_uses_the_accent_color() {
     assert!(
         focused_name.modifier.contains(Modifier::UNDERLINED),
         "focused session name should be underscored"
+    );
+    assert_eq!(
+        focused_name.fg,
+        composer_focus(app.theme),
+        "the title should keep its accent color"
     );
 }
 

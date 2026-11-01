@@ -44,6 +44,10 @@ impl App {
         .split(area);
 
         self.draw_body(frame, chunks[0]);
+        // The frame that touches the terminal edge competes with the prompt for
+        // attention; keep its box glyphs muted while titles and internal
+        // dividers stay at full contrast.
+        soften_outer_border(frame, chunks[0], self.theme);
         if self.reason_prompt.is_some() {
             self.draw_reason_prompt(frame, chunks[1]);
         } else {
@@ -842,5 +846,78 @@ impl App {
             spans.push(selection_span(run, run_selected, self.theme));
         }
         Line::from(spans)
+    }
+}
+
+/// Lower the contrast of the box glyphs on the body's outer edges. Panes need
+/// their internal dividers, but the rectangle against the terminal edge is
+/// mostly chrome: muting only its box characters keeps session titles, status
+/// glyphs and transcript text untouched.
+fn soften_outer_border(frame: &mut Frame, area: Rect, theme: Theme) {
+    if area.width < 2 || area.height < 2 {
+        return;
+    }
+    let muted = composer_inactive_border(theme);
+    let top = area.top();
+    let bottom = area.bottom().saturating_sub(1);
+    let left = area.left();
+    let right = area.right().saturating_sub(1);
+    let buffer = frame.buffer_mut();
+
+    for x in left..=right {
+        soften_border_cell(&mut buffer[(x, top)], muted);
+    }
+    for y in top..=bottom {
+        soften_border_cell(&mut buffer[(left, y)], muted);
+        soften_border_cell(&mut buffer[(right, y)], muted);
+    }
+}
+
+fn soften_border_cell(cell: &mut ratatui::buffer::Cell, muted: Color) {
+    let is_border = matches!(
+        cell.symbol().chars().next(),
+        Some(
+            '─' | '│'
+                | '┌'
+                | '┐'
+                | '└'
+                | '┘'
+                | '├'
+                | '┤'
+                | '┬'
+                | '┴'
+                | '┼'
+                | '╭'
+                | '╮'
+                | '╰'
+                | '╯'
+                | '┈'
+                | '┊'
+                | '━'
+                | '┃'
+                | '┏'
+                | '┓'
+                | '┗'
+                | '┛'
+                | '┣'
+                | '┫'
+                | '┳'
+                | '┻'
+                | '╋'
+                | '═'
+                | '║'
+                | '╔'
+                | '╗'
+                | '╚'
+                | '╝'
+                | '╠'
+                | '╣'
+                | '╦'
+                | '╩'
+                | '╬'
+        )
+    );
+    if is_border {
+        cell.fg = muted;
     }
 }
