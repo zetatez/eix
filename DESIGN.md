@@ -298,7 +298,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 - 布局模式：`horizontal`（单列，第一个 pane 固定占 55% 高度；pane 超过 5 个
   时只渲染第一个 pane + 后续 4 个，其余隐藏，焦点移入隐藏 pane 时窗口滑动；空间不足时压缩为
   标题行/单行内容，不退回 tabby）、`tabby`（输入框
-  上方显示 tab，只渲染当前 session）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）、
+  上方显示 tab，只渲染当前 session；每个 tab 前带该 session 的状态图标，运行中的 tab 显示
+  旋转 spinner，所以后台 session 的进度不用切过去也能看到）、`fibonacci`（默认；左/上/右/下循环切分的螺旋分屏，每次按 50% 对半切分，不显示 tab）、
   `hacker`（dwm 风格的层叠卡片：每块占窗口 4/5 宽高，最新 pane 在左上偏移处，其余向后下方逐级错开，
   放不下的卡片落到中央；focused pane 始终画在最上层）。用 leader
   `<Space>v/t/r/d` 切换，`<Space>l` 按 fibonacci → hacker → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，

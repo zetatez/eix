@@ -191,8 +191,9 @@ impl App {
         let mut column = area.x;
         for (index, view) in self.views.iter().enumerate() {
             let active = index == focused;
+            let status = view.session.status;
             let attention = !active
-                && (view.session.status.needs_attention()
+                && (status.needs_attention()
                     || self.approvals.contains_key(&view.session.id)
                     || self.inputs.contains_key(&view.session.id));
             let unread = !active && view.unread;
@@ -203,15 +204,18 @@ impl App {
             } else {
                 ""
             };
-            // Reserve enough room for the index and marker; the Paragraph
-            // clips the rest when more tabs are open than fit.
+            // Every tab carries its session's status icon, not only the
+            // visible pane's title: the running spinner is what makes a
+            // background session's progress visible without focusing it.
+            let icon = self.status_icon(status);
+            // Reserve enough room for the icon, index and marker; the
+            // Paragraph clips the rest when more tabs are open than fit.
+            // The active tab is told apart by colour alone, so every tab keeps
+            // the same shape and the strip stays quiet.
             let name = truncate(&view.session.name, 24);
-            let label = if active {
-                format!("[{} {name}{marker}]", index + 1)
-            } else {
-                format!(" {} {name}{marker} ", index + 1)
-            };
-            let width = UnicodeWidthStr::width(label.as_str()) as u16;
+            let rest = format!(" {} {name}{marker} ", index + 1);
+            let width = (UnicodeWidthStr::width(icon.as_str())
+                + UnicodeWidthStr::width(rest.as_str())) as u16;
             if column < right {
                 let visible = width.min(right - column);
                 self.tab_areas
@@ -231,7 +235,13 @@ impl App {
             } else {
                 Style::default().fg(composer_muted(theme))
             };
-            spans.push(Span::styled(label, style));
+            let mut icon_style = Style::default().fg(composer_status_color(status, theme));
+            if active {
+                icon_style = icon_style.add_modifier(Modifier::BOLD);
+            }
+            spans.push(Span::styled(" ", style));
+            spans.push(Span::styled(icon, icon_style));
+            spans.push(Span::styled(rest, style));
             if index + 1 < self.views.len() {
                 spans.push(Span::styled(
                     "│",

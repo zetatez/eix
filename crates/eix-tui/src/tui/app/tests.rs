@@ -553,7 +553,7 @@ fn horizontal_layout_keeps_every_pane_visible_when_short() {
         app.focused = 0;
         let rendered = render_text(&mut app, 80, height);
         assert!(
-            !rendered.contains("[1 session a]"),
+            !rendered.contains("□ 1 session a"),
             "horizontal layout fell back to tabs at height {height}:\n{rendered}"
         );
         for id in ["a", "b", "c", "d", "e"] {
@@ -570,7 +570,7 @@ fn horizontal_layout_shows_head_plus_four_following_panes() {
     let mut app = app_with_panes(&["a", "b", "c", "d", "e", "f", "g", "h"]);
     app.layout = PaneLayout::Horizontal;
     let rendered = render_text(&mut app, 80, 30);
-    assert!(!rendered.contains("[1 session a]"), "{rendered}");
+    assert!(!rendered.contains("□ 1 session a"), "{rendered}");
     for id in ["a", "b", "c", "d", "e"] {
         assert!(
             rendered.contains(&format!("session {id}")),
@@ -979,15 +979,16 @@ fn tab_layout_renders_all_tabs_but_only_the_active_pane() {
     assert!(rendered.contains("session a"), "{rendered}");
     assert!(rendered.contains("session b"), "{rendered}");
     assert!(rendered.contains("session c"), "{rendered}");
-    // The active tab is bracketed; inactive tabs are not separate panes.
-    assert!(rendered.contains("[2 session b]"), "{rendered}");
+    // The active tab is told apart by colour; inactive tabs are not separate
+    // panes.
+    assert!(rendered.contains("□ 2 session b"), "{rendered}");
 
     // Tabs sit directly above the prompt box; the session banner lives in
     // the statusline on the final row.
     let lines: Vec<&str> = rendered.lines().collect();
     let tab_row = lines
         .iter()
-        .position(|line| line.contains("[2 session b]"))
+        .position(|line| line.contains("□ 2 session b"))
         .expect("tab strip");
     let prompt_top = tab_row + 1;
     assert!(lines[prompt_top].contains('╭'), "{rendered}");
@@ -1038,7 +1039,7 @@ fn tabs_clipped_by_the_strip_have_no_hit_box() {
     app.layout = PaneLayout::Tabby;
     app.focused = 0;
     app.focus_input();
-    // Two 13-cell labels plus a separator already fill 27 cells, so the
+    // Two 15-cell labels plus a separator already fill 31 cells, so the
     // second tab is clipped and the third never starts.
     let _ = render_text(&mut app, 24, 20);
     assert_eq!(
@@ -1049,7 +1050,7 @@ fn tabs_clipped_by_the_strip_have_no_hit_box() {
         vec![0, 1]
     );
     let (rect, _) = app.tab_areas[1];
-    assert!(rect.width < 13, "clipped hit box: {rect:?}");
+    assert!(rect.width < 15, "clipped hit box: {rect:?}");
 
     app.handle_mouse(
         MouseEvent {
@@ -1097,7 +1098,31 @@ fn fibonacci_layout_shows_every_pane_without_a_tab_strip() {
     assert!(rendered.contains("session a"), "{rendered}");
     assert!(rendered.contains("session b"), "{rendered}");
     assert!(rendered.contains("session c"), "{rendered}");
-    assert!(!rendered.contains("[2 session b]"), "{rendered}");
+    assert!(!rendered.contains("□ 2 session b"), "{rendered}");
+}
+
+#[test]
+fn every_tab_shows_its_session_status_icon() {
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.layout = PaneLayout::Tabby;
+    app.focused = 0;
+    app.views[1].session.status = SessionStatus::Running;
+    app.views[2].session.status = SessionStatus::Error;
+
+    let rendered = render_text(&mut app, 80, 20);
+    let tab_row = rendered
+        .lines()
+        .find(|line| line.contains("session c"))
+        .expect("tab strip");
+    assert!(tab_row.contains("□ 1 session a"), "{rendered}");
+    // A background session's spinner keeps turning in its tab even though
+    // another pane owns the transcript.
+    let spinner = app.status_icon(SessionStatus::Running);
+    assert!(
+        tab_row.contains(&format!("{spinner} 2 session b")),
+        "{rendered}"
+    );
+    assert!(tab_row.contains("✗ 3 session c"), "{rendered}");
 }
 
 fn line_text(line: &Line<'_>) -> String {
