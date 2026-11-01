@@ -7,6 +7,16 @@
 # Root keys (no table) must stay above the first [table].
 # formatter_defaults = true
 
+# --- Remote ----------------------------------------------------------------
+# TCP is enabled by default so another machine or container can attach.
+# The listener is plaintext: keep it behind an SSH tunnel or a TLS proxy, and
+# use a long random token. Set EIX_REMOTE_TOKEN in the environment that starts
+# eixd; the placeholder fails to load when the variable is unset.
+[server]
+tcp = "0.0.0.0:7420"
+# http = "127.0.0.1:7421"
+token = "{env:EIX_REMOTE_TOKEN}"
+
 # --- Providers --------------------------------------------------------------
 # The table key is the model prefix. Exactly one provider sets default = true.
 
@@ -221,12 +231,6 @@ opencode = false                     # ~/.config/opencode + .opencode
 codex_cli = false                    # $CODEX_HOME + .codex
 gemini_cli = false                   # ~/.gemini + .gemini
 pi = false                           # $PI_CODING_AGENT_DIR + .pi
-
-# --- Remote ----------------------------------------------------------------
-# [server]
-# tcp = "127.0.0.1:7420"
-# http = "127.0.0.1:7421"
-# token = "{env:EIX_REMOTE_TOKEN}"
 
 # --- Plugins ----------------------------------------------------------------
 # Trusted child processes (not OS-sandboxed); global config only.
