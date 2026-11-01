@@ -3678,7 +3678,11 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "Ctrl-J",
-                description: "newline (insert mode)",
+                description: "newline (insert mode); works in every terminal",
+            },
+            HelpEntry {
+                key: "Shift-Enter / Alt-Enter",
+                description: "newline with Enter (Alt-Enter also works without kitty keyboard support)",
             },
             HelpEntry {
                 key: "j / k",

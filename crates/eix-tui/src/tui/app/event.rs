@@ -1597,7 +1597,7 @@ impl App {
             && key.code == KeyCode::Enter
             && !key
                 .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT)
         {
             self.promote_focused_session();
             return true;
@@ -1783,7 +1783,13 @@ impl App {
                     self.complete_command();
                     return;
                 }
-                KeyCode::Enter => {
+                // Shift/Alt-Enter wraps the draft instead of picking the
+                // highlighted command. Ctrl-Enter still picks, like Enter.
+                KeyCode::Enter
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) =>
+                {
                     if let Some(spec) = self.selected_command() {
                         let line = format!(
                             "/{}{}",

@@ -722,16 +722,24 @@ impl Editor {
         {
             return Outcome::PasteClipboard;
         }
+        // A wrapped line needs Shift or Alt: bare Enter still submits. Kitty
+        // protocol terminals (and tmux with `extended-keys on`) report
+        // Shift-Enter as its own key; Alt-Enter is the legacy fallback, since
+        // the terminal sends it as ESC CR and no keyboard enhancement is
+        // needed to tell it from a plain Enter. Ctrl-Enter is deliberately not
+        // a newline key.
         if key.code == KeyCode::Enter
             && key
                 .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+                .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
         {
             self.newline();
             return Outcome::Ignored;
         }
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
+                // Ctrl-Enter sends like a plain Enter instead of wrapping.
+                KeyCode::Enter => return Outcome::Submit,
                 KeyCode::Char('j') => self.newline(),
                 KeyCode::Char('w') => self.delete_word(),
                 KeyCode::Char('u') => self.delete_to_start(),
@@ -2980,6 +2988,41 @@ mod tests {
         editor.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
         press(&mut editor, "cd");
         assert_eq!(editor.text(), "ab\ncd");
+    }
+
+    #[test]
+    fn a_modified_enter_wraps_the_line_instead_of_submitting() {
+        // Kitty protocol terminals report Shift-Enter; Alt-Enter arrives as
+        // ESC CR on every terminal, so it wraps without keyboard support.
+        for modifiers in [
+            KeyModifiers::SHIFT,
+            KeyModifiers::ALT,
+            KeyModifiers::SHIFT | KeyModifiers::ALT,
+        ] {
+            let mut editor = Editor::new();
+            press(&mut editor, "ab");
+            assert_eq!(
+                editor.handle_key(KeyEvent::new(KeyCode::Enter, modifiers)),
+                Outcome::Ignored,
+                "{modifiers:?} must not submit"
+            );
+            press(&mut editor, "cd");
+            assert_eq!(editor.text(), "ab\ncd", "{modifiers:?}");
+        }
+
+        // Ctrl-Enter is not a newline key: it sends, like a plain Enter.
+        let mut editor = Editor::new();
+        press(&mut editor, "ab");
+        assert_eq!(
+            editor.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)),
+            Outcome::Submit
+        );
+        assert_eq!(editor.text(), "ab");
+
+        // A bare Enter is still the submit key.
+        let mut editor = Editor::new();
+        press(&mut editor, "ab");
+        assert_eq!(key(&mut editor, KeyCode::Enter), Outcome::Submit);
     }
 
     #[test]

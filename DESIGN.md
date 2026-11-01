@@ -193,7 +193,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 
 | 模式 | 进入 | 主要按键 |
 |---|---|---|
-| insert | `i a I A o O` / 聚焦输入框 | 文本输入、`Backspace`/`Delete`、方向键、`Home`/`End`、`Tab`（4 空格）、`Ctrl-w/u/k/a/e`；`Ctrl-J` / `Ctrl-Enter` / `Shift-Enter` 换行；`Ctrl-Shift-V` 粘贴系统剪贴板；`Enter` 提交 |
+| insert | `i a I A o O` / 聚焦输入框 | 文本输入、`Backspace`/`Delete`、方向键、`Home`/`End`、`Tab`（4 空格）、`Ctrl-w/u/k/a/e`；`Ctrl-J` / `Shift-Enter` / `Alt-Enter` 换行；`Ctrl-Shift-V` 粘贴系统剪贴板；`Enter` 提交 |
 | normal | `Esc` | `h j k l w W b B e E 0 ^ $ gg G f F t T ; ,`；`d c y` + motion / `dd cc yy` / `iw aw`；`x X D C s S r ~ J p P u Ctrl-r`；`v`/`V`；`Tab` 正向循环 Plan → Build → Auto → Full，`Shift-Tab` 反向循环 |
 | visual / v-line | `v` / `V` | 同 normal 的 motion；`d x y c p ~ o`，选区反色 |
 
@@ -306,8 +306,9 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   放不下的卡片落到中央；focused pane 始终画在最上层）。用 leader
   `<Space>v/t/r/d` 切换，`<Space>l` 按 fibonacci → hacker → tabby → horizontal 循环；`Ctrl-1` … `Ctrl-9` 聚焦第 N 个已打开 session，
   在 `tabby` 下即切换到第 N 个 tab。TUI 启动时请求 kitty 键盘协议（CSI-u），否则传统终端
-  会把 `Ctrl-2`/`Ctrl-3` 等编码成 NUL/Esc；不支持该协议时用 `<` / `>` 或
-  `Ctrl-W Ctrl-W` 移动焦点。
+  会把 `Ctrl-2`/`Ctrl-3` 等编码成 NUL/Esc，也分不清 `Shift-Enter` 和 `Enter`（tmux 里需要
+  `set -s extended-keys on` 才会转发 CSI-u）；不支持该协议时用 `<` / `>` 或 `Ctrl-W Ctrl-W`
+  移动焦点，换行用 `Ctrl-J` 或 `Alt-Enter`。
 - session 顺序：`views` 是稳定顺序（可视为双向链表），pane 打开后保持位置。发送任务、turn
   完成、等待审批/输入都不会移动 session；焦点只改变当前节点，不改变 `views` 顺序。
   normal 模式按 `Enter` 会把当前 pane 的 session 主动提到第一位；用 `<` / `>`（`Shift+,` /
@@ -369,13 +370,13 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 |---|---|
 | `<CR>` | insert 提交（turn 运行中进入 prompt 队列）；normal 模式把当前 pane 的 session 提到第一位 |
 | `/命令` | 整条消息作为 prompt 命令处理，不发给模型（见下表） |
-| `<C-j>` / `<C-Enter>` / `<S-Enter>` | 换行（仅 insert） |
+| `<C-j>` / `<S-Enter>` / `<M-Enter>` | 换行（仅 insert）。`<C-j>` 不依赖终端扩展，任何终端可用；`<S-Enter>` 需要 kitty 键盘协议（tmux 下还需 `extended-keys on`），`<M-Enter>` 走传统 ESC 前缀，没有协议支持时用它；`<C-Enter>` 不是换行键，等同 `<CR>` 发送 |
 | `@` | 文件 picker（行首/空白后） |
 | `<Space>s` / `/grep [query]` | 内容 picker：逐字防抖搜索 workspace，插入 `@path:line` |
 | `Esc` | insert/visual → normal；normal 下 500ms 内再按一次：有 turn 在跑时中断它，否则回到转录区 |
 | `:` | normal 模式：激活 statusline 下方的命令行；`Tab` 才显示匹配命令并补全；菜单中 `Ctrl-J`/`Ctrl-K`、`Ctrl-N`/`Ctrl-P` 上下选择，`Enter` 执行选中项；菜单打开时 `Esc` 先收起菜单并保留输入，再按一次关闭命令行，`↑`/`↓` 历史；`:!cmd` / `:r!cmd` 直接执行/读取 shell |
 | `/` / `?` / `#` | normal 模式：在当前 session 对话中搜索；`/` 向前，`?`/`#` 向后；`n`/`N` 跳匹配，`Esc` 清除高亮 |
-| `F1` / `/help` | 打开可搜索帮助（按常用 / 主题分组）；`/`、`?`、`#` 在 normal 模式打开命令行 |
+| `F1` / `/help` | 打开可搜索帮助（按常用 / 主题分组），已打开时 `F1` 关闭；`/`、`?`、`#` 在 normal 模式打开命令行 |
 | `Ctrl-J` / `Ctrl-K` | normal 模式下浏览已提交的 prompt 历史（newer / older） |
 | `Ctrl-T` | 任意焦点：推理强度 low → medium → high → low（默认 medium） |
 | `Ctrl-/` | 任意焦点：打开可搜索的模型 picker（`Ctrl-_` / `Ctrl-7` 也兼容） |
