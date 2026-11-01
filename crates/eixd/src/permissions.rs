@@ -1,7 +1,8 @@
 //! Permission assessment and decision pipeline.
 //!
 //! Four layers, in order:
-//! 1. the session execution mode (`SessionMode::Plan` is read-only, ...),
+//! 1. the session execution mode (`SessionMode::Chat` disables file and shell
+//!    tools, `SessionMode::Plan` is read-only, ...),
 //! 2. risk analysis of the concrete tool call,
 //! 3. explicit rules (`deny` always wins, then the most specific rule),
 //! 4. the mode's default-ask policy (only applies to unruled `ask` results).
@@ -22,6 +23,7 @@ use serde_json::Value;
 /// public core API; callers choose a mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Capability {
+    Chat,
     ReadOnly,
     WorkspaceWrite,
     Full,
@@ -30,6 +32,7 @@ enum Capability {
 impl From<SessionMode> for Capability {
     fn from(mode: SessionMode) -> Self {
         match mode {
+            SessionMode::Chat => Self::Chat,
             SessionMode::Plan => Self::ReadOnly,
             SessionMode::Build | SessionMode::Auto => Self::WorkspaceWrite,
             SessionMode::Full => Self::Full,
@@ -368,6 +371,18 @@ pub fn decide(
     let mut risk = assess_tool(tool, args, cwd, config, mcp_known);
     let capability = Capability::from(mode);
     let full_access = capability == Capability::Full;
+
+    // Chat is a hard ceiling, not a default: only web/meta tools are possible
+    // and no explicit allow rule can widen it to files or the shell.
+    if capability == Capability::Chat && !crate::tools::chat_allowed(tool) {
+        return PermissionDecision {
+            action: PermissionAction::Deny,
+            risk,
+            rule: None,
+            reason: "session mode is chat; file and shell tools are disabled".to_string(),
+            force_ask: false,
+        };
+    }
     let sandbox_available = match config.tools.sandbox {
         SandboxMode::Off => false,
         SandboxMode::Auto | SandboxMode::Required => eix_core::sandbox::bwrap_available(),
@@ -717,6 +732,64 @@ mod tests {
             false,
         );
         assert_eq!(network.action, PermissionAction::Deny);
+    }
+
+    #[test]
+    fn chat_mode_denies_files_and_shell_even_with_allow_rules() {
+        let mut config = config();
+        config.tools.rules = vec![PermissionRule {
+            tool: "apply_patch".into(),
+            action: PermissionAction::Allow,
+            ..PermissionRule::default()
+        }];
+        for (tool, args) in [
+            ("apply_patch", patch("src/main.rs")),
+            ("exec_command", json!({"cmd": "cat src/main.rs"})),
+            ("view_image", json!({"path": "shot.png"})),
+            ("memory", json!({"action": "clear"})),
+        ] {
+            let decision = decide(
+                tool,
+                &args,
+                Path::new("/tmp/eix-perm"),
+                &config,
+                SessionMode::Chat,
+                &[],
+                false,
+            );
+            assert_eq!(
+                decision.action,
+                PermissionAction::Deny,
+                "{tool}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_mode_allows_web_and_state_tools() {
+        let config = config();
+        for (tool, args) in [
+            ("web_search", json!({"query": "rust 2026"})),
+            ("web_fetch", json!({"url": "https://example.com"})),
+            ("update_plan", json!({"plan": []})),
+            ("get_context_remaining", json!({})),
+            ("request_user_input", json!({"questions": []})),
+        ] {
+            let decision = decide(
+                tool,
+                &args,
+                Path::new("/tmp/eix-perm"),
+                &config,
+                SessionMode::Chat,
+                &[],
+                false,
+            );
+            assert_ne!(
+                decision.action,
+                PermissionAction::Deny,
+                "{tool}: {decision:?}"
+            );
+        }
     }
 
     #[test]

@@ -7829,6 +7829,7 @@ fn session_mode_colors_stay_distinct_and_readable_in_every_theme() {
 
     for theme in themes {
         let colors: Vec<Color> = [
+            SessionMode::Chat,
             SessionMode::Plan,
             SessionMode::Build,
             SessionMode::Auto,
@@ -8305,8 +8306,8 @@ fn prompt_normal_mode_shift_tab_cycles_backward() {
     app.status = "ready".into();
     app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
 
-    // Build → Plan, then Plan → Full. The reverse walk stays available
-    // from the prompt without a round-trip through the transcript.
+    // Build → Plan → Chat. The reverse walk stays available from the
+    // prompt without a round-trip through the transcript.
     for (key, expected) in [
         (
             KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
@@ -8314,7 +8315,7 @@ fn prompt_normal_mode_shift_tab_cycles_backward() {
         ),
         (
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
-            SessionMode::Full,
+            SessionMode::Chat,
         ),
     ] {
         app.handle_input_key(key, &tx);
@@ -10374,7 +10375,7 @@ fn perm_command_opens_a_searchable_picker() {
             .map(|item| item.value.as_str())
             .collect::<Vec<_>>()
     };
-    assert_eq!(values, ["plan", "build", "auto", "full"]);
+    assert_eq!(values, ["chat", "plan", "build", "auto", "full"]);
     let current = app
         .picker
         .as_ref()
@@ -10465,6 +10466,7 @@ fn tab_and_shift_tab_cycle_every_session_mode() {
     for expected in [
         SessionMode::Auto,
         SessionMode::Full,
+        SessionMode::Chat,
         SessionMode::Plan,
         SessionMode::Build,
     ] {
@@ -10476,10 +10478,11 @@ fn tab_and_shift_tab_cycle_every_session_mode() {
         }
     }
 
-    // Shift-Tab mirrors the ring: Build → Plan → Full → Auto → Build.
+    // Shift-Tab mirrors the ring: Build → Plan → Chat → Full → Auto → Build.
     // Terminals encode it as either BackTab or Shift+Tab; both must work.
     for (step, expected) in [
         SessionMode::Plan,
+        SessionMode::Chat,
         SessionMode::Full,
         SessionMode::Auto,
         SessionMode::Build,

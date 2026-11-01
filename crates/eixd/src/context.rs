@@ -74,6 +74,16 @@ pub struct Sections {
 }
 
 impl StaticContext {
+    /// A context with no repository reads at all. Chat mode uses this so a
+    /// greeting never loads `AGENTS.md` or walks the workspace.
+    pub fn empty(config: &Config) -> Self {
+        Self {
+            instructions: Vec::new(),
+            workspace: None,
+            image_tokens: config.context.image_tokens,
+        }
+    }
+
     pub async fn load(config: &Config, cwd: &Path) -> Self {
         let instructions = load_instructions(config, cwd).await;
         let workspace = if config.context.workspace_summary {
@@ -1896,8 +1906,10 @@ pub async fn environment_summary(cwd: &Path, mode: &str, sandbox: &str, network:
         "timezone: {}\n",
         chrono::Local::now().format("%Z (%:z)")
     ));
-    if let Some(git) = git_summary(cwd).await {
-        out.push_str(&format!("git: {git}\n"));
+    if mode != "chat" {
+        if let Some(git) = git_summary(cwd).await {
+            out.push_str(&format!("git: {git}\n"));
+        }
     }
     out.push_str(&format!("sandbox: {sandbox}\n"));
     out.push_str(&format!(

@@ -204,7 +204,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 | 模式 | 进入 | 主要按键 |
 |---|---|---|
 | insert | `i a I A o O` / 聚焦输入框 | 文本输入、`Backspace`/`Delete`、方向键、`Home`/`End`、`Tab`（4 空格）、`Ctrl-w/u/k/a/e`；`Ctrl-J` / `Shift-Enter` / `Alt-Enter` 换行；`Ctrl-Shift-V` 粘贴系统剪贴板；`Enter` 提交 |
-| normal | `Esc` | `h j k l w W b B e E 0 ^ $ gg G f F t T ; ,`；`d c y` + motion / `dd cc yy` / `iw aw`；`x X D C s S r ~ J p P u Ctrl-r`；`v`/`V`；`Tab` 正向循环 Plan → Build → Auto → Full，`Shift-Tab` 反向循环 |
+| normal | `Esc` | `h j k l w W b B e E 0 ^ $ gg G f F t T ; ,`；`d c y` + motion / `dd cc yy` / `iw aw`；`x X D C s S r ~ J p P u Ctrl-r`；`v`/`V`；`Tab` 正向循环 Chat → Plan → Build → Auto → Full，`Shift-Tab` 反向循环 |
 | visual / v-line | `v` / `V` | 同 normal 的 motion；`d x y c p ~ o`，选区反色 |
 
 - 计数（`3w`、`2dd`）、preferred column（`j/k`）、`;`/`,` 重复 find 均按 vim 习惯实现。
@@ -234,8 +234,8 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 - 在转录区和输入框 normal 模式，1 秒内连续按两次 `Ctrl-W` 聚焦下一个 pane；最后一个 pane 会回绕到第一个。
   insert 模式的 `Ctrl-W` 仍用于删除前一个词。
 - `Ctrl-J`/`Ctrl-K` 上下翻转录历史（`j`/`k`、`3j`、`dj`、`↑`/`↓` 是草稿内行移动）。
-- 输入框 normal 模式与转录区的 `Tab` 按 Plan → Build → Auto → Full → Plan 正向循环，
-  `Shift-Tab` 反向循环（Build → Plan → Full → Auto）。`/perm` 仍打开完整 picker 直接选择某个模式。输入框下方 statusline 左侧显示当前模式；本地立即更新以支持
+- 输入框 normal 模式与转录区的 `Tab` 按 Chat → Plan → Build → Auto → Full → Chat 正向循环，
+  `Shift-Tab` 反向循环（Build → Plan → Chat → Full → Auto）。`/perm` 仍打开完整 picker 直接选择某个模式。输入框下方 statusline 左侧显示当前模式；本地立即更新以支持
   连续切换，daemon 的 session 事件负责最终校正。
 - `Esc`：insert/visual → normal 并保持焦点；normal 下 500ms 内再按一次回到转录区。
 - `Enter` 在 insert 提交；normal 模式把当前 pane 的 session 提到第一位。
@@ -271,9 +271,9 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 - 输入框下方保留一条 Vim 风格 statusline：左侧依次是 `N/I/V/VL · SessionMode · <状态图标> ·
   模型 · provider · reasoning`（模式徽标 `I` 绿 / `N` 蓝 / `V` 琥珀，命令行激活时显示 `C`；
   失焦时降低对比度；
-  Plan 琥珀、Build 蓝色、Auto 淡橙、Full 粉红；idle 显示 `□`（turn 已结束），用户还没看过的
+  Chat 青色、Plan 琥珀、Build 蓝色、Auto 淡橙、Full 粉红；idle 显示 `□`（turn 已结束），用户还没看过的
   完成 pane 用橙色，看过之后转为绿色；running 显示蓝色的盲文点旋转动画，其他状态显示符号和状态名；
-  四处（statusline、pane 标题、tab、session picker）共用同一套图标配色；四种模式固定 5 列宽
+  四处（statusline、pane 标题、tab、session picker）共用同一套图标配色；五种模式固定 5 列宽
   （Build 最长），切换时状态栏不位移）。
   右侧靠右显示 `cwd（~ 缩写） · git 分支`；
   worktree/图片数、运行中的 integration 状态，以及多 pane 时的 `当前/总数`、排队数和 attention
@@ -391,8 +391,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `Ctrl-T` | 任意焦点：推理强度 low → medium → high → low（默认 medium） |
 | `Ctrl-/` | 任意焦点：打开可搜索的模型 picker（`Ctrl-_` / `Ctrl-7` 也兼容） |
 | `Ctrl-P` | 转录区 / 输入框 normal 模式：打开命令面板（按常用 / 功能分组） |
-| `Tab` | normal 模式下正向循环 Plan → Build → Auto → Full（命令面板的 `cycle execution mode` 同义） |
-| `Shift-Tab` | normal 模式下反向循环 Build → Plan → Full → Auto |
+| `Tab` | normal 模式下正向循环 Chat → Plan → Build → Auto → Full（命令面板的 `cycle execution mode` 同义） |
+| `Shift-Tab` | normal 模式下反向循环 Build → Plan → Chat → Full → Auto |
 | `j` / `k` | normal 模式下在草稿内上下行移动（`3j`、`dj`、方向键同样可用） |
 | `<Space>n/W/o/f/s/g/h/b/a/x/c/v/t/r/l` | TUI 动作（见 5.1）；可用 `[keys]` 覆盖 |
 | `i a I A o O x X D C s S r ~ J p P u C-r` | 常用 vim 编辑 |
@@ -418,7 +418,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `/processes` / `/approvals` | 进程 / 审批收件箱 |
 | `/mcp` / `/todos` | MCP server picker / 任务列表 picker（均可搜索和预览；`/mcp` 中 `Space` 启用/停用 server） |
 | `/abort` | 中止运行（同时丢弃该 session 的排队 prompt） |
-| `/perm` | picker 搜索并选择 `plan` / `build` / `auto` / `full`；也可直接带 mode |
+| `/perm` | picker 搜索并选择 `chat` / `plan` / `build` / `auto` / `full`；也可直接带 mode |
 | `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
 
@@ -489,8 +489,8 @@ attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加�
 | `j/k`、`PgUp/PgDn`、`<C-u>`、`gg/G`、`<C-f>/<C-b>` | 滚动（`Ctrl-D` 保留给退出） |
 | `/`、`n/N` | 搜索 |
 | `za`、`zR/zM` | 折叠当前/全部 |
-| `Tab` | 正向循环 Plan → Build → Auto → Full |
-| `Shift-Tab` | 反向循环 Build → Plan → Full → Auto |
+| `Tab` | 正向循环 Chat → Plan → Build → Auto → Full |
+| `Shift-Tab` | 反向循环 Build → Plan → Chat → Full → Auto |
 | `<CR>` | 提交输入（insert 模式） |
 | `y` / `Y` / `v` | 复制当前块 / 整条消息 / 可视选择 |
 | `gf` / `gx` | 打开路径 / URL |
@@ -660,11 +660,15 @@ daemon 追加 `input_required` 事件、广播 `input.required`、把 session �
 
 权限按四层处理，层与层之间没有隐式跳过：
 
-1. **执行模式**：session 的 `plan` / `build` / `auto` / `full`，存于
+1. **执行模式**：session 的 `chat` / `plan` / `build` / `auto` / `full`，存于
    `sessions.mode`（旧库从 `(permission, agent)` 自动迁移，默认 `build`；改名前的
    `bypass` 值一次性改写为 `full`，不留解析别名）。`session.create`
    可带 `mode`；`session.mode` 可在运行时切换，`temporary: true` 只存内存并在事件日志
    留下 `mode` 事件，daemon 重启后回到持久值。子 agent 永远按只读处理。
+   - `chat`：仅聊天。只提供 `web_fetch` / `web_search` / `update_plan` /
+     `get_context_remaining` / `request_user_input`；运行时拒绝其他一切调用，显式 allow
+     规则也不能放宽。不加载 `AGENTS.md`、workspace summary、memory、skills / agents，
+     不运行 git 状态查询，也不提供 `exec_command` 或任何文件读写工具。
    - `plan`：硬只读。隐藏 `apply_patch` / `write_stdin`；运行时拒绝
      所有写入、危险执行、网络 MCP 和 `ExecUnknown`。保留 `exec_command`，以便 `git status`
      / `cat` / `rg` 等只读检查；写重定向和 `rm` 仍会被拒绝。
@@ -1021,7 +1025,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 > `tool.approval_required` / `tool.started` / `tool.completed`。TUI 渲染工具卡片，
 > 聚焦 pane 有 `[y]/[n]` 审批卡片，`eix approve/deny` 可无头处理（`--hunks 0,2` 只应用
 > 选中的 hunk）。
-> 策略：`SessionMode`（`plan` / `build` / `auto` / `full`）加 `[[tools.rules]]`；低/中风险
+> 策略：`SessionMode`（`chat` / `plan` / `build` / `auto` / `full`）加 `[[tools.rules]]`；低/中风险
 > `apply_patch` 在 workspace-write 模式（`build` / `auto`）下默认直接应用，否则阻塞审批并
 > 展示 unified diff 与逐 hunk 预览，TUI 卡片与 `d` 全屏审阅将 unified diff 转成左旧右新的
 > side-by-side 视图（syntax highlight，窄宽回退 unified），CLI 保留 unified 输出。
@@ -1322,8 +1326,8 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 | `Enter` | insert 模式发送（turn 运行中自动排队）；normal / 转录区把当前 session 提到第一位 |
 | `Ctrl-J` | insert 模式换行 |
 | `Ctrl-P` | 命令面板（输入框 normal / 转录区；按常用 / 功能分组，分组标题不参与选择） |
-| `Tab` | 输入框 normal / 转录区：Plan → Build → Auto → Full 循环 |
-| `Shift-Tab` | 反向循环：Build → Plan → Full → Auto |
+| `Tab` | 输入框 normal / 转录区：Chat → Plan → Build → Auto → Full 循环 |
+| `Shift-Tab` | 反向循环：Build → Plan → Chat → Full → Auto |
 | `j` / `k` | 转录区滚动；输入框 normal 下移动草稿行 |
 | `Ctrl-J` / `Ctrl-K` | 输入框 normal：浏览已提交的 prompt 历史 |
 | `gg` / `G` | 转录区顶部 / 跟随末尾 |
@@ -1456,7 +1460,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/simplify [scope]` | 内置 prompt：在不改变行为的前提下精简改动 |
 | `/verify [scope]` | 内置 prompt：跑格式化、构建、测试并实际验证改动，要求给出证据 |
 | `/fork [name]` | 不带参数打开用户消息 picker，选中后 fork 到该消息之前（末行可选整段对话）；带名字时 fork 当前 session（默认共享工作区；`worktree.auto = true` 时自动建 worktree） |
-| `/perm` | 弹窗搜索并选择执行模式：`plan` / `build` / `auto` / `full`；也可直接 `/perm <mode>` |
+| `/perm` | 弹窗搜索并选择执行模式：`chat` / `plan` / `build` / `auto` / `full`；也可直接 `/perm <mode>` |
 | `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
 
@@ -2062,7 +2066,7 @@ eix 不提供内置 Neovim 前端。Neovim 插件是普通 daemon client，通�
   `tool.approval_required` 映射为 `session/request_permission`，编辑器选择回写
   `approval.respond`（`allow-always` → `Always` + session scope）。`request_user_input` 没有
   tab，按问题顺序逐个发 permission 请求，收齐后一次 `input.respond`；拒绝即取消 turn。
-- 模式：`plan` / `build` / `auto` / `full`，`session/set_mode` 映射 `session.mode`。
+- 模式：`chat` / `plan` / `build` / `auto` / `full`，`session/set_mode` 映射 `session.mode`。
 - 只声明已实现能力：文本 prompt、`resource_link`、内嵌文本、`loadSession`、`session/close`；
   不声明图片/音频和 MCP over ACP。客户端传入的 `mcpServers` 会被忽略并在 stderr 提示。
 
@@ -2133,7 +2137,7 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
 - [x] 客户端通知（后台 attention 在底部状态栏居中提示，可选 `bell`，不弹桌面通知）
 - [x] 日志脱敏（`redact`：Bearer / `sk-` / 敏感键赋值）与 provider 上下行可逆脱敏
 - [x] GitHub Actions CI（fmt / clippy `-D warnings` / test；无 git 时自动 skip）
-- [x] session 执行模式（`plan` / `build` / `auto` / `full`；`session.mode` 支持临时切换并记录事件；旧库从 permission/agent 自动迁移）
+- [x] session 执行模式（`chat` / `plan` / `build` / `auto` / `full`；`session.mode` 支持临时切换并记录事件；旧库从 permission/agent 自动迁移）
 - [x] 显式权限规则（`[[tools.rules]]`：工具名 + 路径 glob + argv 前缀 / 正则 / signature；deny 全局优先、按具体度选择、项目配置只能收紧）
 - [x] 统一风险分析与审计（只读命令分析、硬 deny、network/secret 保护、`permission_evaluated` 事件、审批 scope / risk UX、`external_directory`）
 - [x] `auto` 意图分类器（固定启用、使用 session 模型、内置 timeout / confidence / max risk / cache；只把默认 ask 降为 allow，失败回退询问；审计写入 `permission_evaluated.classifier`）

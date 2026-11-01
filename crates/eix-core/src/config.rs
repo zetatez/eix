@@ -4343,7 +4343,7 @@ fn project_config_path(dir: &Path) -> PathBuf {
 pub struct CliConfig {
     pub model: Option<String>,
     pub agent: Option<String>,
-    /// `plan`, `build`, `auto` or `full`.
+    /// `chat`, `plan`, `build`, `auto` or `full`.
     pub mode: Option<String>,
 }
 
@@ -4399,9 +4399,9 @@ pub fn load_cli_config(cwd: &Path) -> Result<Option<CliConfig>, ConfigError> {
             }
         }
         if let Some(mode) = config.mode.as_deref() {
-            if !matches!(mode, "plan" | "build" | "auto" | "full") {
+            if !matches!(mode, "chat" | "plan" | "build" | "auto" | "full") {
                 return Err(ConfigError::Invalid(format!(
-                    "{}: mode must be plan, build, auto or full",
+                    "{}: mode must be chat, plan, build, auto or full",
                     path.display()
                 )));
             }

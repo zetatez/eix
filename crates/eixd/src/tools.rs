@@ -182,6 +182,34 @@ pub fn subagent_allowed(tool: &str) -> bool {
     spec(tool).is_some_and(|spec| spec.subagent_allowed)
 }
 
+/// Tools a chat-mode session may call. Everything else is denied, including
+/// when a user rule would otherwise allow it; the mode is a ceiling.
+const CHAT_TOOLS: &[&str] = &[
+    "web_fetch",
+    "web_search",
+    "get_context_remaining",
+    "update_plan",
+    "request_user_input",
+];
+
+/// True when a chat-mode session may call this tool.
+pub fn chat_allowed(tool: &str) -> bool {
+    CHAT_TOOLS.contains(&tool)
+}
+
+/// Schemas for a chat-mode turn: web access plus the small state-only helpers.
+/// `tool_search` is omitted on purpose so MCP/plugin catalogs never appear.
+pub fn chat_definitions() -> Vec<ToolDefinition> {
+    static CHAT: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    CHAT.get_or_init(|| {
+        definitions()
+            .into_iter()
+            .filter(|tool| chat_allowed(&tool.function.name))
+            .collect()
+    })
+    .clone()
+}
+
 /// Optional built-in schemas, for the deferred catalog.
 pub fn optional_definitions() -> Vec<ToolDefinition> {
     definitions()
@@ -2801,6 +2829,28 @@ mod tests {
         // Every request pays for these schemas. Keep room for a few additions,
         // but fail before descriptions drift back into paragraphs.
         assert!(tokens < 2_500, "built-in tool schemas are {tokens} tokens");
+    }
+
+    #[test]
+    fn chat_mode_only_advertises_web_and_state_tools() {
+        let definitions = chat_definitions();
+        let names: Vec<&str> = definitions
+            .iter()
+            .map(|tool| tool.function.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "update_plan",
+                "get_context_remaining",
+                "web_fetch",
+                "web_search",
+                "request_user_input",
+            ]
+        );
+        assert!(!names.contains(&"exec_command"));
+        assert!(!names.contains(&"apply_patch"));
+        assert!(!names.contains(&"tool_search"));
     }
 
     #[test]

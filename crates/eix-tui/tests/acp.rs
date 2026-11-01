@@ -91,7 +91,7 @@ async fn acp_drives_sessions_prompts_and_permissions() {
     assert_eq!(result["modes"]["currentModeId"], "build");
     assert_eq!(
         result["modes"]["availableModes"].as_array().unwrap().len(),
-        4
+        5
     );
 
     // session/prompt streams chunks, a tool call, and finishes the turn.

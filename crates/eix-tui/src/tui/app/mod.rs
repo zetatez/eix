@@ -369,7 +369,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         builtin("colorscheme", "", "choose a colorscheme with live preview"),
         builtin(
             "perm",
-            "[plan|build|auto|full]",
+            "[chat|plan|build|auto|full]",
             "choose the session permission mode in a search picker",
         ),
         builtin(
@@ -469,6 +469,7 @@ const COMPOSER_FOCUS: Color = Color::Reset;
 const COMPOSER_SUCCESS: Color = Color::Rgb(126, 199, 149);
 const COMPOSER_WARN: Color = Color::Rgb(229, 192, 123);
 const COMPOSER_ORANGE: Color = Color::Rgb(245, 169, 127);
+const COMPOSER_CHAT: Color = Color::Rgb(137, 220, 235);
 const COMPOSER_DANGER: Color = Color::Rgb(231, 130, 132);
 const COMPOSER_BADGE_TEXT: Color = Color::Rgb(20, 22, 28);
 const COMPOSER_BADGE_TEXT_LIGHT: Color = Color::Rgb(248, 250, 252);
@@ -2577,6 +2578,10 @@ fn subagent_picker_items(current: usize) -> Vec<PickerItem> {
 fn mode_picker_items(current: SessionMode) -> Vec<PickerItem> {
     [
         (
+            SessionMode::Chat,
+            "chat only; no file or shell access, web search allowed",
+        ),
+        (
             SessionMode::Plan,
             "hard read-only; no writes and only read-only shell commands",
         ),
@@ -3862,11 +3867,11 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "Tab",
-                description: "cycle Plan → Build → Auto → Full → Plan",
+                description: "cycle Chat → Plan → Build → Auto → Full → Chat",
             },
             HelpEntry {
                 key: "Shift-Tab",
-                description: "cycle the other way: Build → Plan → Full → Auto → Build",
+                description: "cycle the other way: Build → Plan → Chat → Full → Auto → Build",
             },
             HelpEntry {
                 key: "Ctrl-T",
@@ -5282,12 +5287,14 @@ fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color
     }
 }
 
-/// The four execution modes use four different colors: Plan is read-only
-/// amber, Build is workspace-write blue, Auto is classifier-gated light orange
-/// and Full is unguarded pink. Auto keeps its own orange because the theme
-/// palettes have no slot that stays distinct from every other mode color.
+/// The five execution modes use five different colors: Chat is cyan, Plan is
+/// read-only amber, Build is workspace-write blue, Auto is classifier-gated
+/// light orange and Full is unguarded pink. Chat and Auto keep their own colors
+/// because the theme palettes have no slot that stays distinct from every
+/// other mode color.
 fn session_mode_color(mode: SessionMode, theme: Theme) -> Color {
     let color = match mode {
+        SessionMode::Chat => COMPOSER_CHAT,
         SessionMode::Plan => composer_warn(theme),
         SessionMode::Build => composer_accent(theme),
         SessionMode::Auto => COMPOSER_ORANGE,

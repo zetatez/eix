@@ -119,6 +119,8 @@ impl std::str::FromStr for SessionOrigin {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
+    /// Chat only: no file or shell access, but web search/fetch are allowed.
+    Chat,
     /// Hard read-only: no writes and only read-only shell commands.
     Plan,
     /// Workspace-write with static risk analysis. Risky calls ask by default.
@@ -138,6 +140,7 @@ pub enum SessionMode {
 impl SessionMode {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Chat => "chat",
             Self::Plan => "plan",
             Self::Build => "build",
             Self::Auto => "auto",
@@ -148,11 +151,18 @@ impl SessionMode {
     /// Display label used by the TUI.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Chat => "Chat",
             Self::Plan => "Plan",
             Self::Build => "Build",
             Self::Auto => "Auto",
             Self::Full => "Full",
         }
+    }
+
+    /// Chat-only mode: the model may answer from knowledge and the web, but
+    /// must not read or write anything in the workspace.
+    pub fn is_chat(self) -> bool {
+        matches!(self, Self::Chat)
     }
 
     /// Hard read-only mode.
@@ -162,7 +172,7 @@ impl SessionMode {
 
     /// True for modes that may mutate the workspace.
     pub fn can_write(self) -> bool {
-        !self.is_read_only()
+        matches!(self, Self::Build | Self::Auto | Self::Full)
     }
 
     /// True when unruled default `ask` calls run without prompting. `Auto`
@@ -198,6 +208,7 @@ impl std::str::FromStr for SessionMode {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
+            "chat" => Ok(Self::Chat),
             "plan" => Ok(Self::Plan),
             "build" => Ok(Self::Build),
             "auto" => Ok(Self::Auto),
@@ -461,6 +472,7 @@ mod tests {
     #[test]
     fn session_modes_round_trip_and_define_capabilities() {
         let all = [
+            SessionMode::Chat,
             SessionMode::Plan,
             SessionMode::Build,
             SessionMode::Auto,
@@ -471,6 +483,10 @@ mod tests {
         }
         assert!("workspace-write".parse::<SessionMode>().is_err());
         assert!("nonsense".parse::<SessionMode>().is_err());
+        assert!(SessionMode::Chat.is_chat());
+        assert!(!SessionMode::Chat.can_write());
+        assert!(!SessionMode::Chat.is_read_only());
+        assert!(!SessionMode::Chat.uses_classifier());
         assert!(SessionMode::Plan.is_read_only());
         assert!(!SessionMode::Plan.can_write());
         assert!(SessionMode::Build.can_write());

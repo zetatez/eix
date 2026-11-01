@@ -1230,6 +1230,11 @@ fn mode_state(mode: SessionMode) -> Value {
         "currentModeId": mode.as_str(),
         "availableModes": [
             {
+                "id": "chat",
+                "name": "Chat",
+                "description": "Chat only; no file or shell access, web search allowed"
+            },
+            {
                 "id": "plan",
                 "name": "Plan",
                 "description": "Read-only; inspect and propose changes"

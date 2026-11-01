@@ -36,7 +36,7 @@ replaceable frontends. Closing the terminal does not stop a running turn.
 - **A TUI that shows its work.** Tile multiple sessions across panes (horizontal / tabby /
   Fibonacci), stream Markdown, render LaTeX math as terminal images, review side-by-side diffs,
   and work from fuzzy pickers and an approval inbox.
-- **Safety you can inspect and undo.** `plan` / `build` / `auto` / `full` modes, per-call risk
+- **Safety you can inspect and undo.** `chat` / `plan` / `build` / `auto` / `full` modes, per-call risk
   analysis, bubblewrap sandboxing, hunk-level patch approval, pre-execution snapshots, and secret
   redaction. Rewind restores files as well as conversation.
 - **Context and tools that scale.** `AGENTS.md`, workspace summaries, per-sector token budgets,

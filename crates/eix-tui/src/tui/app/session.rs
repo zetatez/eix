@@ -71,13 +71,15 @@ impl App {
         self.status = format!("jumped to e{seq}");
     }
 
-    /// Advance the focused session through `Plan → Build → Auto → Full`.
-    /// `delta` is +1 for Tab and -1 for Shift-Tab, so the reverse walk is
-    /// `Build → Plan → Full → Auto`. Update locally first so rapid presses
+    /// Advance the focused session through
+    /// `Chat → Plan → Build → Auto → Full`. `delta` is +1 for Tab and -1 for
+    /// Shift-Tab, so the reverse walk is
+    /// `Build → Plan → Chat → Full → Auto`. Update locally first so rapid presses
     /// keep moving before the daemon round-trip lands; the session event
     /// reconciles the final state.
     pub(super) fn cycle_mode(&mut self, delta: isize, tx: &UnboundedSender<Command>) {
-        const MODES: [SessionMode; 4] = [
+        const MODES: [SessionMode; 5] = [
+            SessionMode::Chat,
             SessionMode::Plan,
             SessionMode::Build,
             SessionMode::Auto,

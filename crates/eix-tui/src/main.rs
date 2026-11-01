@@ -160,7 +160,7 @@ enum Command {
     },
     Mode {
         session: Option<String>,
-        /// `plan` / `build` / `auto` / `full`.
+        /// `chat` / `plan` / `build` / `auto` / `full`.
         mode: String,
         /// Do not persist the change (lost on daemon restart).
         temporary: bool,
@@ -509,7 +509,7 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
             let temporary = take_switch(&mut args, "--temporary") || take_switch(&mut args, "-t");
             let mode = args.first().cloned().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "usage: eix mode <plan|build|auto|full> [--session ID] [--temporary]"
+                    "usage: eix mode <chat|plan|build|auto|full> [--session ID] [--temporary]"
                 )
             })?;
             Ok(Command::Mode {
@@ -3656,7 +3656,7 @@ COMMANDS:
                                create a session (default: share the current workspace;
                                --worktree creates .worktrees/<name> immediately)
     mode MODE [--session ID] [--temporary]
-                               set plan / build / auto / full for a session
+                               set chat / plan / build / auto / full for a session
     log [--session ID]         print the persisted transcript
     rename [--session ID] NAME
     abort [--session ID]       abort the running turn

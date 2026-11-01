@@ -1127,7 +1127,7 @@ already exists, update it in place rather than rewriting it from scratch.";
                 });
             }
             Err(()) => {
-                self.error = Some("usage: /perm plan | build | auto | full".into());
+                self.error = Some("usage: /perm chat | plan | build | auto | full".into());
             }
         }
     }

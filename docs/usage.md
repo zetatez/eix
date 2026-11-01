@@ -86,8 +86,9 @@ fork, rewind, export, and multi-client sync are all just log reads.
 **Pane**: one viewport in the TUI; a pane attaches to one session. The same session can be attached
 by several panes (or several clients) at once.
 
-**Execution mode**: `plan` / `build` / `auto` / `full`, deciding what tools may do and when approval is
-needed. `build` is the default. `full` lifts workspace path restrictions and allows "always allow"
+**Execution mode**: `chat` / `plan` / `build` / `auto` / `full`, deciding what tools may do and when
+approval is needed. `build` is the default. `chat` answers from general knowledge and the web without
+reading or writing the workspace. `full` lifts workspace path restrictions and allows "always allow"
 questions, but **hard denials and explicit rules still apply**. Switch with `Tab` / `Shift-Tab` in
 the TUI, or `eix mode build`.
 
@@ -321,7 +322,7 @@ in [plugins.md](./plugins.md) and [plugin-dylib.md](./plugin-dylib.md).
 
 | Layer | Mechanism |
 | --- | --- |
-| Mode | `plan` is read-only; `build` is the default; then `auto`; `full` is the loosest |
+| Mode | `chat` has no file or shell access; `plan` is read-only; `build` is the default; then `auto`; `full` is the loosest |
 | Sandbox | `bwrap` restricts filesystem and network; `[tools] sandbox = "required"` enforces it |
 | Risk assessment | Judged per call; low and medium-risk workspace patches apply directly |
 | Approval | Per-hunk for high-risk patches; a snapshot precedes `exec_command` |

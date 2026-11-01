@@ -1162,15 +1162,14 @@ impl App {
                 .iter()
                 .position(|item| item.value == current.as_str())
                 .unwrap_or(0);
-            self.status = format!(
-                "mode: {}{}",
-                current.label(),
-                if current.is_read_only() {
-                    " (read-only)"
-                } else {
-                    ""
-                }
-            );
+            let suffix = if current.is_chat() {
+                " (chat only)"
+            } else if current.is_read_only() {
+                " (read-only)"
+            } else {
+                ""
+            };
+            self.status = format!("mode: {}{suffix}", current.label());
         } else if kind == PickerKind::Effort {
             let (_, current) = split_model_variant(self.model());
             let current = current.unwrap_or("medium");
