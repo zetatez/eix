@@ -4893,6 +4893,42 @@ fn file_picker_draws_the_lazy_preview_on_the_right() {
 }
 
 #[test]
+fn picker_repaints_its_whole_rect_every_frame() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.open_picker(PickerKind::Models, &tx);
+
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    let first = terminal
+        .draw(|frame| app.draw(frame))
+        .unwrap()
+        .buffer
+        .clone();
+    let second = terminal
+        .draw(|frame| app.draw(frame))
+        .unwrap()
+        .buffer
+        .clone();
+    assert_eq!(first, second, "two idle picker frames must be identical");
+
+    // An identical frame still has to write the popup: the terminal may be
+    // showing something else there (an image or a stale frame), so its border
+    // is forced through the diff instead of trusting the previous buffer.
+    let repainted: std::collections::HashSet<(u16, u16)> =
+        first.diff_iter(&second).map(|(x, y, _)| (x, y)).collect();
+    let rect = search_dialog_rect(Rect::new(0, 0, 80, 24));
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            assert!(
+                repainted.contains(&(x, y)),
+                "cell ({x}, {y}) of the picker was not repainted"
+            );
+        }
+    }
+}
+
+#[test]
 fn file_preview_highlights_by_extension() {
     let rendered = super::overlay_draw::file_preview_rendered(
         "src/lib.rs",

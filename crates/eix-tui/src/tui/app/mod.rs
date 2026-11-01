@@ -18,6 +18,7 @@ use eix_core::{
     ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult, TodoItem, ToolResultPayload,
     UserMessagePayload, THEME_PRESETS,
 };
+use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::symbols::border::Set as BorderSet;
@@ -4110,6 +4111,7 @@ fn draw_help(
             .style(Style::default().fg(text).bg(dialog_bg)),
         list_area,
     );
+    repaint_overlay(frame, rect);
 }
 
 fn process_line(
@@ -4925,6 +4927,45 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
         y,
         width: width.min(area.width),
         height: height.min(area.height),
+    }
+}
+
+/// Drop the always-update hints an overlay left in the previous frame. The
+/// hints live in ratatui's double buffer, so without this pass a closed popup
+/// would keep forcing its old rectangle through the diff forever.
+fn clear_repaint_hints(frame: &mut Frame) {
+    let area = frame.area();
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buffer[(x, y)];
+            if cell.diff_option == CellDiffOption::AlwaysUpdate {
+                cell.set_diff_option(CellDiffOption::None);
+            }
+        }
+    }
+}
+
+/// Re-send every cell an overlay owns on the next diff, even the unchanged
+/// ones. Ratatui trusts its previous buffer, but the terminal can disagree:
+/// the image pipeline paints over cells with escape sequences and some
+/// terminals keep stale glyphs where a popup was drawn, which showed up as
+/// transcript text leaking through a picker's border. Cells already claimed by
+/// an external renderer (the image placeholders) keep their own option so the
+/// image inside a preview survives.
+fn repaint_overlay(frame: &mut Frame, rect: Rect) {
+    let area = frame.area().intersection(rect);
+    if area.is_empty() {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            let cell = &mut buffer[(x, y)];
+            if cell.diff_option == CellDiffOption::None {
+                cell.set_diff_option(CellDiffOption::AlwaysUpdate);
+            }
+        }
     }
 }
 

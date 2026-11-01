@@ -13,6 +13,10 @@ impl App {
             return;
         }
 
+        // Overlays mark their own cells below; start from a clean slate so a
+        // closed popup stops re-sending its old rectangle.
+        clear_repaint_hints(frame);
+
         // Grow with the draft up to a small cap so long command lines are
         // readable; beyond that the editor scrolls instead of taking the pane.
         // The status bar and the `:` line own the bottom two rows when the
@@ -793,6 +797,7 @@ impl App {
             ),
             rect,
         );
+        repaint_overlay(frame, rect);
     }
 
     /// One prompt row, with the visual selection reversed.

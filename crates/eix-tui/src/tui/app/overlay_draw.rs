@@ -421,6 +421,7 @@ impl App {
             view.scroll = scroll;
             view.width = inner_width;
         }
+        repaint_overlay(frame, rect);
     }
 
     /// Parse the focused approval's diff once. The rows are immutable for a
@@ -497,6 +498,7 @@ impl App {
                 .style(Style::default().fg(composer_text(self.theme)).bg(dialog_bg)),
             rect,
         );
+        repaint_overlay(frame, rect);
     }
 
     pub(super) fn draw_processes(&mut self, frame: &mut Frame, area: Rect) {
@@ -595,6 +597,7 @@ impl App {
                 .style(Style::default().fg(composer_text(self.theme)).bg(dialog_bg)),
             output_inner,
         );
+        repaint_overlay(frame, rect);
     }
 
     pub(super) fn draw_text_view(&mut self, frame: &mut Frame, area: Rect) {
@@ -651,6 +654,7 @@ impl App {
             Paragraph::new(body).style(Style::default().fg(composer_text(theme)).bg(dialog_bg)),
             inner,
         );
+        repaint_overlay(frame, rect);
     }
 
     pub(super) fn draw_picker(&mut self, frame: &mut Frame, area: Rect) {
@@ -846,6 +850,9 @@ impl App {
                 frame.render_widget(preview, preview_area);
             }
         }
+        // The picker covers the transcript, which may have been redrawn by the
+        // image pipeline; resend the whole popup so its border stays on top.
+        repaint_overlay(frame, rect);
     }
 
     /// List rows for the open picker. Session kinds render live session state;
