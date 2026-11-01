@@ -104,7 +104,7 @@ impl App {
         match status {
             SessionStatus::Idle => "□".to_string(),
             SessionStatus::Running => {
-                RUNNING_SPINNER[(self.tick as usize) % RUNNING_SPINNER.len()].to_string()
+                RUNNING_SPINNER[(self.spinner as usize) % RUNNING_SPINNER.len()].to_string()
             }
             _ => status.symbol().to_string(),
         }

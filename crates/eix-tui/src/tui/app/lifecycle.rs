@@ -72,9 +72,12 @@ impl App {
             quit_on_dismiss: false,
             connected: false,
             tick: 0,
+            spinner: 0,
+            spinner_at: Instant::now(),
             git_cwd: None,
             git_branch: None,
             git_checked: None,
+            git_probe: None,
             bell: false,
             default_model: None,
             default_agent: None,
@@ -364,6 +367,7 @@ impl App {
 
     pub fn tick(&mut self, tx: &UnboundedSender<Command>) {
         self.tick = self.tick.wrapping_add(1);
+        self.advance_spinner();
         self.flush_theme_preview();
         let now = Instant::now();
         for view in &mut self.views {
@@ -374,6 +378,20 @@ impl App {
         self.flush_picker_query(tx);
         self.flush_queues(tx);
         self.flush_resumes(tx);
+    }
+
+    /// Move the braille rotation forward by the time that actually passed. A
+    /// tick that arrives late (a burst of streaming deltas, a slow draw) then
+    /// jumps the right number of frames instead of slowing the spinner down.
+    fn advance_spinner(&mut self) {
+        let frame = SPINNER_FRAME.as_millis().max(1) as u64;
+        let elapsed = self.spinner_at.elapsed().as_millis() as u64;
+        if elapsed < frame {
+            return;
+        }
+        let steps = elapsed / frame;
+        self.spinner = self.spinner.wrapping_add(steps);
+        self.spinner_at += Duration::from_millis(steps * frame);
     }
 
     /// Update the branch shown in the prompt header. Spawning `git` on every
@@ -391,12 +409,27 @@ impl App {
             self.git_cwd = None;
             self.git_branch = None;
             self.git_checked = None;
+            self.git_probe = None;
             return;
         };
         if self.git_cwd.as_ref() != Some(&cwd) {
             self.git_cwd = Some(cwd.clone());
             self.git_branch = None;
             self.git_checked = None;
+            self.git_probe = None;
+        }
+        // `git` is spawned on a scratch thread. Starting the process on the
+        // event loop blocks the spinner for as long as `git` takes to warm up
+        // on a large or cold repository, which reads as a periodic hitch.
+        if let Some((probe_cwd, probe)) = self.git_probe.take() {
+            match probe.try_recv() {
+                Ok(branch) => self.git_branch = branch,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.git_probe = Some((probe_cwd, probe));
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+            }
         }
         if self
             .git_checked
@@ -405,7 +438,12 @@ impl App {
             return;
         }
         self.git_checked = Some(Instant::now());
-        self.git_branch = read_git_branch(&cwd);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe_cwd = cwd.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_git_branch(&cwd));
+        });
+        self.git_probe = Some((probe_cwd, rx));
     }
 
     /// Persist the prompt as a per-session draft when the focused pane changes

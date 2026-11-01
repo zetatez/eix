@@ -7425,15 +7425,15 @@ fn prompt_header_uses_icon_for_idle_and_animated_running() {
     let mut app = App::new(None);
     assert_eq!(app.status_glyph(SessionStatus::Idle), "□");
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠋");
-    app.tick = 1;
+    app.spinner = 1;
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠙");
-    app.tick = 2;
+    app.spinner = 2;
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠹");
-    app.tick = 3;
+    app.spinner = 3;
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠸");
-    app.tick = 9;
+    app.spinner = 9;
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠏");
-    app.tick = 10;
+    app.spinner = 10;
     assert_eq!(app.status_glyph(SessionStatus::Running), "⠋");
     assert_eq!(
         app.status_glyph(SessionStatus::AwaitingApproval),
@@ -7449,7 +7449,7 @@ fn running_pane_icon_rotates_and_uses_status_color() {
     app.views.push(SessionView::new(session, Vec::new()));
     app.focused = 0;
     app.connected = true;
-    app.tick = 0;
+    app.spinner = 0;
 
     let backend = ratatui::backend::TestBackend::new(80, 20);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -7468,7 +7468,7 @@ fn running_pane_icon_rotates_and_uses_status_color() {
         "running icon should be blue"
     );
 
-    app.tick = 1;
+    app.spinner = 1;
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
     assert!(
@@ -7477,7 +7477,7 @@ fn running_pane_icon_rotates_and_uses_status_color() {
     );
 
     app.views[0].session.status = SessionStatus::Idle;
-    app.tick = 0;
+    app.spinner = 0;
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let buffer = terminal.backend().buffer();
     let icons: Vec<_> = buffer
@@ -7583,6 +7583,20 @@ fn only_a_running_pane_needs_the_fast_spinner_tick() {
     assert!(app.animating(), "a running pane needs the fast tick");
     app.views[0].session.status = SessionStatus::Idle;
     assert!(!app.animating(), "the spinner stops when the turn ends");
+}
+
+#[test]
+fn spinner_advances_by_elapsed_time_not_tick_count() {
+    let mut app = App::new(None);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    // A tick delayed by a streaming burst (or a slow draw) must catch up on the
+    // frames it missed instead of repeating one frame or slowing down.
+    app.spinner_at = Instant::now() - Duration::from_millis(350);
+    app.tick(&tx);
+    assert_eq!(app.spinner, 3);
+    // The tick right after it has no frame due yet.
+    app.tick(&tx);
+    assert_eq!(app.spinner, 3);
 }
 
 #[test]

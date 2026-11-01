@@ -122,17 +122,23 @@ pub async fn run(
     let _ = cmd_tx.send(Command::PluginHealth);
 
     let mut events = EventStream::new();
-    let tick = Duration::from_millis(200);
+    let housekeeping = Duration::from_millis(200);
+    // A running session must repaint faster than the 200 ms housekeeping tick,
+    // otherwise the braille spinner stutters instead of rotating.
+    let mut next_tick = tokio::time::Instant::now() + housekeeping;
     let mut outcome = Ok(());
     let mut daemon_gone = false;
     loop {
-        // A running session must repaint faster than the 200 ms housekeeping
-        // tick, otherwise the braille spinner stutters instead of rotating.
-        let tick = if app.animating() {
+        let period = if app.animating() {
             app::SPINNER_FRAME
         } else {
-            tick
+            housekeeping
         };
+        // Re-creating the sleep each iteration (as `sleep(period)` would) lets
+        // a burst of streaming deltas cancel it forever, freezing the spinner
+        // for as long as the model keeps talking. Keep one deadline and only
+        // pull it earlier when the animation period shrinks.
+        next_tick = next_tick.min(tokio::time::Instant::now() + period);
         if app.take_force_clear() {
             terminal.clear().ok();
         }
@@ -212,7 +218,7 @@ pub async fn run(
                     break;
                 }
             },
-            _ = tokio::time::sleep(tick) => {
+            _ = tokio::time::sleep_until(next_tick) => {
                 app.tick(&cmd_tx);
                 // Persist the open panes as they change. A clean quit writes
                 // the same state again, but a crash, power loss or forced
@@ -227,6 +233,7 @@ pub async fn run(
                         }
                     }
                 }
+                next_tick = tokio::time::Instant::now() + period;
             }
         }
     }

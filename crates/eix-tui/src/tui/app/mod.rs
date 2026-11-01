@@ -2281,10 +2281,21 @@ pub struct App {
     quit_on_dismiss: bool,
     connected: bool,
     tick: u64,
+    /// Braille frame index for running sessions. Advanced from wall-clock
+    /// time in `tick`, not by tick count, so a late tick cannot slow the
+    /// rotation down.
+    spinner: u64,
+    spinner_at: Instant,
     /// Cached branch of the focused session's cwd for the prompt header.
     git_cwd: Option<std::path::PathBuf>,
     git_branch: Option<String>,
     git_checked: Option<Instant>,
+    /// In-flight `git rev-parse` for `git_cwd`; polled by `refresh_git_branch`
+    /// so spawning the process never blocks the event loop.
+    git_probe: Option<(
+        std::path::PathBuf,
+        std::sync::mpsc::Receiver<Option<String>>,
+    )>,
     /// Ring the terminal bell when a background pane needs attention.
     pub bell: bool,
     /// New-session defaults from cli.json.
