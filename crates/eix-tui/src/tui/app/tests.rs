@@ -2392,7 +2392,10 @@ fn transcript_marks_context_events() {
                 "tokens": 10,
                 // Stored summaries carry the instruction addressed to the next
                 // model; the transcript must show only the summary itself.
-                "summary": format!("{}\n\nwe talked", eix_core::event::COMPACTION_PREFIX),
+                "summary": format!(
+                    "{}\n\n## Objective\n- ship the checkpoint",
+                    eix_core::event::COMPACTION_PREFIX
+                ),
             }),
         ),
         SessionEvent::new("s1", 3, EventKind::ContextCleared, serde_json::json!({})),
@@ -2404,7 +2407,8 @@ fn transcript_marks_context_events() {
         !rendered.contains("message(s)"),
         "the note no longer counts messages: {rendered}"
     );
-    assert!(rendered.contains("we talked"));
+    assert!(rendered.contains("Objective"));
+    assert!(rendered.contains("ship the checkpoint"));
     assert!(
         !rendered.contains("Another model started"),
         "the instruction prefix is not part of the summary: {rendered}"

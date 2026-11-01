@@ -92,6 +92,11 @@ into one pending job.
 Compaction is lossy: detail behind the summary exists only in the event log, not in the model's
 context. Restate important facts in the conversation, or put them in `AGENTS.md`.
 
+The summary is structured so another agent can resume from it: Objective, Requirements, Decisions,
+Work State (Completed / Active / Blocked), Next Move, Relevant Files, and Important Context. Terse
+bullets keep it small; exact paths, commands, errors, and user constraints survive. The transcript
+streams the summary while it is written and keeps it beside `◇ context compacted` afterwards.
+
 By default `budget_tokens` is `0`, which means "use the model window": the request budget grows
 with a 128k or 1M model instead of compacting at a fixed 32k ceiling. The effective budget is the
 window minus a fixed `reserve_tokens` (16,384 by default), so a 200k model gets 183,616 tokens and

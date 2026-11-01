@@ -10001,39 +10001,38 @@ impl Daemon {
             .unwrap_or_default();
         let mut instruction = String::from(if incremental {
             "You are updating the rolling summary of a coding-agent conversation. The messages \
-             above are only the new turns since the previous summary below. Merge them into that \
-             summary so the agent can continue without re-reading the log. Use these sections:\n"
+             above are only the new turns since the previous summary below. Merge them into one \
+             consolidated summary so another agent can continue the work without re-reading the \
+             log.\n\n"
         } else {
-            "You are compacting a coding-agent conversation. The earlier messages above are the \
-             exact conversation prefix. Write a summary that replaces the older messages, so the \
-             agent can continue without re-reading the log. Use these sections:\n"
+            "You are compacting a coding-agent conversation. Summarize the conversation above: \
+             the earlier messages are the exact conversation prefix. Write a structured summary \
+             that replaces the older messages, so another agent can resume the work without \
+             re-reading the log.\n\n"
         });
         instruction.push_str(
-            "1. Goal and constraints (including explicit user preferences)\n\
-             2. Decisions and rejected alternatives\n\
-             3. Files, symbols, and code changes (exact paths)\n\
-             4. Commands and important results/errors\n\
-             5. Task state (what is done, in progress, blocked)\n\
-             6. Open questions and the next concrete step\n\
-             Do not drop these even when space is tight:\n\
-             - exact paths and symbols that were edited, and the shape of each change\n\
-             - explicit user constraints and prohibitions (for example \"do not commit\")\n\
-             - the last failing command, test name, and error text while it is unresolved\n\
-             - tool calls whose outcome is unknown, plus the check that would resolve them\n\
-             Be concise but specific. Keep exact paths, commands, error text, and identifiers. \
-             Write the summary in the language of the conversation, since the user may read it. \
-             Prefer task state, decisions, and next steps over narration; this note may be \
-             updated by later compactions. Do not invent facts or add commentary.",
+            "Summarize only what the user and the assistant said and did. Leave out instructions \
+             and setup the assistant was given rather than told by the user: repository \
+             conventions, instruction files such as AGENTS.md, and environment details like the \
+             session id. The next agent receives current versions of all of these separately.\n\n\
+             Use this format for your response; omit sections that do not apply. Do not include \
+             the <template> tags in your response.\n",
         );
+        instruction.push_str(COMPACTION_TEMPLATE);
+        instruction.push_str("\n\n");
+        instruction.push_str(COMPACTION_RULES);
         if !todos.is_empty() {
             instruction.push_str("\n\nCurrent task list (preserve it):\n");
             instruction.push_str(&todo_context(&todos));
         }
         if let Some(previous) = previous.map(str::trim).filter(|text| !text.is_empty()) {
             instruction.push_str(
-                "\n\nPrevious rolling summary. Update it with the new conversation; keep \
-                 still-valid goals, decisions, file paths and next steps, and remove stale \
-                 details:\n\n",
+                "\n\nPrevious rolling summary. Update it with the new conversation. Newer history \
+                 takes precedence over it, but preserve anything the new turns do not contradict, \
+                 supersede, resolve, or make stale: still-valid goals, decisions, file paths, and \
+                 next steps. Move completed work out of Active, remove resolved blockers and \
+                 answered questions, and keep unresolved work. Rewrite it in the format above if \
+                 it uses a different structure:\n\n",
             );
             instruction.push_str(&cap_text(previous, 12_000));
         }
@@ -10045,11 +10044,13 @@ impl Daemon {
         }
         instruction.push_str(if incremental {
             "\n\nUpdate the summary now, covering both the previous summary and the new turns, so \
-             one fresh context window can continue the work. Do not call tools. Return only the \
-             summary."
+             one fresh context window can continue the work. Do not continue the task or call \
+             tools. Return only the updated Markdown sections, without the <template> tags or any \
+             preamble."
         } else {
-            "\n\nSummarize the conversation so far for a fresh context window. Do not call tools. \
-             Write the compacted summary now. Return only the summary."
+            "\n\nWrite the summary now. Do not continue the task or call tools. Return only the \
+             structured summary in the requested format, without the <template> tags or any \
+             preamble."
         });
         // Keep the conversation as the exact prefix and append the instruction
         // as a user turn. This is deliberately not a new system message.
@@ -10084,7 +10085,7 @@ impl Daemon {
         // Send the last batch before the `ContextCompacted` event, which is
         // what replaces the live block with the stored one.
         streamed.flush();
-        let summary = completion.text.trim().to_string();
+        let summary = strip_template_tags(&completion.text).to_string();
         if summary.is_empty() {
             return Err(rpc("provider", "the model returned an empty summary"));
         }
@@ -13809,6 +13810,66 @@ impl Daemon {
     }
 }
 
+/// Shape of the summary that replaces compacted history. Another agent resumes
+/// from this text alone, so it is organized by what that agent needs: the
+/// objective, the user's constraints, what was decided, where the work stands,
+/// and what to do next. Terse sections keep it short enough to be worth the
+/// history it replaces.
+const COMPACTION_TEMPLATE: &str = r#"<template>
+## Objective
+- [one or two brief sentences describing what the user is trying to accomplish]
+
+## Requirements
+- [constraints, preferences, requirements, and scope boundaries stated by the user, or "(none)"]
+
+## Decisions
+- [decisions already made and why, or "(none)"]
+
+## Work State
+Break the objective into smaller goals and report which are completed, which are being worked on, and which are blocked.
+### Completed
+- [goals that have been completed; otherwise "(none)"]
+
+### Active
+- [goals currently being worked on; otherwise "(none)"]
+
+### Blocked
+- [anything blocking progress, and why; otherwise "(none)"]
+
+## Next Move
+1. [ordered list of next actions, or "(none)"]
+
+## Relevant Files
+List the files and directories, other than the current working directory, that another agent would need to open to continue this work. Include at most 15, most important first. Do not list every file that was read or changed. Include paths outside the current working directory when relevant. If none, write "(none)".
+- `[file or directory path]`: [brief reason it matters]
+
+## Important Context
+- [facts the next agent cannot continue without and cannot easily find on its own, or "(none)"]
+</template>"#;
+
+/// Rules that keep the summary compact, accurate, and reusable.
+const COMPACTION_RULES: &str = r#"Rules:
+- Keep each section concise. Use terse, single-line bullets, not prose paragraphs or nested lists.
+- Prefer short references over detailed restatement. It is fine to leave out information the next agent can recover from the code or the files listed above.
+- Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.
+- Preserve explicit user constraints and prohibitions (for example "do not commit").
+- Preserve the last failing command, test name, and error text while it is unresolved.
+- Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.
+- Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.
+- Do not mention the summary process or that context was compacted.
+- Write in the language of the conversation, since the user may read this summary.
+- Do not invent facts or add commentary."#;
+
+/// Some models echo the `<template>` wrapper despite the instruction not to.
+/// Stripping it keeps the stored summary clean for the provider and for the
+/// transcript, which renders the same text.
+fn strip_template_tags(summary: &str) -> &str {
+    let summary = summary.trim();
+    let summary = summary.strip_prefix("<template>").unwrap_or(summary);
+    let summary = summary.strip_suffix("</template>").unwrap_or(summary);
+    summary.trim()
+}
+
 const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's terminal.
 
 ## Working agreement
@@ -14285,6 +14346,23 @@ mod tests {
             truncated: false,
             log: String::new(),
         }
+    }
+
+    #[test]
+    fn template_tags_are_stripped_from_a_summary() {
+        assert_eq!(
+            strip_template_tags("<template>\n## Objective\n- ship it\n</template>"),
+            "## Objective\n- ship it"
+        );
+        assert_eq!(
+            strip_template_tags("## Objective\n- ship it"),
+            "## Objective\n- ship it"
+        );
+        // A tag in the middle is real text, so it stays.
+        assert_eq!(
+            strip_template_tags("see <template> above"),
+            "see <template> above"
+        );
     }
 
     #[test]

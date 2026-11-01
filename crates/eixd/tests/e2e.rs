@@ -1386,15 +1386,20 @@ async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
     let bodies = bodies.lock().await;
     // bodies[0] = main turn, bodies[1] = summarization, bodies[2] = follow up.
     let summary_request: Value = serde_json::from_str(&bodies[1])?;
-    assert!(summary_request["messages"]
-        .to_string()
-        .contains("Summarize the conversation"));
+    let summary_prompt = summary_request["messages"].to_string();
+    // The summary follows the structured checkpoint format another agent can
+    // resume from, not a free-form recap.
     assert!(
-        summary_request["messages"]
-            .to_string()
-            .contains("keep the database migration details"),
-        "guidance steers the summary: {}",
-        summary_request["messages"]
+        summary_prompt.contains("## Work State") && summary_prompt.contains("## Next Move"),
+        "the summary follows the checkpoint format: {summary_prompt}"
+    );
+    assert!(
+        summary_prompt.contains("Do not include the <template> tags"),
+        "the model is told not to echo the wrapper: {summary_prompt}"
+    );
+    assert!(
+        summary_prompt.contains("keep the database migration details"),
+        "guidance steers the summary: {summary_prompt}"
     );
     let follow_up: Value = serde_json::from_str(&bodies[2])?;
     let text = follow_up["messages"].to_string();
