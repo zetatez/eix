@@ -412,9 +412,9 @@ impl Panel {
             Self::Files => "Space/s stage · u unstage · d discard · c commit · v range",
             Self::Worktrees => "n new · d remove",
             Self::Submodules => "Enter previews the submodule",
-            Self::Branches => "Enter checkout · r rename · m merge · n new · d delete",
-            Self::RemoteBranches => "Enter previews it · F fetches",
-            Self::Tags => "Enter previews the tag · d deletes",
+            Self::Branches => "Enter checkout · R rename · m merge · n new · d delete",
+            Self::RemoteBranches => "Enter previews it · c copies its name · F fetches",
+            Self::Tags => "Enter previews the tag · c copies its name · d deletes",
             Self::Commits => "c copies a commit · v cherry-picks it",
             Self::Reflog => "c copies a hash · v cherry-picks it",
             Self::Stash => "a apply · x pop · d drop",
@@ -2404,12 +2404,6 @@ impl App {
         }
     }
 
-    /// True when a range is open and covers row `index`.
-    fn in_range(&self, index: usize) -> bool {
-        self.range_bounds()
-            .is_some_and(|(first, last)| index >= first && index <= last)
-    }
-
     /// `c` on a ref: put its name on the clipboard.
     fn copy_selected_name(&mut self) {
         let name = match self.git_changes.panel {
@@ -3012,6 +3006,9 @@ impl App {
             })
             .is_err()
         {
+            // Nothing will report back for this op, so a chained `clean` behind
+            // it would otherwise run after some later, unrelated success.
+            self.git_changes.queued_ops.clear();
             self.status = "could not start git".into();
             return;
         }
@@ -3266,7 +3263,8 @@ impl App {
         match key.code {
             // `i` is the vim-style way back into the draft; Esc and `q` keep
             // working so a stray keystroke never traps the cursor in the panel.
-            KeyCode::Char('i') | KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
+            KeyCode::Char('i') | KeyCode::Char('q') if !ctrl => self.close_git_window(),
+            KeyCode::Esc => {
                 // Esc drops an open range before it drops the window, the way
                 // lazygit cancels a selection first.
                 if self.git_changes.range_anchor.is_some() {
@@ -3666,14 +3664,11 @@ impl App {
         &self,
         panel: Panel,
         index: usize,
+        range: Option<(usize, usize)>,
+        selected: usize,
         width: usize,
         theme: Theme,
     ) -> Line<'static> {
-        let selected = if panel == Panel::Files {
-            self.git_changes.selected
-        } else {
-            self.git_changes.cursor(panel).selected
-        };
         let mut line = match panel {
             Panel::Files => match &self.git_changes.entries[index] {
                 ChangeRow::Header { stage, count } => {
@@ -3730,7 +3725,9 @@ impl App {
         };
         if index == selected {
             highlight_line(&mut line, theme, self.focus == Focus::GitChanges);
-        } else if panel == Panel::Files && self.in_range(index) {
+        } else if panel == Panel::Files
+            && range.is_some_and(|(first, last)| index >= first && index <= last)
+        {
             // The rest of a `v` range gets a lighter wash than the cursor row,
             // so the cursor stays findable inside its own selection.
             range_line(&mut line, theme);
@@ -3790,6 +3787,11 @@ impl App {
             } else {
                 self.git_changes.cursor(panel).selected
             };
+            // Resolved once per band instead of once per row: `range_bounds`
+            // walks the whole entry list to find the anchor.
+            let range = (panel == Panel::Files)
+                .then(|| self.range_bounds())
+                .flatten();
             // Keep the cursor inside the window before drawing, so a jump to the
             // last row scrolls instead of disappearing. The window bounds are
             // settled here and the panel is borrowed immutably from then on.
@@ -3810,7 +3812,7 @@ impl App {
                 (first, (first + height).min(total))
             };
             for (offset, index) in (first..end).enumerate() {
-                lines.push(self.panel_row_line(panel, index, width, theme));
+                lines.push(self.panel_row_line(panel, index, range, selected, width, theme));
                 self.git_changes.rows.push(GitChangesHit {
                     rect: Rect::new(band.x + 1, band.y + 1 + offset as u16, width as u16, 1),
                     panel,
