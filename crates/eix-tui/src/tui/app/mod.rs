@@ -580,6 +580,8 @@ fn status_needs_warning(status: &str) -> bool {
 /// still current.
 struct TailKey {
     width: usize,
+    /// Rows the pane had room for when the tail was laid out.
+    rows: usize,
     theme: Theme,
     text_len: usize,
     reasoning_len: usize,
@@ -779,10 +781,11 @@ impl SessionView {
     /// Rebuild the cached history when its inputs changed. The cache compares
     /// per-block identities, so a new event or a single fold toggle only
     /// re-renders the blocks it actually touched.
-    fn ensure_history(&mut self, width: usize, theme: Theme) {
+    fn ensure_history(&mut self, width: usize, rows: usize, theme: Theme) {
         let stale = self.history_cache.as_ref().is_none_or(|cache| {
             cache.needs_render(
                 width,
+                rows,
                 theme,
                 self.events_rev,
                 self.subagents_rev,
@@ -801,6 +804,7 @@ impl SessionView {
             &self.events,
             &self.folds,
             width,
+            rows,
             theme,
             &self.subagents,
             self.subagents_rev,
@@ -840,6 +844,7 @@ impl SessionView {
     fn ensure_tail(
         &mut self,
         width: usize,
+        rows: usize,
         theme: Theme,
         tick: u64,
         queued: &[transcript::QueuedPrompt],
@@ -862,6 +867,7 @@ impl SessionView {
         let reasoning_open = self.folds.get(&FoldId::Live).copied();
         if let Some(key) = self.tail_key.as_ref() {
             if key.width == width
+                && key.rows == rows
                 && key.theme == theme
                 && key.text_len == text_len
                 && key.reasoning_len == reasoning_len
@@ -891,6 +897,7 @@ impl SessionView {
         self.tail = tail;
         self.tail_key = Some(TailKey {
             width,
+            rows,
             theme,
             text_len,
             reasoning_len,

@@ -12483,7 +12483,7 @@ fn transcript_links_are_clickable_only_for_openable_schemes() {
         }),
     )];
     let mut view = SessionView::new(Session::new("s1", "links", "/tmp"), events);
-    view.ensure_history(60, Theme::default());
+    view.ensure_history(60, 40, Theme::default());
     view.ensure_text_lines();
 
     let link = view.links.first().cloned().expect("web link");

@@ -17,10 +17,10 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -537,7 +537,10 @@ fn probe_picker() -> Result<Picker, String> {
             return Ok(picker);
         };
         if detected_kitty(&responses) {
-            let Some((width, height)) = cell_pixels() else {
+            // A terminal that answers `CSI 16 t` knows its cell size better
+            // than `TIOCGWINSZ` does, so trust the reply first and keep the
+            // ioctl as the fallback for terminals that only report it there.
+            let Some((width, height)) = reported_cell_size(&responses).or_else(cell_pixels) else {
                 return Err(
                     "Kitty graphics detected, but the terminal reports no pixel cell size".into(),
                 );
@@ -553,6 +556,15 @@ fn detected_kitty(responses: &[Response]) -> bool {
     responses
         .iter()
         .any(|response| matches!(response, Response::Kitty))
+}
+
+/// Cell size from the XTWINOPS reply, when the terminal sent one.
+#[cfg(unix)]
+fn reported_cell_size(responses: &[Response]) -> Option<(u16, u16)> {
+    responses.iter().find_map(|response| match response {
+        Response::CellSize(Some((width, height))) => Some((*width, *height)),
+        _ => None,
+    })
 }
 
 /// Build a Kitty picker with an explicit cell size, bypassing the
@@ -837,8 +849,89 @@ fn current_shared() -> Option<Arc<Shared>> {
 }
 
 const THUMBNAIL_COLS: u16 = 40;
-const THUMBNAIL_ROWS: u16 = 12;
-const MAX_THUMBNAIL_BYTES: u64 = 32 * 1024 * 1024;
+/// Raster thumbnails are capped by rows as well as columns. Screenshots are
+/// typically much wider than tall, so a small row cap silently wins over the
+/// width fit and shrinks the image to a blurry stamp; keep this generous
+/// enough that a normal screenshot fills the available width.
+const THUMBNAIL_ROWS: u16 = 40;
+/// Largest local file handed to the decoder. Decoding is bounded separately by
+/// [`decode_limits`], so a big payload whose pixels fit the budget still
+/// renders; only a file past this size is refused before it is read at all.
+const MAX_THUMBNAIL_BYTES: u64 = 128 * 1024 * 1024;
+/// Network downloads and inline payloads keep the tighter cap: they sit in
+/// memory as raw bytes for the whole session.
+const MAX_REMOTE_BYTES: u64 = 32 * 1024 * 1024;
+/// Cap on what a single decode may allocate. The decoder refuses an image that
+/// would need more, so a pathological one falls back to the text placeholder
+/// instead of exhausting memory.
+fn decode_limits() -> image::Limits {
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(512 * 1024 * 1024);
+    limits
+}
+
+/// Pixel box a thumbnail is drawn in, from the cell caps and the font size.
+fn thumbnail_box(max_cols: u16, max_rows: u16, cell: (u16, u16)) -> (u32, u32) {
+    (
+        u32::from(max_cols.max(1)) * u32::from(cell.0.max(1)),
+        u32::from(max_rows.max(1)) * u32::from(cell.1.max(1)),
+    )
+}
+
+/// Shrink a decode that is bigger than the box it will be drawn in.
+///
+/// The protocol encoder would scale it down anyway, but it would first spend
+/// Lanczos over every decoded pixel: a 40-megapixel photo then costs far more
+/// time and memory than a box filter down to the few hundred pixels the pane
+/// actually shows.
+fn shrink_to_box(
+    decoded: DynamicImage,
+    cell: (u16, u16),
+    max_cols: u16,
+    max_rows: u16,
+) -> DynamicImage {
+    let (target_w, target_h) = thumbnail_box(max_cols, max_rows, cell);
+    if decoded.width() <= target_w && decoded.height() <= target_h {
+        return decoded;
+    }
+    DynamicImage::ImageRgba8(imageops::thumbnail(&decoded, target_w, target_h))
+}
+/// Rows the focused pane can currently show. The viewport sets this on every
+/// frame so a tall image is scaled to the space it actually has instead of to
+/// a fixed cap, and a short pane never reserves rows it cannot display.
+static VIEWPORT_ROWS: AtomicU16 = AtomicU16::new(0);
+
+pub fn set_viewport_rows(rows: usize) {
+    VIEWPORT_ROWS.store(rows.min(u16::MAX as usize) as u16, Ordering::Relaxed);
+}
+
+/// Quantize a pane height for use as a thumbnail row budget. The prompt box
+/// grows with the draft, so an exact height would re-render the whole
+/// transcript (and re-decode every thumbnail) each time the draft crosses a
+/// row boundary.
+pub fn viewport_rows(rows: usize) -> usize {
+    let rows = rows.max(1);
+    // Tiny viewports keep their exact height: rounding a 3-row pane down to a
+    // 1-row image budget would make thumbnails useless there.
+    if rows < 4 {
+        rows
+    } else {
+        rows - rows % 4
+    }
+}
+
+/// Row budget for a thumbnail: an explicit cap wins, otherwise the pane height,
+/// otherwise the fixed default.
+fn row_budget_for(max_rows: Option<u16>, viewport: u16) -> u16 {
+    max_rows
+        .or_else(|| (viewport > 0).then_some(viewport))
+        .unwrap_or(THUMBNAIL_ROWS)
+        .max(1)
+}
+
+fn row_budget(max_rows: Option<u16>) -> u16 {
+    row_budget_for(max_rows, VIEWPORT_ROWS.load(Ordering::Relaxed))
+}
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(15);
 /// Keep the raw download cache bounded; a long session may reference hundreds
 /// of distinct images.
@@ -937,7 +1030,7 @@ fn fetch_remote(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>
     if !response.status().is_success()
         || response
             .content_length()
-            .is_some_and(|len| len > MAX_THUMBNAIL_BYTES)
+            .is_some_and(|len| len > MAX_REMOTE_BYTES)
     {
         return None;
     }
@@ -945,10 +1038,10 @@ fn fetch_remote(client: &reqwest::blocking::Client, url: &str) -> Option<Vec<u8>
     // server omits it or lies about it.
     let mut bytes = Vec::new();
     response
-        .take(MAX_THUMBNAIL_BYTES + 1)
+        .take(MAX_REMOTE_BYTES + 1)
         .read_to_end(&mut bytes)
         .ok()?;
-    (bytes.len() as u64 <= MAX_THUMBNAIL_BYTES).then_some(bytes)
+    (bytes.len() as u64 <= MAX_REMOTE_BYTES).then_some(bytes)
 }
 
 fn is_remote_url(url: &str) -> bool {
@@ -968,7 +1061,7 @@ pub fn render_file(
     max_rows: Option<u16>,
 ) -> Option<MathImage> {
     let max_cols = max_cols.unwrap_or(THUMBNAIL_COLS).max(1);
-    let max_rows = max_rows.unwrap_or(THUMBNAIL_ROWS).max(1);
+    let max_rows = row_budget(max_rows);
     let resolved = resolve_image_path(path, base)?;
     let slot = SERVICE.get()?.lock().ok()?;
     let service = slot.as_ref()?;
@@ -1019,7 +1112,7 @@ pub fn render_base64(
     max_cols: Option<u16>,
     max_rows: Option<u16>,
 ) -> Option<MathImage> {
-    if data.len() as u64 > MAX_THUMBNAIL_BYTES * 3 {
+    if data.len() as u64 > MAX_REMOTE_BYTES * 3 {
         return None;
     }
     let bytes = base64::engine::general_purpose::STANDARD
@@ -1069,7 +1162,7 @@ fn decode_data_uri(uri: &str) -> Option<Vec<u8>> {
     }
     // Refuse an oversized payload before allocating its decoded bytes. Base64
     // is 4/3 of the binary size; percent-encoding is at most 3x.
-    if payload.len() as u64 > MAX_THUMBNAIL_BYTES * 3 {
+    if payload.len() as u64 > MAX_REMOTE_BYTES * 3 {
         return None;
     }
     if meta
@@ -1423,7 +1516,13 @@ impl Service {
         max_cols: u16,
         max_rows: u16,
     ) -> Option<MathImage> {
-        let decoded = image::load_from_memory(bytes).ok()?;
+        let mut reader = image::ImageReader::new(Cursor::new(bytes))
+            .with_guessed_format()
+            .ok()?;
+        reader.limits(decode_limits());
+        let decoded = reader.decode().ok()?;
+        let font = self.picker.font_size();
+        let decoded = shrink_to_box(decoded, (font.width, font.height), max_cols, max_rows);
         self.fit(decoded, max_cols, max_rows.into(), 0.0, 0.0).ok()
     }
 
@@ -1436,8 +1535,8 @@ impl Service {
         max_rows: Option<u16>,
     ) -> Option<MathImage> {
         let max_cols = max_cols.unwrap_or(THUMBNAIL_COLS).max(1);
-        let max_rows = max_rows.unwrap_or(THUMBNAIL_ROWS).max(1);
-        if bytes.is_empty() || bytes.len() as u64 > MAX_THUMBNAIL_BYTES {
+        let max_rows = row_budget(max_rows);
+        if bytes.is_empty() || bytes.len() as u64 > MAX_REMOTE_BYTES {
             return None;
         }
         let digest = Sha256::digest(bytes);
@@ -2167,6 +2266,62 @@ mod tests {
         // A too-wide inline formula still keeps the width floor.
         let error = layout_size(200, 2, 40, 1, 0.5, 0.0).unwrap_err();
         assert!(error.contains("wide"), "{error}");
+    }
+
+    /// A screenshot-shaped raster must fill the pane width instead of being
+    /// crushed by the row cap. The old 12-row default turned a 260x80 cell
+    /// image into 39x12 in a 110-cell pane, which terminals then scale back up
+    /// and display as a blurry stamp.
+    #[test]
+    fn screenshot_thumbnails_fill_the_available_width() {
+        let (cols, rows) =
+            layout_size(260, 80, 110, THUMBNAIL_ROWS.into(), 0.0, 0.0).expect("thumbnail fits");
+        assert_eq!(cols, 110);
+        let natural_for_width = (80.0_f64 * 110.0 / 260.0).ceil() as u16;
+        assert_eq!(rows, natural_for_width);
+    }
+
+    /// A tall image must shrink to the pane height instead of overflowing it,
+    /// and the pane height takes over from the fixed default once published.
+    #[test]
+    fn thumbnails_fit_the_published_viewport_height() {
+        assert_eq!(row_budget_for(None, 0), THUMBNAIL_ROWS);
+        assert_eq!(row_budget_for(None, 24), 24);
+        // An explicit caller cap still wins over the viewport.
+        assert_eq!(row_budget_for(Some(5), 24), 5);
+        assert_eq!(row_budget_for(Some(0), 24), 1);
+
+        let (cols, rows) = layout_size(100, 100, 110, row_budget_for(None, 24).into(), 0.0, 0.0)
+            .expect("thumbnail fits");
+        assert_eq!((cols, rows), (24, 24));
+    }
+
+    /// The row budget is quantized so a draft growing the prompt by one row
+    /// does not invalidate the cached transcript.
+    #[test]
+    fn viewport_rows_are_quantized() {
+        assert_eq!(viewport_rows(0), 1);
+        assert_eq!(viewport_rows(3), 3);
+        assert_eq!(viewport_rows(4), 4);
+        assert_eq!(viewport_rows(5), 4);
+        assert_eq!(viewport_rows(41), 40);
+    }
+
+    /// An oversized photo is shrunk to the pane's pixel box before the
+    /// protocol encoder runs Lanczos over it; a decode that already fits is
+    /// passed through untouched.
+    #[test]
+    fn oversized_thumbnails_shrink_to_the_pane_box() {
+        assert_eq!(thumbnail_box(40, 10, (9, 18)), (360, 180));
+        let big = DynamicImage::ImageRgba8(RgbaImage::new(4000, 3000));
+        let shrunk = shrink_to_box(big, (9, 18), 40, 10);
+        assert!(
+            shrunk.width() <= 360 && shrunk.height() <= 180,
+            "{shrunk:?}"
+        );
+        let small = DynamicImage::ImageRgba8(RgbaImage::new(100, 50));
+        let kept = shrink_to_box(small, (9, 18), 40, 10);
+        assert_eq!((kept.width(), kept.height()), (100, 50));
     }
 
     #[test]

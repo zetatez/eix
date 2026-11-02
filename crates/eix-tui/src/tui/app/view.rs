@@ -430,13 +430,21 @@ impl App {
         self.views[index].bump_math_if_ready(prev_scroll, prev_end, prev_history_len);
         // Stored history is rendered once and cached; only the live tail is
         // rebuilt on each frame. This keeps streaming cheap for long sessions.
-        self.views[index].ensure_history(inner_width.max(1), theme);
+        // Thumbnails scale to the row budget of the pane the user is looking
+        // at, so a tall image fits the viewport instead of a fixed guess. The
+        // budget is quantized because the prompt box grows with the draft, and
+        // an exact height would rebuild the transcript on every gained row.
+        let image_rows = math_image::viewport_rows(inner_height);
+        // Each pane draws immediately after this, so publishing its own budget
+        // is safe even though the budget is process-global.
+        math_image::set_viewport_rows(image_rows);
+        self.views[index].ensure_history(inner_width.max(1), image_rows, theme);
         let queued: Vec<transcript::QueuedPrompt> = self
             .queues
             .get(&session_id)
             .map(|queue| queue.iter().cloned().collect())
             .unwrap_or_default();
-        self.views[index].ensure_tail(inner_width.max(1), theme, self.tick, &queued);
+        self.views[index].ensure_tail(inner_width.max(1), image_rows, theme, self.tick, &queued);
         let history_len = self.views[index]
             .history_cache
             .as_ref()

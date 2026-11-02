@@ -600,6 +600,8 @@ fn block_key(
 #[derive(Default)]
 pub struct HistoryCache {
     width: usize,
+    /// Rows the pane had room for when the thumbnails were laid out.
+    rows: usize,
     theme: Theme,
     base: Option<PathBuf>,
     events_rev: u64,
@@ -631,6 +633,7 @@ impl HistoryCache {
     pub fn needs_render(
         &self,
         width: usize,
+        rows: usize,
         theme: Theme,
         events_rev: u64,
         subagents_rev: u64,
@@ -640,6 +643,7 @@ impl HistoryCache {
     ) -> bool {
         self.width == 0
             || self.width != width
+            || self.rows != rows
             || self.theme != theme
             || self.base.as_deref() != base
             || self.events_rev != events_rev
@@ -654,6 +658,7 @@ impl HistoryCache {
         events: &[SessionEvent],
         folds: &HashMap<FoldId, bool>,
         width: usize,
+        rows: usize,
         theme: Theme,
         subagents: &HashMap<String, Subagent>,
         subagents_rev: u64,
@@ -688,7 +693,9 @@ impl HistoryCache {
             .iter()
             .map(|collected| block_key(&collected.block, collected.rev, folds, subagents_rev))
             .collect();
-        let mut common = if width != self.width || theme != self.theme {
+        // The row budget sizes thumbnails, so a change reflows every block that
+        // holds one; treat it like a width change rather than diffing keys.
+        let mut common = if width != self.width || rows != self.rows || theme != self.theme {
             0
         } else {
             let mut common = 0;
@@ -742,6 +749,7 @@ impl HistoryCache {
             );
         }
         self.width = width;
+        self.rows = rows;
         self.theme = theme;
         self.base = base.map(PathBuf::from);
         self.events_rev = events_rev;
