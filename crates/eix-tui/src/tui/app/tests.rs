@@ -37,6 +37,69 @@ fn paste_recognizes_image_paths_and_file_uris() {
 }
 
 #[test]
+fn clipboard_image_mime_prefers_png_and_ignores_text() {
+    assert_eq!(
+        crate::tui::clipboard_image_mime("text/plain\nimage/png\nimage/jpeg"),
+        Some("image/png")
+    );
+    assert_eq!(
+        crate::tui::clipboard_image_mime("image/jpeg\n"),
+        Some("image/jpeg")
+    );
+    assert_eq!(
+        crate::tui::clipboard_image_mime("text/plain\nUTF8_STRING"),
+        None
+    );
+}
+
+#[test]
+fn clipboard_image_bytes_are_sniffed_and_non_images_rejected() {
+    use crate::tui::image_extension;
+    assert_eq!(image_extension(b"\x89PNG\r\n\x1a\nrest"), Some("png"));
+    assert_eq!(
+        image_extension(&[0xff, 0xd8, 0xff, 0xe0, 0x00]),
+        Some("jpg")
+    );
+    assert_eq!(image_extension(b"GIF89a...."), Some("gif"));
+    assert_eq!(image_extension(b"GIF87a...."), Some("gif"));
+    assert_eq!(image_extension(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
+    assert_eq!(image_extension(b"RIFF\0\0\0\0WAVEfmt "), None);
+    assert_eq!(image_extension(b"<html>not an image</html>"), None);
+    assert_eq!(image_extension(b""), None);
+}
+
+#[test]
+fn clipboard_image_is_saved_and_queued_for_the_next_prompt() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-clipboard-image-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut app = App::new(None);
+    app.pasted_dir = dir.clone();
+
+    app.attach_clipboard_image(b"\x89PNG\r\n\x1a\nbytes")
+        .expect("clipboard image attaches");
+    app.attach_clipboard_image(&[0xff, 0xd8, 0xff, 0xe0, 0x01])
+        .expect("second image attaches");
+
+    assert_eq!(app.pending_images.len(), 2);
+    for path in &app.pending_images {
+        assert!(path.starts_with(dir.to_string_lossy().as_ref()), "{path}");
+        assert!(std::path::Path::new(path).is_file(), "{path}");
+    }
+    assert!(app.pending_images.iter().any(|path| path.ends_with(".png")));
+    assert!(app.status.contains("2 image(s)"), "{}", app.status);
+    assert!(app.attach_clipboard_image(b"").is_err());
+    assert!(app.attach_clipboard_image(b"plain clipboard text").is_err());
+    assert_eq!(app.pending_images.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn wrapping_respects_display_width() {
     assert_eq!(wrap_text("abcdef", 3), vec!["abc", "def"]);
     assert_eq!(wrap_text("a\n\nb", 10), vec!["a", "", "b"]);

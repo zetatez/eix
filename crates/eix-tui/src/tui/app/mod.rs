@@ -4,6 +4,7 @@
 //! there is no embedded editor process.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -2385,6 +2386,9 @@ pub struct App {
     created_sessions: HashSet<String>,
     /// Images attached with `/image`, sent with the next prompt.
     pending_images: Vec<String>,
+    /// Where pasted clipboard images are written: the daemon's spill directory,
+    /// which its path guard already accepts.
+    pasted_dir: PathBuf,
     /// Images belonging to an in-flight prompt, restored if submit fails.
     inflight_images: Vec<String>,
     /// `<Space>` was pressed in the transcript; the next key is a leader action.
@@ -3567,7 +3571,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "/image [path|clear]",
-                description: "search images to attach and insert @path; paste/drop also attaches",
+                description: "search images to attach and insert @path; paste/drop or Ctrl-Shift-V also attaches, including clipboard screenshots",
             },
         ],
     },

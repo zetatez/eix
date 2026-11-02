@@ -3,6 +3,12 @@
 use super::*;
 
 impl App {
+    /// Point pasted images at the data directory the daemon serves, so the
+    /// daemon accepts them even when `EIX_DATA_DIR` is not exported.
+    pub fn set_data_dir(&mut self, data_dir: &std::path::Path) {
+        self.pasted_dir = data_dir.join("spill").join("pasted");
+    }
+
     pub fn new(initial_session: Option<String>) -> Self {
         let compat = eix_core::CompatConfig::default();
         // Opening the prompt is not an edit: start in normal mode and let the
@@ -44,6 +50,7 @@ impl App {
             pending_message_seq: None,
             created_sessions: HashSet::new(),
             pending_images: Vec::new(),
+            pasted_dir: eix_core::config::spill_dir().join("pasted"),
             inflight_images: Vec::new(),
             pending_leader: false,
             leader_status_backup: None,

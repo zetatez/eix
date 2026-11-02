@@ -94,6 +94,7 @@ pub async fn run(
     // character grid.
     math_image::init(&loaded.math, &loaded.images);
     let mut app = App::new(initial_session);
+    app.set_data_dir(&data_dir);
     if let Some(message) = config_warning {
         app.report_config_problem(message, false);
     }
@@ -382,6 +383,109 @@ fn read_clipboard_command(program: &str, args: &[&str]) -> Option<String> {
     }
     let text = String::from_utf8(output.stdout).ok()?;
     (!text.is_empty()).then_some(text)
+}
+
+/// Image bytes from the desktop clipboard. Text paste wins in
+/// `App::paste_clipboard`, so this only runs when the clipboard holds an image
+/// and no text (for example a copied screenshot). Type listings only select
+/// which data to request; the format is sniffed from the bytes afterwards, so
+/// a mislabelled clipboard entry cannot become a mislabelled attachment.
+fn read_clipboard_image() -> Option<Vec<u8>> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        if let Some(bytes) = wayland_clipboard_image() {
+            return Some(bytes);
+        }
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        if let Some(bytes) = x11_clipboard_image() {
+            return Some(bytes);
+        }
+    }
+    if cfg!(target_os = "macos") {
+        return clipboard_image_command("pngpaste", &["-"]);
+    }
+    if cfg!(target_os = "windows") {
+        let path = windows_clipboard_image()?;
+        let bytes = std::fs::read(&path).ok();
+        let _ = std::fs::remove_file(&path);
+        return bytes.filter(|bytes| !bytes.is_empty());
+    }
+    None
+}
+
+fn wayland_clipboard_image() -> Option<Vec<u8>> {
+    let types = read_clipboard_command("wl-paste", &["--list-types"])?;
+    let mime = clipboard_image_mime(&types)?;
+    clipboard_image_command("wl-paste", &["--type", mime])
+}
+
+fn x11_clipboard_image() -> Option<Vec<u8>> {
+    let targets =
+        read_clipboard_command("xclip", &["-selection", "clipboard", "-t", "TARGETS", "-o"])?;
+    let mime = clipboard_image_mime(&targets)?;
+    clipboard_image_command("xclip", &["-selection", "clipboard", "-t", mime, "-o"])
+}
+
+fn clipboard_image_command(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let output = ProcessCommand::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    (output.status.success() && !output.stdout.is_empty()).then_some(output.stdout)
+}
+
+/// Windows has no image helper on `PATH`; GDI+ saves every clipboard format
+/// as PNG, which the daemon and providers all accept.
+fn windows_clipboard_image() -> Option<PathBuf> {
+    let path = std::env::temp_dir().join(format!("eix-clipboard-{}.png", std::process::id()));
+    let target = path.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "Add-Type -AssemblyName System.Windows.Forms; \
+         Add-Type -AssemblyName System.Drawing; \
+         $img = [System.Windows.Forms.Clipboard]::GetImage(); \
+         if ($img -ne $null) {{ $img.Save('{target}', [System.Drawing.Imaging.ImageFormat]::Png) }}"
+    );
+    let status = ProcessCommand::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .ok()?;
+    (status.success() && path.is_file()).then_some(path)
+}
+
+/// Pick a type both the daemon and most providers accept, preferring PNG
+/// because the clipboard usually offers it losslessly.
+fn clipboard_image_mime(listed: &str) -> Option<&'static str> {
+    ["image/png", "image/jpeg", "image/webp", "image/gif"]
+        .into_iter()
+        .find(|mime| {
+            listed
+                .lines()
+                .any(|line| line.trim().eq_ignore_ascii_case(mime))
+        })
+}
+
+/// Image format from magic bytes. Only formats the daemon accepts are
+/// recognised, so a text placeholder or a mislabelled clipboard entry is
+/// rejected instead of attached as a broken image.
+pub(crate) fn image_extension(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Some("png");
+    }
+    if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some("jpg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Some("gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    None
 }
 
 fn pipe_to_clipboard(program: &str, args: &[&str], text: &str) -> bool {

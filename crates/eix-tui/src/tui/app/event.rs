@@ -40,14 +40,48 @@ impl App {
     /// Paste from the desktop clipboard through the same path as a terminal
     /// paste, so a copied image path attaches instead of becoming text.
     fn paste_clipboard(&mut self) {
-        let Some(text) = crate::tui::read_clipboard() else {
-            self.status = "clipboard is empty or unavailable".into();
+        if let Some(text) = crate::tui::read_clipboard() {
+            // `handle_paste` overwrites this for image attachments; for plain
+            // text it leaves the status alone.
+            self.status = format!("pasted {} chars", text.chars().count());
+            self.handle_paste(&text);
             return;
+        }
+        match crate::tui::read_clipboard_image() {
+            Some(bytes) => {
+                if let Err(err) = self.attach_clipboard_image(&bytes) {
+                    self.status = err;
+                }
+            }
+            None => self.status = "clipboard is empty or unavailable".into(),
+        }
+    }
+
+    /// Save clipboard bytes in the daemon's spill directory and attach them to
+    /// the next prompt. Attachments travel as paths, so the file has to live
+    /// where the daemon's path guard allows (the workspace or its spill root).
+    /// The extension follows the bytes, never the clipboard's own label.
+    pub(super) fn attach_clipboard_image(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let Some(extension) = crate::tui::image_extension(bytes) else {
+            return Err("clipboard does not hold a PNG, JPEG, GIF or WebP image".into());
         };
-        // `handle_paste` overwrites this for image attachments; for plain text
-        // it leaves the status alone.
-        self.status = format!("pasted {} chars", text.chars().count());
-        self.handle_paste(&text);
+        std::fs::create_dir_all(&self.pasted_dir)
+            .map_err(|err| format!("cannot create {}: {err}", self.pasted_dir.display()))?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_nanos())
+            .unwrap_or_default();
+        let path = self.pasted_dir.join(format!("paste-{stamp}.{extension}"));
+        std::fs::write(&path, bytes).map_err(|err| format!("cannot save pasted image: {err}"))?;
+        let path = path.to_string_lossy().into_owned();
+        if !self.pending_images.contains(&path) {
+            self.pending_images.push(path);
+        }
+        self.status = format!(
+            "pasted image · {} image(s) for the next prompt",
+            self.pending_images.len()
+        );
+        Ok(())
     }
 
     /// Mouse clicks focus a pane; dragging selects transcript text and copies
