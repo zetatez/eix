@@ -179,6 +179,10 @@ fn agents_load_with_roles_and_prompts() {
         "refactorer",
         "migration-writer",
         "perf-hunter",
+        "verifier",
+        "api-designer",
+        "architect",
+        "pattern-designer",
     ] {
         let agent = eix_core::find_agent(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));

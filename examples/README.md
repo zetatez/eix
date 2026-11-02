@@ -31,6 +31,10 @@ Append the two config fragments the script prints, then `eix doctor` and `/reloa
 | `refactorer.md` | subagent | Restructure behind a test net without changing behaviour |
 | `migration-writer.md` | subagent | Schema change that is safe to deploy on live data and to roll back |
 | `perf-hunter.md` | subagent | Measure, name the bottleneck, and prove the gain |
+| `verifier.md` | subagent | Re-run the checks behind a "done" claim and report what actually holds |
+| `api-designer.md` | both | Design an API or wire format, with its compatibility class and migration path |
+| `architect.md` | both | Decide module boundaries, dependency direction, and the ADRs behind them |
+| `pattern-designer.md` | subagent | Choose types, seams, and the error model for one piece of code |
 
 Select a `both` agent in the TUI with `/agents`. A `subagent` agent is reachable only through the
 model's `spawn_agent` tool. The name comes from the filename; `role`, `description`, and `model` are
