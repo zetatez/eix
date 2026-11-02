@@ -14,7 +14,7 @@
 # eixd; the placeholder fails to load when the variable is unset.
 [server]
 tcp = "0.0.0.0:7420"
-# http = "127.0.0.1:7421"
+http = "127.0.0.1:7421"
 token = "{env:EIX_REMOTE_TOKEN}"
 
 # --- Providers --------------------------------------------------------------
