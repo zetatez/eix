@@ -6,8 +6,12 @@ use super::*;
 /// directory tracks recent work instead of growing forever. Anything still
 /// attached to a prompt survives, however old it is: deleting a file a queued
 /// prompt names would turn a valid submit into `cannot read image`.
-fn prune_pasted_images(dir: &std::path::Path, keep: &std::path::Path, referenced: &[String]) {
-    const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+pub(super) fn prune_pasted_images(
+    dir: &std::path::Path,
+    keep: &std::path::Path,
+    referenced: &[String],
+) {
+    const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -113,6 +117,30 @@ impl App {
         }
         self.status =
             "clipboard is empty (images need wl-paste, xclip, pngpaste or PowerShell)".into();
+    }
+
+    /// Normal-mode `p`/`P` with an empty register: a clipboard image becomes an
+    /// attachment, text pastes like a yank. Returns whether the clipboard held
+    /// anything, so an empty one leaves the key to Vim.
+    pub(super) fn apply_clipboard_normal(
+        &mut self,
+        image: Option<Vec<u8>>,
+        text: Option<String>,
+        forward: bool,
+    ) -> bool {
+        if let Some(bytes) = image {
+            if let Err(err) = self.attach_clipboard_image(&bytes) {
+                self.status = err;
+            }
+            return true;
+        }
+        let Some(text) = text else {
+            return false;
+        };
+        let chars = text.chars().count();
+        self.input.paste_external(&text, forward);
+        self.status = format!("pasted {chars} chars");
+        true
     }
 
     /// Save clipboard bytes in the daemon's spill directory and attach them to
@@ -1897,19 +1925,16 @@ impl App {
             && !self.input.has_register_text()
         {
             // A clipboard image is an attachment, not text: `p` should not
-            // silently do nothing when the clipboard holds a screenshot.
-            if let Some(bytes) = crate::tui::read_clipboard_image() {
-                if let Err(err) = self.attach_clipboard_image(&bytes) {
-                    self.status = err;
-                }
-                self.reset_esc();
-                return;
-            }
-            if let Some(text) = crate::tui::read_clipboard() {
-                let chars = text.chars().count();
-                self.input
-                    .paste_external(&text, matches!(key.code, KeyCode::Char('p')));
-                self.status = format!("pasted {chars} chars");
+            // silently do nothing when the clipboard holds a screenshot. Only
+            // read text when there is no image, so a screenshot's `text/html`
+            // never lands in the prompt as markup.
+            let image = crate::tui::read_clipboard_image();
+            let text = if image.is_none() {
+                crate::tui::read_clipboard()
+            } else {
+                None
+            };
+            if self.apply_clipboard_normal(image, text, matches!(key.code, KeyCode::Char('p'))) {
                 self.reset_esc();
                 return;
             }

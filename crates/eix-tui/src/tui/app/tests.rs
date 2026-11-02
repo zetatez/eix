@@ -153,6 +153,97 @@ fn wrapping_respects_display_width() {
 }
 
 #[test]
+fn pruning_pasted_images_keeps_thirty_days_and_referenced_files() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-prune-pasted-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let stale = dir.join("paste-stale.png");
+    let fresh = dir.join("paste-fresh.png");
+    let referenced = dir.join("paste-referenced.png");
+    let current = dir.join("paste-current.png");
+    for path in [&stale, &fresh, &referenced, &current] {
+        std::fs::write(path, b"\x89PNG\r\n\x1a\n").unwrap();
+    }
+
+    let age = |days: u64| {
+        std::time::SystemTime::now() - std::time::Duration::from_secs(days * 24 * 60 * 60)
+    };
+    for (path, days) in [
+        (&stale, 31),
+        (&fresh, 29),
+        (&referenced, 31),
+        (&current, 31),
+    ] {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_times(std::fs::FileTimes::new().set_modified(age(days)))
+            .unwrap();
+    }
+
+    let kept = vec![referenced.to_string_lossy().into_owned()];
+    super::event::prune_pasted_images(&dir, &current, &kept);
+
+    // Past the 30 day window and unreferenced: gone.
+    assert!(!stale.exists());
+    // Twenty-nine days old proves the window is 30 days, not 7.
+    assert!(fresh.exists());
+    // A prompt that still names a file keeps it alive however old it is.
+    assert!(referenced.exists());
+    // The file just written is never a candidate.
+    assert!(current.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn normal_paste_takes_clipboard_images_then_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-normal-clipboard-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut app = App::new(None);
+    app.pasted_dir = dir.clone();
+
+    // An image wins over any text riding along: `p` attaches, not pastes HTML.
+    assert!(app.apply_clipboard_normal(
+        Some(b"\x89PNG\r\n\x1a\nbytes".to_vec()),
+        Some("copied html".into()),
+        true,
+    ));
+    assert_eq!(app.pending_images.len(), 1);
+    assert_eq!(app.input.text(), "");
+    assert!(app.status.contains("1 image(s)"), "{}", app.status);
+
+    // Text alone pastes like a yank in normal mode.
+    assert!(app.apply_clipboard_normal(None, Some("hello".into()), true));
+    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.status, "pasted 5 chars");
+
+    // Bytes that are not an image are refused, but they still consumed the key.
+    assert!(app.apply_clipboard_normal(Some(b"<html></html>".to_vec()), None, true));
+    assert_eq!(app.pending_images.len(), 1);
+    assert!(
+        app.status.contains("PNG, JPEG, GIF or WebP"),
+        "{}",
+        app.status
+    );
+
+    // An empty clipboard leaves `p` to Vim's own register handling.
+    assert!(!app.apply_clipboard_normal(None, None, true));
+    assert_eq!(app.input.text(), "hello");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn truncate_uses_cell_width() {
     assert_eq!(truncate("abcdef", 4), "abc…");
     assert_eq!(truncate("世界abc", 5), "世界…");
