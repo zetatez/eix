@@ -1423,7 +1423,7 @@ impl App {
             "pane-next" => self.cycle_pane(1),
             "layout-horizontal" => self.set_layout(PaneLayout::Horizontal),
             "layout-tabby" => self.set_layout(PaneLayout::Tabby),
-            "layout-fibonacci" => self.set_layout(PaneLayout::Fibonacci),
+            "layout-fibonacci" | "fibonacci" => self.set_layout(PaneLayout::Fibonacci),
             "layout-fibonacci-diagonal" => self.set_layout(PaneLayout::FibonacciDiagonal),
             "layout-grid" => self.set_layout(PaneLayout::Grid),
             "layout-stack-hori" => self.set_layout(PaneLayout::StackHori),
