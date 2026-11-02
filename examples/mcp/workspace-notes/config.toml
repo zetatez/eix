@@ -1,0 +1,14 @@
+# Append this block to ~/.config/eix/config.toml.
+#
+# `{env:HOME}` is expanded when the global config is read. The alternative,
+# an absolute path, is fine for a single machine.
+
+[mcp.servers.workspace-notes]
+command = "python3"
+args = ["{env:HOME}/.config/eix/mcp/workspace-notes/server.py"]
+timeout_secs = 15
+# Only these tools reach the model; everything else stays invisible.
+allowed_tools = ["search_notes", "add_note"]
+
+[mcp.servers.workspace-notes.env]
+NOTES_FILE = "{env:HOME}/.config/eix/mcp/workspace-notes/notes.json"

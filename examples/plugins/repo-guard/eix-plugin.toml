@@ -1,0 +1,17 @@
+schema = 2
+name = "repo-guard"
+version = "1.0.0"
+description = "Scan a tree for committed secrets and block patches that add credential files."
+api_version = 2
+capabilities = ["tools", "hooks", "commands"]
+
+[components.server]
+command = "python3"
+entry = "plugin.py"
+
+# Declarative command: expanded by the frontend, no server process needed.
+[[contributes.commands]]
+name = "guard-scan"
+description = "Scan the workspace for secrets without calling the model."
+args = "[path]"
+action = "scan"
