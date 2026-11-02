@@ -26,7 +26,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
-use eix_core::config::MathConfig;
+use eix_core::config::{ImagesConfig, MathConfig};
 use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use ratatui::layout::Size;
 use ratatui::style::Color;
@@ -120,6 +120,10 @@ struct Settings {
     max_source_bytes: usize,
     min_scale: f64,
     max_rows: u32,
+    /// `[images].thumbnail_width_ratio`; capped to `(0, 1]` so a bad layer
+    /// cannot hide thumbnails by accident. Math formulas are laid out from
+    /// their own cell budget, so this only caps raster images.
+    thumbnail_width_ratio: f64,
     preamble: String,
     /// Persist rendered PNGs across runs. `EIX_MATH_CACHE=0` disables both
     /// reading and writing the on-disk cache.
@@ -127,7 +131,7 @@ struct Settings {
 }
 
 impl Settings {
-    fn from_config(config: &MathConfig) -> Self {
+    fn from_config(config: &MathConfig, images: &ImagesConfig) -> Self {
         // `EIX_MATH_DPI` predates the config file and stays as an override for
         // scripts and quick experiments.
         let dpi = std::env::var("EIX_MATH_DPI")
@@ -147,6 +151,14 @@ impl Settings {
             max_source_bytes: config.max_source_bytes,
             min_scale: f64::from(config.min_scale),
             max_rows: config.max_rows,
+            thumbnail_width_ratio: {
+                let ratio = f64::from(images.thumbnail_width_ratio);
+                if ratio > 0.0 && ratio <= 1.0 {
+                    ratio
+                } else {
+                    THUMBNAIL_WIDTH_RATIO_FALLBACK
+                }
+            },
             preamble: config.preamble.clone(),
             cache,
         }
@@ -155,7 +167,7 @@ impl Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self::from_config(&MathConfig::default())
+        Self::from_config(&MathConfig::default(), &ImagesConfig::default())
     }
 }
 
@@ -423,10 +435,10 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
 });
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Probe the terminal and apply `[math]` settings. Returns whether real images
-/// are usable. Safe to call again to re-probe after switching terminal or
-/// changing configuration.
-pub fn init(config: &MathConfig) -> bool {
+/// Probe the terminal and apply `[math]` and `[images]` settings. Returns
+/// whether real images are usable. Safe to call again to re-probe after
+/// switching terminal or changing configuration.
+pub fn init(config: &MathConfig, images: &ImagesConfig) -> bool {
     let env_disabled = std::env::var("EIX_MATH_IMAGES").is_ok_and(|value| {
         matches!(
             value.to_ascii_lowercase().as_str(),
@@ -434,7 +446,7 @@ pub fn init(config: &MathConfig) -> bool {
         )
     });
     RAW_SOURCE.store(env_disabled || !config.images, Ordering::Relaxed);
-    let settings = Settings::from_config(config);
+    let settings = Settings::from_config(config, images);
     let dpi = settings.dpi;
 
     let (service, protocol, reason) = if env_disabled {
@@ -471,8 +483,8 @@ pub fn init(config: &MathConfig) -> bool {
 }
 
 /// Re-run terminal detection and apply fresh settings.
-pub fn reload(config: &MathConfig) -> bool {
-    init(config)
+pub fn reload(config: &MathConfig, images: &ImagesConfig) -> bool {
+    init(config, images)
 }
 
 pub fn enabled() -> bool {
@@ -849,6 +861,11 @@ fn current_shared() -> Option<Arc<Shared>> {
 }
 
 const THUMBNAIL_COLS: u16 = 40;
+/// Share of the pane width a raster thumbnail may occupy when
+/// `[images].thumbnail_width_ratio` is unusable. Text read around an image is
+/// easier to follow when the image is inset, and a screenshot blown up to every
+/// available column reads as a wall of pixels.
+const THUMBNAIL_WIDTH_RATIO_FALLBACK: f64 = 0.6;
 /// Raster thumbnails are capped by rows as well as columns. Screenshots are
 /// typically much wider than tall, so a small row cap silently wins over the
 /// width fit and shrinks the image to a blurry stamp; keep this generous
@@ -878,6 +895,19 @@ fn thumbnail_box(max_cols: u16, max_rows: u16, cell: (u16, u16)) -> (u32, u32) {
     )
 }
 
+/// Cap the columns an image may take to `ratio` of what the caller offered, so
+/// a wide pane does not turn every screen into a wall of pixels.
+fn width_budget(avail: u16, ratio: f64) -> u16 {
+    let avail = avail.max(1);
+    let ratio = if ratio > 0.0 && ratio <= 1.0 {
+        ratio
+    } else {
+        THUMBNAIL_WIDTH_RATIO_FALLBACK
+    };
+    let cols = (f64::from(avail) * ratio).round() as u16;
+    cols.clamp(1, avail)
+}
+
 /// Shrink a decode that is bigger than the box it will be drawn in.
 ///
 /// The protocol encoder would scale it down anyway, but it would first spend
@@ -894,7 +924,23 @@ fn shrink_to_box(
     if decoded.width() <= target_w && decoded.height() <= target_h {
         return decoded;
     }
-    DynamicImage::ImageRgba8(imageops::thumbnail(&decoded, target_w, target_h))
+    let (w, h) = fit_within(decoded.width(), decoded.height(), target_w, target_h);
+    DynamicImage::ImageRgba8(imageops::thumbnail(&decoded, w, h))
+}
+
+/// Largest `width`x`height` that fits inside the box with the same aspect
+/// ratio. Resizing straight to the box would stretch an image that is not
+/// shaped like the pane.
+fn fit_within(width: u32, height: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    let width = width.max(1);
+    let height = height.max(1);
+    let scale = (f64::from(box_w.max(1)) / f64::from(width))
+        .min(f64::from(box_h.max(1)) / f64::from(height))
+        .min(1.0);
+    (
+        ((f64::from(width) * scale).round() as u32).clamp(1, box_w.max(1)),
+        ((f64::from(height) * scale).round() as u32).clamp(1, box_h.max(1)),
+    )
 }
 /// Rows the focused pane can currently show. The viewport sets this on every
 /// frame so a tall image is scaled to the space it actually has instead of to
@@ -1060,11 +1106,14 @@ pub fn render_file(
     max_cols: Option<u16>,
     max_rows: Option<u16>,
 ) -> Option<MathImage> {
-    let max_cols = max_cols.unwrap_or(THUMBNAIL_COLS).max(1);
-    let max_rows = row_budget(max_rows);
     let resolved = resolve_image_path(path, base)?;
     let slot = SERVICE.get()?.lock().ok()?;
     let service = slot.as_ref()?;
+    let max_cols = width_budget(
+        max_cols.unwrap_or(THUMBNAIL_COLS).max(1),
+        service.settings.thumbnail_width_ratio,
+    );
+    let max_rows = row_budget(max_rows);
     let metadata = fs::metadata(&resolved).ok()?;
     // Do not decode an enormous file into memory just to preview it.
     if metadata.len() > MAX_THUMBNAIL_BYTES {
@@ -1534,7 +1583,10 @@ impl Service {
         max_cols: Option<u16>,
         max_rows: Option<u16>,
     ) -> Option<MathImage> {
-        let max_cols = max_cols.unwrap_or(THUMBNAIL_COLS).max(1);
+        let max_cols = width_budget(
+            max_cols.unwrap_or(THUMBNAIL_COLS).max(1),
+            self.settings.thumbnail_width_ratio,
+        );
         let max_rows = row_budget(max_rows);
         if bytes.is_empty() || bytes.len() as u64 > MAX_REMOTE_BYTES {
             return None;
@@ -2322,6 +2374,52 @@ mod tests {
         let small = DynamicImage::ImageRgba8(RgbaImage::new(100, 50));
         let kept = shrink_to_box(small, (9, 18), 40, 10);
         assert_eq!((kept.width(), kept.height()), (100, 50));
+    }
+
+    /// The pre-encode shrink keeps the source aspect ratio instead of
+    /// stretching the image to the box, which is not shaped like the pane.
+    #[test]
+    fn shrinking_a_decode_keeps_its_aspect_ratio() {
+        let shot = DynamicImage::ImageRgba8(RgbaImage::new(4000, 1000));
+        let shrunk = shrink_to_box(shot, (9, 18), 40, 10);
+        assert_eq!((shrunk.width(), shrunk.height()), (360, 90));
+
+        let tall = DynamicImage::ImageRgba8(RgbaImage::new(1000, 4000));
+        let shrunk = shrink_to_box(tall, (9, 18), 40, 10);
+        assert_eq!((shrunk.width(), shrunk.height()), (45, 180));
+    }
+
+    /// A wide pane must not blow the image up to its full width, and the cap
+    /// never widens a narrow pane. The share comes from
+    /// `[images].thumbnail_width_ratio`; an unusable value falls back to 60%.
+    #[test]
+    fn thumbnails_take_a_share_of_the_pane_width() {
+        assert_eq!(width_budget(200, 0.6), 120);
+        assert_eq!(width_budget(110, 0.6), 66);
+        assert_eq!(width_budget(110, 1.0), 110);
+        assert_eq!(width_budget(110, 0.25), 28);
+        assert_eq!(width_budget(1, 0.6), 1);
+        assert_eq!(width_budget(0, 0.6), 1);
+        // Out-of-range values keep the default instead of hiding images.
+        assert_eq!(width_budget(200, 0.0), 120);
+        assert_eq!(width_budget(200, 1.5), 120);
+    }
+
+    /// The ratio reaches `Settings` from `[images]`, and a bad layer value is
+    /// clamped there as well.
+    #[test]
+    fn settings_carry_the_configured_thumbnail_width_ratio() {
+        let mut images = ImagesConfig::default();
+        images.thumbnail_width_ratio = 0.35;
+        assert_eq!(
+            Settings::from_config(&MathConfig::default(), &images).thumbnail_width_ratio,
+            f64::from(0.35_f32)
+        );
+        images.thumbnail_width_ratio = 0.0;
+        assert_eq!(
+            Settings::from_config(&MathConfig::default(), &images).thumbnail_width_ratio,
+            THUMBNAIL_WIDTH_RATIO_FALLBACK
+        );
     }
 
     #[test]

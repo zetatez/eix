@@ -2120,6 +2120,9 @@ pub struct ImagesConfig {
     /// Optional cap for the blob directory. When exceeded, the oldest
     /// unreferenced blobs are removed first. 0 means no cap.
     pub max_store_bytes: u64,
+    /// Share of the pane width an image thumbnail may take, in `(0, 1]`.
+    /// Thumbnails keep their aspect ratio; this only caps their width.
+    pub thumbnail_width_ratio: f32,
 }
 
 impl Default for ImagesConfig {
@@ -2129,6 +2132,7 @@ impl Default for ImagesConfig {
             max_image_bytes: 8 * 1024 * 1024,
             retention_days: 30,
             max_store_bytes: 2 * 1024 * 1024 * 1024,
+            thumbnail_width_ratio: 0.6,
         }
     }
 }
@@ -3515,6 +3519,11 @@ impl Config {
         if self.images.max_image_bytes == 0 {
             return Err(ConfigError::Invalid(
                 "images.max_image_bytes must be > 0".into(),
+            ));
+        }
+        if !(self.images.thumbnail_width_ratio > 0.0 && self.images.thumbnail_width_ratio <= 1.0) {
+            return Err(ConfigError::Invalid(
+                "images.thumbnail_width_ratio must be greater than 0 and at most 1".into(),
             ));
         }
         if !(50..=1200).contains(&self.math.dpi) {
@@ -6734,6 +6743,21 @@ extensions = ["zig"]
 
         config.math.min_scale = 1.5;
         assert!(config.validate().is_err());
+        config.math.min_scale = 0.5;
+    }
+
+    #[test]
+    fn images_config_validates_the_thumbnail_width_ratio() {
+        let mut config = Config::default();
+        config.validate().expect("defaults are valid");
+        assert_eq!(config.images.thumbnail_width_ratio, 0.6);
+
+        config.images.thumbnail_width_ratio = 0.0;
+        assert!(config.validate().is_err());
+        config.images.thumbnail_width_ratio = 1.5;
+        assert!(config.validate().is_err());
+        config.images.thumbnail_width_ratio = 1.0;
+        config.validate().expect("1.0 is the full pane width");
     }
 
     #[test]

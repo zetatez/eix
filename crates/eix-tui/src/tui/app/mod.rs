@@ -2515,6 +2515,9 @@ pub struct App {
     pub(crate) theme_config: eix_core::ThemeConfig,
     /// `[math]` as loaded from config, used by `/math reload`.
     pub(crate) math_config: eix_core::MathConfig,
+    /// `[images]` as loaded from config, used by `/math reload` to reapply the
+    /// thumbnail width share.
+    pub(crate) images_config: eix_core::ImagesConfig,
     /// Explicit `--config` path, re-read by `/math reload` so edits apply
     /// without restarting the TUI.
     pub(crate) config_path: Option<std::path::PathBuf>,

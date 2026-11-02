@@ -92,7 +92,7 @@ pub async fn run(
     // Probe for Kitty/Sixel/iTerm2 before the event stream starts reading
     // stdin. Without a graphics protocol display math stays on the
     // character grid.
-    math_image::init(&loaded.math);
+    math_image::init(&loaded.math, &loaded.images);
     let mut app = App::new(initial_session);
     if let Some(message) = config_warning {
         app.report_config_problem(message, false);
@@ -102,6 +102,7 @@ pub async fn run(
     }
     app.bell = bell;
     app.math_config = loaded.math.clone();
+    app.images_config = loaded.images.clone();
     app.config_path = config.clone();
     app.set_compat(loaded.compations.clone());
     app.theme = Theme::from_config(&loaded.theme);

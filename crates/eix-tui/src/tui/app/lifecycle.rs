@@ -99,6 +99,7 @@ impl App {
             theme: Theme::default(),
             theme_config: eix_core::ThemeConfig::default(),
             math_config: eix_core::MathConfig::default(),
+            images_config: eix_core::ImagesConfig::default(),
             config_path: None,
             theme_picker_backup: None,
             theme_preview: None,

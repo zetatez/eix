@@ -407,6 +407,7 @@ listeners on loopback and reach them through an SSH tunnel.
 | `max_image_bytes` | Size cap per image |
 | `retention_days` | Delete unreferenced blobs after this many days; `0` disables |
 | `max_store_bytes` | Cap for the blob directory; `0` means no cap |
+| `thumbnail_width_ratio` | Share of the pane width a thumbnail may take, `0 < r <= 1` (default `0.6`); thumbnails keep their aspect ratio |
 
 Referenced blobs are never removed by retention.
 
