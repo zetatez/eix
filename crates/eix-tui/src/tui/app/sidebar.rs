@@ -786,6 +786,9 @@ pub(super) struct Sidebar {
     /// Writes waiting behind the running one: a mixed discard needs both a
     /// `checkout` for tracked files and a `clean` for untracked ones.
     queued_ops: Vec<Vec<String>>,
+    /// True when the window was opened while the prompt sat in normal mode, so
+    /// closing it hands the prompt back in normal mode instead of insert.
+    return_normal: bool,
     selected: usize,
     scroll: usize,
     /// cwd the changes belong to, kept to reset the selection when the pane
@@ -888,6 +891,7 @@ impl Default for Sidebar {
             range_anchor: None,
             rename_base: None,
             queued_ops: Vec::new(),
+            return_normal: false,
             selected: 0,
             scroll: 0,
             cwd: None,
@@ -1103,7 +1107,7 @@ impl App {
             // opens the window again.
             self.sidebar.fullscreen = false;
             self.set_sidebar_enabled(false);
-            self.focus_input();
+            self.return_from_sidebar();
             self.status = "git window closed".into();
             return;
         }
@@ -1111,18 +1115,32 @@ impl App {
         // `Space e` is a git window, not a strip: the three bands take the
         // whole frame and the prompt box stays out of the way.
         self.sidebar.fullscreen = true;
+        // Opening from normal mode must close back into normal mode, or the
+        // next keystroke would land in the draft as text.
+        self.sidebar.return_normal = self.input.mode() == Mode::Normal;
         self.focus_sidebar();
         self.status = "git changes · j/k move · Space e closes · Tab folds · h/l bands".into();
     }
 
-    /// Leave the full-frame git window (Esc/i/q). A docked panel keeps its
-    /// columns; only the window gives the whole frame back.
+    /// Leave the full-frame git window (Esc/i/q, `Space e`). A docked panel
+    /// keeps its columns; only the window gives the whole frame back.
     fn close_git_window(&mut self) {
         if self.sidebar.fullscreen {
             self.sidebar.fullscreen = false;
             self.set_sidebar_enabled(false);
         }
+        self.return_from_sidebar();
+    }
+
+    /// Hand the keyboard back to the prompt, restoring the mode it was in when
+    /// the window opened so a leader chord from normal mode does not drop the
+    /// user into insert mode.
+    fn return_from_sidebar(&mut self) {
+        let back_to_normal = std::mem::take(&mut self.sidebar.return_normal);
         self.focus_input();
+        if back_to_normal {
+            self.input.enter_normal();
+        }
     }
 
     /// The sidebar only takes columns it can spare: the panes keep a readable
@@ -4594,6 +4612,35 @@ mod tests {
         app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
         assert!(!app.sidebar.enabled, "Space e closes the panel");
         assert!(!app.pending_leader);
+    }
+
+    #[test]
+    fn a_window_opened_from_normal_mode_closes_back_into_normal_mode() {
+        let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
+        let tx = tx();
+        app.input.enter_normal();
+
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(app.sidebar.enabled && app.sidebar.fullscreen);
+        assert!(matches!(app.focus, Focus::Sidebar));
+
+        // The same chord closes the window; normal mode has to survive it, or
+        // the next `j`/`dd` would be typed into the draft.
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.sidebar.enabled, "the window closed");
+        assert!(
+            matches!(app.focus, Focus::Input),
+            "the prompt takes the keys"
+        );
+        assert_eq!(app.input.mode(), Mode::Normal, "back in normal mode");
+
+        // Opening from insert mode still lands in insert on the way back.
+        app.input.enter_insert();
+        app.toggle_sidebar();
+        app.toggle_sidebar();
+        assert_eq!(app.input.mode(), Mode::Insert);
     }
 
     #[test]
