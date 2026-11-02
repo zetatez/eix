@@ -69,3 +69,11 @@ tokio = { version = "1", features = [
     "fs",
     "signal",
 ] }
+
+# `make install` builds with this profile: the same optimizations as the
+# release profile, plus incremental compilation so repeated installs only
+# rebuild the crates that changed. Packaging keeps using `--release` so its
+# artifacts stay pristine and reproducible.
+[profile.local]
+inherits = "release"
+incremental = true

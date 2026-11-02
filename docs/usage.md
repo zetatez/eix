@@ -30,6 +30,8 @@ cargo build --release
 ./target/release/eix doctor
 ```
 
+Or run `make install` to build incrementally and install `eix`/`eixd` to `~/.local/bin`.
+
 The build produces three binaries:
 
 | Binary | Purpose |

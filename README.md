@@ -405,6 +405,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
+For local use, `make install` builds an incremental `local` profile and installs
+`eix` and `eixd` to `~/.local/bin` (`PREFIX=/path make install` to change it).
+Repeated installs only rebuild changed crates, and on Linux the link step uses
+`lld` when it is installed (`NO_LLD=1` opts out). Packaging keeps the plain
+non-incremental release profile.
+
 Building requires Rust stable 1.89+, `cargo`, `make`, and a C toolchain; run
 `make deps` to check them and print the install command for the detected
 distribution. `make package` picks the native format from `/etc/os-release`

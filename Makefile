@@ -7,7 +7,7 @@
 #   make compat           smoke-test the release binaries on supported distros
 #   make test             all workspace tests
 #   make run ARGS=doctor  run eix with arguments
-#   make install          install to ~/.local/bin (PREFIX overridable)
+#   make install          incremental build, then install to ~/.local/bin
 #   make clean            remove build and packaging artifacts
 #
 # Packaging is distribution-aware: `ID`/`ID_LIKE` from /etc/os-release picks
@@ -17,6 +17,12 @@
 CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
+
+# Local installs use an incremental release profile so repeated `make install`
+# runs only rebuild changed crates. Packaging keeps the plain release profile,
+# so its artifacts are unaffected by the incremental caches.
+INSTALL_PROFILE ?= local
+INSTALL_TARGET_DIR = $(CARGO_TARGET_DIR)/$(INSTALL_PROFILE)
 
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
@@ -29,6 +35,20 @@ MAKEPKG_BUILDDIR = $(abspath $(DIST_DIR))/makepkg
 VERSION ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 UNAME_S := $(shell uname -s 2>/dev/null || echo unknown)
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
+
+# Relinking the two large binaries dominates an incremental install build, and
+# lld is several times faster than the default GNU linker. Use it for the local
+# profile when present; `make install NO_LLD=1` opts out.
+ifeq ($(INSTALL_PROFILE),local)
+  ifeq ($(UNAME_S),Linux)
+    ifneq ($(strip $(NO_LLD)),)
+      INSTALL_RUSTFLAGS :=
+    else ifneq ($(shell command -v ld.lld 2>/dev/null),)
+      INSTALL_RUSTFLAGS := $(strip $(RUSTFLAGS) -C link-arg=-fuse-ld=lld)
+    endif
+  endif
+endif
+INSTALL_BUILD_ENV = $(if $(strip $(INSTALL_RUSTFLAGS)),RUSTFLAGS='$(strip $(INSTALL_RUSTFLAGS))',)
 
 # Artifact names use host labels (x86_64/arm64/armv7); Debian, RPM, and the
 # Homebrew formula keep their own spellings. Unknown keys map to themselves,
@@ -107,7 +127,7 @@ unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-release build-glibc test run deps install release package \
+.PHONY: help build build-install build-release build-glibc test run deps install release package \
 	package-arch package-deb package-rpm package-darwin package-tar \
 	compat compat-glibc dist dist-linux dist-glibc clean
 
@@ -126,6 +146,10 @@ build: ## Build debug binaries (eix + eixd)
 
 build-release: ## Build release binaries (workspace)
 	$(CARGO) build --workspace --release --locked
+
+build-install: ## Build the incremental install binaries (eix + eixd)
+	$(INSTALL_BUILD_ENV) $(CARGO) build --profile $(INSTALL_PROFILE) --locked \
+		-p eix-tui -p eixd
 
 test: ## Run all workspace tests
 	$(CARGO) test --workspace
@@ -153,10 +177,10 @@ deps: ## Check build tools and print this distribution's install command
 
 release: package ## Build release and package for this OS/arch
 
-install: build-release ## Build release and install eix/eixd to PREFIX/bin
+install: build-install ## Install eix/eixd to PREFIX/bin (fast incremental build)
 	@mkdir -p '$(BINDIR)'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(BINDIR)/eix'
-	install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(BINDIR)/eixd'
+	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(BINDIR)/eix'
+	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(BINDIR)/eixd'
 	@printf 'installed eix and eixd to %s\n' '$(BINDIR)'
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
