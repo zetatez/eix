@@ -110,6 +110,7 @@ impl App {
         let panel = composer_background(self.theme);
         let text = composer_text(self.theme);
         let muted = composer_muted(self.theme);
+        let warn = composer_warn(self.theme);
         let border_color = composer_input_border(self.theme, focused);
 
         // Deny reasons render in their own dialog that takes over this slot;
@@ -126,13 +127,17 @@ impl App {
         // cell on the right mirrors it.
         let inner_width = area.width.saturating_sub(4).max(1) as usize;
         let inner_height = area.height.saturating_sub(2).max(1) as usize;
-        self.input.fit(&mut layout, inner_height);
         // The hypothesis needs one row of its own, so the draft gives one up
         // while it is showing instead of scrolling the preview out of sight.
         let preview = self.voice_preview.clone();
-        let draft_rows = inner_height
-            .saturating_sub(usize::from(preview.is_some()))
-            .max(1);
+        let preview_rows = usize::from(preview.is_some());
+        // Attachments keep a strip of their own under the draft: a placeholder
+        // line always, plus rows for a thumbnail when the terminal can paint
+        // one. The caller sized the box with the same numbers.
+        let strip = attachment_rows(&self.pending_images).min(inner_height.saturating_sub(1));
+        let text_rows = inner_height.saturating_sub(strip).max(1);
+        let draft_rows = text_rows.saturating_sub(preview_rows).max(1);
+        self.input.fit(&mut layout, draft_rows);
         let mut lines: Vec<Line> = layout
             .segments
             .iter()
@@ -149,10 +154,76 @@ impl App {
                 Span::styled(preview[*stable..].to_string(), Style::default().fg(muted)),
             ]));
         }
-        let paragraph = Paragraph::new(lines)
-            .block(block)
-            .style(Style::default().fg(text).bg(panel));
-        frame.render_widget(paragraph, area);
+        frame.render_widget(block, area);
+        let inner = Rect {
+            x: area.x.saturating_add(2),
+            y: area.y.saturating_add(1),
+            width: area.width.saturating_sub(4),
+            height: area.height.saturating_sub(2),
+        };
+        // The preview is appended to the draft lines, so the paragraph must
+        // keep a row for it instead of clipping it inside the draft area.
+        let draft_area = Rect {
+            height: (draft_rows + preview_rows)
+                .min(text_rows)
+                .min(inner.height as usize) as u16,
+            ..inner
+        };
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(text).bg(panel)),
+            draft_area,
+        );
+        if strip > 0 {
+            let strip_area = Rect {
+                y: inner.y.saturating_add(draft_area.height),
+                height: (strip as u16).min(inner.height.saturating_sub(draft_area.height)),
+                ..inner
+            };
+            let label = attachment_label(&self.pending_images, strip_area.width as usize);
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    label,
+                    Style::default().fg(warn).bg(panel),
+                ))),
+                Rect {
+                    height: 1,
+                    ..strip_area
+                },
+            );
+            // The placeholder above already names the file, so a terminal
+            // without a graphics protocol loses nothing.
+            if strip_area.height > 1 && crate::tui::math_image::enabled() {
+                if let Some(path) = self.pending_images.first() {
+                    let slot = Rect {
+                        y: strip_area.y.saturating_add(1),
+                        height: strip_area.height.saturating_sub(1),
+                        ..strip_area
+                    };
+                    if let Some(image) = crate::tui::math_image::render_file(
+                        std::path::Path::new(path),
+                        None,
+                        Some(slot.width),
+                        Some(slot.height),
+                    ) {
+                        let rect = Rect {
+                            width: image.cols.min(slot.width),
+                            height: image.rows.min(slot.height),
+                            ..slot
+                        };
+                        if !rect.is_empty() {
+                            frame.render_widget(
+                                ratatui_image::Image::new(&image.protocol).allow_clipping(true),
+                                rect,
+                            );
+                            // The protocol paints escape sequences over the
+                            // cells; keep them in the diff so a redraw does not
+                            // leave a blank hole where the thumbnail was.
+                            repaint_overlay(frame, rect);
+                        }
+                    }
+                }
+            }
+        }
 
         // The error dialog covers the prompt; don't leave a blinking input
         // cursor on top of it. The reason dialog owns the cursor while open.
@@ -166,7 +237,7 @@ impl App {
             let row = layout
                 .cursor_line
                 .saturating_sub(layout.offset)
-                .min(inner_height.saturating_sub(1));
+                .min(draft_rows.saturating_sub(1));
             let y = area.y + 1 + row as u16;
             frame.set_cursor_position((x, y));
         }

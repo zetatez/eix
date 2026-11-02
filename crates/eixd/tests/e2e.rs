@@ -10778,6 +10778,111 @@ async fn subagent_question_provider(listener: TcpListener) {
     }
 }
 
+#[tokio::test]
+async fn a_running_background_process_does_not_hold_the_write_lock() -> anyhow::Result<()> {
+    let dir = temp_dir("lock-background");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(background_process_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "lock", "cwd": dir, "mode": "full"}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "start a server"}),
+        )
+        .await?;
+    assert_eq!(wait_turn(&mut client).await?, "started");
+    let list: eix_core::ProcessList = client
+        .request("process.list", json!({"session_id": session_id}))
+        .await?;
+    assert_eq!(list.processes.len(), 1);
+    assert_eq!(list.processes[0].status, eix_core::ProcessStatus::Running);
+    let process_id = list.processes[0].id.clone();
+
+    // The command yielded because it was still running. That ended the tool
+    // call, so the next edit in this workspace must not queue behind the
+    // process until a cancelled turn reports "waiting for write locks".
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "patch it"}),
+        )
+        .await?;
+    let answer = tokio::time::timeout(Duration::from_secs(20), wait_turn(&mut client))
+        .await
+        .expect("a background process must not keep the write lock")?;
+    assert_eq!(answer, "patched");
+    assert!(dir.join("after.txt").exists());
+
+    let _: eix_core::ProcessKillResult = client
+        .request("process.kill", json!({"process_id": process_id}))
+        .await?;
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// One turn starts a long-running command and yields it; the next patches.
+async fn background_process_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let wants_patch = value["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["role"] == "user"
+                        && message["content"]
+                            .as_str()
+                            .is_some_and(|text| text.contains("patch it"))
+                })
+            });
+            let events = if wants_patch {
+                if used_tool(&value, "apply_patch") {
+                    final_text("patched")
+                } else {
+                    let patch = "*** Begin Patch\n*** Add File: after.txt\n+after\n*** End Patch\n";
+                    tool_call_event(json!({"patchText": patch}), "apply_patch", "call_patch")
+                }
+            } else if has_tool_result(&value) {
+                final_text("started")
+            } else {
+                tool_call_event(
+                    json!({"cmd": "sleep 30", "yield_time_ms": 250}),
+                    "exec_command",
+                    "call_start",
+                )
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
 /// Parent spawns two children; each child applies a patch to its own file.
 async fn subagent_patch_provider(listener: TcpListener) {
     loop {

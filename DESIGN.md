@@ -1505,6 +1505,8 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 会并发执行（上限 16）。`apply_patch`、非只读命令、审批和交互调用是分段屏障，写后读取在
 写入完成后执行；结果按调用顺序回填。子 agent 可以写：同一 workspace 内用 daemon 的写锁
 串行化（覆盖快照、写入和 formatter），acquire / release 通过 `agent.lock` 通知父 session；
+锁的粒度是一次工具调用，不是它启动的进程：命令超时让出（dev server、watcher）时立即释放，
+不会把整个 workspace 锁到该进程退出；
 需要人工决定的调用转发到父 session 的审批卡，多个子 agent 的请求排队逐个显示，摘要以
 `sub-agent <name>:` 开头；`request_user_input` 不对子 agent 开放。
 

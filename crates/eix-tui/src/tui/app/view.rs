@@ -34,12 +34,18 @@ impl App {
         // The deny-reason dialog reuses the prompt slot; it needs exactly one
         // input row plus its borders, so the draft's row count must not shrink
         // it off screen.
+        // Attachments take a strip under the draft, out of the same height cap.
+        let strip = if self.reason_prompt.is_some() {
+            0
+        } else {
+            attachment_rows(&self.pending_images)
+        };
         let input_height = if fullscreen_git {
             0
         } else if self.reason_prompt.is_some() {
             3
         } else {
-            prompt_input_height_for_rows(area.height, input_layout.segments.len())
+            prompt_input_height_for_rows(area.height, input_layout.segments.len(), strip)
         };
         let chunks = Layout::vertical([
             Constraint::Min(3),

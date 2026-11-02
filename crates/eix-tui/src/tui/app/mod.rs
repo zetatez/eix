@@ -4,7 +4,7 @@
 //! there is no embedded editor process.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -443,6 +443,56 @@ fn merge_commands(
     commands
 }
 
+/// Rows the attachment strip under the draft needs: none without images, one
+/// placeholder line, or a label plus four rows for a thumbnail when the
+/// terminal can paint one. Taken out of the prompt's twelve-row cap, never on
+/// top of it.
+pub(super) fn attachment_rows(images: &[String]) -> usize {
+    if images.is_empty() {
+        0
+    } else if crate::tui::math_image::enabled() {
+        5
+    } else {
+        1
+    }
+}
+
+/// One-line placeholder for the attachment strip, e.g.
+/// `[image] paste-1790.png · 73.4 KiB`. Sized to the strip so a long path
+/// cannot spill into the border.
+pub(super) fn attachment_label(images: &[String], width: usize) -> String {
+    let Some(first) = images.first() else {
+        return String::new();
+    };
+    let name = Path::new(first)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| first.clone());
+    let tag = if images.len() > 1 {
+        format!("[image 1/{}]", images.len())
+    } else {
+        "[image]".to_string()
+    };
+    let mut label = format!("{tag} {name}");
+    if let Ok(metadata) = std::fs::metadata(first) {
+        label.push_str(" · ");
+        label.push_str(&human_bytes(metadata.len()));
+    }
+    truncate(&label, width)
+}
+
+fn human_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    let value = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if value < KIB * KIB {
+        format!("{:.1} KiB", value / KIB)
+    } else {
+        format!("{:.1} MiB", value / (KIB * KIB))
+    }
+}
+
 /// Prompt height: at least [`super::editor::PROMPT_ROWS`] content rows plus the
 /// two borders. Long drafts grow the box up to twelve total rows before the
 /// editor starts scrolling, and short terminals always keep transcript rows.
@@ -450,14 +500,17 @@ fn merge_commands(
 fn prompt_input_height(area_height: u16, area_width: u16, input: &Editor) -> u16 {
     let inner_width = area_width.saturating_sub(4).max(1) as usize;
     let rows = input.wrap(inner_width).segments.len();
-    prompt_input_height_for_rows(area_height, rows)
+    prompt_input_height_for_rows(area_height, rows, 0)
 }
 
-fn prompt_input_height_for_rows(area_height: u16, rows: usize) -> u16 {
-    // Ten editor rows + two borders = twelve rows total.
+fn prompt_input_height_for_rows(area_height: u16, rows: usize, strip: usize) -> u16 {
+    // Ten editor rows + two borders = twelve rows total. Attachments come out
+    // of that budget instead of growing the box past the cap.
     const PROMPT_MAX_ROWS: usize = 10;
-    let visible = rows.clamp(super::editor::PROMPT_ROWS as usize, PROMPT_MAX_ROWS) as u16;
-    (visible + 2).min(area_height.saturating_sub(5).max(4))
+    let min_rows = super::editor::PROMPT_ROWS as usize;
+    let cap = PROMPT_MAX_ROWS.saturating_sub(strip).max(min_rows);
+    let visible = rows.clamp(min_rows, cap) as u16;
+    (visible + 2 + strip as u16).min(area_height.saturating_sub(5).max(4))
 }
 
 // Keep the prompt readable without a separate panel: its chrome paints over

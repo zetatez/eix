@@ -9554,45 +9554,17 @@ impl Daemon {
         }
         // The workspace is consistent again (formatter included). Release
         // before LSP round-trips so another child can start writing.
+        //
+        // A command that is still running releases it here too. Such a process
+        // was yielded as background work (`exec_command` reports it and
+        // returns), so keeping the guard until it exits pinned the whole
+        // workspace for the lifetime of a dev server or watcher: every later
+        // edit queued behind it and only ended when the turn was cancelled,
+        // which surfaced as `cancelled while waiting for write locks`. The
+        // lock serializes tool operations, and this operation ended.
         if let Some(permit) = write_permit {
-            let running = if tool == "exec_command" {
-                self.processes
-                    .list(Some(session_id))
-                    .into_iter()
-                    .filter(|process| process.status.is_running())
-                    .map(|process| process.id)
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
-            if running.is_empty() {
-                drop(permit);
-                self.report_agent_lock(&session, tool, false);
-            } else {
-                let processes = Arc::clone(&self.processes);
-                let bus = self.bus.clone();
-                let session = session.clone();
-                let tool = tool.to_string();
-                tokio::spawn(async move {
-                    while processes
-                        .list(Some(&session.id))
-                        .iter()
-                        .any(|process| running.contains(&process.id) && process.status.is_running())
-                    {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
-                    drop(permit);
-                    if let Some(parent) = session.parent_id {
-                        let _ = bus.send(Notification {
-                            method: "agent.lock".to_string(),
-                            params: json!({
-                                "session_id": parent, "agent_id": session.id, "name": session.name,
-                                "tool": tool, "acquired": false,
-                            }),
-                        });
-                    }
-                });
-            }
+            drop(permit);
+            self.report_agent_lock(&session, tool, false);
         }
         if let Some(warning) = snapshot_warning {
             output.push_str(&format!("\n[snapshot failed: {warning}]"));

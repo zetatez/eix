@@ -6438,6 +6438,83 @@ fn prompt_height_grows_for_long_drafts() {
 }
 
 #[test]
+fn attachments_take_rows_from_the_prompt_instead_of_growing_it() {
+    assert_eq!(attachment_rows(&[]), 0);
+    assert!(attachment_rows(&["/tmp/paste-1.png".to_string()]) >= 1);
+
+    // A full draft plus a strip still stops at the same twelve-row cap, so the
+    // attachment never eats the transcript.
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 0), 12);
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 1), 12);
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 3), 12);
+    // The draft keeps its three rows even when the strip is tall.
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 7), 12);
+}
+
+#[test]
+fn attachment_label_names_the_file_and_stays_inside_the_strip() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-strip-label-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("paste-1790.png");
+    std::fs::write(&file, vec![0u8; 2_048]).unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    assert_eq!(attachment_label(&[], 40), "");
+    let label = attachment_label(std::slice::from_ref(&path), 40);
+    assert!(label.contains("[image]"), "{label}");
+    assert!(label.contains("paste-1790.png"), "{label}");
+    assert!(label.contains("2.0 KiB"), "{label}");
+    // Several images are numbered so the strip says which one it previews.
+    let many = attachment_label(&[path.clone(), path.clone()], 40);
+    assert!(many.contains("[image 1/2]"), "{many}");
+    // A long name is cut instead of running into the border.
+    let narrow = attachment_label(std::slice::from_ref(&path), 12);
+    assert!(narrow.chars().count() <= 12, "{narrow}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pasted_images_show_inside_the_prompt() {
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+    let dir = std::env::temp_dir().join(format!(
+        "eix-strip-draw-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("paste-4242.png");
+    std::fs::write(&file, vec![0u8; 512]).unwrap();
+
+    // Without attachments the prompt is just the draft.
+    let plain = render_text(&mut app, 80, 24);
+    assert!(!plain.contains("paste-4242.png"), "{plain}");
+
+    app.pending_images = vec![file.to_string_lossy().into_owned()];
+    let rendered = render_text(&mut app, 80, 24);
+    assert!(rendered.contains("[image]"), "{rendered}");
+    assert!(rendered.contains("paste-4242.png"), "{rendered}");
+    assert!(rendered.contains("512 B"), "{rendered}");
+
+    // Submitting clears the message, and the placeholder goes with it.
+    app.pending_images.clear();
+    let cleared = render_text(&mut app, 80, 24);
+    assert!(!cleared.contains("paste-4242.png"), "{cleared}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn esc_keeps_focus_in_the_prompt_until_a_triple_press() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

@@ -57,6 +57,10 @@ snapshot, the write and the formatter, so two children cannot interleave a read-
 Acquire and release are reported to the parent as `agent.lock` notifications, which is what the
 TUI status line shows.
 
+The lock spans the tool call, not the process it starts. A command that outlives its call (a dev
+server, a file watcher) releases the lock as soon as `exec_command` yields it, so the workspace
+does not stay locked for the life of that process.
+
 **Approvals go to the parent.** A child has no UI of its own. When one of its calls needs a human
 decision, the card is filed under the parent session and its summary is prefixed with the child's
 name, for example `sub-agent parent/scout-1: ...`. The parent's card slot shows one request at a
