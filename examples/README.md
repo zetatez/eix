@@ -25,6 +25,12 @@ Append the two config fragments the script prints, then `eix doctor` and `/reloa
 | `test-writer.md` | subagent | Add or repair tests for one module without touching production code |
 | `security-auditor.md` | subagent | Injection, authz, secret, and data-exposure audit |
 | `docs-writer.md` | both | Write user docs from the code, verified against the source |
+| `planner.md` | both | Turn a request into ordered steps, each with its files, check, and rollback |
+| `implementer.md` | both | Implement one feature end to end in the codebase's own shape |
+| `debugger.md` | subagent | Find a root cause and prove the fix with a failing-first test |
+| `refactorer.md` | subagent | Restructure behind a test net without changing behaviour |
+| `migration-writer.md` | subagent | Schema change that is safe to deploy on live data and to roll back |
+| `perf-hunter.md` | subagent | Measure, name the bottleneck, and prove the gain |
 
 Select a `both` agent in the TUI with `/agents`. A `subagent` agent is reachable only through the
 model's `spawn_agent` tool. The name comes from the filename; `role`, `description`, and `model` are
@@ -42,6 +48,10 @@ instead of replacing it, so keep the body focused on one way of working.
 | `performance-profiling` | Measure first, find the real bottleneck, prove the gain |
 | `release-checklist` | Cut a versioned release, verify the artifact, roll out |
 | `api-contract` | Change a public API or wire format without breaking callers |
+| `debugging` | Frame, reproduce, isolate, and prove a fix for a wrong-behaviour bug |
+| `test-design` | Choose the layer and cases for a test, and keep it deterministic |
+| `sql-performance` | Read the plan, then index or rewrite, and pay for the index |
+| `container-image` | Multi-stage Dockerfile: small runtime, cached layers, no secrets in history |
 
 Skills stay out of the prompt until the model loads one with `use_skill`, so a large library costs
 nothing per request. `description` is what the model sees in the catalog: keep it to one line that
@@ -54,9 +64,15 @@ names the trigger.
 | `/review` | Review the working-tree change |
 | `/commit` | Stage the intended paths and commit in the repo's style |
 | `/fix-tests` | Reproduce a failing test, fix the cause, prove it |
-| `/explain <topic>` | Trace how a subsystem actually works |
+| `/explain [topic]` | Trace a subsystem, or orient in an unfamiliar repository when given none |
 | `/pr` | Draft a pull-request description from the branch diff |
 | `/refactor-safely <target>` | Refactor behind a test net without behaviour change |
+| `/implement <feature>` | Implement a feature end to end in the codebase's own shape |
+| `/add-tests <target>` | Cover existing code with tests, without reshaping it |
+| `/fix-lint` | Clear lint and type errors without silencing the rules |
+| `/audit <scope>` | Audit a path, service, or diff for exploitable issues |
+| `/resolve-the-conflicts` | Resolve a merge or rebase by intent rather than by side |
+| `/clean-dead-code <target>` | Delete code after proving nothing reaches it |
 
 The body is the prompt template. `$ARGUMENTS` expands to everything typed after the command, and
 `$1`, `$2`, ... expand positionally; frontmatter can pin `agent` and `model`.

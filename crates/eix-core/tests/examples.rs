@@ -168,7 +168,18 @@ fn agents_load_with_roles_and_prompts() {
     // directory, which is exactly what `install.sh` populates.
     let root = scratch("agents-workspace");
     let agents = eix_core::load_agents(&root, &CompatConfig::default());
-    for name in ["reviewer", "test-writer", "security-auditor", "docs-writer"] {
+    for name in [
+        "reviewer",
+        "test-writer",
+        "security-auditor",
+        "docs-writer",
+        "planner",
+        "implementer",
+        "debugger",
+        "refactorer",
+        "migration-writer",
+        "perf-hunter",
+    ] {
         let agent = eix_core::find_agent(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));
         assert!(!agent.description.is_empty(), "{name} has no description");
@@ -209,6 +220,12 @@ fn commands_expand_arguments() {
         "explain",
         "pr",
         "refactor-safely",
+        "implement",
+        "add-tests",
+        "fix-lint",
+        "audit",
+        "resolve-the-conflicts",
+        "clean-dead-code",
     ] {
         let command = commands
             .iter()
@@ -243,6 +260,10 @@ fn skills_load_and_reach_the_catalog() {
         "performance-profiling",
         "release-checklist",
         "api-contract",
+        "debugging",
+        "test-design",
+        "sql-performance",
+        "container-image",
     ] {
         let skill = eix_core::find_skill(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));
