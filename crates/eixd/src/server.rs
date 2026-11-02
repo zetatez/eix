@@ -617,7 +617,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         integration_lock: Mutex::new(()),
         approvals: Mutex::new(HashMap::new()),
         approval_queue: Mutex::new(HashMap::new()),
-        write_locks: std::sync::Mutex::new(HashMap::new()),
+        write_locks: WriteLocks::default(),
         always: Mutex::new(HashMap::new()),
         inputs: Mutex::new(HashMap::new()),
         btws: Mutex::new(HashMap::new()),
@@ -885,6 +885,65 @@ enum SnapshotTargets<'a> {
     Patch(&'a [tools::PatchOp]),
 }
 
+#[derive(Default)]
+struct WriteLocks {
+    gates: std::sync::Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>,
+    files: std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+}
+
+struct WritePermit {
+    _shared: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
+    _exclusive: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
+    _files: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+impl WriteLocks {
+    async fn acquire(&self, cwd: &Path, paths: &[PathBuf]) -> WritePermit {
+        let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let gate = {
+            let mut gates = self.gates.lock().unwrap_or_else(|err| err.into_inner());
+            Arc::clone(
+                gates
+                    .entry(root)
+                    .or_insert_with(|| Arc::new(RwLock::new(()))),
+            )
+        };
+        if paths.is_empty() {
+            return WritePermit {
+                _shared: None,
+                _exclusive: Some(gate.write_owned().await),
+                _files: Vec::new(),
+            };
+        }
+        let shared = gate.read_owned().await;
+        let mut paths = paths.to_vec();
+        paths.sort();
+        paths.dedup();
+        let locks = {
+            let mut files = self.files.lock().unwrap_or_else(|err| err.into_inner());
+            files.retain(|_, lock| lock.strong_count() > 0);
+            paths
+                .into_iter()
+                .map(|path| {
+                    let slot = files.entry(path).or_default();
+                    let lock = slot.upgrade().unwrap_or_else(|| Arc::new(Mutex::new(())));
+                    *slot = Arc::downgrade(&lock);
+                    lock
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut permits = Vec::new();
+        for lock in locks {
+            permits.push(lock.lock_owned().await);
+        }
+        WritePermit {
+            _shared: Some(shared),
+            _exclusive: None,
+            _files: permits,
+        }
+    }
+}
+
 pub(crate) struct Daemon {
     store: Arc<Store>,
     /// Where the daemon keeps its database, snapshots and blobs. Reported by
@@ -960,7 +1019,7 @@ pub(crate) struct Daemon {
     /// Per-workspace mutexes that serialize mutating sub-agent calls. Keyed by
     /// canonical cwd so unrelated repositories never block each other. The
     /// map lock is synchronous: it only guards lookup/insert.
-    write_locks: std::sync::Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>,
+    write_locks: WriteLocks,
     /// Session-scoped rules created by "Always allow" on the approval card.
     always: Mutex<HashMap<SessionId, Vec<PermissionRule>>>,
     /// `request_user_input` questions blocked on an answer, keyed by session.
@@ -2425,6 +2484,7 @@ impl Daemon {
                 );
                 return Ok(());
             }
+
             repairing.status = IntegrationStatus::Repairing;
             repairing.stage = Some(reason.to_string());
         }
@@ -5524,6 +5584,14 @@ impl Daemon {
     /// The mode that actually applies right now: a temporary in-memory
     /// override wins over the persisted session row.
     fn session_mode(&self, session: &Session) -> SessionMode {
+        if session.origin == SessionOrigin::Agent {
+            return session
+                .parent_id
+                .as_deref()
+                .and_then(|id| self.store.get_session(id).ok().flatten())
+                .map(|parent| self.session_mode(&parent))
+                .unwrap_or(SessionMode::Build);
+        }
         self.temporary_modes
             .lock()
             .ok()
@@ -7388,7 +7456,7 @@ impl Daemon {
         let mut definitions = if mode.is_chat() {
             tools::chat_definitions()
         } else if sub_agent {
-            tools::subagent_definitions()
+            tools::subagent_definitions(approvals)
         } else {
             // Full mode never prompts, so the approval fields and
             // `request_user_input` are not advertised there. Optional
@@ -7613,6 +7681,18 @@ impl Daemon {
             // inspection or repeat streak is re-emitted every round.
             for notice in notices.drain(..) {
                 messages.push(ChatMessage::system(notice));
+            }
+            if session.origin == SessionOrigin::Agent {
+                let schemas =
+                    tools::turn_definitions(self.session_mode(&session) != SessionMode::Full);
+                for tool in &mut tools {
+                    if let Some(schema) = schemas
+                        .iter()
+                        .find(|schema| schema.function.name == tool.function.name)
+                    {
+                        *tool = schema.clone();
+                    }
+                }
             }
             let request_tools = tools.as_slice();
             // Serializing schemas once per round keeps the token estimate in
@@ -8820,7 +8900,8 @@ impl Daemon {
         self.transition(&child.id, SessionStatus::Running)?;
 
         let turn_id = Uuid::new_v4().to_string();
-        let child_tools = tools::subagent_definitions();
+        let child_tools =
+            tools::subagent_definitions(self.session_mode(child) != SessionMode::Full);
         self.emit_value(
             "turn.started",
             json!({
@@ -9001,7 +9082,9 @@ impl Daemon {
         // every other call goes through the normal permission pipeline and an
         // `ask` is forwarded to the parent session's approval card.
         if session.origin == SessionOrigin::Agent {
-            let refusal = if plugin_known {
+            let refusal = if tool.starts_with(crate::mcp::PREFIX) || is_mcp_meta(tool) {
+                Some("sub-agents cannot call MCP tools")
+            } else if plugin_known {
                 Some("sub-agents cannot call plugin tools")
             } else if tool == "spawn_agent" {
                 Some("sub-agents cannot spawn further sub-agents (depth limit is 1)")
@@ -9009,6 +9092,8 @@ impl Daemon {
                 Some("sub-agents cannot ask the user questions")
             } else if tool == "ready" {
                 Some("sub-agents cannot mark a worktree ready")
+            } else if !tools::subagent_allowed(tool) {
+                Some("this tool is not available to sub-agents")
             } else {
                 None
             };
@@ -9239,9 +9324,39 @@ impl Daemon {
             return Ok(());
         }
 
+        // Lock before preview parsing: reading old bytes is part of a write.
+        // Parent calls participate too, so parent/child patches cannot race.
+        let mut write_permit = if tool == "apply_patch" {
+            let paths = if tool == "apply_patch" {
+                tools::patch_lock_paths(&args, &session.cwd, &self.config.load())?
+            } else {
+                Vec::new()
+            };
+            let acquire = self.write_locks.acquire(&session.cwd, &paths);
+            tokio::pin!(acquire);
+            let permit = loop {
+                tokio::select! {
+                    permit = &mut acquire => break permit,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if cancel.load(Ordering::SeqCst) {
+                            bail!("cancelled while waiting for write locks");
+                        }
+                    }
+                }
+            };
+            self.report_agent_lock(&session, tool, true);
+            Some(permit)
+        } else {
+            None
+        };
         let mut denial: Option<String> = None;
+        if self.session_mode(&session) != mode {
+            denial = Some(
+                "permission mode changed while waiting; retry under the current mode".to_string(),
+            );
+        }
         let mut patch_ops: Option<Vec<tools::PatchOp>> = None;
-        if decision.action == PermissionAction::Ask {
+        if denial.is_none() && decision.action == PermissionAction::Ask {
             let reply = self
                 .wait_for_approval(session_id, turn_id, call, &args, &decision, cancel)
                 .await?;
@@ -9251,6 +9366,29 @@ impl Daemon {
             }
         }
 
+        if denial.is_none()
+            && write_permit.is_none()
+            && decision.risk.mutates_workspace()
+            && tool != "write_stdin"
+        {
+            let acquire = self.write_locks.acquire(&session.cwd, &[]);
+            tokio::pin!(acquire);
+            let permit = loop {
+                tokio::select! {
+                    permit = &mut acquire => break permit,
+                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
+                        if cancel.load(Ordering::SeqCst) { bail!("cancelled while waiting for write locks"); }
+                    }
+                }
+            };
+            self.report_agent_lock(&session, tool, true);
+            write_permit = Some(permit);
+        }
+        if self.session_mode(&session) != mode {
+            denial = Some(
+                "permission mode changed while waiting; retry under the current mode".to_string(),
+            );
+        }
         let denied = denial.is_some();
         let direct_write = !denied && decision.action != PermissionAction::Ask;
         let auto_patch_ops = if direct_write && tool == "apply_patch" {
@@ -9274,25 +9412,6 @@ impl Daemon {
         let snapshot_targets = match snapshot_ops {
             Some(ops) => SnapshotTargets::Patch(ops),
             None => SnapshotTargets::None,
-        };
-        // Sub-agents may write, but only one at a time per workspace. The lock
-        // covers snapshot, execution and formatter so a concurrent child never
-        // captures or reads a half-applied tree; the parent is told who holds
-        // it so the serialization is visible.
-        let write_lock = (session.origin == SessionOrigin::Agent
-            && !denied
-            && (decision.risk.mutates_workspace() || tool == "write_stdin"))
-            .then(|| self.workspace_write_lock(&session.cwd));
-        let write_permit = match write_lock {
-            Some(lock) => {
-                // Report only after the wait: the event means "this child is
-                // writing now", so two notifications never claim the lock at
-                // the same time.
-                let permit = lock.lock_owned().await;
-                self.report_agent_lock(&session, tool, true);
-                Some(permit)
-            }
-            None => None,
         };
         let snapshot_warning = if denied {
             None
@@ -9403,9 +9522,45 @@ impl Daemon {
         }
         // The workspace is consistent again (formatter included). Release
         // before LSP round-trips so another child can start writing.
-        if write_permit.is_some() {
-            drop(write_permit);
-            self.report_agent_lock(&session, tool, false);
+        if let Some(permit) = write_permit {
+            let running = if tool == "exec_command" {
+                self.processes
+                    .list(Some(session_id))
+                    .into_iter()
+                    .filter(|process| process.status.is_running())
+                    .map(|process| process.id)
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            if running.is_empty() {
+                drop(permit);
+                self.report_agent_lock(&session, tool, false);
+            } else {
+                let processes = Arc::clone(&self.processes);
+                let bus = self.bus.clone();
+                let session = session.clone();
+                let tool = tool.to_string();
+                tokio::spawn(async move {
+                    while processes
+                        .list(Some(&session.id))
+                        .iter()
+                        .any(|process| running.contains(&process.id) && process.status.is_running())
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    drop(permit);
+                    if let Some(parent) = session.parent_id {
+                        let _ = bus.send(Notification {
+                            method: "agent.lock".to_string(),
+                            params: json!({
+                                "session_id": parent, "agent_id": session.id, "name": session.name,
+                                "tool": tool, "acquired": false,
+                            }),
+                        });
+                    }
+                });
+            }
         }
         if let Some(warning) = snapshot_warning {
             output.push_str(&format!("\n[snapshot failed: {warning}]"));
@@ -9663,7 +9818,7 @@ impl Daemon {
         }
         let sub_agent = session.origin == SessionOrigin::Agent;
         let mut definitions = if sub_agent {
-            tools::subagent_definitions()
+            tools::subagent_definitions(mode != SessionMode::Full)
         } else {
             // Mirrors the turn's own list: Full mode drops the approval-only
             // schemas, and optional capabilities are only reachable through
@@ -11559,23 +11714,6 @@ impl Daemon {
     /// Turn an approved "Always" into a narrow rule. Session scope is kept in
     /// memory; user scope also persists it, while project scope cannot widen
     /// permissions and therefore stays session-local.
-    /// Per-workspace mutex for mutating sub-agent calls. A child acquires it
-    /// around each write so concurrent children cannot interleave
-    /// read-modify-write sequences. Keyed by the canonical cwd, so unrelated
-    /// repositories never serialize against each other.
-    fn workspace_write_lock(&self, cwd: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        let key = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        let mut locks = self
-            .write_locks
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Arc::clone(
-            locks
-                .entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
-        )
-    }
-
     /// Tell the parent UI which child holds the workspace write lock. This is
     /// observability only: the lock itself is granted by the daemon, not the
     /// parent model.
@@ -14514,7 +14652,7 @@ uncertainty: what you could not verify, or "none"
 
 You share the parent's workspace and may edit files or run commands. Writes go through a workspace lock, so another agent may change a file between your read and your edit: re-read before patching and keep changes small. When a call needs approval it appears on the parent's screen with your name and the turn waits; never retry a denied call or work around a sandbox block. Do not ask the user questions, spawn agents, or narrate your process. Follow repository instructions and load a matching skill before work. Answer in the language of the task prompt; keep code, paths and quoted output verbatim."#;
 
-const SUBAGENT_WRITE_NOTE: &str = "\n\nThe prompt is your full task; you cannot see the parent conversation. You share the parent's workspace and may edit files or run commands. Writes are serialized by a workspace lock, so re-read a file before patching it. A call that needs approval is shown on the parent's screen with your name; the turn waits for the answer, so never retry a denied call. Do not ask the user questions, spawn agents, or narrate your process. Answer the complete question rather than only the easiest part. Return:\nstatus: ok | blocked\nfindings: concrete answers, most important first\nevidence: `path:line` for each finding\nuncertainty: what you could not verify, or \"none\"";
+const SUBAGENT_WRITE_NOTE: &str = "\n\nThe prompt is your full task; you cannot see the parent conversation. You share the parent's workspace and current permission mode. Patches lock their target files; commands with unknown write scope lock the workspace until exit. Re-read files before patching. A call that needs approval is shown on the parent's screen with your name; never retry a denied call. Optional tools are discovered through tool_search; MCP and plugins are unavailable. Do not ask the user questions, spawn agents, or narrate your process. Answer the complete question rather than only the easiest part. Return:\nstatus: ok | blocked\nfindings: concrete answers, most important first\nevidence: `path:line` for each finding\nuncertainty: what you could not verify, or \"none\"";
 
 /// Tool guidance is generated from the schemas actually sent with the request,
 /// so a session that cannot edit or cannot spawn agents is not told to use
@@ -14906,6 +15044,48 @@ fn plan_turn_file(pre: Option<&[u8]>, post: Option<&[u8]>, current: Option<&[u8]
 mod tests {
     use super::*;
     use eix_core::{ProcessInfo, ProcessStatus};
+
+    #[tokio::test]
+    async fn write_locks_allow_distinct_files_but_serialize_overlaps() {
+        use std::future::Future;
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let first = locks.acquire(cwd, &[cwd.join("a")]).await;
+        let second = locks.acquire(cwd, &[cwd.join("b")]).await;
+        let targets = [cwd.join("b"), cwd.join("a"), cwd.join("a")];
+        let mut overlapping = Box::pin(locks.acquire(cwd, &targets));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(overlapping.as_mut().poll(&mut context).is_pending());
+        drop(first);
+        assert!(overlapping.as_mut().poll(&mut context).is_pending());
+        drop(second);
+        let permit = overlapping.await;
+        drop(permit);
+        // Sorted multi-file acquisition also accepts the opposite order.
+        let permit = locks.acquire(cwd, &[cwd.join("a"), cwd.join("b")]).await;
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn unknown_write_scope_excludes_file_writes_and_cancelled_waiters_release_locks() {
+        use std::future::Future;
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let targets = [cwd.join("a")];
+        let first = locks.acquire(cwd, &targets).await;
+        let mut exclusive = Box::pin(locks.acquire(cwd, &[]));
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(exclusive.as_mut().poll(&mut context).is_pending());
+        drop(exclusive);
+        drop(first);
+        let exclusive = locks.acquire(cwd, &[]).await;
+        let mut file = Box::pin(locks.acquire(cwd, &targets));
+        assert!(file.as_mut().poll(&mut context).is_pending());
+        drop(file);
+        drop(exclusive);
+        let file = locks.acquire(cwd, &targets).await;
+        drop(file);
+    }
 
     fn process(id: &str, command: &str, cwd: &str, status: ProcessStatus) -> ProcessInfo {
         ProcessInfo {

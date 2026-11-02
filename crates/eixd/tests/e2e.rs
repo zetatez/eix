@@ -5839,7 +5839,7 @@ async fn subagent_approval_is_forwarded_to_the_parent_card() -> anyhow::Result<(
     config.default_provider_mut().model = "mock-agent".to_string();
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 30;
-    // `rm` asks for approval in every mode; running it outside a sandbox makes
+    // `rm` asks for approval in Build mode; running it outside a sandbox makes
     // the deletion land on the real workspace file.
     config.tools.sandbox = eix_core::SandboxMode::Off;
     config.context.instructions_files = Vec::new();
@@ -6141,7 +6141,7 @@ async fn subagent_cannot_ask_the_user_a_question() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn subagent_writes_take_the_workspace_lock_one_at_a_time() -> anyhow::Result<()> {
+async fn subagent_writes_to_the_same_file_take_the_lock_one_at_a_time() -> anyhow::Result<()> {
     let dir = temp_dir("agent-write-lock");
     std::fs::create_dir_all(&dir)?;
 
@@ -6172,8 +6172,7 @@ async fn subagent_writes_take_the_workspace_lock_one_at_a_time() -> anyhow::Resu
         )
         .await?;
 
-    // The daemon reports every acquire/release. Two children writing at the
-    // same time must never hold the lock together.
+    // Both children target one.txt. Same-file writes must remain serialized.
     let mut holder: Option<String> = None;
     let mut held_together = false;
     let mut releases = 0;
@@ -6209,11 +6208,11 @@ async fn subagent_writes_take_the_workspace_lock_one_at_a_time() -> anyhow::Resu
     .expect("parent turn finished")?;
     assert!(
         !held_together,
-        "two children held the workspace lock at once"
+        "two children held the same file lock at once"
     );
     assert_eq!(releases, 2, "each child released the lock");
     assert!(dir.join("one.txt").exists());
-    assert!(dir.join("two.txt").exists());
+    assert!(!dir.join("two.txt").exists());
 
     daemon.abort();
     mock.abort();
@@ -10501,11 +10500,159 @@ fn spawn_calls(calls: &[(&str, &str, &str)]) -> String {
 }
 
 /// Parent spawns one child; the child asks to delete a workspace file.
+async fn subagents_inherit_full_mode_without_parent_approvals(
+    temporary: bool,
+    switch: Option<&str>,
+) -> anyhow::Result<()> {
+    let dir = temp_dir(if temporary {
+        "agent-temporary-full"
+    } else {
+        "agent-full"
+    });
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("a.txt"), "keep\n")?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (started_tx, mut started_rx) = mpsc::channel(1);
+    let release = std::sync::Arc::new(tokio::sync::Notify::new());
+    let gate = switch.map(|_| (started_tx, std::sync::Arc::clone(&release)));
+    let mock = tokio::spawn(subagent_approval_provider_inner(listener, gate));
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".into();
+    config.default_provider_mut().api_key = None;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({
+                "name": "parent", "cwd": dir, "mode": if temporary || switch == Some("full") { "build" } else { "full" }
+            }),
+        )
+        .await?;
+    let parent = created.session;
+    if temporary {
+        let updated: SessionResult = client
+            .request(
+                "session.mode",
+                json!({
+                    "session_id": parent.id, "mode": "full", "temporary": true
+                }),
+            )
+            .await?;
+        assert_eq!(updated.session.mode, SessionMode::Full);
+    }
+    client
+        .request::<Value>(
+            "prompt.submit",
+            json!({"session_id": parent.id, "text": "delegate removal"}),
+        )
+        .await?;
+    if let Some(mode) = switch {
+        tokio::time::timeout(Duration::from_secs(10), started_rx.recv())
+            .await?
+            .expect("child reached provider");
+        client
+            .request::<SessionResult>(
+                "session.mode",
+                json!({"session_id": parent.id, "mode": mode}),
+            )
+            .await?;
+        release.notify_one();
+    }
+    let completed = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let notification = client.next_notification().await?;
+            if notification.method == "tool.approval_required" {
+                assert_eq!(
+                    switch,
+                    Some("build"),
+                    "Full child must not ask its parent: {:?}",
+                    notification.params
+                );
+                client.request::<Value>("approval.respond", json!({
+                    "session_id": parent.id, "approval_id": notification.params["approval_id"],
+                    "decision": "deny", "scope": "once"
+                })).await?;
+            }
+            if notification.method == "turn.completed"
+                && notification.params["session_id"] == parent.id
+            {
+                assert!(
+                    notification.params["error"].is_null(),
+                    "{:?}",
+                    notification.params
+                );
+                return Ok::<_, anyhow::Error>(());
+            }
+        }
+    })
+    .await;
+    let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    daemon.abort();
+    mock.abort();
+    completed??;
+    let child = list
+        .sessions
+        .iter()
+        .find(|session| session.parent_id.as_deref() == Some(parent.id.as_str()))
+        .expect("child session");
+    assert_eq!(
+        child.mode,
+        SessionMode::Build,
+        "inherited Full must not be persisted in a child"
+    );
+    assert!(
+        dir.join("a.txt").exists() == (switch == Some("build")),
+        "child writes must follow the parent's current mode"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn subagents_inherit_persisted_full_mode() -> anyhow::Result<()> {
+    subagents_inherit_full_mode_without_parent_approvals(false, None).await
+}
+
+#[tokio::test]
+async fn subagents_inherit_temporary_full_mode() -> anyhow::Result<()> {
+    subagents_inherit_full_mode_without_parent_approvals(true, None).await
+}
+
+#[tokio::test]
+async fn existing_subagents_follow_parent_promotion() -> anyhow::Result<()> {
+    subagents_inherit_full_mode_without_parent_approvals(false, Some("full")).await
+}
+
+#[tokio::test]
+async fn existing_subagents_follow_parent_demotion() -> anyhow::Result<()> {
+    subagents_inherit_full_mode_without_parent_approvals(false, Some("build")).await
+}
+
+#[tokio::test]
+async fn existing_subagents_stop_using_revoked_temporary_full() -> anyhow::Result<()> {
+    subagents_inherit_full_mode_without_parent_approvals(true, Some("build")).await
+}
+
 async fn subagent_approval_provider(listener: TcpListener) {
+    subagent_approval_provider_inner(listener, None).await;
+}
+
+async fn subagent_approval_provider_inner(
+    listener: TcpListener,
+    gate: Option<(mpsc::Sender<()>, std::sync::Arc<tokio::sync::Notify>)>,
+) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
         };
+        let gate = gate.clone();
         tokio::spawn(async move {
             let Some(body) = read_http_body(&mut socket).await else {
                 return;
@@ -10516,6 +10663,10 @@ async fn subagent_approval_provider(listener: TcpListener) {
                 if has_tool_result(&value) {
                     final_text("done")
                 } else {
+                    if let Some((started, release)) = gate {
+                        started.send(()).await.expect("test is listening");
+                        release.notified().await;
+                    }
                     tool_call_event(json!({"cmd": "rm a.txt"}), "exec_command", "call_write")
                 }
             } else if used_tool(&value, "spawn_agent") {
@@ -10643,11 +10794,7 @@ async fn subagent_patch_provider(listener: TcpListener) {
                 if has_tool_result(&value) {
                     final_text("done")
                 } else {
-                    let file = if text.contains("one") {
-                        "one.txt"
-                    } else {
-                        "two.txt"
-                    };
+                    let file = "one.txt";
                     let patch = format!(
                         "*** Begin Patch\n*** Add File: {file}\n+{file} written\n*** End Patch\n"
                     );

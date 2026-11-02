@@ -24,6 +24,25 @@ pub struct ToolOutcome {
     pub duration_ms: u64,
 }
 
+/// Resolve patch headers without reading file contents, before taking locks.
+pub fn patch_lock_paths(args: &Value, cwd: &Path, config: &Config) -> Result<Vec<PathBuf>> {
+    let text = patch_text(args).context("apply_patch needs a patch")?;
+    let mut paths = Vec::new();
+    for line in strip_heredoc(&text).lines() {
+        for prefix in [
+            "*** Add File:",
+            "*** Update File:",
+            "*** Delete File:",
+            "*** Move to:",
+        ] {
+            if let Some(raw) = hunk_path(line, prefix) {
+                paths.push(resolve_path_in(cwd, raw, config)?);
+            }
+        }
+    }
+    Ok(paths)
+}
+
 /// Single source of truth for tool policy. Definitions stay separate because
 /// they are large JSON schemas, but every list/approval decision derives from
 /// this table so a new tool cannot silently drift between them.
@@ -179,7 +198,7 @@ pub fn is_optional(tool: &str) -> bool {
 /// daemon serializes their writes), but nested agents, interactive questions
 /// and worktree integration are not.
 pub fn subagent_allowed(tool: &str) -> bool {
-    spec(tool).is_some_and(|spec| spec.subagent_allowed)
+    !tool.starts_with("mcp_") && spec(tool).is_some_and(|spec| spec.subagent_allowed)
 }
 
 /// Tools a chat-mode session may call. Everything else is denied, including
@@ -425,7 +444,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "spawn_agent",
-            "Run a sub-agent on one focused task; returns its answer. Use only when the user asks or broad independent work needs it. Children share the workspace and ask you for approvals.",
+            "Delegate a focused task to a sub-agent; returns its answer. Use when requested or for broad independent work. Children share your workspace and permission mode; required approvals appear on your UI.",
             json!({
                 "type": "object",
                 "properties": {
@@ -550,10 +569,10 @@ fn build_definitions() -> Vec<ToolDefinition> {
 /// Tools a sub-agent may use. Children may edit (the daemon serializes their
 /// writes and forwards approvals to the parent's UI), but they still cannot
 /// spawn nested agents, ask the user questions, or mark a worktree ready.
-pub fn subagent_definitions() -> Vec<ToolDefinition> {
-    definitions()
+pub fn subagent_definitions(approvals: bool) -> Vec<ToolDefinition> {
+    turn_definitions(approvals)
         .into_iter()
-        .filter(|tool| spec(&tool.function.name).is_some_and(|spec| spec.subagent_allowed))
+        .filter(|tool| subagent_allowed(&tool.function.name))
         .collect()
 }
 
@@ -2832,6 +2851,22 @@ mod tests {
     }
 
     #[test]
+    fn patch_lock_paths_include_rename_sources_destinations_and_new_files() {
+        let cwd = temp_cwd("lock-paths");
+        let args = json!({"input": "*** Begin Patch\n*** Update File:a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** Add File: c.txt\n+new\n*** Delete File:d.txt\n*** End Patch"});
+        assert_eq!(
+            patch_lock_paths(&args, &cwd, &Config::default()).unwrap(),
+            ["a.txt", "b.txt", "c.txt", "d.txt"].map(|path| cwd.join(path))
+        );
+        assert!(patch_lock_paths(
+            &json!({"input": "*** Begin Patch\n*** Add File: ../escape.txt\n+x\n*** End Patch"}),
+            &cwd,
+            &Config::default()
+        )
+        .is_err());
+    }
+
+    #[test]
     fn chat_mode_only_advertises_web_and_state_tools() {
         let definitions = chat_definitions();
         let names: Vec<&str> = definitions
@@ -2855,6 +2890,30 @@ mod tests {
 
     #[test]
     fn full_mode_schemas_drop_what_cannot_fire() {
+        let child_full = subagent_definitions(false);
+        let child_build = subagent_definitions(true);
+        assert_eq!(
+            child_full
+                .iter()
+                .map(|tool| &tool.function.name)
+                .collect::<Vec<_>>(),
+            child_build
+                .iter()
+                .map(|tool| &tool.function.name)
+                .collect::<Vec<_>>()
+        );
+        let child_exec = child_full
+            .iter()
+            .find(|tool| tool.function.name == "exec_command")
+            .unwrap();
+        let full_exec = turn_definitions(false)
+            .into_iter()
+            .find(|tool| tool.function.name == "exec_command")
+            .unwrap();
+        assert_eq!(
+            child_exec.function.parameters,
+            full_exec.function.parameters
+        );
         let ask = crate::context::estimate_tool_schema_tokens(&turn_definitions(true));
         let full = crate::context::estimate_tool_schema_tokens(&turn_definitions(false));
         // No call is ever prompted in Full mode, so the approval fields and the
@@ -3729,23 +3788,41 @@ mod tests {
             );
         }
         // The derived list agrees with the table.
-        for tool in subagent_definitions() {
+        for tool in subagent_definitions(true) {
             let name = tool.function.name.as_str();
             assert!(spec(name).is_some_and(|spec| spec.subagent_allowed));
         }
         // Children may write (the daemon serializes them), but nested agents,
         // interactive questions and worktree integration stay parent-only.
-        for name in ["apply_patch", "write_stdin", "memory", "tool_search"] {
+        for name in [
+            "apply_patch",
+            "write_stdin",
+            "exec_command",
+            "use_skill",
+            "update_plan",
+            "tool_search",
+        ] {
             assert!(
-                subagent_definitions()
+                subagent_definitions(true)
                     .iter()
                     .any(|tool| tool.function.name == name),
                 "{name} is missing from the sub-agent tool list"
             );
         }
-        for name in ["spawn_agent", "request_user_input", "ready"] {
+        for name in [
+            "spawn_agent",
+            "request_user_input",
+            "ready",
+            "memory",
+            "view_image",
+            "web_fetch",
+            "web_search",
+            "lsp_diagnostics",
+            "get_context_remaining",
+            "mcp_list_resources",
+        ] {
             assert!(
-                subagent_definitions()
+                subagent_definitions(true)
                     .iter()
                     .all(|tool| tool.function.name != name),
                 "{name} must stay parent-only"
@@ -3753,6 +3830,19 @@ mod tests {
         }
         for spec in TOOL_SPECS {
             assert_eq!(parallel_safe(spec.name), spec.parallel_safe);
+        }
+        for name in [
+            "memory",
+            "view_image",
+            "web_fetch",
+            "web_search",
+            "lsp_diagnostics",
+            "get_context_remaining",
+        ] {
+            assert!(subagent_allowed(name));
+            assert!(optional_definitions()
+                .iter()
+                .any(|tool| tool.function.name == name));
         }
     }
 
