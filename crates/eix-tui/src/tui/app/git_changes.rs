@@ -17,9 +17,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-/// Columns taken from the body when `[git_changes] width` says nothing. Wide
-/// enough for a path plus the `+added -removed` suffix.
-pub(super) const GIT_CHANGES_WIDTH: u16 = 40;
 /// Columns the panes must keep before the panel is worth showing.
 const GIT_CHANGES_MIN_PANE_WIDTH: u16 = 36;
 /// How long a scan result is trusted before the next background refresh.
@@ -365,6 +362,14 @@ impl GitChanges {
         } else {
             self.band[section.index()]
         }
+    }
+
+    /// Start every band on its first tab, with the keys on the top one. Where a
+    /// band was left is where the last command happened, not a preference, so a
+    /// fresh window always opens on `files` / `branches` / `commits`.
+    fn reset_tabs(&mut self) {
+        self.panel = Panel::Files;
+        self.band = Section::ALL.map(|section| section.panels()[0]);
     }
 }
 
@@ -754,8 +759,9 @@ pub(super) struct GitChanges {
     pub fullscreen: bool,
     /// Body edge the panel docks to.
     pub position: GitChangesPosition,
-    /// Columns the panel takes from the panes.
-    pub width: u16,
+    /// Columns the panel takes from the panes; `None` takes the default share
+    /// of the body (`GitChangesConfig::DEFAULT_WIDTH_PERCENT`).
+    pub width: Option<u16>,
     /// Rows currently visible: every group header, plus the files of groups
     /// that are not folded.
     entries: Vec<ChangeRow>,
@@ -764,7 +770,8 @@ pub(super) struct GitChanges {
     /// highlighted and owns the keys.
     pub panel: Panel,
     /// Panel displayed in each band, indexed by `Section::index`. A band keeps
-    /// showing the panel it was last switched to while another band has focus.
+    /// showing the panel it was last switched to while another band has focus;
+    /// opening the window puts them all back on their first tab.
     band: [Panel; 3],
     /// Local branches, as the last scan reported them.
     branch_rows: Vec<BranchRow>,
@@ -892,7 +899,7 @@ impl Default for GitChanges {
             enabled: false,
             fullscreen: false,
             position: GitChangesPosition::Left,
-            width: GIT_CHANGES_WIDTH,
+            width: None,
             entries: Vec::new(),
             changes: Vec::new(),
             panel: Panel::Files,
@@ -1094,13 +1101,38 @@ impl App {
     }
 
     /// Apply `[git_changes]` from config: which edge the panel docks to and how
-    /// many columns it takes.
-    pub(crate) fn set_git_changes_layout(&mut self, position: GitChangesPosition, width: u16) {
+    /// many columns it takes, if the config pins them.
+    pub(crate) fn set_git_changes_layout(
+        &mut self,
+        position: GitChangesPosition,
+        width: Option<u16>,
+    ) {
         self.git_changes.position = position;
-        self.git_changes.width = width.clamp(
-            eix_core::GitChangesConfig::MIN_WIDTH,
-            eix_core::GitChangesConfig::MAX_WIDTH,
-        );
+        self.git_changes.width = width.map(|width| {
+            width.clamp(
+                eix_core::GitChangesConfig::MIN_WIDTH,
+                eix_core::GitChangesConfig::MAX_WIDTH,
+            )
+        });
+    }
+
+    /// Columns the docked window takes from a body `area.width` wide: the
+    /// configured width, or `DEFAULT_WIDTH_PERCENT` of the frame. The share is
+    /// what makes the window feel like a sidebar instead of a second pane, and
+    /// it keeps that ratio on very wide terminals instead of stopping at the
+    /// fixed-width ceiling.
+    pub(super) fn git_changes_width(&self, area: Rect) -> u16 {
+        match self.git_changes.width {
+            Some(width) => width.min(area.width),
+            None => {
+                let share = u32::from(area.width)
+                    * u32::from(eix_core::GitChangesConfig::DEFAULT_WIDTH_PERCENT)
+                    / 100;
+                (share as u16)
+                    .max(eix_core::GitChangesConfig::MIN_WIDTH)
+                    .min(area.width)
+            }
+        }
     }
 
     pub(crate) fn set_git_changes_enabled(&mut self, enabled: bool) {
@@ -1110,6 +1142,9 @@ impl App {
         self.git_changes.enabled = enabled;
         if enabled {
             self.git_changes_scanned_at = None;
+            // A window always opens on its first tabs; where the bands were left
+            // is where the last command happened, not a setting.
+            self.git_changes.reset_tabs();
         } else {
             // Closing is deliberate, so prompts left open go with the panel: the
             // next window starts clean instead of resuming a half-typed name.
@@ -1143,6 +1178,9 @@ impl App {
         // `Space e` is a git window, not a strip: the three bands take the
         // whole frame and the prompt box stays out of the way.
         self.git_changes.fullscreen = true;
+        // Opening a docked window as a full-frame one is still an open, so the
+        // bands start over from their first tabs either way.
+        self.git_changes.reset_tabs();
         // Opening from normal mode must close back into normal mode, or the
         // next keystroke would land in the draft as text.
         self.git_changes.return_normal = self.input.mode() == Mode::Normal;
@@ -1179,7 +1217,7 @@ impl App {
             // The full-frame window is asked for explicitly, so it does not have
             // to leave the panes a readable width.
             && (self.git_changes.fullscreen
-                || area.width >= self.git_changes.width + GIT_CHANGES_MIN_PANE_WIDTH)
+                || area.width >= self.git_changes_width(area) + GIT_CHANGES_MIN_PANE_WIDTH)
     }
 
     /// True while the panel owns the keyboard: the panes then show the change
@@ -1473,9 +1511,9 @@ impl App {
         }
         let panel = Constraint::Length(if self.git_changes.fullscreen {
             // Half the frame goes to the bands, the rest to the preview.
-            (area.width / 2).max(self.git_changes.width.min(area.width / 2))
+            area.width / 2
         } else {
-            self.git_changes.width
+            self.git_changes_width(area)
         });
         let panes = Constraint::Min(20);
         let chunks = match self.git_changes.position {
@@ -4763,14 +4801,14 @@ mod tests {
         let mut app = App::new(None);
         let area = Rect::new(0, 0, 120, 30);
 
-        app.set_git_changes_layout(GitChangesPosition::Left, 40);
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(40));
         app.set_git_changes_enabled(true);
         let (panel, panes) = app.git_changes_body_split(area).expect("left split");
         assert_eq!(panel.x, 0);
         assert_eq!(panel.width, 40);
         assert_eq!(panes.x, 40);
 
-        app.set_git_changes_layout(GitChangesPosition::Right, 40);
+        app.set_git_changes_layout(GitChangesPosition::Right, Some(40));
         let (panel, panes) = app.git_changes_body_split(area).expect("right split");
         assert_eq!(panes.x, 0);
         assert_eq!(panel.x, 80);
@@ -4780,7 +4818,7 @@ mod tests {
     #[test]
     fn the_panel_hides_when_its_width_would_squeeze_the_panes() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, 40);
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(40));
         app.set_git_changes_enabled(true);
         assert!(app
             .git_changes_body_split(Rect::new(0, 0, 76, 30))
@@ -4874,7 +4912,7 @@ mod tests {
     #[test]
     fn the_preview_is_only_drawn_while_the_panel_has_focus() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, 40);
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(40));
         app.set_git_changes_enabled(true);
         assert!(
             !app.git_changes_preview_active(),
@@ -4971,10 +5009,37 @@ mod tests {
     #[test]
     fn set_git_changes_layout_clamps_the_width() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, 4);
-        assert_eq!(app.git_changes.width, eix_core::GitChangesConfig::MIN_WIDTH);
-        app.set_git_changes_layout(GitChangesPosition::Left, 400);
-        assert_eq!(app.git_changes.width, eix_core::GitChangesConfig::MAX_WIDTH);
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(4));
+        assert_eq!(
+            app.git_changes.width,
+            Some(eix_core::GitChangesConfig::MIN_WIDTH)
+        );
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(400));
+        assert_eq!(
+            app.git_changes.width,
+            Some(eix_core::GitChangesConfig::MAX_WIDTH)
+        );
+    }
+
+    #[test]
+    fn the_unset_width_takes_a_third_of_the_frame() {
+        let mut app = App::new(None);
+        app.set_git_changes_layout(GitChangesPosition::Left, None);
+        app.set_git_changes_enabled(true);
+
+        // 35% of the body, so the window reads as a sidebar on a wide terminal
+        // instead of a second pane.
+        let (panel, panes) = app
+            .git_changes_body_split(Rect::new(0, 0, 200, 40))
+            .expect("wide split");
+        assert_eq!(panel.width, 70);
+        assert_eq!(panes.width, 130);
+
+        // The share scales with the frame instead of pinning one column count.
+        let (panel, _) = app
+            .git_changes_body_split(Rect::new(0, 0, 60, 40))
+            .expect("narrow split");
+        assert_eq!(panel.width, 21);
     }
 
     /// A scratch git checkout with one commit and one local branch.
@@ -5079,6 +5144,37 @@ mod tests {
         assert_eq!(app.git_changes.shown(Section::Bottom), Panel::Reflog);
         app.select_section(Section::Bottom);
         assert_eq!(app.git_changes.panel, Panel::Reflog);
+    }
+
+    #[test]
+    fn reopening_the_window_puts_every_band_back_on_its_first_tab() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.toggle_git_changes();
+
+        // Leave the bands on other tabs, the way a session of `]`, `h`/`l` and
+        // `1`–`3` would.
+        app.select_panel(Panel::Submodules);
+        app.select_panel(Panel::Tags);
+        app.select_panel(Panel::Stash);
+        assert_eq!(
+            app.git_changes.band,
+            [Panel::Submodules, Panel::Tags, Panel::Stash]
+        );
+
+        app.toggle_git_changes();
+        assert!(!app.git_changes.enabled, "the window closed");
+        app.toggle_git_changes();
+        assert!(app.git_changes.enabled && app.git_changes.fullscreen);
+
+        // A fresh window forgets where the last one was left: every band starts
+        // on its first tab and the keys land on `files`.
+        assert_eq!(
+            app.git_changes.band,
+            [Panel::Files, Panel::Branches, Panel::Commits]
+        );
+        assert_eq!(app.git_changes.panel, Panel::Files);
+        assert_eq!(app.git_changes.shown(Section::Middle), Panel::Branches);
+        assert_eq!(app.git_changes.shown(Section::Bottom), Panel::Commits);
     }
 
     #[test]

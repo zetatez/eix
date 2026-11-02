@@ -348,18 +348,20 @@ A misspelled name is skipped without an error and the action keeps its default b
 rebind by pressing the new key.
 
 `[git_changes]` configures the git changes window opened by `Space e`: which edge it docks to and how
-many columns it takes from the panes (16-80). The window is read-only; it lists the staged,
-unstaged and untracked files of the focused session's workspace, with the branch, its ahead/behind
-position and the linked worktree name in the title.
+much of the frame it takes. Docked, the window takes 35% of the terminal's columns, which keeps it
+reading as a sidebar instead of a second pane at any terminal width. The window is otherwise
+read-only; it lists the staged, unstaged and untracked files of the focused session's workspace,
+with the branch, its ahead/behind position and the linked worktree name in the title.
 
 ```toml
 [git_changes]
 position = "left"   # or "right"
-width = 40
+width = 50          # optional: pin a column count (16-80) instead of 35%
 ```
 
-A width outside the bounds is a configuration error rather than a silent clamp. The window also
-hides itself when its width would leave the panes under 36 columns.
+Leave `width` out to follow the terminal. A width outside the bounds is a configuration error rather
+than a silent clamp. The window also hides itself when its width would leave the panes under 36
+columns.
 
 ## 14. Notifications
 

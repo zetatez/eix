@@ -490,9 +490,10 @@ git_changes = "leader e"
 # left column: `1` files, `2` branches, `3` commits, `4` stash (or `]`/`[`).
 # Files are grouped staged / unstaged / untracked and nested into directories,
 # with the branch, its ahead/behind counts and the linked worktree in the
-# title. `position` docks it to the left or right edge and `width` is the
-# number of columns it takes from the panes (16-80). While the window has focus
-# the panes preview the entry under the cursor: `j/k` move, `Ctrl-f`/`Ctrl-b`
+# title. `position` docks it to the left or right edge. When it is docked the
+# window takes 35% of the terminal's columns, and `width` overrides that share
+# with a fixed column count (16-80). While the window has focus the panes
+# preview the entry under the cursor: `j/k` move, `Ctrl-f`/`Ctrl-b`
 # (or PageDown/PageUp) page, `Enter`/`o` opens the full text, `Esc`/`i` returns
 # to the prompt. Files: `s` stage, `u` unstage, `d` discard (asks first), `c`
 # commit the index, `Tab`/`z` fold, `/` filter, `p` hands the path to the
@@ -500,7 +501,6 @@ git_changes = "leader e"
 # applies, `x` pops, `d` drops. `F`/`L`/`P` fetch/pull/push, `r` rescans.
 [git_changes]
 position = "left"
-width = 40
 
 # --- MCP --------------------------------------------------------------------
 # stdio servers start lazily and need Node.js / npx.

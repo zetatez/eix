@@ -2193,23 +2193,25 @@ impl GitChangesPosition {
 #[serde(default)]
 pub struct GitChangesConfig {
     pub position: GitChangesPosition,
-    /// Columns taken from the body. Narrower panels truncate paths harder,
-    /// wider ones leave the panes less room.
-    pub width: u16,
+    /// Columns taken from the body. `None` takes `DEFAULT_WIDTH_PERCENT` of the
+    /// terminal; wider panels leave the panes less room.
+    pub width: Option<u16>,
 }
 
 impl Default for GitChangesConfig {
     fn default() -> Self {
         Self {
             position: GitChangesPosition::Left,
-            // One path plus the `+added -removed` suffix fits without truncating
-            // most paths.
-            width: 40,
+            width: None,
         }
     }
 }
 
 impl GitChangesConfig {
+    /// Share of the body the window takes when `width` is unset. A third of the
+    /// frame reads as a sidebar rather than a second pane and leaves the preview
+    /// room on a laptop screen.
+    pub const DEFAULT_WIDTH_PERCENT: u16 = 35;
     /// Width bounds the TUI accepts; two segments plus a status letter need
     /// the floor, and past the ceiling the panes stop being readable.
     pub const MIN_WIDTH: u16 = 16;
@@ -3597,15 +3599,15 @@ impl Config {
                 )));
             }
         }
-        if !(GitChangesConfig::MIN_WIDTH..=GitChangesConfig::MAX_WIDTH)
-            .contains(&self.git_changes.width)
-        {
-            return Err(ConfigError::Invalid(format!(
-                "git_changes.width must be between {} and {} (got {})",
-                GitChangesConfig::MIN_WIDTH,
-                GitChangesConfig::MAX_WIDTH,
-                self.git_changes.width
-            )));
+        if let Some(width) = self.git_changes.width {
+            if !(GitChangesConfig::MIN_WIDTH..=GitChangesConfig::MAX_WIDTH).contains(&width) {
+                return Err(ConfigError::Invalid(format!(
+                    "git_changes.width must be between {} and {} (got {})",
+                    GitChangesConfig::MIN_WIDTH,
+                    GitChangesConfig::MAX_WIDTH,
+                    width
+                )));
+            }
         }
         Ok(())
     }
@@ -4531,7 +4533,7 @@ mod tests {
         let config: Config =
             toml::from_str("[sidebar]\nposition = \"right\"\nwidth = 30\n").unwrap();
         assert_eq!(config.git_changes.position, GitChangesPosition::Right);
-        assert_eq!(config.git_changes.width, 30);
+        assert_eq!(config.git_changes.width, Some(30));
     }
 
     #[test]
