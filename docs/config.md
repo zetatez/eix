@@ -347,18 +347,18 @@ every action the default keymap binds, grouped as global keys, session tabs, and
 A misspelled name is skipped without an error and the action keeps its default binding, so verify a
 rebind by pressing the new key.
 
-`[sidebar]` configures the git changes panel opened by `Space e`: which edge it docks to and how
-many columns it takes from the panes (16-80). The panel is read-only; it lists the staged,
+`[git_changes]` configures the git changes window opened by `Space e`: which edge it docks to and how
+many columns it takes from the panes (16-80). The window is read-only; it lists the staged,
 unstaged and untracked files of the focused session's workspace, with the branch, its ahead/behind
 position and the linked worktree name in the title.
 
 ```toml
-[sidebar]
+[git_changes]
 position = "left"   # or "right"
 width = 40
 ```
 
-A width outside the bounds is a configuration error rather than a silent clamp. The panel also
+A width outside the bounds is a configuration error rather than a silent clamp. The window also
 hides itself when its width would leave the panes under 36 columns.
 
 ## 14. Notifications

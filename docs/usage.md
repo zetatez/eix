@@ -287,7 +287,7 @@ expansion does not apply, and executable-policy tables (`plugins`, `integration`
 | `[context]` | Token budget, compaction threshold, `AGENTS.md` and other instruction files |
 | `[integration]` / `[worktree]` | Integration queue and worktree policy |
 | `[keys]` / `[theme]` | Key bindings and colors |
-| `[sidebar]` | Git changes panel edge (`left`/`right`) and width in columns |
+| `[git_changes]` | Git changes window edge (`left`/`right`) and width in columns |
 | `[notifications]` | Bell or external command when attention is needed |
 | `[voice]` / `[voice.*]` | Voice toggle, capture thresholds, engine, models |
 | `[mcp.servers.*]` / `[plugins.*]` | MCP servers; out-of-process plugins |

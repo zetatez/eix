@@ -63,8 +63,8 @@ pub(super) fn highlight_diff(
     for raw in lines {
         let expanded = raw.replace('\t', "    ");
         let line = expanded.as_str();
-        // File header for one untracked file, written by the sidebar as
-        // `── ? src/a.rs`; the path is what the highlighter needs.
+        // File header for one untracked file, written by the git changes window
+        // as `── ? src/a.rs`; the path is what the highlighter needs.
         if let Some(rest) = line.strip_prefix("── ") {
             if let Some(path) = rest.split_whitespace().last() {
                 old = Some(CodeHighlighter::new(path, theme));
@@ -1124,7 +1124,7 @@ mod tests {
     #[test]
     fn highlight_diff_uses_the_path_hint_for_headerless_text() {
         // An untracked file arrives as bare `+` lines with no `+++` header, so
-        // the path passed by the sidebar is the only syntax signal.
+        // the path passed by the git changes window is the only syntax signal.
         let raw = lines(&["+fn main() {}", "+let answer = 1;"]);
         let hinted = highlight_diff(&raw, Some("src/lib.rs"), Theme::default(), Color::Black);
         assert!(

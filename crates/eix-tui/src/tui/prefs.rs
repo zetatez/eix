@@ -27,9 +27,9 @@ pub struct Prefs {
     /// picked one, so `[theme] preset` from config still decides.
     #[serde(default)]
     pub theme: Option<String>,
-    /// The workspace file tree stays how the user last left it.
-    #[serde(default)]
-    pub sidebar: bool,
+    /// The git changes window stays how the user last left it.
+    #[serde(default, alias = "sidebar")]
+    pub git_changes: bool,
 }
 
 impl Prefs {
@@ -95,7 +95,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some("dark-github".into()),
-                sidebar: true,
+                git_changes: true,
             },
         )
         .unwrap();
@@ -103,19 +103,19 @@ mod tests {
             load(&data).preset_override(),
             Some(Some("dark-github".into()))
         );
-        assert!(load(&data).sidebar, "the tree stays open across runs");
+        assert!(load(&data).git_changes, "the tree stays open across runs");
 
         // Picking `inherit` must override a preset that config still has.
         save(
             &data,
             &Prefs {
                 theme: Some(INHERIT_THEME.into()),
-                sidebar: false,
+                git_changes: false,
             },
         )
         .unwrap();
         assert_eq!(load(&data).preset_override(), Some(None));
-        assert!(!load(&data).sidebar);
+        assert!(!load(&data).git_changes);
 
         std::fs::remove_dir_all(&data).ok();
     }
@@ -127,7 +127,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some(LEGACY_DEFAULT_THEME.into()),
-                sidebar: false,
+                git_changes: false,
             },
         )
         .unwrap();
@@ -140,6 +140,14 @@ mod tests {
         let data = temp_dir();
         std::fs::write(state_path(&data), b"{not json").unwrap();
         assert_eq!(load(&data), Prefs::default());
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn the_retired_sidebar_key_still_restores_the_window_state() {
+        let data = temp_dir();
+        std::fs::write(state_path(&data), br#"{"theme":"inherit","sidebar":true}"#).unwrap();
+        assert!(load(&data).git_changes, "old prefs keep the window open");
         std::fs::remove_dir_all(&data).ok();
     }
 }

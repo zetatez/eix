@@ -107,8 +107,8 @@ pub async fn run(
     app.theme = Theme::from_config(&loaded.theme);
     app.theme_config = loaded.theme.clone();
     app.keybinds = Keybinds::from_config(&loaded.keys);
-    app.set_sidebar_layout(loaded.sidebar.position, loaded.sidebar.width);
-    app.set_sidebar_enabled(saved_prefs.sidebar);
+    app.set_git_changes_layout(loaded.git_changes.position, loaded.git_changes.width);
+    app.set_git_changes_enabled(saved_prefs.git_changes);
     app.set_layout_order(&loaded.layout.enabled);
     let cli_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
@@ -296,7 +296,7 @@ pub async fn run(
         &data_dir,
         &prefs::Prefs {
             theme: Some(app.theme_pref()),
-            sidebar: app.sidebar_pref(),
+            git_changes: app.git_changes_pref(),
         },
     );
 

@@ -1,4 +1,5 @@
-//! Workspace sidebar: a lazygit-style git panel for the focused session's cwd.
+//! Workspace git changes window: a lazygit-style git panel for the focused
+//! session's cwd.
 //!
 //! Three panels share the frame: `Files` (the working tree, grouped staged,
 //! unstaged and untracked and nested into directories), `Branches` (local
@@ -16,11 +17,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::mpsc::Receiver;
 
-/// Columns taken from the body when `[sidebar] width` says nothing. Wide
+/// Columns taken from the body when `[git_changes] width` says nothing. Wide
 /// enough for a path plus the `+added -removed` suffix.
-pub(super) const SIDEBAR_WIDTH: u16 = 40;
+pub(super) const GIT_CHANGES_WIDTH: u16 = 40;
 /// Columns the panes must keep before the panel is worth showing.
-const SIDEBAR_MIN_PANE_WIDTH: u16 = 36;
+const GIT_CHANGES_MIN_PANE_WIDTH: u16 = 36;
 /// How long a scan result is trusted before the next background refresh.
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 /// Quiet time after the cursor stops before its preview is built. Without it
@@ -45,9 +46,32 @@ pub(super) struct BranchInfo {
     pub behind: u32,
 }
 
-/// Paint the cursor's row with the selection background.
-fn highlight_line(line: &mut Line<'static>, theme: Theme) {
-    let style = Style::default().bg(composer_selection(theme));
+/// The cursor row's background: tinted harder while the window owns the keys
+/// than while it waits in the background, so `Space e` focus is visible at a
+/// glance instead of only on the border.
+fn git_changes_selection(theme: Theme, focused: bool) -> Color {
+    if !focused {
+        return composer_selection(theme);
+    }
+    let Some(base) = theme.panel.or(theme.background) else {
+        // No preset: brighten the fixed slate toward the body text.
+        return blend_color(COMPOSER_SELECTION, composer_text(theme), 0.20);
+    };
+    // Transparent accents fall back to reset, which cannot be blended.
+    let tint = match composer_accent(theme) {
+        accent @ Color::Rgb(..) => accent,
+        _ => composer_text(theme),
+    };
+    blend_color(base, tint, 0.34)
+}
+
+/// Paint the cursor's row with the selection background. The focused window
+/// also bolds the row, so the cursor stays apart from a `v` range's wash.
+fn highlight_line(line: &mut Line<'static>, theme: Theme, focused: bool) {
+    let mut style = Style::default().bg(git_changes_selection(theme, focused));
+    if focused {
+        style = style.add_modifier(Modifier::BOLD);
+    }
     for span in &mut line.spans {
         span.style = span.style.patch(style);
     }
@@ -78,8 +102,9 @@ fn line_row_line(row: &LineRow, width: usize, theme: Theme) -> Line<'static> {
     ))
 }
 
-/// A band's tab row: `1 files · 2 worktrees · 3 submodules`, the shown panel
-/// in the accent colour, the focused band bold.
+/// A band's tab row: `1 files · 2 worktrees · 3 submodules`. Only the focused
+/// band gets the filled label: a reversed accent badge says which band the keys
+/// act on even when a palette's accent and muted tones sit close together.
 fn band_header(
     section: Section,
     shown: Panel,
@@ -112,11 +137,12 @@ fn band_header(
         let label_width = UnicodeWidthStr::width(panel.label()) as u16;
         tabs.push((column, label_width, *panel));
         let style = if *panel == shown {
-            let style = Style::default().fg(composer_accent(theme));
             if focused {
-                style.add_modifier(Modifier::BOLD)
+                Style::default()
+                    .fg(composer_accent(theme))
+                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
             } else {
-                style
+                Style::default().fg(composer_text(theme))
             }
         } else {
             Style::default().fg(composer_muted(theme))
@@ -170,8 +196,8 @@ fn band_heights(available: usize) -> [usize; 3] {
     heights
 }
 
-/// The three bands the sidebar stacks. Each one keeps its own tabs, and only
-/// the focused band follows the cursor, so the other two stay where they were.
+/// The three bands the window stacks. Each one keeps its own tabs, and only the
+/// focused band follows the cursor, so the other two stay where they were.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
     #[default]
@@ -201,8 +227,8 @@ impl Section {
     }
 }
 
-/// One panel of the sidebar. The three bands are always on screen together,
-/// and each band shows one of its panels at a time.
+/// One panel of the window. The three bands are always on screen together, and
+/// each band shows one of its panels at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Panel {
     #[default]
@@ -290,7 +316,7 @@ struct FlatCursor {
     scroll: usize,
 }
 
-impl Sidebar {
+impl GitChanges {
     fn cursor(&self, panel: Panel) -> FlatCursor {
         self.flat[panel.index()]
     }
@@ -571,7 +597,7 @@ pub(super) enum ChangeRow {
         added: u32,
         removed: u32,
     },
-    /// Index into `Sidebar::changes`.
+    /// Index into `GitChanges::changes`.
     File {
         index: usize,
         depth: usize,
@@ -722,12 +748,12 @@ fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32) {
     (files, added, removed)
 }
 
-pub(super) struct Sidebar {
+pub(super) struct GitChanges {
     pub enabled: bool,
     /// True while `Space e` shows the panel over the whole frame.
     pub fullscreen: bool,
     /// Body edge the panel docks to.
-    pub position: SidebarPosition,
+    pub position: GitChangesPosition,
     /// Columns the panel takes from the panes.
     pub width: u16,
     /// Rows currently visible: every group header, plus the files of groups
@@ -762,11 +788,11 @@ pub(super) struct Sidebar {
     /// cherry-picked onto the checked-out branch.
     cherry_pick: Option<CommitRow>,
     /// Destructive action waiting for `y`/`n`.
-    confirm: Option<SidebarConfirm>,
+    confirm: Option<GitChangesConfirm>,
     /// Commit message or branch name being typed at the bottom of the panel.
-    input: Option<SidebarInput>,
+    input: Option<GitChangesInput>,
     /// Background `git` write in flight.
-    op: Option<SidebarOp>,
+    op: Option<GitChangesOp>,
     /// Folded stage groups, indexed by `Stage::index`.
     collapsed: [bool; 3],
     /// Folded directories, keyed by stage and directory path. A directory only
@@ -801,18 +827,18 @@ pub(super) struct Sidebar {
     branch: BranchInfo,
     /// Path of the linked worktree this checkout belongs to, when it is one.
     worktree: Option<String>,
-    /// Drawn body of the sidebar; empty when the sidebar is hidden.
+    /// Drawn body of the window; empty while the window is hidden.
     area: Rect,
     /// One hit box per visible row, for click hit testing.
-    rows: Vec<SidebarHit>,
+    rows: Vec<GitChangesHit>,
     /// One hit box per band tab, so a click on `2 branches` focuses that panel.
-    tabs: Vec<SidebarTab>,
+    tabs: Vec<GitChangesTab>,
     /// Drawn rect of each band, indexed by `Section::index`, for paging and
     /// mouse routing.
     section_areas: [Rect; 3],
     /// Change shown in the panes while the panel has focus, cached so `git`
     /// runs once per cursor move instead of once per frame.
-    preview: Option<SidebarPreview>,
+    preview: Option<GitChangesPreview>,
     /// When the cursor last landed on a row with no preview yet. The preview is
     /// built from `tick` once this is older than `PREVIEW_DEBOUNCE`, so a burst
     /// of `j`/`k` costs one `git` run, not one per key.
@@ -826,7 +852,7 @@ pub(super) struct Sidebar {
 /// One clickable row: where it was drawn, the panel that owns it, and the
 /// index the cursor should take.
 #[derive(Clone, Copy)]
-struct SidebarHit {
+struct GitChangesHit {
     rect: Rect,
     panel: Panel,
     index: usize,
@@ -834,14 +860,14 @@ struct SidebarHit {
 
 /// One clickable band tab: the label `2 branches` drawn in the tab row.
 #[derive(Clone, Copy)]
-struct SidebarTab {
+struct GitChangesTab {
     rect: Rect,
     panel: Panel,
 }
 
 /// The pane preview: the row it was built for, the checkout it came from, and
 /// the text to draw.
-struct SidebarPreview {
+struct GitChangesPreview {
     key: Option<PreviewKey>,
     cwd: Option<std::path::PathBuf>,
     view: TextView,
@@ -860,13 +886,13 @@ enum PreviewKey {
     Generic(Panel, String),
 }
 
-impl Default for Sidebar {
+impl Default for GitChanges {
     fn default() -> Self {
         Self {
             enabled: false,
             fullscreen: false,
-            position: SidebarPosition::Left,
-            width: SIDEBAR_WIDTH,
+            position: GitChangesPosition::Left,
+            width: GIT_CHANGES_WIDTH,
             entries: Vec::new(),
             changes: Vec::new(),
             panel: Panel::Files,
@@ -939,7 +965,7 @@ pub(super) struct LineRow {
     pub detail: String,
 }
 
-impl Sidebar {
+impl GitChanges {
     /// Rows of a flat panel that does not need a typed row.
     fn rows_of(&self, panel: Panel) -> &[LineRow] {
         match panel {
@@ -954,10 +980,10 @@ impl Sidebar {
 }
 
 /// Row under the cursor of a flat panel.
-fn row_of(sidebar: &Sidebar, panel: Panel) -> Option<&LineRow> {
-    sidebar
+fn row_of(git_changes: &GitChanges, panel: Panel) -> Option<&LineRow> {
+    git_changes
         .rows_of(panel)
-        .get(sidebar.flat[panel.index()].selected)
+        .get(git_changes.flat[panel.index()].selected)
 }
 
 fn empty_panel_text(panel: Panel) -> &'static str {
@@ -1027,7 +1053,7 @@ fn row_preview(cwd: &Path, panel: Panel, row: &LineRow) -> (String, String, Opti
 
 /// A destructive action the panel asks about before running it.
 #[derive(Default)]
-struct SidebarConfirm {
+struct GitChangesConfirm {
     summary: String,
     args: Vec<String>,
     /// Commands run in order once `args` succeeds. A discard needs two (`git
@@ -1037,7 +1063,7 @@ struct SidebarConfirm {
 
 /// What the bottom-of-panel editor is collecting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SidebarInputKind {
+enum GitChangesInputKind {
     Commit,
     Amend,
     NewBranch,
@@ -1046,12 +1072,12 @@ enum SidebarInputKind {
     Stash,
 }
 
-struct SidebarInput {
-    kind: SidebarInputKind,
+struct GitChangesInput {
+    kind: GitChangesInputKind,
     input: CmdLine,
 }
 
-struct SidebarOp {
+struct GitChangesOp {
     rx: Receiver<OpResult>,
 }
 
@@ -1063,113 +1089,115 @@ struct OpResult {
 
 impl App {
     /// Persisted preference for the next launch.
-    pub fn sidebar_pref(&self) -> bool {
-        self.sidebar.enabled
+    pub fn git_changes_pref(&self) -> bool {
+        self.git_changes.enabled
     }
 
-    /// Apply `[sidebar]` from config: which edge the panel docks to and how
+    /// Apply `[git_changes]` from config: which edge the panel docks to and how
     /// many columns it takes.
-    pub(crate) fn set_sidebar_layout(&mut self, position: SidebarPosition, width: u16) {
-        self.sidebar.position = position;
-        self.sidebar.width = width.clamp(
-            eix_core::SidebarConfig::MIN_WIDTH,
-            eix_core::SidebarConfig::MAX_WIDTH,
+    pub(crate) fn set_git_changes_layout(&mut self, position: GitChangesPosition, width: u16) {
+        self.git_changes.position = position;
+        self.git_changes.width = width.clamp(
+            eix_core::GitChangesConfig::MIN_WIDTH,
+            eix_core::GitChangesConfig::MAX_WIDTH,
         );
     }
 
-    pub(crate) fn set_sidebar_enabled(&mut self, enabled: bool) {
-        if self.sidebar.enabled == enabled {
+    pub(crate) fn set_git_changes_enabled(&mut self, enabled: bool) {
+        if self.git_changes.enabled == enabled {
             return;
         }
-        self.sidebar.enabled = enabled;
+        self.git_changes.enabled = enabled;
         if enabled {
-            self.sidebar_scanned_at = None;
+            self.git_changes_scanned_at = None;
         } else {
             // Closing is deliberate, so prompts left open go with the panel: the
             // next window starts clean instead of resuming a half-typed name.
             // A terminal that is merely too narrow keeps them (see
-            // `clear_sidebar_geometry`), so nothing typed is lost by resizing.
-            self.sidebar.input = None;
-            self.sidebar.confirm = None;
-            self.sidebar.query.clear();
-            self.sidebar.range_anchor = None;
-            self.sidebar.rename_base = None;
-            self.sidebar.queued_ops.clear();
-            self.clear_sidebar_geometry();
+            // `clear_git_changes_geometry`), so nothing typed is lost by resizing.
+            self.git_changes.input = None;
+            self.git_changes.confirm = None;
+            self.git_changes.query.clear();
+            self.git_changes.range_anchor = None;
+            self.git_changes.rename_base = None;
+            self.git_changes.queued_ops.clear();
+            self.clear_git_changes_geometry();
         }
     }
 
-    pub(super) fn toggle_sidebar(&mut self) {
+    pub(super) fn toggle_git_changes(&mut self) {
         // From inside the panel `Space e` closes it, whether it was opened as a
         // window or docked from config; from outside it opens the window.
-        if self.sidebar.enabled && (self.sidebar.fullscreen || self.focus == Focus::Sidebar) {
+        if self.git_changes.enabled
+            && (self.git_changes.fullscreen || self.focus == Focus::GitChanges)
+        {
             // Closing hands the frame back to the panes; the next `Space e`
             // opens the window again.
-            self.sidebar.fullscreen = false;
-            self.set_sidebar_enabled(false);
-            self.return_from_sidebar();
+            self.git_changes.fullscreen = false;
+            self.set_git_changes_enabled(false);
+            self.return_from_git_changes();
             self.status = "git window closed".into();
             return;
         }
-        self.set_sidebar_enabled(true);
+        self.set_git_changes_enabled(true);
         // `Space e` is a git window, not a strip: the three bands take the
         // whole frame and the prompt box stays out of the way.
-        self.sidebar.fullscreen = true;
+        self.git_changes.fullscreen = true;
         // Opening from normal mode must close back into normal mode, or the
         // next keystroke would land in the draft as text.
-        self.sidebar.return_normal = self.input.mode() == Mode::Normal;
-        self.focus_sidebar();
+        self.git_changes.return_normal = self.input.mode() == Mode::Normal;
+        self.focus_git_changes();
         self.status = "git changes · j/k move · Space e closes · Tab folds · h/l bands".into();
     }
 
     /// Leave the full-frame git window (Esc/i/q, `Space e`). A docked panel
     /// keeps its columns; only the window gives the whole frame back.
     fn close_git_window(&mut self) {
-        if self.sidebar.fullscreen {
-            self.sidebar.fullscreen = false;
-            self.set_sidebar_enabled(false);
+        if self.git_changes.fullscreen {
+            self.git_changes.fullscreen = false;
+            self.set_git_changes_enabled(false);
         }
-        self.return_from_sidebar();
+        self.return_from_git_changes();
     }
 
     /// Hand the keyboard back to the prompt, restoring the mode it was in when
     /// the window opened so a leader chord from normal mode does not drop the
     /// user into insert mode.
-    fn return_from_sidebar(&mut self) {
-        let back_to_normal = std::mem::take(&mut self.sidebar.return_normal);
+    fn return_from_git_changes(&mut self) {
+        let back_to_normal = std::mem::take(&mut self.git_changes.return_normal);
         self.focus_input();
         if back_to_normal {
             self.input.enter_normal();
         }
     }
 
-    /// The sidebar only takes columns it can spare: the panes keep a readable
+    /// The window only takes columns it can spare: the panes keep a readable
     /// width on narrow terminals.
-    pub(super) fn sidebar_visible(&self, area: Rect) -> bool {
-        self.sidebar.enabled
+    pub(super) fn git_changes_visible(&self, area: Rect) -> bool {
+        self.git_changes.enabled
             && area.height >= 3
             // The full-frame window is asked for explicitly, so it does not have
             // to leave the panes a readable width.
-            && (self.sidebar.fullscreen
-                || area.width >= self.sidebar.width + SIDEBAR_MIN_PANE_WIDTH)
+            && (self.git_changes.fullscreen
+                || area.width >= self.git_changes.width + GIT_CHANGES_MIN_PANE_WIDTH)
     }
 
     /// True while the panel owns the keyboard: the panes then show the change
     /// under its cursor instead of the sessions. Losing focus (`Esc`, `i` or
     /// `q`) brings the sessions back, so nothing has to be unwound.
-    pub(super) fn sidebar_preview_active(&self) -> bool {
-        self.sidebar.enabled && self.focus == Focus::Sidebar
+    pub(super) fn git_changes_preview_active(&self) -> bool {
+        self.git_changes.enabled && self.focus == Focus::GitChanges
     }
 
     /// Rebuild the pane preview when the cursor moved to another row, or the
     /// panel re-rooted to another checkout. Caching matters: building a file's
     /// diff shells out to `git`, which must not happen on every frame.
-    pub(super) fn refresh_sidebar_preview(&mut self) {
-        let (key, cwd) = self.sidebar_preview_key();
-        let panel = self.sidebar.panel;
-        if !self.sidebar.preview_stale
+    pub(super) fn refresh_git_changes_preview(&mut self) {
+        let (key, cwd) = self.git_changes_preview_key();
+        let panel = self.git_changes.panel;
+        if !self.git_changes.preview_stale
             && self
-                .sidebar
+                .git_changes
                 .preview
                 .as_ref()
                 .is_some_and(|preview| preview.key == key && preview.cwd == cwd)
@@ -1178,8 +1206,12 @@ impl App {
         }
         let view = match (cwd.as_deref(), panel) {
             (Some(cwd), Panel::Files) => {
-                let row = self.sidebar.entries.get(self.sidebar.selected).cloned();
-                match change_preview(Some(cwd), row.as_ref(), &self.sidebar.changes) {
+                let row = self
+                    .git_changes
+                    .entries
+                    .get(self.git_changes.selected)
+                    .cloned();
+                match change_preview(Some(cwd), row.as_ref(), &self.git_changes.changes) {
                     Some((title, text, hint)) => TextView::new(title, &text).with_diff(hint),
                     // A stage header owns no diff of its own; say so instead of
                     // leaving the panes blank.
@@ -1191,9 +1223,9 @@ impl App {
             }
             (Some(cwd), Panel::Branches) => {
                 match self
-                    .sidebar
+                    .git_changes
                     .branch_rows
-                    .get(self.sidebar.cursor(Panel::Branches).selected)
+                    .get(self.git_changes.cursor(Panel::Branches).selected)
                 {
                     Some(row) => {
                         let (title, text, hint) = branch_preview(cwd, row);
@@ -1204,9 +1236,9 @@ impl App {
             }
             (Some(cwd), Panel::Commits) => {
                 match self
-                    .sidebar
+                    .git_changes
                     .commit_rows
-                    .get(self.sidebar.cursor(Panel::Commits).selected)
+                    .get(self.git_changes.cursor(Panel::Commits).selected)
                 {
                     Some(row) => {
                         let (title, text, hint) = commit_preview(cwd, row);
@@ -1217,9 +1249,9 @@ impl App {
             }
             (Some(cwd), Panel::Stash) => {
                 match self
-                    .sidebar
+                    .git_changes
                     .stash_rows
-                    .get(self.sidebar.cursor(Panel::Stash).selected)
+                    .get(self.git_changes.cursor(Panel::Stash).selected)
                 {
                     Some(row) => {
                         let (title, text, hint) = stash_preview(cwd, row);
@@ -1228,7 +1260,7 @@ impl App {
                     None => TextView::new("stash", "nothing stashed"),
                 }
             }
-            (Some(cwd), _) => match row_of(&self.sidebar, panel) {
+            (Some(cwd), _) => match row_of(&self.git_changes, panel) {
                 Some(row) => {
                     let (title, text, hint) = row_preview(cwd, panel, row);
                     TextView::new(title, &text).with_diff(hint)
@@ -1237,41 +1269,40 @@ impl App {
             },
             _ => TextView::new(panel.label(), "j/k to preview an entry"),
         };
-        self.sidebar.preview = Some(SidebarPreview { key, cwd, view });
-        self.sidebar.preview_stale = false;
+        self.git_changes.preview = Some(GitChangesPreview { key, cwd, view });
+        self.git_changes.preview_stale = false;
     }
 
     /// What the panes are about to preview: the row under the cursor and the
     /// checkout it was read from. Compared against the cached preview so a
     /// cursor that did not move costs nothing.
-    fn sidebar_preview_key(&self) -> (Option<PreviewKey>, Option<std::path::PathBuf>) {
-        let cwd = self.sidebar.cwd.clone();
-        let panel = self.sidebar.panel;
+    fn git_changes_preview_key(&self) -> (Option<PreviewKey>, Option<std::path::PathBuf>) {
+        let cwd = self.git_changes.cwd.clone();
+        let panel = self.git_changes.panel;
         let key = match panel {
             Panel::Files => self
-                .sidebar
+                .git_changes
                 .entries
-                .get(self.sidebar.selected)
-                .and_then(|row| row_key(row, &self.sidebar.changes))
+                .get(self.git_changes.selected)
+                .and_then(|row| row_key(row, &self.git_changes.changes))
                 .map(PreviewKey::Files),
             Panel::Branches => self
-                .sidebar
+                .git_changes
                 .branch_rows
-                .get(self.sidebar.cursor(Panel::Branches).selected)
+                .get(self.git_changes.cursor(Panel::Branches).selected)
                 .map(|row| PreviewKey::Branch(row.name.clone())),
             Panel::Commits => self
-                .sidebar
+                .git_changes
                 .commit_rows
-                .get(self.sidebar.cursor(Panel::Commits).selected)
+                .get(self.git_changes.cursor(Panel::Commits).selected)
                 .map(|row| PreviewKey::Commit(row.hash.clone())),
             Panel::Stash => self
-                .sidebar
+                .git_changes
                 .stash_rows
-                .get(self.sidebar.cursor(Panel::Stash).selected)
+                .get(self.git_changes.cursor(Panel::Stash).selected)
                 .map(|row| PreviewKey::Stash(row.reference.clone())),
-            _ => {
-                row_of(&self.sidebar, panel).map(|row| PreviewKey::Generic(panel, row.key.clone()))
-            }
+            _ => row_of(&self.git_changes, panel)
+                .map(|row| PreviewKey::Generic(panel, row.key.clone())),
         };
         (key, cwd)
     }
@@ -1280,57 +1311,60 @@ impl App {
     /// cursor faster than `git diff` answers, so each move only starts the
     /// timer; the diff is built after `PREVIEW_DEBOUNCE` of quiet, and the
     /// previous diff stays on screen meanwhile instead of flashing empty.
-    pub(super) fn poll_sidebar_preview(&mut self) {
-        let (key, cwd) = self.sidebar_preview_key();
-        if !self.sidebar.preview_stale
+    pub(super) fn poll_git_changes_preview(&mut self) {
+        let (key, cwd) = self.git_changes_preview_key();
+        if !self.git_changes.preview_stale
             && self
-                .sidebar
+                .git_changes
                 .preview
                 .as_ref()
                 .is_some_and(|preview| preview.key == key && preview.cwd == cwd)
         {
-            self.sidebar.preview_due = None;
+            self.git_changes.preview_due = None;
             return;
         }
         // Opening the window has nothing to show yet, so the first diff is
         // built at once; waiting would leave the panes blank for a frame. A
         // stale diff is rebuilt at once too: it is already the wrong text.
-        if self.sidebar.preview.is_none() || self.sidebar.preview_stale {
-            self.sidebar.preview_due = None;
-            self.refresh_sidebar_preview();
+        if self.git_changes.preview.is_none() || self.git_changes.preview_stale {
+            self.git_changes.preview_due = None;
+            self.refresh_git_changes_preview();
             return;
         }
-        let due = *self.sidebar.preview_due.get_or_insert_with(Instant::now);
+        let due = *self
+            .git_changes
+            .preview_due
+            .get_or_insert_with(Instant::now);
         if due.elapsed() < PREVIEW_DEBOUNCE {
             return;
         }
-        self.sidebar.preview_due = None;
-        self.refresh_sidebar_preview();
+        self.git_changes.preview_due = None;
+        self.refresh_git_changes_preview();
     }
 
     /// The branch/worktree/commit prompt, centred over the panel. Rendering it
     /// as a dialog keeps the three bands still while a name is typed, which an
     /// inline row at the bottom of the panel could not do.
-    pub(super) fn draw_sidebar_input_popup(&mut self, frame: &mut Frame, area: Rect) {
-        let Some(input) = self.sidebar.input.as_ref() else {
+    pub(super) fn draw_git_changes_input_popup(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(input) = self.git_changes.input.as_ref() else {
             return;
         };
         let theme = self.theme;
         let (title, hint) = match input.kind {
-            SidebarInputKind::Commit => ("commit", "Enter commits the index · Esc cancels"),
-            SidebarInputKind::Amend => ("amend", "Enter rewrites the last commit · Esc cancels"),
-            SidebarInputKind::NewBranch => (
+            GitChangesInputKind::Commit => ("commit", "Enter commits the index · Esc cancels"),
+            GitChangesInputKind::Amend => ("amend", "Enter rewrites the last commit · Esc cancels"),
+            GitChangesInputKind::NewBranch => (
                 "new branch",
                 "Enter creates and checks it out · Esc cancels",
             ),
-            SidebarInputKind::RenameBranch => (
+            GitChangesInputKind::RenameBranch => (
                 "rename branch",
                 "Enter renames it · Ctrl-u clears the line · Esc cancels",
             ),
-            SidebarInputKind::NewWorktree => {
+            GitChangesInputKind::NewWorktree => {
                 ("new worktree", "Enter adds the worktree · Esc cancels")
             }
-            SidebarInputKind::Stash => ("stash", "Enter stashes · Esc cancels"),
+            GitChangesInputKind::Stash => ("stash", "Enter stashes · Esc cancels"),
         };
         let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
         if width < 8 || area.height < 3 {
@@ -1368,7 +1402,7 @@ impl App {
 
     /// Draw the cursor's change into the pane area, with the same syntax
     /// highlighting the `Enter` overlay uses.
-    pub(super) fn draw_sidebar_preview(&mut self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw_git_changes_preview(&mut self, frame: &mut Frame, area: Rect) {
         // The panes are not drawn in this mode, so their hit boxes would go
         // stale and keep answering clicks.
         self.pane_areas.clear();
@@ -1381,7 +1415,7 @@ impl App {
         let background = theme.background.unwrap_or_else(|| dialog_background(theme));
         let muted = Style::default().fg(composer_muted(theme)).bg(background);
         let title = self
-            .sidebar
+            .git_changes
             .preview
             .as_ref()
             .map(|preview| preview.view.title.clone())
@@ -1403,7 +1437,7 @@ impl App {
         }
         let height = inner.height as usize;
         let body: Vec<Line> = {
-            let Some(preview) = self.sidebar.preview.as_mut() else {
+            let Some(preview) = self.git_changes.preview.as_mut() else {
                 return;
             };
             if preview.view.diff.is_some() {
@@ -1430,43 +1464,43 @@ impl App {
         );
     }
 
-    /// Split the body into `(sidebar, panes)` according to `[sidebar]
-    /// position`. `None` means the body stays whole: the panel is off or the
+    /// Split the body into `(window, panes)` according to `[git_changes]
+    /// position`. `None` means the body stays whole: the window is off or the
     /// panes would be squeezed below a readable width.
-    pub(super) fn sidebar_body_split(&self, area: Rect) -> Option<(Rect, Rect)> {
-        if !self.sidebar_visible(area) {
+    pub(super) fn git_changes_body_split(&self, area: Rect) -> Option<(Rect, Rect)> {
+        if !self.git_changes_visible(area) {
             return None;
         }
-        let panel = Constraint::Length(if self.sidebar.fullscreen {
+        let panel = Constraint::Length(if self.git_changes.fullscreen {
             // Half the frame goes to the bands, the rest to the preview.
-            (area.width / 2).max(self.sidebar.width.min(area.width / 2))
+            (area.width / 2).max(self.git_changes.width.min(area.width / 2))
         } else {
-            self.sidebar.width
+            self.git_changes.width
         });
         let panes = Constraint::Min(20);
-        let chunks = match self.sidebar.position {
-            SidebarPosition::Left => Layout::horizontal([panel, panes]).split(area),
-            SidebarPosition::Right => Layout::horizontal([panes, panel]).split(area),
+        let chunks = match self.git_changes.position {
+            GitChangesPosition::Left => Layout::horizontal([panel, panes]).split(area),
+            GitChangesPosition::Right => Layout::horizontal([panes, panel]).split(area),
         };
-        Some(match self.sidebar.position {
-            SidebarPosition::Left => (chunks[0], chunks[1]),
-            SidebarPosition::Right => (chunks[1], chunks[0]),
+        Some(match self.git_changes.position {
+            GitChangesPosition::Left => (chunks[0], chunks[1]),
+            GitChangesPosition::Right => (chunks[1], chunks[0]),
         })
     }
 
-    pub(super) fn clear_sidebar_geometry(&mut self) {
-        self.sidebar.area = Rect::new(0, 0, 0, 0);
-        self.sidebar.rows.clear();
-        self.sidebar.filtering = false;
-        self.sidebar.preview_due = None;
+    pub(super) fn clear_git_changes_geometry(&mut self) {
+        self.git_changes.area = Rect::new(0, 0, 0, 0);
+        self.git_changes.rows.clear();
+        self.git_changes.filtering = false;
+        self.git_changes.preview_due = None;
         // A hidden panel cannot own the keyboard; hand focus back to the prompt
         // so keys keep going somewhere the user can see.
-        if self.focus == Focus::Sidebar {
+        if self.focus == Focus::GitChanges {
             self.focus = Focus::Input;
         }
     }
 
-    fn sidebar_cwd(&self) -> Option<std::path::PathBuf> {
+    fn git_changes_cwd(&self) -> Option<std::path::PathBuf> {
         self.focused_view()
             .map(|view| view.session.cwd.clone())
             .or_else(|| {
@@ -1478,16 +1512,16 @@ impl App {
 
     /// Poll the background scan and start the next one when the result goes
     /// stale. Called from `tick`.
-    pub(super) fn refresh_sidebar(&mut self) {
+    pub(super) fn refresh_git_changes(&mut self) {
         // A finished write reports once, then forces an immediate rescan so the
         // panels show the repository as it is now.
         let finished = self
-            .sidebar
+            .git_changes
             .op
             .as_ref()
             .and_then(|op| op.rx.try_recv().ok());
         if let Some(result) = finished {
-            self.sidebar.op = None;
+            self.git_changes.op = None;
             self.status = if result.ok {
                 result.summary
             } else {
@@ -1495,40 +1529,40 @@ impl App {
             };
             // A mixed discard queues its `clean` behind its `checkout`; the
             // second half only runs once the first one succeeded.
-            if result.ok && !self.sidebar.queued_ops.is_empty() {
-                let next = self.sidebar.queued_ops.remove(0);
-                if let Some(cwd) = self.sidebar.cwd.clone() {
-                    self.run_sidebar_op(cwd, next);
+            if result.ok && !self.git_changes.queued_ops.is_empty() {
+                let next = self.git_changes.queued_ops.remove(0);
+                if let Some(cwd) = self.git_changes.cwd.clone() {
+                    self.run_git_changes_op(cwd, next);
                 }
             } else {
-                self.sidebar.queued_ops.clear();
+                self.git_changes.queued_ops.clear();
             }
-            self.sidebar_scanned_at = None;
+            self.git_changes_scanned_at = None;
             // A write can change a file's contents without moving its row
             // (discarding a change, for one), so the cached diff is never
             // trusted once git has written anything.
-            self.sidebar.preview_stale = true;
+            self.git_changes.preview_stale = true;
         }
         let result = self
-            .sidebar_scan
+            .git_changes_scan
             .as_ref()
             .and_then(|scan| scan.rx.try_recv().ok());
         if let Some(result) = result {
             // Staging a change moves its row to another section, so the old
             // index points at a different file afterwards. Remember the path
             // and put the cursor back on it once the tree is rebuilt.
-            let re_rooted = self.sidebar.cwd.as_ref() != Some(&result.cwd);
+            let re_rooted = self.git_changes.cwd.as_ref() != Some(&result.cwd);
             let anchor = if re_rooted {
                 None
             } else {
-                self.files_row_path(self.sidebar.selected)
+                self.files_row_path(self.git_changes.selected)
             };
             // A content-only edit keeps every path, so the cached diff is still
             // the right one: rebuilding it on each 2 s scan would fork `git`
             // forever while the user reads.
-            let tree_changed = self.sidebar.changes.len() != result.changes.len()
+            let tree_changed = self.git_changes.changes.len() != result.changes.len()
                 || self
-                    .sidebar
+                    .git_changes
                     .changes
                     .iter()
                     .zip(&result.changes)
@@ -1539,68 +1573,68 @@ impl App {
                             || old.added != new.added
                             || old.removed != new.removed
                     });
-            self.sidebar_scan = None;
-            self.sidebar_scanned_at = Some(Instant::now());
-            self.sidebar.loading = false;
-            if self.sidebar.cwd.as_ref() != Some(&result.cwd) {
-                self.sidebar.cwd = Some(result.cwd);
-                self.sidebar.selected = 0;
-                self.sidebar.scroll = 0;
-                self.sidebar.flat = [FlatCursor::default(); Panel::ALL.len()];
+            self.git_changes_scan = None;
+            self.git_changes_scanned_at = Some(Instant::now());
+            self.git_changes.loading = false;
+            if self.git_changes.cwd.as_ref() != Some(&result.cwd) {
+                self.git_changes.cwd = Some(result.cwd);
+                self.git_changes.selected = 0;
+                self.git_changes.scroll = 0;
+                self.git_changes.flat = [FlatCursor::default(); Panel::ALL.len()];
                 // A filter typed for the old checkout would hide everything in
                 // the new one, which reads as an empty repository.
-                self.sidebar.query.clear();
-                self.sidebar.filtering = false;
+                self.git_changes.query.clear();
+                self.git_changes.filtering = false;
             }
-            self.sidebar.changes = result.changes;
-            self.sidebar.truncated = result.truncated;
-            self.sidebar.branch = result.branch;
-            self.sidebar.worktree = result.worktree;
-            self.sidebar.branch_rows = result.branches;
-            self.sidebar.worktree_rows = result.worktrees;
-            self.sidebar.submodule_rows = result.submodules;
-            self.sidebar.remote_branch_rows = result.remote_branches;
-            self.sidebar.tag_rows = result.tags;
-            self.sidebar.commit_rows = result.commits;
-            self.sidebar.reflog_rows = result.reflog;
-            self.sidebar.stash_rows = result.stashes;
-            self.rebuild_sidebar_rows();
-            self.sidebar.clamp_cursors();
+            self.git_changes.changes = result.changes;
+            self.git_changes.truncated = result.truncated;
+            self.git_changes.branch = result.branch;
+            self.git_changes.worktree = result.worktree;
+            self.git_changes.branch_rows = result.branches;
+            self.git_changes.worktree_rows = result.worktrees;
+            self.git_changes.submodule_rows = result.submodules;
+            self.git_changes.remote_branch_rows = result.remote_branches;
+            self.git_changes.tag_rows = result.tags;
+            self.git_changes.commit_rows = result.commits;
+            self.git_changes.reflog_rows = result.reflog;
+            self.git_changes.stash_rows = result.stashes;
+            self.rebuild_git_changes_rows();
+            self.git_changes.clamp_cursors();
             if let Some(path) = anchor {
-                self.select_sidebar_path(&path);
+                self.select_git_changes_path(&path);
             }
             // Sticky: a write reports stale before its forced rescan lands, and
             // that rescan must not clear it just because the rows look the same.
-            self.sidebar.preview_stale |= tree_changed;
+            self.git_changes.preview_stale |= tree_changed;
         }
-        if !self.sidebar.enabled || self.sidebar_scan.is_some() {
+        if !self.git_changes.enabled || self.git_changes_scan.is_some() {
             return;
         }
         // Focusing a pane in another directory re-roots the panel right away
         // instead of waiting for the periodic refresh.
         if self
-            .sidebar_cwd()
-            .is_some_and(|cwd| self.sidebar.cwd.as_ref() != Some(&cwd))
+            .git_changes_cwd()
+            .is_some_and(|cwd| self.git_changes.cwd.as_ref() != Some(&cwd))
         {
-            self.sidebar_scanned_at = None;
+            self.git_changes_scanned_at = None;
         }
         // Building a preview shells out to git, so it waits for the cursor to
         // settle instead of running between every keystroke.
-        if self.sidebar_preview_active() && !self.sidebar.loading {
-            self.poll_sidebar_preview();
+        if self.git_changes_preview_active() && !self.git_changes.loading {
+            self.poll_git_changes_preview();
         }
         let stale = self
-            .sidebar_scanned_at
+            .git_changes_scanned_at
             .is_none_or(|at| at.elapsed() >= SCAN_INTERVAL);
         if stale {
-            self.start_sidebar_scan();
+            self.start_git_changes_scan();
         }
     }
 
-    fn start_sidebar_scan(&mut self) {
-        let Some(cwd) = self.sidebar_cwd() else {
-            self.sidebar.changes.clear();
-            self.rebuild_sidebar_rows();
+    fn start_git_changes_scan(&mut self) {
+        let Some(cwd) = self.git_changes_cwd() else {
+            self.git_changes.changes.clear();
+            self.rebuild_git_changes_rows();
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -1608,7 +1642,7 @@ impl App {
         // A failed spawn leaves the panel showing the previous result; the next
         // tick retries, so the UI never blocks on git.
         if std::thread::Builder::new()
-            .name("eix-sidebar".into())
+            .name("eix-git-changes".into())
             .spawn(move || {
                 let scan = scan_changes(&scanned);
                 let _ = tx.send(ScanResult {
@@ -1631,24 +1665,24 @@ impl App {
         {
             return;
         }
-        self.sidebar_scan = Some(Scan { rx });
-        self.sidebar.loading = true;
+        self.git_changes_scan = Some(Scan { rx });
+        self.git_changes.loading = true;
     }
 
     /// Rebuild the visible rows from the changes, the folded groups and
     /// directories, and the filter, keeping the cursor on the same row when it
     /// is still listed.
-    fn rebuild_sidebar_rows(&mut self) {
+    fn rebuild_git_changes_rows(&mut self) {
         let focused = self
-            .sidebar
+            .git_changes
             .entries
-            .get(self.sidebar.selected)
-            .and_then(|row| row_key(row, &self.sidebar.changes));
-        let needle = self.sidebar.query.to_lowercase();
+            .get(self.git_changes.selected)
+            .and_then(|row| row_key(row, &self.git_changes.changes));
+        let needle = self.git_changes.query.to_lowercase();
         let mut rows = Vec::new();
         for stage in Stage::ALL {
             let matching: Vec<usize> = self
-                .sidebar
+                .git_changes
                 .changes
                 .iter()
                 .enumerate()
@@ -1665,12 +1699,12 @@ impl App {
                 stage,
                 count: matching.len(),
             });
-            if self.sidebar.collapsed[stage.index()] {
+            if self.git_changes.collapsed[stage.index()] {
                 continue;
             }
             let mut tree = DirTree::default();
             for index in matching {
-                let parts: Vec<&str> = self.sidebar.changes[index].path.split('/').collect();
+                let parts: Vec<&str> = self.git_changes.changes[index].path.split('/').collect();
                 tree.insert(&parts, index);
             }
             push_tree_rows(
@@ -1678,64 +1712,70 @@ impl App {
                 stage,
                 "",
                 0,
-                &self.sidebar.folded,
-                &self.sidebar.changes,
+                &self.git_changes.folded,
+                &self.git_changes.changes,
                 &mut rows,
             );
         }
-        self.sidebar.entries = rows;
+        self.git_changes.entries = rows;
         if let Some(key) = focused {
             if let Some(index) = self
-                .sidebar
+                .git_changes
                 .entries
                 .iter()
-                .position(|row| row_key(row, &self.sidebar.changes).as_ref() == Some(&key))
+                .position(|row| row_key(row, &self.git_changes.changes).as_ref() == Some(&key))
             {
-                self.sidebar.selected = index;
+                self.git_changes.selected = index;
             }
         }
-        self.clamp_sidebar_selection();
-        self.snap_sidebar_selection();
+        self.clamp_git_changes_selection();
+        self.snap_git_changes_selection();
     }
 
-    fn clamp_sidebar_selection(&mut self) {
-        if self.sidebar.entries.is_empty() {
-            self.sidebar.selected = 0;
-            self.sidebar.scroll = 0;
+    fn clamp_git_changes_selection(&mut self) {
+        if self.git_changes.entries.is_empty() {
+            self.git_changes.selected = 0;
+            self.git_changes.scroll = 0;
             return;
         }
-        self.sidebar.selected = self.sidebar.selected.min(self.sidebar.entries.len() - 1);
+        self.git_changes.selected = self
+            .git_changes
+            .selected
+            .min(self.git_changes.entries.len() - 1);
     }
 
     /// Keep the cursor on a row `j`/`k` could have stopped on. Expanded stage
     /// headers are context, so the cursor prefers the directory or file under
     /// them; a folded stage's header is a stop in its own right.
-    fn snap_sidebar_selection(&mut self) {
-        if self.sidebar.entries.is_empty() {
+    fn snap_git_changes_selection(&mut self) {
+        if self.git_changes.entries.is_empty() {
             return;
         }
-        let collapsed = self.sidebar.collapsed;
-        if self.sidebar.entries[self.sidebar.selected].is_stop(&collapsed) {
+        let collapsed = self.git_changes.collapsed;
+        if self.git_changes.entries[self.git_changes.selected].is_stop(&collapsed) {
             return;
         }
-        if let Some(index) = (self.sidebar.selected..self.sidebar.entries.len())
-            .find(|index| self.sidebar.entries[*index].is_stop(&collapsed))
+        if let Some(index) = (self.git_changes.selected..self.git_changes.entries.len())
+            .find(|index| self.git_changes.entries[*index].is_stop(&collapsed))
         {
-            self.sidebar.selected = index;
+            self.git_changes.selected = index;
             return;
         }
-        if let Some(index) = (0..self.sidebar.selected)
+        if let Some(index) = (0..self.git_changes.selected)
             .rev()
-            .find(|index| self.sidebar.entries[*index].is_stop(&collapsed))
+            .find(|index| self.git_changes.entries[*index].is_stop(&collapsed))
         {
-            self.sidebar.selected = index;
+            self.git_changes.selected = index;
         }
     }
 
     /// The path the files cursor is on, as a rebuild can still find it. A stage
     /// header has no path of its own, so it anchors nothing.
     fn files_row_path(&self, index: usize) -> Option<String> {
-        match row_key(self.sidebar.entries.get(index)?, &self.sidebar.changes)? {
+        match row_key(
+            self.git_changes.entries.get(index)?,
+            &self.git_changes.changes,
+        )? {
             RowKey::Dir(_, path) | RowKey::File(_, path) => Some(path),
             RowKey::Header(_) => None,
         }
@@ -1745,11 +1785,11 @@ impl App {
     /// from one stage to another, which renumbers every row: the path, not the
     /// index, is what the user was looking at. A file that disappeared (staged
     /// and committed, discarded) falls back to the nearest directory holding it.
-    fn select_sidebar_path(&mut self, path: &str) {
+    fn select_git_changes_path(&mut self, path: &str) {
         let mut file = None;
         let mut dir = None;
-        for (index, row) in self.sidebar.entries.iter().enumerate() {
-            match row_key(row, &self.sidebar.changes) {
+        for (index, row) in self.git_changes.entries.iter().enumerate() {
+            match row_key(row, &self.git_changes.changes) {
                 Some(RowKey::File(_, candidate)) if candidate == path => {
                     file = Some(index);
                     break;
@@ -1767,30 +1807,30 @@ impl App {
             }
         }
         if let Some(index) = file.or(dir) {
-            self.sidebar.selected = index;
-            self.snap_sidebar_selection();
+            self.git_changes.selected = index;
+            self.snap_git_changes_selection();
         }
     }
 
-    fn focus_sidebar(&mut self) {
-        self.focus = Focus::Sidebar;
+    fn focus_git_changes(&mut self) {
+        self.focus = Focus::GitChanges;
         self.pending_leader = false;
         self.esc_at = None;
     }
 
     /// Move the cursor by `delta` stops, stepping over expanded stage headers.
-    fn move_sidebar(&mut self, delta: isize) {
-        if delta == 0 || self.sidebar.entries.is_empty() {
+    fn move_git_changes(&mut self, delta: isize) {
+        if delta == 0 || self.git_changes.entries.is_empty() {
             return;
         }
-        let collapsed = self.sidebar.collapsed;
+        let collapsed = self.git_changes.collapsed;
         let step: isize = if delta > 0 { 1 } else { -1 };
-        let mut index = self.sidebar.selected as isize;
+        let mut index = self.git_changes.selected as isize;
         for _ in 0..delta.unsigned_abs() {
             let mut probe = index + step;
             let mut landed = false;
-            while probe >= 0 && (probe as usize) < self.sidebar.entries.len() {
-                if self.sidebar.entries[probe as usize].is_stop(&collapsed) {
+            while probe >= 0 && (probe as usize) < self.git_changes.entries.len() {
+                if self.git_changes.entries[probe as usize].is_stop(&collapsed) {
                     index = probe;
                     landed = true;
                     break;
@@ -1801,21 +1841,21 @@ impl App {
                 break;
             }
         }
-        self.sidebar.selected = index.max(0) as usize;
+        self.git_changes.selected = index.max(0) as usize;
         // Restart the preview timer: the row under the cursor changed, and the
         // old deadline must not fire a diff for a row the user already left.
-        self.sidebar.preview_due = None;
+        self.git_changes.preview_due = None;
     }
 
     /// Fold or unfold whatever the cursor is in: a directory folds itself, a
     /// file folds the directory holding it, and a stage header folds the stage.
     /// A folded directory keeps its own row, so the cursor stays on it and
     /// `Tab` immediately unfolds it again.
-    fn toggle_sidebar_fold(&mut self) {
-        let target = match self.sidebar.entries.get(self.sidebar.selected) {
+    fn toggle_git_changes_fold(&mut self) {
+        let target = match self.git_changes.entries.get(self.git_changes.selected) {
             Some(ChangeRow::Header { stage, .. }) => FoldTarget::Stage(*stage),
             Some(ChangeRow::Dir { stage, path, .. }) => FoldTarget::Dir(*stage, path.clone()),
-            Some(ChangeRow::File { index, .. }) => match self.sidebar.changes.get(*index) {
+            Some(ChangeRow::File { index, .. }) => match self.git_changes.changes.get(*index) {
                 Some(change) => match change.path.rsplit_once('/') {
                     Some((dir, _)) => FoldTarget::Dir(change.stage, dir.to_string()),
                     // A file at the repository root has no directory of its own,
@@ -1828,47 +1868,52 @@ impl App {
         };
         match target {
             FoldTarget::Stage(stage) => {
-                self.sidebar.collapsed[stage.index()] = !self.sidebar.collapsed[stage.index()];
-                self.rebuild_sidebar_rows();
+                self.git_changes.collapsed[stage.index()] =
+                    !self.git_changes.collapsed[stage.index()];
+                self.rebuild_git_changes_rows();
             }
             FoldTarget::Dir(stage, path) => {
                 let key = (stage, path.clone());
-                if !self.sidebar.folded.remove(&key) {
-                    self.sidebar.folded.insert(key);
+                if !self.git_changes.folded.remove(&key) {
+                    self.git_changes.folded.insert(key);
                 }
-                self.rebuild_sidebar_rows();
+                self.rebuild_git_changes_rows();
                 // Folding from a file removes that file's row, so move the
                 // cursor onto the directory that swallowed it.
-                if let Some(index) = self.sidebar.entries.iter().position(|row| {
+                if let Some(index) = self.git_changes.entries.iter().position(|row| {
                     matches!(row, ChangeRow::Dir { stage: row_stage, path: row_path, .. }
                         if *row_stage == stage && *row_path == path)
                 }) {
-                    self.sidebar.selected = index;
+                    self.git_changes.selected = index;
                 }
             }
         }
-        self.snap_sidebar_selection();
+        self.snap_git_changes_selection();
     }
 
     /// Open the cursor's entry in the scrollable overlay: a change, a branch's
     /// log, a commit's patch or a stash's contents.
-    fn open_sidebar_diff(&mut self) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+    fn open_git_changes_diff(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
-        let (title, text, hint) = match self.sidebar.panel {
+        let (title, text, hint) = match self.git_changes.panel {
             Panel::Files => {
-                let row = self.sidebar.entries.get(self.sidebar.selected).cloned();
-                match change_preview(Some(&cwd), row.as_ref(), &self.sidebar.changes) {
+                let row = self
+                    .git_changes
+                    .entries
+                    .get(self.git_changes.selected)
+                    .cloned();
+                match change_preview(Some(&cwd), row.as_ref(), &self.git_changes.changes) {
                     Some(preview) => preview,
                     None => return,
                 }
             }
             Panel::Branches => {
                 match self
-                    .sidebar
+                    .git_changes
                     .branch_rows
-                    .get(self.sidebar.cursor(Panel::Branches).selected)
+                    .get(self.git_changes.cursor(Panel::Branches).selected)
                 {
                     Some(row) => branch_preview(&cwd, row),
                     None => return,
@@ -1876,9 +1921,9 @@ impl App {
             }
             Panel::Commits => {
                 match self
-                    .sidebar
+                    .git_changes
                     .commit_rows
-                    .get(self.sidebar.cursor(Panel::Commits).selected)
+                    .get(self.git_changes.cursor(Panel::Commits).selected)
                 {
                     Some(row) => commit_preview(&cwd, row),
                     None => return,
@@ -1886,16 +1931,16 @@ impl App {
             }
             Panel::Stash => {
                 match self
-                    .sidebar
+                    .git_changes
                     .stash_rows
-                    .get(self.sidebar.cursor(Panel::Stash).selected)
+                    .get(self.git_changes.cursor(Panel::Stash).selected)
                 {
                     Some(row) => stash_preview(&cwd, row),
                     None => return,
                 }
             }
-            _ => match row_of(&self.sidebar, self.sidebar.panel) {
-                Some(row) => row_preview(&cwd, self.sidebar.panel, row),
+            _ => match row_of(&self.git_changes, self.git_changes.panel) {
+                Some(row) => row_preview(&cwd, self.git_changes.panel, row),
                 None => return,
             },
         };
@@ -1904,9 +1949,9 @@ impl App {
 
     /// Path the cursor acts on: the file itself, or the directory row.
     fn selected_path(&self) -> Option<(String, Stage)> {
-        match self.sidebar.entries.get(self.sidebar.selected) {
+        match self.git_changes.entries.get(self.git_changes.selected) {
             Some(ChangeRow::File { index, .. }) => {
-                let change = self.sidebar.changes.get(*index)?;
+                let change = self.git_changes.changes.get(*index)?;
                 Some((change.path.clone(), change.stage))
             }
             Some(ChangeRow::Dir { stage, path, .. }) => Some((path.clone(), *stage)),
@@ -1917,44 +1962,46 @@ impl App {
     /// Rows a `v` range covers, cursor included. `None` when no range is
     /// active; a one-row range is the plain cursor and behaves like it.
     fn range_bounds(&self) -> Option<(usize, usize)> {
-        let anchor_key = self.sidebar.range_anchor.as_ref()?;
+        let anchor_key = self.git_changes.range_anchor.as_ref()?;
         // Resolve the anchor through its row key: a rescan can move the rows
         // under the range (staging rewrites the list) without the user's
         // selection following the wrong file.
-        let anchor = self
-            .sidebar
-            .entries
-            .iter()
-            .position(|row| row_key(row, &self.sidebar.changes).as_ref() == Some(anchor_key))?;
-        let last = self.sidebar.entries.len().saturating_sub(1);
+        let anchor =
+            self.git_changes.entries.iter().position(|row| {
+                row_key(row, &self.git_changes.changes).as_ref() == Some(anchor_key)
+            })?;
+        let last = self.git_changes.entries.len().saturating_sub(1);
         let anchor = anchor.min(last);
-        let cursor = self.sidebar.selected.min(last);
+        let cursor = self.git_changes.selected.min(last);
         Some((anchor.min(cursor), anchor.max(cursor)))
     }
 
     /// `v`: start a range on the cursor, or drop the one already open.
     fn toggle_range_select(&mut self) {
-        if self.sidebar.range_anchor.take().is_some() {
+        if self.git_changes.range_anchor.take().is_some() {
             self.status = "range off".into();
             return;
         }
-        if self.sidebar.entries.is_empty() {
+        if self.git_changes.entries.is_empty() {
             return;
         }
         let anchor = row_key(
-            &self.sidebar.entries[self.sidebar.selected.min(self.sidebar.entries.len() - 1)],
-            &self.sidebar.changes,
+            &self.git_changes.entries[self
+                .git_changes
+                .selected
+                .min(self.git_changes.entries.len() - 1)],
+            &self.git_changes.changes,
         );
         let Some(anchor) = anchor.filter(|key| !matches!(key, RowKey::Header(_))) else {
             self.status = "start the range on a file or a directory".into();
             return;
         };
-        self.sidebar.range_anchor = Some(anchor);
+        self.git_changes.range_anchor = Some(anchor);
         self.status = "range on · j/k extends · s stage · u unstage · d discard · Esc off".into();
     }
 
     fn clear_range_select(&mut self) {
-        self.sidebar.range_anchor = None;
+        self.git_changes.range_anchor = None;
     }
 
     /// Paths the cursor acts on: the single row, or every file and directory
@@ -1965,10 +2012,10 @@ impl App {
             return self.selected_path().into_iter().collect();
         };
         let mut paths = Vec::new();
-        for row in self.sidebar.entries.iter().take(last + 1).skip(first) {
+        for row in self.git_changes.entries.iter().take(last + 1).skip(first) {
             match row {
                 ChangeRow::File { index, .. } => {
-                    if let Some(change) = self.sidebar.changes.get(*index) {
+                    if let Some(change) = self.git_changes.changes.get(*index) {
                         paths.push((change.path.clone(), change.stage));
                     }
                 }
@@ -1995,13 +2042,13 @@ impl App {
 
     /// `c` on a ref: put its name on the clipboard.
     fn copy_selected_name(&mut self) {
-        let name = match self.sidebar.panel {
+        let name = match self.git_changes.panel {
             Panel::Branches => self
-                .sidebar
+                .git_changes
                 .branch_rows
-                .get(self.sidebar.cursor(Panel::Branches).selected)
+                .get(self.git_changes.cursor(Panel::Branches).selected)
                 .map(|row| row.name.clone()),
-            panel => row_of(&self.sidebar, panel).map(|row| row.key.clone()),
+            panel => row_of(&self.git_changes, panel).map(|row| row.key.clone()),
         };
         let Some(name) = name else {
             return;
@@ -2011,8 +2058,8 @@ impl App {
     }
 
     /// `?`: the keys of the focused panel plus the ones shared by all of them.
-    fn open_sidebar_help(&mut self) {
-        let panel = self.sidebar.panel;
+    fn open_git_changes_help(&mut self) {
+        let panel = self.git_changes.panel;
         let mut text = String::new();
         text.push_str(&format!("{}\n\n", panel.label()));
         text.push_str(&format!("  {}\n\n", panel.hint()));
@@ -2047,43 +2094,44 @@ impl App {
 
     /// Cursor movement, paging and jumps, routed to the visible panel.
     fn move_panel(&mut self, delta: isize) {
-        let panel = self.sidebar.panel;
+        let panel = self.git_changes.panel;
         if panel == Panel::Files {
-            self.move_sidebar(delta);
+            self.move_git_changes(delta);
             return;
         }
-        let len = self.sidebar.len(panel);
-        let cursor = self.sidebar.cursor_mut(panel);
+        let len = self.git_changes.len(panel);
+        let cursor = self.git_changes.cursor_mut(panel);
         cursor.selected = step_index(cursor.selected, delta, len);
         // The old diff stays on screen until the cursor settles: blanking it
         // here would blank the panes on every step of a held `j`.
-        self.sidebar.preview_due = None;
+        self.git_changes.preview_due = None;
     }
 
     fn jump_panel(&mut self, last: bool) {
-        let panel = self.sidebar.panel;
+        let panel = self.git_changes.panel;
         if panel == Panel::Files {
-            self.sidebar.selected = if last {
-                self.sidebar.entries.len().saturating_sub(1)
+            self.git_changes.selected = if last {
+                self.git_changes.entries.len().saturating_sub(1)
             } else {
                 0
             };
-            self.snap_sidebar_selection();
+            self.snap_git_changes_selection();
         } else {
-            let len = self.sidebar.len(panel);
-            self.sidebar.cursor_mut(panel).selected = if last { len.saturating_sub(1) } else { 0 };
+            let len = self.git_changes.len(panel);
+            self.git_changes.cursor_mut(panel).selected =
+                if last { len.saturating_sub(1) } else { 0 };
         }
-        self.sidebar.preview_due = None;
+        self.git_changes.preview_due = None;
     }
 
     fn select_panel(&mut self, panel: Panel) {
-        if self.sidebar.panel == panel {
+        if self.git_changes.panel == panel {
             return;
         }
-        self.sidebar.panel = panel;
-        self.sidebar.range_anchor = None;
-        self.sidebar.band[panel.section().index()] = panel;
-        self.sidebar.preview_due = None;
+        self.git_changes.panel = panel;
+        self.git_changes.range_anchor = None;
+        self.git_changes.band[panel.section().index()] = panel;
+        self.git_changes.preview_due = None;
         self.status = format!(
             "{} · j/k move · Enter opens · {}",
             panel.label(),
@@ -2093,10 +2141,10 @@ impl App {
 
     /// `1`–`3`: focus a band, showing whichever panel it last had.
     fn select_section(&mut self, section: Section) {
-        let panel = self.sidebar.band[section.index()];
-        self.sidebar.panel = panel;
-        self.sidebar.range_anchor = None;
-        self.sidebar.preview_due = None;
+        let panel = self.git_changes.band[section.index()];
+        self.git_changes.panel = panel;
+        self.git_changes.range_anchor = None;
+        self.git_changes.preview_due = None;
         self.status = format!(
             "{} · j/k move · Enter opens · {}",
             panel.label(),
@@ -2108,20 +2156,20 @@ impl App {
     /// restore the panel that band was showing.
     fn step_section(&mut self, delta: isize) {
         let len = Section::ALL.len() as isize;
-        let index = self.sidebar.panel.section().index() as isize;
+        let index = self.git_changes.panel.section().index() as isize;
         let section = Section::ALL[(index + delta).rem_euclid(len) as usize];
         self.select_section(section);
     }
 
     fn page_panel(&mut self, direction: isize) {
-        let area = self.sidebar.section_areas[self.sidebar.panel.section().index()];
+        let area = self.git_changes.section_areas[self.git_changes.panel.section().index()];
         let page = (area.height.saturating_sub(2) as isize).max(1);
         self.move_panel(page * direction);
     }
 
     /// `Ctrl-e`/`Ctrl-y`: half a screen, the page size lazygit scrolls by.
     fn half_page_panel(&mut self, direction: isize) {
-        let area = self.sidebar.section_areas[self.sidebar.panel.section().index()];
+        let area = self.git_changes.section_areas[self.git_changes.panel.section().index()];
         let page = (area.height.saturating_sub(2) as isize).max(1);
         self.move_panel((page / 2).max(1) * direction);
     }
@@ -2130,7 +2178,7 @@ impl App {
     /// range that straddles both halves does the useful thing instead of
     /// failing on the first row.
     fn stage_selected(&mut self) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
         let targets = self.target_paths();
@@ -2152,12 +2200,12 @@ impl App {
         args.extend(paths);
         self.status = format!("staging {label}…");
         self.clear_range_select();
-        self.run_sidebar_op(cwd, args);
+        self.run_git_changes_op(cwd, args);
     }
 
     /// Take every staged path the range covers back out of the index.
     fn unstage_selected(&mut self) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
         let targets = self.target_paths();
@@ -2184,7 +2232,7 @@ impl App {
         args.extend(paths);
         self.status = format!("unstaging {label}…");
         self.clear_range_select();
-        self.run_sidebar_op(cwd, args);
+        self.run_git_changes_op(cwd, args);
     }
 
     /// Ask before throwing away worktree changes. A range can mix tracked and
@@ -2239,7 +2287,7 @@ impl App {
             args
         };
         self.clear_range_select();
-        self.sidebar.confirm = Some(SidebarConfirm {
+        self.git_changes.confirm = Some(GitChangesConfirm {
             summary,
             args,
             then,
@@ -2249,17 +2297,17 @@ impl App {
     /// `a`: stage everything, like lazygit's stage-all. One `git add -A` is
     /// both faster and atomic compared to adding each row in turn.
     fn stage_all(&mut self) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
         self.clear_range_select();
-        self.run_sidebar_op(cwd, vec!["add".into(), "-A".into()]);
+        self.run_git_changes_op(cwd, vec!["add".into(), "-A".into()]);
     }
 
     /// `D`: throw away every unstaged and untracked change, after asking.
     fn discard_all(&mut self) {
         if self
-            .sidebar
+            .git_changes
             .changes
             .iter()
             .any(|change| change.stage == Stage::Staged)
@@ -2267,12 +2315,12 @@ impl App {
             self.status = "unstage the index first (u), then discard everything".into();
             return;
         }
-        if self.sidebar.changes.is_empty() {
+        if self.git_changes.changes.is_empty() {
             self.status = "nothing to discard".into();
             return;
         }
         self.clear_range_select();
-        self.sidebar.confirm = Some(SidebarConfirm {
+        self.git_changes.confirm = Some(GitChangesConfirm {
             summary: "discard every unstaged and untracked change? this cannot be undone".into(),
             args: vec!["checkout".into(), "--".into(), ".".into()],
             then: vec![vec!["clean".into(), "-fd".into()]],
@@ -2280,12 +2328,12 @@ impl App {
     }
 
     fn start_commit_input(&mut self, amend: bool) {
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
         let staged = self
-            .sidebar
+            .git_changes
             .changes
             .iter()
             .any(|change| change.stage == Stage::Staged);
@@ -2293,11 +2341,11 @@ impl App {
             self.status = "nothing staged: press s on a change first".into();
             return;
         }
-        self.sidebar.input = Some(SidebarInput {
+        self.git_changes.input = Some(GitChangesInput {
             kind: if amend {
-                SidebarInputKind::Amend
+                GitChangesInputKind::Amend
             } else {
-                SidebarInputKind::Commit
+                GitChangesInputKind::Commit
             },
             input: CmdLine::new('>'),
         });
@@ -2309,12 +2357,12 @@ impl App {
     }
 
     fn start_branch_input(&mut self) {
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
-        self.sidebar.input = Some(SidebarInput {
-            kind: SidebarInputKind::NewBranch,
+        self.git_changes.input = Some(GitChangesInput {
+            kind: GitChangesInputKind::NewBranch,
             input: CmdLine::new('>'),
         });
         self.status = "new branch from HEAD · Enter creates and checks it out".into();
@@ -2323,14 +2371,14 @@ impl App {
     /// `R` on a branch: type a new name, pre-filled with the old one so a typo
     /// can be fixed instead of retyped.
     fn start_rename_branch(&mut self) {
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
         let Some(row) = self
-            .sidebar
+            .git_changes
             .branch_rows
-            .get(self.sidebar.flat[Panel::Branches.index()].selected)
+            .get(self.git_changes.flat[Panel::Branches.index()].selected)
             .cloned()
         else {
             self.status = "pick a branch to rename".into();
@@ -2338,33 +2386,33 @@ impl App {
         };
         let mut input = CmdLine::new('>');
         input.insert_str(&row.name);
-        self.sidebar.rename_base = Some(row.name.clone());
-        self.sidebar.input = Some(SidebarInput {
-            kind: SidebarInputKind::RenameBranch,
+        self.git_changes.rename_base = Some(row.name.clone());
+        self.git_changes.input = Some(GitChangesInput {
+            kind: GitChangesInputKind::RenameBranch,
             input,
         });
         self.status = format!("rename {} · Enter renames it · Esc cancels", row.name);
     }
 
     fn start_stash_input(&mut self) {
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
-        self.sidebar.input = Some(SidebarInput {
-            kind: SidebarInputKind::Stash,
+        self.git_changes.input = Some(GitChangesInput {
+            kind: GitChangesInputKind::Stash,
             input: CmdLine::new('>'),
         });
         self.status = "stash message (optional) · Enter stashes · Esc cancels".into();
     }
 
     fn start_worktree_input(&mut self) {
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
-        self.sidebar.input = Some(SidebarInput {
-            kind: SidebarInputKind::NewWorktree,
+        self.git_changes.input = Some(GitChangesInput {
+            kind: GitChangesInputKind::NewWorktree,
             input: CmdLine::new('>'),
         });
         self.status =
@@ -2372,22 +2420,22 @@ impl App {
     }
 
     fn commit_input_done(&mut self) {
-        let Some(input) = self.sidebar.input.take() else {
+        let Some(input) = self.git_changes.input.take() else {
             return;
         };
         let message = input.input.text.trim().to_string();
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
         let args = match input.kind {
-            SidebarInputKind::Commit => {
+            GitChangesInputKind::Commit => {
                 if message.is_empty() {
                     self.status = "empty message: commit cancelled".into();
                     return;
                 }
                 vec!["commit".into(), "-m".into(), message]
             }
-            SidebarInputKind::Amend => {
+            GitChangesInputKind::Amend => {
                 let mut args = vec!["commit".into(), "--amend".into()];
                 if !message.is_empty() {
                     args.push("-m".into());
@@ -2397,15 +2445,15 @@ impl App {
                 }
                 args
             }
-            SidebarInputKind::NewBranch => {
+            GitChangesInputKind::NewBranch => {
                 if message.is_empty() {
                     self.status = "empty branch name: cancelled".into();
                     return;
                 }
                 vec!["switch".into(), "-c".into(), message]
             }
-            SidebarInputKind::RenameBranch => {
-                let old = self.sidebar.rename_base.take().unwrap_or_default();
+            GitChangesInputKind::RenameBranch => {
+                let old = self.git_changes.rename_base.take().unwrap_or_default();
                 if message.is_empty() {
                     self.status = "empty branch name: cancelled".into();
                     return;
@@ -2416,14 +2464,14 @@ impl App {
                 }
                 vec!["branch".into(), "-m".into(), old, message]
             }
-            SidebarInputKind::NewWorktree => {
+            GitChangesInputKind::NewWorktree => {
                 if message.is_empty() {
                     self.status = "empty worktree path: cancelled".into();
                     return;
                 }
                 vec!["worktree".into(), "add".into(), message]
             }
-            SidebarInputKind::Stash => {
+            GitChangesInputKind::Stash => {
                 let mut args = vec!["stash".into(), "push".into(), "-u".into()];
                 if !message.is_empty() {
                     args.push("-m".into());
@@ -2432,65 +2480,65 @@ impl App {
                 args
             }
         };
-        self.run_sidebar_op(cwd, args);
+        self.run_git_changes_op(cwd, args);
     }
 
-    fn handle_sidebar_input(&mut self, key: KeyEvent) {
+    fn handle_git_changes_input(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Enter => self.commit_input_done(),
             KeyCode::Esc => {
-                self.sidebar.input = None;
-                self.sidebar.rename_base = None;
+                self.git_changes.input = None;
+                self.git_changes.rename_base = None;
                 self.status = "cancelled".into();
             }
             KeyCode::Backspace => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.backspace();
                 }
             }
             KeyCode::Delete => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.delete();
                 }
             }
             KeyCode::Left => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.left();
                 }
             }
             KeyCode::Right => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.right();
                 }
             }
             KeyCode::Home => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.home();
                 }
             }
             KeyCode::End => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.end();
                 }
             }
             KeyCode::Char('u') if ctrl => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.kill_to_start();
                 }
             }
             KeyCode::Char('k') if ctrl => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.kill_to_end();
                 }
             }
             KeyCode::Char('w') if ctrl => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.kill_word();
                 }
             }
             KeyCode::Char(ch) if !ctrl => {
-                if let Some(input) = self.sidebar.input.as_mut() {
+                if let Some(input) = self.git_changes.input.as_mut() {
                     input.input.insert_char(ch);
                 }
             }
@@ -2498,33 +2546,33 @@ impl App {
         }
     }
 
-    fn execute_sidebar_confirm(&mut self, yes: bool) {
+    fn execute_git_changes_confirm(&mut self, yes: bool) {
         // Answering while another write runs used to drop the confirmation on
         // the floor. Keep it up so `y` can be pressed again once git is done.
-        if yes && self.sidebar.op.is_some() {
+        if yes && self.git_changes.op.is_some() {
             self.status = "git is still running: answer again once it finishes".into();
             return;
         }
-        let Some(confirm) = self.sidebar.confirm.take() else {
+        let Some(confirm) = self.git_changes.confirm.take() else {
             return;
         };
         if !yes {
             self.status = "cancelled".into();
             return;
         }
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
-        self.sidebar.queued_ops = confirm.then;
-        self.run_sidebar_op(cwd, confirm.args);
+        self.git_changes.queued_ops = confirm.then;
+        self.run_git_changes_op(cwd, confirm.args);
     }
 
     /// Run a git command on a scratch thread and report the result on the next
     /// tick, so the panel never blocks on the network or a big checkout.
-    fn run_sidebar_op(&mut self, cwd: std::path::PathBuf, args: Vec<String>) {
+    fn run_git_changes_op(&mut self, cwd: std::path::PathBuf, args: Vec<String>) {
         // One write at a time. Replacing `op` would drop the running receiver,
         // silently losing its result and any error it was about to report.
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running: wait for it, then retry".into();
             return;
         }
@@ -2532,7 +2580,7 @@ impl App {
         let shown = args.join(" ");
         let label = shown.clone();
         if std::thread::Builder::new()
-            .name("eix-sidebar-op".into())
+            .name("eix-git-changes-op".into())
             .spawn(move || {
                 let output = std::process::Command::new("git")
                     .args(&args)
@@ -2563,26 +2611,26 @@ impl App {
             self.status = "could not start git".into();
             return;
         }
-        self.sidebar.op = Some(SidebarOp { rx });
+        self.git_changes.op = Some(GitChangesOp { rx });
         self.status = format!("git {label}…");
     }
 
     /// Network and history operations, available from every panel.
-    fn sidebar_remote_op(&mut self, args: &[&str]) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+    fn git_changes_remote_op(&mut self, args: &[&str]) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
-        self.run_sidebar_op(cwd, args.iter().map(|arg| arg.to_string()).collect());
+        self.run_git_changes_op(cwd, args.iter().map(|arg| arg.to_string()).collect());
     }
 
     fn checkout_selected_branch(&mut self) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
         let Some(row) = self
-            .sidebar
+            .git_changes
             .branch_rows
-            .get(self.sidebar.flat[Panel::Branches.index()].selected)
+            .get(self.git_changes.flat[Panel::Branches.index()].selected)
             .cloned()
         else {
             return;
@@ -2591,14 +2639,14 @@ impl App {
             self.status = format!("already on {}", row.name);
             return;
         }
-        self.run_sidebar_op(cwd, vec!["switch".into(), row.name]);
+        self.run_git_changes_op(cwd, vec!["switch".into(), row.name]);
     }
 
     fn delete_selected_branch(&mut self) {
         let Some(row) = self
-            .sidebar
+            .git_changes
             .branch_rows
-            .get(self.sidebar.flat[Panel::Branches.index()].selected)
+            .get(self.git_changes.flat[Panel::Branches.index()].selected)
             .cloned()
         else {
             return;
@@ -2614,7 +2662,7 @@ impl App {
     }
 
     fn delete_selected_tag(&mut self) {
-        let Some(row) = row_of(&self.sidebar, Panel::Tags).cloned() else {
+        let Some(row) = row_of(&self.git_changes, Panel::Tags).cloned() else {
             return;
         };
         self.ask_confirm(
@@ -2630,9 +2678,9 @@ impl App {
         // The checkout is resolved when the confirmed merge runs, so this works
         // even before the scan has reported a cwd.
         let Some(row) = self
-            .sidebar
+            .git_changes
             .branch_rows
-            .get(self.sidebar.flat[Panel::Branches.index()].selected)
+            .get(self.git_changes.flat[Panel::Branches.index()].selected)
             .cloned()
         else {
             return;
@@ -2651,7 +2699,7 @@ impl App {
     /// worktree, so the confirmation here is about the checkout, not its
     /// contents.
     fn delete_selected_worktree(&mut self) {
-        let Some(row) = row_of(&self.sidebar, Panel::Worktrees).cloned() else {
+        let Some(row) = row_of(&self.git_changes, Panel::Worktrees).cloned() else {
             return;
         };
         if row.text.starts_with('*') {
@@ -2666,9 +2714,9 @@ impl App {
 
     fn drop_selected_stash(&mut self) {
         let Some(row) = self
-            .sidebar
+            .git_changes
             .stash_rows
-            .get(self.sidebar.flat[Panel::Stash.index()].selected)
+            .get(self.git_changes.flat[Panel::Stash.index()].selected)
             .cloned()
         else {
             return;
@@ -2682,24 +2730,24 @@ impl App {
     /// `c` in the Commits panel: remember the commit so `v` can replay it,
     /// the same two-step lazygit uses.
     fn copy_selected_commit(&mut self) {
-        let row = if self.sidebar.panel == Panel::Reflog {
-            row_of(&self.sidebar, Panel::Reflog).map(|row| CommitRow {
+        let row = if self.git_changes.panel == Panel::Reflog {
+            row_of(&self.git_changes, Panel::Reflog).map(|row| CommitRow {
                 hash: row.key.clone(),
                 short: row.text.split_whitespace().next().unwrap_or("").to_string(),
                 subject: row.detail.clone(),
                 ..CommitRow::default()
             })
         } else {
-            self.sidebar
+            self.git_changes
                 .commit_rows
-                .get(self.sidebar.cursor(Panel::Commits).selected)
+                .get(self.git_changes.cursor(Panel::Commits).selected)
                 .cloned()
         };
         let Some(row) = row else {
             return;
         };
         let onto = self
-            .sidebar
+            .git_changes
             .branch
             .head
             .clone()
@@ -2708,85 +2756,85 @@ impl App {
             "copied {} · v cherry-picks it onto {onto} · V aborts a conflicted pick",
             row.short
         );
-        self.sidebar.cherry_pick = Some(row);
+        self.git_changes.cherry_pick = Some(row);
     }
 
     /// `v`: replay the copied commit onto the checked-out branch.
     fn paste_cherry_pick(&mut self) {
-        if self.sidebar.op.is_some() {
+        if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
-        let Some(row) = self.sidebar.cherry_pick.clone() else {
+        let Some(row) = self.git_changes.cherry_pick.clone() else {
             self.status = "nothing copied: press c on a commit first".into();
             return;
         };
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
-        self.run_sidebar_op(cwd, vec!["cherry-pick".into(), row.hash]);
+        self.run_git_changes_op(cwd, vec!["cherry-pick".into(), row.hash]);
     }
 
     fn push_current_branch(&mut self) {
-        let Some(cwd) = self.sidebar.cwd.clone() else {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
             return;
         };
-        let Some(head) = self.sidebar.branch.head.clone() else {
+        let Some(head) = self.git_changes.branch.head.clone() else {
             self.status = "detached HEAD: nothing to push".into();
             return;
         };
-        if self.sidebar.branch.upstream.is_some() {
-            self.run_sidebar_op(cwd, vec!["push".into()]);
+        if self.git_changes.branch.upstream.is_some() {
+            self.run_git_changes_op(cwd, vec!["push".into()]);
         } else {
-            self.run_sidebar_op(cwd, vec!["push".into(), "-u".into(), "origin".into(), head]);
+            self.run_git_changes_op(cwd, vec!["push".into(), "-u".into(), "origin".into(), head]);
         }
     }
 
     fn ask_confirm(&mut self, summary: String, args: Vec<String>) {
         self.status = format!("{summary} · y/n");
-        self.sidebar.confirm = Some(SidebarConfirm {
+        self.git_changes.confirm = Some(GitChangesConfirm {
             summary,
             args,
             then: Vec::new(),
         });
     }
 
-    pub(super) fn handle_sidebar_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+    pub(super) fn handle_git_changes_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // A destructive action asks first, and owns the keyboard while it does.
-        if self.sidebar.confirm.is_some() {
+        if self.git_changes.confirm.is_some() {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.execute_sidebar_confirm(true),
+                KeyCode::Char('y') | KeyCode::Char('Y') => self.execute_git_changes_confirm(true),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                    self.execute_sidebar_confirm(false)
+                    self.execute_git_changes_confirm(false)
                 }
                 _ => {}
             }
             return;
         }
         // The commit/branch/stash editor is modal too.
-        if self.sidebar.input.is_some() {
-            self.handle_sidebar_input(key);
+        if self.git_changes.input.is_some() {
+            self.handle_git_changes_input(key);
             return;
         }
         // The filter is modal: every key edits it until Enter or Esc.
-        if self.sidebar.filtering {
+        if self.git_changes.filtering {
             match key.code {
                 KeyCode::Enter => {
-                    self.sidebar.filtering = false;
+                    self.git_changes.filtering = false;
                 }
                 KeyCode::Esc => {
-                    self.sidebar.filtering = false;
-                    self.sidebar.query.clear();
-                    self.rebuild_sidebar_rows();
+                    self.git_changes.filtering = false;
+                    self.git_changes.query.clear();
+                    self.rebuild_git_changes_rows();
                 }
                 KeyCode::Backspace => {
-                    self.sidebar.query.pop();
-                    self.rebuild_sidebar_rows();
+                    self.git_changes.query.pop();
+                    self.rebuild_git_changes_rows();
                 }
                 KeyCode::Char(character) if !ctrl => {
-                    self.sidebar.query.push(character);
-                    self.rebuild_sidebar_rows();
+                    self.git_changes.query.push(character);
+                    self.rebuild_git_changes_rows();
                 }
                 _ => {}
             }
@@ -2818,7 +2866,7 @@ impl App {
             KeyCode::Char('i') | KeyCode::Esc | KeyCode::Char('q') if !ctrl => {
                 // Esc drops an open range before it drops the window, the way
                 // lazygit cancels a selection first.
-                if self.sidebar.range_anchor.is_some() {
+                if self.git_changes.range_anchor.is_some() {
                     self.clear_range_select();
                     self.status = "range off".into();
                 } else {
@@ -2838,58 +2886,58 @@ impl App {
             KeyCode::Char('g') if !ctrl => self.jump_panel(false),
             KeyCode::Char('G') => self.jump_panel(true),
             KeyCode::Char(']') if !ctrl => {
-                let panel = self.sidebar.panel.next(1);
+                let panel = self.git_changes.panel.next(1);
                 self.select_panel(panel);
             }
             KeyCode::Char('[') if !ctrl => {
-                let panel = self.sidebar.panel.next(-1);
+                let panel = self.git_changes.panel.next(-1);
                 self.select_panel(panel);
             }
             // `h`/`l` walk the three bands themselves, wrapping around, so the
             // cursor can leave a band without going back to its tabs.
             KeyCode::Char('h') if !ctrl => self.step_section(-1),
             KeyCode::Char('l') if !ctrl => self.step_section(1),
-            KeyCode::Char('/') if !ctrl && self.sidebar.panel == Panel::Files => {
-                self.sidebar.filtering = true;
-                self.sidebar.query.clear();
-                self.rebuild_sidebar_rows();
+            KeyCode::Char('/') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.git_changes.filtering = true;
+                self.git_changes.query.clear();
+                self.rebuild_git_changes_rows();
             }
             // `?` lists the keys of the focused panel plus the shared ones, in
             // the same scrollable overlay as a diff, so it can be read without
             // leaving the panel.
-            KeyCode::Char('?') => self.open_sidebar_help(),
+            KeyCode::Char('?') => self.open_git_changes_help(),
             // `Tab` folds instead of `Space`: the leader owns the space bar, so
             // one keypress can no longer mean both.
             KeyCode::Tab => {
-                if self.sidebar.panel == Panel::Files {
-                    self.toggle_sidebar_fold();
+                if self.git_changes.panel == Panel::Files {
+                    self.toggle_git_changes_fold();
                 }
             }
             // `z` stays as an alias for folding, for muscle memory from the
             // group-only panel this replaced.
-            KeyCode::Char('z') if !ctrl && self.sidebar.panel == Panel::Files => {
-                self.toggle_sidebar_fold()
+            KeyCode::Char('z') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.toggle_git_changes_fold()
             }
             // Enter acts on the entry: a branch is checked out, everything else
             // opens its full text. `o` always opens.
-            KeyCode::Enter => match self.sidebar.panel {
+            KeyCode::Enter => match self.git_changes.panel {
                 Panel::Branches => self.checkout_selected_branch(),
-                _ => self.open_sidebar_diff(),
+                _ => self.open_git_changes_diff(),
             },
-            KeyCode::Char('o') if !ctrl => self.open_sidebar_diff(),
-            KeyCode::Char('s') if !ctrl && self.sidebar.panel == Panel::Files => {
+            KeyCode::Char('o') if !ctrl => self.open_git_changes_diff(),
+            KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.stage_selected()
             }
             // `a`/`A` stage everything, the two lazygit spellings both work.
             KeyCode::Char('a') | KeyCode::Char('A')
-                if !ctrl && self.sidebar.panel == Panel::Files =>
+                if !ctrl && self.git_changes.panel == Panel::Files =>
             {
                 self.stage_all()
             }
-            KeyCode::Char('u') if !ctrl && self.sidebar.panel == Panel::Files => {
+            KeyCode::Char('u') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.unstage_selected()
             }
-            KeyCode::Char('d') if !ctrl => match self.sidebar.panel {
+            KeyCode::Char('d') if !ctrl => match self.git_changes.panel {
                 Panel::Files => self.discard_selected(),
                 Panel::Branches => self.delete_selected_branch(),
                 Panel::Worktrees => self.delete_selected_worktree(),
@@ -2897,7 +2945,7 @@ impl App {
                 Panel::Tags => self.delete_selected_tag(),
                 _ => {}
             },
-            KeyCode::Char('c') if !ctrl => match self.sidebar.panel {
+            KeyCode::Char('c') if !ctrl => match self.git_changes.panel {
                 Panel::Files => self.start_commit_input(false),
                 // Same as lazygit: `c` yanks the commit, `v` replays it.
                 Panel::Commits | Panel::Reflog => self.copy_selected_commit(),
@@ -2909,74 +2957,76 @@ impl App {
             },
             // `v` is lazygit's range select in the working tree, and its
             // "paste the yanked commit" everywhere the yank can be seen.
-            KeyCode::Char('v') if !ctrl => match self.sidebar.panel {
+            KeyCode::Char('v') if !ctrl => match self.git_changes.panel {
                 Panel::Files => self.toggle_range_select(),
                 Panel::Commits | Panel::Reflog => self.paste_cherry_pick(),
                 _ => {}
             },
             // A cherry-pick that stopped on a conflict can only be resolved in
             // an editor, so offer the way out.
-            KeyCode::Char('V') => self.sidebar_remote_op(&["cherry-pick", "--abort"]),
-            KeyCode::Char('C') if self.sidebar.panel == Panel::Files => {
+            KeyCode::Char('V') => self.git_changes_remote_op(&["cherry-pick", "--abort"]),
+            KeyCode::Char('C') if self.git_changes.panel == Panel::Files => {
                 self.start_commit_input(true)
             }
-            KeyCode::Char('n') if !ctrl && self.sidebar.panel == Panel::Branches => {
+            KeyCode::Char('n') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.start_branch_input()
             }
             // Worktrees: `n` adds one, `d` removes it.
-            KeyCode::Char('n') if !ctrl && self.sidebar.panel == Panel::Worktrees => {
+            KeyCode::Char('n') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
                 self.start_worktree_input()
             }
             // `m` merges the branch under the cursor into the checked-out one.
-            KeyCode::Char('m') if !ctrl && self.sidebar.panel == Panel::Branches => {
+            KeyCode::Char('m') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.merge_selected_branch()
             }
-            KeyCode::Char('R') if !ctrl && self.sidebar.panel == Panel::Branches => {
+            KeyCode::Char('R') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.start_rename_branch()
             }
-            KeyCode::Char('D') if !ctrl && self.sidebar.panel == Panel::Files => self.discard_all(),
+            KeyCode::Char('D') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.discard_all()
+            }
             KeyCode::Char('S') => self.start_stash_input(),
             // Hand the path to the prompt, the same value the file picker
             // produces, so it can be asked about in place.
-            KeyCode::Char('p') if !ctrl && self.sidebar.panel == Panel::Files => {
+            KeyCode::Char('p') if !ctrl && self.git_changes.panel == Panel::Files => {
                 if let Some((path, _)) = self.selected_path() {
                     self.insert_prompt(&format!("@{path}"));
                 }
             }
             KeyCode::Char('r') if !ctrl => {
-                self.sidebar_scanned_at = None;
+                self.git_changes_scanned_at = None;
                 self.status = "refreshing…".into();
             }
-            KeyCode::Char('F') => self.sidebar_remote_op(&["fetch", "--all", "--prune"]),
-            KeyCode::Char('L') => self.sidebar_remote_op(&["pull", "--ff-only"]),
+            KeyCode::Char('F') => self.git_changes_remote_op(&["fetch", "--all", "--prune"]),
+            KeyCode::Char('L') => self.git_changes_remote_op(&["pull", "--ff-only"]),
             KeyCode::Char('P') => self.push_current_branch(),
-            KeyCode::Char('a') if !ctrl && self.sidebar.panel == Panel::Stash => {
+            KeyCode::Char('a') if !ctrl && self.git_changes.panel == Panel::Stash => {
                 if let Some(row) = self
-                    .sidebar
+                    .git_changes
                     .stash_rows
-                    .get(self.sidebar.flat[Panel::Stash.index()].selected)
+                    .get(self.git_changes.flat[Panel::Stash.index()].selected)
                 {
                     let reference = row.reference.clone();
-                    self.sidebar_remote_op(&["stash", "apply", &reference]);
+                    self.git_changes_remote_op(&["stash", "apply", &reference]);
                 }
             }
-            KeyCode::Char('x') if !ctrl && self.sidebar.panel == Panel::Stash => {
+            KeyCode::Char('x') if !ctrl && self.git_changes.panel == Panel::Stash => {
                 if let Some(row) = self
-                    .sidebar
+                    .git_changes
                     .stash_rows
-                    .get(self.sidebar.flat[Panel::Stash.index()].selected)
+                    .get(self.git_changes.flat[Panel::Stash.index()].selected)
                 {
                     let reference = row.reference.clone();
-                    self.sidebar_remote_op(&["stash", "pop", &reference]);
+                    self.git_changes_remote_op(&["stash", "pop", &reference]);
                 }
             }
             _ => {}
         }
     }
 
-    /// Return true when the mouse event landed in the sidebar and was handled.
-    pub(super) fn sidebar_mouse(&mut self, mouse: MouseEvent) -> bool {
-        let area = self.sidebar.area;
+    /// Return true when the mouse event landed in the window and was handled.
+    pub(super) fn git_changes_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let area = self.git_changes.area;
         if area.width == 0 || area.height == 0 {
             return false;
         }
@@ -2993,7 +3043,7 @@ impl App {
                 // not a row of the panel, and clicking `2 branches` switches the
                 // band the way `Tab` and the `2` key do.
                 let tab = self
-                    .sidebar
+                    .git_changes
                     .tabs
                     .iter()
                     .find(|tab| {
@@ -3003,7 +3053,7 @@ impl App {
                     })
                     .copied();
                 let hit = self
-                    .sidebar
+                    .git_changes
                     .rows
                     .iter()
                     .find(|hit| {
@@ -3012,32 +3062,32 @@ impl App {
                             && mouse.row == hit.rect.y
                     })
                     .copied();
-                self.focus_sidebar();
+                self.focus_git_changes();
                 if let Some(tab) = tab {
                     self.select_panel(tab.panel);
                     return true;
                 }
                 if let Some(hit) = hit {
-                    self.sidebar.panel = hit.panel;
-                    self.sidebar.band[hit.panel.section().index()] = hit.panel;
+                    self.git_changes.panel = hit.panel;
+                    self.git_changes.band[hit.panel.section().index()] = hit.panel;
                     if hit.panel == Panel::Files {
-                        self.sidebar.selected = hit.index;
+                        self.git_changes.selected = hit.index;
                         // A click moves the cursor just like `j`/`k`, so the
                         // diff follows on the same debounce instead of being
                         // thrown away and rebuilt inside the click handler.
-                        self.sidebar.preview_due = None;
+                        self.git_changes.preview_due = None;
                         // A click on a header or a directory folds it, matching
                         // what `Tab` does on the same row.
                         let foldable = matches!(
-                            self.sidebar.entries.get(hit.index),
+                            self.git_changes.entries.get(hit.index),
                             Some(ChangeRow::Header { .. }) | Some(ChangeRow::Dir { .. })
                         );
                         if foldable {
-                            self.toggle_sidebar_fold();
+                            self.toggle_git_changes_fold();
                         }
                     } else {
-                        self.sidebar.cursor_mut(hit.panel).selected = hit.index;
-                        self.sidebar.preview_due = None;
+                        self.git_changes.cursor_mut(hit.panel).selected = hit.index;
+                        self.git_changes.preview_due = None;
                     }
                 }
                 true
@@ -3056,35 +3106,37 @@ impl App {
         }
     }
 
-    pub(super) fn draw_sidebar(&mut self, frame: &mut Frame, area: Rect) {
+    pub(super) fn draw_git_changes(&mut self, frame: &mut Frame, area: Rect) {
         let theme = self.theme;
-        self.sidebar.area = area;
-        self.sidebar.rows.clear();
-        self.sidebar.tabs.clear();
+        self.git_changes.area = area;
+        self.git_changes.rows.clear();
+        self.git_changes.tabs.clear();
         if area.width == 0 || area.height == 0 {
             return;
         }
-        let focused = self.focus == Focus::Sidebar;
-        let border = if focused {
-            composer_focus(theme)
+        let focused = self.focus == Focus::GitChanges;
+        // The focused window borrows the panes' dashed focus ring: a weight and
+        // rhythm change reads at a glance, where two border tones often do not.
+        let (border, border_set) = if focused {
+            (composer_focus(theme), Some(PANE_FOCUS_BORDER))
         } else {
-            composer_inactive_border(theme)
+            (composer_inactive_border(theme), None)
         };
         // The scan owns the branch header: it comes from the same `git status`
         // run as the rows, so the title can never describe a different
         // checkout than the files below it.
-        let branch = self.sidebar.branch.head.as_ref().map(|head| {
+        let branch = self.git_changes.branch.head.as_ref().map(|head| {
             let mut label = head.clone();
-            if self.sidebar.branch.ahead > 0 {
-                label.push_str(&format!(" ↑{}", self.sidebar.branch.ahead));
+            if self.git_changes.branch.ahead > 0 {
+                label.push_str(&format!(" ↑{}", self.git_changes.branch.ahead));
             }
-            if self.sidebar.branch.behind > 0 {
-                label.push_str(&format!(" ↓{}", self.sidebar.branch.behind));
+            if self.git_changes.branch.behind > 0 {
+                label.push_str(&format!(" ↓{}", self.git_changes.branch.behind));
             }
             label
         });
         let worktree = self
-            .sidebar
+            .git_changes
             .worktree
             .as_ref()
             .map(|worktree| format!(" · wt:{worktree}"));
@@ -3100,7 +3152,7 @@ impl App {
             format!(" · {head}")
         };
         let (added, removed) = self
-            .sidebar
+            .git_changes
             .changes
             .iter()
             .filter(|change| change.counted)
@@ -3112,13 +3164,17 @@ impl App {
         } else {
             String::new()
         };
-        let truncated = if self.sidebar.truncated { " ·" } else { "" };
+        let truncated = if self.git_changes.truncated {
+            " ·"
+        } else {
+            ""
+        };
         // A committed filter outlives the `/` editor, so the title keeps saying
         // it is on; otherwise a narrowed tree looks like the whole repository.
-        let filter = if self.sidebar.query.is_empty() {
+        let filter = if self.git_changes.query.is_empty() {
             String::new()
         } else {
-            format!(" /{}", self.sidebar.query)
+            format!(" /{}", self.git_changes.query)
         };
         let mut block = Block::default()
             .borders(Borders::ALL)
@@ -3126,8 +3182,15 @@ impl App {
             .border_style(Style::default().fg(border))
             .title(Span::styled(
                 format!(" git{head}{totals}{truncated}{filter} "),
-                Style::default().fg(composer_muted(theme)),
+                Style::default().fg(if focused {
+                    composer_focus(theme)
+                } else {
+                    composer_muted(theme)
+                }),
             ));
+        if let Some(border_set) = border_set {
+            block = block.border_set(border_set);
+        }
         if let Some(background) = theme.background {
             block = block.style(Style::default().bg(background));
         }
@@ -3142,17 +3205,20 @@ impl App {
         // The confirm/filter line owns the last row, whatever the mode is, so
         // the three bands keep both their height and their position. The
         // branch/worktree/commit editor is a dialog instead (see
-        // `draw_sidebar_input_popup`), so typing a name never resizes a band.
-        let prompt = if let Some(confirm) = self.sidebar.confirm.as_ref() {
+        // `draw_git_changes_input_popup`), so typing a name never resizes a band.
+        let prompt = if let Some(confirm) = self.git_changes.confirm.as_ref() {
             Some((format!("{} · y/n", confirm.summary), composer_warn(theme)))
-        } else if self.sidebar.filtering {
-            Some((format!("/{}", self.sidebar.query), composer_accent(theme)))
+        } else if self.git_changes.filtering {
+            Some((
+                format!("/{}", self.git_changes.query),
+                composer_accent(theme),
+            ))
         } else {
             None
         };
         let available = (inner.height as usize).saturating_sub(1);
         let heights = band_heights(available);
-        self.sidebar.section_areas = [Rect::new(0, 0, 0, 0); 3];
+        self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 3];
         let mut y = inner.y;
         for section in Section::ALL {
             let height = heights[section.index()];
@@ -3160,7 +3226,7 @@ impl App {
                 continue;
             }
             let band = Rect::new(inner.x, y, inner.width, height as u16);
-            self.sidebar.section_areas[section.index()] = band;
+            self.git_changes.section_areas[section.index()] = band;
             self.draw_band(&mut lines, section, band, width, theme);
             y += height as u16;
         }
@@ -3190,14 +3256,14 @@ impl App {
         theme: Theme,
     ) -> Line<'static> {
         let selected = if panel == Panel::Files {
-            self.sidebar.selected
+            self.git_changes.selected
         } else {
-            self.sidebar.cursor(panel).selected
+            self.git_changes.cursor(panel).selected
         };
         let mut line = match panel {
-            Panel::Files => match &self.sidebar.entries[index] {
+            Panel::Files => match &self.git_changes.entries[index] {
                 ChangeRow::Header { stage, count } => {
-                    let glyph = if self.sidebar.collapsed[stage.index()] {
+                    let glyph = if self.git_changes.collapsed[stage.index()] {
                         "▸"
                     } else {
                         "▾"
@@ -3217,7 +3283,7 @@ impl App {
                     added,
                     removed,
                 } => {
-                    let folded = self.sidebar.folded.contains(&(*stage, path.clone()));
+                    let folded = self.git_changes.folded.contains(&(*stage, path.clone()));
                     let stats = DirStats {
                         files: *files,
                         added: *added,
@@ -3226,30 +3292,30 @@ impl App {
                     dir_line(path, *depth, folded, stats, width, theme)
                 }
                 ChangeRow::File { index, depth } => {
-                    file_line(&self.sidebar.changes[*index], *depth, width, theme)
+                    file_line(&self.git_changes.changes[*index], *depth, width, theme)
                 }
             },
             Panel::Branches => {
-                let row = &self.sidebar.branch_rows[index];
+                let row = &self.git_changes.branch_rows[index];
                 branch_line(row, index == selected, width, theme)
             }
             Panel::Commits => {
-                let row = &self.sidebar.commit_rows[index];
+                let row = &self.git_changes.commit_rows[index];
                 let yanked = self
-                    .sidebar
+                    .git_changes
                     .cherry_pick
                     .as_ref()
                     .is_some_and(|picked| picked.hash == row.hash);
                 commit_line(row, index == selected, yanked, width, theme)
             }
             Panel::Stash => {
-                let row = &self.sidebar.stash_rows[index];
+                let row = &self.git_changes.stash_rows[index];
                 stash_line(row, index == selected, width, theme)
             }
-            _ => line_row_line(&self.sidebar.rows_of(panel)[index], width, theme),
+            _ => line_row_line(&self.git_changes.rows_of(panel)[index], width, theme),
         };
         if index == selected {
-            highlight_line(&mut line, theme);
+            highlight_line(&mut line, theme, self.focus == Focus::GitChanges);
         } else if panel == Panel::Files && self.in_range(index) {
             // The rest of a `v` range gets a lighter wash than the cursor row,
             // so the cursor stays findable inside its own selection.
@@ -3271,18 +3337,18 @@ impl App {
         theme: Theme,
     ) {
         let start = lines.len();
-        let panel = self.sidebar.shown(section);
-        let focused = self.focus == Focus::Sidebar;
+        let panel = self.git_changes.shown(section);
+        let focused = self.focus == Focus::GitChanges;
         let (header, tabs) = band_header(
             section,
             panel,
-            focused && self.sidebar.panel.section() == section,
+            focused && self.git_changes.panel.section() == section,
             width,
             theme,
         );
         lines.push(header);
         for (column, label_width, panel) in tabs {
-            self.sidebar.tabs.push(SidebarTab {
+            self.git_changes.tabs.push(GitChangesTab {
                 // The tab row is the band's first line, and the paragraph is
                 // drawn from `band.x`, so a span at `column` lands there.
                 rect: Rect::new(band.x + column, band.y, label_width, 1),
@@ -3293,9 +3359,9 @@ impl App {
         if height == 0 {
             return;
         }
-        let total = self.sidebar.len(panel);
+        let total = self.git_changes.len(panel);
         if total == 0 {
-            let text = if self.sidebar.loading {
+            let text = if self.git_changes.loading {
                 "reading git…"
             } else {
                 empty_panel_text(panel)
@@ -3306,18 +3372,18 @@ impl App {
             )));
         } else {
             let selected = if panel == Panel::Files {
-                self.sidebar.selected
+                self.git_changes.selected
             } else {
-                self.sidebar.cursor(panel).selected
+                self.git_changes.cursor(panel).selected
             };
             // Keep the cursor inside the window before drawing, so a jump to the
             // last row scrolls instead of disappearing. The window bounds are
             // settled here and the panel is borrowed immutably from then on.
             let (first, end) = {
                 let scroll = if panel == Panel::Files {
-                    &mut self.sidebar.scroll
+                    &mut self.git_changes.scroll
                 } else {
-                    &mut self.sidebar.cursor_mut(panel).scroll
+                    &mut self.git_changes.cursor_mut(panel).scroll
                 };
                 if selected < *scroll {
                     *scroll = selected;
@@ -3331,7 +3397,7 @@ impl App {
             };
             for (offset, index) in (first..end).enumerate() {
                 lines.push(self.panel_row_line(panel, index, width, theme));
-                self.sidebar.rows.push(SidebarHit {
+                self.git_changes.rows.push(GitChangesHit {
                     rect: Rect::new(band.x + 1, band.y + 1 + offset as u16, width as u16, 1),
                     panel,
                     index,
@@ -3597,7 +3663,7 @@ fn status_color(status: char, theme: Theme) -> Color {
     }
 }
 
-/// What one background scan found. Runs on the sidebar thread.
+/// What one background scan found. Runs on the window's scratch thread.
 struct ScanOutput {
     changes: Vec<FileChange>,
     truncated: bool,
@@ -4237,8 +4303,8 @@ mod tests {
 
     fn app_with(changes: Vec<FileChange>) -> App {
         let mut app = App::new(None);
-        app.sidebar.changes = changes;
-        app.rebuild_sidebar_rows();
+        app.git_changes.changes = changes;
+        app.rebuild_git_changes_rows();
         app
     }
 
@@ -4290,14 +4356,14 @@ mod tests {
     fn branch_header_reports_head_upstream_and_position() {
         let text = concat!(
             "# branch.oid 9cee80a3\0",
-            "# branch.head feat/sidebar\0",
-            "# branch.upstream origin/feat/sidebar\0",
+            "# branch.head feat/git_changes\0",
+            "# branch.upstream origin/feat/git_changes\0",
             "# branch.ab +3 -2\0",
             "1 .M N... 100644 100644 100644 a b crates/a.rs\0",
         );
         let info = parse_branch_header(text);
-        assert_eq!(info.head.as_deref(), Some("feat/sidebar"));
-        assert_eq!(info.upstream.as_deref(), Some("origin/feat/sidebar"));
+        assert_eq!(info.head.as_deref(), Some("feat/git_changes"));
+        assert_eq!(info.upstream.as_deref(), Some("origin/feat/git_changes"));
         assert_eq!((info.ahead, info.behind), (3, 2));
     }
 
@@ -4350,7 +4416,7 @@ mod tests {
             change("src/b.rs", Stage::Unstaged, 'M'),
             change("src/a.rs", Stage::Staged, 'A'),
         ]);
-        let rows = &app.sidebar.entries;
+        let rows = &app.git_changes.entries;
         // staged header, `src/`, src/a.rs, unstaged header, `src/`, src/b.rs
         assert_eq!(rows.len(), 6);
         assert_eq!(
@@ -4366,29 +4432,32 @@ mod tests {
         ));
         assert!(matches!(&rows[2], ChangeRow::File { depth: 1, .. }));
         // The cursor starts on a target row, never on the first header.
-        assert_eq!(app.sidebar.selected, 1);
+        assert_eq!(app.git_changes.selected, 1);
 
         let mut app = app;
-        app.move_sidebar(1);
-        assert_eq!(app.sidebar.selected, 2);
-        app.move_sidebar(1);
-        assert_eq!(app.sidebar.selected, 4, "stepped over the second header");
-        app.move_sidebar(-1);
-        assert_eq!(app.sidebar.selected, 2);
-        app.move_sidebar(1);
-        app.move_sidebar(1);
-        assert_eq!(app.sidebar.selected, 5, "clamped at the last file");
+        app.move_git_changes(1);
+        assert_eq!(app.git_changes.selected, 2);
+        app.move_git_changes(1);
+        assert_eq!(
+            app.git_changes.selected, 4,
+            "stepped over the second header"
+        );
+        app.move_git_changes(-1);
+        assert_eq!(app.git_changes.selected, 2);
+        app.move_git_changes(1);
+        app.move_git_changes(1);
+        assert_eq!(app.git_changes.selected, 5, "clamped at the last file");
     }
 
     #[test]
     fn folding_a_stage_hides_its_whole_tree() {
         let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
-        app.sidebar.selected = 0;
-        app.toggle_sidebar_fold();
-        assert_eq!(app.sidebar.entries.len(), 1, "header only");
-        assert!(app.sidebar.collapsed[Stage::Staged.index()]);
-        app.toggle_sidebar_fold();
-        assert_eq!(app.sidebar.entries.len(), 3, "header, dir, file");
+        app.git_changes.selected = 0;
+        app.toggle_git_changes_fold();
+        assert_eq!(app.git_changes.entries.len(), 1, "header only");
+        assert!(app.git_changes.collapsed[Stage::Staged.index()]);
+        app.toggle_git_changes_fold();
+        assert_eq!(app.git_changes.entries.len(), 3, "header, dir, file");
     }
 
     #[test]
@@ -4398,20 +4467,20 @@ mod tests {
             change("notes.md", Stage::Untracked, '?'),
         ]);
         // Unstaged header, `src/`, `src/a.rs`, Untracked header, `notes.md`.
-        assert_eq!(app.sidebar.entries.len(), 5);
-        app.sidebar.collapsed[Stage::Untracked.index()] = true;
-        app.rebuild_sidebar_rows();
+        assert_eq!(app.git_changes.entries.len(), 5);
+        app.git_changes.collapsed[Stage::Untracked.index()] = true;
+        app.rebuild_git_changes_rows();
         // A folded stage hides every row it owns, leaving only its header. The
         // cursor has to be able to land there, or `Tab` could never unfold it
         // and the mouse would be the only way in.
-        assert_eq!(app.sidebar.selected, 1, "the dir under Unstaged");
+        assert_eq!(app.git_changes.selected, 1, "the dir under Unstaged");
 
-        app.move_sidebar(1);
-        assert_eq!(app.sidebar.selected, 2, "the unstaged file");
-        app.move_sidebar(1);
-        assert_eq!(app.sidebar.selected, 3, "the folded Untracked header");
+        app.move_git_changes(1);
+        assert_eq!(app.git_changes.selected, 2, "the unstaged file");
+        app.move_git_changes(1);
+        assert_eq!(app.git_changes.selected, 3, "the folded Untracked header");
         assert!(matches!(
-            app.sidebar.entries[3],
+            app.git_changes.entries[3],
             ChangeRow::Header {
                 stage: Stage::Untracked,
                 ..
@@ -4419,14 +4488,15 @@ mod tests {
         ));
 
         // Tab on that header unfolds the stage, and the file becomes a stop.
-        app.toggle_sidebar_fold();
-        assert_eq!(app.sidebar.entries.len(), 5);
-        app.move_sidebar(1);
-        let Some(ChangeRow::File { index, .. }) = app.sidebar.entries.get(app.sidebar.selected)
+        app.toggle_git_changes_fold();
+        assert_eq!(app.git_changes.entries.len(), 5);
+        app.move_git_changes(1);
+        let Some(ChangeRow::File { index, .. }) =
+            app.git_changes.entries.get(app.git_changes.selected)
         else {
             panic!("the cursor should rest on the untracked file");
         };
-        assert_eq!(app.sidebar.changes[*index].path, "notes.md");
+        assert_eq!(app.git_changes.changes[*index].path, "notes.md");
     }
 
     #[test]
@@ -4438,27 +4508,31 @@ mod tests {
             change("src/b.rs", Stage::Unstaged, 'M'),
             change("notes.md", Stage::Untracked, '?'),
         ]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
         let press = |app: &mut App, code: char| {
-            app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE), &tx);
+            app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE), &tx);
         };
 
         // [0] Unstaged header, [1] `src/`, [2] `src/a.rs`, [3] `src/b.rs`,
         // [4] Untracked header, [5] `notes.md`; the cursor starts on [1].
         press(&mut app, 'j');
         press(&mut app, 'j');
-        assert_eq!(app.sidebar.selected, 3, "last unstaged file");
+        assert_eq!(app.git_changes.selected, 3, "last unstaged file");
         press(&mut app, 'j');
-        assert_eq!(app.sidebar.selected, 5, "stepped over the Untracked header");
-        let Some(ChangeRow::File { index, .. }) = app.sidebar.entries.get(app.sidebar.selected)
+        assert_eq!(
+            app.git_changes.selected, 5,
+            "stepped over the Untracked header"
+        );
+        let Some(ChangeRow::File { index, .. }) =
+            app.git_changes.entries.get(app.git_changes.selected)
         else {
             panic!("j should land on the untracked file");
         };
-        assert_eq!(app.sidebar.changes[*index].stage, Stage::Untracked);
+        assert_eq!(app.git_changes.changes[*index].stage, Stage::Untracked);
 
         press(&mut app, 'k');
-        assert_eq!(app.sidebar.selected, 3, "k walks back into Unstaged");
+        assert_eq!(app.git_changes.selected, 3, "k walks back into Unstaged");
     }
 
     #[test]
@@ -4468,29 +4542,33 @@ mod tests {
             change("src/lib.rs", Stage::Staged, 'M'),
         ]);
         // header, `src/`, `app/`, `a.rs`, `lib.rs`
-        assert_eq!(app.sidebar.entries.len(), 5);
+        assert_eq!(app.git_changes.entries.len(), 5);
         assert!(matches!(
-            &app.sidebar.entries[1],
+            &app.git_changes.entries[1],
             ChangeRow::Dir { path, files: 2, .. } if path == "src"
         ));
 
         // Folding the nested `src/app` hides only its own file: `src/lib.rs`
         // sits beside it and stays visible.
-        app.sidebar.selected = 2;
-        app.toggle_sidebar_fold();
+        app.git_changes.selected = 2;
+        app.toggle_git_changes_fold();
         // The folded directory keeps its own row: header, src/, app/, lib.rs.
-        assert_eq!(app.sidebar.entries.len(), 4, "header, src/, app/, lib.rs");
+        assert_eq!(
+            app.git_changes.entries.len(),
+            4,
+            "header, src/, app/, lib.rs"
+        );
         assert!(app
-            .sidebar
+            .git_changes
             .folded
             .contains(&(Stage::Staged, "src/app".to_string())));
         assert_eq!(
-            app.sidebar.selected, 2,
+            app.git_changes.selected, 2,
             "the folded directory keeps the cursor"
         );
 
-        app.toggle_sidebar_fold();
-        assert_eq!(app.sidebar.entries.len(), 5, "unfolded again");
+        app.toggle_git_changes_fold();
+        assert_eq!(app.git_changes.entries.len(), 5, "unfolded again");
     }
 
     #[test]
@@ -4499,11 +4577,15 @@ mod tests {
             change("src/app/a.rs", Stage::Staged, 'A'),
             change("src/lib.rs", Stage::Staged, 'M'),
         ]);
-        app.sidebar.selected = 1;
-        app.toggle_sidebar_fold();
-        assert_eq!(app.sidebar.entries.len(), 2, "header and the folded src/");
+        app.git_changes.selected = 1;
+        app.toggle_git_changes_fold();
+        assert_eq!(
+            app.git_changes.entries.len(),
+            2,
+            "header and the folded src/"
+        );
         assert!(matches!(
-            &app.sidebar.entries[1],
+            &app.git_changes.entries[1],
             ChangeRow::Dir { path, files: 2, .. } if path == "src"
         ));
     }
@@ -4511,15 +4593,15 @@ mod tests {
     #[test]
     fn folding_from_a_file_folds_the_directory_holding_it() {
         let mut app = app_with(vec![change("src/app/a.rs", Stage::Staged, 'A')]);
-        app.sidebar.selected = 3;
-        app.toggle_sidebar_fold();
+        app.git_changes.selected = 3;
+        app.toggle_git_changes_fold();
         // `app/` folded, so `a.rs` is gone and the cursor sits on `app/`.
-        assert_eq!(app.sidebar.entries.len(), 3);
+        assert_eq!(app.git_changes.entries.len(), 3);
         assert!(matches!(
-            &app.sidebar.entries[2],
+            &app.git_changes.entries[2],
             ChangeRow::Dir { path, .. } if path == "src/app"
         ));
-        assert_eq!(app.sidebar.selected, 2);
+        assert_eq!(app.git_changes.selected, 2);
     }
 
     #[test]
@@ -4528,26 +4610,28 @@ mod tests {
             change("src/a.rs", Stage::Staged, 'A'),
             change("docs/b.md", Stage::Unstaged, 'M'),
         ]);
-        app.sidebar.query = "b.md".into();
-        app.rebuild_sidebar_rows();
+        app.git_changes.query = "b.md".into();
+        app.rebuild_git_changes_rows();
         let paths: Vec<&str> = app
-            .sidebar
+            .git_changes
             .entries
             .iter()
             .filter_map(|row| match row {
-                ChangeRow::File { index, .. } => Some(app.sidebar.changes[*index].path.as_str()),
+                ChangeRow::File { index, .. } => {
+                    Some(app.git_changes.changes[*index].path.as_str())
+                }
                 _ => None,
             })
             .collect();
         assert_eq!(paths, vec!["docs/b.md"]);
         // The empty staged group is gone, not drawn as an empty header.
-        assert_eq!(app.sidebar.entries.len(), 3, "header, docs/, b.md");
+        assert_eq!(app.git_changes.entries.len(), 3, "header, docs/, b.md");
     }
 
     #[test]
     fn enter_opens_the_diff_and_i_returns_to_the_prompt() {
         let dir = std::env::temp_dir().join(format!(
-            "eix-sidebar-{}-{}",
+            "eix-git-changes-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4558,15 +4642,15 @@ mod tests {
         std::fs::write(dir.join("notes.md"), "hello\nworld\n").unwrap();
 
         let mut app = app_with(vec![change("notes.md", Stage::Untracked, '?')]);
-        app.sidebar.cwd = Some(dir.clone());
-        app.focus_sidebar();
+        app.git_changes.cwd = Some(dir.clone());
+        app.focus_git_changes();
         let tx = tx();
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
         let view = app.text_view.as_ref().expect("diff overlay");
         assert_eq!(view.lines, vec!["+hello", "+world"]);
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
         assert!(matches!(app.focus, Focus::Input));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4574,30 +4658,30 @@ mod tests {
     #[test]
     fn tab_folds_inside_the_panel_and_space_stays_the_leader() {
         let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
-        app.sidebar.selected = 1;
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
+        app.git_changes.selected = 1;
         let tx = tx();
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert!(!app.pending_leader, "Tab never starts a chord");
         assert!(app
-            .sidebar
+            .git_changes
             .folded
             .contains(&(Stage::Staged, "src".to_string())));
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert!(!app
-            .sidebar
+            .git_changes
             .folded
             .contains(&(Stage::Staged, "src".to_string())));
 
         // The space bar is the leader again, so `Space e` closes the panel from
         // inside it instead of folding under the cursor.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         assert!(app.pending_leader, "Space arms the leader, as elsewhere");
         assert!(!app
-            .sidebar
+            .git_changes
             .folded
             .contains(&(Stage::Staged, "src".to_string())));
     }
@@ -4605,12 +4689,12 @@ mod tests {
     #[test]
     fn space_e_closes_the_panel_from_inside_it() {
         let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.sidebar.enabled, "Space e closes the panel");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.git_changes.enabled, "Space e closes the panel");
         assert!(!app.pending_leader);
     }
 
@@ -4622,14 +4706,14 @@ mod tests {
 
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.enabled && app.sidebar.fullscreen);
-        assert!(matches!(app.focus, Focus::Sidebar));
+        assert!(app.git_changes.enabled && app.git_changes.fullscreen);
+        assert!(matches!(app.focus, Focus::GitChanges));
 
         // The same chord closes the window; normal mode has to survive it, or
         // the next `j`/`dd` would be typed into the draft.
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.sidebar.enabled, "the window closed");
+        assert!(!app.git_changes.enabled, "the window closed");
         assert!(
             matches!(app.focus, Focus::Input),
             "the prompt takes the keys"
@@ -4638,8 +4722,8 @@ mod tests {
 
         // Opening from insert mode still lands in insert on the way back.
         app.input.enter_insert();
-        app.toggle_sidebar();
-        app.toggle_sidebar();
+        app.toggle_git_changes();
+        app.toggle_git_changes();
         assert_eq!(app.input.mode(), Mode::Insert);
     }
 
@@ -4647,12 +4731,12 @@ mod tests {
     fn a_pending_leader_still_resolves_its_chord_inside_the_panel() {
         // Chords begun elsewhere must keep working here.
         let mut app = App::new(None);
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
         app.begin_leader();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.sidebar.enabled, "Space e closes the panel");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.git_changes.enabled, "Space e closes the panel");
         assert!(!app.pending_leader);
     }
 
@@ -4661,17 +4745,17 @@ mod tests {
         // The panel is not exempt from global bindings: `Tab` has to survive
         // them and land on the fold, the way a real keypress does.
         let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
-        app.sidebar.selected = 1;
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
+        app.git_changes.selected = 1;
         let tx = tx();
 
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert!(app
-            .sidebar
+            .git_changes
             .folded
             .contains(&(Stage::Staged, "src".to_string())));
-        assert!(matches!(app.focus, Focus::Sidebar), "focus stays put");
+        assert!(matches!(app.focus, Focus::GitChanges), "focus stays put");
     }
 
     #[test]
@@ -4679,15 +4763,15 @@ mod tests {
         let mut app = App::new(None);
         let area = Rect::new(0, 0, 120, 30);
 
-        app.set_sidebar_layout(SidebarPosition::Left, 40);
-        app.set_sidebar_enabled(true);
-        let (panel, panes) = app.sidebar_body_split(area).expect("left split");
+        app.set_git_changes_layout(GitChangesPosition::Left, 40);
+        app.set_git_changes_enabled(true);
+        let (panel, panes) = app.git_changes_body_split(area).expect("left split");
         assert_eq!(panel.x, 0);
         assert_eq!(panel.width, 40);
         assert_eq!(panes.x, 40);
 
-        app.set_sidebar_layout(SidebarPosition::Right, 40);
-        let (panel, panes) = app.sidebar_body_split(area).expect("right split");
+        app.set_git_changes_layout(GitChangesPosition::Right, 40);
+        let (panel, panes) = app.git_changes_body_split(area).expect("right split");
         assert_eq!(panes.x, 0);
         assert_eq!(panel.x, 80);
         assert_eq!(panel.width, 40);
@@ -4696,18 +4780,24 @@ mod tests {
     #[test]
     fn the_panel_hides_when_its_width_would_squeeze_the_panes() {
         let mut app = App::new(None);
-        app.set_sidebar_layout(SidebarPosition::Left, 40);
-        app.set_sidebar_enabled(true);
-        assert!(app.sidebar_body_split(Rect::new(0, 0, 76, 30)).is_some());
-        assert!(app.sidebar_body_split(Rect::new(0, 0, 75, 30)).is_none());
-        assert!(app.sidebar_body_split(Rect::new(0, 0, 120, 2)).is_none());
+        app.set_git_changes_layout(GitChangesPosition::Left, 40);
+        app.set_git_changes_enabled(true);
+        assert!(app
+            .git_changes_body_split(Rect::new(0, 0, 76, 30))
+            .is_some());
+        assert!(app
+            .git_changes_body_split(Rect::new(0, 0, 75, 30))
+            .is_none());
+        assert!(app
+            .git_changes_body_split(Rect::new(0, 0, 120, 2))
+            .is_none());
     }
 
     /// A scratch checkout with two untracked files, so the preview never has to
     /// shell out to `git`.
     fn preview_app() -> (App, std::path::PathBuf) {
         let dir = std::env::temp_dir().join(format!(
-            "eix-sidebar-preview-{}-{}",
+            "eix-git-changes-preview-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4722,19 +4812,19 @@ mod tests {
             change("src/a.rs", Stage::Untracked, '?'),
             change("notes.md", Stage::Untracked, '?'),
         ]);
-        app.sidebar.cwd = Some(dir.clone());
+        app.git_changes.cwd = Some(dir.clone());
         // A disabled panel is not laid out at all, so the panes would never
         // hand their columns over.
-        app.set_sidebar_enabled(true);
-        app.sidebar.preview = None;
-        app.focus_sidebar();
+        app.set_git_changes_enabled(true);
+        app.git_changes.preview = None;
+        app.focus_git_changes();
         (app, dir)
     }
 
     /// Lines the panes would draw for the current cursor.
     fn preview_lines(app: &mut App) -> Vec<String> {
-        app.refresh_sidebar_preview();
-        app.sidebar
+        app.refresh_git_changes_preview();
+        app.git_changes
             .preview
             .as_ref()
             .expect("preview")
@@ -4748,33 +4838,33 @@ mod tests {
         let (mut app, dir) = preview_app();
         // The tree sorts by name: Untracked header, `notes.md`, `src/`,
         // `src/a.rs`.
-        assert_eq!(app.sidebar.entries.len(), 4);
+        assert_eq!(app.git_changes.entries.len(), 4);
         let tx = tx();
 
         // A stage header owns no diff, so the panes say where to go instead of
         // going blank.
-        app.sidebar.selected = 0;
-        app.refresh_sidebar_preview();
+        app.git_changes.selected = 0;
+        app.refresh_git_changes_preview();
         assert_eq!(
             preview_lines(&mut app),
             vec!["j/k to a file or a directory to preview its diff"]
         );
 
         // `j` onto `notes.md` previews that file.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
         assert_eq!(preview_lines(&mut app), vec!["+hello"]);
 
         // `j` onto `src/` splices every file under it into one diff.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
         let lines = preview_lines(&mut app);
         assert_eq!(lines, vec!["── ? src/a.rs", "+fn a() {}"]);
 
         // And on into the file itself: the preview follows.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
         assert_eq!(preview_lines(&mut app), vec!["+fn a() {}"]);
 
         // Coming back up restores the directory view.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
         let lines = preview_lines(&mut app);
         assert_eq!(lines, vec!["── ? src/a.rs", "+fn a() {}"]);
 
@@ -4784,17 +4874,23 @@ mod tests {
     #[test]
     fn the_preview_is_only_drawn_while_the_panel_has_focus() {
         let mut app = App::new(None);
-        app.set_sidebar_layout(SidebarPosition::Left, 40);
-        app.set_sidebar_enabled(true);
-        assert!(!app.sidebar_preview_active(), "sessions while unfocused");
+        app.set_git_changes_layout(GitChangesPosition::Left, 40);
+        app.set_git_changes_enabled(true);
+        assert!(
+            !app.git_changes_preview_active(),
+            "sessions while unfocused"
+        );
 
-        app.focus_sidebar();
-        assert!(app.sidebar_preview_active(), "the panes preview git");
+        app.focus_git_changes();
+        assert!(app.git_changes_preview_active(), "the panes preview git");
 
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(matches!(app.focus, Focus::Input));
-        assert!(!app.sidebar_preview_active(), "Esc brings sessions back");
+        assert!(
+            !app.git_changes_preview_active(),
+            "Esc brings sessions back"
+        );
     }
 
     #[test]
@@ -4806,7 +4902,7 @@ mod tests {
         ));
         app.connected = true;
         // Onto `src/a.rs`, the last row of the tree.
-        app.sidebar.selected = 3;
+        app.git_changes.selected = 3;
 
         let backend = ratatui::backend::TestBackend::new(100, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -4827,7 +4923,7 @@ mod tests {
 
         // `Esc` brings the session straight back, with no state to unwind.
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = terminal.backend().buffer();
         let mut screen = String::new();
@@ -4846,7 +4942,7 @@ mod tests {
     fn the_preview_is_built_once_per_cursor_move() {
         let (mut app, dir) = preview_app();
         // Onto `src/a.rs`.
-        app.sidebar.selected = 3;
+        app.git_changes.selected = 3;
         assert_eq!(preview_lines(&mut app), vec!["+fn a() {}"]);
 
         // Editing the file between frames must not show up until the cursor
@@ -4860,9 +4956,9 @@ mod tests {
         );
 
         // Moving away and back rebuilds it.
-        app.move_sidebar(-1);
+        app.move_git_changes(-1);
         preview_lines(&mut app);
-        app.move_sidebar(1);
+        app.move_git_changes(1);
         assert_eq!(
             preview_lines(&mut app),
             vec!["+fn a() { changed }"],
@@ -4873,18 +4969,18 @@ mod tests {
     }
 
     #[test]
-    fn set_sidebar_layout_clamps_the_width() {
+    fn set_git_changes_layout_clamps_the_width() {
         let mut app = App::new(None);
-        app.set_sidebar_layout(SidebarPosition::Left, 4);
-        assert_eq!(app.sidebar.width, eix_core::SidebarConfig::MIN_WIDTH);
-        app.set_sidebar_layout(SidebarPosition::Left, 400);
-        assert_eq!(app.sidebar.width, eix_core::SidebarConfig::MAX_WIDTH);
+        app.set_git_changes_layout(GitChangesPosition::Left, 4);
+        assert_eq!(app.git_changes.width, eix_core::GitChangesConfig::MIN_WIDTH);
+        app.set_git_changes_layout(GitChangesPosition::Left, 400);
+        assert_eq!(app.git_changes.width, eix_core::GitChangesConfig::MAX_WIDTH);
     }
 
     /// A scratch git checkout with one commit and one local branch.
     fn scratch_repo() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "eix-sidebar-panels-{}-{}",
+            "eix-git-changes-panels-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -4938,51 +5034,51 @@ mod tests {
     #[test]
     fn number_keys_and_brackets_switch_panels() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
         let press = |app: &mut App, code: KeyCode| {
-            app.handle_sidebar_key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+            app.handle_git_changes_key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
         };
         press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.sidebar.panel, Panel::Branches);
+        assert_eq!(app.git_changes.panel, Panel::Branches);
         // `]`/`[` stay inside the band they were pressed in.
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.sidebar.panel, Panel::RemoteBranches);
+        assert_eq!(app.git_changes.panel, Panel::RemoteBranches);
         press(&mut app, KeyCode::Char(']'));
-        assert_eq!(app.sidebar.panel, Panel::Tags);
+        assert_eq!(app.git_changes.panel, Panel::Tags);
         press(&mut app, KeyCode::Char('['));
-        assert_eq!(app.sidebar.panel, Panel::RemoteBranches);
+        assert_eq!(app.git_changes.panel, Panel::RemoteBranches);
         press(&mut app, KeyCode::Char('['));
-        assert_eq!(app.sidebar.panel, Panel::Branches);
+        assert_eq!(app.git_changes.panel, Panel::Branches);
         // `h`/`l` step between the bands themselves and wrap around.
         press(&mut app, KeyCode::Char('l'));
-        assert_eq!(app.sidebar.panel, Panel::Commits);
+        assert_eq!(app.git_changes.panel, Panel::Commits);
         press(&mut app, KeyCode::Char('l'));
-        assert_eq!(app.sidebar.panel, Panel::Files);
+        assert_eq!(app.git_changes.panel, Panel::Files);
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.sidebar.panel, Panel::Commits);
+        assert_eq!(app.git_changes.panel, Panel::Commits);
         press(&mut app, KeyCode::Char('h'));
-        assert_eq!(app.sidebar.panel, Panel::Branches);
+        assert_eq!(app.git_changes.panel, Panel::Branches);
         // `3` returns to the bottom band with the panel it last showed.
         press(&mut app, KeyCode::Char('3'));
-        assert_eq!(app.sidebar.panel, Panel::Commits);
-        assert_eq!(app.sidebar.band[2], Panel::Commits);
+        assert_eq!(app.git_changes.panel, Panel::Commits);
+        assert_eq!(app.git_changes.band[2], Panel::Commits);
         press(&mut app, KeyCode::Char('1'));
-        assert_eq!(app.sidebar.panel, Panel::Files);
+        assert_eq!(app.git_changes.panel, Panel::Files);
     }
 
     #[test]
     fn bands_keep_the_panel_each_one_last_showed() {
         let mut app = app_with(Vec::new());
-        app.focus_sidebar();
+        app.focus_git_changes();
         app.select_panel(Panel::Reflog);
-        assert_eq!(app.sidebar.band[2], Panel::Reflog);
+        assert_eq!(app.git_changes.band[2], Panel::Reflog);
         app.select_section(Section::Top);
-        assert_eq!(app.sidebar.panel, Panel::Files);
+        assert_eq!(app.git_changes.panel, Panel::Files);
         // The bottom band still shows reflog while the top band has focus.
-        assert_eq!(app.sidebar.shown(Section::Bottom), Panel::Reflog);
+        assert_eq!(app.git_changes.shown(Section::Bottom), Panel::Reflog);
         app.select_section(Section::Bottom);
-        assert_eq!(app.sidebar.panel, Panel::Reflog);
+        assert_eq!(app.git_changes.panel, Panel::Reflog);
     }
 
     #[test]
@@ -5006,53 +5102,59 @@ mod tests {
     #[test]
     fn the_prompt_line_never_moves_the_bands() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let backend = ratatui::backend::TestBackend::new(60, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let area = Rect::new(0, 0, 40, 20);
         terminal
-            .draw(|frame| app.draw_sidebar(frame, area))
+            .draw(|frame| app.draw_git_changes(frame, area))
             .unwrap();
-        let plain = app.sidebar.section_areas;
+        let plain = app.git_changes.section_areas;
         assert!(plain[0].height > plain[1].height, "files get the most room");
 
         // The confirm prompt, the editor and the filter take the last row
         // instead of pushing the bands down.
-        app.sidebar.confirm = Some(SidebarConfirm {
+        app.git_changes.confirm = Some(GitChangesConfirm {
             summary: "discard a.txt".into(),
             args: Vec::new(),
             then: Vec::new(),
         });
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert_eq!(app.sidebar.section_areas, plain, "confirm keeps the bands");
+        assert_eq!(
+            app.git_changes.section_areas, plain,
+            "confirm keeps the bands"
+        );
 
-        app.sidebar.confirm = None;
-        app.sidebar.filtering = true;
+        app.git_changes.confirm = None;
+        app.git_changes.filtering = true;
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        assert_eq!(app.sidebar.section_areas, plain, "filter keeps the bands");
+        assert_eq!(
+            app.git_changes.section_areas, plain,
+            "filter keeps the bands"
+        );
     }
 
     #[test]
     fn a_short_panel_never_pulls_the_bands_below_it_up() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let backend = ratatui::backend::TestBackend::new(60, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let area = Rect::new(0, 0, 40, 20);
         terminal
-            .draw(|frame| app.draw_sidebar(frame, area))
+            .draw(|frame| app.draw_git_changes(frame, area))
             .unwrap();
-        let plain = app.sidebar.section_areas;
+        let plain = app.git_changes.section_areas;
 
         // Every panel owns the same band rectangle whether it has rows or not:
         // a one-row worktrees list must not lift branches/commits.
         for panel in Panel::ALL {
             app.select_panel(panel);
             terminal
-                .draw(|frame| app.draw_sidebar(frame, area))
+                .draw(|frame| app.draw_git_changes(frame, area))
                 .unwrap();
             assert_eq!(
-                app.sidebar.section_areas, plain,
+                app.git_changes.section_areas, plain,
                 "{panel:?} moved the bands"
             );
         }
@@ -5064,57 +5166,57 @@ mod tests {
             change("a.txt", Stage::Unstaged, 'M'),
             change("b.txt", Stage::Unstaged, 'M'),
         ]);
-        app.sidebar.branch_rows = (0..3)
+        app.git_changes.branch_rows = (0..3)
             .map(|index| BranchRow {
                 name: format!("b{index}"),
                 ..BranchRow::default()
             })
             .collect();
-        app.focus_sidebar();
+        app.focus_git_changes();
         app.select_panel(Panel::Branches);
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        let branch_cursor = |app: &App| app.sidebar.cursor(Panel::Branches).selected;
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        let branch_cursor = |app: &App| app.git_changes.cursor(Panel::Branches).selected;
         assert_eq!(branch_cursor(&app), 2, "clamped at the last branch");
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
         assert_eq!(branch_cursor(&app), 2);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
         assert_eq!(branch_cursor(&app), 0);
-        assert_eq!(app.sidebar.selected, 1, "files kept their own cursor");
+        assert_eq!(app.git_changes.selected, 1, "files kept their own cursor");
     }
 
     #[test]
     fn discard_asks_before_touching_the_worktree() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx);
-        let confirm = app.sidebar.confirm.as_ref().expect("a prompt");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
         assert_eq!(confirm.args, vec!["checkout", "--", "a.txt"]);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.confirm.is_none(), "n cancels");
-        assert!(app.sidebar.op.is_none(), "nothing ran");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.confirm.is_none(), "n cancels");
+        assert!(app.git_changes.op.is_none(), "nothing ran");
     }
 
     #[test]
     fn commit_input_refuses_an_empty_index() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.input.is_none(), "nothing is staged");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.input.is_none(), "nothing is staged");
         assert!(app.status.contains("nothing staged"));
     }
 
     #[test]
     fn v_without_a_copied_commit_only_explains_itself() {
         let mut app = app_with(Vec::new());
-        app.focus_sidebar();
+        app.focus_git_changes();
         app.select_panel(Panel::Commits);
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.op.is_none(), "nothing ran");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "nothing ran");
         assert!(app.status.contains("nothing copied"));
     }
 
@@ -5147,26 +5249,29 @@ mod tests {
         git(&["config", "user.email", "t@example.com"]);
 
         let mut app = App::new(None);
-        app.sidebar.cwd = Some(dir.clone());
-        app.sidebar.commit_rows = vec![CommitRow {
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.commit_rows = vec![CommitRow {
             hash: hash.clone(),
             short: hash[..7].to_string(),
             subject: "feature commit".into(),
             author: "t".into(),
             date: "now".into(),
         }];
-        app.focus_sidebar();
+        app.focus_git_changes();
         app.select_panel(Panel::Commits);
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
         assert_eq!(
-            app.sidebar.cherry_pick.as_ref().map(|row| row.hash.clone()),
+            app.git_changes
+                .cherry_pick
+                .as_ref()
+                .map(|row| row.hash.clone()),
             Some(hash.clone())
         );
         assert!(app.status.contains("copied"));
 
         let line = commit_line(
-            &app.sidebar.commit_rows[0],
+            &app.git_changes.commit_rows[0],
             false,
             true,
             60,
@@ -5177,15 +5282,15 @@ mod tests {
             "the copied commit is marked in the list"
         );
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
         assert!(app.status.contains("cherry-pick"));
         // The write runs off-thread; wait for it the way `tick` would.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while app.sidebar.op.is_some() && std::time::Instant::now() < deadline {
+        while app.git_changes.op.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            app.refresh_sidebar();
+            app.refresh_git_changes();
         }
-        assert!(app.sidebar.op.is_none(), "the pick finished");
+        assert!(app.git_changes.op.is_none(), "the pick finished");
         assert!(dir.join("c.txt").exists(), "the picked file landed");
         let picked = git(&["log", "-1", "--format=%s"]);
         assert_eq!(picked, "feature commit");
@@ -5197,13 +5302,18 @@ mod tests {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         let tx = tx();
 
-        app.toggle_sidebar();
-        assert!(app.sidebar.enabled);
-        assert!(app.sidebar.fullscreen, "Space e is a window, not a strip");
-        assert!(matches!(app.focus, Focus::Sidebar));
+        app.toggle_git_changes();
+        assert!(app.git_changes.enabled);
+        assert!(
+            app.git_changes.fullscreen,
+            "Space e is a window, not a strip"
+        );
+        assert!(matches!(app.focus, Focus::GitChanges));
         // Narrow terminals still show it: the panes are not sharing the frame.
-        assert!(app.sidebar_visible(Rect::new(0, 0, 40, 20)));
-        assert!(app.sidebar_body_split(Rect::new(0, 0, 40, 20)).is_some());
+        assert!(app.git_changes_visible(Rect::new(0, 0, 40, 20)));
+        assert!(app
+            .git_changes_body_split(Rect::new(0, 0, 40, 20))
+            .is_some());
 
         // The frame the prompt box used to own now belongs to the bands.
         let backend = ratatui::backend::TestBackend::new(80, 20);
@@ -5224,10 +5334,10 @@ mod tests {
         );
 
         // `Space e` again hands the frame back.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.sidebar.enabled);
-        assert!(!app.sidebar.fullscreen);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.git_changes.enabled);
+        assert!(!app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::Input));
     }
 
@@ -5236,26 +5346,26 @@ mod tests {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         // The dialog is part of the whole frame, so it only shows up through
         // `draw`; the window also keeps the panel on a terminal this narrow.
-        app.sidebar.enabled = true;
-        app.sidebar.fullscreen = true;
-        app.focus_sidebar();
+        app.git_changes.enabled = true;
+        app.git_changes.fullscreen = true;
+        app.focus_git_changes();
         app.select_panel(Panel::Branches);
         let backend = ratatui::backend::TestBackend::new(80, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
-        let plain = app.sidebar.section_areas;
+        let plain = app.git_changes.section_areas;
         let tx = tx();
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
         assert!(matches!(
-            app.sidebar.input.as_ref().map(|input| input.kind),
-            Some(SidebarInputKind::NewBranch)
+            app.git_changes.input.as_ref().map(|input| input.kind),
+            Some(GitChangesInputKind::NewBranch)
         ));
         for ch in "feature".chars() {
-            app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+            app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
         }
         assert_eq!(
-            app.sidebar
+            app.git_changes
                 .input
                 .as_ref()
                 .map(|input| input.input.text.clone()),
@@ -5266,7 +5376,7 @@ mod tests {
         // the bottom of it: the dialog owns the text instead.
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert_eq!(
-            app.sidebar.section_areas, plain,
+            app.git_changes.section_areas, plain,
             "the dialog keeps the bands"
         );
         let buffer = terminal.backend().buffer();
@@ -5290,7 +5400,7 @@ mod tests {
     #[test]
     fn m_merges_a_branch_only_after_confirming() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.sidebar.branch_rows = vec![
+        app.git_changes.branch_rows = vec![
             BranchRow {
                 name: "main".into(),
                 current: true,
@@ -5301,19 +5411,19 @@ mod tests {
                 ..BranchRow::default()
             },
         ];
-        app.focus_sidebar();
+        app.focus_git_changes();
         app.select_panel(Panel::Branches);
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
         assert!(
-            app.sidebar.confirm.is_none(),
+            app.git_changes.confirm.is_none(),
             "the current branch is no target"
         );
         assert!(app.status.contains("pick another"));
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
-        let confirm = app.sidebar.confirm.as_ref().expect("a prompt");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
         assert_eq!(confirm.args, vec!["merge", "feature"]);
     }
 
@@ -5333,8 +5443,8 @@ mod tests {
         git(&["branch", "feature"]);
 
         let mut app = App::new(None);
-        app.sidebar.cwd = Some(dir.clone());
-        app.sidebar.branch_rows = vec![
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.branch_rows = vec![
             BranchRow {
                 name: "main".into(),
                 current: true,
@@ -5345,40 +5455,43 @@ mod tests {
                 ..BranchRow::default()
             },
         ];
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
         app.select_panel(Panel::Branches);
         let tx = tx();
 
         // `Space` never checks out: it is the leader here as everywhere else, so
         // `Space e` closes the window even with the cursor in the branch band.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         assert!(app.pending_leader, "Space arms the leader");
-        assert!(app.sidebar.op.is_none(), "arming the leader runs nothing");
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.sidebar.enabled, "Space e closed the window");
+        assert!(
+            app.git_changes.op.is_none(),
+            "arming the leader runs nothing"
+        );
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(!app.git_changes.enabled, "Space e closed the window");
         assert!(!app.pending_leader, "the chord was resolved");
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
         app.select_panel(Panel::Branches);
 
         // Enter on the checked-out branch only says so.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
         assert!(
-            app.sidebar.op.is_none(),
+            app.git_changes.op.is_none(),
             "no checkout of the current branch"
         );
         assert!(app.status.contains("already on main"));
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.op.is_some(), "the switch is running");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "the switch is running");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while app.sidebar.op.is_some() && std::time::Instant::now() < deadline {
+        while app.git_changes.op.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            app.refresh_sidebar();
+            app.refresh_git_changes();
         }
-        assert!(app.sidebar.op.is_none(), "the switch finished");
+        assert!(app.git_changes.op.is_none(), "the switch finished");
         assert_eq!(
             scan_changes(&dir).branch.head.as_deref(),
             Some("feature"),
@@ -5392,29 +5505,29 @@ mod tests {
         let dir = scratch_repo();
         let target = dir.join("linked");
         let mut app = App::new(None);
-        app.sidebar.cwd = Some(dir.clone());
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
         app.select_panel(Panel::Worktrees);
         let tx = tx();
 
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
         assert!(matches!(
-            app.sidebar.input.as_ref().map(|input| input.kind),
-            Some(SidebarInputKind::NewWorktree)
+            app.git_changes.input.as_ref().map(|input| input.kind),
+            Some(GitChangesInputKind::NewWorktree)
         ));
         for ch in target.to_string_lossy().chars() {
-            app.handle_sidebar_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+            app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
         }
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.input.is_none());
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.input.is_none());
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-        while app.sidebar.op.is_some() && std::time::Instant::now() < deadline {
+        while app.git_changes.op.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
-            app.refresh_sidebar();
+            app.refresh_git_changes();
         }
-        assert!(app.sidebar.op.is_none(), "the worktree add finished");
+        assert!(app.git_changes.op.is_none(), "the worktree add finished");
         assert!(target.join("a.txt").exists(), "the linked checkout landed");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -5427,16 +5540,16 @@ mod tests {
             .map(|index| change(&format!("src/f{index}.rs"), Stage::Unstaged, 'M'))
             .collect();
         let mut app = app_with(changes);
-        app.sidebar.enabled = true;
-        app.focus_sidebar();
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
         let backend = ratatui::backend::TestBackend::new(40, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| app.draw_sidebar(frame, Rect::new(0, 0, 40, 20)))
+            .draw(|frame| app.draw_git_changes(frame, Rect::new(0, 0, 40, 20)))
             .unwrap();
-        let visible = app.sidebar.section_areas[0].height.saturating_sub(1) as usize;
+        let visible = app.git_changes.section_areas[0].height.saturating_sub(1) as usize;
         let hits = app
-            .sidebar
+            .git_changes
             .rows
             .iter()
             .filter(|hit| hit.panel == Panel::Files)
@@ -5452,21 +5565,21 @@ mod tests {
     #[test]
     fn a_click_on_a_band_tab_switches_that_band() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.sidebar.branch_rows = vec![BranchRow {
+        app.git_changes.branch_rows = vec![BranchRow {
             name: "main".into(),
             current: true,
             ..BranchRow::default()
         }];
-        app.set_sidebar_enabled(true);
-        app.focus_sidebar();
+        app.set_git_changes_enabled(true);
+        app.focus_git_changes();
         let backend = ratatui::backend::TestBackend::new(60, 24);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         terminal
-            .draw(|frame| app.draw_sidebar(frame, Rect::new(0, 0, 40, 24)))
+            .draw(|frame| app.draw_git_changes(frame, Rect::new(0, 0, 40, 24)))
             .unwrap();
 
         let tab = app
-            .sidebar
+            .git_changes
             .tabs
             .iter()
             .find(|tab| tab.panel == Panel::Branches)
@@ -5474,7 +5587,7 @@ mod tests {
             .expect("the branches tab is drawn");
         assert!(tab.rect.width > 0, "the tab has a hit box");
         assert!(
-            app.sidebar_mouse(MouseEvent {
+            app.git_changes_mouse(MouseEvent {
                 kind: MouseEventKind::Down(MouseButton::Left),
                 column: tab.rect.x,
                 row: tab.rect.y,
@@ -5482,11 +5595,69 @@ mod tests {
             }),
             "the click landed in the panel"
         );
-        assert_eq!(app.sidebar.panel, Panel::Branches);
+        assert_eq!(app.git_changes.panel, Panel::Branches);
         assert_eq!(
-            app.sidebar.band[Section::Middle.index()],
+            app.git_changes.band[Section::Middle.index()],
             Panel::Branches,
             "the band remembers the panel the tab switched it to"
+        );
+    }
+
+    #[test]
+    fn the_focused_window_looks_different_from_the_background_one() {
+        // `Space e` hands the keys to the panel; that has to be visible on the
+        // frame itself, not only in what `Tab` does next.
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.set_git_changes_enabled(true);
+        let area = Rect::new(0, 0, 40, 20);
+        let render = |app: &mut App| {
+            let backend = ratatui::backend::TestBackend::new(60, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| app.draw_git_changes(frame, area))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let tab = app
+                .git_changes
+                .tabs
+                .iter()
+                .find(|tab| tab.panel == app.git_changes.panel)
+                .expect("the shown panel has a tab");
+            // Every painted background is collected, since a band's cursor row
+            // is only as wide as its spans.
+            let backgrounds = (0..buffer.area.height)
+                .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+                .map(|(x, y)| buffer[(x, y)].bg)
+                .collect::<Vec<_>>();
+            (
+                // The left border runs past the title row.
+                buffer[(0, 1)].fg,
+                buffer[(0, 1)].symbol().to_string(),
+                buffer[(tab.rect.x, tab.rect.y)].modifier,
+                backgrounds,
+            )
+        };
+
+        app.focus = Focus::Transcript;
+        let (quiet_border, quiet_edge, quiet_tab, quiet_backgrounds) = render(&mut app);
+        app.focus_git_changes();
+        let (live_border, live_edge, live_tab, live_backgrounds) = render(&mut app);
+
+        assert_eq!(live_edge, "┊", "the focused window wears the dashed ring");
+        assert_eq!(quiet_edge, "│", "the unfocused window keeps its quiet edge");
+        assert_ne!(
+            live_border, quiet_border,
+            "the border says which window is live"
+        );
+        assert!(
+            live_tab.contains(Modifier::REVERSED) && !quiet_tab.contains(Modifier::REVERSED),
+            "the active band's tab is filled only while the window is live"
+        );
+        assert!(
+            live_backgrounds
+                .iter()
+                .any(|background| !quiet_backgrounds.contains(background)),
+            "the cursor row says which window is live"
         );
     }
 
@@ -5519,35 +5690,35 @@ mod tests {
             change("src/a.rs", Stage::Unstaged, 'M'),
             change("src/b.rs", Stage::Unstaged, 'M'),
         ]);
-        app.sidebar.cwd = Some(cwd.clone());
+        app.git_changes.cwd = Some(cwd.clone());
         // Onto `src/b.rs`; staging it renumbers every row below `src/a.rs`.
         let index = app
-            .sidebar
+            .git_changes
             .entries
             .iter()
             .position(|row| {
-                row_key(row, &app.sidebar.changes)
+                row_key(row, &app.git_changes.changes)
                     == Some(RowKey::File(Stage::Unstaged, "src/b.rs".into()))
             })
             .expect("the file row");
-        app.sidebar.selected = index;
+        app.git_changes.selected = index;
 
-        app.sidebar_scan = Some(scan_result(
+        app.git_changes_scan = Some(scan_result(
             &cwd,
             vec![
                 change("src/a.rs", Stage::Unstaged, 'M'),
                 change("src/b.rs", Stage::Staged, 'M'),
             ],
         ));
-        app.refresh_sidebar();
+        app.refresh_git_changes();
 
         assert_eq!(
-            app.files_row_path(app.sidebar.selected).as_deref(),
+            app.files_row_path(app.git_changes.selected).as_deref(),
             Some("src/b.rs"),
             "the cursor followed the path into its new stage"
         );
         assert!(
-            app.sidebar.preview_stale,
+            app.git_changes.preview_stale,
             "a moved row invalidates the diff"
         );
     }
@@ -5556,54 +5727,54 @@ mod tests {
     fn a_rescan_with_unchanged_rows_keeps_the_cached_diff() {
         let cwd = std::path::PathBuf::from("/tmp/eix-rescan-cache");
         let mut app = app_with(vec![change("src/a.rs", Stage::Unstaged, 'M')]);
-        app.sidebar.cwd = Some(cwd.clone());
-        app.sidebar_scan = Some(scan_result(
+        app.git_changes.cwd = Some(cwd.clone());
+        app.git_changes_scan = Some(scan_result(
             &cwd,
             vec![change("src/a.rs", Stage::Unstaged, 'M')],
         ));
-        app.refresh_sidebar();
+        app.refresh_git_changes();
         assert!(
-            !app.sidebar.preview_stale,
+            !app.git_changes.preview_stale,
             "an unchanged tree keeps the diff already on screen"
         );
 
         // The same path with a new status code is a different row.
-        app.sidebar_scan = Some(scan_result(
+        app.git_changes_scan = Some(scan_result(
             &cwd,
             vec![change("src/a.rs", Stage::Staged, 'M')],
         ));
-        app.refresh_sidebar();
-        assert!(app.sidebar.preview_stale);
+        app.refresh_git_changes();
+        assert!(app.git_changes.preview_stale);
     }
 
     #[test]
     fn a_running_write_blocks_another_one_and_keeps_the_confirmation() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-op-in-flight"));
-        app.sidebar.confirm = Some(SidebarConfirm {
+        app.git_changes.cwd = Some(std::path::PathBuf::from("/tmp/eix-op-in-flight"));
+        app.git_changes.confirm = Some(GitChangesConfirm {
             summary: "discard a.txt".into(),
             args: vec!["checkout".into(), "a.txt".into()],
             then: Vec::new(),
         });
-        // A write that has not answered yet: `refresh_sidebar` would report it
+        // A write that has not answered yet: `refresh_git_changes` would report it
         // on the next tick, so the panel must not start a second one.
         let (_tx, rx) = std::sync::mpsc::channel();
-        app.sidebar.op = Some(SidebarOp { rx });
-        app.focus_sidebar();
+        app.git_changes.op = Some(GitChangesOp { rx });
+        app.focus_git_changes();
 
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
         assert!(
-            app.sidebar.confirm.is_some(),
+            app.git_changes.confirm.is_some(),
             "the confirmation survives so `y` can be pressed again"
         );
         assert!(app.status.contains("still running"));
 
-        app.sidebar.confirm = None;
+        app.git_changes.confirm = None;
         app.start_branch_input();
-        assert!(app.sidebar.input.is_none(), "no dialog during a write");
+        assert!(app.git_changes.input.is_none(), "no dialog during a write");
         app.start_stash_input();
-        assert!(app.sidebar.input.is_none());
+        assert!(app.git_changes.input.is_none());
     }
 
     #[test]
@@ -5612,20 +5783,23 @@ mod tests {
             change("a.txt", Stage::Unstaged, 'M'),
             change("b.txt", Stage::Unstaged, 'M'),
         ]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.range_anchor.is_some(), "v opens a range");
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.range_anchor.is_some(), "moving extends it");
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.range_anchor.is_none(), "Esc cancels the range");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.range_anchor.is_some(), "v opens a range");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.range_anchor.is_some(), "moving extends it");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(
+            app.git_changes.range_anchor.is_none(),
+            "Esc cancels the range"
+        );
         assert!(app.status.contains("range off"));
         assert!(
-            matches!(app.focus, Focus::Sidebar),
+            matches!(app.focus, Focus::GitChanges),
             "the range closed, the window did not"
         );
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(
             matches!(app.focus, Focus::Input),
             "a second Esc closes the window"
@@ -5639,10 +5813,10 @@ mod tests {
             change("b.txt", Stage::Unstaged, 'M'),
             change("c.txt", Stage::Untracked, '?'),
         ]);
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
         let mut paths: Vec<String> = app
             .target_paths()
             .into_iter()
@@ -5652,7 +5826,7 @@ mod tests {
         assert_eq!(paths, vec!["a.txt", "b.txt", "c.txt"]);
         // The range only spans rows between anchor and cursor, so a `k` back
         // to the middle narrows it again.
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
         assert_eq!(app.target_paths().len(), 2);
     }
 
@@ -5662,29 +5836,32 @@ mod tests {
             change("a.txt", Stage::Unstaged, 'M'),
             change("b.txt", Stage::Unstaged, 'M'),
         ]);
-        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-range-stage"));
-        app.focus_sidebar();
+        app.git_changes.cwd = Some(std::path::PathBuf::from("/tmp/eix-range-stage"));
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
-        assert!(app.sidebar.op.is_some(), "one write was started");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "one write was started");
         assert_eq!(app.status, "git add -- a.txt b.txt…");
-        assert!(app.sidebar.range_anchor.is_none(), "the range is consumed");
+        assert!(
+            app.git_changes.range_anchor.is_none(),
+            "the range is consumed"
+        );
     }
 
     #[test]
     fn capital_a_stages_everything_and_discards_ask_first() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
-        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-stage-all"));
-        app.focus_sidebar();
+        app.git_changes.cwd = Some(std::path::PathBuf::from("/tmp/eix-stage-all"));
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), &tx);
         assert_eq!(app.status, "git add -A…");
 
-        app.sidebar.op = None;
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE), &tx);
-        let confirm = app.sidebar.confirm.as_ref().expect("D asks first");
+        app.git_changes.op = None;
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("D asks first");
         assert_eq!(confirm.args, vec!["checkout", "--", "."]);
         assert_eq!(confirm.then, vec![vec!["clean", "-fd"]]);
     }
@@ -5692,27 +5869,27 @@ mod tests {
     #[test]
     fn capital_r_prefills_the_branch_name_for_a_rename() {
         let mut app = app_with(Vec::new());
-        app.sidebar.branch_rows = vec![BranchRow {
+        app.git_changes.branch_rows = vec![BranchRow {
             name: "feature".into(),
             ..BranchRow::default()
         }];
-        app.focus_sidebar();
+        app.focus_git_changes();
         app.select_panel(Panel::Branches);
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE), &tx);
-        let input = app.sidebar.input.as_ref().expect("a dialog opens");
-        assert_eq!(input.kind, SidebarInputKind::RenameBranch);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('R'), KeyModifiers::NONE), &tx);
+        let input = app.git_changes.input.as_ref().expect("a dialog opens");
+        assert_eq!(input.kind, GitChangesInputKind::RenameBranch);
         assert_eq!(input.input.text, "feature");
-        assert_eq!(app.sidebar.rename_base.as_deref(), Some("feature"));
+        assert_eq!(app.git_changes.rename_base.as_deref(), Some("feature"));
 
         // The rename runs as `git branch -m old new`.
-        app.sidebar
+        app.git_changes
             .input
             .as_mut()
             .unwrap()
             .input
             .set_text("renamed".into());
-        app.sidebar.cwd = Some(std::path::PathBuf::from("/tmp/eix-rename"));
+        app.git_changes.cwd = Some(std::path::PathBuf::from("/tmp/eix-rename"));
         app.commit_input_done();
         assert_eq!(app.status, "git branch -m feature renamed…");
     }
@@ -5720,9 +5897,9 @@ mod tests {
     #[test]
     fn question_mark_lists_the_keys_of_the_panel() {
         let mut app = app_with(Vec::new());
-        app.focus_sidebar();
+        app.focus_git_changes();
         let tx = tx();
-        app.handle_sidebar_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT), &tx);
         let view = app.text_view.as_ref().expect("the help opens in a view");
         assert!(view.title.contains("git changes"));
         let body = view.lines.join("\n");

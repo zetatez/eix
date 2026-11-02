@@ -12,10 +12,10 @@ use crossterm::event::{
 };
 use eix_core::{
     ApprovalDecision, ApprovalRequiredPayload, AssistantMessagePayload, AttachResult,
-    ContextCompactedPayload, Event as SessionEvent, EventKind, HelloResult, HunkInfo,
-    InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState, IntegrationStatus,
-    ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo, ProcessList, ProcessOutput,
-    ProcessStatus, Session, SessionMode, SessionStatus, SidebarPosition, SubmitResult, TodoItem,
+    ContextCompactedPayload, Event as SessionEvent, EventKind, GitChangesPosition, HelloResult,
+    HunkInfo, InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState,
+    IntegrationStatus, ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo, ProcessList,
+    ProcessOutput, ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult, TodoItem,
     ToolResultPayload, UserMessagePayload, THEME_PRESETS,
 };
 use ratatui::buffer::CellDiffOption;
@@ -45,6 +45,7 @@ use super::workspace::{ActiveWorkspace, WorkspaceLayout};
 mod approval;
 mod command;
 mod event;
+mod git_changes;
 mod help;
 mod lifecycle;
 mod notification;
@@ -55,7 +56,6 @@ mod prompt;
 mod prompts;
 mod search;
 mod session;
-mod sidebar;
 mod status;
 mod view;
 
@@ -67,7 +67,7 @@ enum Focus {
     Transcript,
     Input,
     /// The optional git changes panel beside the panes.
-    Sidebar,
+    GitChanges,
 }
 
 /// Three `Esc` presses within this window abort the focused turn (or leave
@@ -2403,11 +2403,11 @@ pub struct App {
     /// Mouse clicks resolve against these while a picker is open.
     picker_row_areas: Vec<(Rect, usize)>,
     /// Optional git changes panel beside the panes.
-    sidebar: sidebar::Sidebar,
-    /// In-flight background `git status` for the sidebar.
-    sidebar_scan: Option<sidebar::Scan>,
+    git_changes: git_changes::GitChanges,
+    /// In-flight background `git status` for the git changes window.
+    git_changes_scan: Option<git_changes::Scan>,
     /// When the changes were scanned, so `tick` can refresh them on a timer.
-    sidebar_scanned_at: Option<Instant>,
+    git_changes_scanned_at: Option<Instant>,
     /// Latest integration state keyed by session id, fed by daemon events.
     integrations: HashMap<String, IntegrationState>,
     /// Tool calls waiting on a decision, keyed by session id.

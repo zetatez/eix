@@ -19,7 +19,7 @@ impl App {
 
         // `Space e` hands the whole frame to the git panel: no prompt box, no
         // status bar, so every row belongs to the three bands.
-        let fullscreen_git = self.sidebar.enabled && self.sidebar.fullscreen;
+        let fullscreen_git = self.git_changes.enabled && self.git_changes.fullscreen;
 
         // Grow with the draft up to a small cap so long command lines are
         // readable; beyond that the editor scrolls instead of taking the pane.
@@ -109,7 +109,7 @@ impl App {
         }
         // Typing a branch or worktree name happens in a dialog over the panel,
         // so the three bands never reflow while the answer is typed.
-        self.draw_sidebar_input_popup(frame, area);
+        self.draw_git_changes_input_popup(frame, area);
 
         let now = Instant::now();
         self.expire_toasts(now);
@@ -180,25 +180,25 @@ impl App {
 
     pub(super) fn draw_body(&mut self, frame: &mut Frame, area: Rect) {
         self.tab_areas.clear();
-        // The optional file tree takes its columns from the body, so every pane
+        // The optional git window takes its columns from the body, so every pane
         // rect below is measured against `area` without it.
-        let area = if let Some((tree_area, pane_area)) = self.sidebar_body_split(area) {
-            self.draw_sidebar(frame, tree_area);
+        let area = if let Some((window_area, pane_area)) = self.git_changes_body_split(area) {
+            self.draw_git_changes(frame, window_area);
             // While the panel has focus the panes hand their columns to the
             // diff preview, so `j/k` can be read against the change itself.
             // Losing focus (`Esc`, `i` or `q`) brings the sessions straight
             // back, so no extra state has to be unwound.
-            if self.sidebar_preview_active() {
+            if self.git_changes_preview_active() {
                 // The preview is built after the cursor settles (see
                 // `PREVIEW_DEBOUNCE`); drawing only reads what is cached, so a
                 // held `j` never queues a `git diff` per frame.
-                self.poll_sidebar_preview();
-                self.draw_sidebar_preview(frame, pane_area);
+                self.poll_git_changes_preview();
+                self.draw_git_changes_preview(frame, pane_area);
                 return;
             }
             pane_area
         } else {
-            self.clear_sidebar_geometry();
+            self.clear_git_changes_geometry();
             area
         };
         if self.views.is_empty()

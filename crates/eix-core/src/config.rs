@@ -91,8 +91,9 @@ pub struct Config {
     pub integration: IntegrationConfig,
     /// Optional TUI palette overrides. Empty values keep the built-in colors.
     pub theme: ThemeConfig,
-    /// Workspace file tree: which edge it docks to and how wide it is.
-    pub sidebar: SidebarConfig,
+    /// Git changes window: which edge it docks to and how wide it is.
+    #[serde(alias = "sidebar")]
+    pub git_changes: GitChangesConfig,
     /// Pane layouts offered by the TUI, in the order they cycle.
     pub layout: LayoutConfig,
     /// Transcript-mode key overrides (`action = "C-x"`). Empty keeps defaults.
@@ -136,7 +137,7 @@ impl Default for Config {
             worktree: WorktreeConfig::default(),
             integration: IntegrationConfig::default(),
             theme: ThemeConfig::default(),
-            sidebar: SidebarConfig::default(),
+            git_changes: GitChangesConfig::default(),
             layout: LayoutConfig::default(),
             keys: std::collections::BTreeMap::new(),
             voice: crate::asr::VoiceConfig::default(),
@@ -2169,16 +2170,16 @@ impl Default for MathConfig {
     }
 }
 
-/// Which body edge the workspace file tree docks to.
+/// Which body edge the git changes window docks to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SidebarPosition {
+pub enum GitChangesPosition {
     #[default]
     Left,
     Right,
 }
 
-impl SidebarPosition {
+impl GitChangesPosition {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Left => "left",
@@ -2190,25 +2191,25 @@ impl SidebarPosition {
 /// The git changes panel: where it sits and how many columns it takes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
-pub struct SidebarConfig {
-    pub position: SidebarPosition,
+pub struct GitChangesConfig {
+    pub position: GitChangesPosition,
     /// Columns taken from the body. Narrower panels truncate paths harder,
     /// wider ones leave the panes less room.
     pub width: u16,
 }
 
-impl Default for SidebarConfig {
+impl Default for GitChangesConfig {
     fn default() -> Self {
         Self {
-            position: SidebarPosition::Left,
+            position: GitChangesPosition::Left,
             // One path plus the `+added -removed` suffix fits without truncating
-            // most paths; the file tree this replaced needed less.
+            // most paths.
             width: 40,
         }
     }
 }
 
-impl SidebarConfig {
+impl GitChangesConfig {
     /// Width bounds the TUI accepts; two segments plus a status letter need
     /// the floor, and past the ceiling the panes stop being readable.
     pub const MIN_WIDTH: u16 = 16;
@@ -3596,12 +3597,14 @@ impl Config {
                 )));
             }
         }
-        if !(SidebarConfig::MIN_WIDTH..=SidebarConfig::MAX_WIDTH).contains(&self.sidebar.width) {
+        if !(GitChangesConfig::MIN_WIDTH..=GitChangesConfig::MAX_WIDTH)
+            .contains(&self.git_changes.width)
+        {
             return Err(ConfigError::Invalid(format!(
-                "sidebar.width must be between {} and {} (got {})",
-                SidebarConfig::MIN_WIDTH,
-                SidebarConfig::MAX_WIDTH,
-                self.sidebar.width
+                "git_changes.width must be between {} and {} (got {})",
+                GitChangesConfig::MIN_WIDTH,
+                GitChangesConfig::MAX_WIDTH,
+                self.git_changes.width
             )));
         }
         Ok(())
@@ -4521,6 +4524,14 @@ mod tests {
         assert_eq!(config.lsp.servers.len(), 14);
         assert!(config.lsp.servers.values().all(|server| server.enabled));
         assert!(config.lsp.auto_install);
+    }
+
+    #[test]
+    fn the_retired_sidebar_table_still_sets_the_git_changes_window() {
+        let config: Config =
+            toml::from_str("[sidebar]\nposition = \"right\"\nwidth = 30\n").unwrap();
+        assert_eq!(config.git_changes.position, GitChangesPosition::Right);
+        assert_eq!(config.git_changes.width, 30);
     }
 
     #[test]

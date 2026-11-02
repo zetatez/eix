@@ -133,9 +133,9 @@ impl App {
             cmdline_history_index: None,
             cmdline_history_draft: String::new(),
             btw: None,
-            sidebar: sidebar::Sidebar::default(),
-            sidebar_scan: None,
-            sidebar_scanned_at: None,
+            git_changes: git_changes::GitChanges::default(),
+            git_changes_scan: None,
+            git_changes_scanned_at: None,
         }
     }
 
@@ -389,7 +389,7 @@ impl App {
             view.expire_auto_folds(now);
         }
         self.refresh_git_branch();
-        self.refresh_sidebar();
+        self.refresh_git_changes();
         self.sync_draft(tx);
         self.flush_picker_query(tx);
         self.flush_queues(tx);

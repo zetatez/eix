@@ -46,7 +46,7 @@ pub enum KeyAction {
     LayoutHacker,
     LayoutCycle,
     /// Toggle the workspace git changes panel beside the panes.
-    Sidebar,
+    GitChanges,
     CycleMode,
     CycleModeBack,
     CycleReasoning,
@@ -102,7 +102,7 @@ impl KeyAction {
             "layout_fibonacci" => Self::LayoutFibonacci,
             "layout_hacker" => Self::LayoutHacker,
             "layout_cycle" => Self::LayoutCycle,
-            "sidebar" | "files_tree" | "tree" => Self::Sidebar,
+            "git_changes" | "sidebar" | "files_tree" | "tree" => Self::GitChanges,
             "cycle_mode" | "toggle_mode" => Self::CycleMode,
             "cycle_mode_back" => Self::CycleModeBack,
             "cycle_reasoning" | "reasoning" => Self::CycleReasoning,
@@ -310,7 +310,7 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutFibonacci, "r"),
         (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
-        (KeyAction::Sidebar, "e"),
+        (KeyAction::GitChanges, "e"),
     ] {
         push_leader(&mut bindings, action, spec);
     }
@@ -600,7 +600,7 @@ mod tests {
         );
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
-            Some(KeyAction::Sidebar)
+            Some(KeyAction::GitChanges)
         );
         // The git picker moved from Space G to Space g with the sessions merge.
         assert_eq!(
@@ -769,5 +769,11 @@ mod tests {
     fn overlay_internal_actions_are_not_part_of_the_keymap() {
         assert_eq!(KeyAction::parse("picker_down"), None);
         assert_eq!(KeyAction::parse("approval_yes"), None);
+    }
+
+    #[test]
+    fn the_retired_sidebar_name_still_parses() {
+        assert_eq!(KeyAction::parse("sidebar"), Some(KeyAction::GitChanges));
+        assert_eq!(KeyAction::parse("git_changes"), Some(KeyAction::GitChanges));
     }
 }

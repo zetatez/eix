@@ -66,10 +66,10 @@ impl App {
             self.picker_mouse(mouse, tx);
             return;
         }
-        // The file tree owns clicks and scrolls inside its own columns, so they
+        // The git window owns clicks and scrolls inside its own columns, so they
         // never reach the transcript selection or pane focus below. An open
-        // overlay draws over the tree, so it keeps the mouse to itself.
-        if self.overlay_closed() && self.sidebar_mouse(mouse) {
+        // overlay draws over it, so it keeps the mouse to itself.
+        if self.overlay_closed() && self.git_changes_mouse(mouse) {
             return;
         }
         let pane = self.pane_at(x, y).filter(|index| *index < self.views.len());
@@ -1659,7 +1659,7 @@ impl App {
         match self.focus {
             Focus::Input => self.handle_input_key(key, tx),
             Focus::Transcript => self.handle_transcript_key(key, tx),
-            Focus::Sidebar => self.handle_sidebar_key(key, tx),
+            Focus::GitChanges => self.handle_git_changes_key(key, tx),
         }
     }
 
@@ -2098,7 +2098,7 @@ impl App {
             KeyAction::LayoutFibonacci => self.run_action("layout-fibonacci", tx),
             KeyAction::LayoutHacker => self.run_action("layout-hacker", tx),
             KeyAction::LayoutCycle => self.run_action("layout-cycle", tx),
-            KeyAction::Sidebar => self.toggle_sidebar(),
+            KeyAction::GitChanges => self.toggle_git_changes(),
             KeyAction::CycleMode => self.toggle_mode(tx),
             KeyAction::CycleModeBack => self.cycle_mode(-1, tx),
             KeyAction::CycleReasoning => self.cycle_reasoning(tx),
