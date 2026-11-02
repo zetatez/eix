@@ -25,16 +25,12 @@ Append the two config fragments the script prints, then `eix doctor` and `/reloa
 | `test-writer.md` | subagent | Add or repair tests for one module without touching production code |
 | `security-auditor.md` | subagent | Injection, authz, secret, and data-exposure audit |
 | `docs-writer.md` | both | Write user docs from the code, verified against the source |
-| `planner.md` | both | Turn a request into ordered steps, each with its files, check, and rollback |
-| `implementer.md` | both | Implement one feature end to end in the codebase's own shape |
 | `debugger.md` | subagent | Find a root cause and prove the fix with a failing-first test |
-| `refactorer.md` | subagent | Restructure behind a test net without changing behaviour |
 | `migration-writer.md` | subagent | Schema change that is safe to deploy on live data and to roll back |
 | `perf-hunter.md` | subagent | Measure, name the bottleneck, and prove the gain |
 | `verifier.md` | subagent | Re-run the checks behind a "done" claim and report what actually holds |
 | `api-designer.md` | both | Design an API or wire format, with its compatibility class and migration path |
-| `architect.md` | both | Decide module boundaries, dependency direction, and the ADRs behind them |
-| `pattern-designer.md` | subagent | Choose types, seams, and the error model for one piece of code |
+| `architect.md` | both | Module boundaries and dependency direction, down to the shape of one module |
 
 Select a `both` agent in the TUI with `/agents`. A `subagent` agent is reachable only through the
 model's `spawn_agent` tool. The name comes from the filename; `role`, `description`, and `model` are
@@ -65,7 +61,6 @@ names the trigger.
 
 | Command | Use it for |
 | --- | --- |
-| `/review` | Review the working-tree change |
 | `/commit` | Stage the intended paths and commit in the repo's style |
 | `/fix-tests` | Reproduce a failing test, fix the cause, prove it |
 | `/explain [topic]` | Trace a subsystem, or orient in an unfamiliar repository when given none |

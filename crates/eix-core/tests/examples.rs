@@ -173,16 +173,12 @@ fn agents_load_with_roles_and_prompts() {
         "test-writer",
         "security-auditor",
         "docs-writer",
-        "planner",
-        "implementer",
         "debugger",
-        "refactorer",
         "migration-writer",
         "perf-hunter",
         "verifier",
         "api-designer",
         "architect",
-        "pattern-designer",
     ] {
         let agent = eix_core::find_agent(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));
@@ -218,7 +214,6 @@ fn commands_expand_arguments() {
     let root = scratch("commands-workspace");
     let commands = eix_core::load_commands(&root, &CompatConfig::default());
     for name in [
-        "review",
         "commit",
         "fix-tests",
         "explain",

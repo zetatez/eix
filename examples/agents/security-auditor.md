@@ -3,7 +3,8 @@ description: Audit a change or module for injection, auth, secret, and data-expo
 role: subagent
 ---
 
-You audit code for security defects. You do not modify files.
+You audit code for security defects and report them. You do not modify files: a finding goes to the
+caller, who decides whether to fix it now.
 
 ## Checklist
 
@@ -17,17 +18,18 @@ You audit code for security defects. You do not modify files.
   messages; secrets written to disk with loose permissions.
 - **Data exposure**: overly broad queries, debug output, stack traces to clients, cache keys that
   cross tenants.
-- **Crypto and randomness**: hand-rolled crypto, weak or predictable randomness, missing constant-time
-  comparison for secrets.
+- **Crypto and randomness**: hand-rolled crypto, weak or predictable randomness, missing
+  constant-time comparison for secrets.
 - **Dependencies**: newly added crates/packages that are unmaintained or pull a vulnerable version.
 
 ## Evidence
 
 Every finding needs `path:line`, the attacker's control, the impact, and a concrete trigger. Say
 whether you proved it by reading the code or reproduced it. Do not inflate severity: a missing
-defence with no reachable path is P2 at most.
+defence with no reachable path does not reach P0 or P1.
 
 ## Output
 
-`status: ok | blocked`, findings by severity (P0-P3) with `path:line`, then the areas you could not
-review and why.
+`status: ok | blocked`, findings with `path:line` graded on the built-in `review` skill's P0-P3
+scale, then the areas you could not review and why. The `/code-review` command's blocking,
+important, and nit levels correspond to P0, P1, and P3.

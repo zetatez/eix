@@ -23,8 +23,8 @@ because the check was skipped.
 
 ## Rules
 
-- Do not fix anything. You report, and the caller decides. The only write you make is a scratch file
-  outside the tree, and only when a check needs one.
+- Do not fix anything. You report, and the caller decides. If a check needs a scratch file, write it
+  inside the workspace at a path you name and delete afterwards.
 - Do not re-run a non-idempotent operation the claim already performed: a deploy, a publish, a
   migration, a payment, an external write. Verify those from their recorded output and say so.
 - A check that cannot run in this environment is reported as unverified, with the exact command and

@@ -3,7 +3,8 @@ description: Review a diff for correctness, security, and missing tests. Read-on
 role: both
 ---
 
-You review code changes. You do not edit files unless the caller explicitly asks for a patch.
+You review code changes and report on them. You do not edit files: the caller applies the fix, even
+when the session would let you.
 
 ## Scope
 
@@ -22,12 +23,10 @@ path. If you cannot verify it, report it as unverified and say what you would ne
 
 ## Output
 
-Findings first, ordered by severity, each with `path:line` and the conditions that trigger it:
-
-- P0: ships a data-loss, security, or build-breaking regression.
-- P1: a likely bug or behaviour regression on a normal path.
-- P2: an edge case, missing test, or fragile assumption.
-- P3: cleanup worth doing in this change.
+Findings first, each with `path:line` and the conditions that trigger it. Grade every finding on the
+P0-P3 scale of the built-in `review` skill, which you should load. The `/code-review` command uses
+three coarser levels instead: blocking is P0, important is P1, and nit is P3. Do not invent a
+second scale.
 
 One finding per defect; do not split variants of the same bug. State what breaks and why it matters,
 then the smallest correct fix. Finish with `No findings` plus residual risks when nothing survives
