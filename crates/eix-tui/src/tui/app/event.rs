@@ -2,11 +2,52 @@
 
 use super::*;
 
+/// Pasted screenshots are copies, not documents: drop stale ones so the spill
+/// directory tracks recent work instead of growing forever. Anything still
+/// attached to a prompt survives, however old it is: deleting a file a queued
+/// prompt names would turn a valid submit into `cannot read image`.
+fn prune_pasted_images(dir: &std::path::Path, keep: &std::path::Path, referenced: &[String]) {
+    const MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep
+            || referenced
+                .iter()
+                .any(|kept| kept == &path.to_string_lossy())
+        {
+            continue;
+        }
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < MAX_AGE);
+        if !recent {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Two clicks on the same cell within this window count as a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 impl App {
     pub fn handle_paste(&mut self, text: &str) {
+        // Some terminals swallow Ctrl-V themselves and forward only the paste
+        // event. A clipboard holding nothing but an image reaches us as an
+        // empty paste, so attach the image instead of dropping the keystroke.
+        if text.is_empty() {
+            if let Some(bytes) = crate::tui::read_clipboard_image() {
+                if let Err(err) = self.attach_clipboard_image(&bytes) {
+                    self.status = err;
+                }
+            }
+            return;
+        }
         if self.cmdline.is_some() {
             if let Some(cmdline) = self.cmdline.as_mut() {
                 cmdline.insert_str(text);
@@ -40,21 +81,38 @@ impl App {
     /// Paste from the desktop clipboard through the same path as a terminal
     /// paste, so a copied image path attaches instead of becoming text.
     fn paste_clipboard(&mut self) {
-        if let Some(text) = crate::tui::read_clipboard() {
-            // `handle_paste` overwrites this for image attachments; for plain
-            // text it leaves the status alone.
+        // Read text only when there is no image: each read spawns a native
+        // helper, and on Windows that is a PowerShell process.
+        let image = crate::tui::read_clipboard_image();
+        let text = if image.is_none() {
+            crate::tui::read_clipboard()
+        } else {
+            None
+        };
+        self.apply_clipboard(image, text);
+    }
+
+    /// Decide what a clipboard read becomes. Kept free of OS calls so the
+    /// priority rules are testable without a desktop session.
+    pub(super) fn apply_clipboard(&mut self, image: Option<Vec<u8>>, text: Option<String>) {
+        // Images win over text: a screenshot copied from a browser or an image
+        // editor often also offers `text/html`, and pasting that markup as
+        // prompt text is never what the user meant.
+        if let Some(bytes) = image {
+            if let Err(err) = self.attach_clipboard_image(&bytes) {
+                self.status = err;
+            }
+            return;
+        }
+        if let Some(text) = text {
+            // `handle_paste` overwrites this for image paths; for plain text it
+            // leaves the status alone.
             self.status = format!("pasted {} chars", text.chars().count());
             self.handle_paste(&text);
             return;
         }
-        match crate::tui::read_clipboard_image() {
-            Some(bytes) => {
-                if let Err(err) = self.attach_clipboard_image(&bytes) {
-                    self.status = err;
-                }
-            }
-            None => self.status = "clipboard is empty or unavailable".into(),
-        }
+        self.status =
+            "clipboard is empty (images need wl-paste, xclip, pngpaste or PowerShell)".into();
     }
 
     /// Save clipboard bytes in the daemon's spill directory and attach them to
@@ -74,6 +132,9 @@ impl App {
         let path = self.pasted_dir.join(format!("paste-{stamp}.{extension}"));
         std::fs::write(&path, bytes).map_err(|err| format!("cannot save pasted image: {err}"))?;
         let path = path.to_string_lossy().into_owned();
+        let mut referenced = self.pending_images.clone();
+        referenced.extend(self.inflight_images.iter().cloned());
+        prune_pasted_images(&self.pasted_dir, std::path::Path::new(&path), &referenced);
         if !self.pending_images.contains(&path) {
             self.pending_images.push(path);
         }
@@ -1835,6 +1896,15 @@ impl App {
             && self.input.normal_paste_ready()
             && !self.input.has_register_text()
         {
+            // A clipboard image is an attachment, not text: `p` should not
+            // silently do nothing when the clipboard holds a screenshot.
+            if let Some(bytes) = crate::tui::read_clipboard_image() {
+                if let Err(err) = self.attach_clipboard_image(&bytes) {
+                    self.status = err;
+                }
+                self.reset_esc();
+                return;
+            }
             if let Some(text) = crate::tui::read_clipboard() {
                 let chars = text.chars().count();
                 self.input

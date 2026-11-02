@@ -3571,7 +3571,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "/image [path|clear]",
-                description: "search images to attach and insert @path; paste/drop or Ctrl-Shift-V also attaches, including clipboard screenshots",
+                description: "search images to attach and insert @path; paste/drop or Ctrl-V also attaches, including clipboard screenshots",
             },
         ],
     },

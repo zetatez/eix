@@ -709,14 +709,14 @@ impl Editor {
     // ----------------------------------------------------------------- modes
 
     fn insert_key(&mut self, key: KeyEvent) -> Outcome {
-        // Ctrl-Shift-V pastes the desktop clipboard. Terminals disagree on
-        // whether the shifted key arrives as `v`+SHIFT or as `V` (sometimes
-        // without SHIFT), so accept both; plain Ctrl-V stays untouched.
+        // Ctrl-V pastes the desktop clipboard. Most terminals cannot report
+        // Shift with a control chord, so they deliver Ctrl-Shift-V as plain
+        // Ctrl-V; accepting both is the only way the shortcut reaches us.
+        // Terminals that do report the shift send `v`+SHIFT or `V`.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
             && match key.code {
-                KeyCode::Char('v') => key.modifiers.contains(KeyModifiers::SHIFT),
-                KeyCode::Char('V') => true,
+                KeyCode::Char('v') | KeyCode::Char('V') => true,
                 _ => false,
             }
         {
@@ -2722,8 +2722,10 @@ mod tests {
             editor.handle_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::CONTROL)),
             Outcome::PasteClipboard
         );
-        // Plain Ctrl-V keeps its old no-op, so the shortcut stays shift-only.
-        assert_eq!(ctrl(&mut editor, 'v'), Outcome::Ignored);
+        // A terminal that cannot report Shift sends Ctrl-Shift-V as Ctrl-V, so
+        // the unmodified chord pastes too. Ctrl-V was a no-op here before, so
+        // nothing else loses a binding.
+        assert_eq!(ctrl(&mut editor, 'v'), Outcome::PasteClipboard);
 
         // In normal mode `v` still enters visual mode.
         let mut editor = editor_with("abc");

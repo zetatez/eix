@@ -37,6 +37,52 @@ fn paste_recognizes_image_paths_and_file_uris() {
 }
 
 #[test]
+fn clipboard_paste_prefers_images_then_falls_back_to_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-clipboard-priority-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let mut app = App::new(None);
+    app.pasted_dir = dir.clone();
+
+    // An image and text together: the image is attached, the text is dropped.
+    app.apply_clipboard(
+        Some(b"\x89PNG\r\n\x1a\nbytes".to_vec()),
+        Some("copied html".into()),
+    );
+    assert_eq!(app.pending_images.len(), 1);
+    assert_eq!(app.input.text(), "");
+    assert!(app.status.contains("1 image(s)"), "{}", app.status);
+
+    // Text alone still pastes as before.
+    app.apply_clipboard(None, Some("hello".into()));
+    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.status, "pasted 5 chars");
+    assert_eq!(app.pending_images.len(), 1);
+
+    // Empty clipboard reports the helpers users need instead of failing mute.
+    app.apply_clipboard(None, None);
+    assert!(app.status.contains("clipboard is empty"), "{}", app.status);
+    assert!(app.status.contains("wl-paste"), "{}", app.status);
+
+    // Unusable image bytes are refused, never attached, and the reason is
+    // shown rather than silently pasting whatever text happened to ride along.
+    app.apply_clipboard(Some(b"<html></html>".to_vec()), Some("fallback".into()));
+    assert_eq!(app.pending_images.len(), 1);
+    assert_eq!(app.input.text(), "hello");
+    assert!(
+        app.status.contains("PNG, JPEG, GIF or WebP"),
+        "{}",
+        app.status
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn clipboard_image_mime_prefers_png_and_ignores_text() {
     assert_eq!(
         crate::tui::clipboard_image_mime("text/plain\nimage/png\nimage/jpeg"),
