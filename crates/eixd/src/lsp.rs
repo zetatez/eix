@@ -376,6 +376,52 @@ impl LspSet {
         client.diagnostics(&path, &language_id).await
     }
 
+    /// Read-only navigation queries. Coordinates are one-based UTF-16 units.
+    pub async fn query(
+        &mut self,
+        config: &Config,
+        cwd: &Path,
+        path: &Path,
+        tool: &str,
+        args: &Value,
+    ) -> Result<Value> {
+        let method = match tool {
+            "lsp_definition" => "textDocument/definition",
+            "lsp_references" => "textDocument/references",
+            "lsp_hover" => "textDocument/hover",
+            "lsp_document_symbols" => "textDocument/documentSymbol",
+            _ => bail!("unsupported LSP query {tool}"),
+        };
+        let mut params = json!({});
+        if tool != "lsp_document_symbols" {
+            let line = args
+                .get("line")
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0)
+                .context("line must be a positive integer")?;
+            let column = args
+                .get("column")
+                .and_then(Value::as_u64)
+                .filter(|value| *value > 0)
+                .context("column must be a positive UTF-16 integer")?;
+            params["position"] = json!({"line": line - 1, "character": column - 1});
+        }
+        if tool == "lsp_references" {
+            params["context"] = json!({"includeDeclaration": args.get("include_declaration").and_then(Value::as_bool).unwrap_or(true)});
+        }
+        let (name, server) =
+            server_for(config, path).context("no language server configured for this file")?;
+        let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let key = (name.to_string(), root.clone());
+        self.ensure_client(name, server, &root, config.lsp.auto_install)
+            .await?;
+        let client = self.clients.get_mut(&key).expect("inserted above");
+        let language = language_id(server, path);
+        let uri = client.open_document(path, &language).await?;
+        params["textDocument"] = json!({"uri": uri});
+        client.request(method, params).await
+    }
+
     /// Diagnostics for several explicit files. Files handled by the same
     /// language server are opened together and collected in one pass, so a
     /// parallel write segment pays the collection window once instead of once
@@ -954,6 +1000,8 @@ while True:
     method = message.get("method")
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": message["id"], "result": {"capabilities": {}}})
+    elif method in ("textDocument/definition", "textDocument/references", "textDocument/hover", "textDocument/documentSymbol"):
+        send({"jsonrpc": "2.0", "id": message["id"], "result": {"method": method, "params": message["params"]}})
     elif method == "textDocument/didOpen":
         uri = message["params"]["textDocument"]["uri"]
         send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
@@ -983,6 +1031,50 @@ while True:
         );
         let mut set = LspSet::new();
         let first = set.diagnostics(&config, &dir, &file).await.unwrap();
+        for (tool, method) in [
+            ("lsp_definition", "textDocument/definition"),
+            ("lsp_references", "textDocument/references"),
+            ("lsp_hover", "textDocument/hover"),
+            ("lsp_document_symbols", "textDocument/documentSymbol"),
+        ] {
+            let args = if tool == "lsp_document_symbols" {
+                json!({})
+            } else {
+                json!({"line": 2, "column": 3, "include_declaration": false})
+            };
+            let result = set.query(&config, &dir, &file, tool, &args).await.unwrap();
+            assert_eq!(result["method"], method);
+            assert_eq!(result["params"]["textDocument"]["uri"], path_to_uri(&file));
+            if tool != "lsp_document_symbols" {
+                assert_eq!(
+                    result["params"]["position"],
+                    json!({"line": 1, "character": 2})
+                );
+            } else {
+                assert!(result["params"].get("position").is_none());
+            }
+            if tool == "lsp_references" {
+                assert_eq!(result["params"]["context"]["includeDeclaration"], false);
+            }
+        }
+        assert!(set
+            .query(
+                &config,
+                &dir,
+                &file,
+                "lsp_hover",
+                &json!({"line": 0, "column": 1})
+            )
+            .await
+            .is_err());
+        assert!(set
+            .query(&config, &dir, &file, "lsp_hover", &json!({"line": 1}))
+            .await
+            .is_err());
+        assert!(set
+            .query(&config, &dir, &file, "lsp_rename", &json!({}))
+            .await
+            .is_err());
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].severity, "warning");
         assert_eq!(first[0].message, "fake warning");

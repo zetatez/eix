@@ -9280,6 +9280,38 @@ impl Daemon {
                 .await;
         }
 
+        if matches!(
+            tool,
+            "lsp_definition" | "lsp_references" | "lsp_hover" | "lsp_document_symbols"
+        ) {
+            let result = async {
+                let config = self.config.load_full();
+                let raw = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .context("LSP query needs path")?;
+                let path = tools::resolve_path_in(&session.cwd, raw, &config)?;
+                self.lsp
+                    .lock()
+                    .await
+                    .query(&config, &session.cwd, &path, tool, &args)
+                    .await
+            }
+            .await;
+            let (ok, output) = match result {
+                Ok(value) => (
+                    true,
+                    tools::cap_output(
+                        serde_json::to_string_pretty(&value)?,
+                        self.config.load().tools.max_output_bytes,
+                    ),
+                ),
+                Err(err) => (false, format!("LSP query failed: {err:#}")),
+            };
+            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
         // Language-server diagnostics are read-only and bypass approvals.
         if tool == "lsp_diagnostics" {
             let config = self.config.load();
@@ -11833,7 +11865,7 @@ impl Daemon {
     /// Run an MCP tool and cap its output like any other tool result.
     async fn call_mcp(&self, tool: &str, args: &Value) -> tools::ToolOutcome {
         let started = Instant::now();
-        let result = self.mcp.lock().await.call(tool, args).await;
+        let result = self.mcp.lock().await.call(tool, args).await.map_err(|err| anyhow::anyhow!("{err:#}\nMCP outcome may be unknown. Do not repeat non-idempotent writes until remote state is verified; this call was not automatically retried."));
         self.mcp_outcome(result, started)
     }
 
@@ -12825,6 +12857,10 @@ fn tool_retry_safe(tool: &str) -> bool {
         "web_fetch"
             | "web_search"
             | "lsp_diagnostics"
+            | "lsp_definition"
+            | "lsp_references"
+            | "lsp_hover"
+            | "lsp_document_symbols"
             | "view_image"
             | "mcp_read_resource"
             | "mcp_list_resources"
@@ -14677,6 +14713,7 @@ fn tool_note(tools: &[ToolDefinition]) -> String {
         lines.push("- Optional tools (web, images, LSP diagnostics) and MCP/plugin tools stay hidden until `tool_search` finds them; search when a task needs them.");
     }
     if has("spawn_agent") {
+        lines.push("- Before delegating, judge side effects and idempotency: give each external write target one owner, explicit scope, a success check and a recovery path. Do not fan out duplicate non-idempotent actions; MCP hints are untrusted, prefer API idempotency keys, and verify remote state after an ambiguous failure before retrying.");
         lines.push("- `spawn_agent` only when the user asks or broad independent work needs it; children share the workspace, their writes are serialized, and their approval requests appear on your card with the child's name. Give them the full task because they cannot see this conversation or ask you questions.");
     }
     if has("use_skill") {
@@ -16436,6 +16473,16 @@ mod tests {
         assert!(!tool_retry_safe("exec_command"));
         assert!(!tool_retry_safe("write_stdin"));
         assert!(!tool_retry_safe("apply_patch"));
+        assert!(!tool_retry_safe("mcp__payments__charge"));
+        assert!(!tool_retry_safe("mcp__files__read"));
+        for tool in [
+            "lsp_definition",
+            "lsp_references",
+            "lsp_hover",
+            "lsp_document_symbols",
+        ] {
+            assert!(tool_retry_safe(tool));
+        }
 
         assert!(tool_error_is_transient(
             "cannot fetch https://example.test: connection reset by peer"

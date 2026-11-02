@@ -24,6 +24,36 @@ pub struct ToolOutcome {
     pub duration_ms: u64,
 }
 
+fn lsp_query_definitions() -> Vec<ToolDefinition> {
+    [
+        ("lsp_definition", "Find symbol definitions via LSP."),
+        ("lsp_references", "Find symbol references via LSP."),
+        ("lsp_hover", "Read symbol type and documentation via LSP."),
+        ("lsp_document_symbols", "List document symbols via LSP."),
+    ]
+    .into_iter()
+    .map(|(name, description)| {
+        let mut schema = json!({"type": "object", "properties": {
+            "path": {"type": "string"},
+            "line": {"type": "integer", "minimum": 1, "description": "One-based line."},
+            "column": {"type": "integer", "minimum": 1, "description": "One-based UTF-16 column."}
+        }, "required": ["path", "line", "column"]});
+        if name == "lsp_document_symbols" {
+            schema["properties"].as_object_mut().unwrap().remove("line");
+            schema["properties"]
+                .as_object_mut()
+                .unwrap()
+                .remove("column");
+            schema["required"] = json!(["path"]);
+        }
+        if name == "lsp_references" {
+            schema["properties"]["include_declaration"] = json!({"type": "boolean"});
+        }
+        ToolDefinition::function(name, description, schema)
+    })
+    .collect()
+}
+
 /// Resolve patch headers without reading file contents, before taking locks.
 pub fn patch_lock_paths(args: &Value, cwd: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     let text = patch_text(args).context("apply_patch needs a patch")?;
@@ -57,6 +87,26 @@ struct ToolSpec {
 }
 
 const TOOL_SPECS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "lsp_definition",
+        subagent_allowed: true,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "lsp_references",
+        subagent_allowed: true,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "lsp_hover",
+        subagent_allowed: true,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "lsp_document_symbols",
+        subagent_allowed: true,
+        parallel_safe: false,
+    },
     ToolSpec {
         name: "apply_patch",
         // Children may edit, but only one child writes at a time; the daemon
@@ -178,8 +228,12 @@ pub fn definitions() -> Vec<ToolDefinition> {
 /// Optional tools that stay out of the base turn and are discovered through
 /// `tool_search`. They cover capabilities that may not exist in a session
 /// (network, images, a language server), so paying for them on every request
-/// buys nothing. Sub-agents never see them: a child has no `tool_search`.
+/// buys nothing. Sub-agents discover allowed capabilities the same way.
 const OPTIONAL_TOOLS: &[&str] = &[
+    "lsp_definition",
+    "lsp_references",
+    "lsp_hover",
+    "lsp_document_symbols",
     "view_image",
     "web_fetch",
     "web_search",
@@ -234,6 +288,7 @@ pub fn optional_definitions() -> Vec<ToolDefinition> {
     definitions()
         .into_iter()
         .filter(|tool| is_optional(&tool.function.name))
+        .chain(lsp_query_definitions())
         .collect()
 }
 
@@ -2826,6 +2881,36 @@ fn truncate(text: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn navigation_tools_are_deferred_and_available_to_subagents() {
+        // Navigation is read-only and a child can use it, unlike MCP: those
+        // calls reach outside the workspace, so only the parent may make them.
+        for name in [
+            "lsp_definition",
+            "lsp_references",
+            "lsp_hover",
+            "lsp_document_symbols",
+        ] {
+            assert!(super::is_optional(name));
+            assert!(super::subagent_allowed(name));
+            assert!(super::optional_definitions()
+                .iter()
+                .any(|tool| tool.function.name == name));
+            assert!(!super::subagent_definitions(true)
+                .iter()
+                .any(|tool| tool.function.name == name));
+        }
+        for name in [
+            "mcp__server__write",
+            "mcp_read_resource",
+            "mcp_list_prompts",
+        ] {
+            assert!(
+                !super::subagent_allowed(name),
+                "{name} must stay parent-only"
+            );
+        }
+    }
     use super::*;
     use eix_core::FormatterConfig;
     use std::sync::Arc;
@@ -2957,7 +3042,7 @@ mod tests {
         let optional = optional_definitions();
         // Optional capabilities stay one `tool_search` away instead of riding
         // in every request: web, images, LSP, sub-agents, memory, context use.
-        assert_eq!(optional.len(), 7);
+        assert_eq!(optional.len(), 11);
         for tool in &optional {
             assert!(is_optional(&tool.function.name));
             assert!(
@@ -3768,7 +3853,10 @@ mod tests {
 
     #[test]
     fn tool_specs_cover_every_definition_and_keep_policy_consistent() {
-        let definitions = definitions();
+        let definitions = definitions()
+            .into_iter()
+            .chain(optional_definitions())
+            .collect::<Vec<_>>();
         for tool in &definitions {
             let name = tool.function.name.as_str();
             assert!(is_known(name), "{name} has no ToolSpec");

@@ -811,6 +811,15 @@ fn parse_tool(server_name: &str, server: &McpServerConfig, tool: &Value) -> Opti
         .cloned()
         .filter(Value::is_object)
         .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
+    let declared = |key: &str| {
+        tool.get("annotations")
+            .and_then(|annotations| annotations.get(key))
+            .and_then(Value::as_bool)
+            .map(|value| value.to_string())
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    let description = format!("{description} (server-declared readOnly={}, idempotent={}, destructive={}; hints are not guarantees. No automatic retries. After timeout/disconnect verify outcome before repeating writes; use an API idempotency key when supported.)",
+        declared("readOnlyHint"), declared("idempotentHint"), declared("destructiveHint"));
     Some(McpTool {
         exposed: exposed_name(server_name, tool_name),
         server: server_name.to_string(),
@@ -1072,6 +1081,26 @@ fn redact(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn discovery_exposes_idempotency_hints_without_promising_safe_retries() {
+        let config = super::McpServerConfig::default();
+        let unknown =
+            super::parse_tool("test", &config, &serde_json::json!({"name": "create"})).unwrap();
+        assert!(unknown.description.contains("idempotent=unknown"));
+        assert!(unknown.description.contains("No automatic retries"));
+        let declared = super::parse_tool(
+            "test",
+            &config,
+            &serde_json::json!({"name": "create", "annotations": {
+                "readOnlyHint": false, "idempotentHint": true, "destructiveHint": true
+            }}),
+        )
+        .unwrap();
+        assert!(declared
+            .description
+            .contains("readOnly=false, idempotent=true, destructive=true"));
+        assert!(declared.description.contains("hints are not guarantees"));
+    }
     use super::*;
     use std::sync::{Arc, Mutex as StdMutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};

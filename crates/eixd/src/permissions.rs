@@ -104,7 +104,12 @@ pub fn assess_tool(
     mcp_known: bool,
 ) -> RiskAssessment {
     match tool {
-        "lsp_diagnostics" | "view_image" => {
+        "lsp_diagnostics"
+        | "lsp_definition"
+        | "lsp_references"
+        | "lsp_hover"
+        | "lsp_document_symbols"
+        | "view_image" => {
             let raw = args
                 .get("path")
                 .and_then(Value::as_str)
