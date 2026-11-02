@@ -43,6 +43,130 @@ pub(super) struct BranchInfo {
     pub behind: u32,
 }
 
+/// Slice selected diff lines into a patch `git apply --unidiff-zero` can stage
+/// on its own. Context lines are kept so every hunk has an unambiguous start;
+/// an unselected change splits the run, because including it would stage a line
+/// the cursor did not pick. Returns the count of changed lines and the patch.
+fn line_patch(lines: &[String], range: std::ops::RangeInclusive<usize>) -> Option<(usize, String)> {
+    let header_end = lines.iter().position(|line| line.starts_with("@@"))?;
+    let mut patch: String = lines[..header_end].join("\n");
+    patch.push('\n');
+    let mut body: Vec<String> = Vec::new();
+    let mut selected = 0usize;
+    let mut old_no = 0usize;
+    let mut new_no = 0usize;
+    let mut segment: Option<(usize, usize)> = None;
+    let mut in_hunk = false;
+    // The first hunk header carries the line numbers everything after it is
+    // relative to, so it is parsed like any other instead of being skipped.
+    for (index, line) in lines.iter().enumerate().skip(header_end) {
+        if line.starts_with("@@") {
+            flush_segment(&mut patch, &mut body, &mut segment);
+            let (old_start, new_start) = parse_hunk_start(line)?;
+            old_no = old_start;
+            new_no = new_start;
+            in_hunk = true;
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        let sign = line.chars().next();
+        let picked = range.contains(&index);
+        match sign {
+            Some(' ') | Some('\\') => {
+                segment.get_or_insert((old_no, new_no));
+                body.push(line.clone());
+                if sign == Some(' ') {
+                    old_no += 1;
+                    new_no += 1;
+                }
+            }
+            Some('-') if picked => {
+                segment.get_or_insert((old_no, new_no));
+                body.push(line.clone());
+                old_no += 1;
+                selected += 1;
+            }
+            Some('+') if picked => {
+                segment.get_or_insert((old_no, new_no));
+                body.push(line.clone());
+                new_no += 1;
+                selected += 1;
+            }
+            Some('-') => {
+                flush_segment(&mut patch, &mut body, &mut segment);
+                old_no += 1;
+            }
+            Some('+') => {
+                flush_segment(&mut patch, &mut body, &mut segment);
+                new_no += 1;
+            }
+            _ => {}
+        }
+    }
+    flush_segment(&mut patch, &mut body, &mut segment);
+    if selected == 0 {
+        return None;
+    }
+    Some((selected, patch))
+}
+
+/// Close the run being collected into its own hunk header and body.
+fn flush_segment(patch: &mut String, body: &mut Vec<String>, segment: &mut Option<(usize, usize)>) {
+    let Some((old_start, new_start)) = segment.take() else {
+        return;
+    };
+    // Context alone carries no change: `git apply` rejects a hunk with nothing
+    // to add or remove, and the user did not pick one anyway.
+    if !body
+        .iter()
+        .any(|line| line.starts_with('+') || line.starts_with('-'))
+    {
+        body.clear();
+        return;
+    }
+    let old_count = body
+        .iter()
+        .filter(|line| line.starts_with(' ') || line.starts_with('-'))
+        .count();
+    let new_count = body
+        .iter()
+        .filter(|line| line.starts_with(' ') || line.starts_with('+'))
+        .count();
+    // A run that only adds (or only removes) consumes no line on the other
+    // side, so `git diff -U0` names the line the change follows (`@@ -1,0 +2 @@`
+    // inserts after old line 1). `git apply --unidiff-zero` is strict about it.
+    let old_start = if old_count == 0 {
+        old_start.saturating_sub(1)
+    } else {
+        old_start
+    };
+    let new_start = if new_count == 0 {
+        new_start.saturating_sub(1)
+    } else {
+        new_start
+    };
+    let header = format!("@@ -{old_start},{old_count} +{new_start},{new_count} @@\n");
+    patch.push_str(&header);
+    for line in body.drain(..) {
+        patch.push_str(&line);
+        patch.push('\n');
+    }
+}
+
+/// `@@ -a,b +c,d @@` → the first line number on each side.
+fn parse_hunk_start(header: &str) -> Option<(usize, usize)> {
+    let mut parts = header.split_whitespace();
+    parts.next()?;
+    let old = parts.next()?.strip_prefix('-')?;
+    let new = parts.next()?.strip_prefix('+')?;
+    let start = |range: &str| -> Option<usize> {
+        range.split(',').next().and_then(|value| value.parse().ok())
+    };
+    Some((start(old)?, start(new)?))
+}
+
 /// The cursor row's background: tinted harder while the window owns the keys
 /// than while it waits in the background, so `Space e` focus is visible at a
 /// glance instead of only on the border.
@@ -285,7 +409,7 @@ impl Panel {
     /// What the keys do in this panel, shown in the status line.
     fn hint(self) -> &'static str {
         match self {
-            Self::Files => "s stage · u unstage · d discard · c commit · v range",
+            Self::Files => "Space/s stage · u unstage · d discard · c commit · v range",
             Self::Worktrees => "n new · d remove",
             Self::Submodules => "Enter previews the submodule",
             Self::Branches => "Enter checkout · r rename · m merge · n new · d delete",
@@ -854,6 +978,9 @@ pub(super) struct GitChanges {
     /// old body stays on screen until the rebuild, so a periodic rescan cannot blink
     /// the panes blank.
     preview_stale: bool,
+    /// Set while `Enter` on a change has handed the panes a line cursor over its
+    /// diff, so a stage acts on one line instead of the whole file.
+    stage_view: Option<StageView>,
 }
 
 /// One clickable row: where it was drawn, the panel that owns it, and the
@@ -878,6 +1005,19 @@ struct GitChangesPreview {
     key: Option<PreviewKey>,
     cwd: Option<std::path::PathBuf>,
     view: TextView,
+}
+
+/// Line cursor over the diff of one change: the file it belongs to, the half of
+/// the tree it was read from, and where the cursor sits in the preview's lines.
+struct StageView {
+    path: String,
+    stage: Stage,
+    /// Index into the preview's lines, so `s` knows which line it acts on.
+    cursor: usize,
+    /// First line drawn. Follows the cursor rather than being scrolled by hand.
+    scroll: usize,
+    /// Other end of a `v` range, like the file list's range select.
+    anchor: Option<usize>,
 }
 
 /// What the preview was built for. Panel-scoped so switching panels always
@@ -939,6 +1079,7 @@ impl Default for GitChanges {
             preview: None,
             preview_due: None,
             preview_stale: false,
+            stage_view: None,
         }
     }
 }
@@ -1156,18 +1297,20 @@ impl App {
             self.git_changes.range_anchor = None;
             self.git_changes.rename_base = None;
             self.git_changes.queued_ops.clear();
+            self.git_changes.stage_view = None;
             self.clear_git_changes_geometry();
         }
     }
 
     pub(super) fn toggle_git_changes(&mut self) {
-        // From inside the panel `Space e` closes it, whether it was opened as a
-        // window or docked from config; from outside it opens the window.
+        // `Space e` opens the window from the prompt. Inside it the leader is
+        // off and `Esc`/`i`/`q` close it, so the toggle only ever closes from
+        // the prompt or a configured binding.
         if self.git_changes.enabled
             && (self.git_changes.fullscreen || self.focus == Focus::GitChanges)
         {
-            // Closing hands the frame back to the panes; the next `Space e`
-            // opens the window again.
+            // Closing hands the frame back to the panes; `Space e` opens it
+            // again once the prompt has the keys.
             self.git_changes.fullscreen = false;
             self.set_git_changes_enabled(false);
             self.return_from_git_changes();
@@ -1185,10 +1328,10 @@ impl App {
         // next keystroke would land in the draft as text.
         self.git_changes.return_normal = self.input.mode() == Mode::Normal;
         self.focus_git_changes();
-        self.status = "git changes · j/k move · Space e closes · Tab folds · h/l bands".into();
+        self.status = "git changes · j/k move · Esc closes · Tab folds · h/l bands".into();
     }
 
-    /// Leave the full-frame git window (Esc/i/q, `Space e`). A docked panel
+    /// Leave the full-frame git window (Esc/i/q). A docked panel
     /// keeps its columns; only the window gives the whole frame back.
     fn close_git_window(&mut self) {
         if self.git_changes.fullscreen {
@@ -1465,7 +1608,11 @@ impl App {
             .style(Style::default().bg(background))
             .title(Span::styled(format!(" {title} "), muted))
             .title_bottom(Span::styled(
-                " Tab folds · Enter opens · Esc back to the session ",
+                if self.git_changes.stage_view.is_some() {
+                    " Space/s stage · u unstage · v range · Esc back to the files "
+                } else {
+                    " Enter lines · o opens · Esc back to the session "
+                },
                 muted,
             ));
         let inner = block.inner(area);
@@ -1474,7 +1621,19 @@ impl App {
             return;
         }
         let height = inner.height as usize;
-        let body: Vec<Line> = {
+        // The line cursor scrolls the diff under itself; without one the body
+        // starts at the top as before.
+        let (offset, cursor) = match self.git_changes.stage_view.as_mut() {
+            Some(view) => {
+                view.scroll = view.scroll.min(view.cursor);
+                if view.cursor >= view.scroll + height {
+                    view.scroll = view.cursor + 1 - height;
+                }
+                (view.scroll, Some(view.cursor))
+            }
+            None => (0, None),
+        };
+        let mut body: Vec<Line> = {
             let Some(preview) = self.git_changes.preview.as_mut() else {
                 return;
             };
@@ -1483,6 +1642,7 @@ impl App {
                     .view
                     .highlighted(theme, background)
                     .iter()
+                    .skip(offset)
                     .take(height)
                     .cloned()
                     .collect()
@@ -1491,11 +1651,22 @@ impl App {
                     .view
                     .lines
                     .iter()
+                    .skip(offset)
                     .take(height)
                     .map(|line| Line::from(line.clone()))
                     .collect()
             }
         };
+        // The cursor line is reversed rather than prefixed, so a staged line and
+        // the line it lands on never look alike.
+        if let Some(cursor) = cursor {
+            if let Some(row) = body.get_mut(cursor.saturating_sub(offset)) {
+                let styled = row
+                    .clone()
+                    .style(Style::default().add_modifier(Modifier::REVERSED));
+                *row = styled;
+            }
+        }
         frame.render_widget(
             Paragraph::new(body).style(Style::default().fg(composer_text(theme)).bg(background)),
             inner,
@@ -1985,6 +2156,166 @@ impl App {
         self.open_highlighted_diff(title, &text, hint);
     }
 
+    /// `Enter` on a change: turn the panes from a preview into a line cursor
+    /// over its diff, so a stage can act on one line. Returns false when the
+    /// cursor is not on a file, leaving `Enter` to open the full text.
+    fn enter_stage_view(&mut self) -> bool {
+        let Some(row) = self.git_changes.entries.get(self.git_changes.selected) else {
+            return false;
+        };
+        let index = match row {
+            ChangeRow::File { index, .. } => *index,
+            _ => return false,
+        };
+        let Some((path, stage)) = self
+            .git_changes
+            .changes
+            .get(index)
+            .map(|change| (change.path.clone(), change.stage))
+        else {
+            return false;
+        };
+        self.git_changes.stage_view = Some(StageView {
+            path,
+            stage,
+            cursor: 0,
+            scroll: 0,
+            anchor: None,
+        });
+        self.git_changes.preview_due = None;
+        self.git_changes.preview_stale = true;
+        self.refresh_git_changes_preview();
+        self.status =
+            "line staging · j/k move · Space/s stage · u unstage · v range · Esc back".into();
+        true
+    }
+
+    /// Keys of the line cursor. It is modal: everything that is not navigation
+    /// stays here instead of reaching the file list behind it.
+    fn handle_stage_view_key(&mut self, key: KeyEvent) -> bool {
+        // Ctrl chords still page the file list; everything else, `Space`
+        // included, stays with the line cursor.
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return false;
+        }
+        // The lines the cursor moves over: the preview of the open change.
+        let last = self
+            .git_changes
+            .preview
+            .as_ref()
+            .map(|preview| preview.view.lines.len().saturating_sub(1))
+            .unwrap_or(0);
+        enum Act {
+            Stage,
+            Unstage,
+            Back,
+        }
+        let mut act = None;
+        let Some(view) = self.git_changes.stage_view.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => view.cursor = (view.cursor + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => view.cursor = view.cursor.saturating_sub(1),
+            KeyCode::Char('g') => view.cursor = 0,
+            KeyCode::Char('G') => view.cursor = last,
+            KeyCode::Char('v') => {
+                view.anchor = if view.anchor.take().is_some() {
+                    None
+                } else {
+                    Some(view.cursor)
+                }
+            }
+            // `Space` is the lazygit stage key, now that the leader does not
+            // hold it inside this window.
+            KeyCode::Char('s') | KeyCode::Char(' ') => act = Some(Act::Stage),
+            KeyCode::Char('u') => act = Some(Act::Unstage),
+            // Esc and `q` return to the file list; they never close the window
+            // from here, so one keystroke cannot lose the cursor altogether.
+            KeyCode::Esc | KeyCode::Char('q') => act = Some(Act::Back),
+            // Everything else is swallowed: the line cursor is modal, so no key
+            // reaches the file list behind it by accident.
+            _ => {}
+        }
+        match act {
+            Some(Act::Stage) => self.stage_lines(false),
+            Some(Act::Unstage) => self.stage_lines(true),
+            Some(Act::Back) => {
+                self.git_changes.stage_view = None;
+                self.status = "back to the file list".into();
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// `s`/`u` inside the line cursor: hand `git apply` a zero-context patch
+    /// for just the selected lines instead of adding the whole file.
+    fn stage_lines(&mut self, unstage: bool) {
+        let Some(view) = self.git_changes.stage_view.as_ref() else {
+            return;
+        };
+        let (cursor, anchor, path, stage) =
+            (view.cursor, view.anchor, view.path.clone(), view.stage);
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running: wait for it, then retry".into();
+            return;
+        }
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let lines = match self.git_changes.preview.as_ref() {
+            Some(preview) => preview.view.lines.clone(),
+            None => return,
+        };
+        // An untracked file has no diff of its own to slice: staging it is the
+        // whole file, out of the index is meaningless.
+        if stage == Stage::Untracked {
+            if unstage {
+                self.status = "an untracked file has nothing staged".into();
+                return;
+            }
+            self.run_git_changes_op(cwd, vec!["add".into(), "--".into(), path]);
+            return;
+        }
+        if unstage && stage != Stage::Staged {
+            self.status = "only staged lines can be unstaged".into();
+            return;
+        }
+        if !unstage && stage == Stage::Staged {
+            self.status = "already staged: u unstages the line".into();
+            return;
+        }
+        let range = match anchor {
+            Some(anchor) => anchor.min(cursor)..=anchor.max(cursor),
+            None => cursor..=cursor,
+        };
+        let Some((count, patch)) = line_patch(&lines, range) else {
+            self.status = "no changed line in the selection: context lines carry no change".into();
+            return;
+        };
+        let mut args = vec![
+            "apply".to_string(),
+            "--cached".to_string(),
+            "--unidiff-zero".to_string(),
+        ];
+        if unstage {
+            args.push("--reverse".into());
+        }
+        args.push("-".into());
+        let line_word = if count == 1 {
+            "line".to_string()
+        } else {
+            format!("{count} lines")
+        };
+        self.status = if unstage {
+            format!("unstaging {line_word}…")
+        } else {
+            format!("staging {line_word}…")
+        };
+        self.run_git_changes_op_with_stdin(cwd, args, Some(patch));
+    }
+
     /// Path the cursor acts on: the file itself, or the directory row.
     fn selected_path(&self) -> Option<(String, Stage)> {
         match self.git_changes.entries.get(self.git_changes.selected) {
@@ -2035,7 +2366,8 @@ impl App {
             return;
         };
         self.git_changes.range_anchor = Some(anchor);
-        self.status = "range on · j/k extends · s stage · u unstage · d discard · Esc off".into();
+        self.status =
+            "range on · j/k extends · Space/s stage · u unstage · d discard · Esc off".into();
     }
 
     fn clear_range_select(&mut self) {
@@ -2113,8 +2445,15 @@ impl App {
         text.push_str("  /          filter the working tree\n");
         text.push_str("  r          rescan\n\n");
         text.push_str("act\n");
-        text.push_str("  Enter o    open the entry; on a branch, check it out\n");
-        text.push_str("  s u d      stage / unstage / discard\n");
+        text.push_str("  Enter      on a file: a line cursor over its diff\n");
+        text.push_str("             on a branch: check it out; elsewhere: open the text\n");
+        text.push_str("  o          open the full text\n");
+        text.push_str("  in the line cursor\n");
+        text.push_str("    j k      move a line · g G first / last\n");
+        text.push_str("    Space s  stage · u unstage the line or the v range\n");
+        text.push_str("    Esc q    back to the file list\n");
+        text.push_str("  Space s u  stage / unstage\n");
+        text.push_str("  d          discard\n");
         text.push_str("  a          stage everything\n");
         text.push_str("  D          discard every unstaged change\n");
         text.push_str("  v          range select (files) · paste a commit (commits)\n");
@@ -2125,8 +2464,8 @@ impl App {
         text.push_str("  S          stash everything\n");
         text.push_str("  F L P      fetch / pull / push\n\n");
         text.push_str("window\n");
-        text.push_str("  Esc i q    back to the session\n");
-        text.push_str("  Space e    close the window\n");
+        text.push_str("  Space e    opens the window from the session\n");
+        text.push_str("  Esc i q    back to the session · no leader chords in here\n");
         self.open_text_view("git changes · keys", &text);
     }
 
@@ -2168,6 +2507,8 @@ impl App {
         }
         self.git_changes.panel = panel;
         self.git_changes.range_anchor = None;
+        // A line cursor belongs to one file's diff; another panel has none.
+        self.git_changes.stage_view = None;
         self.git_changes.band[panel.section().index()] = panel;
         self.git_changes.preview_due = None;
         self.status = format!(
@@ -2608,6 +2949,17 @@ impl App {
     /// Run a git command on a scratch thread and report the result on the next
     /// tick, so the panel never blocks on the network or a big checkout.
     fn run_git_changes_op(&mut self, cwd: std::path::PathBuf, args: Vec<String>) {
+        self.run_git_changes_op_with_stdin(cwd, args, None);
+    }
+
+    /// Same as [`App::run_git_changes_op`], with a patch on stdin: `git apply`
+    /// reads the hunk to stage from there instead of a file on disk.
+    fn run_git_changes_op_with_stdin(
+        &mut self,
+        cwd: std::path::PathBuf,
+        args: Vec<String>,
+        input: Option<String>,
+    ) {
         // One write at a time. Replacing `op` would drop the running receiver,
         // silently losing its result and any error it was about to report.
         if self.git_changes.op.is_some() {
@@ -2620,11 +2972,25 @@ impl App {
         if std::thread::Builder::new()
             .name("eix-git-changes-op".into())
             .spawn(move || {
-                let output = std::process::Command::new("git")
-                    .args(&args)
-                    .current_dir(&cwd)
-                    .stdin(std::process::Stdio::null())
-                    .output();
+                let mut command = std::process::Command::new("git");
+                command.args(&args).current_dir(&cwd);
+                let output = match input {
+                    Some(patch) => command
+                        .stdin(std::process::Stdio::piped())
+                        .stdout(std::process::Stdio::piped())
+                        .stderr(std::process::Stdio::piped())
+                        .spawn()
+                        .and_then(|mut child| {
+                            use std::io::Write;
+                            child
+                                .stdin
+                                .take()
+                                .ok_or_else(|| std::io::Error::other("no stdin"))?
+                                .write_all(patch.as_bytes())?;
+                            child.wait_with_output()
+                        }),
+                    None => command.stdin(std::process::Stdio::null()).output(),
+                };
                 let result = match output {
                     Ok(output) if output.status.success() => OpResult {
                         ok: true,
@@ -2837,7 +3203,9 @@ impl App {
         });
     }
 
-    pub(super) fn handle_git_changes_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+    // The window resolves its own keys: dropping `tx` here records that no
+    // leader chord is routed out of the panel from this dispatch.
+    pub(super) fn handle_git_changes_key(&mut self, key: KeyEvent, _tx: &UnboundedSender<Command>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // A destructive action asks first, and owns the keyboard while it does.
         if self.git_changes.confirm.is_some() {
@@ -2878,19 +3246,16 @@ impl App {
             }
             return;
         }
-        // A pending chord still resolves: `Space e` closes the panel again.
-        if self.pending_leader {
-            self.pending_leader = false;
-            if let Some(action) = self.keybinds.leader_action(key) {
-                self.run_key_action(action, tx);
-            }
+        // The line cursor sits in front of the file list: `j`/`k` move its line.
+        if self.git_changes.stage_view.is_some() && self.handle_stage_view_key(key) {
             return;
         }
-        if self.keybinds.is_leader(key) {
-            // `Space` is the leader in every panel, including branches, so
-            // `Space e` closes the window from wherever the cursor is.
-            self.begin_leader();
-            return;
+        // No leader chords in here. The window is a place to work on git, not to
+        // reach the rest of the TUI: `Esc`/`i`/`q` hand the frame back and the
+        // leader starts working again from the prompt. That is what frees the
+        // space bar for lazygit's stage key instead of a chord prefix.
+        if self.pending_leader {
+            self.pending_leader = false;
         }
         // `1`–`3` focus a band, the way lazygit numbers its left column.
         if let KeyCode::Char(character @ '1'..='3') = key.code {
@@ -2944,8 +3309,21 @@ impl App {
             // the same scrollable overlay as a diff, so it can be read without
             // leaving the panel.
             KeyCode::Char('?') => self.open_git_changes_help(),
-            // `Tab` folds instead of `Space`: the leader owns the space bar, so
-            // one keypress can no longer mean both.
+            // The line cursor owns the keys while it is open: `j`/`k` move the
+            // line, not the file list behind it.
+            // `Enter` on a file hands the panes a line cursor over its diff;
+            // anywhere else it opens the full text (a branch is checked out).
+            KeyCode::Enter => match self.git_changes.panel {
+                Panel::Branches => self.checkout_selected_branch(),
+                Panel::Files => {
+                    if !self.enter_stage_view() {
+                        self.open_git_changes_diff();
+                    }
+                }
+                _ => self.open_git_changes_diff(),
+            },
+            // `Tab` folds; `Space` is the stage key here, the way lazygit uses
+            // it, so folding needs a key of its own.
             KeyCode::Tab => {
                 if self.git_changes.panel == Panel::Files {
                     self.toggle_git_changes_fold();
@@ -2956,13 +3334,11 @@ impl App {
             KeyCode::Char('z') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.toggle_git_changes_fold()
             }
-            // Enter acts on the entry: a branch is checked out, everything else
-            // opens its full text. `o` always opens.
-            KeyCode::Enter => match self.git_changes.panel {
-                Panel::Branches => self.checkout_selected_branch(),
-                _ => self.open_git_changes_diff(),
-            },
             KeyCode::Char('o') if !ctrl => self.open_git_changes_diff(),
+            // lazygit's stage key, now that `Space` is not a chord prefix here.
+            KeyCode::Char(' ') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.stage_selected()
+            }
             KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.stage_selected()
             }
@@ -4685,6 +5061,15 @@ mod tests {
         let tx = tx();
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        // `Enter` on a file hands the panes a line cursor, lazygit's staging
+        // view; `o` is what still opens the full text.
+        assert!(app.git_changes.stage_view.is_some(), "line cursor opened");
+        assert!(app.text_view.is_none(), "no overlay for a file");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.stage_view.is_none(), "Esc leaves the lines");
+        assert!(app.focus == Focus::GitChanges, "Esc stays in the window");
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), &tx);
         let view = app.text_view.as_ref().expect("diff overlay");
         assert_eq!(view.lines, vec!["+hello", "+world"]);
 
@@ -4694,7 +5079,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_folds_inside_the_panel_and_space_stays_the_leader() {
+    fn tab_folds_inside_the_panel_and_space_never_starts_a_chord() {
         let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
         app.git_changes.enabled = true;
         app.focus_git_changes();
@@ -4714,10 +5099,13 @@ mod tests {
             .folded
             .contains(&(Stage::Staged, "src".to_string())));
 
-        // The space bar is the leader again, so `Space e` closes the panel from
-        // inside it instead of folding under the cursor.
+        // The window has no leader: `Space` does not arm a chord here, so it is
+        // free to be the stage key instead of a prefix.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        assert!(app.pending_leader, "Space arms the leader, as elsewhere");
+        assert!(
+            !app.pending_leader,
+            "the git window resolves every key itself"
+        );
         assert!(!app
             .git_changes
             .folded
@@ -4725,15 +5113,22 @@ mod tests {
     }
 
     #[test]
-    fn space_e_closes_the_panel_from_inside_it() {
+    fn esc_closes_the_panel_because_space_is_no_longer_a_chord() {
         let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
         app.git_changes.enabled = true;
         app.focus_git_changes();
         let tx = tx();
+        // A leftover `Space e` from muscle memory must not close the window: the
+        // leader belongs to the prompt, and Esc is the way out of here.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.git_changes.enabled, "Space e closes the panel");
+        assert!(app.git_changes.enabled, "Space e is not a chord in here");
         assert!(!app.pending_leader);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+        assert!(
+            matches!(app.focus, Focus::Input),
+            "Esc hands the keys back, closing the window when it is full-frame"
+        );
     }
 
     #[test]
@@ -4747,10 +5142,9 @@ mod tests {
         assert!(app.git_changes.enabled && app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::GitChanges));
 
-        // The same chord closes the window; normal mode has to survive it, or
-        // the next `j`/`dd` would be typed into the draft.
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        // `Esc` closes the window; normal mode has to survive it, or the next
+        // `j`/`dd` would be typed into the draft.
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(!app.git_changes.enabled, "the window closed");
         assert!(
             matches!(app.focus, Focus::Input),
@@ -4766,15 +5160,15 @@ mod tests {
     }
 
     #[test]
-    fn a_pending_leader_still_resolves_its_chord_inside_the_panel() {
-        // Chords begun elsewhere must keep working here.
+    fn a_pending_leader_is_dropped_inside_the_panel() {
+        // A prefix armed outside must not fire a TUI action from in here.
         let mut app = App::new(None);
         app.git_changes.enabled = true;
         app.focus_git_changes();
         app.begin_leader();
         let tx = tx();
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.git_changes.enabled, "Space e closes the panel");
+        assert!(app.git_changes.enabled, "the chord did not close the panel");
         assert!(!app.pending_leader);
     }
 
@@ -5072,6 +5466,135 @@ mod tests {
         git(&["add", "a.txt"]);
         git(&["commit", "-q", "-m", "first commit"]);
         dir
+    }
+
+    #[test]
+    fn a_selected_diff_line_becomes_a_zero_context_patch() {
+        let diff: Vec<String> = [
+            "diff --git a/a.txt b/a.txt",
+            "--- a/a.txt",
+            "+++ b/a.txt",
+            "@@ -1,3 +1,3 @@",
+            " one",
+            "-two",
+            "+TWO",
+            " three",
+        ]
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
+
+        // The `+TWO` line, picked on its own: the headers are kept and the hunk
+        // starts where the remaining context starts, so the insertion lands in
+        // front of ` three` without dragging the `-two` the cursor skipped.
+        let (count, patch) = line_patch(&diff, 6..=6).expect("a patch");
+        assert_eq!(count, 1);
+        assert_eq!(
+            patch,
+            concat!(
+                "diff --git a/a.txt b/a.txt\n",
+                "--- a/a.txt\n",
+                "+++ b/a.txt\n",
+                "@@ -3,1 +2,2 @@\n",
+                "+TWO\n",
+                " three\n"
+            )
+        );
+
+        // Both halves picked together stay one replacement; the context the
+        // cursor did not need is kept because it still has to match.
+        let (count, patch) = line_patch(&diff, 5..=6).expect("a patch");
+        assert_eq!(count, 2);
+        assert_eq!(
+            patch,
+            concat!(
+                "diff --git a/a.txt b/a.txt\n",
+                "--- a/a.txt\n",
+                "+++ b/a.txt\n",
+                "@@ -1,3 +1,3 @@\n",
+                " one\n",
+                "-two\n",
+                "+TWO\n",
+                " three\n"
+            )
+        );
+
+        // A context line carries no change, so there is nothing to stage.
+        assert!(line_patch(&diff, 4..=4).is_none());
+        // Neither does a selection that never touches the hunk.
+        assert!(line_patch(&diff, 0..=0).is_none());
+    }
+
+    #[test]
+    fn s_in_the_line_cursor_stages_only_that_line() {
+        let dir = scratch_repo();
+        let base: String = (1..=40).map(|index| format!("line{index}\n")).collect();
+        std::fs::write(dir.join("a.txt"), &base).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&["commit", "-qam", "base"]);
+        // Two changes far enough apart to land in two hunks.
+        std::fs::write(
+            dir.join("a.txt"),
+            base.replace("line3\n", "line3 changed\n")
+                .replace("line30\n", "line30 changed\n"),
+        )
+        .unwrap();
+
+        let mut app = App::new(None);
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.changes = scan_changes(&dir).changes;
+        app.rebuild_git_changes_rows();
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
+        let tx = tx();
+        app.git_changes.selected = app
+            .git_changes
+            .entries
+            .iter()
+            .position(|row| matches!(row, ChangeRow::File { .. }))
+            .expect("the changed file");
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        let mut view = app.git_changes.stage_view.take().expect("line cursor");
+        view.cursor = app
+            .git_changes
+            .preview
+            .as_ref()
+            .expect("preview")
+            .view
+            .lines
+            .iter()
+            .position(|line| line == "+line3 changed")
+            .expect("the first hunk's addition");
+        app.git_changes.stage_view = Some(view);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.git_changes.op.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.refresh_git_changes();
+        }
+        assert!(app.git_changes.op.is_none(), "the apply finished");
+
+        let staged = git_capture(&dir, &["diff", "--cached", "--", "a.txt"]).expect("staged diff");
+        assert!(staged.contains("+line3 changed"), "{staged}");
+        assert!(
+            !staged.contains("line30 changed"),
+            "the other hunk stays unstaged: {staged}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -5429,12 +5952,15 @@ mod tests {
             "no prompt box in the git window: {screen}"
         );
 
-        // `Space e` again hands the frame back.
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        // `Esc` hands the frame back; the leader, and with it `Space e`, starts
+        // working again from the prompt.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(!app.git_changes.enabled);
         assert!(!app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::Input));
+        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.enabled, "the chord works again outside");
     }
 
     #[test]
@@ -5556,20 +6082,16 @@ mod tests {
         app.select_panel(Panel::Branches);
         let tx = tx();
 
-        // `Space` never checks out: it is the leader here as everywhere else, so
-        // `Space e` closes the window even with the cursor in the branch band.
+        // `Space` is not a leader in here, so it cannot close the window from
+        // the branch band either; `Esc` is the only way out.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        assert!(app.pending_leader, "Space arms the leader");
+        assert!(!app.pending_leader, "no chord starts inside the window");
         assert!(
             app.git_changes.op.is_none(),
-            "arming the leader runs nothing"
+            "Space runs nothing in the branch band"
         );
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(!app.git_changes.enabled, "Space e closed the window");
-        assert!(!app.pending_leader, "the chord was resolved");
-        app.git_changes.enabled = true;
-        app.focus_git_changes();
-        app.select_panel(Panel::Branches);
+        assert!(app.git_changes.enabled, "Space e did not close the window");
 
         // Enter on the checked-out branch only says so.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);

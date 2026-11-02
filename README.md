@@ -178,7 +178,7 @@ eix [--session ID]
 | `Space a` / `Space b`             | Approval inbox / background processes                        |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabby / Fibonacci layout                        |
 | `Space l` / `Space x`             | Cycle layouts / abort the turn                               |
-| `Space e`                         | Toggle the git panel (files/branches/commits/stash)           |
+| `Space e`                         | Open the git window (files/branches/commits/stash); `Esc` closes it, since no leader chord reaches inside |
 | `Tab` / `Shift-Tab`               | Cycle execution mode forward / backward                      |
 | `Ctrl-1…9`                        | Focus the Nth open session (kitty keyboard protocol)         |
 | `Enter` / `Esc Esc Esc`           | Send or queue the prompt / abort or return to transcript    |
