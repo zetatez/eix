@@ -124,6 +124,15 @@ struct Renderer {
     style: Style,
     style_stack: Vec<Style>,
     quote: usize,
+    /// Nesting depth of definition lists, indented like list content.
+    deflist: usize,
+    /// The current definition-list row is a definition body, so it gets a `: `
+    /// marker and continuation lines align under it.
+    definition: bool,
+    /// A GitHub alert label is sitting in `inline` and has not been flushed
+    /// yet. The first paragraph of the quote must not flush it into a line of
+    /// its own, or the label would sit above its own text.
+    alert_label: bool,
     lists: Vec<ListState>,
     items: Vec<ItemState>,
     heading: Option<HeadingLevel>,
@@ -194,6 +203,9 @@ impl Renderer {
             style: Style::default(),
             style_stack: Vec::new(),
             quote: 0,
+            deflist: 0,
+            definition: false,
+            alert_label: false,
             lists: Vec::new(),
             items: Vec::new(),
             heading: None,
@@ -212,7 +224,12 @@ impl Renderer {
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TASKLISTS
             | Options::ENABLE_MATH
-            | Options::ENABLE_FOOTNOTES;
+            | Options::ENABLE_FOOTNOTES
+            // GitHub alerts (`> [!NOTE]`) only carry their kind with this flag.
+            | Options::ENABLE_GFM
+            | Options::ENABLE_DEFINITION_LIST
+            // Keeps `{#id}` out of the heading text, where it would read as prose.
+            | Options::ENABLE_HEADING_ATTRIBUTES;
         for event in Parser::new_ext(text, options) {
             self.event(event);
         }
@@ -252,8 +269,14 @@ impl Renderer {
     fn start(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Paragraph => {
-                self.flush();
-                self.begin_block();
+                // An alert label is already in `inline` waiting for this
+                // paragraph; flushing here would strand it on its own line.
+                if self.alert_label {
+                    self.alert_label = false;
+                } else {
+                    self.flush();
+                    self.begin_block();
+                }
                 self.reset_style();
             }
             Tag::Heading { level, .. } => {
@@ -280,6 +303,7 @@ impl Renderer {
                             .fg(self.theme.function.unwrap_or(ACCENT))
                             .add_modifier(Modifier::BOLD),
                     ));
+                    self.alert_label = true;
                 }
                 self.reset_style();
             }
@@ -342,9 +366,28 @@ impl Renderer {
                 ));
                 self.reset_style();
             }
-            Tag::DefinitionList | Tag::DefinitionListTitle | Tag::DefinitionListDefinition => {
+            Tag::DefinitionList => {
                 self.flush();
-                self.begin_block();
+                if self.deflist == 0 {
+                    self.begin_block();
+                }
+                self.deflist += 1;
+                self.definition = false;
+            }
+            Tag::DefinitionListTitle => {
+                self.flush();
+                // The first title follows the list's opening blank; later
+                // titles start a new term after the previous definition.
+                if self.definition {
+                    self.ensure_blank();
+                }
+                self.definition = false;
+                self.reset_style();
+                self.style = self.style.add_modifier(Modifier::BOLD);
+            }
+            Tag::DefinitionListDefinition => {
+                self.flush();
+                self.definition = true;
                 self.reset_style();
             }
             Tag::Table(alignments) => {
@@ -440,9 +483,19 @@ impl Renderer {
                 self.items.pop();
             }
             TagEnd::FootnoteDefinition => self.flush(),
-            TagEnd::DefinitionList
-            | TagEnd::DefinitionListTitle
-            | TagEnd::DefinitionListDefinition => self.flush(),
+            TagEnd::DefinitionListTitle => {
+                self.flush();
+                self.reset_style();
+            }
+            TagEnd::DefinitionListDefinition => self.flush(),
+            TagEnd::DefinitionList => {
+                self.flush();
+                self.deflist = self.deflist.saturating_sub(1);
+                self.definition = false;
+                if self.deflist == 0 {
+                    self.ensure_blank();
+                }
+            }
             TagEnd::Table => self.finish_table(),
             TagEnd::TableHead => {
                 if let Some(table) = &mut self.table {
@@ -640,6 +693,18 @@ impl Renderer {
                 ));
             }
         }
+        if self.deflist > 0 {
+            // Definitions hang one level under their term, and the `: ` marker
+            // aligns continuation lines with the definition body.
+            spans.push(Span::raw(" ".repeat(self.deflist * 2)));
+            if self.definition {
+                if first {
+                    spans.push(Span::styled(": ", dim(self.theme)));
+                } else {
+                    spans.push(Span::raw("  "));
+                }
+            }
+        }
         if let Some(level) = self.heading {
             let marker = format!("{} ", "#".repeat(level as usize));
             if first {
@@ -660,6 +725,9 @@ impl Renderer {
     }
 
     fn flush(&mut self) {
+        // Whatever flushed the label (a paragraph, a list, the closing quote)
+        // has now placed it, so a later block must handle its own spacing.
+        self.alert_label = false;
         if self.inline.is_empty() {
             return;
         }
@@ -1896,6 +1964,45 @@ mod tests {
         ));
         assert!(output.contains("the docs (https://example.com/docs)"));
         assert!(output.contains("🖼 diagram (img/flow.png)"));
+    }
+
+    #[test]
+    fn gfm_alerts_keep_their_label() {
+        let output = text(&render(
+            "> [!NOTE]\n> the build is cached\n\n> [!WARNING]\n> deleting is permanent",
+            60,
+            Theme::default(),
+        ));
+        assert!(output.contains("[note] the build is cached"), "{output}");
+        assert!(
+            output.contains("[warning] deleting is permanent"),
+            "{output}"
+        );
+    }
+
+    #[test]
+    fn definition_lists_indent_definitions_under_their_term() {
+        let output = text(&render(
+            "Term one\n: first definition\n\nTerm two\n: second definition",
+            60,
+            Theme::default(),
+        ));
+        assert!(output.contains("Term one"), "{output}");
+        assert!(output.contains(": first definition"), "{output}");
+        assert!(output.contains("Term two"), "{output}");
+        assert!(output.contains(": second definition"), "{output}");
+        assert!(!output.contains("\n: \n"), "{output}");
+    }
+
+    #[test]
+    fn heading_attributes_are_stripped_from_the_text() {
+        let output = text(&render(
+            "## Install {#install}\n\nbody",
+            60,
+            Theme::default(),
+        ));
+        assert!(output.contains("## Install"), "{output}");
+        assert!(!output.contains("{#install}"), "{output}");
     }
 
     #[test]
