@@ -55,6 +55,10 @@ instead of replacing it, so keep the body focused on one way of working.
 | `eix-config-voice` | Install the local speech engine and model so `/voice` works offline |
 | `eix-config-latex` | Install TeX and converters so display math renders as terminal images |
 | `eix-doctor` | Audit environment, config, daemon and feature dependencies without changing settings |
+| `project-onboarding` | Map entry points, build/test commands and safe change boundaries in an unfamiliar project |
+| `git-conflict` | Resolve merge/rebase conflicts while preserving both sides' intent |
+| `docs-sync` | Align docs and examples with verified commands, configuration and API changes |
+| `dependency-upgrade` | Upgrade scoped dependencies, migrate compatibility changes and verify the resolved graph |
 
 Skills stay out of the prompt until the model loads one with `use_skill`, so a large library costs
 nothing per request. `description` is what the model sees in the catalog: keep it to one line that

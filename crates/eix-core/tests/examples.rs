@@ -266,11 +266,29 @@ fn skills_load_and_reach_the_catalog() {
         "eix-config-voice",
         "eix-config-latex",
         "eix-doctor",
+        "project-onboarding",
+        "git-conflict",
+        "docs-sync",
+        "dependency-upgrade",
     ] {
         let skill = eix_core::find_skill(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));
         assert!(!skill.description.is_empty(), "{name} has no description");
         assert!(skill.body.len() > 500, "{name} body is too thin");
+        if matches!(name, "git-conflict" | "docs-sync" | "dependency-upgrade") {
+            assert!(skill.body.lines().count() <= 60, "{name} exceeds 60 lines");
+            assert!(skill.body.len() <= 4000, "{name} exceeds 4000 bytes");
+        }
+        if matches!(
+            name,
+            "eix-config-voice" | "eix-config-latex" | "eix-doctor" | "project-onboarding"
+        ) {
+            assert!(
+                skill.body.lines().count() <= 100,
+                "{name} exceeds 100 lines"
+            );
+            assert!(skill.body.len() <= 6000, "{name} exceeds 6000 bytes");
+        }
         if matches!(name, "eix-config-voice" | "eix-config-latex") {
             let mut snippets = 0;
             for block in skill.body.split("```toml\n").skip(1) {
@@ -303,6 +321,10 @@ fn skills_load_and_reach_the_catalog() {
         "incident-response",
         "api-contract",
         "eix-doctor",
+        "project-onboarding",
+        "git-conflict",
+        "docs-sync",
+        "dependency-upgrade",
     ] {
         assert!(catalog.contains(name), "catalog omits {name}");
     }
