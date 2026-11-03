@@ -484,6 +484,12 @@ impl App {
                 Style::default().fg(muted).bg(panel),
             ));
         }
+        if let Some(turn) = self.turn_status_line() {
+            if !spans.is_empty() {
+                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+            }
+            spans.extend(turn.spans);
+        }
         if let Some(session) = self.status_session() {
             if let Some(state) = self.integrations.get(&session.id) {
                 if !matches!(
@@ -539,6 +545,71 @@ impl App {
         } else {
             spans.insert(0, Span::styled(" · ", Style::default().fg(muted).bg(panel)));
             Some(Line::from(spans))
+        }
+    }
+
+    /// What the current turn is doing, in the model's own words: its
+    /// `update_plan` steps when it declared a plan, otherwise the tool call
+    /// still running. There is no fixed set of turn phases, because a docs
+    /// edit, an investigation, and a refactor share no common steps.
+    pub(super) fn turn_status_line(&self) -> Option<Line<'static>> {
+        let view = self.focused_view()?;
+        let status = turn_status::status(&view.events)?;
+        let theme = self.theme;
+        let panel = composer_background(theme);
+        let muted = composer_muted(theme);
+        let done = composer_success(theme);
+        let running = composer_accent(theme);
+        let style = |color: Color| Style::default().fg(color).bg(panel);
+        let accent = style(running).add_modifier(Modifier::BOLD);
+
+        match status {
+            // No plan: single-step work is meant to skip planning, so name the
+            // call instead of inventing steps for it.
+            turn_status::TurnStatus::Activity(label) => Some(Line::from(vec![
+                Span::styled(
+                    format!("{} ", turn_status::StepStatus::Active.glyph()),
+                    accent,
+                ),
+                Span::styled(truncate(&label, TURN_ACTIVITY_WIDTH), style(done)),
+            ])),
+            turn_status::TurnStatus::Plan(steps) => {
+                let mut spans = Vec::new();
+                for (index, step) in steps.iter().enumerate() {
+                    if index > 0 {
+                        spans.push(Span::styled(" › ", style(muted)));
+                    }
+                    let color = match step.status {
+                        turn_status::StepStatus::Completed => done,
+                        turn_status::StepStatus::Active => running,
+                        turn_status::StepStatus::Pending => muted,
+                    };
+                    let mut text = style(color);
+                    if step.status == turn_status::StepStatus::Active {
+                        text = text.add_modifier(Modifier::BOLD);
+                    }
+                    spans.push(Span::styled(
+                        format!(
+                            "{} {}",
+                            step.status.glyph(),
+                            truncate(&step.content, TURN_STEP_WIDTH)
+                        ),
+                        text,
+                    ));
+                }
+                // A long plan keeps only the step being worked on plus its
+                // progress: the trail matters less than what is happening now.
+                let full = Line::from(spans);
+                if UnicodeWidthStr::width(text_line(&full).as_str()) <= TURN_STATUS_WIDTH {
+                    return Some(full);
+                }
+                Some(compact_turn_status(
+                    &steps,
+                    style(done),
+                    accent,
+                    style(muted),
+                ))
+            }
         }
     }
 
@@ -690,6 +761,51 @@ impl App {
                     .style(background),
                 chunks[2],
             );
+        }
+    }
+}
+
+/// `▶ explain the bug · 1/3` for a plan too wide to spell out. The step being
+/// worked on matters more than the full trail, so the collapsed form keeps it
+/// plus how far the plan has got.
+fn compact_turn_status(
+    steps: &[turn_status::Step],
+    done: Style,
+    accent: Style,
+    muted: Style,
+) -> Line<'static> {
+    let completed = steps
+        .iter()
+        .filter(|step| step.status == turn_status::StepStatus::Completed)
+        .count();
+    let progress = format!("{completed}/{}", steps.len());
+    let active = steps
+        .iter()
+        .find(|step| step.status == turn_status::StepStatus::Active);
+    match active {
+        Some(step) => Line::from(vec![
+            Span::styled(
+                format!("{} ", turn_status::StepStatus::Active.glyph()),
+                accent,
+            ),
+            Span::styled(
+                truncate(&step.content, TURN_ACTIVITY_WIDTH),
+                accent.add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!(" · {progress}"), muted),
+        ]),
+        // Nothing is marked in progress, so the count is all there is to
+        // report honestly.
+        None => {
+            let (glyph, style) = if completed == steps.len() {
+                (turn_status::StepStatus::Completed.glyph(), done)
+            } else {
+                (turn_status::StepStatus::Pending.glyph(), muted)
+            };
+            Line::from(vec![
+                Span::styled(format!("{glyph} "), style),
+                Span::styled(format!("{progress} steps"), style),
+            ])
         }
     }
 }

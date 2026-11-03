@@ -58,7 +58,7 @@ mod prompts;
 mod search;
 mod session;
 mod status;
-mod turn_phase;
+mod turn_status;
 mod view;
 
 #[cfg(test)]
@@ -114,6 +114,13 @@ pub(super) const VOICE_WAVE_SAMPLES: usize = 96;
 /// "Build" is the longest execution-mode label. Pad every mode badge to this
 /// width so the rest of the statusline never moves when the mode changes.
 const SESSION_MODE_WIDTH: usize = 5;
+
+/// Longest plan step and running-call label kept in the statusline. The trail
+/// spells out whole steps while it fits in `TURN_STATUS_WIDTH`; past that it
+/// collapses to the active step, so these bound the collapsed form.
+const TURN_STEP_WIDTH: usize = 22;
+const TURN_ACTIVITY_WIDTH: usize = 30;
+const TURN_STATUS_WIDTH: usize = 60;
 
 /// Re-read the focused session's git branch at this interval.
 const GIT_BRANCH_REFRESH: Duration = Duration::from_secs(5);
