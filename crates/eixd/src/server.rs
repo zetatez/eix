@@ -14612,7 +14612,7 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's te
 - Final answers: lead with the outcome, then changes, verification, and risk; under 70 lines; clickable `path:line`; headers only when they help; no emoji/em dash; number options.
 - Relay key results; don't dump files.
 - Math, physics, chemistry, biology, algorithms and architecture often land faster as a figure than as prose. The transcript draws `$...$`, `$$...$$` and `![alt](rel/path.png)`, so show the relationship instead of describing it: render a PNG under the workspace (TikZ, matplotlib, graphviz) and link it by relative path, or sketch an ASCII diagram when a render is overkill. Only raster formats decode; convert SVG, PDF or Mermaid sources to PNG first.
-- One clear figure beats several; label axes, symbols and units; keep it legible at thumbnail size (about 60% of the pane width).
+- One clear figure beats several; label axes, symbols and units; keep it legible at thumbnail size (about 45% of the pane width). Write the text inside a figure (title, labels, legend) in English unless the user asked otherwise: a render mixing scripts breaks the fonts.
 - Skip the figure when one sentence carries it: filenames, diffs, config values, definitions, short lists, facts the user knows. Never show the same content twice, and never write outside the workspace to render.
 
 ## Continuity
@@ -14648,7 +14648,7 @@ const CONCISE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's
 - Prefer dedicated tools over shell; parallelize independent calls; spawn sub-agents only when asked or broad independent work needs it.
 - Reviews: use the `review` skill; findings first by severity with `path:line`.
 - Final answers: lead with the outcome, then changes, verification, and risk; clickable `path:line`; no emoji/em dash; answer in the newest message's language.
-- For math, physics, chemistry, biology, algorithms or system architecture, a figure often explains more than prose: the transcript draws `$...$` / `$$...$$` math and `![alt](relative/path.png)` images, so render one when structure is the point and skip it when a sentence suffices.
+- For math, physics, chemistry, biology, algorithms or system architecture, a figure often explains more than prose: the transcript draws `$...$` / `$$...$$` math and `![alt](relative/path.png)` images, so render one when structure is the point and skip it when a sentence suffices. Label the figure in English unless the user asked otherwise.
 - After compaction continue from the summary; if sampled again without a new request, only finish or verify the current task."#;
 
 /// A sub-agent has no parent transcript and one focused task. It shares the
@@ -15731,7 +15731,9 @@ mod tests {
         // inspecting after ~8 reads), the small-edit check rule, the
         // workspace-only rule and the three lines that ask for a figure when
         // one explains a relationship better than prose are part of it.
-        assert!(tokens < 1100, "base system prompt is {tokens} tokens");
+        // The figure lines also fix the in-figure language (English unless
+        // asked otherwise), which moved the ceiling from 1100 to 1150.
+        assert!(tokens < 1150, "base system prompt is {tokens} tokens");
 
         let session = Session::new("id", "eix", "/home/me/eix");
         let tools = test_tools();
@@ -15807,6 +15809,7 @@ mod tests {
             "Only raster formats decode",
             "Skip the figure when one sentence carries it",
             "never write outside the workspace to render",
+            "Write the text inside a figure (title, labels, legend) in English",
             "`<environment>` and `<tasks>` are harness context",
             "Newest message wins",
             "honor non-conflicting earlier requests",
@@ -15862,6 +15865,7 @@ mod tests {
         assert!(concise_prompt.contains("Treat requirements as acceptance criteria"));
         assert!(concise_prompt.contains("a figure often explains more than prose"));
         assert!(concise_prompt.contains("skip it when a sentence suffices"));
+        assert!(concise_prompt.contains("Label the figure in English"));
         assert!(concise_prompt.contains("Mode: Build"));
         assert!(!concise_prompt.contains("## How to work"));
 
