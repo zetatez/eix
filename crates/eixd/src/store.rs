@@ -1423,30 +1423,60 @@ impl Store {
     /// Newest user messages first, capped in SQL. The timeline UI only needs
     /// this event kind; loading the whole session just to filter it is waste.
     pub fn recent_user_messages(&self, id: &str, limit: usize) -> Result<Vec<Event>> {
+        self.user_messages_window(id, i64::MIN, u64::MAX, limit)
+    }
+
+    pub async fn user_messages_window_async(
+        self: &Arc<Self>,
+        id: &str,
+        since: i64,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<Event>> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || {
+            store.user_messages_window(&id, since, before_seq, limit)
+        })
+        .await
+        .context("input history query task failed")?
+    }
+
+    pub fn user_messages_window(
+        &self,
+        id: &str,
+        since: i64,
+        before_seq: u64,
+        limit: usize,
+    ) -> Result<Vec<Event>> {
         let limit = limit.max(1).min(i64::MAX as usize) as i64;
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT seq, ts, kind, payload FROM events
              WHERE session_id = ?1 AND kind = 'user_message' AND undone = 0
+             AND ts >= ?3 AND seq < ?4
              ORDER BY seq DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![id, limit], |row| {
-            let kind: String = row.get(2)?;
-            let payload: String = row.get(3)?;
-            Ok(Event {
-                session_id: id.to_string(),
-                seq: row.get::<_, i64>(0)? as u64,
-                ts: row.get(1)?,
-                kind: kind.parse::<EventKind>().map_err(|_| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        2,
-                        rusqlite::types::Type::Text,
-                        format!("unknown event kind {kind:?}").into(),
-                    )
-                })?,
-                payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
-            })
-        })?;
+        let rows = stmt.query_map(
+            params![id, limit, since, before_seq.min(i64::MAX as u64) as i64],
+            |row| {
+                let kind: String = row.get(2)?;
+                let payload: String = row.get(3)?;
+                Ok(Event {
+                    session_id: id.to_string(),
+                    seq: row.get::<_, i64>(0)? as u64,
+                    ts: row.get(1)?,
+                    kind: kind.parse::<EventKind>().map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            2,
+                            rusqlite::types::Type::Text,
+                            format!("unknown event kind {kind:?}").into(),
+                        )
+                    })?,
+                    payload: serde_json::from_str(&payload).unwrap_or(Value::Null),
+                })
+            },
+        )?;
         let mut events = Vec::new();
         for row in rows {
             events.push(row?);

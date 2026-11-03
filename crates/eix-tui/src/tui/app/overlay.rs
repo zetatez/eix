@@ -941,6 +941,9 @@ impl App {
                 if let Some(value) = value {
                     self.picker = None;
                     if let Ok(seq) = value.parse::<u64>() {
+                        if let Some(view) = self.focused_view_mut() {
+                            view.history_jump = Some(seq);
+                        }
                         self.jump_to_user_seq(seq);
                     }
                 }
@@ -1185,8 +1188,19 @@ impl App {
                 self.status = "attach a session first".into();
                 return;
             };
-            picker.set_items(timeline_picker_items(&view.events));
-            self.status = format!("timeline: {} user message(s)", picker.items.len());
+            let since = chrono::Utc::now().timestamp_millis() - 3 * 24 * 60 * 60 * 1000;
+            let recent: Vec<_> = view
+                .events
+                .iter()
+                .filter(|event| event.ts >= since)
+                .cloned()
+                .collect();
+            picker.set_items(timeline_picker_items(&recent));
+            let _ = tx.send(Command::InputHistory {
+                session_id: view.session.id.clone(),
+                since,
+            });
+            self.status = "timeline: loading last 3 days…".into();
         } else if kind == PickerKind::Rewind {
             let Some(view) = self.focused_view() else {
                 self.status = "attach a session first".into();

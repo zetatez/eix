@@ -67,6 +67,7 @@ impl App {
             return;
         };
         view.follow = false;
+        view.history_jump = None;
         view.scroll = line.saturating_sub(2);
         self.status = format!("jumped to e{seq}");
     }

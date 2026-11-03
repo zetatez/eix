@@ -31,6 +31,10 @@ pub enum Command {
     List,
     ListIntegrations,
     Attach(String),
+    InputHistory {
+        session_id: String,
+        since: i64,
+    },
     /// Fetch a page of events older than `before_seq`.
     LoadHistory {
         session_id: String,
@@ -359,7 +363,7 @@ impl Command {
             Self::List => "list",
             Self::ListIntegrations => "integrations",
             Self::Attach(_) => "attach",
-            Self::LoadHistory { .. } => "history",
+            Self::LoadHistory { .. } | Self::InputHistory { .. } => "history",
             Self::Create { .. } => "create",
             Self::CreateWorktree { .. } => "worktree",
             Self::Ready { .. } => "ready",
@@ -435,6 +439,10 @@ pub enum Event {
     Integrations(Vec<IntegrationState>),
     Attached(AttachResult),
     /// An older page of stored events, ready to prepend to a pane.
+    InputHistory {
+        session_id: String,
+        events: Vec<eix_core::Event>,
+    },
     HistoryPage {
         session_id: String,
         events: Vec<eix_core::Event>,
@@ -754,6 +762,41 @@ async fn dispatch(
                 )
                 .await?;
             send(events, Event::Attached(decode(value)?))
+        }
+        Command::InputHistory { session_id, since } => {
+            let mut inputs = Vec::new();
+            let mut before_seq = u64::MAX;
+            loop {
+                let value = requester
+                    .request(
+                        "session.input_history",
+                        json!({
+                            "session_id": session_id,
+                            "since": since,
+                            "before_seq": before_seq,
+                            "limit": HISTORY_PAGE_EVENTS,
+                        }),
+                    )
+                    .await?;
+                let result: EventsResult = decode(value)?;
+                let next = result.events.last().map(|event| event.seq);
+                inputs.extend(result.events);
+                if !result.has_more {
+                    break;
+                }
+                let next = next
+                    .filter(|seq| *seq < before_seq)
+                    .context("input history page did not advance")?;
+                before_seq = next;
+            }
+            inputs.sort_by_key(|event| event.seq);
+            send(
+                events,
+                Event::InputHistory {
+                    session_id,
+                    events: inputs,
+                },
+            )
         }
         Command::LoadHistory {
             session_id,

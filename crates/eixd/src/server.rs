@@ -4080,6 +4080,36 @@ impl Daemon {
                 }
                 Ok(serde_json::to_value(SessionResult { session })?)
             }
+            "session.input_history" => {
+                let params: SessionRef = parse_params(request.params.clone())?;
+                self.require_session(&params.session_id)?;
+                let since = request
+                    .params
+                    .get("since")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(|| anyhow::anyhow!("input history requires since"))?;
+                let before_seq = request
+                    .params
+                    .get("before_seq")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(u64::MAX);
+                let limit = request
+                    .params
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(500)
+                    .clamp(1, 1000) as usize;
+                let mut events = self
+                    .store
+                    .user_messages_window_async(&params.session_id, since, before_seq, limit + 1)
+                    .await?;
+                let has_more = events.len() > limit;
+                events.truncate(limit);
+                for event in &mut events {
+                    event.payload = json!({"text": event.payload.get("text").and_then(Value::as_str).unwrap_or("")});
+                }
+                Ok(json!({"events": events, "has_more": has_more}))
+            }
             "session.timeline" => {
                 let params: SessionRef = parse_params(request.params.clone())?;
                 let limit = request

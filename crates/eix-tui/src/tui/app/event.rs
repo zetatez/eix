@@ -667,6 +667,21 @@ impl App {
                 }
             }
             Event::Attached(attached) => self.attached(attached, tx),
+            Event::InputHistory { session_id, events } => {
+                if self.focused_session_id().as_deref() == Some(session_id.as_str()) {
+                    if let Some(picker) = self
+                        .picker
+                        .as_mut()
+                        .filter(|picker| picker.kind == PickerKind::Timeline)
+                    {
+                        picker.set_items(timeline_picker_items(&events));
+                        self.status = format!(
+                            "timeline: {} user message(s) · last 3 days",
+                            picker.items.len()
+                        );
+                    }
+                }
+            }
             Event::HistoryPage {
                 session_id,
                 events,
