@@ -524,6 +524,9 @@ pub(super) struct CommitRow {
     pub subject: String,
     pub author: String,
     pub date: String,
+    /// True when the commit is already on the branch's upstream. A branch with
+    /// no upstream has pushed nothing, so all of its commits stay unpushed.
+    pub pushed: bool,
 }
 
 /// One stash entry as the `Stash` panel lists it.
@@ -2669,6 +2672,7 @@ impl App {
         text.push_str("  f          fetch (files) · fast-forward a branch (branches)\n");
         text.push_str("  F          fetch · force checkout (branches)\n");
         text.push_str("  P          push the tag under the cursor (tags) · else the branch\n");
+        text.push_str("  a pushed commit dims; one still to push keeps the accent\n");
         text.push_str("  -          back to the previous branch (branches)\n");
         text.push_str("  y          copy the path (files)\n");
         text.push_str("  e          open the file in $EDITOR (files)\n");
@@ -5376,14 +5380,20 @@ fn commit_line(
     } else {
         Span::raw(marker)
     });
+    // Pushed commits are history the remote already has, so they dim; a commit
+    // still waiting to be pushed keeps the bright accent. The split is per
+    // commit, not per branch, so a rebased or partially pushed branch reads
+    // correctly.
+    let (hash_color, subject_color) = if row.pushed {
+        (composer_muted(theme), composer_muted(theme))
+    } else {
+        (composer_accent(theme), composer_text(theme))
+    };
     spans.extend([
-        Span::styled(
-            format!("{} ", row.short),
-            Style::default().fg(composer_accent(theme)),
-        ),
+        Span::styled(format!("{} ", row.short), Style::default().fg(hash_color)),
         Span::styled(
             truncate(&row.subject, room),
-            Style::default().fg(composer_text(theme)),
+            Style::default().fg(subject_color),
         ),
     ]);
     if !date.is_empty() && width > 24 {
@@ -5631,6 +5641,14 @@ fn step_index(index: usize, delta: isize, len: usize) -> usize {
 
 /// The last few commits on HEAD: hash, subject, author and relative date.
 fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
+    // One `rev-list` decides the colour of every row: without an upstream the
+    // set is empty and every commit reads as unpushed.
+    let unpushed: HashSet<String> = git_capture(cwd, &["rev-list", "@{u}..HEAD"])
+        .unwrap_or_default()
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect();
     let Some(text) = git_capture(
         cwd,
         &[
@@ -5650,12 +5668,14 @@ fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
             let subject = fields.next()?.to_string();
             let author = fields.next().unwrap_or_default().to_string();
             let date = fields.next().unwrap_or_default().to_string();
+            let pushed = !unpushed.contains(&hash);
             (!hash.is_empty()).then_some(CommitRow {
                 hash,
                 short,
                 subject,
                 author,
                 date,
+                pushed,
             })
         })
         .collect()
@@ -7703,6 +7723,7 @@ mod tests {
             subject: "feature commit".into(),
             author: "t".into(),
             date: "now".into(),
+            pushed: false,
         }];
         app.focus_git_changes();
         app.select_panel(Panel::Commits);
@@ -7727,6 +7748,40 @@ mod tests {
         assert!(
             line.spans[0].content.starts_with('●'),
             "the copied commit is marked in the list"
+        );
+
+        // A pushed commit dims; the same row unpushed keeps the bright accent.
+        let theme = Theme::default();
+        let row = &app.git_changes.commit_rows[0];
+        let pushed = commit_line(
+            &CommitRow {
+                pushed: true,
+                ..row.clone()
+            },
+            false,
+            false,
+            60,
+            theme,
+        );
+        let unpushed = commit_line(
+            &CommitRow {
+                pushed: false,
+                ..row.clone()
+            },
+            false,
+            false,
+            60,
+            theme,
+        );
+        assert_eq!(
+            pushed.spans[1].style.fg,
+            Some(composer_muted(theme)),
+            "a pushed commit dims"
+        );
+        assert_eq!(
+            unpushed.spans[1].style.fg,
+            Some(composer_accent(theme)),
+            "a commit still to push keeps the accent"
         );
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE), &tx);
