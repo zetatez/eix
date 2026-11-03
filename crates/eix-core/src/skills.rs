@@ -37,45 +37,108 @@ pub struct Skill {
 
 const FRONTEND_SKILL: &str = r#"# Frontend
 
-Use when building or restyling a UI. Follow the existing design system and framework conventions first.
+Use when building, restyling, or visually reviewing a UI: pages, components, dashboards, marketing
+sites, or 3D scenes.
+
+## Before you design
+
+- Read the existing tokens, components, and framework conventions first. Match them unless the task
+  is explicitly a redesign.
+- Identify the audience and the job. An operational tool should feel quiet, dense, and scannable; a
+  game or an editorial page can carry more expression.
+- Pick one visual direction and express it once in CSS variables for color, spacing, radius, and
+  type scale. Do not scatter magic values through components.
+- If the repo has no design system, propose the tokens before styling components.
 
 ## Direction
 
-- Start from the audience and domain: operational tools should feel quiet, dense, and scannable; games and editorial pages can be more expressive.
-- Use purposeful typography; avoid default stacks (Inter, Roboto, Arial, system) unless the project already uses them.
-- Set a clear visual direction with CSS variables; vary palettes and type across projects; avoid purple-on-white defaults, a default dark theme, and one-note palettes dominated by a single hue family.
-- Build atmosphere with gradients, shapes, or subtle patterns instead of flat backgrounds; no floating orbs, bokeh blobs, or purely atmospheric media where the user needs to inspect the real thing.
-- Use a few meaningful animations (page load, staggered reveal); avoid generic micro-motion everywhere.
-- Avoid boilerplate hero sections, nested cards, and marketing layouts for tools. When a landing page needs a hero, carry it with a relevant real or generated image, not a gradient or SVG illustration, and leave a hint of the next section visible.
-- Keep navigation predictable and common workflows ergonomic; make dense information easy to scan and compare.
+- Choose purposeful type: a display face for headings and a legible face for body, paired on
+  purpose. Avoid default stacks (Inter, Roboto, Arial, system) unless the project already uses them.
+- Vary palettes and type across projects. Avoid purple-on-white defaults, an unrequested dark theme,
+  and palettes dominated by a single hue family.
+- Build depth with gradients, shapes, or subtle patterns rather than flat fills, but never floating
+  orbs, bokeh blobs, or decorative media where the user must inspect the real content.
+- Use a few meaningful animations (page load, staggered reveal, state change). Skip generic
+  micro-motion on every element.
+- Avoid boilerplate hero sections, nested cards, and marketing layouts inside tools. If a landing
+  page needs a hero, carry it with a real or generated image rather than a gradient or an SVG
+  illustration, and leave a hint of the next section visible.
+- Keep navigation predictable, and make dense information easy to scan and compare.
 
 ## Controls and layout
 
-- Use familiar controls: icons for tools, swatches for color, segmented controls for modes, toggles for binary settings, sliders or steppers for numbers, tabs for views, and text buttons only for clear commands.
-- Prefer lucide or the project's icon library over hand-drawn SVG; add tooltips naming unfamiliar icons.
-- Build the states a real user expects: empty, loading, error, disabled, and long-content cases.
-- Reserve hero-scale type for heroes; keep headings small inside panels, cards, sidebars, and dashboards. Define fixed-format elements with aspect-ratio, grid tracks, or min/max sizing so hover states, labels, and icons cannot shift the layout.
-- Ensure text fits its container at every viewport without overlapping other content; do not scale font size with viewport width; letter spacing stays 0.
+- Prefer familiar controls over invented ones: icons for tools, swatches for color, segmented
+  controls for modes, toggles for binary settings, sliders or steppers for numbers, tabs for views,
+  and text buttons only for clear commands.
+- Use lucide or the project's icon library instead of hand-drawn SVG; label an unfamiliar icon with
+  a tooltip and an accessible name.
+- Build the states a real user hits: empty, loading, error, disabled, partial, and long content.
+- Reserve hero-scale type for heroes; keep headings small inside panels, cards, sidebars, and
+  dashboards.
+- Define fixed-format regions with `aspect-ratio`, grid tracks, or min/max sizing so hover states,
+  labels, and icons cannot shift the layout.
+- Keep text inside its container at every viewport; do not scale font size with viewport width; keep
+  letter spacing at 0.
 - For 3D, use Three.js and make the primary scene full-bleed rather than a decorative card.
 
 ## Verify
 
-- Run the app, not just the build. Start the dev server for anything that needs one, use another port if it is taken, and give the user the URL. For a plain HTML page, give the file path instead.
-- Check desktop and mobile viewports. For visual or 3D work, verify with Playwright screenshots and canvas-pixel checks that the scene is nonblank, correctly framed, interactive, and that assets render without overlap.
-- Check accessible contrast, focus states, keyboard paths, and reduced-motion support.
+- Run the app, not just the build. Start the dev server for anything that needs one, move to another
+  port if it is taken, and give the user the URL. For a static page, give the file path.
+- Check a desktop and a mobile viewport. For visual or 3D work, drive Playwright, screenshot both
+  viewports, and confirm the scene is nonblank, correctly framed, interactive, and free of overlap.
+- Check contrast, focus states, keyboard paths, and `prefers-reduced-motion`. Watch the console for
+  errors and failed asset requests.
+- Report what you verified and what you could not, with the command or URL you used.
 "#;
 
 const ENGINEERING_SKILL: &str = r#"# Engineering judgment
 
-Use for refactors, data-model changes, or work where structure, abstraction, or test scope matters.
+Use for refactors, data-model or schema changes, module and API boundaries, and deciding how much
+test coverage a change needs.
 
-- Prefer the repo's existing patterns, frameworks, and helper APIs over inventing a new abstraction.
-- Use structured parsers and serializers for structured data instead of ad hoc string manipulation.
-- Add an abstraction only when it removes real complexity, reduces meaningful duplication, or matches an established local pattern.
-- Keep edits inside the modules and ownership boundaries implied by the request; leave unrelated refactors and metadata churn alone.
-- Scale tests with risk and blast radius: focused for narrow changes, broader for shared behavior, cross-module contracts, and user-facing flows.
-- Handle errors explicitly; don't swallow failures or turn them into silent fallbacks.
-- Check call sites and invariants before changing a shared API; migrate all callers instead of leaving compatibility shims unless asked.
+## Refactors
+
+- Sequence the work: make the change easy, then make the easy change. Split mechanical steps
+  (rename, extract, move) from behaviour changes so each one stays green and reviewable.
+- Keep the public surface stable while the internals move, then delete the old path once every
+  caller is migrated. Leave a shim only for a consumer outside the repo.
+- Stop when the code is clear enough to change safely. A refactor that drags in unrelated modules is
+  a redesign and needs its own request.
+
+## Abstraction
+
+- Add an abstraction when it removes real complexity, collapses three or more call sites, or matches
+  an established local pattern. One caller is a function call, not an interface.
+- Prefer data over control flow: a table, an enum, or a sum type usually beats a branch ladder and
+  its boolean parameters.
+- Inline or delete anything that only forwards calls without changing behaviour, negotiating
+  semantics, or marking a boundary.
+- Use a structured parser and serializer for structured data instead of ad hoc string manipulation.
+
+## Boundaries and data
+
+- Put a boundary where a caller should not know the representation: persistence, wire formats,
+  third-party clients, and plugin surfaces. Keep dependency direction one-way, and do not leak
+  internal types across it.
+- Model states explicitly. An enum or a small struct with invariants beats parallel booleans and
+  strings that must agree.
+- For persisted data, ship the migration with the code that reads it, keep a window where old and
+  new rows both load, and never rewrite stored rows in place without a way back.
+- Check call sites and invariants before changing a shared API, and migrate every caller instead of
+  keeping compatibility shims unless a released consumer still needs one.
+
+## Tests and errors
+
+- Scale the suite with blast radius: a narrow change needs a focused case, shared behaviour needs
+  the module's suite plus one contract test per consumer, and a cross-module or user-facing change
+  needs the end-to-end path.
+- Write the test that would have caught the bug before the fix, and assert behaviour rather than
+  internals.
+- Decide the error policy per call site: propagate a failure the caller can act on, retry only
+  idempotent work with a bound and backoff, and never turn an error into a silent default.
+- Make partial failure safe: reject invalid input at the boundary, keep the previous state when a
+  step fails, and log enough context to reproduce it.
 "#;
 
 const REVIEW_SKILL: &str = r#"# Review
@@ -133,12 +196,14 @@ pub fn builtin_skills() -> Vec<Skill> {
     [
         (
             "frontend",
-            "UI design guidance: typography, color, layout, motion, responsiveness, and browser verification.",
+            "Build or restyle a UI: design tokens, typography, color, layout, controls, states, a11y, \
+             and verifying the running app with a dev server and Playwright.",
             FRONTEND_SKILL,
         ),
         (
             "engineering",
-            "Deeper judgment for refactors, data models, abstractions, and test scope.",
+            "Refactors, data models, module and API boundaries, and test scope: how to sequence a \
+             refactor, when an abstraction earns its keep, how to migrate a schema or shared API.",
             ENGINEERING_SKILL,
         ),
         (
@@ -517,6 +582,23 @@ mod tests {
         let prompt = available_prompt(&builtins, 8 * 1024);
         assert!(prompt.contains("- frontend:"));
         assert!(prompt.contains("- engineering:"));
+
+        let engineering = builtins
+            .iter()
+            .find(|skill| skill.name == "engineering")
+            .expect("engineering");
+        for expected in [
+            "## Refactors",
+            "## Abstraction",
+            "## Boundaries and data",
+            "## Tests and errors",
+            "blast radius",
+        ] {
+            assert!(
+                engineering.body.contains(expected),
+                "engineering skill is missing {expected:?}"
+            );
+        }
 
         let root = temp_dir("builtin");
         std::fs::create_dir_all(root.join(".eix/skills/frontend")).unwrap();
