@@ -1062,9 +1062,15 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 > workspace summary 只含顶层文件树，cwd/git/sandbox/mode 等易变事实放在历史之后的
 > `environment` 段。上下文压缩落成 `context_compacted` 事件，重启后重放一致；
 > `tools` / `history` 超预算时从最旧条目自动裁剪（保留最新 4 条，必要时 emergency trim 到最新
-> 一条），system / instructions / workspace / memory 不自动裁剪。`memory` 工具把 workspace
-> 记忆写入 `<data>/memory/<hash>.md`，每次重建上下文都注入 `memory` sector；当前 todo 每轮
-> 追加为易变 `tasks` 段。自动压缩在 turn 开始和每个工具批次后运行；provider 返回 context-length
+> 一条）。固定 sector 只在极端超预算时让步：先 instructions、workspace，再 environment
+> （可重建），`memory` 最后且优先二分之一截断并附显式截断标记，仅到 400 字符下限才整块丢弃，
+> 因为这些事实无法从仓库重建。`memory` 工具把记忆写入 `<data>/memory/<hash>.md`，key 取
+> git 仓库根（`rev-parse --show-toplevel`，linked worktree 回落主仓库），因此 `repo/sub`、
+> worktree 与主 checkout 共享一份，旧 cwd key 的文件在首次读取时惰性迁移。写入走临时文件 +
+> rename 原子替换，创建即 0600；同一路径的读改写由路径级锁串行化。sub-agent 不写共享文件，
+> 而是写 `<key>.staging.md`，由父 turn 的 `spawn_agent` 结果一次性排空并提示取舍。每次重建
+> 上下文都注入 `memory` sector；当前 todo 每轮追加为易变 `tasks` 段。自动压缩在 turn 开始和
+> 每个工具批次后运行；provider 返回 context-length
 > 错误时强制压缩并重试。工具批次按只读段并发执行（含已放行且风险分析判定只读的
 > `exec_command`）；写入、审批和交互调用作为屏障，结果保持调用顺序。
 > Process view 已落地：`exec_command` 支持后台会话（`yield_time_ms` 立即返回 session id），
@@ -1486,7 +1492,7 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 | `view_image` | 读取工作区图片（png / jpg / jpeg / gif / webp / bmp，≤ 10 MiB），tool result 之后追加一条带图 user message | 自动放行 |
 | `use_skill` | 按名字加载内置或 `.eix/skills` 里的 Markdown skill 正文 | 自动放行 |
 | `update_plan` | 整表替换当前 session 的计划（`explanation?` + `plan[{step,status}]`，状态 pending / in_progress / completed，最多一个 in_progress） | 自动放行 |
-| `memory` | 读写当前 workspace 的跨 session 记忆（`add` / `replace` / `clear`） | 自动放行（只改 daemon 数据目录） |
+| `memory` | 读写当前仓库的跨 session 记忆（`add` / `replace`（可带 `old` 做唯一子串替换）/ `clear`）；sub-agent 的 `add` 只写 staging | 自动放行（只改 daemon 数据目录） |
 | `ready` | 把当前 worktree 标记为就绪并排入集成队列 | 自动放行 |
 | `lsp_diagnostics` | 查询某个文件的语言服务器 diagnostics（未配置对应扩展时返回 no-op） | 自动放行 |
 | `web_fetch` | 抓取 http(s) URL 并转成纯文本（HTML 去标签，约 100 KB 上限） | 默认放行（只读 GET）；配置 `network_allow` 后只放行命中域名 |

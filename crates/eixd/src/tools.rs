@@ -354,7 +354,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "exec_command",
-            "Run a shell command. Returns output or a session id; then use write_stdin (empty chars), never rerun the same command. Identical read-only commands briefly reuse the previous result. Quote paths with spaces; put `--` before names that start with `-`.",
+            "Run a shell command. Identical read-only commands briefly reuse the previous result. Quote paths with spaces; put `--` before names starting with `-`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -366,8 +366,8 @@ fn build_definitions() -> Vec<ToolDefinition> {
                     "yield_time_ms": {"type": "integer", "description": "Wait before yielding, 250-30000 (default 10000)."},
                     "timeout_ms": {"type": "integer", "description": "Max runtime (default: configured)."},
                     "max_output_tokens": {"type": "integer", "description": "Output token budget (default 4000)."},
-                    "sandbox_permissions": {"type": "string", "enum": ["use_default", "with_additional_permissions", "require_escalated"], "description": "Sandbox override; require_escalated needs approval, with_additional_permissions needs additional_permissions."},
-                    "additional_permissions": {"type": "object", "description": "Extra access for this command; needs with_additional_permissions.", "properties": {"network": {"type": "object", "properties": {"enabled": {"type": "boolean"}}}, "file_system": {"type": "object", "properties": {"read": {"type": "array", "items": {"type": "string"}}, "write": {"type": "array", "items": {"type": "string"}}}}}},
+                    "sandbox_permissions": {"type": "string", "enum": ["use_default", "with_additional_permissions", "require_escalated"], "description": "Sandbox override; require_escalated needs approval."},
+                    "additional_permissions": {"type": "object", "description": "Extra access for this command.", "properties": {"network": {"type": "object", "properties": {"enabled": {"type": "boolean"}}}, "file_system": {"type": "object", "properties": {"read": {"type": "array", "items": {"type": "string"}}, "write": {"type": "array", "items": {"type": "string"}}}}}},
                     "justification": {"type": "string", "description": "Question shown with the approval request; required for require_escalated."},
                     "prefix_rule": {"type": "array", "items": {"type": "string"}, "description": "Categorical argv prefix to remember; never for interpreters, rm, or heredocs."}
                 },
@@ -376,13 +376,13 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "write_stdin",
-            "Write characters to an existing exec_command session and return recent output. With empty chars it waits until exit or the suggested next check, then reports progress/ETA and when to poll. Use this instead of rerunning the command.",
+            "Write characters to an existing exec_command session. With empty chars it waits until exit or the suggested check, then reports progress/ETA.",
             json!({
                 "type": "object",
                 "properties": {
                     "session_id": {"type": "string", "description": "Running exec_command session id."},
                     "chars": {"type": "string", "description": "Bytes to write; omit or empty to poll. Send input to answer an interactive prompt."},
-                    "yield_time_ms": {"type": "integer", "description": "Upper bound on the wait. Defaults to the suggested check (up to 30000 ms) for an empty poll and 1000 ms for a write (250-30000)."},
+                    "yield_time_ms": {"type": "integer", "description": "Upper bound on the wait; defaults to the suggested check."},
                     "max_output_tokens": {"type": "integer", "description": "Output token budget."}
                 },
                 "required": ["session_id"]
@@ -453,12 +453,13 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "memory",
-            "Persist durable workspace facts across sessions. Never store secrets or transient details.",
+            "Persist durable repository facts across sessions. Never store secrets.",
             json!({
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["add", "replace", "clear"]},
-                    "text": {"type": "string", "description": "Markdown note for add/replace."}
+                    "text": {"type": "string", "description": "Markdown note; the replacement when `old` is given."},
+                    "old": {"type": "string", "description": "replace: unique fragment to substitute."}
                 },
                 "required": ["action"]
             }),
@@ -499,7 +500,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "spawn_agent",
-            "Delegate a focused task to a sub-agent; returns its answer. Use when requested or for broad independent work. Children share your workspace and permission mode; required approvals appear on your UI.",
+            "Delegate a focused task to a sub-agent; returns its answer. Children share your workspace and permission mode; approvals appear on your UI.",
             json!({
                 "type": "object",
                 "properties": {

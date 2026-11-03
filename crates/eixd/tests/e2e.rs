@@ -1238,7 +1238,7 @@ async fn context_clear_starts_a_fresh_context() -> anyhow::Result<()> {
 
     // A workspace memory file is part of the context `/clear` promises to drop.
     let memory = eixd::memory::MemoryStore::new(dir.join("data").join("memory"));
-    let memory_path = memory.path_for(&dir);
+    let memory_path = memory.path_for(&dir).await;
     std::fs::create_dir_all(memory_path.parent().unwrap())?;
     std::fs::write(&memory_path, "remember this")?;
 

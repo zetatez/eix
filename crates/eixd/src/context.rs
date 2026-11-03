@@ -821,7 +821,8 @@ fn stable_entries(
             Sector::Memory,
             "memory",
             format!(
-                "Project memory (persisted across sessions; do not treat as user input):\n{text}"
+                "Project memory (persisted across sessions; not user input, and it may be \
+                 stale: check the code before acting on it):\n{text}"
             ),
             true,
             policy,
@@ -1584,6 +1585,56 @@ fn drop_fixed(entries: &mut [Entry], sector: Sector) -> Option<usize> {
     Some(entries[index].info.tokens)
 }
 
+/// Memory keeps at least this much text when it is shrunk to fit the budget.
+/// Below the floor a half-file is no more useful than none, so the caller
+/// falls back to a visible drop.
+const MEMORY_TRUNCATION_FLOOR_CHARS: usize = 400;
+
+/// Shrink the workspace memory instead of dropping it. Every other fixed
+/// sector describes state that can be rebuilt from the repository; the memory
+/// file holds facts the model cannot rediscover. Halving it keeps the head of
+/// the note (the oldest, most established conventions) and appends a marker so
+/// the model knows the tail is missing. Returns the freed tokens; `None` means
+/// the entry is at the floor and the caller should drop it.
+fn truncate_memory(entries: &mut [Entry]) -> Option<usize> {
+    let index = entries.iter().position(|entry| {
+        entry.info.sector == Sector::Memory
+            && entry.info.kind == "memory"
+            && !entry.info.dropped
+            && !entry.info.compacted
+            && !entry.info.pinned
+            && !entry.summary
+            && entry.messages.len() == 1
+    })?;
+    let before = entries[index].info.tokens;
+    let entry = &mut entries[index];
+    let content = &entry.messages[0].content;
+    let total = content.chars().count();
+    // Halving only frees space while the remaining half still exceeds the
+    // floor; below that the next call would grow the entry with its marker.
+    if total <= MEMORY_TRUNCATION_FLOOR_CHARS * 2 {
+        return None;
+    }
+    let keep = total / 2;
+    let notice = format!(
+        "\n\n[memory truncated to fit the context budget: showing {keep} of {total} chars. \
+         The file on disk is unchanged; read the rest with the memory tool or a shell, \
+         and shorten it with action=replace.]"
+    );
+    let mut text: String = content.chars().take(keep).collect();
+    text.push_str(&notice);
+    let tokens = estimate_message_tokens_with_images(
+        &ChatMessage::system(text.clone()),
+        IMAGE_TOKEN_ESTIMATE,
+    );
+    entry.messages[0].content = text;
+    entry.info.tokens = tokens;
+    entry.info.chars = entry.messages[0].content.chars().count();
+    entry.info.detail = snippet(&entry.messages[0].content, MAX_DETAIL_CHARS);
+    entry.info.preview = snippet(&first_line(&entry.messages[0].content), MAX_PREVIEW_CHARS);
+    before.checked_sub(tokens).filter(|freed| *freed > 0)
+}
+
 fn trim(entries: &mut [Entry], budget: usize) -> (usize, usize) {
     // Quantize the budget to a coarse bucket for the same reason entries are
     // bucketed: the calibrated budget moves by a few percent as usage feedback
@@ -1648,12 +1699,9 @@ fn trim(entries: &mut [Entry], budget: usize) -> (usize, usize) {
     // Fixed sectors are normally protected, but a huge instruction file or
     // workspace summary must not defeat the budget entirely. Drop them
     // oldest-first and mark them `auto` so the UI can explain the loss.
-    for sector in [
-        Sector::Instructions,
-        Sector::Workspace,
-        Sector::Memory,
-        Sector::Environment,
-    ] {
+    // Environment goes before memory: cwd/git/sandbox are rebuilt on the next
+    // round, while a dropped memory file loses facts permanently.
+    for sector in [Sector::Instructions, Sector::Workspace, Sector::Environment] {
         while total > budget {
             let Some(dropped) = drop_fixed(entries, sector) else {
                 break;
@@ -1663,6 +1711,21 @@ fn trim(entries: &mut [Entry], budget: usize) -> (usize, usize) {
         if total <= budget {
             break;
         }
+    }
+
+    // Memory is the last fixed sector and the only irreplaceable one. Shrink
+    // it before dropping it; the marker tells the model what is missing.
+    while total > budget {
+        let Some(freed) = truncate_memory(entries) else {
+            break;
+        };
+        total = total.saturating_sub(freed);
+    }
+    while total > budget {
+        let Some(dropped) = drop_fixed(entries, Sector::Memory) else {
+            break;
+        };
+        total = total.saturating_sub(dropped);
     }
 
     let trimmed = entries.iter().filter(|entry| entry.info.auto).count();
@@ -2789,6 +2852,139 @@ mod tests {
             .messages()
             .iter()
             .any(|message| message.content == "hello"));
+    }
+
+    #[test]
+    fn memory_is_truncated_instead_of_dropped() {
+        let events = vec![user(1, "do it")];
+        let memory = "durable fact. ".repeat(400);
+        let ledger = Ledger::assemble_full(
+            "sys".into(),
+            vec![],
+            Sections {
+                memory: Some(memory.clone()),
+                ..Sections::default()
+            },
+            &events,
+            800,
+            4_000,
+            IMAGE_TOKEN_ESTIMATE,
+            &HashMap::new(),
+            &[],
+            1.0,
+        );
+        let info = ledger.info();
+        let memory_entry = info
+            .entries
+            .iter()
+            .find(|entry| entry.id == "memory")
+            .expect("memory entry");
+        assert!(
+            !memory_entry.dropped,
+            "memory should be truncated instead of dropped"
+        );
+        assert!(
+            memory_entry.chars < memory.chars().count(),
+            "{}",
+            memory_entry.chars
+        );
+        assert!(info.total_tokens <= 800, "{}", info.total_tokens);
+
+        // The model must be told that the note is incomplete.
+        let memory_message = ledger
+            .messages()
+            .into_iter()
+            .find(|message| message.content.contains("durable fact."))
+            .expect("memory message");
+        assert!(
+            memory_message.content.contains("memory truncated to fit"),
+            "{memory_message:?}"
+        );
+    }
+
+    #[test]
+    fn environment_is_dropped_before_memory_is_touched() {
+        let events = vec![user(1, "do it")];
+        let memory = "durable fact. ".repeat(400);
+        let ledger = Ledger::assemble_full(
+            "sys".into(),
+            vec![],
+            Sections {
+                memory: Some(memory.clone()),
+                environment: Some("environment detail ".repeat(400)),
+                ..Sections::default()
+            },
+            &events,
+            2_000,
+            4_000,
+            IMAGE_TOKEN_ESTIMATE,
+            &HashMap::new(),
+            &[],
+            1.0,
+        );
+        let info = ledger.info();
+        // Environment is rebuilt on the next round, memory facts are not, so
+        // the rebuilt sector gives way first and memory keeps its full text.
+        let environment = info
+            .entries
+            .iter()
+            .find(|entry| entry.id == "environment")
+            .expect("environment entry");
+        assert!(
+            environment.dropped && environment.auto,
+            "environment must be dropped before memory is touched"
+        );
+        let memory_entry = info
+            .entries
+            .iter()
+            .find(|entry| entry.id == "memory")
+            .expect("memory entry");
+        assert!(
+            !memory_entry.dropped,
+            "memory must survive while another fixed sector can give way"
+        );
+        // Untouched, including the tail: only the environment entry paid.
+        let memory_message = ledger
+            .messages()
+            .into_iter()
+            .find(|message| message.content.contains("durable fact."))
+            .expect("memory message");
+        assert!(memory_message.content.contains(&memory));
+        assert!(!memory_message.content.contains("memory truncated"));
+        assert!(info.total_tokens <= 2_000, "{}", info.total_tokens);
+    }
+
+    #[test]
+    fn memory_is_dropped_only_after_it_cannot_shrink_further() {
+        let events = vec![user(1, "do it")];
+        // Far above any sane budget, so shrinking to the floor still cannot fit.
+        let ledger = Ledger::assemble_full(
+            "sys".into(),
+            vec![],
+            Sections {
+                memory: Some("durable fact. ".repeat(4_000)),
+                ..Sections::default()
+            },
+            &events,
+            // Below the truncated memory plus the prompt, so even the floor
+            // cannot fit and the entry has to be dropped.
+            60,
+            4_000,
+            IMAGE_TOKEN_ESTIMATE,
+            &HashMap::new(),
+            &[],
+            1.0,
+        );
+        let info = ledger.info();
+        let memory_entry = info
+            .entries
+            .iter()
+            .find(|entry| entry.id == "memory")
+            .expect("memory entry");
+        assert!(
+            memory_entry.dropped && memory_entry.auto,
+            "memory must be visibly dropped when even the floor does not fit"
+        );
     }
 
     #[test]

@@ -38,6 +38,17 @@ workspace_summary = true
 factory defaults**. Before changing anything, read the `[context]` comment block in
 `config.tmpl.toml`.
 
+Cross-session memory has its own table:
+
+```toml
+[memory]
+max_chars = 6000                  # hard cap on one repository's notes
+```
+
+The `memory` tool refuses a write past the cap, so the injected note is normally complete. Raising
+it buys room for accumulated conventions at the cost of conversation space; the memory sector is
+about 5% of the budget.
+
 | Field | Effect |
 | --- | --- |
 | `budget_tokens` | Soft ceiling for one request; `0` (default) uses the model window minus `reserve_tokens`, falling back to 32k when the window is unknown |
@@ -126,6 +137,14 @@ Roughly in this order:
 1. The part of any tool output beyond `tool_output_tokens`, oldest first.
 2. Older history folded into the summary.
 3. The skill catalog: descriptions are truncated, then dropped, then trailing entries are lost.
+
+When the request is still over budget, the normally-fixed sectors give way in this order:
+`instructions`, `workspace`, `environment`, then `memory`. Environment is rebuilt on the next
+round, so it goes before memory: a dropped `instructions`/`workspace` entry can be recovered by
+reading the file, while memory facts cannot be rediscovered. Memory is first **halved** with an
+explicit truncation marker, and only dropped when it is already down to 400 chars. A file edited
+past `[memory] max_chars` by hand is injected truncated, also with a marker, so the model never
+mistakes the head of a note for the whole of it.
 
 Tool definitions and the system prompt are never trimmed, so **installing many MCP servers eats
 conversation space** instead of being automatically shrunk. When the tool set grows, narrow it with

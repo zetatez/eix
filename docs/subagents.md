@@ -32,6 +32,10 @@ evidence with `file:line` references. It does not edit files, run mutating comma
 questions. A custom sub-agent shares the parent's tools, so it can edit files, run commands,
 use memory and search deferred tools.
 
+Memory is the exception to sharing: a child's `memory action=add` writes `<key>.staging.md` next to
+the repository's memory file instead of that file, and it cannot `replace` or `clear` it. The notes
+are returned once in the child's `spawn_agent` result, and the parent decides what to re-add.
+
 ## 2. Spawning
 
 The model calls the `spawn_agent` tool and names the agent in its `agent` argument. When no custom

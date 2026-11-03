@@ -192,6 +192,12 @@ estimates, and the instruction files. Keys and the trimming order are documented
 The one key that matters for layering: `instructions_files` is global-only, because it names files
 outside the repository.
 
+Cross-session notes written by the `memory` tool are capped by `[memory] max_chars` (default 6000).
+The file lives at `<data>/memory/<hash>.md`, one per **repository**: the key is the git root, so a
+subdirectory and a linked worktree share the notes of the main checkout, and a directory outside git
+keeps its own. Raising the cap buys room for accumulated conventions at the cost of conversation
+space.
+
 ## 8. Worktrees and integration
 
 `[worktree]` decides whether new sessions get an isolated checkout; `[integration]` runs the

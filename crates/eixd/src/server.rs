@@ -582,6 +582,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         data_dir.clone(),
     ));
     let blobs = BlobStore::new(data_dir.join("blobs"), config.images.clone());
+    let memory = MemoryStore::with_max_chars(data_dir.join("memory"), config.memory.max_chars);
     let subagent_concurrency = config.tools.max_parallel_subagents;
     let plugins =
         crate::plugin::PluginManager::new(Arc::clone(&store), data_dir.clone(), bus.clone());
@@ -599,7 +600,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         bus,
         blobs,
         blob_gc_running: AtomicBool::new(false),
-        memory: MemoryStore::new(data_dir.join("memory")),
+        memory,
         started: Instant::now(),
         snapshots,
         snapshot_lock: Mutex::new(()),
@@ -7245,6 +7246,7 @@ impl Daemon {
             .collect();
         let subagent_concurrency = next.tools.max_parallel_subagents;
         self.blobs.set_config(next.images.clone());
+        self.memory.set_max_chars(next.memory.max_chars);
         self.provider.store(Arc::new(provider));
         self.subagent_concurrency
             .store(subagent_concurrency, Ordering::Relaxed);
@@ -8835,6 +8837,20 @@ impl Daemon {
             .await;
         watcher.abort();
         self.turns.lock().await.remove(&child.id);
+        // Staged notes live until the parent reads them, and the child's own
+        // result is the natural handover point: show them once, then remove the
+        // file so a later turn does not resurrect a decision already made.
+        let staged = self.memory.take_staging(&parent.cwd).await;
+        // Siblings can run concurrently, so a drain may pick up notes from another
+        // child too; each note carries its own author tag.
+        let staged = staged.map(|text| {
+            format!(
+                "\n\n<staged_memory>\n{text}\n\nNotes staged by sub-agents (author in each tag) and \
+                 kept out of the shared memory until you decide. Re-add what is durable with \
+                 `memory action=add`, address a correction with `memory action=replace old=...`, \
+                 and ignore the rest.\n</staged_memory>"
+            )
+        });
 
         match run {
             Ok(text) => {
@@ -8855,12 +8871,16 @@ impl Daemon {
                         "result": body.clone(),
                     }),
                 );
-                Ok(format!(
+                let mut output = format!(
                     "<subagent_result agent=\"{}\" status=\"{}\">\n{}\n</subagent_result>",
                     child.name,
                     subagent_status(&body),
                     body
-                ))
+                );
+                if let Some(staged) = staged {
+                    output.push_str(&staged);
+                }
+                Ok(output)
             }
             Err(err) => {
                 let message = format!("{err:#}");
@@ -8875,7 +8895,12 @@ impl Daemon {
                         "error": message,
                     }),
                 );
-                Err(err)
+                match staged {
+                    // The note is still worth reporting: the child may have
+                    // staged it before failing, and the parent can keep it.
+                    Some(staged) => Err(anyhow::anyhow!("{message}{staged}")),
+                    None => Err(err),
+                }
             }
         }
     }
@@ -9226,15 +9251,39 @@ impl Daemon {
         if tool == "memory" {
             let action = args.get("action").and_then(Value::as_str).unwrap_or("add");
             let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+            let old = args.get("old").and_then(Value::as_str);
+            // A sub-agent sees one task, not the session history, so its note is
+            // a candidate: it goes to staging and the parent decides what to
+            // keep. Writing the shared file directly would let a throwaway
+            // observation outlive the turn that produced it.
+            let child = session.origin == SessionOrigin::Agent;
             let result = match action {
                 "add" if text.trim().is_empty() => {
                     Err(anyhow::anyhow!("memory add needs non-empty `text`"))
                 }
+                "add" if child => self
+                    .memory
+                    .stage(&session.cwd, text, &session.name)
+                    .await
+                    .map(|_| {
+                        "staged for the parent session; it decides whether to keep it".to_string()
+                    }),
                 "add" => self.memory.append(&session.cwd, text).await,
                 "replace" if text.trim().is_empty() => Err(anyhow::anyhow!(
                     "memory replace needs non-empty `text`; use action=clear to delete"
                 )),
-                "replace" => self.memory.write(&session.cwd, text).await,
+                "replace" if child => Err(anyhow::anyhow!(
+                    "sub-agents cannot rewrite the shared memory; use action=add to stage a note"
+                )),
+                "replace" => match old.map(str::trim).filter(|old| !old.is_empty()) {
+                    // Addressed edit: the model names the fragment instead of
+                    // retyping the whole note.
+                    Some(old) => self.memory.replace(&session.cwd, old, text).await,
+                    None => self.memory.write(&session.cwd, text).await,
+                },
+                "clear" if child => Err(anyhow::anyhow!(
+                    "sub-agents cannot clear the shared memory; report what is stale in your reply"
+                )),
                 "clear" => self
                     .memory
                     .clear(&session.cwd)
@@ -10899,7 +10948,6 @@ impl Daemon {
         self.remove_spill(&params.session_id);
         self.clear_tool_output_cap(&params.session_id);
         self.clear_compaction_guard(&params.session_id);
-        self.memory.clear(&session.cwd).await?;
         let ledger = self.build_ledger(&params.session_id).await?;
         self.emit_context(&params.session_id, &ledger);
         self.emit_value("session.reset", json!({ "session_id": params.session_id }));
@@ -14662,9 +14710,9 @@ findings: concrete answers, most important first
 evidence: `path:line` for each finding
 uncertainty: what you could not verify, or "none"
 
-You share the parent's workspace and may edit files or run commands. Writes go through a workspace lock, so another agent may change a file between your read and your edit: re-read before patching and keep changes small. When a call needs approval it appears on the parent's screen with your name and the turn waits; never retry a denied call or work around a sandbox block. Do not ask the user questions, spawn agents, or narrate your process. Follow repository instructions and load a matching skill before work. Answer in the language of the task prompt; keep code, paths and quoted output verbatim."#;
+You share the parent's workspace and may edit files or run commands. Writes go through a workspace lock, so another agent may change a file between your read and your edit: re-read before patching and keep changes small. When a call needs approval it appears on the parent's screen with your name and the turn waits; never retry a denied call or work around a sandbox block. `memory action=add` stages a note for the parent to review rather than writing shared memory, so stage only facts that outlive this task. Do not ask the user questions, spawn agents, or narrate your process. Follow repository instructions and load a matching skill before work. Answer in the language of the task prompt; keep code, paths and quoted output verbatim."#;
 
-const SUBAGENT_WRITE_NOTE: &str = "\n\nThe prompt is your full task; you cannot see the parent conversation. You share the parent's workspace and current permission mode. Patches lock their target files; commands with unknown write scope lock the workspace until exit. Re-read files before patching. A call that needs approval is shown on the parent's screen with your name; never retry a denied call. Optional tools are discovered through tool_search; MCP and plugins are unavailable. Do not ask the user questions, spawn agents, or narrate your process. Answer the complete question rather than only the easiest part. Return:\nstatus: ok | blocked\nfindings: concrete answers, most important first\nevidence: `path:line` for each finding\nuncertainty: what you could not verify, or \"none\"";
+const SUBAGENT_WRITE_NOTE: &str = "\n\nThe prompt is your full task; you cannot see the parent conversation. You share the parent's workspace and current permission mode. Patches lock their target files; commands with unknown write scope lock the workspace until exit. Re-read files before patching. A call that needs approval is shown on the parent's screen with your name; never retry a denied call. `memory action=add` stages a note for the parent to review instead of writing shared memory. Optional tools are discovered through tool_search; MCP and plugins are unavailable. Do not ask the user questions, spawn agents, or narrate your process. Answer the complete question rather than only the easiest part. Return:\nstatus: ok | blocked\nfindings: concrete answers, most important first\nevidence: `path:line` for each finding\nuncertainty: what you could not verify, or \"none\"";
 
 /// Tool guidance is generated from the schemas actually sent with the request,
 /// so a session that cannot edit or cannot spawn agents is not told to use
@@ -14687,6 +14735,13 @@ fn tool_note(tools: &[ToolDefinition]) -> String {
     }
     if has("tool_search") {
         lines.push("- Optional tools (web, images, LSP diagnostics) and MCP/plugin tools stay hidden until `tool_search` finds them; search when a task needs them.");
+    }
+    if !lines.is_empty() {
+        if has("memory") {
+            lines.push("- `memory` is keyed to the repository root, persists across sessions, and is injected every turn: `action=add` for a new note, `action=replace` with `old=<fragment>` to edit one line (the fragment must be unique), `replace` without `old` to rewrite everything, `clear` to delete. Keep it short and factual; never store secrets.");
+        } else if has("tool_search") {
+            lines.push("- Durable workspace facts (build quirks, conventions the user stated) go in `memory`: find it with `tool_search` and use `action=add`. Do not store secrets.");
+        }
     }
     if has("spawn_agent") {
         lines.push("- Before delegating, judge side effects and idempotency: give each external write target one owner, explicit scope, a success check and a recovery path. Do not fan out duplicate non-idempotent actions; MCP hints are untrusted, prefer API idempotency keys, and verify remote state after an ambiguous failure before retrying.");

@@ -55,6 +55,8 @@ pub struct Config {
     pub tools: ToolsConfig,
     pub notifications: NotificationsConfig,
     pub context: ContextConfig,
+    /// Cross-session workspace notes written by the `memory` tool.
+    pub memory: MemoryConfig,
     /// Opt-in discovery of skills, commands, and agents written for other
     /// agent harnesses. Native `.eix` sources are always loaded.
     pub compations: CompatConfig,
@@ -123,6 +125,7 @@ impl Default for Config {
             tools: ToolsConfig::default(),
             notifications: NotificationsConfig::default(),
             context: ContextConfig::default(),
+            memory: MemoryConfig::default(),
             compations: CompatConfig::default(),
             server: ServerConfig::default(),
             models: Vec::new(),
@@ -1625,6 +1628,30 @@ impl ContextConfig {
             .min((window / 2).max(1_024));
         let available = window.saturating_sub(reserve).max(1);
         configured.map_or(available, |budget| budget.min(available).max(1))
+    }
+}
+
+/// Factory cap for the cross-session `memory` file. Large enough for the
+/// conventions a model accumulates about one workspace, small enough that it
+/// cannot crowd out the conversation.
+pub const DEFAULT_MAX_MEMORY_CHARS: usize = 6_000;
+
+/// Cross-session memory written by the `memory` tool.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MemoryConfig {
+    /// Hard cap in characters. The tool refuses an oversized write, and a file
+    /// edited by hand past the cap is injected truncated with an explicit
+    /// notice. Windows are large enough that this only needs raising when the
+    /// notes genuinely do not fit.
+    pub max_chars: usize,
+}
+
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            max_chars: DEFAULT_MAX_MEMORY_CHARS,
+        }
     }
 }
 
@@ -3564,6 +3591,9 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "context.max_tool_schema_tokens must be > 0".into(),
             ));
+        }
+        if self.memory.max_chars == 0 {
+            return Err(ConfigError::Invalid("memory.max_chars must be > 0".into()));
         }
         let token_missing = self
             .server

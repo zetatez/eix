@@ -222,6 +222,16 @@ base = "auto"                        # or "main"
 # instructions_files = ["AGENTS.md"]
 # workspace_summary = true
 
+# --- Memory -----------------------------------------------------------------
+# Cross-session notes the `memory` tool writes, one set per repository: the key
+# is the git root, so subdirectories and linked worktrees share the main
+# checkout's notes, while a directory outside git keeps its own. The file lives
+# at <data>/memory/<hash>.md and is injected into every request.
+# [memory]
+# The tool refuses an oversized write; a file edited past this cap by hand is
+# injected truncated with an explicit notice.
+# max_chars = 6000
+
 # --- Compatibility ----------------------------------------------------------
 # Load other harnesses' global/project resources; project layers can only
 # turn these off.
