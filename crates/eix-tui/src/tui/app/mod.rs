@@ -4102,7 +4102,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "links",
-                description: "click http(s), mailto and file links in a transcript to open them; relative links and anchors stay inert",
+                description: "click http(s), mailto and file links in a transcript to open them, including bare URLs in assistant text; relative links and anchors stay inert",
             },
             HelpEntry {
                 key: "images",

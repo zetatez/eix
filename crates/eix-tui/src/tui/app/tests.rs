@@ -12977,3 +12977,37 @@ fn openable_urls_reject_non_navigation_schemes() {
     assert!(!is_openable_url("notes.md"));
     assert!(!is_openable_url("#section"));
 }
+
+#[test]
+fn a_bare_url_in_an_agent_reply_reaches_the_desktop_opener() {
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::AssistantMessage,
+        serde_json::json!({
+            "text": "Docs live at https://example.com/guide for details.",
+            "model": "test"
+        }),
+    )];
+    let mut view = SessionView::new(Session::new("s1", "links", "/tmp"), events);
+    view.ensure_history(80, 40, Theme::default());
+    view.ensure_text_lines();
+
+    let link = view
+        .links
+        .first()
+        .cloned()
+        .expect("bare URL becomes a link");
+    assert_eq!(link.url, "https://example.com/guide");
+    assert_eq!(view.link_at(link.line, link.start), Some(link.url.as_str()));
+    assert_eq!(
+        view.link_at(link.line, link.end - 1),
+        Some(link.url.as_str())
+    );
+    // The trailing sentence period is prose, not part of the target.
+    assert!(view.link_at(link.line, link.end).is_none());
+    assert!(view
+        .text_lines
+        .get(link.line)
+        .is_some_and(|text| text.contains("https://example.com/guide for details.")));
+}

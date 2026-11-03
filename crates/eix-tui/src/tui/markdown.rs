@@ -374,7 +374,7 @@ impl Renderer {
                     self.style_stack.push(self.style);
                     self.style = self
                         .style
-                        .fg(accent(self.theme))
+                        .fg(link_color(self.theme))
                         .add_modifier(Modifier::UNDERLINED);
                 }
                 if clickable {
@@ -523,6 +523,30 @@ impl Renderer {
             return;
         }
         let style = self.style;
+        // Agent output often pastes a bare `https://…` instead of Markdown
+        // syntax. Link it in place so the same click works. `caps` is non-empty
+        // inside a Markdown link or image label, where the destination is
+        // already known and a nested link must not be produced.
+        if self.caps.is_empty() {
+            let urls = bare_urls(text);
+            if !urls.is_empty() {
+                let mut rest = 0;
+                for (start, end) in urls {
+                    self.append_styled(&text[rest..start], style);
+                    let link = self
+                        .style
+                        .fg(link_color(self.theme))
+                        .add_modifier(Modifier::UNDERLINED);
+                    self.link_dests.push(text[start..end].to_string());
+                    self.inline.push(Span::raw(LINK_START.to_string()));
+                    self.append_styled(&text[start..end], link);
+                    self.inline.push(Span::raw(LINK_END.to_string()));
+                    rest = end;
+                }
+                self.append_styled(&text[rest..], style);
+                return;
+            }
+        }
         self.append_styled(text, style);
         self.capture(text);
     }
@@ -1193,6 +1217,152 @@ fn extract_links(lines: &mut [Line<'static>], dests: &[String]) -> Vec<LinkSpan>
     links
 }
 
+/// Render plain text that is not Markdown (tool output, reasoning, tool
+/// arguments) with its bare URLs clickable. Wrapping happens while the link
+/// markers are still in the text, so a URL wider than the pane keeps one
+/// destination across its wrapped rows instead of a truncated target.
+pub(crate) fn plain_text_lines(
+    text: &str,
+    width: usize,
+    prefix: &str,
+    style: Style,
+    theme: Theme,
+) -> (Vec<Line<'static>>, Vec<LinkSpan>) {
+    let avail = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
+    let link_style = style
+        .fg(link_color(theme))
+        .add_modifier(Modifier::UNDERLINED);
+    let mut dests: Vec<String> = Vec::new();
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut any = false;
+    for line in text.lines() {
+        any = true;
+        // Mark the targets in the source line, then wrap by character exactly
+        // like the plain renderer, so tool output keeps its current breaks.
+        let mut marked = String::new();
+        let mut rest = 0;
+        for (start, end) in bare_urls(line) {
+            marked.push_str(&line[rest..start]);
+            marked.push(LINK_START);
+            marked.push_str(&line[start..end]);
+            marked.push(LINK_END);
+            dests.push(line[start..end].to_string());
+            rest = end;
+        }
+        marked.push_str(&line[rest..]);
+        for wrapped in wrap_text(&marked, avail) {
+            let mut spans = vec![Span::raw(prefix.to_string())];
+            spans.extend(marked_spans(&wrapped, style, link_style));
+            lines.push(Line::from(spans));
+        }
+    }
+    if !any {
+        return (Vec::new(), Vec::new());
+    }
+    let links = extract_links(&mut lines, &dests);
+    (lines, links)
+}
+
+/// Split one wrapped line into styled runs, switching to [`link_style`] for
+/// text between the link markers.
+fn marked_spans(text: &str, style: Style, link_style: Style) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    let mut current = style;
+    let mut run = String::new();
+    for ch in text.chars() {
+        let next = match ch {
+            LINK_START => Some(link_style),
+            LINK_END => Some(style),
+            _ => None,
+        };
+        if let Some(next) = next {
+            if !run.is_empty() {
+                spans.push(Span::styled(std::mem::take(&mut run), current));
+            }
+            current = next;
+        } else {
+            run.push(ch);
+        }
+    }
+    if !run.is_empty() {
+        spans.push(Span::styled(run, current));
+    }
+    spans
+}
+
+/// Byte ranges of bare `http://` / `https://` URLs in plain text. Agents paste
+/// links without Markdown syntax, so the renderer links them in place to give
+/// the same click target as `[label](url)`.
+fn bare_urls(text: &str) -> Vec<(usize, usize)> {
+    const SCHEMES: [&str; 2] = ["https://", "http://"];
+    let mut found = Vec::new();
+    let mut index = 0;
+    while index < text.len() {
+        let rest = &text[index..];
+        let Some(scheme) = SCHEMES
+            .iter()
+            .find(|scheme| starts_with_ignore_case(rest, scheme))
+        else {
+            index += rest.chars().next().map_or(1, char::len_utf8);
+            continue;
+        };
+        // A scheme glued to a word (`xhttps://…`) is part of a larger token,
+        // not a link.
+        let boundary = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|prev| !prev.is_alphanumeric() && prev != '/');
+        let start = index;
+        let mut end = start + scheme.len();
+        for ch in text[end..].chars() {
+            // Whitespace ends a URL, and markup delimiters and brackets
+            // usually belong to the surrounding prose rather than the target.
+            if ch.is_whitespace() || matches!(ch, '<' | '>' | '"' | '`' | '|') {
+                break;
+            }
+            end += ch.len_utf8();
+        }
+        end = trim_url_tail(text, start, end);
+        if boundary && end > start + scheme.len() {
+            found.push((start, end));
+        }
+        index = end.max(start + scheme.len());
+    }
+    found
+}
+
+fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Drop sentence punctuation and brackets the prose closed around the URL,
+/// keeping one that the URL itself opened (`…/Foo_(bar)`).
+fn trim_url_tail(text: &str, start: usize, mut end: usize) -> usize {
+    while end > start {
+        let Some(ch) = text[..end].chars().next_back() else {
+            break;
+        };
+        let (open, close) = match ch {
+            '.' | ',' | ';' | ':' | '!' | '?' | '\'' | '’' => {
+                end -= ch.len_utf8();
+                continue;
+            }
+            ')' => ('(', ')'),
+            ']' => ('[', ']'),
+            '}' => ('{', '}'),
+            _ => break,
+        };
+        let url = &text[start..end];
+        if url.matches(open).count() <= url.matches(close).count().saturating_sub(1) {
+            end -= ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 // ----- wrapping -----------------------------------------------------------
 
 fn wrap_plain(text: &str, width: usize) -> Vec<String> {
@@ -1377,6 +1547,18 @@ fn text_color(theme: Theme) -> Color {
 
 fn accent(theme: Theme) -> Color {
     theme.function.unwrap_or(ACCENT)
+}
+
+/// Classic web-link blue, nudged for the background it sits on. The familiar
+/// `#0000EE` is unreadable on a dark terminal and too heavy on a bright one, so
+/// dark backgrounds get a lighter blue and light backgrounds a deeper one.
+fn link_color(theme: Theme) -> Color {
+    let background = super::diff::base_background(theme);
+    if super::syntax::luminance(background) < 0.5 {
+        Color::Rgb(0x6C, 0xB6, 0xFF)
+    } else {
+        Color::Rgb(0x00, 0x00, 0xC0)
+    }
 }
 
 /// Literal TeX lines for display math when math rendering is off. The
@@ -1744,6 +1926,84 @@ mod tests {
                 .collect::<String>(),
             "See the docs (https://example.com/docs) now"
         );
+    }
+
+    #[test]
+    fn bare_urls_in_prose_are_clickable() {
+        let rendered = render_with_indent_detailed(
+            "Docs at https://example.com/a?b=1, see (https://example.com/b).",
+            80,
+            Theme::default(),
+            "",
+            false,
+            None,
+        );
+        let urls: Vec<&str> = rendered
+            .links
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect();
+        assert_eq!(
+            urls,
+            ["https://example.com/a?b=1", "https://example.com/b"],
+            "bare URLs link, trailing prose punctuation does not"
+        );
+        assert_eq!(
+            text(&rendered.lines),
+            "Docs at https://example.com/a?b=1, see (https://example.com/b)."
+        );
+        let first = &rendered.links[0];
+        assert_eq!(first.line, 0);
+        assert_eq!(first.start, "Docs at ".len());
+        assert_eq!(first.end, first.start + "https://example.com/a?b=1".len());
+    }
+
+    #[test]
+    fn urls_in_code_and_link_labels_stay_single_and_inert() {
+        let rendered = render_with_indent_detailed(
+            "[https://example.com/x](https://example.com/x)\n\n`https://example.com/y`\n\n```\nhttps://example.com/z\n```",
+            80,
+            Theme::default(),
+            "",
+            false,
+            None,
+        );
+        let urls: Vec<&str> = rendered
+            .links
+            .iter()
+            .map(|link| link.url.as_str())
+            .collect();
+        assert_eq!(urls, ["https://example.com/x"], "{urls:?}");
+    }
+
+    #[test]
+    fn a_bare_url_wider_than_the_pane_stays_clickable_per_line() {
+        let rendered = render_with_indent_detailed(
+            "https://example.com/very/long/path",
+            16,
+            Theme::default(),
+            "",
+            false,
+            None,
+        );
+        assert!(
+            rendered.links.len() > 1,
+            "long URL should wrap: {:?}",
+            rendered.links
+        );
+        assert!(rendered
+            .links
+            .iter()
+            .all(|link| link.url == "https://example.com/very/long/path"));
+        assert!(rendered.links.iter().all(|link| link.start < link.end));
+        // The markers never leak into the visible text even when split.
+        let visible: String = rendered
+            .lines
+            .iter()
+            .flat_map(|line| line.spans.iter())
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(visible.trim(), "https://example.com/very/long/path");
     }
 
     #[test]

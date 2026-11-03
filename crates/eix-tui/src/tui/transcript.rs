@@ -1707,6 +1707,10 @@ fn thinking(
             for (line, source) in rich.sources {
                 out.copy.push((base_line + line, source));
             }
+            for mut link in rich.links {
+                link.line += base_line;
+                out.links.push(link);
+            }
         }
     }
     out.blank();
@@ -1872,6 +1876,8 @@ struct Rich {
     /// Line -> LaTeX source, so copying a formula in plain tool output or
     /// reasoning still yields the source rather than the ASCII approximation.
     sources: Vec<(usize, String)>,
+    /// Clickable bare URLs found in the plain text.
+    links: Vec<markdown::LinkSpan>,
 }
 
 /// Render plain text (tool output, reasoning) while turning `$$...$$` into a
@@ -1912,19 +1918,19 @@ fn rich_text_inner(
         math: Vec::new(),
         pending: Vec::new(),
         sources: Vec::new(),
+        links: Vec::new(),
     };
     let color = markdown::math_text_color(theme);
     for segment in math_segments(text) {
         match segment {
             MathSegment::Text(text) => {
-                for line in text.lines() {
-                    for wrapped in wrap_text(line, avail) {
-                        rich.lines.push(Line::from(vec![
-                            Span::raw(prefix.to_string()),
-                            Span::styled(wrapped, style),
-                        ]));
-                    }
+                let (lines, links) = markdown::plain_text_lines(text, width, prefix, style, theme);
+                let base = rich.lines.len();
+                for mut link in links {
+                    link.line += base;
+                    rich.links.push(link);
                 }
+                rich.lines.extend(lines);
             }
             MathSegment::Display(source) => {
                 if raw {
@@ -2802,6 +2808,11 @@ fn push_output(out: &mut Transcript, text: &str, width: usize, theme: Theme, fol
         if line < limit {
             out.copy.push((base + line, source));
         }
+    }
+    rich.links.retain(|link| link.line < limit);
+    for mut link in rich.links {
+        link.line += base;
+        out.links.push(link);
     }
     if truncated {
         out.push(
