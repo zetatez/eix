@@ -58,6 +58,7 @@ mod prompts;
 mod search;
 mod session;
 mod status;
+mod turn_phase;
 mod view;
 
 #[cfg(test)]
@@ -683,6 +684,7 @@ struct SessionView {
     history_has_more: bool,
     /// A history request is in flight.
     history_loading: bool,
+    history_jump: Option<u64>,
     /// Cleared while a page loads so one page cannot immediately request more.
     history_armed: bool,
     /// `(old history line count, old scroll)` captured before prepending, so
@@ -741,6 +743,7 @@ impl SessionView {
             text_lines_valid: true,
             history_has_more: false,
             history_loading: false,
+            history_jump: None,
             history_armed: true,
             history_anchor: None,
             stream: None,
@@ -979,6 +982,7 @@ impl SessionView {
             for pending in &cache.math_pending {
                 if pending.line >= start && pending.line < end {
                     math_image::request(
+                        pending.kind,
                         &pending.source,
                         pending.color,
                         pending.inline,
@@ -991,6 +995,7 @@ impl SessionView {
             let line = history_len + pending.line;
             if line >= start && line < end {
                 math_image::request(
+                    pending.kind,
                     &pending.source,
                     pending.color,
                     pending.inline,
@@ -1012,6 +1017,7 @@ impl SessionView {
                 pending.line >= start
                     && pending.line < end
                     && math_image::displayable(
+                        pending.kind,
                         &pending.source,
                         pending.width,
                         pending.color,
@@ -1024,6 +1030,7 @@ impl SessionView {
             line >= start
                 && line < end
                 && math_image::displayable(
+                    pending.kind,
                     &pending.source,
                     pending.width,
                     pending.color,
@@ -2583,6 +2590,9 @@ pub struct App {
     /// `[images]` as loaded from config, used by `/math reload` to reapply the
     /// thumbnail width share.
     pub(crate) images_config: eix_core::ImagesConfig,
+    /// `[mermaid]` as loaded from config, used by `/math reload` to reapply the
+    /// `mmdc` settings.
+    pub(crate) mermaid_config: eix_core::MermaidConfig,
     /// Explicit `--config` path, re-read by `/math reload` so edits apply
     /// without restarting the TUI.
     pub(crate) config_path: Option<std::path::PathBuf>,
@@ -4642,6 +4652,20 @@ fn review_unified_total(approval: &PendingApproval) -> usize {
 /// Hand the terminal to `$VISUAL`/`$EDITOR` (default `nvim`) and return to the
 /// alternate screen. The caller sets `force_clear` so ratatui repaints.
 fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
+    let editor = std::env::var("VISUAL")
+        .or_else(|_| std::env::var("EDITOR"))
+        .unwrap_or_else(|_| "nvim".to_string());
+    let mut parts = editor.split_whitespace();
+    let program = parts.next().unwrap_or("nvim");
+    let mut command = std::process::Command::new(program);
+    command.args(parts).arg(path);
+    run_with_terminal(&mut command)
+}
+
+/// Hand the terminal to `command` and take it back when it exits, so an editor
+/// or an interactive rebase can drive the screen. The caller sets `force_clear`
+/// so ratatui repaints afterwards.
+fn run_with_terminal(command: &mut std::process::Command) -> anyhow::Result<()> {
     use crossterm::cursor::{Hide, Show};
     use crossterm::event::{
         DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
@@ -4650,11 +4674,6 @@ fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
     use crossterm::terminal::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
     };
-    let editor = std::env::var("VISUAL")
-        .or_else(|_| std::env::var("EDITOR"))
-        .unwrap_or_else(|_| "nvim".to_string());
-    let mut parts = editor.split_whitespace();
-    let program = parts.next().unwrap_or("nvim");
     let mut stdout = std::io::stdout();
     disable_raw_mode().ok();
     crossterm::execute!(
@@ -4665,10 +4684,7 @@ fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
         Show
     )
     .ok();
-    let status = std::process::Command::new(program)
-        .args(parts)
-        .arg(path)
-        .status();
+    let status = command.status();
     enable_raw_mode().ok();
     crossterm::execute!(
         stdout,
@@ -4681,7 +4697,10 @@ fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
     match status {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(anyhow::anyhow!("editor exited with {status}")),
-        Err(err) => Err(anyhow::anyhow!("cannot launch {program}: {err}")),
+        Err(err) => Err(anyhow::anyhow!(
+            "cannot launch {}: {err}",
+            command.get_program().to_string_lossy()
+        )),
     }
 }
 

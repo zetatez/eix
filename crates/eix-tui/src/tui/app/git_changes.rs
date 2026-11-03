@@ -409,15 +409,23 @@ impl Panel {
     /// What the keys do in this panel, shown in the status line.
     fn hint(self) -> &'static str {
         match self {
-            Self::Files => "Space/s stage · u unstage · d discard · c commit · v range",
+            Self::Files => {
+                "Space stage · u unstage · x/d discard · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold"
+            }
             Self::Worktrees => "n new · d remove",
             Self::Submodules => "Enter previews the submodule",
-            Self::Branches => "Enter checkout · R rename · m merge · n new · d delete",
-            Self::RemoteBranches => "Enter previews it · c copies its name · F fetches",
-            Self::Tags => "Enter previews the tag · c copies its name · d deletes",
-            Self::Commits => "c copies a commit · v cherry-picks it",
-            Self::Reflog => "c copies a hash · v cherry-picks it",
-            Self::Stash => "a apply · x pop · d drop",
+            Self::Branches => {
+                "Space/Enter checkout · r rebase · F force · c by name · f ff · u upstream · R rename · M merge · n new · d delete · T tag"
+            }
+            Self::RemoteBranches => "Space checks it out · c copies its name · F fetches",
+            Self::Tags => {
+                "Space checks it out · Enter previews · P pushes · c copies its name · d deletes"
+            }
+            Self::Commits => {
+                "Space checkout · C copy · V paste · s/f squash/fixup · r/R reword · g reset · i rebase · e edit · c fixup msg · d drop · p pick · A amend · T tag · t revert"
+            }
+            Self::Reflog => "C copies a hash · V cherry-picks it · T tag",
+            Self::Stash => "Space apply · g pop · d drop",
         }
     }
 
@@ -886,6 +894,9 @@ pub(super) struct GitChanges {
     /// Columns the panel takes from the panes; `None` takes the default share
     /// of the body (`GitChangesConfig::DEFAULT_WIDTH_PERCENT`).
     pub width: Option<u16>,
+    /// Share of the body in percent. `None` takes the default share; `width`
+    /// wins over it when both are set.
+    pub percent: Option<u16>,
     /// Rows currently visible: every group header, plus the files of groups
     /// that are not folded.
     entries: Vec<ChangeRow>,
@@ -940,9 +951,15 @@ pub(super) struct GitChanges {
     range_anchor: Option<RowKey>,
     /// Old name of the branch being renamed in the dialog.
     rename_base: Option<String>,
+    /// The commit or branch a typed tag name will point at. Kept while the
+    /// dialog is open so the name is all the user has to supply.
+    tag_target: Option<String>,
     /// Writes waiting behind the running one: a mixed discard needs both a
     /// `checkout` for tracked files and a `clean` for untracked ones.
     queued_ops: Vec<Vec<String>>,
+    /// The `--force-with-lease` form of the push that is in flight, kept so a
+    /// rejection can offer it without asking for the keypress twice.
+    force_push_retry: Option<Vec<String>>,
     /// True when the window was opened while the prompt sat in normal mode, so
     /// closing it hands the prompt back in normal mode instead of insert.
     return_normal: bool,
@@ -981,6 +998,12 @@ pub(super) struct GitChanges {
     /// Set while `Enter` on a change has handed the panes a line cursor over its
     /// diff, so a stage acts on one line instead of the whole file.
     stage_view: Option<StageView>,
+    /// Open action menu, lazygit's `g`/`c`/`u`.
+    menu: Option<GitChangesMenu>,
+    /// Commit whose message the reword dialog is editing.
+    reword_target: Option<String>,
+    /// Ref the next typed name acts on: the branch for `u`, the tag for `P`.
+    pending_target: Option<String>,
 }
 
 /// One clickable row: where it was drawn, the panel that owns it, and the
@@ -1040,6 +1063,7 @@ impl Default for GitChanges {
             fullscreen: false,
             position: GitChangesPosition::Left,
             width: None,
+            percent: None,
             entries: Vec::new(),
             changes: Vec::new(),
             panel: Panel::Files,
@@ -1063,7 +1087,9 @@ impl Default for GitChanges {
             filtering: false,
             range_anchor: None,
             rename_base: None,
+            tag_target: None,
             queued_ops: Vec::new(),
+            force_push_retry: None,
             return_normal: false,
             selected: 0,
             scroll: 0,
@@ -1080,6 +1106,9 @@ impl Default for GitChanges {
             preview_due: None,
             preview_stale: false,
             stage_view: None,
+            menu: None,
+            reword_target: None,
+            pending_target: None,
         }
     }
 }
@@ -1218,11 +1247,46 @@ enum GitChangesInputKind {
     RenameBranch,
     NewWorktree,
     Stash,
+    NewTag,
+    Reword,
+    CheckoutByName,
+    SetUpstream,
+    PushTag,
 }
 
 struct GitChangesInput {
     kind: GitChangesInputKind,
     input: CmdLine,
+}
+
+/// A key that offers a few related actions, lazygit's menu: `j`/`k` move,
+/// `Enter` or a digit picks, `Esc` closes.
+struct GitChangesMenu {
+    title: String,
+    items: Vec<GitChangesMenuItem>,
+    selected: usize,
+}
+
+struct GitChangesMenuItem {
+    /// The key that picks the item without moving to it.
+    key: char,
+    label: String,
+    action: GitChangesMenuAction,
+}
+
+enum GitChangesMenuAction {
+    /// Run `git`, either straight away or behind a `y/n` prompt.
+    Run {
+        summary: Option<String>,
+        args: Vec<String>,
+        then: Vec<Vec<String>>,
+    },
+    /// Ask before throwing the selected changes away.
+    DiscardSelection { unstaged_only: bool },
+    /// Rewrite the running rebase's todo for one fixup commit.
+    FixupMessage { keep: bool },
+    /// Collect a name in the dialog before acting.
+    Input(GitChangesInputKind),
 }
 
 struct GitChangesOp {
@@ -1247,6 +1311,7 @@ impl App {
         &mut self,
         position: GitChangesPosition,
         width: Option<u16>,
+        percent: Option<u16>,
     ) {
         self.git_changes.position = position;
         self.git_changes.width = width.map(|width| {
@@ -1255,20 +1320,28 @@ impl App {
                 eix_core::GitChangesConfig::MAX_WIDTH,
             )
         });
+        self.git_changes.percent = percent.map(|percent| {
+            percent.clamp(
+                eix_core::GitChangesConfig::MIN_PERCENT,
+                eix_core::GitChangesConfig::MAX_PERCENT,
+            )
+        });
     }
 
     /// Columns the docked window takes from a body `area.width` wide: the
-    /// configured width, or `DEFAULT_WIDTH_PERCENT` of the frame. The share is
-    /// what makes the window feel like a sidebar instead of a second pane, and
-    /// it keeps that ratio on very wide terminals instead of stopping at the
-    /// fixed-width ceiling.
+    /// configured width, else `percent` of the frame, else
+    /// `DEFAULT_WIDTH_PERCENT`. The share is what makes the window feel like a
+    /// sidebar instead of a second pane, and it keeps that ratio on very wide
+    /// terminals instead of stopping at the fixed-width ceiling.
     pub(super) fn git_changes_width(&self, area: Rect) -> u16 {
         match self.git_changes.width {
             Some(width) => width.min(area.width),
             None => {
-                let share = u32::from(area.width)
-                    * u32::from(eix_core::GitChangesConfig::DEFAULT_WIDTH_PERCENT)
-                    / 100;
+                let percent = self
+                    .git_changes
+                    .percent
+                    .unwrap_or(eix_core::GitChangesConfig::DEFAULT_WIDTH_PERCENT);
+                let share = u32::from(area.width) * u32::from(percent) / 100;
                 (share as u16)
                     .max(eix_core::GitChangesConfig::MIN_WIDTH)
                     .min(area.width)
@@ -1293,10 +1366,15 @@ impl App {
             // `clear_git_changes_geometry`), so nothing typed is lost by resizing.
             self.git_changes.input = None;
             self.git_changes.confirm = None;
+            self.git_changes.menu = None;
+            self.git_changes.pending_target = None;
+            self.git_changes.reword_target = None;
             self.git_changes.query.clear();
             self.git_changes.range_anchor = None;
             self.git_changes.rename_base = None;
+            self.git_changes.tag_target = None;
             self.git_changes.queued_ops.clear();
+            self.git_changes.force_push_retry = None;
             self.git_changes.stage_view = None;
             self.clear_git_changes_geometry();
         }
@@ -1546,6 +1624,14 @@ impl App {
                 ("new worktree", "Enter adds the worktree · Esc cancels")
             }
             GitChangesInputKind::Stash => ("stash", "Enter stashes · Esc cancels"),
+            GitChangesInputKind::NewTag => ("new tag", "Enter creates the tag · Esc cancels"),
+            GitChangesInputKind::Reword => ("reword", "Enter rewrites the message · Esc cancels"),
+            GitChangesInputKind::CheckoutByName => (
+                "checkout by name",
+                "Enter switches · a missing branch is offered for creation",
+            ),
+            GitChangesInputKind::SetUpstream => ("set upstream", "Enter sets it · Esc cancels"),
+            GitChangesInputKind::PushTag => ("push tag", "Enter pushes · Esc cancels"),
         };
         let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
         if width < 8 || area.height < 3 {
@@ -1583,6 +1669,54 @@ impl App {
 
     /// Draw the cursor's change into the pane area, with the same syntax
     /// highlighting the `Enter` overlay uses.
+    /// lazygit's action menus, drawn over the window the way its own pop up.
+    pub(super) fn draw_git_changes_menu(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(menu) = self.git_changes.menu.as_ref() else {
+            return;
+        };
+        let theme = self.theme;
+        let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
+        let height = menu.items.len() as u16 + 2;
+        if width < 8 || area.height < height {
+            return;
+        }
+        let rect = centered(area, width, height);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(composer_focus(theme)))
+            .style(Style::default().bg(dialog_background(theme)))
+            .title(Span::styled(
+                format!(" {} ", menu.title),
+                Style::default().fg(composer_accent(theme)),
+            ))
+            .title_bottom(Span::styled(
+                " j/k move · the item's key or Enter picks · Esc closes ",
+                Style::default().fg(composer_muted(theme)),
+            ));
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        let rows = inner.height as usize;
+        for (index, item) in menu.items.iter().enumerate().take(rows) {
+            let style = if index == menu.selected {
+                Style::default()
+                    .bg(git_changes_selection(theme, true))
+                    .fg(composer_text(theme))
+            } else {
+                Style::default().fg(composer_text(theme))
+            };
+            let text = truncate(
+                &format!(" {} {}", item.key, item.label),
+                inner.width as usize,
+            );
+            frame.render_widget(
+                Paragraph::new(text).style(style),
+                Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+            );
+        }
+    }
+
     pub(super) fn draw_git_changes_preview(&mut self, frame: &mut Frame, area: Rect) {
         // The panes are not drawn in this mode, so their hit boxes would go
         // stale and keep answering clicks.
@@ -1680,7 +1814,7 @@ impl App {
         if !self.git_changes_visible(area) {
             return None;
         }
-        // One width for both shapes: `Space g` keeps the sidebar's 35% edge
+        // One width for both shapes: `Space g` keeps the sidebar's 25% edge
         // (or the pinned `width`) instead of re-splitting the frame.
         let panel = Constraint::Length(self.git_changes_width(area));
         let panes = Constraint::Min(20);
@@ -1728,11 +1862,28 @@ impl App {
             .and_then(|op| op.rx.try_recv().ok());
         if let Some(result) = finished {
             self.git_changes.op = None;
+            // A push that git rejected because the remote moved on gets the
+            // lease-checked form offered instead of only reporting the reject.
+            let retry = self.git_changes.force_push_retry.take();
+            let rejected = !result.ok
+                && retry.is_some()
+                && ["rejected", "non-fast-forward", "fetch first"]
+                    .iter()
+                    .any(|reason| result.detail.contains(reason));
             self.status = if result.ok {
                 result.summary
             } else {
                 format!("{}: {}", result.summary, result.detail.trim())
             };
+            if let (true, Some(args)) = (rejected, retry) {
+                let summary = "push was rejected · force push with lease?".to_string();
+                self.status = format!("{summary} · y/n");
+                self.git_changes.confirm = Some(GitChangesConfirm {
+                    summary,
+                    args,
+                    then: Vec::new(),
+                });
+            }
             // A mixed discard queues its `clean` behind its `checkout`; the
             // second half only runs once the first one succeeded.
             if result.ok && !self.git_changes.queued_ops.is_empty() {
@@ -2418,6 +2569,49 @@ impl App {
         self.status = format!("copied {name}");
     }
 
+    /// `y` in the working tree: put the path on the clipboard so it can be
+    /// pasted into a command or another window.
+    fn copy_selected_path(&mut self) {
+        let Some((path, _)) = self.selected_path() else {
+            self.status = "pick a file or a directory to copy".into();
+            return;
+        };
+        crate::tui::copy_to_clipboard(&path);
+        self.status = format!("copied {path}");
+    }
+
+    /// `e` in the working tree: hand the file under the cursor to
+    /// `$VISUAL`/`$EDITOR`, the way lazygit's edit key does.
+    fn edit_selected_path(&mut self) {
+        let Some((path, _)) = self.selected_path() else {
+            self.status = "pick a file to edit".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            self.status = "no repository: nothing to edit".into();
+            return;
+        };
+        let full = cwd.join(&path);
+        if full.is_dir() {
+            self.status = format!("{path} is a directory: pick a file inside it");
+            return;
+        }
+        // A deletion or a file that only lives in the index has nothing on disk
+        // to open; say so instead of handing the editor a path it will create.
+        if !full.exists() {
+            self.status = format!("{} does not exist yet", full.display());
+            return;
+        }
+        // The terminal is handed to the editor and taken back afterwards; the
+        // next draw repaints the frame from scratch.
+        match super::run_editor(&full) {
+            Ok(()) => self.status = format!("edited {path}"),
+            Err(err) => self.status = format!("editor: {err:#}"),
+        }
+        self.force_clear = true;
+        self.git_changes_scanned_at = None;
+    }
+
     /// `?`: the keys of the focused panel plus the ones shared by all of them.
     fn open_git_changes_help(&mut self) {
         let panel = self.git_changes.panel;
@@ -2427,14 +2621,15 @@ impl App {
         text.push_str("move\n");
         text.push_str("  j k        down / up\n");
         text.push_str("  Ctrl-e/y   half a page down / up\n");
-        text.push_str("  Ctrl-f/b   a page down / up\n");
-        text.push_str("  g G        first / last row\n");
+        text.push_str("  Ctrl-f/b   a page down / up · . , too\n");
+        text.push_str("  < >        first / last row · Home End too\n");
         text.push_str("  h l        band above / below\n");
         text.push_str("  1 2 3      focus a band\n");
         text.push_str("  ] [        next / previous panel in the band\n");
-        text.push_str("  Tab z      fold a directory / a stage\n");
+        text.push_str("  Tab        fold a directory / a stage\n");
+        text.push_str("  - =        fold / unfold everything (files)\n");
         text.push_str("  /          filter the working tree\n");
-        text.push_str("  r          rescan\n\n");
+        text.push_str("  R          rescan (except in branches, which renames)\n\n");
         text.push_str("act\n");
         text.push_str("  Enter      on a file: a line cursor over its diff\n");
         text.push_str("             on a branch: check it out; elsewhere: open the text\n");
@@ -2443,20 +2638,49 @@ impl App {
         text.push_str("    j k      move a line · g G first / last\n");
         text.push_str("    Space s  stage · u unstage the line or the v range\n");
         text.push_str("    Esc q    back to the file list\n");
-        text.push_str("  Space s u  stage / unstage\n");
-        text.push_str("  d          discard\n");
-        text.push_str("  a          stage everything\n");
+        text.push_str("  Space      select: stage (files) · check out a branch,\n");
+        text.push_str("             commit or tag · apply a stash\n");
+        text.push_str("  s          stash everything (files)\n");
+        text.push_str("  u          unstage\n");
+        text.push_str("  x          discard menu: the selection, or its unstaged half\n");
+        text.push_str("  d          discard · drop a commit · delete a branch/tag\n");
+        text.push_str("  a          stage everything, or unstage it all again\n");
         text.push_str("  D          discard every unstaged change\n");
-        text.push_str("  v          range select (files) · paste a commit (commits)\n");
-        text.push_str("  c          commit (files) · copy a commit or a ref name\n");
-        text.push_str("  C          amend the last commit\n");
-        text.push_str("  R          rename a branch\n");
-        text.push_str("  m n        merge / create a branch\n");
-        text.push_str("  S          stash everything\n");
-        text.push_str("  F L P      fetch / pull / push\n\n");
+        text.push_str("  v          range select (files)\n");
+        text.push_str("  c          commit (files) · copy a ref name\n");
+        text.push_str("  C          commit with the editor (files) · copy a commit\n");
+        text.push_str("  V          paste a copied commit (commits, reflog)\n");
+        text.push_str("  R          rename a branch · reword a commit in $EDITOR\n");
+        text.push_str("  r          reword a commit · rebase onto a branch\n");
+        text.push_str("             refetch (files)\n");
+        text.push_str("  M n        merge / create a branch\n");
+        text.push_str("  T          tag the branch or commit under the cursor\n");
+        text.push_str("  t          revert a commit with a new commit (commits)\n");
+        text.push_str("  s f        squash / fixup a commit into the one below it\n");
+        text.push_str("  d          drop a commit and replay the rest onto its parent\n");
+        text.push_str("  p          cherry-pick the commit onto the checked-out branch\n");
+        text.push_str("  A          amend the top commit with the staged changes\n");
+        text.push_str("  g          reset menu: mixed / soft / hard (commits)\n");
+        text.push_str("  i          interactive rebase from the commit (commits)\n");
+        text.push_str("  e          stop the rebase on the commit to amend it\n");
+        text.push_str("  c          fixup message menu (mid-rebase commits)\n");
+        text.push_str("             check out a branch by name (branches)\n");
+        text.push_str("  u          upstream menu: set / unset / rebase (branches)\n");
+        text.push_str("  f          fetch (files) · fast-forward a branch (branches)\n");
+        text.push_str("  F          fetch · force checkout (branches)\n");
+        text.push_str("  P          push the tag under the cursor (tags) · else the branch\n");
+        text.push_str("  -          back to the previous branch (branches)\n");
+        text.push_str("  y          copy the path (files)\n");
+        text.push_str("  e          open the file in $EDITOR (files)\n");
+        text.push_str("  S          stash with a message (files)\n");
+        text.push_str("  p          pull --ff-only (outside the commit list)\n");
+        text.push_str("  g          pop a stash (stash panel)\n");
+        text.push_str("  P          push, after confirming · a rejected push offers\n");
+        text.push_str("             --force-with-lease\n\n");
         text.push_str("window\n");
         text.push_str("  Space g    opens the window from the session\n");
-        text.push_str("  Esc i q    back to the session · no leader chords in here\n");
+        text.push_str("  Esc q      back to the session · no leader chords in here\n");
+        text.push_str("  i          back to the session, except on a commit (rebase)\n");
         self.open_text_view("git changes · keys", &text);
     }
 
@@ -2674,6 +2898,45 @@ impl App {
         self.run_git_changes_op(cwd, vec!["add".into(), "-A".into()]);
     }
 
+    /// `a`: lazygit's toggle-staged-all. Anything left unstaged means "stage
+    /// everything"; a fully staged index means "take it all back out".
+    fn toggle_stage_all(&mut self) {
+        let anything_unstaged = self
+            .git_changes
+            .changes
+            .iter()
+            .any(|change| change.stage != Stage::Staged);
+        if anything_unstaged {
+            self.stage_all();
+        } else {
+            self.unstage_all();
+        }
+    }
+
+    /// The inverse of [`App::stage_all`]: empty the index, or fall back to
+    /// `rm --cached` in a repository that has no commit to reset against.
+    fn unstage_all(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        if !self
+            .git_changes
+            .changes
+            .iter()
+            .any(|change| change.stage == Stage::Staged)
+        {
+            self.status = "nothing staged".into();
+            return;
+        }
+        self.clear_range_select();
+        let args = if git_capture(&cwd, &["rev-parse", "--verify", "HEAD"]).is_some() {
+            vec!["reset".into(), "HEAD".into()]
+        } else {
+            vec!["rm".into(), "--cached".into(), "-r".into(), ".".into()]
+        };
+        self.run_git_changes_op(cwd, args);
+    }
+
     /// `D`: throw away every unstaged and untracked change, after asking.
     fn discard_all(&mut self) {
         if self
@@ -2776,6 +3039,303 @@ impl App {
         self.status = "stash message (optional) · Enter stashes · Esc cancels".into();
     }
 
+    /// `T`: tag the branch or commit under the cursor. The target is resolved
+    /// when the dialog opens, so only the name has to be typed.
+    fn start_tag_input(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let target = match self.git_changes.panel {
+            Panel::Branches => self
+                .git_changes
+                .branch_rows
+                .get(self.git_changes.cursor(Panel::Branches).selected)
+                .map(|row| row.name.clone()),
+            // Commits carry their hash in a typed row, so `row_of` (which only
+            // reads the flat panels) would report an empty list here.
+            Panel::Commits => self
+                .git_changes
+                .commit_rows
+                .get(self.git_changes.cursor(Panel::Commits).selected)
+                .map(|row| row.hash.clone()),
+            Panel::Reflog => row_of(&self.git_changes, Panel::Reflog).map(|row| row.key.clone()),
+            _ => None,
+        };
+        let Some(target) = target else {
+            self.status = "pick a branch or a commit to tag".into();
+            return;
+        };
+        self.git_changes.tag_target = Some(target.clone());
+        self.git_changes.input = Some(GitChangesInput {
+            kind: GitChangesInputKind::NewTag,
+            input: CmdLine::new('>'),
+        });
+        self.status = format!("tag {target} · type a name · Enter creates it");
+    }
+
+    /// `-` in the working tree: fold every stage and every directory, lazygit's
+    /// collapse-all, so a long change list fits on one screen.
+    fn collapse_all_folds(&mut self) {
+        self.git_changes.collapsed = [true; 3];
+        // Ancestors of every changed path, derived before the borrow ends so the
+        // new set can be assigned in one go.
+        let dirs: HashSet<(Stage, String)> = self
+            .git_changes
+            .changes
+            .iter()
+            .flat_map(|change| {
+                change
+                    .path
+                    .match_indices('/')
+                    .map(move |(index, _)| (change.stage, change.path[..index].to_string()))
+            })
+            .collect();
+        self.git_changes.folded = dirs;
+        self.rebuild_git_changes_rows();
+        self.status = "folded everything".into();
+    }
+
+    /// `=`: the inverse of collapse-all.
+    fn expand_all_folds(&mut self) {
+        self.git_changes.collapsed = [false; 3];
+        self.git_changes.folded.clear();
+        self.rebuild_git_changes_rows();
+        self.status = "unfolded everything".into();
+    }
+
+    /// `-` on a branch: jump back to the branch checked out before this one,
+    /// lazygit's checkout-previous.
+    fn checkout_previous_branch(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        self.run_git_changes_op(cwd, vec!["switch".into(), "-".into()]);
+    }
+
+    /// `t` on a commit: undo it with a new commit, leaving history append-only.
+    fn revert_selected_commit(&mut self) {
+        let row = match self.git_changes.panel {
+            Panel::Commits => self
+                .git_changes
+                .commit_rows
+                .get(self.git_changes.cursor(Panel::Commits).selected)
+                .map(|row| (row.hash.clone(), row.short.clone())),
+            Panel::Reflog => row_of(&self.git_changes, Panel::Reflog)
+                .map(|row| (row.key.clone(), row.text.clone())),
+            _ => None,
+        };
+        let Some((hash, label)) = row else {
+            self.status = "pick a commit to revert".into();
+            return;
+        };
+        self.ask_confirm(
+            format!("revert {label}? this adds a commit that undoes it"),
+            vec!["revert".into(), "--no-edit".into(), hash],
+        );
+    }
+
+    /// The commit under the cursor plus how many commits sit above it, which is
+    /// also the number of `pick` lines `git rebase -i` will list before it.
+    fn selected_commit_for_rebase(&self) -> Option<(CommitRow, usize)> {
+        let row = self
+            .git_changes
+            .commit_rows
+            .get(self.git_changes.cursor(Panel::Commits).selected)?
+            .clone();
+        let cwd = self.git_changes.cwd.clone()?;
+        let above = git_capture(
+            &cwd,
+            &["rev-list", "--count", &format!("{}..HEAD", row.hash)],
+        )
+        .and_then(|count| count.trim().parse::<usize>().ok())?;
+        Some((row, above))
+    }
+
+    /// `s`/`f`: fold the selected commit into the one below it. The combined
+    /// commit is built with `commit-tree` and the commits above it are replayed
+    /// onto it, so no interactive todo editor is needed.
+    fn squash_selected_commit(&mut self, fixup: bool) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some((row, _above)) = self.selected_commit_for_rebase() else {
+            self.status = "pick a commit to squash".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        // The first commit of the branch has nothing below it to fold into.
+        if git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)]).is_none() {
+            self.status = format!("{} is the first commit: nothing below it", row.short);
+            return;
+        }
+        // The commit below keeps its identity; only its tree and message grow.
+        let parent = format!("{}^", row.hash);
+        let grandparent = format!("{parent}^");
+        let tree = format!("{}^{{tree}}", row.hash);
+        let below = git_capture(&cwd, &["log", "-1", "--format=%B", &parent])
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
+        let message = if fixup {
+            below
+        } else {
+            let own =
+                git_capture(&cwd, &["log", "-1", "--format=%B", &row.hash]).unwrap_or_default();
+            format!("{below}\n\n{}", own.trim_end())
+        };
+        let author_field = |field: &str| {
+            git_capture(&cwd, &["log", "-1", &format!("--format=%{field}"), &parent])
+                .unwrap_or_default()
+                .trim_end()
+                .to_string()
+        };
+        // Folding into the branch's first commit drops the parent line: the
+        // combined commit becomes a root, the way `rebase --root` treats it.
+        let base = git_capture(&cwd, &["rev-parse", "--verify", &grandparent])
+            .map(|hash| hash.trim().to_string());
+        let mut args = vec!["commit-tree".to_string(), tree];
+        if let Some(base) = base {
+            args.push("-p".into());
+            args.push(base);
+        }
+        args.push("-F".into());
+        args.push("-".into());
+        let combined = std::process::Command::new("git")
+            .args(&args)
+            .current_dir(&cwd)
+            .env("GIT_AUTHOR_NAME", author_field("an"))
+            .env("GIT_AUTHOR_EMAIL", author_field("ae"))
+            .env("GIT_AUTHOR_DATE", author_field("aI"))
+            // A repository without a configured identity would otherwise reject
+            // the new commit; reuse the author for the committer.
+            .env("GIT_COMMITTER_NAME", author_field("an"))
+            .env("GIT_COMMITTER_EMAIL", author_field("ae"))
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("no stdin"))?
+                    .write_all(message.as_bytes())?;
+                child.wait_with_output()
+            })
+            .ok();
+        let combined = match combined {
+            Some(output) if output.status.success() => {
+                String::from_utf8_lossy(&output.stdout).trim().to_string()
+            }
+            Some(output) => {
+                self.status = format!(
+                    "could not combine the commits: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+                return;
+            }
+            None => {
+                self.status = "could not combine the commits".into();
+                return;
+            }
+        };
+        self.ask_confirm(
+            format!(
+                "{} {} into the commit below? commits above it are rewritten",
+                if fixup { "fixup" } else { "squash" },
+                row.short
+            ),
+            vec!["rebase".into(), "--onto".into(), combined, row.hash.clone()],
+        );
+    }
+
+    /// `d`: remove the commit from the branch by replaying everything after it
+    /// onto its parent. Nothing is pushed, but the hashes after it change.
+    fn drop_selected_commit(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self
+            .git_changes
+            .commit_rows
+            .get(self.git_changes.cursor(Panel::Commits).selected)
+            .map(|row| (row.hash.clone(), row.short.clone()))
+        else {
+            self.status = "pick a commit to drop".into();
+            return;
+        };
+        self.ask_confirm(
+            format!("drop {}? commits after it are rewritten", row.1),
+            vec![
+                "rebase".into(),
+                "--onto".into(),
+                format!("{}~", row.0),
+                row.0.clone(),
+            ],
+        );
+    }
+
+    /// `p`: replay the commit under the cursor onto the checked-out branch.
+    fn pick_selected_commit(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self
+            .git_changes
+            .commit_rows
+            .get(self.git_changes.cursor(Panel::Commits).selected)
+            .map(|row| row.hash.clone())
+        else {
+            self.status = "pick a commit to cherry-pick".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        self.run_git_changes_op(cwd, vec!["cherry-pick".into(), row]);
+    }
+
+    /// `A`: fold the staged changes into the selected commit. Only the top
+    /// commit can be amended without driving a multi-step rebase, so anything
+    /// deeper says so instead of guessing.
+    fn amend_selected_commit(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some((row, above)) = self.selected_commit_for_rebase() else {
+            self.status = "pick a commit to amend".into();
+            return;
+        };
+        if above != 0 {
+            self.status = format!(
+                "{} is not the top commit: amend it by squashing the fix into it",
+                row.short
+            );
+            return;
+        }
+        let staged = self
+            .git_changes
+            .changes
+            .iter()
+            .any(|change| change.stage == Stage::Staged);
+        if !staged {
+            self.status = "nothing staged: press s on a change first".into();
+            return;
+        }
+        self.ask_confirm(
+            format!("amend {} with the staged changes?", row.short),
+            vec!["commit".into(), "--amend".into(), "--no-edit".into()],
+        );
+    }
+
     fn start_worktree_input(&mut self) {
         if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
@@ -2794,9 +3354,6 @@ impl App {
             return;
         };
         let message = input.input.text.trim().to_string();
-        let Some(cwd) = self.git_changes.cwd.clone() else {
-            return;
-        };
         let args = match input.kind {
             GitChangesInputKind::Commit => {
                 if message.is_empty() {
@@ -2849,6 +3406,96 @@ impl App {
                 }
                 args
             }
+            GitChangesInputKind::NewTag => {
+                let target = self.git_changes.tag_target.take().unwrap_or_default();
+                if message.is_empty() {
+                    self.status = "empty tag name: cancelled".into();
+                    return;
+                }
+                if target.is_empty() {
+                    self.status = "no target for the tag: cancelled".into();
+                    return;
+                }
+                vec!["tag".into(), message, target]
+            }
+            // The four dialogs below act on a target captured when they opened,
+            // so they resolve themselves instead of going through `args`.
+            GitChangesInputKind::Reword => {
+                let Some(hash) = self.git_changes.reword_target.take() else {
+                    self.status = "no commit to reword".into();
+                    return;
+                };
+                if message.is_empty() {
+                    self.status = "empty message: reword cancelled".into();
+                    return;
+                }
+                self.apply_reword(&hash, message);
+                return;
+            }
+            GitChangesInputKind::CheckoutByName => {
+                if message.is_empty() {
+                    self.status = "empty branch name: cancelled".into();
+                    return;
+                }
+                let Some(cwd) = self.git_changes.cwd.clone() else {
+                    self.status = "no repository: nothing ran".into();
+                    return;
+                };
+                if git_capture(
+                    &cwd,
+                    &["rev-parse", "--verify", &format!("refs/heads/{message}")],
+                )
+                .is_some()
+                {
+                    self.run_git_changes_op(cwd, vec!["switch".into(), message]);
+                } else {
+                    // lazygit asks before creating the missing branch; the
+                    // confirmation carries the command, so `y` is the answer.
+                    self.ask_confirm(
+                        format!("{message} does not exist: create it and switch?"),
+                        vec!["switch".into(), "-c".into(), message],
+                    );
+                }
+                return;
+            }
+            GitChangesInputKind::SetUpstream => {
+                let branch = self
+                    .selected_branch()
+                    .map(|row| row.name)
+                    .unwrap_or_default();
+                if message.is_empty() || branch.is_empty() {
+                    self.status = "empty upstream: cancelled".into();
+                    return;
+                }
+                vec![
+                    "branch".into(),
+                    format!("--set-upstream-to={message}"),
+                    branch,
+                ]
+            }
+            GitChangesInputKind::PushTag => {
+                let Some(tag) = row_of(&self.git_changes, Panel::Tags).map(|row| row.key.clone())
+                else {
+                    self.status = "no tag selected: cancelled".into();
+                    return;
+                };
+                let remote = if message.is_empty() {
+                    "origin".to_string()
+                } else {
+                    message
+                };
+                self.ask_confirm(
+                    format!("push {tag} to {remote}?"),
+                    vec!["push".into(), remote, tag],
+                );
+                return;
+            }
+        };
+        // Resolved after the match so a refused name reports itself even when
+        // no scan has found a repository yet.
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            self.status = "no repository: nothing ran".into();
+            return;
         };
         self.run_git_changes_op(cwd, args);
     }
@@ -2860,6 +3507,7 @@ impl App {
             KeyCode::Esc => {
                 self.git_changes.input = None;
                 self.git_changes.rename_base = None;
+                self.git_changes.tag_target = None;
                 self.status = "cancelled".into();
             }
             KeyCode::Backspace => {
@@ -2927,6 +3575,9 @@ impl App {
             return;
         };
         if !yes {
+            // A cancelled push must not leave its lease retry armed: a later,
+            // unrelated rejection would otherwise offer to overwrite the remote.
+            self.git_changes.force_push_retry = None;
             self.status = "cancelled".into();
             return;
         }
@@ -3038,6 +3689,76 @@ impl App {
             return;
         }
         self.run_git_changes_op(cwd, vec!["switch".into(), row.name]);
+    }
+
+    /// `Space` on a remote branch: check it out, tracking it. A local branch of
+    /// the same name wins, so the key never fails just because the branch was
+    /// already checked out once.
+    fn checkout_selected_remote_branch(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let Some(row) = row_of(&self.git_changes, Panel::RemoteBranches).cloned() else {
+            return;
+        };
+        let remote = row.key.clone();
+        let short = remote
+            .split_once('/')
+            .map(|(_, branch)| branch)
+            .unwrap_or(remote.as_str())
+            .to_string();
+        let local = git_capture(
+            &cwd,
+            &["show-ref", "--verify", &format!("refs/heads/{short}")],
+        )
+        .is_some();
+        let args = if local {
+            vec!["switch".into(), short]
+        } else {
+            vec!["switch".into(), "--track".into(), remote]
+        };
+        self.run_git_changes_op(cwd, args);
+    }
+
+    /// `Space` on a commit: check it out detached, the way lazygit leaves HEAD
+    /// on the row under the cursor.
+    fn checkout_selected_commit(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let Some(row) = self
+            .git_changes
+            .commit_rows
+            .get(self.git_changes.cursor(Panel::Commits).selected)
+            .cloned()
+        else {
+            return;
+        };
+        self.run_git_changes_op(cwd, vec!["switch".into(), "--detach".into(), row.hash]);
+    }
+
+    /// `Space` on a tag: check it out detached, like a commit.
+    fn checkout_selected_tag(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let Some(row) = row_of(&self.git_changes, Panel::Tags).cloned() else {
+            return;
+        };
+        self.run_git_changes_op(cwd, vec!["switch".into(), "--detach".into(), row.key]);
+    }
+
+    /// `Space`/`a` on a stash: apply it and keep the entry, lazygit's select.
+    fn apply_selected_stash(&mut self) {
+        let Some(row) = self
+            .git_changes
+            .stash_rows
+            .get(self.git_changes.flat[Panel::Stash.index()].selected)
+            .cloned()
+        else {
+            return;
+        };
+        self.git_changes_remote_op(&["stash", "apply", &row.reference]);
     }
 
     fn delete_selected_branch(&mut self) {
@@ -3174,18 +3895,35 @@ impl App {
     }
 
     fn push_current_branch(&mut self) {
-        let Some(cwd) = self.git_changes.cwd.clone() else {
-            return;
-        };
         let Some(head) = self.git_changes.branch.head.clone() else {
             self.status = "detached HEAD: nothing to push".into();
             return;
         };
-        if self.git_changes.branch.upstream.is_some() {
-            self.run_git_changes_op(cwd, vec!["push".into()]);
+        // Pushing publishes commits, so it is asked about like a discard. The
+        // lease-checked form rides along: if git rejects the push because the
+        // remote moved on, the answer is offered instead of making the user
+        // guess the flag.
+        let (summary, args, retry) = if self.git_changes.branch.upstream.is_some() {
+            (
+                format!("push {head} to its upstream?"),
+                vec!["push".into()],
+                vec!["push".into(), "--force-with-lease".into()],
+            )
         } else {
-            self.run_git_changes_op(cwd, vec!["push".into(), "-u".into(), "origin".into(), head]);
-        }
+            (
+                format!("push {head} to origin and track it?"),
+                vec!["push".into(), "-u".into(), "origin".into(), head.clone()],
+                vec![
+                    "push".into(),
+                    "--force-with-lease".into(),
+                    "-u".into(),
+                    "origin".into(),
+                    head,
+                ],
+            )
+        };
+        self.git_changes.force_push_retry = Some(retry);
+        self.ask_confirm(summary, args);
     }
 
     fn ask_confirm(&mut self, summary: String, args: Vec<String>) {
@@ -3195,6 +3933,545 @@ impl App {
             args,
             then: Vec::new(),
         });
+    }
+
+    /// Open one of lazygit's menus: `j`/`k` move, `Enter` or the item's own key
+    /// picks, `Esc` closes. Every label carries the command it runs, so the
+    /// menu also says what is about to happen.
+    fn open_git_changes_menu(
+        &mut self,
+        title: String,
+        items: Vec<(char, String, GitChangesMenuAction)>,
+    ) {
+        self.git_changes.menu = Some(GitChangesMenu {
+            title,
+            items: items
+                .into_iter()
+                .map(|(key, label, action)| GitChangesMenuItem { key, label, action })
+                .collect(),
+            selected: 0,
+        });
+        self.status = "j/k move · Enter picks · Esc closes".into();
+    }
+
+    /// Keys for the open menu. True when the menu owned the key, so nothing
+    /// falls through to the row behind the popup.
+    fn handle_git_changes_menu_key(&mut self, key: KeyEvent) -> bool {
+        if self.git_changes.menu.is_none() {
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(menu) = self.git_changes.menu.as_mut() else {
+            return true;
+        };
+        let last = menu.items.len().saturating_sub(1);
+        let mut pick = None;
+        let mut close = false;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => close = true,
+            KeyCode::Char('j') | KeyCode::Down if !ctrl => {
+                menu.selected = (menu.selected + 1).min(last)
+            }
+            KeyCode::Char('k') | KeyCode::Up if !ctrl => {
+                menu.selected = menu.selected.saturating_sub(1)
+            }
+            KeyCode::Enter => pick = Some(menu.selected),
+            KeyCode::Char(character) if !ctrl => {
+                if let Some(index) = menu.items.iter().position(|item| item.key == character) {
+                    pick = Some(index);
+                }
+            }
+            _ => {}
+        }
+        if let Some(index) = pick {
+            let Some(mut menu) = self.git_changes.menu.take() else {
+                return true;
+            };
+            if index < menu.items.len() {
+                let item = menu.items.swap_remove(index);
+                self.run_git_changes_menu_action(item.action);
+            }
+        } else if close {
+            self.git_changes.menu = None;
+        }
+        true
+    }
+
+    fn run_git_changes_menu_action(&mut self, action: GitChangesMenuAction) {
+        match action {
+            GitChangesMenuAction::Run {
+                summary,
+                args,
+                then,
+            } => {
+                let Some(cwd) = self.git_changes.cwd.clone() else {
+                    self.status = "no repository: nothing ran".into();
+                    return;
+                };
+                self.git_changes.queued_ops = then;
+                match summary {
+                    Some(summary) => self.ask_confirm(summary, args),
+                    None => self.run_git_changes_op(cwd, args),
+                }
+            }
+            GitChangesMenuAction::DiscardSelection { unstaged_only } => {
+                self.discard_selection(unstaged_only)
+            }
+            GitChangesMenuAction::FixupMessage { keep } => self.set_fixup_message(keep),
+            GitChangesMenuAction::Input(kind) => self.start_dialog(kind),
+        }
+    }
+
+    /// Open the dialog `kind` collects a name or a message for, pre-filled with
+    /// what Enter alone can accept.
+    fn start_dialog(&mut self, kind: GitChangesInputKind) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let mut input = CmdLine::new('>');
+        let hint = match kind {
+            GitChangesInputKind::SetUpstream => {
+                let branch = self
+                    .selected_branch()
+                    .map(|row| row.name)
+                    .unwrap_or_default();
+                input.insert_str(&format!("origin/{branch}"));
+                format!("upstream for {branch} · Enter sets it · Esc cancels")
+            }
+            GitChangesInputKind::PushTag => {
+                input.insert_str("origin");
+                "remote to push the tag to · Enter pushes · Esc cancels".to_string()
+            }
+            GitChangesInputKind::CheckoutByName => {
+                let name = self
+                    .selected_branch()
+                    .map(|row| row.name)
+                    .unwrap_or_default();
+                input.insert_str(&name);
+                "checkout by name · Enter switches · Esc cancels".to_string()
+            }
+            _ => String::new(),
+        };
+        self.git_changes.input = Some(GitChangesInput { kind, input });
+        if !hint.is_empty() {
+            self.status = hint;
+        }
+    }
+
+    fn selected_branch(&self) -> Option<BranchRow> {
+        self.git_changes
+            .branch_rows
+            .get(self.git_changes.cursor(Panel::Branches).selected)
+            .cloned()
+    }
+
+    fn selected_commit(&self) -> Option<CommitRow> {
+        self.git_changes
+            .commit_rows
+            .get(self.git_changes.cursor(Panel::Commits).selected)
+            .cloned()
+    }
+
+    /// `x`: lazygit's discard menu. Both entries act on the rows `v` selected;
+    /// eix lists a half-staged file twice, so the unstaged row is the one that
+    /// carries only the worktree half.
+    fn discard_selection(&mut self, unstaged_only: bool) {
+        if unstaged_only
+            && self
+                .target_paths()
+                .iter()
+                .any(|(_, stage)| *stage == Stage::Staged)
+        {
+            self.status = "that row is staged: pick its unstaged row first".into();
+            return;
+        }
+        self.discard_selected();
+    }
+
+    /// `c` on a commit: pick whether the fixup keeps its message.
+    fn fixup_message_choice(&mut self) {
+        self.open_git_changes_menu(
+            "fixup message".into(),
+            vec![
+                (
+                    'f',
+                    "discard the fixup's message".into(),
+                    GitChangesMenuAction::FixupMessage { keep: false },
+                ),
+                (
+                    'c',
+                    "keep the fixup's message".into(),
+                    GitChangesMenuAction::FixupMessage { keep: true },
+                ),
+            ],
+        );
+    }
+
+    /// Relabel the fixup line in the running rebase's todo, so
+    /// the commit either keeps its message (`fixup -C`) or drops it (`fixup`).
+    fn set_fixup_message(&mut self, keep: bool) {
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick a fixup commit".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let Some(todo) = rebase_todo_path(&cwd) else {
+            self.status = "not mid-rebase: c only relabels a fixup commit".into();
+            return;
+        };
+        let text = match std::fs::read_to_string(&todo) {
+            Ok(text) => text,
+            Err(err) => {
+                self.status = format!("cannot read the rebase todo: {err}");
+                return;
+            }
+        };
+        let mut found = false;
+        let mut rewritten = String::new();
+        for line in text.lines() {
+            let mut fields = line.split_whitespace();
+            let action = fields.next().unwrap_or_default();
+            let hash = fields.next().unwrap_or_default();
+            if action == "fixup" && hash.starts_with(&row.short) {
+                found = true;
+                // `-C` keeps the fixup's message, `-c` opens it in the editor;
+                // plain `fixup` drops it.
+                rewritten.push_str(&format!(
+                    "fixup {}{}\n",
+                    if keep { "-C " } else { "" },
+                    hash
+                ));
+            } else {
+                rewritten.push_str(line);
+                rewritten.push('\n');
+            }
+        }
+        if !found {
+            self.status = format!("{} is not a fixup line in this rebase", row.short);
+            return;
+        }
+        match std::fs::write(&todo, rewritten) {
+            Ok(()) => {
+                self.status = format!(
+                    "{} {} keep its message",
+                    row.short,
+                    if keep { "will" } else { "will not" }
+                )
+            }
+            Err(err) => self.status = format!("cannot write the rebase todo: {err}"),
+        }
+    }
+
+    /// `r` on a branch: replay the checked-out branch onto it.
+    fn rebase_onto_selected_branch(&mut self) {
+        let Some(row) = self.selected_branch() else {
+            self.status = "pick a branch to rebase onto".into();
+            return;
+        };
+        let current = self.git_changes.branch.head.clone().unwrap_or_default();
+        if row.current || current == row.name {
+            self.status = format!("already on {}", row.name);
+            return;
+        }
+        self.ask_confirm(
+            format!(
+                "rebase {current} onto {}? its commits are rewritten",
+                row.name
+            ),
+            vec!["rebase".into(), row.name],
+        );
+    }
+
+    /// `F` on a branch: check it out even if local changes have to go.
+    fn force_checkout_selected_branch(&mut self) {
+        let Some(row) = self.selected_branch() else {
+            self.status = "pick a branch to check out".into();
+            return;
+        };
+        self.ask_confirm(
+            format!("force checkout {}? local changes are thrown away", row.name),
+            vec!["checkout".into(), "--force".into(), row.name],
+        );
+    }
+
+    /// `f` on a branch: fetch, then update the branch to its upstream without a
+    /// merge commit. A branch that is only ahead has nothing to fast-forward to.
+    fn fast_forward_selected_branch(&mut self) {
+        let Some(row) = self.selected_branch() else {
+            self.status = "pick a branch to fast-forward".into();
+            return;
+        };
+        let Some(upstream) = row.upstream.clone().filter(|up| !up.is_empty()) else {
+            self.status = format!("{} has no upstream: set one with u", row.name);
+            return;
+        };
+        if row.ahead > 0 && row.behind == 0 {
+            self.status = format!(
+                "{} is {} ahead of {upstream}: nothing to fast-forward",
+                row.name, row.ahead
+            );
+            return;
+        }
+        let update = if row.current {
+            vec!["merge".into(), "--ff-only".into(), upstream]
+        } else {
+            vec!["branch".into(), "-f".into(), row.name.clone(), upstream]
+        };
+        self.git_changes.queued_ops = vec![update];
+        self.git_changes_remote_op(&["fetch", "--all", "--prune"]);
+    }
+
+    /// `u` on a branch: lazygit's upstream menu.
+    fn upstream_menu(&mut self) {
+        let Some(row) = self.selected_branch() else {
+            self.status = "pick a branch to set an upstream for".into();
+            return;
+        };
+        let mut items = vec![
+            (
+                's',
+                format!("set the upstream of {}", row.name),
+                GitChangesMenuAction::Input(GitChangesInputKind::SetUpstream),
+            ),
+            (
+                'u',
+                format!("unset the upstream of {}", row.name),
+                GitChangesMenuAction::Run {
+                    summary: None,
+                    args: vec!["branch".into(), "--unset-upstream".into(), row.name.clone()],
+                    then: Vec::new(),
+                },
+            ),
+        ];
+        if let Some(upstream) = row.upstream.clone().filter(|up| !up.is_empty()) {
+            items.push((
+                'r',
+                format!("rebase {} onto {upstream}", row.name),
+                GitChangesMenuAction::Run {
+                    summary: Some(format!(
+                        "rebase {} onto {upstream}? its commits are rewritten",
+                        row.name
+                    )),
+                    args: vec!["rebase".into(), upstream],
+                    then: Vec::new(),
+                },
+            ));
+        }
+        self.open_git_changes_menu(format!("upstream · {}", row.name), items);
+    }
+
+    /// `P` on a tag: ask for the remote, defaulting to origin.
+    fn push_selected_tag(&mut self) {
+        let Some(row) = row_of(&self.git_changes, Panel::Tags) else {
+            self.status = "pick a tag to push".into();
+            return;
+        };
+        self.git_changes.pending_target = Some(row.key.clone());
+        self.start_dialog(GitChangesInputKind::PushTag);
+    }
+
+    /// `g` on a commit: lazygit's reset menu.
+    fn reset_commit_menu(&mut self) {
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick a commit to reset to".into();
+            return;
+        };
+        let hash = row.hash.clone();
+        let short = row.short.clone();
+        let reset = |strength: &str, summary: Option<String>| GitChangesMenuAction::Run {
+            summary,
+            args: vec!["reset".into(), format!("--{strength}"), hash.clone()],
+            then: Vec::new(),
+        };
+        self.open_git_changes_menu(
+            format!("reset to {short}"),
+            vec![
+                (
+                    'm',
+                    format!("mixed reset · reset --mixed {short}"),
+                    reset("mixed", None),
+                ),
+                (
+                    's',
+                    format!("soft reset · reset --soft {short}"),
+                    reset("soft", None),
+                ),
+                (
+                    'h',
+                    format!("hard reset · reset --hard {short}"),
+                    reset(
+                        "hard",
+                        Some(format!(
+                            "hard reset to {short}? working tree changes are thrown away"
+                        )),
+                    ),
+                ),
+            ],
+        );
+    }
+
+    /// `r`/`R` on a commit: rewrite its message. `r` edits the subject in the
+    /// dialog, `R` hands the whole message to `$EDITOR`.
+    fn reword_selected_commit(&mut self, editor: bool) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick a commit to reword".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let message = git_capture(&cwd, &["log", "-1", "--format=%B", &row.hash])
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
+        if !editor {
+            let mut input = CmdLine::new('>');
+            input.insert_str(message.lines().next().unwrap_or_default());
+            self.git_changes.reword_target = Some(row.hash.clone());
+            self.git_changes.input = Some(GitChangesInput {
+                kind: GitChangesInputKind::Reword,
+                input,
+            });
+            self.status = format!("new subject for {} · Enter rewrites it", row.short);
+            return;
+        }
+        let path = std::env::temp_dir().join(format!(
+            "eix-reword-{}-{}.txt",
+            std::process::id(),
+            row.short
+        ));
+        if let Err(err) = std::fs::write(&path, format!("{message}\n")) {
+            self.status = format!("could not write the message file: {err}");
+            return;
+        }
+        let outcome = super::run_editor(&path);
+        self.force_clear = true;
+        let edited = std::fs::read_to_string(&path).unwrap_or_default();
+        let _ = std::fs::remove_file(&path);
+        if let Err(err) = outcome {
+            self.status = format!("editor: {err:#}");
+            return;
+        }
+        let edited = edited
+            .lines()
+            .map(str::trim_end)
+            .filter(|line| !line.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n")
+            .trim()
+            .to_string();
+        if edited.is_empty() {
+            self.status = "empty message: reword cancelled".into();
+            return;
+        }
+        if edited == message.trim() {
+            self.status = "message unchanged: nothing to reword".into();
+            return;
+        }
+        self.apply_reword(&row.hash, edited);
+    }
+
+    /// Rewrite `hash` with `message`: the top commit is amended in place, a
+    /// deeper one is rebuilt and the commits above are replayed onto it.
+    fn apply_reword(&mut self, hash: &str, message: String) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let head = git_capture(&cwd, &["rev-parse", "HEAD"]).unwrap_or_default();
+        if head.trim() == hash {
+            self.run_git_changes_op(
+                cwd,
+                vec!["commit".into(), "--amend".into(), "-m".into(), message],
+            );
+            return;
+        }
+        let Some(new) = rewrite_commit_message(&cwd, hash, &message) else {
+            self.status = "could not rewrite the commit message".into();
+            return;
+        };
+        self.ask_confirm(
+            "reword the commit? commits after it are rewritten".into(),
+            vec!["rebase".into(), "--onto".into(), new, hash.to_string()],
+        );
+    }
+
+    /// `i` on a commit: hand the terminal to the editor over the rebase todo.
+    fn start_interactive_rebase(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick a commit to rebase from".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "nvim".to_string());
+        let mut command = std::process::Command::new("git");
+        command.current_dir(&cwd).args(["rebase", "--interactive"]);
+        match git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)]) {
+            Some(base) => command.arg(base.trim()),
+            None => command.arg("--root"),
+        };
+        command.env("GIT_SEQUENCE_EDITOR", &editor);
+        command.env("GIT_EDITOR", &editor);
+        let outcome = super::run_with_terminal(&mut command);
+        self.force_clear = true;
+        self.git_changes_scanned_at = None;
+        self.status = match outcome {
+            Ok(()) => format!("rebased from {}", row.short),
+            Err(err) => format!("rebase: {err:#}"),
+        };
+    }
+
+    /// `e` on a commit: stop at it so it can be amended. The todo is rewritten
+    /// in place instead of opened, so the rebase halts exactly on that commit.
+    fn edit_selected_commit(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick a commit to edit".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let mut command = std::process::Command::new("git");
+        command.current_dir(&cwd).args(["rebase", "--interactive"]);
+        match git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)]) {
+            Some(base) => command.arg(base.trim()),
+            None => command.arg("--root"),
+        };
+        command
+            .env(
+                "GIT_SEQUENCE_EDITOR",
+                format!("sed -i -e 's/^pick {} /edit {} /'", row.short, row.short),
+            )
+            .env("GIT_EDITOR", "true")
+            .stdin(std::process::Stdio::null());
+        let outcome = command.output();
+        self.force_clear = true;
+        self.git_changes_scanned_at = None;
+        self.status = match outcome {
+            Ok(output) if output.status.success() => {
+                format!("stopped at {}: amend it, then rebase --continue", row.short)
+            }
+            Ok(output) => format!("rebase: {}", String::from_utf8_lossy(&output.stderr).trim()),
+            Err(err) => format!("rebase: {err}"),
+        };
     }
 
     // The window resolves its own keys: dropping `tx` here records that no
@@ -3215,6 +4492,11 @@ impl App {
         // The commit/branch/stash editor is modal too.
         if self.git_changes.input.is_some() {
             self.handle_git_changes_input(key);
+            return;
+        }
+        // An open menu owns the keys: its `i`, `r` or `Esc` never reach the row
+        // behind the popup.
+        if self.handle_git_changes_menu_key(key) {
             return;
         }
         // The filter is modal: every key edits it until Enter or Esc.
@@ -3260,6 +4542,11 @@ impl App {
         match key.code {
             // `i` is the vim-style way back into the draft; Esc and `q` keep
             // working so a stray keystroke never traps the cursor in the panel.
+            // `i` is lazygit's interactive rebase on a commit and the way back
+            // into the draft everywhere else; `q` and `Esc` still close.
+            KeyCode::Char('i') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.start_interactive_rebase()
+            }
             KeyCode::Char('i') | KeyCode::Char('q') if !ctrl => self.close_git_window(),
             KeyCode::Esc => {
                 // Esc drops an open range before it drops the window, the way
@@ -3281,8 +4568,12 @@ impl App {
             // global quit key here, so the pair sits on the neighbouring keys.
             KeyCode::Char('e') if ctrl => self.half_page_panel(1),
             KeyCode::Char('y') if ctrl => self.half_page_panel(-1),
-            KeyCode::Char('g') if !ctrl => self.jump_panel(false),
-            KeyCode::Char('G') => self.jump_panel(true),
+            // lazygit's paging and first/last keys. `g`/`G` belong to lazygit's
+            // commit actions, so the jumps only live on `<`/`>` and Home/End.
+            KeyCode::Char(',') if !ctrl => self.page_panel(-1),
+            KeyCode::Char('.') if !ctrl => self.page_panel(1),
+            KeyCode::Char('<') | KeyCode::Home if !ctrl => self.jump_panel(false),
+            KeyCode::Char('>') | KeyCode::End => self.jump_panel(true),
             KeyCode::Char(']') if !ctrl => {
                 let panel = self.git_changes.panel.next(1);
                 self.select_panel(panel);
@@ -3324,58 +4615,99 @@ impl App {
                     self.toggle_git_changes_fold();
                 }
             }
-            // `z` stays as an alias for folding, for muscle memory from the
-            // group-only panel this replaced.
-            KeyCode::Char('z') if !ctrl && self.git_changes.panel == Panel::Files => {
-                self.toggle_git_changes_fold()
-            }
             KeyCode::Char('o') if !ctrl => self.open_git_changes_diff(),
-            // lazygit's stage key, now that `Space` is not a chord prefix here.
-            KeyCode::Char(' ') if !ctrl && self.git_changes.panel == Panel::Files => {
-                self.stage_selected()
-            }
+            // lazygit's `Select` key, now that `Space` is not a chord prefix
+            // here: stage a change, check out a branch/commit/tag, or apply a
+            // stash, depending on the focused panel.
+            KeyCode::Char(' ') if !ctrl => match self.git_changes.panel {
+                Panel::Files => self.stage_selected(),
+                Panel::Branches => self.checkout_selected_branch(),
+                Panel::RemoteBranches => self.checkout_selected_remote_branch(),
+                Panel::Commits => self.checkout_selected_commit(),
+                Panel::Tags => self.checkout_selected_tag(),
+                Panel::Stash => self.apply_selected_stash(),
+                _ => {}
+            },
+            // lazygit's working-tree keys: `s` stashes everything, `a` toggles
+            // every change into the index, `A` amends the last commit and `C`
+            // opens the commit editor. Staging is `Space`, as in lazygit.
             KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Files => {
-                self.stage_selected()
+                self.start_stash_input()
             }
-            // `a`/`A` stage everything, the two lazygit spellings both work.
-            KeyCode::Char('a') | KeyCode::Char('A')
-                if !ctrl && self.git_changes.panel == Panel::Files =>
-            {
-                self.stage_all()
+            KeyCode::Char('a') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.toggle_stage_all()
+            }
+            KeyCode::Char('A') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.start_commit_input(true)
             }
             KeyCode::Char('u') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.unstage_selected()
             }
+            // lazygit's discard menu: `x` discards the selection, asking first.
+            KeyCode::Char('x') if !ctrl && self.git_changes.panel == Panel::Files => self
+                .open_git_changes_menu(
+                    "discard changes".into(),
+                    vec![
+                        (
+                            'x',
+                            "discard every selected change".into(),
+                            GitChangesMenuAction::DiscardSelection {
+                                unstaged_only: false,
+                            },
+                        ),
+                        (
+                            'u',
+                            "discard only the unstaged half".into(),
+                            GitChangesMenuAction::DiscardSelection {
+                                unstaged_only: true,
+                            },
+                        ),
+                    ],
+                ),
             KeyCode::Char('d') if !ctrl => match self.git_changes.panel {
                 Panel::Files => self.discard_selected(),
                 Panel::Branches => self.delete_selected_branch(),
                 Panel::Worktrees => self.delete_selected_worktree(),
                 Panel::Stash => self.drop_selected_stash(),
                 Panel::Tags => self.delete_selected_tag(),
+                Panel::Commits => self.drop_selected_commit(),
                 _ => {}
             },
             KeyCode::Char('c') if !ctrl => match self.git_changes.panel {
                 Panel::Files => self.start_commit_input(false),
-                // Same as lazygit: `c` yanks the commit, `v` replays it.
-                Panel::Commits | Panel::Reflog => self.copy_selected_commit(),
-                // And `c` on a ref copies its name, ready to paste into a
-                // command or a chat.
-                Panel::Branches | Panel::RemoteBranches | Panel::Tags => self.copy_selected_name(),
-                Panel::Stash => self.start_commit_input(false),
+                // lazygit checks a branch out by name with `c`; the commit
+                // list uses `c` for the fixup-message menu.
+                Panel::Branches => self.start_dialog(GitChangesInputKind::CheckoutByName),
+                Panel::Commits => self.fixup_message_choice(),
+                // lazygit copies a ref name with `c`; the commit copy sits on
+                // `C` there, and `c` on a commit is only a mid-rebase key.
+                Panel::RemoteBranches | Panel::Tags => self.copy_selected_name(),
                 _ => {}
             },
-            // `v` is lazygit's range select in the working tree, and its
-            // "paste the yanked commit" everywhere the yank can be seen.
-            KeyCode::Char('v') if !ctrl => match self.git_changes.panel {
-                Panel::Files => self.toggle_range_select(),
+            // lazygit's pair: `C` copies the commit, `V` pastes it.
+            KeyCode::Char('C')
+                if !ctrl
+                    && matches!(
+                        self.git_changes.panel,
+                        Panel::Files | Panel::Commits | Panel::Reflog
+                    ) =>
+            {
+                if self.git_changes.panel == Panel::Files {
+                    // `C` is commit-with-editor in the working tree; the dialog
+                    // stands in for the editor here.
+                    self.start_commit_input(false);
+                } else {
+                    self.copy_selected_commit();
+                }
+            }
+            KeyCode::Char('V') if !ctrl => match self.git_changes.panel {
                 Panel::Commits | Panel::Reflog => self.paste_cherry_pick(),
-                _ => {}
+                // Nowhere else is there a pick to paste: abort a conflicted one.
+                _ => self.git_changes_remote_op(&["cherry-pick", "--abort"]),
             },
-            // A cherry-pick that stopped on a conflict can only be resolved in
-            // an editor, so offer the way out.
-            KeyCode::Char('V') => self.git_changes_remote_op(&["cherry-pick", "--abort"]),
-            KeyCode::Char('C') if self.git_changes.panel == Panel::Files => {
-                self.start_commit_input(true)
+            // `v` stays lazygit's range select in the working tree.
+            KeyCode::Char('v') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.toggle_range_select()
             }
             KeyCode::Char('n') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.start_branch_input()
@@ -3385,41 +4717,122 @@ impl App {
                 self.start_worktree_input()
             }
             // `m` merges the branch under the cursor into the checked-out one.
-            KeyCode::Char('m') if !ctrl && self.git_changes.panel == Panel::Branches => {
+            KeyCode::Char('M') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.merge_selected_branch()
             }
             KeyCode::Char('R') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.start_rename_branch()
             }
+            // `T` tags the branch or commit under the cursor, the way lazygit
+            // hangs a tag off the row instead of asking for a target first.
+            KeyCode::Char('T')
+                if !ctrl
+                    && matches!(
+                        self.git_changes.panel,
+                        Panel::Branches | Panel::Commits | Panel::Reflog
+                    ) =>
+            {
+                self.start_tag_input()
+            }
+            // `t` on a commit undoes it with a new commit instead of rewriting
+            // history, so nothing already pushed has to be forced.
+            KeyCode::Char('t') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.revert_selected_commit()
+            }
+            // lazygit's commit-history writes: `s`/`f` fold a commit into the
+            // one below it, `d` drops it, `p` cherry-picks it, `A` amends.
+            // `r`/`R` rewrite its message, `g` resets to it, `e` stops on it.
+            KeyCode::Char('r') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.reword_selected_commit(false)
+            }
+            KeyCode::Char('R') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.reword_selected_commit(true)
+            }
+            KeyCode::Char('g') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.reset_commit_menu()
+            }
+            KeyCode::Char('e') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.edit_selected_commit()
+            }
+            KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.squash_selected_commit(false)
+            }
+            KeyCode::Char('f') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.squash_selected_commit(true)
+            }
+            KeyCode::Char('p') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.pick_selected_commit()
+            }
+            KeyCode::Char('A') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.amend_selected_commit()
+            }
+            // `-`/`=` collapse and expand the working tree, lazygit's pair for
+            // long change lists; on a branch `-` goes back to the previous one.
+            KeyCode::Char('-') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.collapse_all_folds()
+            }
+            KeyCode::Char('=') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.expand_all_folds()
+            }
+            KeyCode::Char('-') if !ctrl && self.git_changes.panel == Panel::Branches => {
+                self.checkout_previous_branch()
+            }
             KeyCode::Char('D') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.discard_all()
             }
-            KeyCode::Char('S') => self.start_stash_input(),
-            // Hand the path to the prompt, the same value the file picker
-            // produces, so it can be asked about in place.
-            KeyCode::Char('p') if !ctrl && self.git_changes.panel == Panel::Files => {
-                if let Some((path, _)) = self.selected_path() {
-                    self.insert_prompt(&format!("@{path}"));
-                }
+            // lazygit's stash options sit on `S` in the working tree.
+            KeyCode::Char('S') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.start_stash_input()
             }
-            KeyCode::Char('r') if !ctrl => {
+            // `p` pulls outside the commit list; there it picks a commit.
+            KeyCode::Char('p') if !ctrl && self.git_changes.panel != Panel::Commits => {
+                self.git_changes_remote_op(&["pull", "--ff-only"])
+            }
+            // `y` copies the path (lazygit's copy-file-info) and `f` fetches,
+            // the two working-tree keys the window was still missing.
+            KeyCode::Char('y') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.copy_selected_path()
+            }
+            // `e` hands the file to `$EDITOR`, lazygit's edit key.
+            KeyCode::Char('e') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.edit_selected_path()
+            }
+            KeyCode::Char('f') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.git_changes_remote_op(&["fetch", "--all", "--prune"])
+            }
+            // lazygit refreshes on `R`, except in the panels where it has an
+            // action of its own (rename a branch, reword a commit).
+            KeyCode::Char('R') if !ctrl && self.git_changes.panel != Panel::Branches => {
                 self.git_changes_scanned_at = None;
                 self.status = "refreshing…".into();
             }
-            KeyCode::Char('F') => self.git_changes_remote_op(&["fetch", "--all", "--prune"]),
-            KeyCode::Char('L') => self.git_changes_remote_op(&["pull", "--ff-only"]),
-            KeyCode::Char('P') => self.push_current_branch(),
-            KeyCode::Char('a') if !ctrl && self.git_changes.panel == Panel::Stash => {
-                if let Some(row) = self
-                    .git_changes
-                    .stash_rows
-                    .get(self.git_changes.flat[Panel::Stash.index()].selected)
-                {
-                    let reference = row.reference.clone();
-                    self.git_changes_remote_op(&["stash", "apply", &reference]);
-                }
+            KeyCode::Char('r') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.git_changes_scanned_at = None;
+                self.status = "refreshing…".into();
             }
-            KeyCode::Char('x') if !ctrl && self.git_changes.panel == Panel::Stash => {
+            KeyCode::Char('r') if !ctrl && self.git_changes.panel == Panel::Branches => {
+                self.rebase_onto_selected_branch()
+            }
+            // `f` fast-forwards a branch to its upstream, so the fetch moves to
+            // `F` there; everywhere else `F` stays the fetch key.
+            KeyCode::Char('f') if !ctrl && self.git_changes.panel == Panel::Branches => {
+                self.fast_forward_selected_branch()
+            }
+            KeyCode::Char('u') if !ctrl && self.git_changes.panel == Panel::Branches => {
+                self.upstream_menu()
+            }
+            KeyCode::Char('F') if !ctrl && self.git_changes.panel == Panel::Branches => {
+                self.force_checkout_selected_branch()
+            }
+            KeyCode::Char('F') => self.git_changes_remote_op(&["fetch", "--all", "--prune"]),
+            // `P` pushes the tag under the cursor; outside the tag list it
+            // pushes the checked-out branch.
+            KeyCode::Char('P') if !ctrl && self.git_changes.panel == Panel::Tags => {
+                self.push_selected_tag()
+            }
+            KeyCode::Char('P') => self.push_current_branch(),
+            // lazygit pops a stash with `g`.
+            KeyCode::Char('g') if !ctrl && self.git_changes.panel == Panel::Stash => {
                 if let Some(row) = self
                     .git_changes
                     .stash_rows
@@ -4499,6 +5912,72 @@ fn git_capture(cwd: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Rebuild `hash` with a new message, keeping its tree and parent, and return
+/// the new commit. The caller replays the commits above it onto this one.
+fn rewrite_commit_message(cwd: &Path, hash: &str, message: &str) -> Option<String> {
+    let tree = git_capture(cwd, &["rev-parse", &format!("{hash}^{{tree}}")])?;
+    let mut args = vec!["commit-tree".to_string(), tree.trim().to_string()];
+    if let Some(parent) = git_capture(cwd, &["rev-parse", "--verify", &format!("{hash}^")]) {
+        args.push("-p".into());
+        args.push(parent.trim().to_string());
+    }
+    args.push("-F".into());
+    args.push("-".into());
+    let field = |field: &str| {
+        git_capture(cwd, &["log", "-1", &format!("--format=%{field}"), hash])
+            .unwrap_or_default()
+            .trim_end()
+            .to_string()
+    };
+    let author = field("an");
+    let email = field("ae");
+    let date = field("aI");
+    let output = std::process::Command::new("git")
+        .args(&args)
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", &author)
+        .env("GIT_AUTHOR_EMAIL", &email)
+        .env("GIT_AUTHOR_DATE", &date)
+        // A repository without a configured identity would reject the new
+        // commit; reuse the author for the committer, as squashing does.
+        .env("GIT_COMMITTER_NAME", &author)
+        .env("GIT_COMMITTER_EMAIL", &email)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write;
+            child
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("no stdin"))?
+                .write_all(message.as_bytes())?;
+            child.wait_with_output()
+        })
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// The todo of the rebase that is running, when one is. Both the merge and the
+/// apply backend are asked, since `rebase --root` may pick either.
+fn rebase_todo_path(cwd: &Path) -> Option<std::path::PathBuf> {
+    for name in [
+        "rebase-merge/git-rebase-todo",
+        "rebase-apply/git-rebase-todo",
+    ] {
+        let relative = git_capture(cwd, &["rev-parse", "--git-path", name])?;
+        let path = cwd.join(relative.trim());
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Parse `git status --porcelain=v2 -z`. Each record is NUL-terminated; a
 /// rename record is followed by one more record holding its source path.
 fn parse_status_v2(text: &str) -> Vec<FileChange> {
@@ -5194,14 +6673,14 @@ mod tests {
         let mut app = App::new(None);
         let area = Rect::new(0, 0, 120, 30);
 
-        app.set_git_changes_layout(GitChangesPosition::Left, Some(40));
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(40), None);
         app.set_git_changes_enabled(true);
         let (panel, panes) = app.git_changes_body_split(area).expect("left split");
         assert_eq!(panel.x, 0);
         assert_eq!(panel.width, 40);
         assert_eq!(panes.x, 40);
 
-        app.set_git_changes_layout(GitChangesPosition::Right, Some(40));
+        app.set_git_changes_layout(GitChangesPosition::Right, Some(40), None);
         let (panel, panes) = app.git_changes_body_split(area).expect("right split");
         assert_eq!(panes.x, 0);
         assert_eq!(panel.x, 80);
@@ -5211,7 +6690,7 @@ mod tests {
     #[test]
     fn the_panel_hides_when_its_width_would_squeeze_the_panes() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, Some(40));
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(40), None);
         app.set_git_changes_enabled(true);
         assert!(app
             .git_changes_body_split(Rect::new(0, 0, 76, 30))
@@ -5305,7 +6784,7 @@ mod tests {
     #[test]
     fn the_preview_is_only_drawn_while_the_panel_has_focus() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, Some(40));
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(40), None);
         app.set_git_changes_enabled(true);
         assert!(
             !app.git_changes_preview_active(),
@@ -5402,37 +6881,79 @@ mod tests {
     #[test]
     fn set_git_changes_layout_clamps_the_width() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, Some(4));
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(4), None);
         assert_eq!(
             app.git_changes.width,
             Some(eix_core::GitChangesConfig::MIN_WIDTH)
         );
-        app.set_git_changes_layout(GitChangesPosition::Left, Some(400));
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(400), None);
         assert_eq!(
             app.git_changes.width,
             Some(eix_core::GitChangesConfig::MAX_WIDTH)
         );
+
+        // The share is clamped to its own bounds, so a stale or hand-edited
+        // value cannot squeeze the preview or starve the window.
+        app.set_git_changes_layout(GitChangesPosition::Left, None, Some(1));
+        assert_eq!(
+            app.git_changes.percent,
+            Some(eix_core::GitChangesConfig::MIN_PERCENT)
+        );
+        app.set_git_changes_layout(GitChangesPosition::Left, None, Some(99));
+        assert_eq!(
+            app.git_changes.percent,
+            Some(eix_core::GitChangesConfig::MAX_PERCENT)
+        );
     }
 
     #[test]
-    fn the_unset_width_takes_35_percent_of_the_frame() {
+    fn the_configured_percent_replaces_the_default_share() {
         let mut app = App::new(None);
-        app.set_git_changes_layout(GitChangesPosition::Left, None);
+        app.set_git_changes_layout(GitChangesPosition::Left, None, Some(40));
         app.set_git_changes_enabled(true);
 
-        // 35% of the body, so the window reads as a sidebar on a wide terminal
+        let (panel, panes) = app
+            .git_changes_body_split(Rect::new(0, 0, 200, 40))
+            .expect("wide split");
+        assert_eq!(panel.width, 80);
+        assert_eq!(panes.width, 120);
+
+        // The share follows the frame, and the full-frame window keeps it.
+        app.git_changes.fullscreen = true;
+        let (panel, panes) = app
+            .git_changes_body_split(Rect::new(0, 0, 120, 40))
+            .expect("full-frame split");
+        assert_eq!(panel.width, 48);
+        assert_eq!(panes.width, 72);
+
+        // A pinned width still wins over the share.
+        app.set_git_changes_layout(GitChangesPosition::Left, Some(30), Some(40));
+        let (panel, _) = app
+            .git_changes_body_split(Rect::new(0, 0, 200, 40))
+            .expect("pinned split");
+        assert_eq!(panel.width, 30);
+    }
+
+    #[test]
+    fn the_unset_width_takes_25_percent_of_the_frame() {
+        let mut app = App::new(None);
+        app.set_git_changes_layout(GitChangesPosition::Left, None, None);
+        app.set_git_changes_enabled(true);
+
+        // 25% of the body, so the window reads as a sidebar on a wide terminal
         // instead of a second pane.
         let (panel, panes) = app
             .git_changes_body_split(Rect::new(0, 0, 200, 40))
             .expect("wide split");
-        assert_eq!(panel.width, 70);
-        assert_eq!(panes.width, 130);
+        assert_eq!(panel.width, 50);
+        assert_eq!(panes.width, 150);
 
-        // The share scales with the frame instead of pinning one column count.
+        // The share scales with the frame instead of pinning one column count,
+        // but never drops below the floor two segments need.
         let (panel, _) = app
             .git_changes_body_split(Rect::new(0, 0, 60, 40))
             .expect("narrow split");
-        assert_eq!(panel.width, 21);
+        assert_eq!(panel.width, eix_core::GitChangesConfig::MIN_WIDTH);
 
         // `Space g` opens the same split over the whole frame, so the edge
         // between the bands and the preview stays where the sidebar put it.
@@ -5440,8 +6961,8 @@ mod tests {
         let (panel, panes) = app
             .git_changes_body_split(Rect::new(0, 0, 120, 40))
             .expect("full-frame split");
-        assert_eq!(panel.width, 42);
-        assert_eq!(panes.width, 78);
+        assert_eq!(panel.width, 30);
+        assert_eq!(panes.width, 90);
     }
 
     /// A scratch git checkout with one commit and one local branch.
@@ -5806,9 +7327,9 @@ mod tests {
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
         let branch_cursor = |app: &App| app.git_changes.cursor(Panel::Branches).selected;
         assert_eq!(branch_cursor(&app), 2, "clamped at the last branch");
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE), &tx);
         assert_eq!(branch_cursor(&app), 2);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE), &tx);
         assert_eq!(branch_cursor(&app), 0);
         assert_eq!(app.git_changes.selected, 1, "files kept their own cursor");
     }
@@ -5827,6 +7348,289 @@ mod tests {
     }
 
     #[test]
+    fn commit_history_keys_rewrite_squash_drop_pick_and_amend() {
+        let dir = scratch_repo();
+        std::fs::write(dir.join("b.txt"), "two\n").unwrap();
+        let git = |args: &[&str]| {
+            assert!(
+                std::process::Command::new("git")
+                    .args(args)
+                    .current_dir(&dir)
+                    .env("GIT_AUTHOR_NAME", "t")
+                    .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                    .env("GIT_COMMITTER_NAME", "t")
+                    .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                    .output()
+                    .unwrap()
+                    .status
+                    .success(),
+                "git {args:?} failed"
+            );
+        };
+        git(&["add", "b.txt"]);
+        git(&["commit", "-q", "-m", "second commit"]);
+        let top = git_capture(&dir, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let below = git_capture(&dir, &["rev-parse", "HEAD~1"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut app = app_with(Vec::new());
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.commit_rows = vec![
+            CommitRow {
+                hash: top.clone(),
+                short: top[..7].to_string(),
+                ..CommitRow::default()
+            },
+            CommitRow {
+                hash: below.clone(),
+                short: below[..7].to_string(),
+                ..CommitRow::default()
+            },
+        ];
+        app.focus_git_changes();
+        app.select_panel(Panel::Commits);
+        let tx = tx();
+
+        // `s` builds the folded commit and asks before replaying the rest.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        let confirm = app
+            .git_changes
+            .confirm
+            .as_ref()
+            .unwrap_or_else(|| panic!("a squash prompt: {}", app.status));
+        assert_eq!(
+            confirm.args[0..2],
+            ["rebase", "--onto"],
+            "{:?}",
+            confirm.args
+        );
+        assert_eq!(
+            confirm.args[3], top,
+            "everything above the folded commit is replayed"
+        );
+        assert!(confirm.summary.contains("squash"), "{}", confirm.summary);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "n cancels the squash");
+
+        // `f` folds the same way but keeps only the message below it.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a fixup prompt");
+        assert!(confirm.summary.contains("fixup"), "{}", confirm.summary);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+
+        // `d` replays the commits after it onto its parent.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a drop prompt");
+        assert_eq!(
+            confirm.args,
+            vec!["rebase", "--onto", &format!("{top}~"), &top],
+            "the dropped commit is excluded by replaying onto its parent"
+        );
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "n cancels the drop");
+
+        // `A` needs staged changes, and says so instead of amending nothing.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('A'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.confirm.is_none());
+        assert!(app.status.contains("nothing staged"), "{}", app.status);
+
+        // `p` cherry-picks without a prompt: it only adds a commit.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "the cherry-pick started");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minus_and_equals_fold_and_unfold_the_whole_tree() {
+        let mut app = app_with(vec![
+            change("src/deep/a.rs", Stage::Unstaged, 'M'),
+            change("notes.md", Stage::Untracked, '?'),
+        ]);
+        let expanded = app.git_changes.entries.len();
+        app.focus_git_changes();
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.collapsed.iter().all(|folded| *folded));
+        assert_eq!(
+            app.git_changes.entries.len(),
+            2,
+            "only the two stage headers stay"
+        );
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE), &tx);
+        assert_eq!(app.git_changes.entries.len(), expanded);
+        assert!(app.git_changes.folded.is_empty());
+        assert!(app.git_changes.collapsed.iter().all(|folded| !*folded));
+    }
+
+    #[test]
+    fn capital_t_tags_the_row_under_the_cursor() {
+        let mut app = app_with(Vec::new());
+        app.git_changes.branch_rows = vec![BranchRow {
+            name: "feature".into(),
+            ..BranchRow::default()
+        }];
+        app.focus_git_changes();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE), &tx);
+        let input = app.git_changes.input.as_ref().expect("a tag dialog");
+        assert_eq!(input.kind, GitChangesInputKind::NewTag);
+        assert_eq!(app.git_changes.tag_target.as_deref(), Some("feature"));
+
+        // An empty name must not spend a tag or reach git.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.input.is_none());
+        assert!(app.git_changes.op.is_none(), "nothing ran");
+        assert!(app.status.contains("empty tag name"), "{}", app.status);
+    }
+
+    #[test]
+    fn a_typed_tag_name_runs_git_tag_on_the_selected_commit() {
+        let dir = scratch_repo();
+        let head = git_capture(&dir, &["rev-parse", "HEAD"]).expect("HEAD");
+        let head = head.trim().to_string();
+        let mut app = app_with(Vec::new());
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.commit_rows = vec![CommitRow {
+            hash: head.clone(),
+            short: head[..7].to_string(),
+            ..CommitRow::default()
+        }];
+        app.focus_git_changes();
+        app.select_panel(Panel::Commits);
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE), &tx);
+        assert_eq!(app.git_changes.tag_target.as_deref(), Some(head.as_str()));
+        for character in "v1".chars() {
+            app.handle_git_changes_key(
+                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                &tx,
+            );
+        }
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "the tag command started");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn t_on_a_commit_asks_before_reverting_it() {
+        let mut app = app_with(Vec::new());
+        app.git_changes.commit_rows = vec![CommitRow {
+            hash: "abcdef1234".into(),
+            short: "abcdef1".into(),
+            subject: "break it".into(),
+            ..CommitRow::default()
+        }];
+        app.focus_git_changes();
+        app.select_panel(Panel::Commits);
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
+        assert_eq!(confirm.args, vec!["revert", "--no-edit", "abcdef1234"]);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "nothing ran");
+    }
+
+    #[test]
+    fn minus_on_a_branch_goes_back_to_the_previous_one() {
+        let dir = scratch_repo();
+        let mut app = app_with(Vec::new());
+        app.git_changes.cwd = Some(dir.clone());
+        app.focus_git_changes();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "git switch - started");
+        assert!(
+            !app.git_changes.collapsed.iter().any(|folded| *folded),
+            "the branch panel does not fold"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lazygits_paging_and_first_last_aliases_move_the_cursor() {
+        let mut app = app_with(Vec::new());
+        app.git_changes.branch_rows = (0..3)
+            .map(|index| BranchRow {
+                name: format!("b{index}"),
+                ..BranchRow::default()
+            })
+            .collect();
+        app.focus_git_changes();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+        let cursor = |app: &App| app.git_changes.cursor(Panel::Branches).selected;
+
+        // The bands have no drawn height in a headless test, so a page is one
+        // step; the keys still have to be wired to paging and not to `j`.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::NONE), &tx);
+        assert_eq!(cursor(&app), 1);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(','), KeyModifiers::NONE), &tx);
+        assert_eq!(cursor(&app), 0);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE), &tx);
+        assert_eq!(cursor(&app), 2);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE), &tx);
+        assert_eq!(cursor(&app), 0);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE), &tx);
+        assert_eq!(cursor(&app), 2);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), &tx);
+        assert_eq!(cursor(&app), 0);
+    }
+
+    #[test]
+    fn capital_m_merges_the_branch_under_the_cursor() {
+        let mut app = app_with(Vec::new());
+        app.git_changes.branch_rows = vec![BranchRow {
+            name: "feature".into(),
+            ..BranchRow::default()
+        }];
+        app.focus_git_changes();
+        app.select_panel(Panel::Branches);
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
+        assert_eq!(confirm.args, vec!["merge", "feature"]);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "nothing ran");
+    }
+
+    #[test]
+    fn y_copies_the_path_and_f_fetches_from_the_working_tree() {
+        let dir = scratch_repo();
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.git_changes.cwd = Some(dir.clone());
+        app.focus_git_changes();
+        // Row 0 is the stage header, row 1 the file.
+        app.move_git_changes(1);
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("copied a.txt"), "{}", app.status);
+        assert!(app.git_changes.op.is_none(), "copying runs no git command");
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "git fetch started");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn commit_input_refuses_an_empty_index() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.focus_git_changes();
@@ -5837,12 +7641,28 @@ mod tests {
     }
 
     #[test]
+    fn e_refuses_a_path_that_is_not_on_disk() {
+        let dir = scratch_repo();
+        let mut app = app_with(vec![change("missing.txt", Stage::Unstaged, 'M')]);
+        app.git_changes.cwd = Some(dir.clone());
+        app.focus_git_changes();
+        // Row 0 is the stage header, row 1 the file.
+        app.move_git_changes(1);
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("does not exist yet"), "{}", app.status);
+        assert!(!app.force_clear, "no editor was launched");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn v_without_a_copied_commit_only_explains_itself() {
         let mut app = app_with(Vec::new());
         app.focus_git_changes();
         app.select_panel(Panel::Commits);
         let tx = tx();
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.op.is_none(), "nothing ran");
         assert!(app.status.contains("nothing copied"));
     }
@@ -5887,7 +7707,7 @@ mod tests {
         app.focus_git_changes();
         app.select_panel(Panel::Commits);
         let tx = tx();
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('C'), KeyModifiers::NONE), &tx);
         assert_eq!(
             app.git_changes
                 .cherry_pick
@@ -5909,7 +7729,7 @@ mod tests {
             "the copied commit is marked in the list"
         );
 
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('V'), KeyModifiers::NONE), &tx);
         assert!(app.status.contains("cherry-pick"));
         // The write runs off-thread; wait for it the way `tick` would.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
@@ -6044,7 +7864,7 @@ mod tests {
         app.focus_git_changes();
         app.select_panel(Panel::Branches);
         let tx = tx();
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), &tx);
         assert!(
             app.git_changes.confirm.is_none(),
             "the current branch is no target"
@@ -6052,7 +7872,7 @@ mod tests {
         assert!(app.status.contains("pick another"));
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), &tx);
         let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
         assert_eq!(confirm.args, vec!["merge", "feature"]);
     }
@@ -6091,13 +7911,15 @@ mod tests {
         let tx = tx();
 
         // `Space` is not a leader in here, so it cannot close the window from
-        // the branch band either; `Esc` is the only way out.
+        // the branch band either; it is lazygit's select key instead, which
+        // only reports that the checked-out branch is already current.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         assert!(!app.pending_leader, "no chord starts inside the window");
         assert!(
             app.git_changes.op.is_none(),
-            "Space runs nothing in the branch band"
+            "Space on the current branch runs nothing"
         );
+        assert!(app.status.contains("already on main"));
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.enabled, "Space g did not close the window");
 
@@ -6124,6 +7946,103 @@ mod tests {
             "feature is checked out"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn space_selects_a_commit_a_tag_a_stash_and_a_remote_branch() {
+        let dir = scratch_repo();
+        let head = git_capture(&dir, &["rev-parse", "HEAD"])
+            .expect("HEAD")
+            .trim()
+            .to_string();
+        let mut app = App::new(None);
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.commit_rows = vec![CommitRow {
+            hash: head,
+            short: "abc1234".into(),
+            ..CommitRow::default()
+        }];
+        app.git_changes.tag_rows = vec![LineRow {
+            key: "v1".into(),
+            text: "v1".into(),
+            ..LineRow::default()
+        }];
+        app.git_changes.stash_rows = vec![StashRow {
+            reference: "stash@{0}".into(),
+            ..StashRow::default()
+        }];
+        app.git_changes.remote_branch_rows = vec![LineRow {
+            key: "origin/feature".into(),
+            text: "origin/feature".into(),
+            ..LineRow::default()
+        }];
+        app.git_changes.enabled = true;
+        app.focus_git_changes();
+        let tx = tx();
+        let select = |app: &mut App| {
+            app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+            let started = app.git_changes.op.is_some();
+            // Detach the running write so the next panel gets a clean slate.
+            app.git_changes.op = None;
+            started
+        };
+
+        for panel in [
+            Panel::Commits,
+            Panel::Tags,
+            Panel::Stash,
+            Panel::RemoteBranches,
+        ] {
+            app.select_panel(panel);
+            assert!(select(&mut app), "Space runs select in {panel:?}");
+        }
+
+        // Select applies a stash; it does not pop it.
+        app.select_panel(Panel::Stash);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("stash apply"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_asks_first_and_offers_force_with_lease_when_rejected() {
+        let mut app = app_with(Vec::new());
+        app.git_changes.cwd = Some(std::env::temp_dir());
+        app.git_changes.branch.head = Some("main".into());
+        app.git_changes.branch.upstream = Some("origin/main".into());
+        app.focus_git_changes();
+        let tx = tx();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
+        assert_eq!(confirm.args, vec!["push"], "the plain push waits for y");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "n cancels the push");
+
+        // A branch without an upstream is pushed with `-u` instead.
+        app.git_changes.branch.upstream = None;
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('P'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
+        assert_eq!(confirm.args, vec!["push", "-u", "origin", "main"]);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+
+        // The word git uses for "the remote moved on" brings the lease form up
+        // instead of only reporting the rejection.
+        let (op_tx, rx) = std::sync::mpsc::channel();
+        op_tx
+            .send(OpResult {
+                ok: false,
+                summary: "git push failed".into(),
+                detail: "! [rejected] main -> main (non-fast-forward)".into(),
+            })
+            .unwrap();
+        app.git_changes.force_push_retry = Some(vec!["push".into(), "--force-with-lease".into()]);
+        app.git_changes.op = Some(GitChangesOp { rx });
+        app.refresh_git_changes();
+
+        let confirm = app.git_changes.confirm.as_ref().expect("the retry prompt");
+        assert_eq!(confirm.args, vec!["push", "--force-with-lease"]);
+        assert!(app.status.contains("force push"), "{}", app.status);
     }
 
     #[test]
@@ -6442,7 +8361,7 @@ mod tests {
         app.focus_git_changes();
         let tx = tx();
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE), &tx);
         let mut paths: Vec<String> = app
             .target_paths()
             .into_iter()
@@ -6466,8 +8385,9 @@ mod tests {
         app.focus_git_changes();
         let tx = tx();
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE), &tx);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('>'), KeyModifiers::NONE), &tx);
+        // `s` is lazygit's stash-all now; `Space` is the stage key.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.op.is_some(), "one write was started");
         assert_eq!(app.status, "git add -- a.txt b.txt…");
         assert!(

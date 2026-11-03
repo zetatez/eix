@@ -119,6 +119,7 @@ impl App {
         // Typing a branch or worktree name happens in a dialog over the panel,
         // so the three bands never reflow while the answer is typed.
         self.draw_git_changes_input_popup(frame, area);
+        self.draw_git_changes_menu(frame, area);
 
         let now = Instant::now();
         self.expire_toasts(now);
@@ -493,6 +494,31 @@ impl App {
                 view.scroll = view.scroll.min(max_scroll);
                 if view.scroll > HISTORY_REARM_LINES {
                     view.history_armed = true;
+                }
+            }
+        }
+        if let Some(seq) = self.views[index].history_jump {
+            if focused {
+                if self.views[index]
+                    .user_lines
+                    .iter()
+                    .any(|(input_seq, _)| *input_seq == seq)
+                {
+                    self.jump_to_user_seq(seq);
+                } else if !self.views[index].history_loading {
+                    let view = &mut self.views[index];
+                    if view.history_has_more
+                        && view.events.first().is_some_and(|event| event.seq > seq)
+                    {
+                        view.history_loading = true;
+                        self.pending_history = view
+                            .events
+                            .first()
+                            .map(|event| (session_id.clone(), event.seq));
+                    } else {
+                        view.history_jump = None;
+                        self.status = format!("e{seq} is no longer available");
+                    }
                 }
             }
         }
