@@ -136,29 +136,6 @@ the draft names the attachment and previews it on terminals with a graphics prot
 `/image clear` for all of them. The files stay in the spill directory, so a queued turn that already
 references one still resolves.
 
-### Statusline
-
-The bar above the prompt shows the Vim mode, the agent mode, the session status, and the model, then
-the workspace on the right. While a turn runs it also follows the work itself, using the plan the
-model declared with `update_plan`:
-
-```
- ✓ read grammar.rs › ▶ explain the bug › ○ reply in chat
-```
-
-There is no built-in set of turn phases, because a docs edit, an investigation, and a refactor share
-no common steps. The segment mirrors the newest `update_plan` call of the current turn: each step is
-shown in the model's words, in the model's order, with `✓` for completed, `▶` for the one step marked
-`in_progress`, and `○` for pending. Completed steps are green, the running one is accented, and
-pending ones stay muted. The model resends the whole list on every call, so step updates appear as
-they happen; an empty list clears the segment.
-
-Single-step work is meant to skip planning, so a turn without a plan names the tool call that is
-still running instead (`▶ cargo test -p eix-tui`). A plan wider than the bar keeps only the running
-step plus its progress (`▶ explain the bug · 1/3`). The status comes from the focused pane's event
-log, so it stays right after attach, paging, and pane switches. Plain conversation and a new prompt
-leave the segment empty or reset it, and narrow terminals drop it before the workspace.
-
 ### Slash commands
 
 | Command | Action |
