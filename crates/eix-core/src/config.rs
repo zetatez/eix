@@ -2121,7 +2121,9 @@ pub struct ImagesConfig {
     /// unreferenced blobs are removed first. 0 means no cap.
     pub max_store_bytes: u64,
     /// Share of the pane width an image thumbnail may take, in `(0, 1]`.
-    /// Thumbnails keep their aspect ratio; this only caps their width.
+    /// Thumbnails keep their aspect ratio; this only caps their width. Text
+    /// stays readable around a thumbnail, so the default leaves the majority
+    /// of the pane to the conversation.
     pub thumbnail_width_ratio: f32,
 }
 
@@ -2132,7 +2134,7 @@ impl Default for ImagesConfig {
             max_image_bytes: 8 * 1024 * 1024,
             retention_days: 30,
             max_store_bytes: 2 * 1024 * 1024 * 1024,
-            thumbnail_width_ratio: 0.6,
+            thumbnail_width_ratio: 0.45,
         }
     }
 }
@@ -6750,7 +6752,7 @@ extensions = ["zig"]
     fn images_config_validates_the_thumbnail_width_ratio() {
         let mut config = Config::default();
         config.validate().expect("defaults are valid");
-        assert_eq!(config.images.thumbnail_width_ratio, 0.6);
+        assert_eq!(config.images.thumbnail_width_ratio, 0.45);
 
         config.images.thumbnail_width_ratio = 0.0;
         assert!(config.validate().is_err());

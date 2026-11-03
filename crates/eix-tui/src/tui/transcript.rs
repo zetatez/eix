@@ -1990,11 +1990,14 @@ fn tool_block(
 ) {
     let id = FoldId::Event(block.seq);
     // File-writing tools keep their vimdiff-style preview visible after the
-    // call finishes. Other in-flight calls open so their arguments are visible;
-    // finished ones collapse to the summary line. Command cards stay open even
-    // while an approval is pending, and the app briefly reopens them when the
-    // result lands.
+    // call finishes, and a successful `view_image` keeps its thumbnail: the
+    // picture is the whole point of that call, so folding it away would hide
+    // the result behind a summary line. Other in-flight calls open so their
+    // arguments are visible; finished ones collapse to the summary line.
+    // Command cards stay open even while an approval is pending, and the app
+    // briefly reopens them when the result lands.
     let default_open = is_file_change_tool(&block.tool)
+        || is_image_preview(block)
         || (block.result.is_none() && (block.approval.is_none() || is_command_tool(&block.tool)));
     let open = folds.get(&id).copied().unwrap_or(default_open);
     let fold = Fold { id, open };
@@ -2683,6 +2686,19 @@ pub(super) fn is_file_change_tool(tool: &str) -> bool {
     matches!(tool, "apply_patch")
 }
 
+/// A `view_image` call that produced a thumbnail. The card's body is the
+/// picture itself, so it opens by default: a folded card would show a summary
+/// line where the caller expected to see the image.
+fn is_image_preview(block: &ToolBlock) -> bool {
+    block.tool == "view_image"
+        && block.result.as_ref().is_some_and(|result| result.ok)
+        && block
+            .arguments
+            .get("path")
+            .and_then(Value::as_str)
+            .is_some()
+}
+
 /// The expanded argument detail, tailored to the tool. The header already
 /// carries the command/path, so the body never repeats it.
 fn detail_text(block: &ToolBlock) -> String {
@@ -3287,6 +3303,48 @@ mod tests {
         );
         assert!(header.contains("◐ running"), "{header}");
         assert!(!header.contains('▾') && !header.contains('▸'), "{header}");
+    }
+
+    #[test]
+    fn a_finished_image_preview_keeps_its_body_open() {
+        let result = |ok: bool| {
+            Some(ToolResultPayload {
+                call_id: "c1".into(),
+                tool: "view_image".into(),
+                ok,
+                denied: false,
+                output: "1200x800 png".into(),
+                duration_ms: Some(3),
+                spill: None,
+            })
+        };
+        let render = |ok: bool| {
+            let mut out = Transcript::new();
+            let block = ToolBlock {
+                seq: 1,
+                call_id: "c1".into(),
+                tool: "view_image".into(),
+                arguments: serde_json::json!({ "path": "assets/figure.png" }),
+                result: result(ok),
+                approval: None,
+                approval_resolved: None,
+                patch: None,
+            };
+            tool_block(
+                &mut out,
+                &block,
+                80,
+                Theme::default(),
+                &HashMap::new(),
+                None,
+            );
+            all_text(&out)
+        };
+
+        // The picture is the result, so the card opens without a fold entry.
+        assert!(render(true).contains("1200x800 png"));
+        // A failed call has no picture to keep and collapses like other tools.
+        assert!(!render(false).contains("1200x800 png"));
     }
 
     #[test]

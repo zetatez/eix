@@ -865,7 +865,7 @@ const THUMBNAIL_COLS: u16 = 40;
 /// `[images].thumbnail_width_ratio` is unusable. Text read around an image is
 /// easier to follow when the image is inset, and a screenshot blown up to every
 /// available column reads as a wall of pixels.
-const THUMBNAIL_WIDTH_RATIO_FALLBACK: f64 = 0.6;
+const THUMBNAIL_WIDTH_RATIO_FALLBACK: f64 = 0.45;
 /// Raster thumbnails are capped by rows as well as columns. Screenshots are
 /// typically much wider than tall, so a small row cap silently wins over the
 /// width fit and shrinks the image to a blurry stamp; keep this generous
@@ -2391,18 +2391,18 @@ mod tests {
 
     /// A wide pane must not blow the image up to its full width, and the cap
     /// never widens a narrow pane. The share comes from
-    /// `[images].thumbnail_width_ratio`; an unusable value falls back to 60%.
+    /// `[images].thumbnail_width_ratio`; an unusable value falls back to 45%.
     #[test]
     fn thumbnails_take_a_share_of_the_pane_width() {
-        assert_eq!(width_budget(200, 0.6), 120);
-        assert_eq!(width_budget(110, 0.6), 66);
+        assert_eq!(width_budget(200, 0.45), 90);
+        assert_eq!(width_budget(110, 0.45), 50);
         assert_eq!(width_budget(110, 1.0), 110);
         assert_eq!(width_budget(110, 0.25), 28);
-        assert_eq!(width_budget(1, 0.6), 1);
-        assert_eq!(width_budget(0, 0.6), 1);
+        assert_eq!(width_budget(1, 0.45), 1);
+        assert_eq!(width_budget(0, 0.45), 1);
         // Out-of-range values keep the default instead of hiding images.
-        assert_eq!(width_budget(200, 0.0), 120);
-        assert_eq!(width_budget(200, 1.5), 120);
+        assert_eq!(width_budget(200, 0.0), 90);
+        assert_eq!(width_budget(200, 1.5), 90);
     }
 
     /// The ratio reaches `Settings` from `[images]`, and a bad layer value is
