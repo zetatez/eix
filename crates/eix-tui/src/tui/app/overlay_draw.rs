@@ -741,13 +741,7 @@ impl App {
         frame.render_widget(block, rect);
         let body = draw_search_field(frame, inner, &query, accent, preview_text, muted, dialog_bg);
         let (list_area, preview_area) = if body.width >= 64 && kind.shows_preview() {
-            // The sub-agent picker is a live console: keep the child list a
-            // narrow rail and let the activity preview take the rest.
-            let list_width = if kind == PickerKind::SubagentActivity {
-                (body.width / 3).clamp(30, 34)
-            } else {
-                body.width * 58 / 100
-            };
+            let list_width = self.picker_list_width(&filtered, body.width);
             let columns = Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
                 .split(body);
             (columns[0], Some(columns[1]))
@@ -868,6 +862,85 @@ impl App {
 
     /// List rows for the open picker. Session kinds render live session state;
     /// other kinds render the provider's label and detail.
+    fn picker_list_width(&self, filtered: &[usize], width: u16) -> u16 {
+        let Some(picker) = &self.picker else {
+            return width / 2;
+        };
+        if picker.kind == PickerKind::SubagentActivity {
+            return (width / 3).clamp(30, 34);
+        }
+        // Measure raw content, not wrapped previews: the chosen width must
+        // not feed back into its own estimate on the next frame.
+        let label_width = picker
+            .items
+            .iter()
+            .map(|item| UnicodeWidthStr::width(item.label.as_str()))
+            .max()
+            .unwrap_or(0)
+            .min(PICKER_LABEL_MAX);
+        let list_content = filtered
+            .iter()
+            .take(256)
+            .map(|&index| {
+                if picker.kind == PickerKind::Sessions {
+                    return self
+                        .sessions
+                        .get(index)
+                        .map(|session| {
+                            48 + UnicodeWidthStr::width(session.cwd.to_string_lossy().as_ref())
+                        })
+                        .unwrap_or(0);
+                }
+                let Some(item) = picker.items.get(index) else {
+                    return 0;
+                };
+                let label = UnicodeWidthStr::width(item.label.as_str());
+                if picker.kind == PickerKind::Timeline {
+                    return label;
+                }
+                match item.detail.as_deref().filter(|detail| !detail.is_empty()) {
+                    Some(detail) => {
+                        let label = match picker.kind {
+                            PickerKind::Commands => COMMAND_NAME_WIDTH,
+                            PickerKind::Models | PickerKind::PlanModels => label_width + 2,
+                            _ => label_width,
+                        };
+                        label
+                            + 2
+                            + UnicodeWidthStr::width(detail.lines().next().unwrap_or_default())
+                    }
+                    None => label,
+                }
+            })
+            .max()
+            .unwrap_or(24)
+            .saturating_add(3)
+            .clamp(24, 160);
+        let preview = self.picker_preview_lines(filtered, 80);
+        let preview_content = preview
+            .iter()
+            .map(|line| UnicodeWidthStr::width(line.as_str()))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(3);
+        // Code, diffs and documents need useful space even while their lazy
+        // preview is loading. Multiline prose also benefits from fewer wraps.
+        let preview_min = if matches!(
+            picker.kind,
+            PickerKind::Files | PickerKind::Grep | PickerKind::Diff | PickerKind::Skills
+        ) || preview.len() >= 8
+        {
+            64
+        } else {
+            26
+        };
+        let preview_content = preview_content.clamp(preview_min, 160);
+        let desired = usize::from(width) * list_content / (list_content + preview_content);
+        let minimum = (width * 30 / 100).max(24);
+        let maximum = (width * 68 / 100).min(width.saturating_sub(26));
+        (desired as u16).clamp(minimum, maximum)
+    }
+
     pub(super) fn picker_rows(
         &self,
         kind: PickerKind,
@@ -1051,6 +1124,7 @@ impl App {
                             )));
                         }
                         let label = match kind {
+                            PickerKind::Timeline => item.label.clone(),
                             PickerKind::Models | PickerKind::PlanModels => {
                                 pad_to(&truncate(&item.label, model_width), model_width)
                             }
@@ -1069,7 +1143,7 @@ impl App {
                         };
                         let mut spans = vec![Span::styled(label, label_style)];
                         if let Some(detail) = &item.detail {
-                            if !detail.is_empty() {
+                            if kind != PickerKind::Timeline && !detail.is_empty() {
                                 spans.push(Span::styled(
                                     format!("{separator}{detail}"),
                                     Style::default().fg(detail_color),

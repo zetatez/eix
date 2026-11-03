@@ -5375,6 +5375,52 @@ fn file_picker_preview_requests_the_selected_file() {
 }
 
 #[test]
+fn picker_layout_gives_long_previews_more_space() {
+    for kind in [
+        PickerKind::Files,
+        PickerKind::Grep,
+        PickerKind::Diff,
+        PickerKind::Skills,
+        PickerKind::Timeline,
+        PickerKind::Plugin,
+    ] {
+        let mut app = app_with_panes(&["s1"]);
+        let mut picker = Picker::new(kind);
+        let text = "preview_0123456789012345678901234567890123456789";
+        picker.set_items(vec![PickerItem::new("src/a.rs").with_preview(text)]);
+        if kind == PickerKind::Files {
+            picker.preview.key = Some("src/a.rs".into());
+            picker.preview.text = Some(format!("   1 │ {text}"));
+        }
+        app.picker = Some(picker);
+        let rendered = render_text(&mut app, 120, 24);
+        assert!(rendered.contains(text), "{kind:?}: {rendered}");
+        assert!(rendered.contains("src/a.rs"), "{kind:?}: {rendered}");
+        let narrow = render_text(&mut app, 60, 24);
+        assert!(narrow.contains("src/a.rs"), "{kind:?}: {narrow}");
+        assert!(!narrow.contains("preview_"), "{kind:?}: {narrow}");
+    }
+}
+
+#[test]
+fn picker_layout_gives_long_lists_more_space_without_losing_preview() {
+    for kind in [PickerKind::Files, PickerKind::Timeline, PickerKind::Plugin] {
+        let mut app = app_with_panes(&["s1"]);
+        let mut picker = Picker::new(kind);
+        let path = "src/very_long_directory_name/nested/module_name.rs";
+        picker.set_items(vec![PickerItem::new(path).with_preview("short preview")]);
+        if kind == PickerKind::Files {
+            picker.preview.key = Some(path.into());
+            picker.preview.text = Some("short preview".into());
+        }
+        app.picker = Some(picker);
+        let rendered = render_text(&mut app, 160, 24);
+        assert!(rendered.contains(path), "{kind:?}: {rendered}");
+        assert!(rendered.contains("short preview"), "{kind:?}: {rendered}");
+    }
+}
+
+#[test]
 fn file_picker_draws_the_lazy_preview_on_the_right() {
     let mut app = app_with_panes(&["s1"]);
     app.picker = Some(Picker {
@@ -6318,6 +6364,13 @@ fn picker_detail_columns_align_for_every_kind() {
         });
 
         let rendered = render_text(&mut app, 60, 20);
+        if kind == PickerKind::Timeline {
+            assert!(rendered.contains("long-label"), "{rendered}");
+            for detail in ["first", "second", "third"] {
+                assert!(!rendered.contains(detail), "{rendered}");
+            }
+            continue;
+        }
         let column = |needle: &str| {
             rendered
                 .lines()
