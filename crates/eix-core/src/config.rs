@@ -77,6 +77,8 @@ pub struct Config {
     /// Display-math image rendering. Values are TUI-side; the daemon ignores
     /// them.
     pub math: MathConfig,
+    /// Mermaid fenced blocks rendered to an image through `mmdc`.
+    pub mermaid: MermaidConfig,
     /// Language servers used for diagnostics after edits.
     pub lsp: LspConfig,
     /// Optional post-write formatters. Entries are tried in order and the
@@ -134,6 +136,7 @@ impl Default for Config {
             plugins: BTreeMap::new(),
             images: ImagesConfig::default(),
             math: MathConfig::default(),
+            mermaid: MermaidConfig::default(),
             lsp: LspConfig::default(),
             formatter: FormattersConfig::default(),
             formatter_defaults: true,
@@ -2203,6 +2206,36 @@ impl Default for MathConfig {
     }
 }
 
+/// `mermaid` fenced blocks rendered to an image through `mmdc` (mermaid-cli).
+///
+/// Rendering is opt-in because `mmdc` pulls in Node and a headless Chromium.
+/// When the executable is missing or a chart fails to render, the block keeps
+/// its syntax-highlighted source, so the transcript stays readable without it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MermaidConfig {
+    /// Turn `mmdc` rendering on. `false` always shows the fenced source.
+    pub images: bool,
+    /// Executable name or path. Resolved through `PATH` when not absolute.
+    pub command: String,
+    /// Never retry a chart taller or wider than this many pixels.
+    pub max_pixels: u32,
+    /// Wall-clock limit for one `mmdc` run. Chromium startup dominates, so a
+    /// cold first render can take several seconds.
+    pub timeout_secs: u64,
+}
+
+impl Default for MermaidConfig {
+    fn default() -> Self {
+        Self {
+            images: true,
+            command: "mmdc".into(),
+            max_pixels: 4096,
+            timeout_secs: 60,
+        }
+    }
+}
+
 /// Which body edge the git changes window docks to.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2226,9 +2259,12 @@ impl GitChangesPosition {
 #[serde(default)]
 pub struct GitChangesConfig {
     pub position: GitChangesPosition,
-    /// Columns taken from the body. `None` takes `DEFAULT_WIDTH_PERCENT` of the
-    /// terminal; wider panels leave the panes less room.
+    /// Columns taken from the body. `None` falls back to `percent`; wider
+    /// panels leave the panes less room.
     pub width: Option<u16>,
+    /// Share of the body in percent. `None` takes `DEFAULT_WIDTH_PERCENT`, and
+    /// `width` wins over it when both are set.
+    pub percent: Option<u16>,
 }
 
 impl Default for GitChangesConfig {
@@ -2236,19 +2272,25 @@ impl Default for GitChangesConfig {
         Self {
             position: GitChangesPosition::Left,
             width: None,
+            percent: None,
         }
     }
 }
 
 impl GitChangesConfig {
-    /// Share of the body the window takes when `width` is unset. A third of the
-    /// frame reads as a sidebar rather than a second pane and leaves the preview
-    /// room on a laptop screen.
-    pub const DEFAULT_WIDTH_PERCENT: u16 = 35;
+    /// Share of the body the window takes when neither `width` nor `percent` is
+    /// set. A quarter of the frame reads as a sidebar rather than a second pane
+    /// and leaves the preview room on a laptop screen.
+    pub const DEFAULT_WIDTH_PERCENT: u16 = 25;
     /// Width bounds the TUI accepts; two segments plus a status letter need
     /// the floor, and past the ceiling the panes stop being readable.
     pub const MIN_WIDTH: u16 = 16;
     pub const MAX_WIDTH: u16 = 80;
+    /// Bounds for the `percent` share. The floor keeps the window wide enough
+    /// to read its own segments on a normal terminal, the ceiling keeps the
+    /// preview the larger half.
+    pub const MIN_PERCENT: u16 = 10;
+    pub const MAX_PERCENT: u16 = 60;
 }
 
 /// Pane layouts the TUI exposes. The list is both the enabled set and the
@@ -3570,6 +3612,16 @@ impl Config {
                 "math.min_scale must be between 0 and 1".into(),
             ));
         }
+        if self.mermaid.max_pixels < 16 {
+            return Err(ConfigError::Invalid(
+                "mermaid.max_pixels must be at least 16".into(),
+            ));
+        }
+        if !(1..=600).contains(&self.mermaid.timeout_secs) {
+            return Err(ConfigError::Invalid(
+                "mermaid.timeout_secs must be between 1 and 600".into(),
+            ));
+        }
         if !(self.context.auto_compact_threshold > 0.0
             && self.context.auto_compact_threshold <= 1.0)
         {
@@ -3647,6 +3699,16 @@ impl Config {
                     GitChangesConfig::MIN_WIDTH,
                     GitChangesConfig::MAX_WIDTH,
                     width
+                )));
+            }
+        }
+        if let Some(percent) = self.git_changes.percent {
+            if !(GitChangesConfig::MIN_PERCENT..=GitChangesConfig::MAX_PERCENT).contains(&percent) {
+                return Err(ConfigError::Invalid(format!(
+                    "git_changes.percent must be between {} and {} (got {})",
+                    GitChangesConfig::MIN_PERCENT,
+                    GitChangesConfig::MAX_PERCENT,
+                    percent
                 )));
             }
         }
@@ -4575,6 +4637,28 @@ mod tests {
             toml::from_str("[sidebar]\nposition = \"right\"\nwidth = 30\n").unwrap();
         assert_eq!(config.git_changes.position, GitChangesPosition::Right);
         assert_eq!(config.git_changes.width, Some(30));
+    }
+
+    #[test]
+    fn git_changes_percent_defaults_and_validates() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.git_changes.percent, None);
+        assert_eq!(
+            config
+                .git_changes
+                .percent
+                .unwrap_or(GitChangesConfig::DEFAULT_WIDTH_PERCENT),
+            GitChangesConfig::DEFAULT_WIDTH_PERCENT
+        );
+
+        let config: Config = toml::from_str("[git_changes]\npercent = 40\n").unwrap();
+        assert_eq!(config.git_changes.percent, Some(40));
+        config.validate().expect("40 percent is in range");
+
+        let low: Config = toml::from_str("[git_changes]\npercent = 5\n").unwrap();
+        assert!(low.validate().is_err(), "the share has a floor");
+        let high: Config = toml::from_str("[git_changes]\npercent = 90\n").unwrap();
+        assert!(high.validate().is_err(), "the share has a ceiling");
     }
 
     #[test]
@@ -6790,6 +6874,28 @@ extensions = ["zig"]
         assert!(config.validate().is_err());
         config.images.thumbnail_width_ratio = 1.0;
         config.validate().expect("1.0 is the full pane width");
+    }
+
+    #[test]
+    fn mermaid_config_validates_limits() {
+        let mut config = Config::default();
+        config.validate().expect("defaults are valid");
+        // `mmdc` needs Node and Chromium, so the defaults stay usable but the
+        // block always falls back to source when the tool is absent.
+        assert!(config.mermaid.images);
+        assert_eq!(config.mermaid.command, "mmdc");
+        assert_eq!(config.mermaid.timeout_secs, 60);
+
+        config.mermaid.max_pixels = 8;
+        assert!(config.validate().is_err());
+        config.mermaid.max_pixels = 4096;
+
+        config.mermaid.timeout_secs = 0;
+        assert!(config.validate().is_err());
+        config.mermaid.timeout_secs = 601;
+        assert!(config.validate().is_err());
+        config.mermaid.timeout_secs = 60;
+        config.validate().expect("restored defaults are valid");
     }
 
     #[test]

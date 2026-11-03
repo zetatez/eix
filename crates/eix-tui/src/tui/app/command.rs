@@ -1246,9 +1246,14 @@ impl App {
             if let Ok((loaded, _)) = eix_core::Config::load_relaxed(self.config_path.as_deref()) {
                 self.math_config = loaded.math;
                 self.images_config = loaded.images;
+                self.mermaid_config = loaded.mermaid;
             }
         }
-        let enabled = super::super::math_image::reload(&self.math_config, &self.images_config);
+        let enabled = super::super::math_image::reload(
+            &self.math_config,
+            &self.images_config,
+            &self.mermaid_config,
+        );
         for view in &mut self.views {
             view.history_cache = None;
             view.tail_key = None;

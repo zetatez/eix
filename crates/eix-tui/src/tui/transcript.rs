@@ -1958,8 +1958,11 @@ fn rich_text_inner(
                         image,
                     });
                 } else {
-                    if images && math_image::pending(source, avail, color, false) {
+                    if images
+                        && math_image::pending(math_image::Kind::Latex, source, avail, color, false)
+                    {
                         rich.pending.push(math_image::Pending {
+                            kind: math_image::Kind::Latex,
                             line: start,
                             source: source.to_string(),
                             width: avail,

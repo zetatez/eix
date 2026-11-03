@@ -137,6 +137,9 @@ struct Renderer {
     items: Vec<ItemState>,
     heading: Option<HeadingLevel>,
     code: Option<CodeState>,
+    /// The stream ended inside a `mermaid` fence, so the pending block is not a
+    /// finished diagram and must stay source.
+    truncated_mermaid: bool,
     table: Option<TableState>,
     cell: Option<String>,
     caps: Vec<Capture>,
@@ -166,6 +169,10 @@ const LINK_END: char = '\u{200D}';
 struct CodeState {
     buffer: String,
     highlighter: Option<CodeHighlighter>,
+    /// A `mermaid` fence can become an image once its closing fence arrives.
+    mermaid: bool,
+    /// Line index of the `╭─ mermaid` header, dropped when the image renders.
+    header_line: Option<usize>,
 }
 
 struct TableState {
@@ -210,6 +217,7 @@ impl Renderer {
             items: Vec::new(),
             heading: None,
             code: None,
+            truncated_mermaid: false,
             table: None,
             cell: None,
             caps: Vec::new(),
@@ -230,7 +238,21 @@ impl Renderer {
             | Options::ENABLE_DEFINITION_LIST
             // Keeps `{#id}` out of the heading text, where it would read as prose.
             | Options::ENABLE_HEADING_ATTRIBUTES;
-        for event in Parser::new_ext(text, options) {
+        // A stream can stop in the middle of a fence. pulldown-cmark still
+        // closes the block at end of input, so mark a trailing unclosed
+        // `mermaid` fence: rendering half a diagram would spawn `mmdc` on every
+        // streamed frame and flicker between an image and its source.
+        self.truncated_mermaid = false;
+        let events: Vec<Event<'_>> = Parser::new_ext(text, options).collect();
+        let total = events.len();
+        let mut truncates_mermaid = trailing_open_fence(text).as_deref() == Some("mermaid");
+        for (index, event) in events.into_iter().enumerate() {
+            if index + 1 == total
+                && std::mem::take(&mut truncates_mermaid)
+                && matches!(event, Event::End(TagEnd::CodeBlock))
+            {
+                self.truncated_mermaid = true;
+            }
             self.event(event);
         }
     }
@@ -314,7 +336,9 @@ impl Renderer {
                     CodeBlockKind::Fenced(lang) => lang.trim().to_string(),
                     CodeBlockKind::Indented => String::new(),
                 };
+                let mut header_line = None;
                 if !lang.is_empty() {
+                    header_line = Some(self.lines.len());
                     self.push_line(self.code_header(&lang));
                 }
                 let highlighter = (!lang.is_empty())
@@ -323,6 +347,8 @@ impl Renderer {
                 self.code = Some(CodeState {
                     buffer: String::new(),
                     highlighter,
+                    mermaid: lang.eq_ignore_ascii_case("mermaid"),
+                    header_line,
                 });
             }
             Tag::HtmlBlock => {
@@ -568,7 +594,12 @@ impl Renderer {
     fn text(&mut self, text: &str) {
         if let Some(code) = &mut self.code {
             code.buffer.push_str(text);
-            self.flush_code_lines();
+            // A Mermaid fence is only meaningful once it closes, so its source
+            // stays buffered until `finish_code` decides between an image and
+            // the plain block.
+            if !code.mermaid {
+                self.flush_code_lines();
+            }
             return;
         }
         if let Some(cell) = self.cell.as_mut() {
@@ -866,6 +897,72 @@ impl Renderer {
         true
     }
 
+    /// Draw a `mermaid` fenced block through `mmdc`. Returns `false` while the
+    /// chart is still rendering (or when no backend is available), which leaves
+    /// the caller to draw the fenced source instead.
+    ///
+    /// The source is only known once the closing fence arrives, so this runs
+    /// from `finish_code` and reuses the display-math layout: a centred block
+    /// of placeholder rows that the graphics protocol paints over.
+    fn mermaid_block(&mut self, source: &str, header_line: Option<usize>) -> bool {
+        if !self.images || source.is_empty() {
+            return false;
+        }
+        let first_prefix = self.prefix_spans(true);
+        let cont_prefix = self.prefix_spans(false);
+        let prefix_width = Self::prefix_width(&first_prefix);
+        let avail = self.width.saturating_sub(prefix_width).max(1);
+        let Some(image) = math_image::render_mermaid(source, avail) else {
+            if math_image::pending(math_image::Kind::Mermaid, source, avail, None, false) {
+                self.pending.push(math_image::Pending {
+                    kind: math_image::Kind::Mermaid,
+                    // The block starts at the header line; a re-layout
+                    // recomputes this from scratch.
+                    line: header_line.unwrap_or(self.lines.len()),
+                    source: source.to_string(),
+                    width: avail,
+                    color: None,
+                    inline: false,
+                });
+            }
+            return false;
+        };
+        // The image replaces the whole block, so the language header goes away
+        // and only the placeholder rows remain.
+        if let Some(header) = header_line {
+            self.lines.truncate(header);
+        }
+        let start = self.lines.len();
+        let rows = usize::from(image.rows.max(1));
+        let cols = usize::from(image.cols);
+        let pad = avail.saturating_sub(cols) / 2;
+        let column = (prefix_width + pad).min(u16::MAX as usize) as u16;
+        for row in 0..rows {
+            let mut spans = if row == 0 {
+                first_prefix.clone()
+            } else {
+                cont_prefix.clone()
+            };
+            if spans.is_empty() {
+                spans.push(Span::raw(" "));
+            }
+            self.lines.push(Line::from(spans));
+        }
+        self.placements.push(math_image::Placement {
+            line: start,
+            column,
+            image,
+        });
+        // Copying the picture yields the Mermaid source that produced it.
+        for index in start..self.lines.len() {
+            self.sources.push((index, source.to_string()));
+        }
+        if let Some(item) = self.items.last_mut() {
+            item.first = false;
+        }
+        true
+    }
+
     fn display_math(&mut self, source: &str) {
         self.flush();
         self.ensure_blank();
@@ -922,8 +1019,11 @@ impl Renderer {
                 self.sources.push((index, source.to_string()));
             }
         } else {
-            if self.images && math_image::pending(source, avail, color, false) {
+            if self.images
+                && math_image::pending(math_image::Kind::Latex, source, avail, color, false)
+            {
                 self.pending.push(math_image::Pending {
+                    kind: math_image::Kind::Latex,
                     line: start,
                     source: source.to_string(),
                     width: avail,
@@ -977,8 +1077,9 @@ impl Renderer {
                     self.inline_slots.push(image);
                     return;
                 }
-            } else if math_image::pending(source, width, color, true) {
+            } else if math_image::pending(math_image::Kind::Latex, source, width, color, true) {
                 self.pending.push(math_image::Pending {
+                    kind: math_image::Kind::Latex,
                     // The paragraph has not been flushed yet, so this is its
                     // first line; close enough for viewport scheduling.
                     line: self.lines.len(),
@@ -1102,6 +1203,31 @@ impl Renderer {
     }
 
     fn finish_code(&mut self) {
+        // This is the parser's synthetic end event for a fence the stream has
+        // not closed yet: keep buffering so a half-written chart is neither
+        // rendered nor drawn as source that is still changing.
+        if self.truncated_mermaid {
+            return;
+        }
+        if self.code.as_ref().is_some_and(|code| code.mermaid) {
+            let source = self
+                .code
+                .as_ref()
+                .map(|code| code.buffer.trim_end_matches('\n').trim().to_string())
+                .unwrap_or_default();
+            let header = self.code.as_ref().and_then(|code| code.header_line);
+            if self.mermaid_block(&source, header) {
+                self.code = None;
+                self.ensure_blank();
+                return;
+            }
+            // No image yet: draw the fenced source like any other block, which
+            // needs the buffered rows flushed line by line first.
+            if let Some(code) = &mut self.code {
+                code.mermaid = false;
+            }
+            self.flush_code_lines();
+        }
         let Some(code) = self.code.take() else {
             return;
         };
@@ -1199,13 +1325,17 @@ impl Renderer {
         if self.table.is_some() {
             self.finish_table();
         }
-        if self.code.is_some() {
-            if let Some(code) = self.code.take() {
-                let buffered = code.buffer.trim_end_matches('\n').to_string();
-                if !buffered.is_empty() {
-                    self.render_code_line(&buffered);
-                }
+        // A fence the stream never closed is half a diagram: draw it as source,
+        // one line at a time.
+        if self.code.as_ref().is_some_and(|code| code.mermaid) {
+            if let Some(code) = &mut self.code {
+                code.mermaid = false;
             }
+            self.truncated_mermaid = false;
+            self.flush_code_lines();
+        }
+        if self.code.is_some() {
+            self.finish_code();
         }
         let mut len = self.lines.len();
         while self.lines[..len]
@@ -1402,6 +1532,44 @@ fn bare_urls(text: &str) -> Vec<(usize, usize)> {
 fn starts_with_ignore_case(text: &str, prefix: &str) -> bool {
     text.len() >= prefix.len()
         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Language of a fence left open at the end of `text`, if any.
+///
+/// Used for streaming: pulldown-cmark closes an unterminated block at end of
+/// input, so the renderer needs to know whether the source it just received is
+/// a finished diagram or the first half of one.
+fn trailing_open_fence(text: &str) -> Option<String> {
+    // (marker, length, language)
+    let mut open: Option<(char, usize, String)> = None;
+    for line in text.lines() {
+        let line = line.trim_start_matches(' ');
+        let Some(marker) = line.chars().next().filter(|ch| *ch == '`' || *ch == '~') else {
+            continue;
+        };
+        let len = line.chars().take_while(|ch| *ch == marker).count();
+        if len < 3 {
+            continue;
+        }
+        let rest = &line[len..];
+        match &open {
+            None => {
+                // An info string cannot contain the fence character, which
+                // keeps inline code such as ``` `x` ``` from opening a block.
+                if !rest.contains(marker) {
+                    open = Some((marker, len, rest.trim().to_string()));
+                }
+            }
+            // A closing fence carries no info string and is at least as long as
+            // the opener.
+            Some((marker_open, len_open, _)) => {
+                if marker == *marker_open && len >= *len_open && rest.trim().is_empty() {
+                    open = None;
+                }
+            }
+        }
+    }
+    open.map(|(_, _, lang)| lang)
 }
 
 /// Drop sentence punctuation and brackets the prose closed around the URL,
@@ -2419,6 +2587,35 @@ mod tests {
         ));
         assert!(output.contains("• ╭─ rust"));
         assert!(output.contains("│ fn main() {}"));
+    }
+
+    #[test]
+    fn mermaid_blocks_fall_back_to_their_source() {
+        let source = "```mermaid\nflowchart LR\n  A-->B\n```";
+        // Without a graphics backend there is nothing to paint, so the block
+        // keeps its fence and highlighted source.
+        for images in [false, true] {
+            let rendered =
+                render_with_indent_detailed(source, 60, Theme::default(), "  ", images, None);
+            let output = text(&rendered.lines);
+            assert!(output.contains("╭─ mermaid"), "{output}");
+            assert!(output.contains("flowchart LR"), "{output}");
+            assert!(output.contains("A-->B"), "{output}");
+            assert!(rendered.images.is_empty(), "{output}");
+        }
+    }
+
+    #[test]
+    fn mermaid_source_is_buffered_until_the_fence_closes() {
+        // A partially streamed chart must not be drawn line by line: nothing is
+        // emitted for the body before the closing fence arrives.
+        let mut renderer = Renderer::new(60, Theme::default(), "  ", true, None);
+        renderer.run("```mermaid\nflowchart LR\n");
+        let partial = text(&renderer.lines);
+        assert!(!partial.contains("flowchart LR"), "{partial}");
+
+        let complete = text(&renderer.finish().lines);
+        assert!(complete.contains("flowchart LR"), "{complete}");
     }
 
     #[test]

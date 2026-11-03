@@ -92,7 +92,7 @@ pub async fn run(
     // Probe for Kitty/Sixel/iTerm2 before the event stream starts reading
     // stdin. Without a graphics protocol display math stays on the
     // character grid.
-    math_image::init(&loaded.math, &loaded.images);
+    math_image::init(&loaded.math, &loaded.images, &loaded.mermaid);
     let mut app = App::new(initial_session);
     app.set_data_dir(&data_dir);
     if let Some(message) = config_warning {
@@ -104,12 +104,17 @@ pub async fn run(
     app.bell = bell;
     app.math_config = loaded.math.clone();
     app.images_config = loaded.images.clone();
+    app.mermaid_config = loaded.mermaid.clone();
     app.config_path = config.clone();
     app.set_compat(loaded.compations.clone());
     app.theme = Theme::from_config(&loaded.theme);
     app.theme_config = loaded.theme.clone();
     app.keybinds = Keybinds::from_config(&loaded.keys);
-    app.set_git_changes_layout(loaded.git_changes.position, loaded.git_changes.width);
+    app.set_git_changes_layout(
+        loaded.git_changes.position,
+        loaded.git_changes.width,
+        loaded.git_changes.percent,
+    );
     app.set_git_changes_enabled(saved_prefs.git_changes);
     app.set_layout_order(&loaded.layout.enabled);
     let cli_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));

@@ -304,6 +304,17 @@ pi = false                           # $PI_CODING_AGENT_DIR + .pi
 # layers cannot set it. EIX_MATH_DPI overrides `dpi`.
 # preamble = "\newcommand{\R}{\mathbb{R}}"
 
+# --- Mermaid ----------------------------------------------------------------
+# `mermaid` fenced blocks are rendered to an image through mermaid-cli
+# (`mmdc`, `npm install -g @mermaid-js/mermaid-cli`) and drawn with the same
+# graphics protocol as display math. Without the executable, or when a chart
+# fails to render, the block keeps its syntax-highlighted source.
+# [mermaid]
+# images = true
+# command = "mmdc"
+# max_pixels = 4096
+# timeout_secs = 60
+
 # --- LSP --------------------------------------------------------------------
 # Every built-in server is listed here explicitly and enabled. Missing
 # executables are installed on first use (npm, pip, go, rustup, or a GitHub
@@ -508,8 +519,9 @@ git_changes = "leader g"
 # Files are grouped staged / unstaged / untracked and nested into directories,
 # with the branch, its ahead/behind counts and the linked worktree in the
 # title. `position` docks it to the left or right edge. When it is docked the
-# window takes 35% of the terminal's columns, and `width` overrides that share
-# with a fixed column count (16-80). While the window has focus the panes
+# window takes 25% of the terminal's columns: `percent` changes that share
+# (10-60) and `width` pins a fixed column count (16-80) instead, which wins
+# over `percent`. While the window has focus the panes
 # preview the entry under the cursor: `j/k` move, `Ctrl-f`/`Ctrl-b`
 # (or PageDown/PageUp) page, `Enter`/`o` opens the full text, `Esc`/`i` returns
 # to the prompt. Files: `s` stage, `u` unstage, `d` discard (asks first), `c`
@@ -518,6 +530,8 @@ git_changes = "leader g"
 # applies, `x` pops, `d` drops. `F`/`L`/`P` fetch/pull/push, `r` rescans.
 [git_changes]
 position = "left"
+# percent = 25
+# width = 50
 
 # --- MCP --------------------------------------------------------------------
 # stdio servers start lazily and need Node.js / npx.

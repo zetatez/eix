@@ -6,6 +6,11 @@
 //! available, or the external tools are missing, callers fall back to the
 //! character-grid renderer in [`super::math`].
 //!
+//! `mermaid` fenced blocks ride the same pipeline: [`Kind::Mermaid`] jobs shell
+//! out to `mmdc` instead of TeX, and share the worker pool, the PNG cache and
+//! the pending/relayout protocol. A missing `mmdc` or a failed render simply
+//! leaves the block as its syntax-highlighted source.
+//!
 //! Images are cached by formula, available width and colour so scrolling and
 //! redraws do not re-run LaTeX.
 //!
@@ -26,7 +31,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
-use eix_core::config::{ImagesConfig, MathConfig};
+use eix_core::config::{ImagesConfig, MathConfig, MermaidConfig};
 use image::{imageops, DynamicImage, Rgba, RgbaImage};
 use ratatui::layout::Size;
 use ratatui::style::Color;
@@ -36,6 +41,7 @@ use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use ratatui_image::{FilterType, FontSize, Resize};
 use sha2::{Digest, Sha256};
+use std::process::Stdio;
 
 /// An image encoded for the active terminal protocol. Despite the name it is
 /// also used for user attachments and `view_image` thumbnails, not only math.
@@ -44,6 +50,17 @@ pub struct MathImage {
     pub protocol: Arc<Protocol>,
     pub cols: u16,
     pub rows: u16,
+}
+
+/// Which external tool produces the PNG for a source string. Both kinds share
+/// the worker pool, the on-disk cache and the pending/relayout protocol; only
+/// the rasterizer differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    /// `latex` + `dvipng`, with the `xelatex` fallback.
+    Latex,
+    /// `mmdc` (mermaid-cli) rendering a `mermaid` fenced block.
+    Mermaid,
 }
 
 /// One image pinned to a rendered transcript line. `line` is relative to the
@@ -59,6 +76,7 @@ pub struct Placement {
 /// can request renders and notice when an image becomes available.
 #[derive(Clone, Debug)]
 pub struct Pending {
+    pub kind: Kind,
     pub line: usize,
     pub source: String,
     pub width: usize,
@@ -78,6 +96,7 @@ pub enum Priority {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct CacheKey {
+    kind: Kind,
     source: String,
     width: usize,
     color: Option<Color>,
@@ -96,10 +115,29 @@ struct FileKey {
     modified: Option<u128>,
 }
 
-/// `(source, colour, inline)`. Inline math is compiled in text style with a
-/// baseline strut, so it needs its own PNG.
-type LatexKey = (String, Option<Color>, bool);
-type LatexCache = HashMap<LatexKey, Result<Vec<u8>, String>>;
+/// Everything that changes the generated PNG. Inline math is compiled in text
+/// style with a baseline strut, so it needs its own image; a Mermaid chart
+/// ignores the colour because its palette comes from the diagram itself.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct RenderKey {
+    kind: Kind,
+    source: String,
+    color: Option<Color>,
+    inline: bool,
+}
+
+impl RenderKey {
+    fn new(kind: Kind, source: &str, color: Option<Color>, inline: bool) -> Self {
+        Self {
+            kind,
+            source: source.to_string(),
+            color,
+            inline,
+        }
+    }
+}
+
+type RenderCache = HashMap<RenderKey, Result<Vec<u8>, String>>;
 
 /// Bump when the generated PNG changes for the same source (preamble layout,
 /// package list, engine flags, ...). The digest is part of every cache file
@@ -128,10 +166,17 @@ struct Settings {
     /// Persist rendered PNGs across runs. `EIX_MATH_CACHE=0` disables both
     /// reading and writing the on-disk cache.
     cache: bool,
+    /// `[mermaid].images`; general image thumbnails stay available regardless.
+    mermaid_images: bool,
+    /// `[mermaid].command`: executable name or path for `mmdc`.
+    mermaid_command: String,
+    /// Charts larger than this on either edge are refused before rendering.
+    mermaid_max_pixels: u32,
+    mermaid_timeout: Duration,
 }
 
 impl Settings {
-    fn from_config(config: &MathConfig, images: &ImagesConfig) -> Self {
+    fn from_config(config: &MathConfig, images: &ImagesConfig, mermaid: &MermaidConfig) -> Self {
         // `EIX_MATH_DPI` predates the config file and stays as an override for
         // scripts and quick experiments.
         let dpi = std::env::var("EIX_MATH_DPI")
@@ -145,6 +190,7 @@ impl Settings {
                 "0" | "off" | "false" | "no"
             )
         });
+        let command = mermaid.command.trim();
         Self {
             math_images: config.images,
             dpi,
@@ -161,13 +207,33 @@ impl Settings {
             },
             preamble: config.preamble.clone(),
             cache,
+            mermaid_images: mermaid.images,
+            mermaid_command: if command.is_empty() {
+                MermaidConfig::default().command
+            } else {
+                command.to_string()
+            },
+            mermaid_max_pixels: mermaid.max_pixels.max(16),
+            mermaid_timeout: Duration::from_secs(mermaid.timeout_secs.clamp(1, 600)),
+        }
+    }
+
+    /// Whether a kind of source should be drawn as an image at all.
+    fn images_for(&self, kind: Kind) -> bool {
+        match kind {
+            Kind::Latex => self.math_images,
+            Kind::Mermaid => self.mermaid_images,
         }
     }
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self::from_config(&MathConfig::default(), &ImagesConfig::default())
+        Self::from_config(
+            &MathConfig::default(),
+            &ImagesConfig::default(),
+            &MermaidConfig::default(),
+        )
     }
 }
 
@@ -184,6 +250,7 @@ pub struct Status {
 }
 
 struct Job {
+    kind: Kind,
     source: String,
     color: Option<Color>,
     inline: bool,
@@ -195,7 +262,7 @@ struct Job {
 struct Queue {
     visible: VecDeque<Job>,
     prewarm: VecDeque<Job>,
-    active: HashSet<LatexKey>,
+    active: HashSet<RenderKey>,
     shutdown: bool,
 }
 
@@ -203,15 +270,15 @@ struct Queue {
 /// terminal picker stays on the UI thread; workers only produce PNG bytes.
 struct Shared {
     settings: Settings,
-    latex: Mutex<LatexCache>,
-    known: Mutex<HashSet<LatexKey>>,
+    renders: Mutex<RenderCache>,
+    known: Mutex<HashSet<RenderKey>>,
     /// Formulas discovered by the renderer and not yet offered to the warm
     /// queue. Draining this per frame keeps `prewarm` proportional to new
     /// formulas instead of the whole session.
-    discovered: Mutex<VecDeque<LatexKey>>,
+    discovered: Mutex<VecDeque<RenderKey>>,
     /// Formulas whose compile failed. The ASCII fallback stays and the next
     /// frame does not retry them.
-    failed: Mutex<HashSet<LatexKey>>,
+    failed: Mutex<HashSet<RenderKey>>,
     queue: Mutex<Queue>,
     wake: Condvar,
 }
@@ -220,7 +287,7 @@ impl Shared {
     fn new(settings: Settings) -> Self {
         Self {
             settings,
-            latex: Mutex::new(HashMap::new()),
+            renders: Mutex::new(HashMap::new()),
             known: Mutex::new(HashSet::new()),
             discovered: Mutex::new(VecDeque::new()),
             failed: Mutex::new(HashSet::new()),
@@ -232,32 +299,33 @@ impl Shared {
     /// PNG bytes from memory or disk. Missing means "needs a compile".
     fn cached_png(
         &self,
+        kind: Kind,
         source: &str,
         color: Option<Color>,
         inline: bool,
     ) -> Option<Result<Vec<u8>, String>> {
-        let key = (source.to_string(), color, inline);
-        if let Ok(cache) = self.latex.lock() {
+        let key = RenderKey::new(kind, source, color, inline);
+        if let Ok(cache) = self.renders.lock() {
             if let Some(cached) = cache.get(&key) {
                 return Some(cached.clone());
             }
         }
-        let path = disk_path(&self.settings, source, color, inline)?;
+        let path = disk_path(&self.settings, kind, source, color, inline)?;
         let png = read_cached_png(&path)?;
         let cached = Ok(png);
-        if let Ok(mut cache) = self.latex.lock() {
+        if let Ok(mut cache) = self.renders.lock() {
             cache.insert(key, cached.clone());
         }
         Some(cached)
     }
 
-    fn is_ready(&self, source: &str, color: Option<Color>, inline: bool) -> bool {
-        self.latex
+    fn is_ready(&self, kind: Kind, source: &str, color: Option<Color>, inline: bool) -> bool {
+        self.renders
             .lock()
             .ok()
             .and_then(|cache| {
                 cache
-                    .get(&(source.to_string(), color, inline))
+                    .get(&RenderKey::new(kind, source, color, inline))
                     .map(Result::is_ok)
             })
             .unwrap_or(false)
@@ -266,13 +334,14 @@ impl Shared {
     /// Queue one formula. Returns whether new work was added.
     fn enqueue(
         &self,
+        kind: Kind,
         source: &str,
         color: Option<Color>,
         inline: bool,
         priority: Priority,
     ) -> bool {
-        let key = (source.to_string(), color, inline);
-        if !self.settings.math_images || self.is_ready(source, color, inline) {
+        let key = RenderKey::new(kind, source, color, inline);
+        if !self.settings.images_for(kind) || self.is_ready(kind, source, color, inline) {
             return false;
         }
         if self
@@ -293,7 +362,10 @@ impl Shared {
             // A visible request must not sit behind warmed formulas.
             if priority == Priority::Visible {
                 if let Some(index) = queue.prewarm.iter().position(|job| {
-                    job.source == source && job.color == color && job.inline == inline
+                    job.kind == kind
+                        && job.source == source
+                        && job.color == color
+                        && job.inline == inline
                 }) {
                     if let Some(job) = queue.prewarm.remove(index) {
                         queue.visible.push_back(job);
@@ -304,6 +376,7 @@ impl Shared {
         }
         queue.active.insert(key);
         let job = Job {
+            kind,
             source: source.to_string(),
             color,
             inline,
@@ -374,17 +447,24 @@ fn compile_worker(shared: Arc<Shared>) {
                 };
             }
         };
-        let key = (job.source.clone(), job.color, job.inline);
+        let key = RenderKey::new(job.kind, &job.source, job.color, job.inline);
         if shared
-            .cached_png(&job.source, job.color, job.inline)
+            .cached_png(job.kind, &job.source, job.color, job.inline)
             .is_none()
         {
-            let rendered = latex_png(&job.source, job.color, &shared.settings, job.inline);
+            let rendered = match job.kind {
+                Kind::Latex => latex_png(&job.source, job.color, &shared.settings, job.inline),
+                Kind::Mermaid => mermaid_png(&job.source, &shared.settings),
+            };
             match &rendered {
                 Ok(png) => {
-                    if let Some(path) =
-                        disk_path(&shared.settings, &job.source, job.color, job.inline)
-                    {
+                    if let Some(path) = disk_path(
+                        &shared.settings,
+                        job.kind,
+                        &job.source,
+                        job.color,
+                        job.inline,
+                    ) {
                         store_cached_png(&path, png);
                     }
                 }
@@ -395,10 +475,10 @@ fn compile_worker(shared: Arc<Shared>) {
                     }
                 }
             }
-            if let Ok(mut cache) = shared.latex.lock() {
+            if let Ok(mut cache) = shared.renders.lock() {
                 cache.insert(key.clone(), rendered);
             }
-        } else if !shared.is_ready(&job.source, job.color, job.inline) {
+        } else if !shared.is_ready(job.kind, &job.source, job.color, job.inline) {
             // A cached failure (for example a corrupt on-disk entry) must not
             // be retried on every frame.
             if let Ok(mut failed) = shared.failed.lock() {
@@ -435,10 +515,10 @@ static STATUS: Mutex<Status> = Mutex::new(Status {
 });
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Probe the terminal and apply `[math]` and `[images]` settings. Returns
-/// whether real images are usable. Safe to call again to re-probe after
+/// Probe the terminal and apply `[math]`, `[images]` and `[mermaid]` settings.
+/// Returns whether real images are usable. Safe to call again to re-probe after
 /// switching terminal or changing configuration.
-pub fn init(config: &MathConfig, images: &ImagesConfig) -> bool {
+pub fn init(config: &MathConfig, images: &ImagesConfig, mermaid: &MermaidConfig) -> bool {
     let env_disabled = std::env::var("EIX_MATH_IMAGES").is_ok_and(|value| {
         matches!(
             value.to_ascii_lowercase().as_str(),
@@ -446,7 +526,7 @@ pub fn init(config: &MathConfig, images: &ImagesConfig) -> bool {
         )
     });
     RAW_SOURCE.store(env_disabled || !config.images, Ordering::Relaxed);
-    let settings = Settings::from_config(config, images);
+    let settings = Settings::from_config(config, images, mermaid);
     let dpi = settings.dpi;
 
     let (service, protocol, reason) = if env_disabled {
@@ -483,8 +563,8 @@ pub fn init(config: &MathConfig, images: &ImagesConfig) -> bool {
 }
 
 /// Re-run terminal detection and apply fresh settings.
-pub fn reload(config: &MathConfig, images: &ImagesConfig) -> bool {
-    init(config, images)
+pub fn reload(config: &MathConfig, images: &ImagesConfig, mermaid: &MermaidConfig) -> bool {
+    init(config, images, mermaid)
 }
 
 pub fn enabled() -> bool {
@@ -708,16 +788,24 @@ impl Drop for RawMode {
 /// cached PNGs are used: a miss returns `None` immediately and queues
 /// background work, so the caller keeps the ASCII fallback for this frame.
 pub fn render(source: &str, width: usize, color: Option<Color>) -> Option<MathImage> {
-    render_mode(source, width, color, false)
+    render_mode(Kind::Latex, source, width, color, false)
 }
 
 /// Lay out `source` as a single-row image embedded in a text line. Returns
 /// `None` when the formula would be too tall or too wide to fit.
 pub fn render_inline(source: &str, width: usize, color: Option<Color>) -> Option<MathImage> {
-    render_mode(source, width, color, true)
+    render_mode(Kind::Latex, source, width, color, true)
+}
+
+/// Lay out a `mermaid` fenced block as a display image that fits in `width`
+/// cells. Like [`render`], a cache miss returns `None` immediately and queues a
+/// background `mmdc` run, so the caller keeps the fenced source for this frame.
+pub fn render_mermaid(source: &str, width: usize) -> Option<MathImage> {
+    render_mode(Kind::Mermaid, source, width, None, false)
 }
 
 fn render_mode(
+    kind: Kind,
     source: &str,
     width: usize,
     color: Option<Color>,
@@ -725,10 +813,11 @@ fn render_mode(
 ) -> Option<MathImage> {
     let slot = SERVICE.get()?.lock().ok()?;
     let service = slot.as_ref()?;
-    if !service.settings.math_images {
+    if !service.settings.images_for(kind) {
         return None;
     }
     let key = CacheKey {
+        kind,
         source: source.to_string(),
         width,
         color,
@@ -737,19 +826,19 @@ fn render_mode(
     if let Some(cached) = service.cache.lock().ok()?.get(&key) {
         return cached.clone();
     }
-    let Some(png) = service.shared.cached_png(source, color, inline) else {
+    let Some(png) = service.shared.cached_png(kind, source, color, inline) else {
         // Remember the formula so `prewarm` can fill it after the first
         // frame without blocking the layout that discovered it.
-        let latex_key = (source.to_string(), color, inline);
+        let render_key = RenderKey::new(kind, source, color, inline);
         let fresh = service
             .shared
             .known
             .lock()
-            .map(|mut known| known.insert(latex_key.clone()))
+            .map(|mut known| known.insert(render_key.clone()))
             .unwrap_or(false);
         if fresh {
             if let Ok(mut discovered) = service.shared.discovered.lock() {
-                discovered.push_back(latex_key);
+                discovered.push_back(render_key);
             }
         }
         return None;
@@ -770,7 +859,13 @@ fn render_mode(
 /// True when a re-layout would now draw this formula: either its PNG is ready
 /// and this width is not encoded yet, or another pane already encoded it while
 /// this pane still holds the ASCII fallback.
-pub fn displayable(source: &str, width: usize, color: Option<Color>, inline: bool) -> bool {
+pub fn displayable(
+    kind: Kind,
+    source: &str,
+    width: usize,
+    color: Option<Color>,
+    inline: bool,
+) -> bool {
     let Some(slot) = SERVICE.get() else {
         return false;
     };
@@ -781,6 +876,7 @@ pub fn displayable(source: &str, width: usize, color: Option<Color>, inline: boo
         return false;
     };
     let key = CacheKey {
+        kind,
         source: source.to_string(),
         width,
         color,
@@ -795,13 +891,13 @@ pub fn displayable(source: &str, width: usize, color: Option<Color>, inline: boo
         Some(Some(_)) => true,
         // A cached failure would only fall back to ASCII again.
         Some(None) => false,
-        None => service.shared.is_ready(source, color, inline),
+        None => service.shared.is_ready(kind, source, color, inline),
     }
 }
 
 /// True when a miss for this exact layout is still waiting for a compile, so
 /// the transcript should keep a pending entry for it.
-pub fn pending(source: &str, width: usize, color: Option<Color>, inline: bool) -> bool {
+pub fn pending(kind: Kind, source: &str, width: usize, color: Option<Color>, inline: bool) -> bool {
     let Some(slot) = SERVICE.get() else {
         return false;
     };
@@ -811,10 +907,11 @@ pub fn pending(source: &str, width: usize, color: Option<Color>, inline: bool) -
     let Some(service) = slot.as_ref() else {
         return false;
     };
-    if !service.settings.math_images {
+    if !service.settings.images_for(kind) {
         return false;
     }
     let key = CacheKey {
+        kind,
         source: source.to_string(),
         width,
         color,
@@ -828,30 +925,38 @@ pub fn pending(source: &str, width: usize, color: Option<Color>, inline: bool) -
 }
 
 /// Queue a formula for background compilation.
-pub fn request(source: &str, color: Option<Color>, inline: bool, priority: Priority) {
+pub fn request(kind: Kind, source: &str, color: Option<Color>, inline: bool, priority: Priority) {
     let Some(shared) = current_shared() else {
         return;
     };
-    shared.enqueue(source, color, inline, priority);
+    shared.enqueue(kind, source, color, inline, priority);
 }
 
 /// Offer formulas discovered by the last render to the low-priority queue.
 /// Called after every frame; only newly seen formulas cost anything, so the
 /// first frame can paint immediately and the rest follow in the background.
+///
+/// Mermaid charts are left out on purpose: each one spawns a headless Chromium,
+/// so prewarming a long transcript would keep a core busy launching browsers
+/// for diagrams nobody is looking at. They are rendered once they scroll into
+/// view, which goes through [`request`] with [`Priority::Visible`].
 pub fn prewarm() {
     let Some(shared) = current_shared() else {
         return;
     };
-    if !shared.settings.math_images {
-        return;
-    }
-    let discovered: Vec<LatexKey> = shared
+    let discovered: Vec<RenderKey> = shared
         .discovered
         .lock()
         .map(|mut discovered| discovered.drain(..).collect())
         .unwrap_or_default();
-    for (source, color, inline) in discovered {
-        shared.enqueue(&source, color, inline, Priority::Prewarm);
+    for key in discovered.into_iter().filter(|key| key.kind == Kind::Latex) {
+        shared.enqueue(
+            key.kind,
+            &key.source,
+            key.color,
+            key.inline,
+            Priority::Prewarm,
+        );
     }
 }
 
@@ -1332,15 +1437,29 @@ fn math_cache_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("eix").join("math"))
 }
 
-fn cache_digest(source: &str, color: Option<Color>, inline: bool, settings: &Settings) -> String {
+fn cache_digest(
+    kind: Kind,
+    source: &str,
+    color: Option<Color>,
+    inline: bool,
+    settings: &Settings,
+) -> String {
     let mut hasher = Sha256::new();
     hasher.update(CACHE_VERSION.to_le_bytes());
+    hasher.update([match kind {
+        Kind::Latex => 0,
+        Kind::Mermaid => 1,
+    }]);
     hasher.update([u8::from(inline)]);
     hasher.update(settings.dpi.to_le_bytes());
     hasher.update((source.len() as u64).to_le_bytes());
     hasher.update(source.as_bytes());
-    hasher.update((settings.preamble.len() as u64).to_le_bytes());
-    hasher.update(settings.preamble.as_bytes());
+    // A Mermaid chart is independent of the TeX preamble and of the text
+    // colour, so only LaTeX digests include them.
+    if kind == Kind::Latex {
+        hasher.update((settings.preamble.len() as u64).to_le_bytes());
+        hasher.update(settings.preamble.as_bytes());
+    }
     hasher.update(color_hex(color).as_bytes());
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
@@ -1351,6 +1470,7 @@ fn cache_digest(source: &str, color: Option<Color>, inline: bool, settings: &Set
 }
 
 fn cache_path(
+    kind: Kind,
     source: &str,
     color: Option<Color>,
     inline: bool,
@@ -1359,20 +1479,21 @@ fn cache_path(
     let dir = math_cache_dir()?;
     Some(dir.join(format!(
         "{}.png",
-        cache_digest(source, color, inline, settings)
+        cache_digest(kind, source, color, inline, settings)
     )))
 }
 
 /// Cache file for a formula, or `None` when persistence is disabled.
 fn disk_path(
     settings: &Settings,
+    kind: Kind,
     source: &str,
     color: Option<Color>,
     inline: bool,
 ) -> Option<PathBuf> {
     settings
         .cache
-        .then(|| cache_path(source, color, inline, settings))
+        .then(|| cache_path(kind, source, color, inline, settings))
         .flatten()
 }
 
@@ -1785,6 +1906,97 @@ fn latex_png(
             Err(unicode_error) => Err(format!("latex: {classic_error}; xelatex: {unicode_error}")),
         },
     }
+}
+
+/// Render one `mermaid` fenced block to a transparent PNG through `mmdc`.
+///
+/// The source goes through a file rather than stdin so the child can be killed
+/// on timeout without also having to drain a half-written pipe. Chromium
+/// startup dominates the cost, which is why the timeout is measured in tens of
+/// seconds and the job runs on the background pool.
+fn mermaid_png(source: &str, settings: &Settings) -> Result<Vec<u8>, String> {
+    if source.trim().is_empty() {
+        return Err("empty mermaid diagram".into());
+    }
+    let dir = TempDir::create().ok_or_else(|| "could not create a temp directory".to_string())?;
+    let input = dir.path.join("diagram.mmd");
+    let output = dir.path.join("diagram.png");
+    // `mmdc` reads `.mmd` input verbatim; a Markdown wrapper would make every
+    // chart depend on fence parsing instead.
+    fs::write(&input, source)
+        .map_err(|error| format!("could not write mermaid source: {error}"))?;
+
+    let mut child = Command::new(&settings.mermaid_command)
+        .arg("--input")
+        .arg(&input)
+        .arg("--output")
+        .arg(&output)
+        .arg("--backgroundColor")
+        .arg("transparent")
+        .arg("--quiet")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => format!(
+                "{} not found; install mermaid-cli or set mermaid.command",
+                settings.mermaid_command
+            ),
+            _ => format!("could not run {}: {error}", settings.mermaid_command),
+        })?;
+
+    let deadline = std::time::Instant::now() + settings.mermaid_timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "mmdc did not finish within {}s",
+                        settings.mermaid_timeout.as_secs()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => return Err(format!("could not wait for mmdc: {error}")),
+        }
+    };
+    if !status.success() {
+        // `mmdc` reports the real reason (bad syntax, missing Chrome, ...) on
+        // stderr; keep the tail of it so `/math status` can explain the
+        // fallback instead of only saying "failed".
+        let stderr = child
+            .stderr
+            .take()
+            .map(|mut pipe| {
+                let mut text = String::new();
+                let _ = pipe.read_to_string(&mut text);
+                text
+            })
+            .unwrap_or_default();
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("no diagnostic output");
+        return Err(format!("mmdc exited with {status}: {detail}"));
+    }
+
+    let png = fs::read(&output).map_err(|error| format!("mmdc produced no PNG: {error}"))?;
+    let decoded = image::load_from_memory(&png)
+        .map_err(|error| format!("could not decode mmdc PNG: {error}"))?;
+    let limit = settings.mermaid_max_pixels;
+    if decoded.width() > limit || decoded.height() > limit {
+        return Err(format!(
+            "diagram is {}x{}px; mermaid.max_pixels is {limit}",
+            decoded.width(),
+            decoded.height()
+        ));
+    }
+    Ok(png)
 }
 
 /// The baseline marker prepended to inline formulas by [`latex_png`]. It is a
@@ -2411,13 +2623,14 @@ mod tests {
     fn settings_carry_the_configured_thumbnail_width_ratio() {
         let mut images = ImagesConfig::default();
         images.thumbnail_width_ratio = 0.35;
+        let mermaid = MermaidConfig::default();
         assert_eq!(
-            Settings::from_config(&MathConfig::default(), &images).thumbnail_width_ratio,
+            Settings::from_config(&MathConfig::default(), &images, &mermaid).thumbnail_width_ratio,
             f64::from(0.35_f32)
         );
         images.thumbnail_width_ratio = 0.0;
         assert_eq!(
-            Settings::from_config(&MathConfig::default(), &images).thumbnail_width_ratio,
+            Settings::from_config(&MathConfig::default(), &images, &mermaid).thumbnail_width_ratio,
             THUMBNAIL_WIDTH_RATIO_FALLBACK
         );
     }
@@ -2444,23 +2657,50 @@ mod tests {
         let base = Settings::default();
         let source = r"\frac{a}{b}";
         let color = Some(Color::Rgb(1, 2, 3));
-        let digest = cache_digest(source, color, false, &base);
-        assert_eq!(digest, cache_digest(source, color, false, &base));
-        assert_ne!(digest, cache_digest(r"\frac{a}{c}", color, false, &base));
+        let digest = cache_digest(Kind::Latex, source, color, false, &base);
+        assert_eq!(
+            digest,
+            cache_digest(Kind::Latex, source, color, false, &base)
+        );
         assert_ne!(
             digest,
-            cache_digest(source, Some(Color::Rgb(1, 2, 4)), false, &base)
+            cache_digest(Kind::Latex, r"\frac{a}{c}", color, false, &base)
+        );
+        assert_ne!(
+            digest,
+            cache_digest(Kind::Latex, source, Some(Color::Rgb(1, 2, 4)), false, &base)
         );
         // Inline math is compiled differently, so it must not share a file.
-        assert_ne!(digest, cache_digest(source, color, true, &base));
+        assert_ne!(
+            digest,
+            cache_digest(Kind::Latex, source, color, true, &base)
+        );
 
         let mut changed = base.clone();
         changed.dpi += 1;
-        assert_ne!(digest, cache_digest(source, color, false, &changed));
+        assert_ne!(
+            digest,
+            cache_digest(Kind::Latex, source, color, false, &changed)
+        );
 
         let mut changed = base.clone();
         changed.preamble.push_str("\\newcommand{\\R}{\\mathbb{R}}");
-        assert_ne!(digest, cache_digest(source, color, false, &changed));
+        assert_ne!(
+            digest,
+            cache_digest(Kind::Latex, source, color, false, &changed)
+        );
+
+        // The same text as a Mermaid chart is a different render, so the two
+        // kinds must never share a cache file.
+        assert_ne!(
+            digest,
+            cache_digest(Kind::Mermaid, source, color, false, &base)
+        );
+        // Only LaTeX output depends on the preamble.
+        assert_eq!(
+            cache_digest(Kind::Mermaid, "graph LR\n  A-->B", None, false, &base),
+            cache_digest(Kind::Mermaid, "graph LR\n  A-->B", None, false, &changed)
+        );
     }
 
     #[test]
@@ -2474,6 +2714,151 @@ mod tests {
         fs::write(&path, b"junk").expect("write");
         assert!(read_cached_png(&path).is_none());
         assert!(!path.exists(), "corrupt entries must be removed");
+    }
+
+    /// A missing `mmdc` must surface as an install hint; the caller turns the
+    /// error into the fenced source, so the message is only ever logged.
+    #[test]
+    fn mermaid_without_the_command_reports_how_to_install_it() {
+        let mermaid = MermaidConfig {
+            command: "eix-no-such-mmdc-binary".into(),
+            ..MermaidConfig::default()
+        };
+        let settings =
+            Settings::from_config(&MathConfig::default(), &ImagesConfig::default(), &mermaid);
+        let error = mermaid_png("flowchart LR\n  A-->B", &settings).expect_err("no binary");
+        assert!(error.contains("not found"), "{error}");
+        assert!(error.contains("mermaid.command"), "{error}");
+    }
+
+    #[test]
+    fn mermaid_rejects_an_empty_diagram_before_spawning() {
+        let settings = Settings::default();
+        let error = mermaid_png("  \n ", &settings).expect_err("empty source");
+        assert!(error.contains("empty mermaid diagram"), "{error}");
+    }
+
+    /// Only executable names and timeouts reach the renderer; a blank command
+    /// falls back to `mmdc` so an empty config value cannot disable the path
+    /// with a confusing error.
+    #[test]
+    fn settings_normalize_mermaid_limits() {
+        let mermaid = MermaidConfig {
+            command: "  ".into(),
+            max_pixels: 4,
+            timeout_secs: 0,
+            ..MermaidConfig::default()
+        };
+        let settings =
+            Settings::from_config(&MathConfig::default(), &ImagesConfig::default(), &mermaid);
+        assert_eq!(settings.mermaid_command, "mmdc");
+        assert_eq!(settings.mermaid_max_pixels, 16);
+        assert_eq!(settings.mermaid_timeout, Duration::from_secs(1));
+    }
+
+    /// Write an executable stand-in for `mmdc`. Tests drive the real spawn,
+    /// timeout and PNG checks without needing Node or a headless Chromium.
+    #[cfg(unix)]
+    fn stub_command(dir: &TempDir, body: &str) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path.join("fake-mmdc");
+        fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write stub");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod stub");
+        path.to_string_lossy().into_owned()
+    }
+
+    #[cfg(unix)]
+    fn mermaid_settings(command: &str, max_pixels: u32, timeout_secs: u64) -> Settings {
+        let mermaid = MermaidConfig {
+            command: command.into(),
+            max_pixels,
+            timeout_secs,
+            ..MermaidConfig::default()
+        };
+        Settings::from_config(&MathConfig::default(), &ImagesConfig::default(), &mermaid)
+    }
+
+    /// The diagram the stub writes, so the assertions can compare byte for byte.
+    #[cfg(unix)]
+    fn stub_diagram(dir: &TempDir, size: u32) -> PathBuf {
+        let path = dir.path.join("diagram.png");
+        RgbaImage::from_pixel(size, size, Rgba([1, 2, 3, 255]))
+            .save(&path)
+            .expect("write png");
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mermaid_png_uses_the_configured_command_and_output() {
+        let dir = TempDir::create().expect("temp dir");
+        let diagram = stub_diagram(&dir, 8);
+        let command = stub_command(
+            &dir,
+            &format!(
+                r#"out=
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --output) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+cp '{}' "$out""#,
+                diagram.display()
+            ),
+        );
+        let png = mermaid_png(
+            "flowchart LR\n  A-->B",
+            &mermaid_settings(&command, 4096, 60),
+        )
+        .expect("stub renders");
+        assert_eq!(png, fs::read(&diagram).expect("read png"));
+    }
+
+    /// A chart that exceeds the limit is refused after decoding, so a runaway
+    /// `mmdc` run cannot push an enormous raster into the terminal encoder.
+    #[cfg(unix)]
+    #[test]
+    fn mermaid_png_refuses_diagrams_over_max_pixels() {
+        let dir = TempDir::create().expect("temp dir");
+        let diagram = stub_diagram(&dir, 32);
+        let command = stub_command(&dir, &format!("cp '{}' \"$4\"", diagram.display()));
+        // The stub ignores the flags and writes over whatever `--output` names,
+        // which is argv slot 4 in the fixed argument order used here.
+        let error = mermaid_png("graph TD\n  A-->B", &mermaid_settings(&command, 16, 60))
+            .expect_err("too large");
+        assert!(error.contains("mermaid.max_pixels"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mermaid_png_reports_the_first_stderr_line() {
+        let dir = TempDir::create().expect("temp dir");
+        let command = stub_command(
+            &dir,
+            "echo '  ' >&2\necho 'Parse error on line 2' >&2\nexit 3",
+        );
+        let error = mermaid_png("graph TD\n  A--", &mermaid_settings(&command, 4096, 60))
+            .expect_err("fails");
+        assert!(error.contains("exited with"), "{error}");
+        assert!(error.contains("Parse error on line 2"), "{error}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mermaid_png_kills_a_hung_command() {
+        let dir = TempDir::create().expect("temp dir");
+        // `exec` so the kill reaches the sleeping process itself instead of
+        // leaving an orphan behind the shell.
+        let command = stub_command(&dir, "exec sleep 30");
+        let started = std::time::Instant::now();
+        let error = mermaid_png("graph TD\n  A-->B", &mermaid_settings(&command, 4096, 1))
+            .expect_err("times out");
+        assert!(error.contains("did not finish within 1s"), "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "stub was not killed"
+        );
     }
 
     #[test]

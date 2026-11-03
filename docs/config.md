@@ -358,22 +358,23 @@ global key such as `voice = "Ctrl-o"` if dictation should also work while the pr
 mode, at the cost of that control byte being reserved.
 
 `[git_changes]` configures the git changes window opened by `Space g`: which edge it docks to and how
-much of the frame it takes. Docked, the window takes 35% of the terminal's columns, and `Space g`
-keeps that same 35/65 edge when it opens the bands over the whole frame, so the preview never
-reflows behind it. The share keeps the window reading as a sidebar instead of a second pane at any
-terminal width. The window is otherwise
+much of the frame it takes. Docked, the window takes 25% of the terminal's columns, and `Space g`
+keeps that same 25/75 edge when it opens the bands over the whole frame, so the preview never
+reflows behind it. `percent` moves that share (10-60); the share keeps the window reading as a
+sidebar instead of a second pane at any terminal width. The window is otherwise
 read-only; it lists the staged, unstaged and untracked files of the focused session's workspace,
 with the branch, its ahead/behind position and the linked worktree name in the title.
 
 ```toml
 [git_changes]
 position = "left"   # or "right"
-width = 50          # optional: pin a column count (16-80) instead of 35%
+percent = 30        # optional: share of the frame (10-60), defaults to 25
+width = 50          # optional: pin a column count (16-80), which wins over percent
 ```
 
-Leave `width` out to follow the terminal. A width outside the bounds is a configuration error rather
-than a silent clamp. The window also hides itself when its width would leave the panes under 36
-columns.
+Leave `width` out to follow the terminal. A `width` or `percent` outside its bounds is a
+configuration error rather than a silent clamp. The window also hides itself when its width would
+leave the panes under 36 columns.
 
 ## 14. Notifications
 
@@ -432,6 +433,25 @@ Referenced blobs are never removed by retention.
 | `max_source_bytes` | Reject longer formulas before invoking TeX |
 | `min_scale` / `max_rows` | Fall back to ASCII instead of shrinking further |
 | `preamble` | Extra LaTeX preamble; global-only |
+
+`[mermaid]` renders `mermaid` fenced blocks through mermaid-cli. The TUI shells
+out to `mmdc`, so it needs Node and a headless Chromium
+(`npm install -g @mermaid-js/mermaid-cli`). Without the executable, or when a
+chart fails to render, the block keeps its syntax-highlighted source, and the
+reason is logged to the `math.log` in the data directory:
+
+`mmdc` looks for the Chromium that puppeteer downloaded. When it reports
+`Could not find Chrome`, point it at any installed browser by exporting
+`PUPPETEER_EXECUTABLE_PATH=/usr/bin/chromium` (or wherever Chrome lives) in the
+environment that starts `eix`; the renderer inherits it. Charts are rendered
+only when they scroll into view, because each one launches a browser.
+
+| Key | Meaning |
+| --- | --- |
+| `images` | Render `mermaid` fences through `mmdc` (default `true`) |
+| `command` | Executable name or path, resolved through `PATH` (default `mmdc`) |
+| `max_pixels` | Refuse charts wider or taller than this (default `4096`) |
+| `timeout_secs` | Wall-clock limit per chart; Chromium startup dominates (default `60`) |
 
 ## 17. Compatibility with other harnesses
 
