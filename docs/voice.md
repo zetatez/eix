@@ -205,12 +205,16 @@ text you see is either the model's edit or the transcript it agreed with.
 There is no separate voice client: the normal TUI owns the microphone and
 writes into the prompt like typing does.
 
-- Holding `Ctrl-o` dictates while the key is down and stops on release. It
-  needs the kitty keyboard protocol's event-type reporting; without it the key
-  falls back to a toggle (second press stops) and `max_utterance_ms` bounds a
-  session left running by accident. `Ctrl-o` travels as its own control byte,
-  so terminals without keyboard disambiguation still deliver it, unlike
-  `Ctrl-m` and `Ctrl-i`, which arrive as `Enter` and `Tab`.
+- Holding `Space m` (`leader m`) dictates while the key is down and stops on
+  release. It needs the kitty keyboard protocol's event-type reporting; without
+  it the key falls back to a toggle (second press stops) and
+  `max_utterance_ms` bounds a session left running by accident. The chord only
+  reaches the microphone from normal mode; `[keys] voice = "Ctrl-o"` restores a
+  global key for dictation while the prompt is in insert mode.
+- While capture is open a popup above the prompt draws the last two seconds as
+  a waveform and shows the current level in its title. A flat trace means the
+  speech gate is not being crossed, which is the common case when the wrong
+  input device is selected.
 - `/voice` starts listening. Speech opens an utterance (`asr.start`), audio is
   sent in 100 ms batches (`asr.pcm`), silence closes it (`asr.finish`), and the
   next sentence starts a new one without re-arming.

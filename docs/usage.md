@@ -109,17 +109,17 @@ eix [--session ID]
 | Key | Action |
 | --- | --- |
 | `F1` | Toggle searchable help |
-| `Ctrl-o` (hold) | Hold to talk; release to stop and transcribe |
+| `Space m` (hold) | Hold to talk; release to stop and transcribe |
 | `Ctrl-p` | Command palette |
 | `Ctrl-t` | Cycle reasoning level |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
 | `Space o` / `Space h` | Session picker / input timeline |
-| `Space f` / `Space s` / `Space g` | File picker / content search / git picker |
+| `Space f` / `Space s` | File picker / content search |
 | `Space n` / `Space W` | New session / move into a new worktree |
 | `Space a` / `Space b` | Approval inbox / background processes |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabbed / Fibonacci layout |
 | `Space l` / `Space x` | Cycle layout (including fibonacci-diagonal / grid / stack-hori / stack-vert) / abort the current turn |
-| `Space e` | Open the git changes window: the whole frame becomes the panel plus the diff preview, with no prompt box. `Esc`/`i`/`q` hands the frame back to the sessions: no leader chord reaches inside the window, so `Space e` opens it but does not close it again. Three bands are always on screen, each showing one of its panels; `1` files / `2` branches / `3` commits focus a band and restore the panel it last showed, `h`/`l` step to the band above/below and wrap around, `]`/`[` cycle inside the focused band. Top: files (branch, ahead/behind and linked worktree in the title; staged / unstaged / untracked nested into directories; `j/k` move, `Ctrl-e`/`Ctrl-y` half-page, `Ctrl-f`/`Ctrl-b` page, `v` starts a range that `j/k` extends (`Esc` cancels the range before it can close the window, and `s`/`u`/`d` then act on every row it covers), `Space` or `s` stages, `u` unstages, `d` discards after confirming, `a` stages everything, `D` discards every unstaged change, `c` commit the index in a dialog, `C` amends it, `?` lists the keys, `Tab` folds a directory, `z` folds a stage, `/` filters, `p` puts the path in the prompt), worktrees (`n` adds one from a typed path, `d` removes it) and submodules. Middle: branches (`Enter` checks out, `R` renames it (the dialog opens pre-filled), `c` copies its name, `m` merges it into the checked-out branch, `n` creates one from a typed name, `d` deletes), remote branches and tags (`Enter` previews, `c` copies its name, `d` deletes a tag). Bottom: commits (`c` copies the commit, `v` cherry-picks it onto the checked-out branch, `V` aborts a conflicted pick), reflog and stash (`a` apply, `x` pop, `d` drop, `S` stashes with an optional message). `Enter` on a file opens a line cursor over its diff in the right pane (`j`/`k` move, `g`/`G` jump, `Space`/`s`/`u` stage or unstage the line or the `v` range, `Esc` returns to the files), `o` opens the full text, `F` fetches, `L` pulls, `P` pushes, `r` rescans. |
+| `Space g` | Open the git changes window: the whole frame becomes the panel plus the diff preview, with no prompt box. `Esc`/`i`/`q` hands the frame back to the sessions: no leader chord reaches inside the window, so `Space g` opens it but does not close it again. Three bands are always on screen, each showing one of its panels; `1` files / `2` branches / `3` commits focus a band and restore the panel it last showed, `h`/`l` step to the band above/below and wrap around, `]`/`[` cycle inside the focused band. Top: files (branch, ahead/behind and linked worktree in the title; staged / unstaged / untracked nested into directories; `j/k` move, `Ctrl-e`/`Ctrl-y` half-page, `Ctrl-f`/`Ctrl-b` page, `v` starts a range that `j/k` extends (`Esc` cancels the range before it can close the window, and `s`/`u`/`d` then act on every row it covers), `Space` or `s` stages, `u` unstages, `d` discards after confirming, `a` stages everything, `D` discards every unstaged change, `c` commit the index in a dialog, `C` amends it, `?` lists the keys, `Tab` folds a directory, `z` folds a stage, `/` filters, `p` puts the path in the prompt), worktrees (`n` adds one from a typed path, `d` removes it) and submodules. Middle: branches (`Enter` checks out, `R` renames it (the dialog opens pre-filled), `c` copies its name, `m` merges it into the checked-out branch, `n` creates one from a typed name, `d` deletes), remote branches and tags (`Enter` previews, `c` copies its name, `d` deletes a tag). Bottom: commits (`c` copies the commit, `v` cherry-picks it onto the checked-out branch, `V` aborts a conflicted pick), reflog and stash (`a` apply, `x` pop, `d` drop, `S` stashes with an optional message). `Enter` on a file opens a line cursor over its diff in the right pane (`j`/`k` move, `g`/`G` jump, `Space`/`s`/`u` stage or unstage the line or the `v` range, `Esc` returns to the files), `o` opens the full text, `F` fetches, `L` pulls, `P` pushes, `r` rescans. |
 | `Tab` / `Shift-Tab` | Switch execution mode |
 | `Ctrl-1…9` | Focus the Nth session (requires the kitty keyboard protocol) |
 | `Enter` / `Esc Esc Esc` | Send or queue the prompt / abort and return to the transcript |
@@ -256,9 +256,10 @@ Editor side:
 
 `[voice]` is enabled by default, but audio is **only captured when you ask for it**:
 
-- `Ctrl-o` holds to talk and stops and transcribes on release (this needs key-release reporting,
-  that is, the kitty keyboard protocol; terminals without it degrade to press-once-to-toggle, with
-  a 60-second ceiling as a backstop).
+- `Space m` (`leader m`) holds to talk and stops and transcribes on release (this needs key-release
+  reporting, that is, the kitty keyboard protocol; terminals without it degrade to
+  press-once-to-toggle, with a 60-second ceiling as a backstop). A waveform popup above the prompt
+  shows the last two seconds while capture is open.
 - `/voice` starts and stops manually, which suits long passages.
 
 The engine is chosen automatically: `sherpa` when SenseVoice is installed, otherwise `whisper`.

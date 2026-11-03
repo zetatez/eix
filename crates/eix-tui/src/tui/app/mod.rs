@@ -105,6 +105,10 @@ const RUNNING_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "
 /// How long each spinner frame stays on screen. The event loop shortens its
 /// tick to this while a session is running so the rotation stays smooth.
 pub(super) const SPINNER_FRAME: Duration = Duration::from_millis(100);
+/// Levels kept for the dictation waveform. The capture helper reports one
+/// level per 20 ms frame, so 96 samples cover the two seconds the popup shows
+/// and stay cheap to shift on every frame.
+pub(super) const VOICE_WAVE_SAMPLES: usize = 96;
 
 /// "Build" is the longest execution-mode label. Pad every mode badge to this
 /// width so the rest of the statusline never moves when the mode changes.
@@ -2517,6 +2521,10 @@ pub struct App {
     /// The hold-to-dictate key is down. Cleared by the release, so a terminal
     /// that never reports one cannot leave capture running.
     voice_hold: bool,
+    /// Recent input levels, oldest first, newest last. The dictation popup
+    /// draws them as a waveform; kept apart from `voice` so the level meter in
+    /// the status bar and the scrolling history cannot disagree.
+    voice_wave: VecDeque<f32>,
     error: Option<String>,
     /// Config problems the user has not dismissed yet. Kept apart from
     /// `error` because a successful request clears that one, and a setting
@@ -3935,10 +3943,6 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "prompt & transcript: search file contents and insert @path:line",
             },
             HelpEntry {
-                key: "Space g",
-                description: "insert a git worktree path or branch name",
-            },
-            HelpEntry {
                 key: "Space h",
                 description: "search this session's user-input history and jump",
             },
@@ -3947,8 +3951,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "workspace file picker",
             },
             HelpEntry {
-                key: "Space e",
-                description: "open the git changes window: the whole frame becomes the panel and the diff preview, with no prompt box; Esc/i/q returns to the sessions, which is where the leader (and Space e) works again: no leader chord reaches inside (three bands are always on screen: top 1 files/worktrees/submodules, middle 2 branches/remote branches/tags, bottom 3 commits/reflog/stash; h/l step to the band above/below and wrap around; ]/[ cycles the band the cursor is in · files: j/k move, Space or s stage, u unstage, d discard, c commit in a dialog, Tab folds a directory, z folds a stage, / filters, p puts the path in the prompt · worktrees: n adds one from a typed path, d removes it · branches: Enter checks out, m merges, n new in a dialog, d delete · remote branches/tags/reflog: Enter previews, tags d deletes · commits: c copies the commit, v cherry-picks it onto the checked-out branch, V aborts a conflicted pick · stash: a apply, x pop, d drop, S stash · F fetch, L pull, P push, r refresh, Enter/o opens the full text)",
+                key: "Space g",
+                description: "open the git changes window: the whole frame becomes the panel and the diff preview, with no prompt box; Esc/i/q returns to the sessions, which is where the leader (and Space g) works again: no leader chord reaches inside (three bands are always on screen: top 1 files/worktrees/submodules, middle 2 branches/remote branches/tags, bottom 3 commits/reflog/stash; h/l step to the band above/below and wrap around; ]/[ cycles the band the cursor is in · files: j/k move, Space or s stage, u unstage, d discard, c commit in a dialog, Tab folds a directory, z folds a stage, / filters, p puts the path in the prompt · worktrees: n adds one from a typed path, d removes it · branches: Enter checks out, m merges, n new in a dialog, d delete · remote branches/tags/reflog: Enter previews, tags d deletes · commits: c copies the commit, v cherry-picks it onto the checked-out branch, V aborts a conflicted pick · stash: a apply, x pop, d drop, S stash · F fetch, L pull, P push, r refresh, Enter/o opens the full text)",
             },
         ],
     },

@@ -93,6 +93,7 @@ impl App {
         // A file has no live level; the microphone starts at zero until the
         // first frame arrives.
         self.voice = file.is_none().then_some(0.0);
+        self.voice_wave.clear();
         self.voice_hold = hold && file.is_none();
         // A new dictation starts its own rewrite batch, so text left over from
         // the previous one must not be refined again.
@@ -118,6 +119,7 @@ impl App {
             VoiceEvent::Level(level) => {
                 if self.voice.is_some() {
                     self.voice = Some(level);
+                    self.push_voice_wave(level);
                 }
             }
             VoiceEvent::End { spoken_ms, capped } => {
@@ -130,6 +132,7 @@ impl App {
             VoiceEvent::Done => {
                 self.voice = None;
                 self.voice_hold = false;
+                self.voice_wave.clear();
                 // Capture is over but the transcripts may still be in flight,
                 // so the status must not claim the session is finished.
                 if self.refine_dictation(tx) {
@@ -144,6 +147,7 @@ impl App {
             VoiceEvent::Error(message) => {
                 self.voice = None;
                 self.voice_hold = false;
+                self.voice_wave.clear();
                 self.voice_utterances.clear();
                 self.voice_inserted.clear();
                 self.voice_dictation.clear();
@@ -152,6 +156,16 @@ impl App {
                 self.status = "voice failed".into();
             }
         }
+    }
+
+    /// Append one level to the waveform, dropping the oldest once the popup's
+    /// two-second window is full. Levels outside 0..=1 are clamped so a noisy
+    /// device cannot push the waveform off its own rows.
+    fn push_voice_wave(&mut self, level: f32) {
+        if self.voice_wave.len() == VOICE_WAVE_SAMPLES {
+            self.voice_wave.pop_front();
+        }
+        self.voice_wave.push_back(level.clamp(0.0, 1.0));
     }
 
     /// Run a `/command` line. `clear_prompt` is false for the `:` command

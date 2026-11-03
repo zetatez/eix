@@ -2472,7 +2472,7 @@ pub(super) fn leader_action(ch: char) -> Option<&'static str> {
         'o' => "sessions",
         'f' => "fzf",
         's' => "grep",
-        'g' => "git",
+        'g' => "git_changes",
         'h' => "timeline",
         'c' => "colorscheme",
         'b' => "processes",
@@ -3126,10 +3126,13 @@ mod tests {
     }
 
     #[test]
-    fn leader_g_opens_git_picker() {
+    fn leader_g_opens_the_git_window() {
         let mut editor = editor_with("");
         let _ = key(&mut editor, KeyCode::Char(' '));
-        assert_eq!(key(&mut editor, KeyCode::Char('g')), Outcome::Action("git"));
+        assert_eq!(
+            key(&mut editor, KeyCode::Char('g')),
+            Outcome::Action("git_changes")
+        );
     }
 
     #[test]

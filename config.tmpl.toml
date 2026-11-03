@@ -447,9 +447,6 @@ quit = "Ctrl-c, Ctrl-d, Z"
 help = "F1"
 models = "Ctrl-/, Ctrl-_, Ctrl-7"
 cycle_reasoning = "Ctrl-t"
-# Hold to dictate, release to stop. Needs a terminal that reports key release
-# events (kitty keyboard protocol); elsewhere the second press stops instead.
-voice = "Ctrl-o"
 palette = "Ctrl-p"
 page_up = "PageUp, Ctrl-b, Ctrl-u"
 page_down = "PageDown, Ctrl-f"
@@ -473,9 +470,16 @@ tab_9 = "Ctrl-9"
 new_session = "leader n"
 new_worktree = "leader W"
 sessions = "leader o"
+# Hold to dictate, release to stop. Needs a terminal that reports key release
+# events (kitty keyboard protocol); elsewhere the second press stops instead.
+# A leader chord only reaches the microphone from normal mode; set a key such
+# as "Ctrl-o" here if dictation should work while typing.
+voice = "leader m"
 files = "leader f"
 grep = "leader s"
-git = "leader g"
+# The worktree/branch picker has no default chord: `/git` opens it. Binding
+# `git` to a leader chord takes that key from whatever else uses it (the git
+# window below defaults to `leader g`).
 timeline = "leader h"
 processes = "leader b"
 inbox = "leader a"
@@ -486,7 +490,7 @@ layout_tabby = "leader t"
 layout_fibonacci = "leader r"
 layout_hacker = "leader d"
 layout_cycle = "leader l"
-git_changes = "leader e"
+git_changes = "leader g"
 
 # --- Git changes -----------------------------------------------------------
 # The git window for the focused session's workspace, laid out like lazygit's

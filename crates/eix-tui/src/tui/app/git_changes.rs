@@ -168,7 +168,7 @@ fn parse_hunk_start(header: &str) -> Option<(usize, usize)> {
 }
 
 /// The cursor row's background: tinted harder while the window owns the keys
-/// than while it waits in the background, so `Space e` focus is visible at a
+/// than while it waits in the background, so `Space g` focus is visible at a
 /// glance instead of only on the border.
 fn git_changes_selection(theme: Theme, focused: bool) -> Color {
     if !focused {
@@ -879,7 +879,7 @@ fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32) {
 
 pub(super) struct GitChanges {
     pub enabled: bool,
-    /// True while `Space e` shows the panel over the whole frame.
+    /// True while `Space g` shows the panel over the whole frame.
     pub fullscreen: bool,
     /// Body edge the panel docks to.
     pub position: GitChangesPosition,
@@ -1303,13 +1303,13 @@ impl App {
     }
 
     pub(super) fn toggle_git_changes(&mut self) {
-        // `Space e` opens the window from the prompt. Inside it the leader is
+        // `Space g` opens the window from the prompt. Inside it the leader is
         // off and `Esc`/`i`/`q` close it, so the toggle only ever closes from
         // the prompt or a configured binding.
         if self.git_changes.enabled
             && (self.git_changes.fullscreen || self.focus == Focus::GitChanges)
         {
-            // Closing hands the frame back to the panes; `Space e` opens it
+            // Closing hands the frame back to the panes; `Space g` opens it
             // again once the prompt has the keys.
             self.git_changes.fullscreen = false;
             self.set_git_changes_enabled(false);
@@ -1318,7 +1318,7 @@ impl App {
             return;
         }
         self.set_git_changes_enabled(true);
-        // `Space e` is a git window, not a strip: the three bands take the
+        // `Space g` is a git window, not a strip: the three bands take the
         // whole frame and the prompt box stays out of the way.
         self.git_changes.fullscreen = true;
         // Opening a docked window as a full-frame one is still an open, so the
@@ -1680,12 +1680,9 @@ impl App {
         if !self.git_changes_visible(area) {
             return None;
         }
-        let panel = Constraint::Length(if self.git_changes.fullscreen {
-            // Half the frame goes to the bands, the rest to the preview.
-            area.width / 2
-        } else {
-            self.git_changes_width(area)
-        });
+        // One width for both shapes: `Space g` keeps the sidebar's 35% edge
+        // (or the pinned `width`) instead of re-splitting the frame.
+        let panel = Constraint::Length(self.git_changes_width(area));
         let panes = Constraint::Min(20);
         let chunks = match self.git_changes.position {
             GitChangesPosition::Left => Layout::horizontal([panel, panes]).split(area),
@@ -2458,7 +2455,7 @@ impl App {
         text.push_str("  S          stash everything\n");
         text.push_str("  F L P      fetch / pull / push\n\n");
         text.push_str("window\n");
-        text.push_str("  Space e    opens the window from the session\n");
+        text.push_str("  Space g    opens the window from the session\n");
         text.push_str("  Esc i q    back to the session · no leader chords in here\n");
         self.open_text_view("git changes · keys", &text);
     }
@@ -5120,11 +5117,11 @@ mod tests {
         app.git_changes.enabled = true;
         app.focus_git_changes();
         let tx = tx();
-        // A leftover `Space e` from muscle memory must not close the window: the
+        // A leftover `Space g` from muscle memory must not close the window: the
         // leader belongs to the prompt, and Esc is the way out of here.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(app.git_changes.enabled, "Space e is not a chord in here");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.enabled, "Space g is not a chord in here");
         assert!(!app.pending_leader);
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(
@@ -5140,7 +5137,7 @@ mod tests {
         app.input.enter_normal();
 
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.enabled && app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::GitChanges));
 
@@ -5169,7 +5166,7 @@ mod tests {
         app.focus_git_changes();
         app.begin_leader();
         let tx = tx();
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.enabled, "the chord did not close the panel");
         assert!(!app.pending_leader);
     }
@@ -5418,7 +5415,7 @@ mod tests {
     }
 
     #[test]
-    fn the_unset_width_takes_a_third_of_the_frame() {
+    fn the_unset_width_takes_35_percent_of_the_frame() {
         let mut app = App::new(None);
         app.set_git_changes_layout(GitChangesPosition::Left, None);
         app.set_git_changes_enabled(true);
@@ -5436,6 +5433,15 @@ mod tests {
             .git_changes_body_split(Rect::new(0, 0, 60, 40))
             .expect("narrow split");
         assert_eq!(panel.width, 21);
+
+        // `Space g` opens the same split over the whole frame, so the edge
+        // between the bands and the preview stays where the sidebar put it.
+        app.git_changes.fullscreen = true;
+        let (panel, panes) = app
+            .git_changes_body_split(Rect::new(0, 0, 120, 40))
+            .expect("full-frame split");
+        assert_eq!(panel.width, 42);
+        assert_eq!(panes.width, 78);
     }
 
     /// A scratch git checkout with one commit and one local branch.
@@ -5919,7 +5925,7 @@ mod tests {
     }
 
     #[test]
-    fn space_e_opens_a_full_frame_window_with_no_prompt_box() {
+    fn space_g_opens_a_full_frame_window_with_no_prompt_box() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         let tx = tx();
 
@@ -5927,7 +5933,7 @@ mod tests {
         assert!(app.git_changes.enabled);
         assert!(
             app.git_changes.fullscreen,
-            "Space e is a window, not a strip"
+            "Space g is a window, not a strip"
         );
         assert!(matches!(app.focus, Focus::GitChanges));
         // Narrow terminals still show it: the panes are not sharing the frame.
@@ -5954,14 +5960,14 @@ mod tests {
             "no prompt box in the git window: {screen}"
         );
 
-        // `Esc` hands the frame back; the leader, and with it `Space e`, starts
+        // `Esc` hands the frame back; the leader, and with it `Space g`, starts
         // working again from the prompt.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(!app.git_changes.enabled);
         assert!(!app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::Input));
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.enabled, "the chord works again outside");
     }
 
@@ -6092,8 +6098,8 @@ mod tests {
             app.git_changes.op.is_none(),
             "Space runs nothing in the branch band"
         );
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
-        assert!(app.git_changes.enabled, "Space e did not close the window");
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.enabled, "Space g did not close the window");
 
         // Enter on the checked-out branch only says so.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
@@ -6225,7 +6231,7 @@ mod tests {
 
     #[test]
     fn the_focused_window_looks_different_from_the_background_one() {
-        // `Space e` hands the keys to the panel; that has to be visible on the
+        // `Space g` hands the keys to the panel; that has to be visible on the
         // frame itself, not only in what `Tab` does next.
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.set_git_changes_enabled(true);
@@ -6524,6 +6530,6 @@ mod tests {
         assert!(view.title.contains("git changes"));
         let body = view.lines.join("\n");
         assert!(body.contains("range select"), "{body}");
-        assert!(body.contains("Space e"), "{body}");
+        assert!(body.contains("Space g"), "{body}");
     }
 }

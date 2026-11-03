@@ -240,7 +240,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 - `Esc`：insert/visual → normal 并保持焦点；normal 下 500ms 内再按一次回到转录区。
 - `Enter` 在 insert 提交；normal 模式把当前 pane 的 session 提到第一位。
 - `@`（insert，行首/空白后）打开文件 picker；`<Space>o` / `<Space>g` / `<Space>h` 在 normal / 转录区打开
-  session picker / git picker / 用户输入 timeline。
+  session picker / git 窗口 / 用户输入 timeline。
 - picker：`Ctrl-J`/`Ctrl-K`（或 `↑`/`↓`）上下选择。
 - 不再有 `[input] backend` / `minimal` 配置，也没有外部编辑器回退路径。
 
@@ -362,7 +362,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `<Space>o` | 转录区 / 输入框 normal：session picker（已打开则聚焦，否则开新 pane） |
 | `<Space>f` | 工作区文件 picker（插入 `@path`） |
 | `<Space>s` | 搜索文件内容并插入 `@path:line` |
-| `<Space>g` | 转录区 / 输入框 normal：git picker（worktrees + branches） |
+| `<Space>g` | 转录区 / 输入框 normal：git 窗口（files / branches / commits / stash） |
 | `<Space>h` | 转录区 / 输入框 normal：当前 session 的 user-input timeline |
 | `<Space>b` | 后台进程 |
 | `<Space>a` | 跨 session 审批收件箱 |
@@ -1350,7 +1350,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 | `Space a` | 跨 session 审批收件箱 |
 | `Space f` | 文件 picker |
 | `Space s` | 搜索文件内容并插入 `@path:line` |
-| `Space g` | git picker（worktrees + branches） |
+| `Space g` | git 窗口（files/branches/commits/stash） |
 | `Space h` | 用户输入 timeline picker |
 | `Space b` | 后台进程列表 |
 | `Space v` | horizontal 布局 |

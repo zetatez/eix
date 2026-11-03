@@ -217,6 +217,14 @@ impl Keybinds {
         self.find(key, KeyScope::Normal, true)
     }
 
+    /// Whether `key` is the hold-to-dictate binding. A leader chord is consumed
+    /// as it opens the microphone, so the release arrives after the prefix is
+    /// gone and has to be matched against the chord table too.
+    pub fn dictation_key(&self, key: KeyEvent) -> bool {
+        self.global_action(key) == Some(KeyAction::Voice)
+            || self.leader_action(key) == Some(KeyAction::Voice)
+    }
+
     pub fn is_leader(&self, key: KeyEvent) -> bool {
         key_matches(self.leader, key)
     }
@@ -260,12 +268,6 @@ fn default_bindings() -> Vec<Binding> {
     }
 
     push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Normal);
-    // Hold to dictate. Ctrl-O is unbound everywhere else and, unlike a bare
-    // letter, cannot collide with a normal-mode command such as `g` or the
-    // `<leader>g` chord. It also reaches the process as its own control byte,
-    // so terminals without keyboard disambiguation still report it, unlike
-    // Ctrl-M and Ctrl-I, which share Enter and Tab.
-    push_direct(&mut bindings, KeyAction::Voice, "C-o", KeyScope::Global);
     push_direct(&mut bindings, KeyAction::PageUp, "PageUp", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-b", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-u", KeyScope::Normal);
@@ -297,9 +299,12 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::NewSession, "n"),
         (KeyAction::NewWorktree, "W"),
         (KeyAction::Sessions, "o"),
+        // Hold-to-dictate. A leader chord keeps the plain letters for typing
+        // and sits next to `n`/`f`/`g`, but it only reaches the microphone
+        // from normal mode; `[keys] voice = "Ctrl-o"` restores a global key.
+        (KeyAction::Voice, "m"),
         (KeyAction::Files, "f"),
         (KeyAction::Grep, "s"),
-        (KeyAction::Git, "g"),
         (KeyAction::Timeline, "h"),
         (KeyAction::Processes, "b"),
         (KeyAction::Inbox, "a"),
@@ -310,7 +315,7 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutFibonacci, "r"),
         (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
-        (KeyAction::GitChanges, "e"),
+        (KeyAction::GitChanges, "g"),
     ] {
         push_leader(&mut bindings, action, spec);
     }
@@ -536,9 +541,16 @@ mod tests {
             binds.global_action(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(KeyAction::Quit)
         );
+        // Dictation is a leader chord so the plain letters stay free for typing
+        // and no control byte has to survive every terminal.
+        assert_eq!(
+            binds.leader_action(key(KeyCode::Char('m'), KeyModifiers::NONE)),
+            Some(KeyAction::Voice)
+        );
+        assert!(binds.dictation_key(key(KeyCode::Char('m'), KeyModifiers::NONE)));
         assert_eq!(
             binds.global_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
-            Some(KeyAction::Voice)
+            None
         );
         assert_eq!(
             binds.global_action(key(KeyCode::Char('g'), KeyModifiers::CONTROL)),
@@ -571,7 +583,9 @@ mod tests {
         );
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('g'), KeyModifiers::NONE)),
-            Some(KeyAction::Git)
+            // The git picker lost its chord: `Space g` is the git window now,
+            // and `/git` still opens the picker from the prompt.
+            Some(KeyAction::GitChanges)
         );
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('o'), KeyModifiers::NONE)),
@@ -600,9 +614,10 @@ mod tests {
         );
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
-            Some(KeyAction::GitChanges)
+            None
         );
-        // The git picker moved from Space G to Space g with the sessions merge.
+        // The git picker has no chord of its own: `/git` opens it, and
+        // `Space g` belongs to the git window.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('G'), KeyModifiers::SHIFT)),
             None

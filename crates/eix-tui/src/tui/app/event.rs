@@ -1583,7 +1583,7 @@ impl App {
             // Hold-to-dictate ends on key-up. Terminals that do not report
             // release events never reach this branch; there the second press
             // stops instead, and the utterance cap bounds it either way.
-            if self.voice_hold && self.keybinds.global_action(key) == Some(KeyAction::Voice) {
+            if self.voice_hold && self.keybinds.dictation_key(key) {
                 self.voice_stop(tx);
             }
             return;
@@ -1591,9 +1591,16 @@ impl App {
         // Holding the key auto-repeats; only the first press may start, or the
         // second press may stop. Repeats would otherwise toggle capture off
         // immediately.
-        if key.kind == KeyEventKind::Repeat
-            && self.keybinds.global_action(key) == Some(KeyAction::Voice)
-        {
+        if key.kind == KeyEventKind::Repeat && self.keybinds.dictation_key(key) {
+            return;
+        }
+        // A terminal that reports no release events never reaches the branch
+        // above, so the second press has to close the utterance. This runs
+        // before any dispatch: after the leader prefix opened the microphone it
+        // is gone, and the bare chord key would otherwise fall through to the
+        // editor instead of toggling capture off.
+        if self.voice_hold && self.keybinds.dictation_key(key) {
+            self.voice_stop(tx);
             return;
         }
         // Any other key breaks the double-Ctrl-W gesture, so a later Ctrl-W
@@ -1791,7 +1798,7 @@ impl App {
     pub(super) fn begin_leader(&mut self) {
         self.pending_leader = true;
         self.leader_status_backup = Some(std::mem::take(&mut self.status));
-        self.status = "leader: f/g/s · n new · o sessions · e files tree · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
+        self.status = "leader: f/g/s · n new · o sessions · m dictate · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
             .into();
     }
 

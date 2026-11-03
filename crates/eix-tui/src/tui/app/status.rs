@@ -22,6 +22,113 @@ impl App {
         );
     }
 
+    /// Live dictation waveform. The microphone can be open on a silent room, and
+    /// a level meter in the status bar is easy to miss, so the popup shows the
+    /// last two seconds: a flat line means nothing reaches the speech gate, and
+    /// a moving trace confirms the words are being heard.
+    pub(super) fn draw_voice_wave(&self, frame: &mut Frame, area: Rect, prompt: Rect) {
+        let Some(level) = self.voice else {
+            return;
+        };
+        if area.width < 28 || area.height < 9 {
+            return;
+        }
+        let width = ((area.width as u32 * 2 / 5) as u16).clamp(28, 56);
+        let height = 7;
+        // Sit directly above the prompt box so neither the draft nor its border
+        // is covered while the user watches the trace; on a short terminal it
+        // slides up instead of being clipped at the bottom.
+        let y = prompt.y.saturating_sub(height).max(area.y);
+        let rect = Rect {
+            x: area.x + area.width.saturating_sub(width) / 2,
+            y,
+            width,
+            height: height.min(area.bottom().saturating_sub(y)),
+        };
+        let background = dialog_background(self.theme);
+        let accent = composer_accent(self.theme);
+        let muted = composer_muted(self.theme);
+
+        let rows = height.saturating_sub(2) as usize;
+        let middle = rows / 2;
+        let columns = width.saturating_sub(2) as usize;
+        // Oldest sample first, newest at the right edge. Empty history draws
+        // flat, which is the truthful reading for a microphone that just opened.
+        let samples: Vec<f32> = self
+            .voice_wave
+            .iter()
+            .rev()
+            .take(columns)
+            .copied()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let pad = columns.saturating_sub(samples.len());
+        let mut lines: Vec<Line<'static>> = Vec::with_capacity(rows);
+        for row in 0..rows {
+            let mut spans: Vec<Span<'static>> = Vec::with_capacity(columns);
+            for column in 0..columns {
+                let sample = column.checked_sub(pad).and_then(|index| samples.get(index));
+                let filled = sample.is_some_and(|sample| {
+                    let bars = (sample * middle as f32).round() as usize;
+                    let distance = row.abs_diff(middle);
+                    distance <= bars
+                });
+                let text = if filled { "█" } else { " " };
+                let color = match sample {
+                    // Louder samples brighten, so a hot input is obvious at a
+                    // glance without a legend.
+                    Some(sample) if filled && *sample > 0.6 => accent,
+                    Some(_) if filled => muted,
+                    _ => muted,
+                };
+                spans.push(Span::styled(
+                    text,
+                    Style::default().fg(color).bg(background),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+
+        // The current level is summarised in the title: the waveform scrolls, so
+        // the rightmost column alone is hard to read at a glance.
+        let percent = (level * 100.0).round().clamp(0.0, 100.0) as u32;
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(accent).bg(background))
+            .style(Style::default().bg(background))
+            .title(Span::styled(
+                format!(" dictating · mic {percent}% "),
+                Style::default()
+                    .fg(accent)
+                    .bg(background)
+                    .add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom(Span::styled(
+                // Only a key-started dictation ends on release; `/voice` opened
+                // the microphone with nothing to let go, so pointing at the key
+                // would leave the user holding a key that does not exist.
+                if self.voice_hold {
+                    " release to stop "
+                } else {
+                    " /voice off to stop "
+                },
+                Style::default().fg(muted).bg(background),
+            ));
+        frame.render_widget(Clear, rect);
+        frame.render_widget(
+            Paragraph::new(lines).block(block).style(
+                Style::default()
+                    .fg(composer_text(self.theme))
+                    .bg(background),
+            ),
+            rect,
+        );
+        repaint_overlay(frame, rect);
+    }
+
     /// Some failures are already explained by the surface that caused them.
     /// Do not repeat them as a toast while that surface is still open.
     pub(super) fn status_warning_is_redundant(&self) -> bool {

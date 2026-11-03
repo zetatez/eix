@@ -80,6 +80,7 @@ impl App {
             voice_refining: None,
             voice_preview: None,
             voice_hold: false,
+            voice_wave: VecDeque::new(),
             error: None,
             config_problem: None,
             quit_on_dismiss: false,

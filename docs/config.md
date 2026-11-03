@@ -337,7 +337,7 @@ written as `leader X`:
 ```toml
 [keys]
 leader = "Space"
-voice = "Ctrl-o"
+voice = "leader m"
 new_session = "leader n"
 ```
 
@@ -347,9 +347,15 @@ every action the default keymap binds, grouped as global keys, session tabs, and
 A misspelled name is skipped without an error and the action keeps its default binding, so verify a
 rebind by pressing the new key.
 
-`[git_changes]` configures the git changes window opened by `Space e`: which edge it docks to and how
-much of the frame it takes. Docked, the window takes 35% of the terminal's columns, which keeps it
-reading as a sidebar instead of a second pane at any terminal width. The window is otherwise
+`voice` defaults to the `leader m` chord, which only reaches the microphone from normal mode. Set a
+global key such as `voice = "Ctrl-o"` if dictation should also work while the prompt is in insert
+mode, at the cost of that control byte being reserved.
+
+`[git_changes]` configures the git changes window opened by `Space g`: which edge it docks to and how
+much of the frame it takes. Docked, the window takes 35% of the terminal's columns, and `Space g`
+keeps that same 35/65 edge when it opens the bands over the whole frame, so the preview never
+reflows behind it. The share keeps the window reading as a sidebar instead of a second pane at any
+terminal width. The window is otherwise
 read-only; it lists the staged, unstaged and untracked files of the focused session's workspace,
 with the branch, its ahead/behind position and the linked worktree name in the title.
 

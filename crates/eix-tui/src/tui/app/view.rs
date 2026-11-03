@@ -17,7 +17,7 @@ impl App {
         // closed popup stops re-sending its old rectangle.
         clear_repaint_hints(frame);
 
-        // `Space e` hands the whole frame to the git panel: no prompt box, no
+        // `Space g` hands the whole frame to the git panel: no prompt box, no
         // status bar, so every row belongs to the three bands.
         let fullscreen_git = self.git_changes.enabled && self.git_changes.fullscreen;
 
@@ -110,6 +110,9 @@ impl App {
         if self.config_problem.is_some() {
             self.draw_config_dialog(frame, area);
         }
+        // Above the panes but below the dialogs: a dictation in progress must
+        // not hide an error the user has to answer.
+        self.draw_voice_wave(frame, area, chunks[1]);
         if self.error.is_some() {
             self.draw_error_dialog(frame, area);
         }
@@ -139,9 +142,13 @@ impl App {
     /// Whether an open pane is showing the running spinner. The event loop
     /// ticks faster while this is true so the animation advances smoothly.
     pub fn animating(&self) -> bool {
-        self.views
-            .iter()
-            .any(|view| view.session.status == SessionStatus::Running)
+        // An open microphone animates the dictation waveform, so it needs the
+        // fast tick even while every session is idle.
+        self.voice.is_some()
+            || self
+                .views
+                .iter()
+                .any(|view| view.session.status == SessionStatus::Running)
     }
 
     /// Show a config problem on the first frame instead of letting the app

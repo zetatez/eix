@@ -169,16 +169,16 @@ eix [--session ID]
 | ---                               | ---                                                          |
 | `F1`                              | Searchable help                                              |
 | `Ctrl-t`                          | Cycle reasoning effort                                       |
-| `Ctrl-o` (hold)                   | Dictate while held; release stops and transcribes            |
+| `Space m` (hold)                  | Dictate while held; release stops and transcribes            |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                 |
 | `Ctrl-p`                          | Command palette                                              |
 | `Space o` / `Space h`             | Session picker / input timeline                              |
-| `Space f` / `Space s` / `Space g` | File / content / git picker                                  |
+| `Space f` / `Space s`             | File / content picker                                       |
 | `Space n` / `Space W`             | New session / move into a new worktree                       |
 | `Space a` / `Space b`             | Approval inbox / background processes                        |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabby / Fibonacci layout                        |
 | `Space l` / `Space x`             | Cycle layouts / abort the turn                               |
-| `Space e`                         | Open the git window (files/branches/commits/stash); `Esc` closes it, since no leader chord reaches inside |
+| `Space g`                         | Open the git window (files/branches/commits/stash); `Esc` closes it, since no leader chord reaches inside |
 | `Tab` / `Shift-Tab`               | Cycle execution mode forward / backward                      |
 | `Ctrl-1…9`                        | Focus the Nth open session (kitty keyboard protocol)         |
 | `Enter` / `Esc Esc Esc`           | Send or queue the prompt / abort or return to transcript    |
@@ -249,13 +249,16 @@ proxying, and editor-supplied `mcpServers` are not supported yet.
 
 ### Voice input
 
-Holding `Ctrl-o` dictates for as long as the key is down and stops on release; `/voice` starts the
-same capture without a key to hold, `/voice off` stops it, and `/voice file PATH` transcribes an
-existing 16 kHz mono PCM16 or WAV recording. Voice is enabled by default but never records on its
-own: the microphone opens only after one of those, so an idle session never touches it.
+Holding `Space m` (`leader m`) dictates for as long as the key is down and stops on release; a
+waveform popup above the prompt shows the last two seconds of input while it is open. `/voice`
+starts the same capture without a key to hold, `/voice off` stops it, and `/voice file PATH`
+transcribes an existing 16 kHz mono PCM16 or WAV recording. Voice is enabled by default but never
+records on its own: the microphone opens only after one of those, so an idle session never touches
+it. The chord only reaches the microphone from normal mode; `[keys] voice = "Ctrl-o"` restores a
+global key if dictation should also work while typing.
 
 Release events come from the kitty keyboard protocol, which every terminal in the kitty/modern-xterm
-lineage can send. Where they are missing, `Ctrl-o` behaves as a toggle: the second press stops, and
+lineage can send. Where they are missing, `Space m` behaves as a toggle: the second press stops, and
 the one-minute utterance cap bounds a forgotten session.
 
 Recognition runs locally. The daemon spawns `eix-asr` once per utterance and picks an engine from

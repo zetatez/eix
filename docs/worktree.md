@@ -124,9 +124,9 @@ The columns are the status marker, name, short session id, directory state (`ok`
 absolute path. `missing` means the directory was deleted by hand; the record stays until
 `git worktree prune` runs. When no session has a worktree, a single notice line is printed.
 
-In the TUI, `Space g` opens the git picker with the repository's worktrees and branches. Selecting
-an entry **inserts the path into the prompt** (handy for pointing the agent at that directory); it
-does not `cd` and does not switch sessions.
+In the TUI, `/git` opens the git picker with the repository's worktrees and branches. Selecting an
+entry **inserts the path into the prompt** (handy for pointing the agent at that directory); it does
+not `cd` and does not switch sessions. `Space g` is the git changes window instead.
 
 ## Integration: merging the branch back
 

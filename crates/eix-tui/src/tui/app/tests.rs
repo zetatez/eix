@@ -271,8 +271,10 @@ fn app_starts_in_normal_mode() {
 fn holding_the_dictation_key_opens_and_closes_the_microphone() {
     let mut app = App::new(None);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let key = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
 
+    // Dictation sits behind the leader, so the space opens the chord first.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(key, &tx);
     assert!(matches!(
         rx.try_recv(),
@@ -282,20 +284,18 @@ fn holding_the_dictation_key_opens_and_closes_the_microphone() {
 
     // Auto-repeat while the key stays down must not stop the capture.
     app.handle_key(
-        KeyEvent::new_with_kind(
-            KeyCode::Char('o'),
-            KeyModifiers::CONTROL,
-            KeyEventKind::Repeat,
-        ),
+        KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::NONE, KeyEventKind::Repeat),
         &tx,
     );
     assert!(app.voice_hold);
     assert!(rx.try_recv().is_err());
 
+    // The release arrives after the leader prefix is gone, so it has to be
+    // recognised from the chord table rather than a pending leader.
     app.handle_key(
         KeyEvent::new_with_kind(
-            KeyCode::Char('o'),
-            KeyModifiers::CONTROL,
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
             KeyEventKind::Release,
         ),
         &tx,
@@ -313,8 +313,8 @@ fn a_release_without_a_press_does_not_stop_typed_dictation() {
 
     app.handle_key(
         KeyEvent::new_with_kind(
-            KeyCode::Char('o'),
-            KeyModifiers::CONTROL,
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
             KeyEventKind::Release,
         ),
         &tx,
@@ -329,8 +329,9 @@ fn a_release_without_a_press_does_not_stop_typed_dictation() {
 fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let key = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let key = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
 
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(key, &tx);
     app.handle_event(
         Event::Voice(super::super::voice::VoiceEvent::Speech {
@@ -342,8 +343,8 @@ fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
     // acknowledged immediately and the transcript is computed afterwards.
     app.handle_key(
         KeyEvent::new_with_kind(
-            KeyCode::Char('o'),
-            KeyModifiers::CONTROL,
+            KeyCode::Char('m'),
+            KeyModifiers::NONE,
             KeyEventKind::Release,
         ),
         &tx,
@@ -365,6 +366,67 @@ fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
 
     assert_eq!(app.input.text(), "run the tests");
     assert!(app.voice_utterances.is_empty(), "the id is released");
+}
+
+#[test]
+fn dictation_draws_a_waveform_popup_and_clears_it_when_capture_ends() {
+    let mut app = App::new(None);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+    // Silence while the microphone is open still has to be visible: the popup
+    // is the confirmation that capture started at all.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE), &tx);
+    let rendered = render_text(&mut app, 80, 24);
+    assert!(rendered.contains("dictating"), "{rendered}");
+    assert!(rendered.contains("release to stop"), "{rendered}");
+    assert!(rendered.contains("mic 0%"), "{rendered}");
+
+    // The trace keeps its history, so a loud frame must widen it while a room
+    // stays flat. Compare a silent window against the same window with speech.
+    for _ in 0..8 {
+        app.handle_event(
+            Event::Voice(super::super::voice::VoiceEvent::Level(0.0)),
+            &tx,
+        );
+    }
+    let silent = render_text(&mut app, 80, 24);
+    let silent_bars = silent.chars().filter(|ch| *ch == '█').count();
+    for _ in 0..8 {
+        app.handle_event(
+            Event::Voice(super::super::voice::VoiceEvent::Level(0.9)),
+            &tx,
+        );
+    }
+    let loud = render_text(&mut app, 80, 24);
+    assert!(loud.contains("mic 90%"), "{loud}");
+    assert!(
+        loud.chars().filter(|ch| *ch == '█').count() > silent_bars,
+        "speech must draw a wider trace than silence:\n{silent}\n{loud}"
+    );
+
+    // A level outside 0..=1 is clamped, so a noisy device cannot overrun the
+    // rows the waveform is drawn into.
+    app.handle_event(
+        Event::Voice(super::super::voice::VoiceEvent::Level(4.0)),
+        &tx,
+    );
+    assert_eq!(app.voice_wave.back().copied(), Some(1.0));
+
+    // The history is bounded so a long dictation cannot grow the buffer without
+    // limit, and closing the microphone removes the popup entirely.
+    for _ in 0..(VOICE_WAVE_SAMPLES * 2) {
+        app.handle_event(
+            Event::Voice(super::super::voice::VoiceEvent::Level(0.3)),
+            &tx,
+        );
+    }
+    assert_eq!(app.voice_wave.len(), VOICE_WAVE_SAMPLES);
+
+    app.handle_event(Event::Voice(super::super::voice::VoiceEvent::Done), &tx);
+    assert!(app.voice_wave.is_empty());
+    let stopped = render_text(&mut app, 80, 24);
+    assert!(!stopped.contains("dictating"), "{stopped}");
 }
 
 #[test]
@@ -748,7 +810,7 @@ fn leader_h_opens_the_timeline_picker() {
 }
 
 #[test]
-fn leader_g_opens_git_while_leader_o_opens_sessions() {
+fn leader_g_opens_the_git_window_while_leader_o_opens_sessions() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(SessionView::new(
@@ -759,9 +821,12 @@ fn leader_g_opens_git_while_leader_o_opens_sessions() {
 
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-    let picker = app.picker.as_ref().expect("git picker");
-    assert_eq!(picker.kind, PickerKind::Git);
-    app.picker = None;
+    assert!(
+        app.git_changes.enabled,
+        "leader-g opens the git window, not the old picker"
+    );
+    assert!(app.picker.is_none());
+    app.toggle_git_changes();
 
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), &tx);
@@ -7081,10 +7146,11 @@ fn transcript_leader_matches_the_prompt_leader() {
 
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-    assert!(matches!(
-        app.picker.as_ref().map(|picker| picker.kind),
-        Some(PickerKind::Git)
-    ));
+    assert!(
+        app.git_changes.enabled,
+        "Space g opens the git window, not the old picker"
+    );
+    app.toggle_git_changes();
 
     app.picker = None;
     app.handle_key(
@@ -7539,7 +7605,7 @@ fn config_remaps_global_and_leader_actions() {
     ]));
 
     // Ctrl-G is no longer a default, and the sessions override replaces the
-    // leader-o default. Leader-g still opens the git picker. Ctrl-T wins over
+    // leader-o default. Leader-g opens the git window. Ctrl-T wins over
     // reasoning because overrides are matched first.
     app.handle_key(
         KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
@@ -7551,11 +7617,8 @@ fn config_remaps_global_and_leader_actions() {
     assert!(app.picker.is_none());
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-    assert!(matches!(
-        app.picker.as_ref().map(|picker| picker.kind),
-        Some(PickerKind::Git)
-    ));
-    app.picker = None;
+    assert!(app.git_changes.enabled, "leader-g opens the git window");
+    app.toggle_git_changes();
     app.handle_key(
         KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
         &tx,
@@ -8495,6 +8558,13 @@ fn only_a_running_pane_needs_the_fast_spinner_tick() {
     assert!(app.animating(), "a running pane needs the fast tick");
     app.views[0].session.status = SessionStatus::Idle;
     assert!(!app.animating(), "the spinner stops when the turn ends");
+
+    // An open microphone scrolls the dictation waveform, so it needs the same
+    // fast tick even though no session is running.
+    app.voice = Some(0.2);
+    assert!(app.animating(), "dictation animates the waveform");
+    app.voice = None;
+    assert!(!app.animating());
 }
 
 #[test]
