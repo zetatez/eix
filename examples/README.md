@@ -52,6 +52,9 @@ instead of replacing it, so keep the body focused on one way of working.
 | `test-design` | Choose the layer and cases for a test, and keep it deterministic |
 | `sql-performance` | Read the plan, then index or rewrite, and pay for the index |
 | `container-image` | Multi-stage Dockerfile: small runtime, cached layers, no secrets in history |
+| `eix-config-voice` | Install the local speech engine and model so `/voice` works offline |
+| `eix-config-latex` | Install TeX and converters so display math renders as terminal images |
+| `eix-doctor` | Audit environment, config, daemon and feature dependencies without changing settings |
 
 Skills stay out of the prompt until the model loads one with `use_skill`, so a large library costs
 nothing per request. `description` is what the model sees in the catalog: keep it to one line that

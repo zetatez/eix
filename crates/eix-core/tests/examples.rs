@@ -263,11 +263,31 @@ fn skills_load_and_reach_the_catalog() {
         "test-design",
         "sql-performance",
         "container-image",
+        "eix-config-voice",
+        "eix-config-latex",
+        "eix-doctor",
     ] {
         let skill = eix_core::find_skill(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));
         assert!(!skill.description.is_empty(), "{name} has no description");
         assert!(skill.body.len() > 500, "{name} body is too thin");
+        if matches!(name, "eix-config-voice" | "eix-config-latex") {
+            let mut snippets = 0;
+            for block in skill.body.split("```toml\n").skip(1) {
+                let snippet = block.split("```").next().unwrap();
+                let config: Config = toml::from_str(snippet)
+                    .unwrap_or_else(|error| panic!("{name} has invalid TOML: {error}"));
+                if name == "eix-config-voice" {
+                    assert!(config.voice.enabled);
+                    assert!(!config.voice.refine.enabled);
+                } else {
+                    assert!(config.math.images);
+                    assert_eq!(config.math.preamble, r"\newcommand{\R}{\mathbb{R}}");
+                }
+                snippets += 1;
+            }
+            assert!(snippets > 0, "{name} has no tested TOML example");
+        }
         assert!(
             skill.allowed_tools.is_empty(),
             "{name} should not restrict tools"
@@ -278,7 +298,12 @@ fn skills_load_and_reach_the_catalog() {
         );
     }
     let catalog = eix_core::available_skills_prompt(&skills, 8 * 1024);
-    for name in ["db-migration", "incident-response", "api-contract"] {
+    for name in [
+        "db-migration",
+        "incident-response",
+        "api-contract",
+        "eix-doctor",
+    ] {
         assert!(catalog.contains(name), "catalog omits {name}");
     }
     assert!(catalog.contains("use_skill"));
