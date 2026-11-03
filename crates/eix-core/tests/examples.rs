@@ -179,6 +179,9 @@ fn agents_load_with_roles_and_prompts() {
         "verifier",
         "api-designer",
         "architect",
+        "product-manager",
+        "backend-developer",
+        "frontend-developer",
     ] {
         let agent = eix_core::find_agent(&root, name, &CompatConfig::default())
             .unwrap_or_else(|| panic!("{name} did not load"));
@@ -200,6 +203,18 @@ fn agents_load_with_roles_and_prompts() {
     let test_writer = eix_core::find_agent(&root, "test-writer", &CompatConfig::default()).unwrap();
     assert!(test_writer.role.can_subagent());
     assert!(!test_writer.role.can_primary());
+    // The product and delivery roles are picked in the TUI and spawned alike,
+    // so `both` has to survive a frontmatter edit.
+    for name in [
+        "architect",
+        "product-manager",
+        "backend-developer",
+        "frontend-developer",
+    ] {
+        let agent = eix_core::find_agent(&root, name, &CompatConfig::default()).unwrap();
+        assert!(agent.role.can_primary(), "{name} must be selectable");
+        assert!(agent.role.can_subagent(), "{name} must be spawnable");
+    }
     // The built-in agent stays available alongside the examples.
     assert!(agents
         .iter()

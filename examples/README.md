@@ -31,6 +31,9 @@ Append the two config fragments the script prints, then `eix doctor` and `/reloa
 | `verifier.md` | subagent | Re-run the checks behind a "done" claim and report what actually holds |
 | `api-designer.md` | both | Design an API or wire format, with its compatibility class and migration path |
 | `architect.md` | both | Module boundaries and dependency direction, down to the shape of one module |
+| `product-manager.md` | both | Scope a request into a spec with acceptance criteria and explicit non-goals |
+| `backend-developer.md` | both | Implement a server-side change across data, domain, and request boundary |
+| `frontend-developer.md` | both | Implement a UI change in the app's own components, tokens, and states |
 
 Select a `both` agent in the TUI with `/agents`. A `subagent` agent is reachable only through the
 model's `spawn_agent` tool. The name comes from the filename; `role`, `description`, and `model` are
