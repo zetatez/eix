@@ -349,6 +349,13 @@ impl Editor {
         self.lines.iter().all(|line| line.is_empty())
     }
 
+    /// True when the cursor sits before the first character, so a Backspace here
+    /// would delete nothing. The host uses it to take back an attachment, which
+    /// is drawn before the draft and has no text of its own to delete.
+    pub fn at_start(&self) -> bool {
+        self.row == 0 && self.col == 0
+    }
+
     pub fn clear(&mut self) {
         *self = Self::new();
     }

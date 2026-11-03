@@ -74,7 +74,7 @@ impl App {
                 }
             }
             self.status = format!(
-                "attached {} image(s) for the next prompt",
+                "attached {} image(s) for the next prompt · Backspace removes",
                 self.pending_images.len()
             );
             return;
@@ -167,10 +167,32 @@ impl App {
             self.pending_images.push(path);
         }
         self.status = format!(
-            "pasted image · {} image(s) for the next prompt",
+            "pasted image · {} image(s) for the next prompt · Backspace removes",
             self.pending_images.len()
         );
         Ok(())
+    }
+
+    /// Drop the image the attachment strip is showing, so the thumbnail and the
+    /// `[image i/n]` counter both change on the same keystroke. The file stays
+    /// on disk: a queued prompt or an earlier turn may still point at it, and
+    /// the spill directory prunes unreferenced files on its own schedule.
+    pub(super) fn detach_image(&mut self) -> bool {
+        if self.pending_images.is_empty() {
+            return false;
+        }
+        let path = self.pending_images.remove(0);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.clone());
+        let remaining = self.pending_images.len();
+        self.status = if remaining == 0 {
+            format!("removed image · {name}")
+        } else {
+            format!("removed image · {remaining} image(s) for the next prompt")
+        };
+        true
     }
 
     /// Mouse clicks focus a pane; dragging selects transcript text and copies
@@ -2091,6 +2113,21 @@ impl App {
 
         self.reset_esc();
         self.command_dismissed = false;
+        // A pasted screenshot has no text of its own, so Backspace with the
+        // cursor before the first character takes the attachment back instead
+        // of deleting nothing. Anywhere else in the draft the key keeps editing
+        // text, so typing can never drop an image by accident.
+        if matches!(key.code, KeyCode::Backspace)
+            && !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            // A half-typed normal-mode count or operator still owns the key.
+            && (self.input.mode() == Mode::Insert || self.input.normal_idle())
+            && self.input.at_start()
+            && self.detach_image()
+        {
+            return;
+        }
         match self.input.handle_key(key) {
             Outcome::Submit => self.submit(tx),
             Outcome::FilePicker => self.open_picker(PickerKind::Files, tx),

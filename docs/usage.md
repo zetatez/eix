@@ -130,6 +130,12 @@ and it needs no subprocess. `[keys]` rebinds global, normal, and leader bindings
 overlays is fixed). A binding may list several comma-separated keys, and a leader chord is written
 as `new_session = "leader n"`.
 
+A pasted screenshot is attached to the next prompt instead of its path being typed. The strip under
+the draft names the attachment and previews it on terminals with a graphics protocol. Press
+`Backspace` with the cursor at the start of the draft to drop the image the strip shows, or use
+`/image clear` for all of them. The files stay in the spill directory, so a queued turn that already
+references one still resolves.
+
 ### Slash commands
 
 | Command | Action |

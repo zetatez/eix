@@ -6580,6 +6580,72 @@ fn pasted_images_show_inside_the_prompt() {
 }
 
 #[test]
+fn backspace_at_the_start_of_the_draft_detaches_the_image_in_the_strip() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+    app.pending_images = vec!["/spill/paste-1.png".into(), "/spill/paste-2.png".into()];
+
+    // Inside the draft Backspace keeps deleting text; the attachment only goes
+    // when the cursor is before the first character.
+    app.input.set_text("hello");
+    app.handle_input_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert_eq!(app.input.text(), "hell");
+    assert_eq!(app.pending_images.len(), 2);
+
+    // Deleting the rest of the text leaves the images alone until the cursor
+    // reaches the start; the attachment sits before the text, so the next
+    // Backspace takes one.
+    for _ in 0.."hell".len() {
+        app.handle_input_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    }
+    assert_eq!(app.input.text(), "");
+    assert_eq!(app.pending_images.len(), 2);
+    app.handle_input_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert_eq!(app.pending_images, vec!["/spill/paste-2.png".to_string()]);
+
+    // The strip shows the first image, so removing it moves the next one up and
+    // the status counts what is left.
+    assert!(app.status.contains("removed image"), "{}", app.status);
+    assert!(app.status.contains("1 image(s)"), "{}", app.status);
+    app.handle_input_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert!(app.pending_images.is_empty());
+    assert!(app.status.contains("removed image"), "{}", app.status);
+
+    // With nothing attached the key still reaches the editor.
+    app.input.set_text("hi");
+    app.handle_input_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert_eq!(app.input.text(), "h");
+    assert!(app.pending_images.is_empty());
+}
+
+#[test]
+fn detaching_an_image_leaves_the_file_for_earlier_turns() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-detach-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("paste-7.png");
+    std::fs::write(&file, b"bytes").unwrap();
+    let mut app = App::new(None);
+    app.pending_images = vec![file.to_string_lossy().into_owned()];
+
+    assert!(app.detach_image());
+    assert!(app.pending_images.is_empty());
+    assert!(file.is_file());
+    assert!(app.status.contains("paste-7.png"), "{}", app.status);
+    // Nothing left to remove, so the caller must not swallow the key.
+    assert!(!app.detach_image());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn esc_keeps_focus_in_the_prompt_until_a_triple_press() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
