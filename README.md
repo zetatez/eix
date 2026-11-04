@@ -170,6 +170,7 @@ eix [--session ID]
 | ---                               | ---                                                          |
 | `F1`                              | Searchable help                                              |
 | `Ctrl-t`                          | Cycle reasoning effort                                       |
+| `Ctrl-m`                          | Toggle dictation: press to start, press again to stop        |
 | `Space m` (hold)                  | Dictate while held; release stops and transcribes            |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                 |
 | `Ctrl-p`                          | Command palette                                              |
@@ -251,12 +252,13 @@ proxying, and editor-supplied `mcpServers` are not supported yet.
 ### Voice input
 
 Holding `Space m` (`leader m`) dictates for as long as the key is down and stops on release; a
-waveform popup above the prompt shows the last two seconds of input while it is open. `/voice`
-starts the same capture without a key to hold, `/voice off` stops it, and `/voice file PATH`
-transcribes an existing 16 kHz mono PCM16 or WAV recording. Voice is enabled by default but never
-records on its own: the microphone opens only after one of those, so an idle session never touches
-it. The chord only reaches the microphone from normal mode; `[keys] voice = "Ctrl-o"` restores a
-global key if dictation should also work while typing.
+waveform popup above the prompt shows the last two seconds of input while it is open. `Ctrl-m`
+toggles the same capture with one press to start and the next to stop, from any mode, which is the
+key to use while typing. `/voice` starts without a key to hold, `/voice off` stops it, and
+`/voice file PATH` transcribes an existing 16 kHz mono PCM16 or WAV recording. Voice is enabled by
+default but never records on its own: the microphone opens only after one of those, so an idle
+session never touches it. The chord only reaches the microphone from normal mode; `[keys] voice =
+"Ctrl-o"` restores a global key if dictation should also work while typing.
 
 Release events come from the kitty keyboard protocol, which every terminal in the kitty/modern-xterm
 lineage can send. Where they are missing, `Space m` behaves as a toggle: the second press stops, and

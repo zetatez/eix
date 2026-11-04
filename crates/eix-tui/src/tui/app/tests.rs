@@ -326,6 +326,60 @@ fn a_release_without_a_press_does_not_stop_typed_dictation() {
 }
 
 #[test]
+fn ctrl_m_toggles_dictation_without_a_key_to_hold() {
+    let mut app = App::new(None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let toggle = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::CONTROL);
+
+    // It reaches the microphone from insert mode, where the leader chord cannot.
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.input.mode(), Mode::Insert);
+    app.handle_key(toggle, &tx);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::VoiceStart { file: None, .. })
+    ));
+    assert!(app.voice.is_some());
+
+    // Nothing is held down, so key-up must leave the capture running.
+    app.handle_key(
+        KeyEvent::new_with_kind(
+            KeyCode::Char('m'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        ),
+        &tx,
+    );
+    assert!(!app.voice_hold);
+    assert!(app.voice.is_some());
+    assert!(rx.try_recv().is_err());
+
+    // Auto-repeat while the key stays down must not stop it either.
+    app.handle_key(
+        KeyEvent::new_with_kind(
+            KeyCode::Char('m'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Repeat,
+        ),
+        &tx,
+    );
+    assert!(app.voice.is_some());
+    assert!(rx.try_recv().is_err());
+
+    // The second press is what closes the utterance.
+    app.handle_key(toggle, &tx);
+    assert!(app.voice.is_none());
+    assert!(matches!(rx.try_recv(), Ok(Command::VoiceStop)));
+
+    // It also stops a capture that `/voice` opened, which has no key to release.
+    app.handle_prompt_command("/voice", &tx);
+    rx.try_recv().expect("VoiceStart");
+    app.handle_key(toggle, &tx);
+    assert!(app.voice.is_none());
+    assert!(matches!(rx.try_recv(), Ok(Command::VoiceStop)));
+}
+
+#[test]
 fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

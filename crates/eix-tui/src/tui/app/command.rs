@@ -67,6 +67,16 @@ impl App {
         self.voice_start_with(None, true, tx);
     }
 
+    /// Start or stop dictation from one key press, the same gesture as `/voice`.
+    /// It starts without `voice_hold`, so the release cannot end the utterance.
+    pub(super) fn voice_toggle(&mut self, tx: &UnboundedSender<Command>) {
+        if self.voice.is_some() {
+            self.voice_stop(tx);
+        } else {
+            self.voice_start_with(None, false, tx);
+        }
+    }
+
     pub(super) fn voice_stop(&mut self, tx: &UnboundedSender<Command>) {
         let _ = tx.send(Command::VoiceStop);
         self.voice = None;

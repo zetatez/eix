@@ -514,9 +514,13 @@ new_worktree = "leader W"
 sessions = "leader o"
 # Hold to dictate, release to stop. Needs a terminal that reports key release
 # events (kitty keyboard protocol); elsewhere the second press stops instead.
-# A leader chord only reaches the microphone from normal mode; set a key such
-# as "Ctrl-o" here if dictation should work while typing.
+# `Ctrl-m` toggles dictation from anywhere, including insert mode, without
+# taking over this chord. A leader chord only reaches the microphone from
+# normal mode; set a key such as "Ctrl-o" here if dictation should also start
+# from a single global key.
 voice = "leader m"
+# One press starts dictation, the next stops it, the same gesture as `/voice`.
+voice_toggle = "Ctrl-m"
 files = "leader f"
 grep = "leader s"
 # The worktree/branch picker has no default chord: `/git` opens it. Binding

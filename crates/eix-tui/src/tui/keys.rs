@@ -53,6 +53,8 @@ pub enum KeyAction {
     /// Hold to dictate: the press opens the microphone, the release closes the
     /// utterance.
     Voice,
+    /// Toggle dictation on and off, the same gesture as `/voice`.
+    VoiceToggle,
     FocusTab(u8),
 }
 
@@ -107,6 +109,7 @@ impl KeyAction {
             "cycle_mode_back" => Self::CycleModeBack,
             "cycle_reasoning" | "reasoning" => Self::CycleReasoning,
             "voice" | "dictate" => Self::Voice,
+            "voice_toggle" | "dictate_toggle" => Self::VoiceToggle,
             _ => return None,
         })
     }
@@ -123,6 +126,7 @@ impl KeyAction {
             | Self::Timeline
             | Self::CycleReasoning
             | Self::Voice
+            | Self::VoiceToggle
             | Self::FocusTab(_) => KeyScope::Global,
             _ => KeyScope::Normal,
         }
@@ -378,6 +382,14 @@ impl Keybinds {
             || self.leader_action(key) == Some(KeyAction::Voice)
     }
 
+    /// Whether `key` starts and stops dictation with one press each. Holding it
+    /// auto-repeats, so repeats have to be ignored like the hold-to-dictate key.
+    /// A rebind to a bare letter lands in normal scope, hence the second lookup.
+    pub fn dictation_toggle_key(&self, key: KeyEvent) -> bool {
+        self.global_action(key) == Some(KeyAction::VoiceToggle)
+            || self.normal_action(key) == Some(KeyAction::VoiceToggle)
+    }
+
     pub fn is_leader(&self, key: KeyEvent) -> bool {
         key_matches(self.leader, key)
     }
@@ -406,6 +418,14 @@ fn default_bindings() -> Vec<Binding> {
         &mut bindings,
         KeyAction::CycleReasoning,
         "C-t",
+        KeyScope::Global,
+    );
+    // `Ctrl-m` toggles dictation from anywhere, including insert mode. The kitty
+    // keyboard protocol is what keeps it from arriving as a bare carriage return.
+    push_direct(
+        &mut bindings,
+        KeyAction::VoiceToggle,
+        "C-m",
         KeyScope::Global,
     );
     for index in 1..=9 {
@@ -706,6 +726,12 @@ mod tests {
             binds.global_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             None
         );
+        assert_eq!(
+            binds.global_action(key(KeyCode::Char('m'), KeyModifiers::CONTROL)),
+            Some(KeyAction::VoiceToggle)
+        );
+        // Toggling is not hold-to-dictate, so its release must not stop capture.
+        assert!(!binds.dictation_key(key(KeyCode::Char('m'), KeyModifiers::CONTROL)));
         assert_eq!(
             binds.global_action(key(KeyCode::Char('g'), KeyModifiers::CONTROL)),
             None

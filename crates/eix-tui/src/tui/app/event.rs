@@ -1646,8 +1646,10 @@ impl App {
         }
         // Holding the key auto-repeats; only the first press may start, or the
         // second press may stop. Repeats would otherwise toggle capture off
-        // immediately.
-        if key.kind == KeyEventKind::Repeat && self.keybinds.dictation_key(key) {
+        // immediately. The toggle key repeats the same way, so both are filtered.
+        if key.kind == KeyEventKind::Repeat
+            && (self.keybinds.dictation_key(key) || self.keybinds.dictation_toggle_key(key))
+        {
             return;
         }
         // A terminal that reports no release events never reaches the branch
@@ -2318,6 +2320,9 @@ impl App {
                     self.voice_start(tx);
                 }
             }
+            // `Ctrl-m` needs no release: one press opens the microphone, the
+            // next one closes it, and a stray key-up is ignored above.
+            KeyAction::VoiceToggle => self.voice_toggle(tx),
             KeyAction::FocusTab(index) => self.focus_tab(index as usize - 1),
         }
     }

@@ -107,13 +107,13 @@ impl App {
                     .add_modifier(Modifier::BOLD),
             ))
             .title_bottom(Span::styled(
-                // Only a key-started dictation ends on release; `/voice` opened
-                // the microphone with nothing to let go, so pointing at the key
+                // Only a key-started dictation ends on release; the toggle key
+                // and `/voice` have nothing to let go, so pointing at a release
                 // would leave the user holding a key that does not exist.
                 if self.voice_hold {
                     " release to stop "
                 } else {
-                    " /voice off to stop "
+                    " Ctrl-m or /voice off to stop "
                 },
                 Style::default().fg(muted).bg(background),
             ));

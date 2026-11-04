@@ -362,7 +362,9 @@ branches), `tags`, `commits`, `reflog` or `stash`; the action names are the ones
 
 `voice` defaults to the `leader m` chord, which only reaches the microphone from normal mode. Set a
 global key such as `voice = "Ctrl-o"` if dictation should also work while the prompt is in insert
-mode, at the cost of that control byte being reserved.
+mode, at the cost of that control byte being reserved. `voice_toggle` defaults to `Ctrl-m` and
+starts or stops dictation on alternate presses from every mode, so insert-mode dictation needs no
+rebind at all.
 
 `[git_changes]` configures the git changes window opened by `Space g`: which edge it docks to and how
 much of the frame it takes. Docked, the window takes 25% of the terminal's columns, and `Space g`
