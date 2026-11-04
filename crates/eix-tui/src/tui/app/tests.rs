@@ -37,99 +37,6 @@ fn paste_recognizes_image_paths_and_file_uris() {
 }
 
 #[test]
-fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
-    let mut app = App::new(None);
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let session = Session::new("s1", "one", "/tmp/eix-workspace");
-    app.sessions = vec![session.clone()];
-    let goal = eix_core::Goal {
-        text: "ship the release".into(),
-        done: false,
-        created_at: 1,
-        updated_at: 2,
-    };
-    app.handle_event(
-        Event::Goal {
-            session_id: "s1".into(),
-            goal: Some(goal.clone()),
-        },
-        &tx,
-    );
-    let text: String = app
-        .status_bar_workspace()
-        .expect("status line")
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    assert!(text.contains("◎ ship the release"), "{text}");
-
-    // A completed goal keeps no marker: it is no longer why the turn runs.
-    app.handle_event(
-        Event::Goal {
-            session_id: "s1".into(),
-            goal: Some(eix_core::Goal {
-                done: true,
-                ..goal.clone()
-            }),
-        },
-        &tx,
-    );
-    let text: String = app
-        .status_bar_workspace()
-        .expect("status line")
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    assert!(!text.contains("◎"), "{text}");
-
-    // Reattaching restores the daemon's goal: `Event::Goal` only fires on a
-    // change, so a reconnect would otherwise lose the marker.
-    app.pending_attach = Some(PendingAttach {
-        session_id: "s1".into(),
-        slot: AttachSlot::New,
-    });
-    app.handle_event(
-        Event::Attached(AttachResult {
-            session,
-            events: Vec::new(),
-            has_more: false,
-            queued: Vec::new(),
-            goal: Some(goal),
-        }),
-        &tx,
-    );
-    let text: String = app
-        .status_bar_workspace()
-        .expect("status line")
-        .spans
-        .iter()
-        .map(|span| span.content.as_ref())
-        .collect();
-    assert!(text.contains("◎ ship the release"), "{text}");
-
-    // A bare `/goal` reports the current goal, so an empty answer means "none
-    // set" the first time and "just cleared" only after one was shown.
-    app.handle_event(
-        Event::Goal {
-            session_id: "s1".into(),
-            goal: None,
-        },
-        &tx,
-    );
-    assert_eq!(app.status, "goal cleared");
-    app.handle_event(
-        Event::Goal {
-            session_id: "s1".into(),
-            goal: None,
-        },
-        &tx,
-    );
-    assert_eq!(app.status, "no goal set");
-}
-
-#[test]
 fn clipboard_paste_prefers_images_then_falls_back_to_text() {
     let dir = std::env::temp_dir().join(format!(
         "eix-clipboard-priority-{}-{}",
@@ -650,6 +557,99 @@ fn startup_attaches_the_session_for_the_launch_directory() {
 
     assert_eq!(app.selected, 1);
     assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "here"));
+}
+
+#[test]
+fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
+    let mut app = App::new(None);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::new("s1", "one", "/tmp/eix-workspace");
+    app.sessions = vec![session.clone()];
+    let goal = eix_core::Goal {
+        text: "ship the release".into(),
+        done: false,
+        created_at: 1,
+        updated_at: 2,
+    };
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: Some(goal.clone()),
+        },
+        &tx,
+    );
+    let text: String = app
+        .status_bar_workspace()
+        .expect("status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(text.contains("◎ ship the release"), "{text}");
+
+    // A completed goal keeps no marker: it is no longer why the turn runs.
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: Some(eix_core::Goal {
+                done: true,
+                ..goal.clone()
+            }),
+        },
+        &tx,
+    );
+    let text: String = app
+        .status_bar_workspace()
+        .expect("status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(!text.contains("◎"), "{text}");
+
+    // Reattaching restores the daemon's goal: `Event::Goal` only fires on a
+    // change, so a reconnect would otherwise lose the marker.
+    app.pending_attach = Some(PendingAttach {
+        session_id: "s1".into(),
+        slot: AttachSlot::New,
+    });
+    app.handle_event(
+        Event::Attached(AttachResult {
+            session,
+            events: Vec::new(),
+            has_more: false,
+            queued: Vec::new(),
+            goal: Some(goal),
+        }),
+        &tx,
+    );
+    let text: String = app
+        .status_bar_workspace()
+        .expect("status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(text.contains("◎ ship the release"), "{text}");
+
+    // A bare `/goal` reports the current goal, so an empty answer means "none
+    // set" the first time and "just cleared" only after one was shown.
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: None,
+        },
+        &tx,
+    );
+    assert_eq!(app.status, "goal cleared");
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: None,
+        },
+        &tx,
+    );
+    assert_eq!(app.status, "no goal set");
 }
 
 #[test]
