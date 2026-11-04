@@ -1132,7 +1132,7 @@ async fn chat(cli: &Cli, session: Option<String>) -> Result<()> {
             continue;
         }
         match text {
-            "/exit" | "/quit" | "/q" => break,
+            "/exit" | "/q" | "/quit" => break,
             "/help" => print_chat_help(),
             "/abort" | "/cancel" => {
                 let result: CancelResult = serde_json::from_value(
@@ -3633,7 +3633,7 @@ fn print_chat_help() {
 /abort           abort the running turn
 /new             start a new session
 /log             reprint this session's transcript
-/exit, /quit     leave
+/exit, /q        leave
 anything else    send as a prompt"
     );
 }

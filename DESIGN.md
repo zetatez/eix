@@ -92,7 +92,7 @@ running 为逐帧旋转的 opencode
 - TUI / `chat` / `send` 未指定 session 时，按启动目录选择最近更新的 user session attach；
   当前目录没有 session 则新建。其他只读 CLI 命令找不到当前目录 session 时回退到最近 session。
 - TUI 按启动目录把仍打开的 pane 记录在 `<data_dir>/workspaces.json`：`Ctrl-C` / `Ctrl-D` /
-  `Z` / `/quit` / `/exit` 退出时保存 pane 顺序、焦点与 layout，下次启动依次重新 attach；
+  `Z` / `/q` / `/exit` 退出时保存 pane 顺序、焦点与 layout，下次启动依次重新 attach；
   `:q` / `:qa` / `:wq` / `:x` 或最后一个 pane 的 `/close` 退出时清除记录。记录为空或 session
   已失效时，回退到该目录最近更新的 user session；旧记录缺少 layout，或旧格式（没有 `schema`
   标记）里写着已删除的 `grid` 时按 fibonacci 处理。`[layout] enabled` 同时决定启用哪些 layout 和
@@ -423,7 +423,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `/mcp` / `/todos` | MCP server picker / 任务列表 picker（均可搜索和预览；`/mcp` 中 `Space` 启用/停用 server） |
 | `/abort` | 中止运行（同时丢弃该 session 的排队 prompt） |
 | `/perm` | picker 搜索并选择 `chat` / `plan` / `build` / `auto` / `full`；也可直接带 mode |
-| `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
+| `/exit` / `/q` | 保存草稿并退出整个 eix 客户端（不关闭 session pane；旧名 `/quit` 仍可用） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
 
 队列按 session 保存在 TUI 内存（`HashMap<SessionId, VecDeque<String>>`），tick 时空闲即取一条
@@ -547,7 +547,7 @@ attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加�
     默认 500、上限 5000；跳过 `.git` / `target` 等派生目录。
   - 动作：files → 在 prompt 光标处插入 `@path`；grep → 插入 `@path:line`；git → 插入 worktree 路径或分支名；sessions → 切换/新 pane；
     commands → 执行（session / files / grep / git /
-    processes / approvals / new / fork / abort / help / quit）。
+    processes / approvals / new / fork / abort / help / q）。
 - 仍待做：diff hunks provider、
   多选（多文件插入、多 session 开 pane、多 hunk 审批）、frecency 排序与 `#` 匹配度模式、外挂
   `agent pick`/`fzf`、file 语法高亮预览。
@@ -1465,7 +1465,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/effort [low\|medium\|high]` | 不带参数打开 low/medium/high picker 并预选当前档位；带参数直接设置当前 session 的 reasoning effort |
 | `/branch [name]` | 分叉当前 session 并把当前 pane 切到新分支（原 session 保留在 picker） |
 | `/rename <name>` | 重命名当前 session |
-| `/diff [staged]` | 打开 changed-files picker：搜索文件，右侧预览该文件的 diff，`Enter` 在可滚动 overlay 中打开；`staged` 只比较 index 与 HEAD；untracked 文件与截断以 notes 行提示 |
+| `/diff [staged]` | 打开 changed-files picker：搜索文件，右侧按 `vim -d` 风格左右分栏预览该文件的 diff（旧行在左、新行在右，两侧各自 syntax highlight；太窄时退回 unified 高亮），`Enter` 在可滚动 overlay 中打开；`staged` 只比较 index 与 HEAD；untracked 文件与截断以 notes 行提示 |
 | `/doctor` | 在 overlay 中显示 daemon socket / data / config、模型、沙箱、snapshot、规则和 session 数；按 paths / runtime / model / tools / context 分区并对齐，与 `eix doctor` 共用渲染 |
 | `/goal [text\|done\|reopen\|clear]` | 设置一个跨轮持久化并注入上下文的 goal；`done` 后不再注入 |
 | `/loop <interval> <prompt>` | session 空闲时按间隔重复 prompt（`30s` / `10m` / `1h30m`）；`/loop stop` 清除 |
@@ -1476,7 +1476,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/verify [scope]` | 内置 prompt：跑格式化、构建、测试并实际验证改动，要求给出证据 |
 | `/fork [name]` | 不带参数打开用户消息 picker，选中后 fork 到该消息之前（末行可选整段对话）；带名字时 fork 当前 session（默认共享工作区；`worktree.auto = true` 时自动建 worktree） |
 | `/perm` | 弹窗搜索并选择执行模式：`chat` / `plan` / `build` / `auto` / `full`；也可直接 `/perm <mode>` |
-| `/exit` / `/quit` | 保存草稿并退出整个 eix 客户端（不关闭 session pane） |
+| `/exit` / `/q` | 保存草稿并退出整个 eix 客户端（不关闭 session pane；旧名 `/quit` 仍可用） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
 
 在 prompt 里以 `!` 开头（例如 `!cargo test`）会直接在当前 session 的 cwd 里执行 shell：走同样的

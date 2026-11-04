@@ -5216,7 +5216,7 @@ fn command_palette_ids_are_unique() {
     ids.dedup();
     assert_eq!(ids.len(), items.len());
     assert!(items.iter().all(|item| !item.label.is_empty()));
-    assert!(items.iter().any(|item| item.value == "quit"));
+    assert!(items.iter().any(|item| item.value == "q"));
 }
 
 #[test]
@@ -9846,14 +9846,14 @@ fn slash_exit_quits_without_closing_session_panes() {
 }
 
 #[test]
-fn slash_quit_quits_with_multiple_panes_open() {
+fn slash_q_quits_with_multiple_panes_open() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(session_pane("s1", "one"));
     app.views.push(session_pane("s2", "two"));
     app.focused = 1;
     app.focus = Focus::Input;
-    app.input.set_text("/quit");
+    app.input.set_text("/q");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
 
     assert!(app.should_quit, "quit quits the whole TUI");
@@ -10451,7 +10451,7 @@ fn ctrl_slash_opens_the_model_picker_from_both_focus_modes() {
 }
 
 #[test]
-fn slash_quit_on_the_last_pane_quits_after_saving() {
+fn slash_quit_alias_still_quits_after_saving() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(session_pane("s1", "one"));
@@ -12231,6 +12231,82 @@ diff --git \"a/with space.txt\" \"b/with space.txt\"
     let empty = diff_picker_items("", &[]);
     assert_eq!(empty[0].value, "<none>");
     assert_eq!(empty[0].label, "no changes");
+}
+
+#[test]
+fn diff_picker_previews_old_and_new_side_by_side_with_syntax_colors() {
+    let mut app = app_with_panes(&["s1"]);
+    let diff = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1 +1 @@
+-let old = 1;
++let new = 2;
+";
+    app.picker = Some(Picker {
+        kind: PickerKind::Diff,
+        query: String::new(),
+        selected: 0,
+        provider: None,
+        scope: None,
+        items: vec![PickerItem::new("src/main.rs")
+            .with_label("src/main.rs")
+            .with_detail("+1 -1")
+            .with_preview(diff)],
+        items_rev: 0,
+        filter: PickerFilterCache::default(),
+        scroll: 0,
+        loading: false,
+        preview: PickerPreview::default(),
+        preview_request: None,
+    });
+
+    let filtered = app.picker_filtered();
+    let rich = app
+        .picker_preview_rich(&filtered, 12, 120)
+        .expect("diff preview renders side by side");
+    let rows: Vec<String> = rich.lines.iter().map(|line| line_text(line)).collect();
+    // `vim -d`: the deletion stays on the left of the same row as its addition.
+    let changed = rows
+        .iter()
+        .find(|row| row.contains("let old"))
+        .unwrap_or_else(|| panic!("no changed row in {rows:?}"));
+    assert!(changed.contains(" │ "), "{changed:?}");
+    assert!(changed.contains("let new"), "{changed:?}");
+    assert!(
+        changed.find("let old") < changed.find("let new"),
+        "{changed:?}"
+    );
+    // The reset theme paints no background, so an RGB foreground is syntect.
+    let syntax = rich.lines.iter().any(|line| {
+        line.spans
+            .iter()
+            .filter_map(|span| span.style.fg)
+            .any(|color| matches!(color, Color::Rgb(..)))
+    });
+    assert!(syntax, "the code columns should be syntax highlighted");
+
+    // The pane shows one screen; Enter opens the rest in the overlay.
+    let short = app.picker_preview_rich(&filtered, 2, 120).expect("rebuilt");
+    assert_eq!(short.lines.len(), 2);
+    assert!(line_text(&short.lines[1]).contains("Enter opens the full diff"));
+
+    // Too narrow for two code columns: unified highlighting instead of a
+    // squeezed pair.
+    let narrow = app.picker_preview_rich(&filtered, 12, 16).expect("narrow");
+    let narrow: Vec<String> = narrow.lines.iter().map(|line| line_text(line)).collect();
+    assert!(narrow.iter().any(|row| row.contains("let old")));
+    assert!(narrow.iter().any(|row| row.contains("let new")));
+    assert!(!narrow.iter().any(|row| row.contains(" │ ")), "{narrow:?}");
+
+    // The notes row is prose, so it keeps the wrapped plain-text path.
+    app.picker.as_mut().unwrap().items = vec![PickerItem::new("<notes>")
+        .with_label("diff notes")
+        .with_preview("untracked: a.rs")];
+    app.picker.as_mut().unwrap().preview = PickerPreview::default();
+    let notes = app.picker_filtered();
+    assert!(app.picker_preview_rich(&notes, 12, 120).is_none());
 }
 
 #[test]

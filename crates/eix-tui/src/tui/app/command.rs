@@ -206,9 +206,9 @@ impl App {
             self.input.clear();
             self.last_saved_draft.clear();
             self.reset_history();
-            // `/exit`, `/quit` and `/close` save the (now empty) draft
+            // `/exit`, `/q` and `/close` save the (now empty) draft
             // themselves.
-            if !matches!(name, "exit" | "quit" | "close") {
+            if !matches!(name, "exit" | "q" | "close") {
                 if let Some(session_id) = self.focused_session_id() {
                     let _ = tx.send(Command::DraftSet {
                         session_id,
@@ -218,7 +218,7 @@ impl App {
             }
         }
         match name {
-            "exit" | "quit" => {
+            "exit" | "q" => {
                 if clear_prompt {
                     self.exit_session(tx);
                 } else {

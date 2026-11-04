@@ -625,7 +625,7 @@ impl App {
         self.status = format!("{name} saved · pane closed");
     }
 
-    /// Quit from the `:` command line. Unlike `/quit`, the prompt holds a real
+    /// Quit from the `:` command line. Unlike `/q`, the prompt holds a real
     /// draft rather than the command text, so persist it first.
     pub(super) fn quit_preserving_draft(&mut self, tx: &UnboundedSender<Command>) {
         let name = self.focused_view().map(|view| view.session.name.clone());

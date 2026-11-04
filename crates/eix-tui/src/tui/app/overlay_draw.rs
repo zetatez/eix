@@ -933,9 +933,13 @@ impl App {
             .saturating_add(3);
         // Code, diffs and documents need useful space even while their lazy
         // preview is loading. Multiline prose also benefits from fewer wraps.
-        let preview_min = if matches!(
+        // A diff is drawn side by side, so it needs two readable code columns
+        // before more rows are worth more than the file list.
+        let preview_min = if picker.kind == PickerKind::Diff {
+            80
+        } else if matches!(
             picker.kind,
-            PickerKind::Files | PickerKind::Grep | PickerKind::Diff | PickerKind::Skills
+            PickerKind::Files | PickerKind::Grep | PickerKind::Skills
         ) || preview.len() >= 8
         {
             64
@@ -1339,6 +1343,70 @@ impl App {
                     picker.preview.rendered_width = width;
                 }
                 Some(preview.tail(height))
+            }
+            PickerKind::Diff => {
+                let (value, text) = {
+                    let picker = self.picker.as_ref()?;
+                    let item = picker.items.get(index)?;
+                    (item.value.clone(), item.preview.clone()?)
+                };
+                // The notes row and the "no changes" row are prose, not a
+                // patch: leave them to the wrapped plain-text path.
+                if value.starts_with('<') {
+                    return None;
+                }
+                let theme = self.theme;
+                // The pane height is part of the key: the preview is cut to
+                // one screen, so a resize must rebuild it.
+                let key = format!("{value}\u{1}{height}");
+                if let Some(picker) = self.picker.as_ref() {
+                    if picker.preview.rendered_width == width
+                        && picker.preview.key.as_deref() == Some(key.as_str())
+                    {
+                        if let Some(preview) = &picker.preview.rendered {
+                            return Some(preview.clone());
+                        }
+                    }
+                }
+                let base = dialog_background(theme);
+                let rows = crate::tui::diff::rows(&[], Some(&text));
+                // `vim -d`: the old file on the left, the new file on the
+                // right, one stateful highlighter per side.
+                let mut lines = match crate::tui::diff::DiffRenderer::new(
+                    &rows, width, &value, theme, "", base,
+                ) {
+                    Some(mut renderer) => renderer.render(&rows, false, &[], 0),
+                    // Too narrow for two code columns: fall back to the
+                    // unified highlighted form instead of a squeezed one.
+                    None => crate::tui::diff::highlight_diff(
+                        &text.lines().map(str::to_string).collect::<Vec<_>>(),
+                        Some(&value),
+                        theme,
+                        base,
+                    ),
+                };
+                // The pane does not scroll; the overlay opened by Enter holds
+                // the rest of the patch.
+                let keep = height.max(1);
+                if lines.len() > keep {
+                    let hidden = lines.len().saturating_sub(keep.saturating_sub(1));
+                    lines.truncate(keep.saturating_sub(1));
+                    lines.push(Line::from(Span::styled(
+                        format!("… {hidden} more line(s) · Enter opens the full diff"),
+                        Style::default().fg(composer_muted(theme)),
+                    )));
+                }
+                let preview = PreviewRendered {
+                    lines,
+                    math: Vec::new(),
+                    bytes: text.len(),
+                };
+                if let Some(picker) = &mut self.picker {
+                    picker.preview.key = Some(key);
+                    picker.preview.rendered = Some(preview.clone());
+                    picker.preview.rendered_width = width;
+                }
+                Some(preview)
             }
             _ => None,
         }

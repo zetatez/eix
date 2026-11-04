@@ -644,7 +644,7 @@ impl App {
                 self.input.enter_normal();
             }
             "qa" | "qall" | "quitall" => {
-                self.handle_command_text("/quit", tx, false);
+                self.handle_command_text("/q", tx, false);
                 if self.should_quit {
                     self.clear_active_on_quit = true;
                 }

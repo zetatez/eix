@@ -176,6 +176,7 @@ fn builtin_prompt(name: &str, args: &str, description: &str, template: &str) -> 
 /// name. Aliases are transparent in the menu: typing one shows only its
 /// canonical command.
 const COMMAND_ALIASES: &[(&str, &str)] = &[
+    ("quit", "q"),
     ("worktrees", "git"),
     ("branches", "git"),
     ("undo", "rewind"),
@@ -399,7 +400,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "fork this session and switch this pane to the new branch",
         ),
         builtin("exit", "", "save the draft and quit eix"),
-        builtin("quit", "", "save the draft and quit eix"),
+        builtin("q", "", "save the draft and quit eix"),
         builtin(
             "close",
             "",
@@ -3227,7 +3228,7 @@ fn command_category(name: &str) -> CommandCategory {
         "btw" | "clear" | "compact" | "context" | "stats" | "goal" | "init" | "loop" | "redo"
         | "rewind" | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
         "new" | "new-worktree" | "ready" | "integrate" | "cd" | "projects" | "rename"
-        | "archive" | "delete" | "fork" | "branch" | "close" | "exit" | "quit" => {
+        | "archive" | "delete" | "fork" | "branch" | "close" | "exit" | "q" => {
             CommandCategory::Sessions
         }
         "processes" | "approvals" | "agents" | "mcp" | "plugins" | "skills" | "subagents"
@@ -3770,8 +3771,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "save the draft and quit eix",
             },
             HelpEntry {
-                key: "/quit",
-                description: "save the draft and quit eix",
+                key: "/q",
+                description: "save the draft and quit eix (/quit also works)",
             },
         ],
     },
