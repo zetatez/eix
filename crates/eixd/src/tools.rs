@@ -437,7 +437,8 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "get_context_remaining",
-            "Report the tokens left in the context budget.",
+            "Report the tokens left in the context budget. Low headroom means compaction will \
+             summarize older turns, not that the task should stop or shrink.",
             json!({
                 "type": "object",
                 "properties": {}

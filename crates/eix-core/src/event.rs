@@ -492,7 +492,7 @@ fn default_true() -> bool {
 /// Instruction prose prepended to every generated summary. It is addressed to
 /// the model that continues the task, so a frontend showing the summary must
 /// strip it; the summary the user reads starts after it.
-pub const COMPACTION_PREFIX: &str = "Another model started this task. The summary below replaces earlier messages; tool state is available. Continue from it, do not restart completed work, and verify assumptions before acting.";
+pub const COMPACTION_PREFIX: &str = "Another model started this task. The summary below replaces earlier messages; tool state is available. Continue from it, do not restart completed work, and verify assumptions before acting. Compaction is not a reason to wrap up: unless the summary says the task is finished, carry it through to completion, verify the result, and report.";
 
 /// A range of history was replaced with a summary. The original events remain
 /// in the log; this only affects what is sent to the provider.

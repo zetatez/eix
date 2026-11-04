@@ -8400,6 +8400,195 @@ async fn auto_compaction_summarizes_old_turns_before_overflow() -> anyhow::Resul
     Ok(())
 }
 
+/// Calls a distinct read-only command until `rounds` tool results exist, then
+/// answers. Summary requests get a short summary instead of a tool call, so the
+/// compaction path works while the turn keeps running.
+async fn relentless_tool_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+    rounds: usize,
+) {
+    let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        let requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            bodies.lock().await.push(body);
+            let messages = value["messages"].as_array().cloned().unwrap_or_default();
+            let summarizing = messages.iter().any(|message| {
+                message["content"].as_str().is_some_and(|text| {
+                    text.contains("Summarize the conversation")
+                        || text.contains("rolling summary of a coding-agent conversation")
+                })
+            });
+            // Count real rounds, not tool results: compaction folds old results
+            // away, so the result count is not the round count.
+            let round = if summarizing {
+                usize::MAX
+            } else {
+                requests.fetch_add(1, Ordering::SeqCst)
+            };
+            let chunk = if summarizing {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "content": "## Objective\n- keep going\n\n\
+                                        ## Work State\n### Active\n- verifying\n\n\
+                                        ## Next Move\n1. finish and report\n"
+                        },
+                        "finish_reason": "stop",
+                    }],
+                })
+            } else if round < rounds {
+                // `update_plan` needs no approval and no workspace file, so the
+                // turn never blocks on an approval nobody can answer. Each step
+                // text is distinct and long, so every round adds a range worth
+                // summarizing and the doomloop guard stays quiet.
+                let step = format!("round {round}: {}", "x".repeat(3_000));
+                let arguments = json!({
+                    "plan": [
+                        {"step": step, "status": "in_progress"},
+                        {"step": "verify and report", "status": "pending"},
+                    ]
+                })
+                .to_string();
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call_{round}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "update_plan",
+                                    "arguments": arguments,
+                                },
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+            } else {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {"content": "finished"},
+                        "finish_reason": "stop",
+                    }],
+                })
+            };
+            write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        });
+    }
+}
+
+/// A long turn must keep compacting instead of stopping after the first couple
+/// of summaries. The old cap of two left a long task with only the pressure
+/// note, which reads as "the window is full, wrap up", and turns ended with a
+/// partial patch. Compaction is bounded per turn only to break a provider loop.
+#[tokio::test]
+async fn a_long_turn_keeps_compacting_instead_of_stopping() -> anyhow::Result<()> {
+    let dir = temp_dir("compact-repeat");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(relentless_tool_provider(listener, Arc::clone(&bodies), 9));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-tools".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.budget_tokens = 100_000;
+    // Every round is over the threshold, so each round asks for a compaction.
+    config.context.auto_compact_threshold = 0.0001;
+    // Small but non-zero: the turn keeps a few hundred tokens verbatim and the
+    // rest is a real summarizable range. Zero would leave a single-entry
+    // conversation with nothing to fold.
+    config.context.auto_compact_keep_tokens = 500;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "compact-repeat", "cwd": dir}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "work through it"}),
+        )
+        .await?;
+    let mut metrics = None;
+    let completed;
+    loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "turn.metrics" => metrics = Some(notification.params.clone()),
+            "turn.completed" if notification.params["turn_id"] == submitted.turn_id.as_str() => {
+                completed = notification.params.clone();
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(completed["error"].is_null(), "{completed}");
+    // Tool results are summarized away as the turn runs, so the round count is
+    // not fixed; the final answer is.
+    assert!(completed["rounds"].as_u64().unwrap_or(0) > 3, "{completed}");
+
+    let metrics = metrics.expect("turn.metrics");
+    let compactions = metrics["auto_compactions"].as_u64().unwrap_or(0);
+    assert!(
+        compactions >= 4,
+        "a long turn must keep compacting, not stop after two: {metrics}"
+    );
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        attached.events.iter().any(|event| {
+            event.kind == EventKind::AssistantMessage
+                && event.payload["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("finished"))
+        }),
+        "the turn must end with the model's answer, not a truncated hand-off"
+    );
+    assert!(
+        bodies
+            .lock()
+            .await
+            .iter()
+            .any(|body| body.contains("Summarize the conversation")),
+        "no summary was ever requested inside the turn"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
 /// Like [`tool_provider`], but keys off the *last* message so a second user
 /// turn in the same session calls the tool again.
 async fn repeat_tool_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {

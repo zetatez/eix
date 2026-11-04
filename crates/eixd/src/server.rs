@@ -7662,7 +7662,10 @@ impl Daemon {
         // without the user resubmitting the prompt.
         let retry_window = Duration::from_secs(config.provider_runtime.retry_window_secs);
         // Bound expensive summaries and context-window recoveries so a broken
-        // provider/model pair cannot loop forever inside one user turn.
+        // provider/model pair cannot loop forever inside one user turn. The
+        // summary cap is generous on purpose: hitting it used to leave a long
+        // task with only the pressure note, which reads as "the window is full,
+        // wrap up". Compacting and continuing is the better trade.
         let mut auto_compactions = 0u32;
         let mut context_recoveries = 0u32;
         // Doomloop guard: a model that keeps re-issuing the same tool batch
@@ -7742,22 +7745,23 @@ impl Daemon {
                 }
                 let auto_compact = self.config.load().context.auto_compact
                     && session.origin != SessionOrigin::Agent;
-                let (refreshed, compacted) = if auto_compact && auto_compactions < 2 {
-                    self.auto_compact_if_needed(
-                        session_id,
-                        turn_id,
-                        ledger,
-                        false,
-                        false,
-                        &tools,
-                        &mut events,
-                        &mut last_seq,
-                        &static_context,
-                    )
-                    .await
-                } else {
-                    (ledger, false)
-                };
+                let (refreshed, compacted) =
+                    if auto_compact && auto_compactions < MAX_AUTO_COMPACTIONS_PER_TURN {
+                        self.auto_compact_if_needed(
+                            session_id,
+                            turn_id,
+                            ledger,
+                            false,
+                            false,
+                            &tools,
+                            &mut events,
+                            &mut last_seq,
+                            &static_context,
+                        )
+                        .await
+                    } else {
+                        (ledger, false)
+                    };
                 ledger = refreshed;
                 if compacted {
                     auto_compactions += 1;
@@ -14851,6 +14855,8 @@ const COMPACTION_RULES: &str = r#"Rules:
 - Preserve the last failing command, test name, and error text while it is unresolved.
 - Carry forward only user questions or requests that remain unanswered or require further action. Do not repeat ones that newer history has answered or resolved. Preserve exact wording when carrying one forward.
 - Preserve consequential workflow state, including whether changes are uncommitted, committed, pushed, under review, or merged.
+- Keep enough detail for the next agent to finish the task, not just to report on it: state the remaining edits, the last verification result, and anything still untested.
+- Never describe unfinished work as done. If the task is still open, say exactly what remains.
 - Do not mention the summary process or that context was compacted.
 - Write in the language of the conversation, since the user may read this summary.
 - Do not invent facts or add commentary."#;
@@ -14898,7 +14904,7 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's te
 
 ## Continuity
 - Newest message wins; honor non-conflicting earlier requests. A mid-task message is delivered at the next step: finish the tool call in flight, then adapt.
-- After resume or compaction, continue from the summary; don't restart.
+- After resume or compaction, continue from the summary; don't restart, and don't treat compaction as completion.
 - If sampled again without a new request, only finish or verify the current task; don't invent work. Stop when done, blocked, or input is needed."#;
 
 /// Codex-style proactivity contract for sessions that an integration resumes
@@ -14930,7 +14936,7 @@ const CONCISE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's
 - Reviews: use the `review` skill; findings first by severity with `path:line`.
 - Final answers: lead with the outcome, then changes, verification, and risk; clickable `path:line`; no emoji/em dash; answer in the newest message's language.
 - For math, physics, chemistry, biology, algorithms or system architecture, a figure often explains more than prose: the transcript draws `$...$` / `$$...$$` math and `![alt](relative/path.png)` images, so render one when structure is the point and skip it when a sentence suffices. Label the figure in English unless the user asked otherwise.
-- After compaction continue from the summary; if sampled again without a new request, only finish or verify the current task."#;
+- After compaction continue from the summary; it is never a reason to stop early or hand off a partial result. If sampled again without a new request, only finish or verify the current task."#;
 
 /// A sub-agent has no parent transcript and one focused task. It shares the
 /// parent's workspace, serializes its writes through the daemon lock and asks
@@ -15149,6 +15155,11 @@ fn network_allowed(config: &Config) -> bool {
         _ => config.tools.sandbox_network,
     }
 }
+
+/// Summaries inside one turn are cheap relative to losing the task, and the
+/// compaction guard already stops repeats without new conversation, so this
+/// cap only exists to break a pathological loop.
+const MAX_AUTO_COMPACTIONS_PER_TURN: u32 = 8;
 
 /// Warn only after the compaction trigger. Auto-compaction fires when the
 /// untrimmed request reaches the budget (window minus the reserve); a note

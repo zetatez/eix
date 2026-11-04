@@ -130,6 +130,11 @@ the request yet; it is never sent while compaction still has room to work, becau
 limit" nudge at that point makes the model wrap up instead of letting the summary run. The 32k
 fallback for unknown windows never triggers the note.
 
+Neither the note nor a compaction is a signal to stop. The note tells the model that compaction has
+not caught up yet and to keep working, and the summary is prefixed with an instruction to continue
+the task rather than restart or wrap it up. Compaction is bounded per turn only to break a provider
+loop, not to force a hand-off: a long turn may summarize several times and then finish normally.
+
 ## 5. What gets sacrificed first
 
 Roughly in this order:

@@ -517,8 +517,10 @@ impl Ledger {
                 format!(
                     "<context>Context usage is ~{percent}% of the {budget}-token budget \
                      ({remaining} tokens left before trimming). Automatic compaction preserves \
-                     recent turns, so continue the current task unless it is already complete. \
-                     Prefer targeted reads over re-reading files.</context>"
+                     recent turns and the work already done, so continue the current task to \
+                     completion. Running low on context is not a reason to stop early, hand off, \
+                     or ship a smaller patch: finish the change, verify it, and report. Prefer \
+                     targeted reads over re-reading files.</context>"
                 ),
                 &Policy::default(),
             );
@@ -727,7 +729,16 @@ impl Ledger {
                 return None;
             }
             let to = live[start - 1].0;
-            let from = from.max(user_seq.saturating_add(1));
+            // The instruction stays live for the whole turn, so `from` never
+            // advances past it on its own. Without this, the second range of a
+            // long turn starts at the same place as the first, overlaps the
+            // existing summary and is rejected: the turn can compact once and
+            // then only sees the pressure note.
+            let from = self
+                .compactions
+                .iter()
+                .map(|compaction| compaction.to_seq.saturating_add(1))
+                .fold(from.max(user_seq.saturating_add(1)), u64::max);
             return (to >= from).then_some((from, to));
         }
 
@@ -2335,6 +2346,10 @@ mod tests {
         let last = ledger.messages().pop().expect("pressure message");
         assert!(last.content.contains("Context usage is ~"));
         assert!(last.content.contains("continue the current task"));
+        // Pressure means "compaction has not caught up", never "stop soon".
+        assert!(last
+            .content
+            .contains("Running low on context is not a reason to stop early"));
         assert!(last
             .content
             .contains("Prefer targeted reads over re-reading files"));
@@ -3288,6 +3303,47 @@ mod tests {
         assert_eq!(ledger.auto_compact_range_tokens(100), Some((2, 4)));
         // A window that already covers the whole turn leaves nothing to fold.
         assert_eq!(ledger.auto_compact_range_tokens(usize::MAX), None);
+    }
+
+    #[test]
+    fn a_single_turn_compacts_again_after_the_previous_summary() {
+        let filler = "x".repeat(4_000);
+        let mut events = vec![
+            user(1, "go"),
+            tool_step(2, "a", vec![call("c1")]),
+            tool_result(3, "c1", &filler),
+            tool_step(4, "a", vec![call("c2")]),
+            tool_result(5, "c2", &filler),
+            event(
+                6,
+                EventKind::ContextCompacted,
+                payload(&ContextCompactedPayload {
+                    from_seq: 2,
+                    to_seq: 4,
+                    messages: 3,
+                    tokens: 10,
+                    summary: "earlier steps".into(),
+                    rolling: true,
+                }),
+            ),
+        ];
+        events.extend([
+            tool_step(7, "a", vec![call("c3")]),
+            tool_result(8, "c3", &filler),
+            tool_step(9, "a", vec![call("c4")]),
+            tool_result(10, "c4", &filler),
+        ]);
+        let ledger = Ledger::assemble("sys".into(), vec![], None, &events, 1_000_000);
+        // The instruction (seq 1) stays live for the whole turn, so the second
+        // range must start after the first summary instead of overlapping it.
+        // Overlapping ranges are rejected, which used to leave a long turn with
+        // one compaction and nothing but the pressure notice afterwards.
+        let (from, to) = ledger
+            .auto_compact_range_tokens(100)
+            .expect("a second range for the same instruction");
+        assert!(from > 4, "second range overlaps the first summary: {from}");
+        assert!(from <= to);
+        assert!(!ledger.overlaps_compaction(from, to));
     }
 
     #[test]
