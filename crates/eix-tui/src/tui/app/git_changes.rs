@@ -966,6 +966,14 @@ pub(super) struct GitChanges {
     reword_target: Option<String>,
     /// Ref the next typed name acts on: the branch for `u`, the tag for `P`.
     pending_target: Option<String>,
+    /// lazygit's tree/flat toggle: flat lists the files with no directories.
+    flat_list: bool,
+    /// HEAD before each write that can move it, newest last. `z` resets back.
+    undo: Vec<String>,
+    /// Points `z` left behind, for `Ctrl-z` to replay.
+    redo: Vec<String>,
+    /// True while a restore runs, so it records no point of its own.
+    restoring: bool,
 }
 
 /// One clickable row: where it was drawn, the panel that owns it, and the
@@ -1070,6 +1078,10 @@ impl Default for GitChanges {
             menu: None,
             reword_target: None,
             pending_target: None,
+            flat_list: false,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            restoring: false,
         }
     }
 }
@@ -1217,7 +1229,42 @@ enum GitChangesInputKind {
 
 struct GitChangesInput {
     kind: GitChangesInputKind,
+    /// Subject line. Every dialog has one.
     input: CmdLine,
+    /// Description under the subject; only a commit message collects one.
+    body: Option<CmdLine>,
+    /// Line the keys edit.
+    focus: InputFocus,
+}
+
+/// The line a dialog's keys act on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InputFocus {
+    Summary,
+    Body,
+}
+
+impl GitChangesInput {
+    fn new(kind: GitChangesInputKind, input: CmdLine) -> Self {
+        let multiline = matches!(
+            kind,
+            GitChangesInputKind::Commit | GitChangesInputKind::Amend
+        );
+        Self {
+            kind,
+            input,
+            body: multiline.then(|| CmdLine::new('>')),
+            focus: InputFocus::Summary,
+        }
+    }
+
+    /// The line the keys edit. A dialog without a body always edits the subject.
+    fn active(&mut self) -> &mut CmdLine {
+        if !matches!(self.focus, InputFocus::Body) {
+            return &mut self.input;
+        }
+        self.body.get_or_insert_with(|| CmdLine::new('>'))
+    }
 }
 
 /// A key that offers a few related actions, lazygit's menu: `j`/`k` move,
@@ -1598,7 +1645,9 @@ impl App {
         if width < 8 || area.height < 3 {
             return;
         }
-        let rect = centered(area, width, 3);
+        // A commit message gets a subject, a blank line and a description.
+        let height = if input.body.is_some() { 6 } else { 3 };
+        let rect = centered(area, width, height);
         let block = Block::default()
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
@@ -1618,14 +1667,35 @@ impl App {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let text = format!("{}{}", input.input.prompt, input.input.text);
+        let subject = format!("{}{}", input.input.prompt, input.input.text);
+        let body = input
+            .body
+            .as_ref()
+            .map(|line| format!("{}{}", line.prompt, line.text))
+            .unwrap_or_default();
+        let style = Style::default().fg(composer_text(theme));
         frame.render_widget(
-            Paragraph::new(truncate(&text, inner.width as usize))
-                .style(Style::default().fg(composer_text(theme))),
+            Paragraph::new(truncate(&subject, inner.width as usize)).style(style),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
-        let cursor = UnicodeWidthStr::width(&text[..input.input.cursor_byte()]) as u16;
-        frame.set_cursor_position((inner.x + cursor.min(inner.width.saturating_sub(1)), inner.y));
+        // The description sits a blank line below the subject.
+        let body_row = inner.y + 2;
+        if inner.height > 2 && !body.is_empty() {
+            frame.render_widget(
+                Paragraph::new(truncate(&body, inner.width as usize)).style(style),
+                Rect::new(inner.x, body_row, inner.width, 1),
+            );
+        }
+        // Only the focused line shows the cursor.
+        let on_body = input.focus == InputFocus::Body && inner.height > 2;
+        let (text, byte, row) = if on_body {
+            let byte = input.body.as_ref().map_or(0, |line| line.cursor_byte());
+            (body.as_str(), byte, body_row)
+        } else {
+            (subject.as_str(), input.input.cursor_byte(), inner.y)
+        };
+        let cursor = UnicodeWidthStr::width(&text[..byte]) as u16;
+        frame.set_cursor_position((inner.x + cursor.min(inner.width.saturating_sub(1)), row));
     }
 
     /// Draw the cursor's change into the pane area, with the same syntax
@@ -2015,6 +2085,14 @@ impl App {
             }
             // lazygit keeps one tree and tells the stages apart by colour, so
             // no header row separates them here.
+            // `` ` `` toggles lazygit's flat list: the full path on one row and
+            // no directories to fold.
+            if self.git_changes.flat_list {
+                for index in matching {
+                    rows.push(ChangeRow::File { index, depth: 0 });
+                }
+                continue;
+            }
             let mut tree = DirTree::default();
             for index in matching {
                 let parts: Vec<&str> = self.git_changes.changes[index].path.split('/').collect();
@@ -2631,6 +2709,8 @@ impl App {
         text.push_str("  F          fetch · force checkout (branches)\n");
         text.push_str("  P          push the tag under the cursor (tags) · else the branch\n");
         text.push_str("  a pushed commit dims; one still to push keeps the accent\n");
+        text.push_str("  z          undo the last write: reset HEAD to where it was\n");
+        text.push_str("  Ctrl-z     redo, walking the z stack forward again\n");
         text.push_str("  -          back to the previous branch (branches)\n");
         text.push_str("  y          copy the path (files)\n");
         text.push_str("  e          open the file in $EDITOR (files)\n");
@@ -2935,14 +3015,16 @@ impl App {
             self.status = "nothing staged: press s on a change first".into();
             return;
         }
-        self.git_changes.input = Some(GitChangesInput {
-            kind: if amend {
+        // A commit message collects a description too, so it goes through
+        // `new`, which gives Commit/Amend a second line.
+        self.git_changes.input = Some(GitChangesInput::new(
+            if amend {
                 GitChangesInputKind::Amend
             } else {
                 GitChangesInputKind::Commit
             },
-            input: CmdLine::new('>'),
-        });
+            CmdLine::new('>'),
+        ));
         self.status = if amend {
             "amend the last commit · Enter confirms · Esc cancels".into()
         } else {
@@ -2956,6 +3038,8 @@ impl App {
             return;
         }
         self.git_changes.input = Some(GitChangesInput {
+            body: None,
+            focus: InputFocus::Summary,
             kind: GitChangesInputKind::NewBranch,
             input: CmdLine::new('>'),
         });
@@ -2982,6 +3066,8 @@ impl App {
         input.insert_str(&row.name);
         self.git_changes.rename_base = Some(row.name.clone());
         self.git_changes.input = Some(GitChangesInput {
+            body: None,
+            focus: InputFocus::Summary,
             kind: GitChangesInputKind::RenameBranch,
             input,
         });
@@ -2994,6 +3080,8 @@ impl App {
             return;
         }
         self.git_changes.input = Some(GitChangesInput {
+            body: None,
+            focus: InputFocus::Summary,
             kind: GitChangesInputKind::Stash,
             input: CmdLine::new('>'),
         });
@@ -3029,6 +3117,8 @@ impl App {
         };
         self.git_changes.tag_target = Some(target.clone());
         self.git_changes.input = Some(GitChangesInput {
+            body: None,
+            focus: InputFocus::Summary,
             kind: GitChangesInputKind::NewTag,
             input: CmdLine::new('>'),
         });
@@ -3301,6 +3391,8 @@ impl App {
             return;
         }
         self.git_changes.input = Some(GitChangesInput {
+            body: None,
+            focus: InputFocus::Summary,
             kind: GitChangesInputKind::NewWorktree,
             input: CmdLine::new('>'),
         });
@@ -3312,7 +3404,12 @@ impl App {
         let Some(input) = self.git_changes.input.take() else {
             return;
         };
-        let message = input.input.text.trim().to_string();
+        let body = input
+            .body
+            .as_ref()
+            .map(|line| line.text.clone())
+            .unwrap_or_default();
+        let message = join_commit_message(&input.input.text, &body).unwrap_or_default();
         let args = match input.kind {
             GitChangesInputKind::Commit => {
                 if message.is_empty() {
@@ -3462,6 +3559,17 @@ impl App {
     fn handle_git_changes_input(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
+            // `Tab` walks to the description and back.
+            KeyCode::Tab => {
+                if let Some(input) = self.git_changes.input.as_mut() {
+                    if input.body.is_some() {
+                        input.focus = match input.focus {
+                            InputFocus::Summary => InputFocus::Body,
+                            InputFocus::Body => InputFocus::Summary,
+                        };
+                    }
+                }
+            }
             KeyCode::Enter => self.commit_input_done(),
             KeyCode::Esc => {
                 self.git_changes.input = None;
@@ -3471,52 +3579,52 @@ impl App {
             }
             KeyCode::Backspace => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.backspace();
+                    input.active().backspace();
                 }
             }
             KeyCode::Delete => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.delete();
+                    input.active().delete();
                 }
             }
             KeyCode::Left => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.left();
+                    input.active().left();
                 }
             }
             KeyCode::Right => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.right();
+                    input.active().right();
                 }
             }
             KeyCode::Home => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.home();
+                    input.active().home();
                 }
             }
             KeyCode::End => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.end();
+                    input.active().end();
                 }
             }
             KeyCode::Char('u') if ctrl => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.kill_to_start();
+                    input.active().kill_to_start();
                 }
             }
             KeyCode::Char('k') if ctrl => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.kill_to_end();
+                    input.active().kill_to_end();
                 }
             }
             KeyCode::Char('w') if ctrl => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.kill_word();
+                    input.active().kill_word();
                 }
             }
             KeyCode::Char(ch) if !ctrl => {
                 if let Some(input) = self.git_changes.input.as_mut() {
-                    input.input.insert_char(ch);
+                    input.active().insert_char(ch);
                 }
             }
             _ => {}
@@ -3566,6 +3674,18 @@ impl App {
         if self.git_changes.op.is_some() {
             self.status = "git is still running: wait for it, then retry".into();
             return;
+        }
+        // Remember where HEAD sat before a write that may move it, so `z` can
+        // put the branch back. A restore records nothing of its own.
+        if !self.git_changes.restoring {
+            if let Some(head) = git_capture(&cwd, &["rev-parse", "HEAD"]) {
+                let head = head.trim().to_string();
+                if self.git_changes.undo.last() != Some(&head) {
+                    self.git_changes.undo.push(head);
+                    // A fresh write drops the points `z` had walked back from.
+                    self.git_changes.redo.clear();
+                }
+            }
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let shown = args.join(" ");
@@ -3894,6 +4014,92 @@ impl App {
         });
     }
 
+    /// `z`: put HEAD back where it sat before the last write that moved it.
+    /// Nothing is lost: the commit left behind stays reachable through the
+    /// reflog, and `Ctrl-z` walks forward again.
+    /// True when the worktree has anything uncommitted, untracked files
+    /// included: `reset --hard` would take it along.
+    fn has_uncommitted_changes(&self) -> bool {
+        let Some(cwd) = self.git_changes.cwd.as_ref() else {
+            return false;
+        };
+        git_capture(cwd, &["status", "--porcelain"]).is_some_and(|text| !text.trim().is_empty())
+    }
+
+    fn undo_git_change(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running: wait for it, then undo".into();
+            return;
+        }
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        // A write that did not move HEAD (`git add`, a fetch) still recorded a
+        // point. Resetting to the commit already checked out would wipe the
+        // index instead of undoing anything, so skip those.
+        let current = git_capture(&cwd, &["rev-parse", "HEAD"])
+            .map(|head| head.trim().to_string())
+            .unwrap_or_default();
+        let previous = loop {
+            match self.git_changes.undo.pop() {
+                Some(point) if point != current => break point,
+                Some(_) => continue,
+                None => {
+                    self.status = "nothing to undo".into();
+                    return;
+                }
+            }
+        };
+        // `reset --hard` would take uncommitted work with it, and that work is
+        // not on the undo stack. Refusing beats destroying it.
+        if self.has_uncommitted_changes() {
+            self.git_changes.undo.push(previous);
+            self.status =
+                "undo would discard uncommitted changes: commit or stash them first".into();
+            return;
+        }
+        self.git_changes.redo.push(current);
+        self.git_changes.restoring = true;
+        self.status = format!("undo · back to {}", &previous[..previous.len().min(7)]);
+        self.run_git_changes_op(cwd, vec!["reset".into(), "--hard".into(), previous]);
+        self.git_changes.restoring = false;
+    }
+
+    /// `Ctrl-z`: replay the write the last `z` stepped out of.
+    fn redo_git_change(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running: wait for it, then redo".into();
+            return;
+        }
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let current = git_capture(&cwd, &["rev-parse", "HEAD"])
+            .map(|head| head.trim().to_string())
+            .unwrap_or_default();
+        let next = loop {
+            match self.git_changes.redo.pop() {
+                Some(point) if point != current => break point,
+                Some(_) => continue,
+                None => {
+                    self.status = "nothing to redo".into();
+                    return;
+                }
+            }
+        };
+        if self.has_uncommitted_changes() {
+            self.git_changes.redo.push(next);
+            self.status =
+                "redo would discard uncommitted changes: commit or stash them first".into();
+            return;
+        }
+        self.git_changes.undo.push(current);
+        self.git_changes.restoring = true;
+        self.status = format!("redo · back to {}", &next[..next.len().min(7)]);
+        self.run_git_changes_op(cwd, vec!["reset".into(), "--hard".into(), next]);
+        self.git_changes.restoring = false;
+    }
+
     /// Open one of lazygit's menus: `j`/`k` move, `Enter` or the item's own key
     /// picks, `Esc` closes. Every label carries the command it runs, so the
     /// menu also says what is about to happen.
@@ -4012,7 +4218,7 @@ impl App {
             }
             _ => String::new(),
         };
-        self.git_changes.input = Some(GitChangesInput { kind, input });
+        self.git_changes.input = Some(GitChangesInput::new(kind, input));
         if !hint.is_empty() {
             self.status = hint;
         }
@@ -4341,6 +4547,8 @@ impl App {
             input.insert_str(message.lines().next().unwrap_or_default());
             self.git_changes.reword_target = Some(row.hash.clone());
             self.git_changes.input = Some(GitChangesInput {
+                body: None,
+                focus: InputFocus::Summary,
                 kind: GitChangesInputKind::Reword,
                 input,
             });
@@ -4823,6 +5031,16 @@ impl App {
             KeyCode::Char('D') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.discard_all()
             }
+            // lazygit's `` ` ``: one flat list of paths instead of a tree.
+            KeyCode::Char('`') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.git_changes.flat_list = !self.git_changes.flat_list;
+                self.rebuild_git_changes_rows();
+                self.status = if self.git_changes.flat_list {
+                    "flat list · ` goes back to the tree".into()
+                } else {
+                    "tree · ` lists the paths flat".into()
+                };
+            }
             // lazygit's stash options sit on `S` in the working tree.
             KeyCode::Char('S') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.start_stash_input()
@@ -4885,6 +5103,10 @@ impl App {
                     self.git_changes_remote_op(&["stash", "pop", &reference]);
                 }
             }
+            // lazygit's undo pair: `z` steps HEAD back to where the last write
+            // found it, `Ctrl-z` replays that write.
+            KeyCode::Char('z') if ctrl => self.redo_git_change(),
+            KeyCode::Char('z') if !ctrl => self.undo_git_change(),
             _ => {}
         }
     }
@@ -5143,9 +5365,13 @@ impl App {
                     };
                     dir_line(path, *depth, folded, stats, width, theme)
                 }
-                ChangeRow::File { index, depth } => {
-                    file_line(&self.git_changes.changes[*index], *depth, width, theme)
-                }
+                ChangeRow::File { index, depth } => file_line(
+                    &self.git_changes.changes[*index],
+                    *depth,
+                    self.git_changes.flat_list,
+                    width,
+                    theme,
+                ),
             },
             Panel::Branches => {
                 let row = &self.git_changes.branch_rows[index];
@@ -5473,7 +5699,13 @@ fn stash_line(row: &StashRow, selected: bool, width: usize, theme: Theme) -> Lin
 }
 
 /// One changed file: indent, status letter, name, then the line counts.
-fn file_line(change: &FileChange, depth: usize, width: usize, theme: Theme) -> Line<'static> {
+fn file_line(
+    change: &FileChange,
+    depth: usize,
+    flat: bool,
+    width: usize,
+    theme: Theme,
+) -> Line<'static> {
     let counts = if change.counted {
         format!("+{} -{}", change.added, change.removed)
     } else {
@@ -5498,7 +5730,16 @@ fn file_line(change: &FileChange, depth: usize, width: usize, theme: Theme) -> L
         ),
         Span::raw(" "),
         Span::styled(
-            truncate(change.path.rsplit('/').next().unwrap_or(&change.path), room),
+            // A flat list has no directory rows, so the path has to carry the
+            // whole location itself.
+            truncate(
+                if flat {
+                    &change.path
+                } else {
+                    change.path.rsplit('/').next().unwrap_or(&change.path)
+                },
+                room,
+            ),
             Style::default().fg(composer_text(theme)),
         ),
     ]);
@@ -5943,6 +6184,22 @@ fn linked_worktree(cwd: &Path) -> Option<String> {
 
 /// Run git and return its stdout, or `None` when it fails. The output is kept
 /// raw: `-z` output is NUL-separated and must not be trimmed.
+/// The text handed to `git commit -m`: the subject, then the description as a
+/// second paragraph. No subject means nothing to commit; an empty body adds no
+/// blank paragraph.
+fn join_commit_message(summary: &str, body: &str) -> Option<String> {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return None;
+    }
+    let body = body.trim();
+    Some(if body.is_empty() {
+        summary.to_string()
+    } else {
+        format!("{summary}\n\n{body}")
+    })
+}
+
 fn git_capture(cwd: &Path, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new("git")
         .args(args)
@@ -6402,6 +6659,51 @@ mod tests {
         assert_eq!(app.git_changes.entries.len(), 3);
         app.move_git_changes(1);
         assert_eq!(app.git_changes.selected, 2, "clamped at the last row");
+    }
+
+    #[test]
+    fn tab_moves_the_cursor_between_the_subject_and_the_body() {
+        let mut app = app_with(vec![change("a.txt", Stage::Staged, 'A')]);
+        app.focus_git_changes();
+        let tx = tx();
+        let press = |app: &mut App, code: KeyCode| {
+            app.handle_git_changes_key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
+        };
+        press(&mut app, KeyCode::Char('c'));
+        for ch in "subject".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+        assert_eq!(
+            app.git_changes.input.as_ref().expect("dialog").focus,
+            InputFocus::Body
+        );
+        for ch in "body".chars() {
+            press(&mut app, KeyCode::Char(ch));
+        }
+        press(&mut app, KeyCode::Tab);
+        press(&mut app, KeyCode::Char('!'));
+        let input = app.git_changes.input.as_ref().expect("dialog");
+        assert_eq!(input.input.text, "subject!");
+        assert_eq!(input.body.as_ref().expect("body").text, "body");
+    }
+
+    #[test]
+    fn a_commit_message_joins_the_subject_with_an_optional_body() {
+        assert_eq!(
+            join_commit_message("subject", "body").as_deref(),
+            Some("subject\n\nbody")
+        );
+        assert_eq!(
+            join_commit_message(" subject ", "  ").as_deref(),
+            Some("subject"),
+            "an empty body adds no blank paragraph"
+        );
+        assert_eq!(
+            join_commit_message("   ", "body"),
+            None,
+            "no subject, nothing to commit"
+        );
     }
 
     #[test]
