@@ -58,6 +58,7 @@ mod prompt;
 mod prompts;
 mod search;
 mod session;
+mod stats;
 mod status;
 mod view;
 
@@ -117,6 +118,10 @@ const SESSION_MODE_WIDTH: usize = 5;
 
 /// Re-read the focused session's git branch at this interval.
 const GIT_BRANCH_REFRESH: Duration = Duration::from_secs(5);
+/// How often the `/stats` sidebar re-reads the daemon-side ledger. The plots
+/// built from the session's own events are rebuilt every draw, so this only
+/// has to keep the token budget and cache counters fresh.
+pub(super) const STATS_REFRESH: Duration = Duration::from_secs(1);
 
 /// How long a finished `exec_command` card stays expanded so its output is
 /// visible before it folds back to the summary line.
@@ -2142,10 +2147,37 @@ struct TextView {
     /// Syntax-highlighted rows, when this is a diff. `lines` stay authoritative
     /// for scrolling and only the visible page is copied out of `rows`.
     diff: Option<DiffBody>,
-    /// Chart data, when this is `/stats`. `lines` hold the same report as plain
-    /// text, so scrolling and copy still work; drawing re-renders the rows for
-    /// the current palette.
-    insights: Option<Box<insights::Data>>,
+}
+
+/// State behind the `/stats` sidebar. It is not modal by design: the charts sit
+/// beside the panes, no key is intercepted while they are open, and the numbers
+/// track whichever pane has focus.
+struct StatsSidebar {
+    /// Session the numbers belong to. A different focused pane switches this.
+    session_id: String,
+    /// Ledger the daemon last reported. `None` until the first reply, so the
+    /// sidebar can open instantly and fill in.
+    info: Option<eix_core::ContextLedgerResult>,
+    /// Charts rebuilt whenever `rev` or `info` changes.
+    data: insights::Data,
+    /// `SessionView::events_rev` the charts were built from. Rebuilding walks
+    /// every event, so it only runs when the transcript actually changed.
+    rev: u64,
+    /// When the ledger was last asked for. `None` means "ask on the next
+    /// tick", which is what opening the sidebar and switching panes need.
+    requested: Option<Instant>,
+}
+
+impl StatsSidebar {
+    fn new(session_id: String) -> Self {
+        Self {
+            session_id,
+            info: None,
+            data: insights::Data::default(),
+            rev: u64::MAX,
+            requested: None,
+        }
+    }
 }
 
 /// A highlighted diff, plus the palette it was built with. Highlighting costs a
@@ -2172,7 +2204,6 @@ impl TextView {
             scroll: 0,
             doctor: None,
             diff: None,
-            insights: None,
         }
     }
 
@@ -2513,6 +2544,9 @@ pub struct App {
     diff_view: Option<DiffView>,
     /// Read-only text overlay (`/diff`, `/doctor`, `/schedule` listing).
     text_view: Option<TextView>,
+    /// `/stats` charts. Deliberately not a `TextView`: the sidebar takes no
+    /// keys, follows the focused pane and repolls while it is open.
+    stats_sidebar: Option<StatsSidebar>,
     /// Full-screen background process list, when open.
     process_view: Option<ProcessView>,
     /// Vim-style `/` / `?` search within the focused transcript.

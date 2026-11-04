@@ -17,9 +17,20 @@ impl App {
         // closed popup stops re-sending its old rectangle.
         clear_repaint_hints(frame);
 
-        // The git window hands the whole frame to the panel: no prompt box, no
-        // status bar, so every row belongs to the three bands.
+        // `/stats` is a sidebar rather than a dialog: the charts take the right
+        // edge and the panes keep the rest, so the transcript stays readable
+        // while the numbers are on screen. Everything below is laid out against
+        // the main column; the sidebar is drawn last, into its own strip.
         let fullscreen_git = self.git_changes.enabled && self.git_changes.fullscreen;
+        let sidebar = if !fullscreen_git && self.stats_sidebar_open() {
+            let width = insights::sidebar_width(area.width);
+            let chunks =
+                Layout::horizontal([Constraint::Min(10), Constraint::Length(width)]).split(area);
+            Some((chunks[0], chunks[1]))
+        } else {
+            None
+        };
+        let area = sidebar.map_or(area, |(main, _)| main);
 
         // Grow with the draft up to a small cap so long command lines are
         // readable; beyond that the editor scrolls instead of taking the pane.
@@ -101,7 +112,9 @@ impl App {
         if self.process_view.is_some() {
             self.draw_processes(frame, area);
         }
-        if self.text_view.is_some() {
+        if let Some((_, rect)) = sidebar {
+            self.draw_stats_sidebar(frame, rect);
+        } else if self.text_view.is_some() {
             self.draw_text_view(frame, area);
         }
         if self.inbox.is_some() {

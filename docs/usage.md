@@ -95,9 +95,13 @@ questions, but **hard denials and explicit rules still apply**. Switch with `Tab
 the TUI, or `eix mode build`.
 
 **Context**: `AGENTS.md`, the workspace summary, the per-sector token budget, automatic compaction, and
-cross-session memory are all assembled daemon-side. `/context` shows usage, `/stats` opens a sidebar on the
+cross-session memory are all assembled daemon-side. `/context` shows usage, `/stats` toggles a sidebar on the
 right fifth of the screen that plots pressure, cache reuse, tool latency and patch size, and `/effort` changes
 the reasoning level.
+
+The `/stats` sidebar never takes the keyboard: panes keep focus, the prompt keeps typing, and running `/stats`
+again hides it. It follows the focused pane, so switching sessions shows that session's numbers, and it
+refreshes while a turn runs.
 
 ## 4. TUI
 
@@ -145,7 +149,7 @@ references one still resolves.
 | `/new`  `/log` | New session / reprint the transcript |
 | `/model`  `/model-plan` | Pin this session's execution / planning model |
 | `/rewind`  `/undo`  `/redo` | Checkpoint rollback for files and conversation |
-| `/context`  `/stats`  `/effort` | Context usage / charts in a right sidebar / reasoning level |
+| `/context`  `/stats`  `/effort` | Context usage / toggle the charts sidebar / reasoning level |
 | `/branch`  `/diff`  `/goal`  `/loop`  `/schedule` | Branch, show the diff, long-running goals, loops, schedules |
 | `/ready`  `/integrate` | Queue for integration / show integration status |
 | `/new-worktree` | Move the current session into a new worktree |

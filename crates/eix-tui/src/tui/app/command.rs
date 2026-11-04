@@ -422,11 +422,10 @@ impl App {
             "stats" => {
                 if !args.is_empty() {
                     self.error = Some("usage: /stats".into());
-                } else if let Some(session_id) = self.focused_session_id() {
-                    let _ = tx.send(Command::Stats { session_id });
-                    self.status = "stats: reading ledger…".into();
                 } else {
-                    self.status = "stats: no session".into();
+                    // A toggle: open shows the charts beside the panes, running
+                    // it again hides them. No key or focus is taken either way.
+                    self.toggle_stats(tx);
                 }
                 true
             }

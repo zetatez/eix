@@ -1,4 +1,4 @@
-//! `/stats` overlay: charts built from data the client already has.
+//! `/stats` sidebar: charts built from data the client already has.
 //!
 //! Two sources feed this: the daemon's context ledger (per-sector budgets,
 //! trimming, cache accounting) and the focused pane's event log (provider
@@ -18,15 +18,26 @@ const MAX_CHART_WIDTH: usize = 72;
 const CHART_HEIGHT: usize = 6;
 /// Room for the `1.0M ┤` axis label and its gutter.
 const AXIS_WIDTH: usize = 8;
-/// Narrowest report worth drawing; below this the columns collide.
-pub(super) const MIN_WIDTH: usize = 32;
-/// Width used for the plain-text copy built when the overlay opens, before the
-/// frame has reported how wide the dialog is.
+/// Narrowest report worth drawing. A sidebar takes a fifth of the frame, and on
+/// a small terminal that leaves very little after both borders; below this
+/// there is nothing to plot, only rows to clip.
+pub(super) const MIN_WIDTH: usize = 8;
+/// A wide terminal's sidebar, used by the width tests as the "not compact" case.
+#[cfg(test)]
 pub(super) const DEFAULT_WIDTH: usize = 74;
 /// Rows kept for the two ranked lists. Both are already sorted, so the tail is
 /// the least interesting part.
 const TOP_TOOLS: usize = 6;
 const TOP_FILES: usize = 8;
+
+/// `/stats` is a sidebar, so its width is a share of the frame rather than a
+/// dialog size: a fifth of the terminal, floored so a narrow terminal still has
+/// room for a braille column and its label, and leaving the panes at least ten
+/// columns of their own.
+pub(super) fn sidebar_width(total: u16) -> u16 {
+    let share = (total as u32 * 20 / 100) as u16;
+    share.max(16).min(total.saturating_sub(10)).max(1)
+}
 
 /// Sector colours. The palette's accent/ok/warn/danger cannot separate seven
 /// categories, so this is its own ramp chosen to stay legible on both dark and
@@ -229,6 +240,7 @@ pub(super) fn collect(info: &eix_core::ContextLedgerResult, events: &[SessionEve
             _ => {}
         }
     }
+
     data.tools.sort_by_key(|tool| std::cmp::Reverse(tool.ms));
     data.tools.truncate(TOP_TOOLS);
     files.sort_by(|a, b| {
@@ -289,18 +301,29 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
     // dialog narrower than the gutter still gets a grid instead of arithmetic
     // that collapses to zero; the clip at the end is the backstop.
     let width = width.max(MIN_WIDTH);
-    let chart = width.saturating_sub(AXIS_WIDTH).clamp(8, MAX_CHART_WIDTH);
+    // The sidebar spends its columns on data, not on labels: below this width
+    // the axis numbers would eat the plot, so the gutter goes and the ranked
+    // rows drop their meters.
+    let compact = width < 40;
+    let chart = width
+        .saturating_sub(if compact { 0 } else { AXIS_WIDTH })
+        .clamp(4, MAX_CHART_WIDTH);
     // A ranked row is ` └ label`, a bar and a right-aligned figure. The label
     // and bar split the budget so the longest line still ends in the dialog.
     let label = width.saturating_sub(18).clamp(6, 32);
     let meter = width.saturating_sub(label + 14).clamp(4, 40);
+    let compact_label = width.saturating_sub(if compact { 10 } else { 18 }).max(1);
 
     if data.is_empty() {
         rows.push(Line::from(vec![Span::styled(
             "nothing recorded yet: send a prompt or run a tool first",
             style(muted),
         )]));
-        return rows;
+        // The sidebar is narrow, so even this sentence has to be clipped.
+        return rows
+            .into_iter()
+            .map(|line| clip_line(line, width))
+            .collect();
     }
 
     // --- context composition ------------------------------------------------
@@ -309,34 +332,60 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         .saturating_mul(100)
         .checked_div(data.budget_tokens.max(1))
         .unwrap_or(0);
-    rows.push(Line::from(vec![
-        Span::styled("context  ", style(muted)),
-        Span::styled(
-            human(data.total_tokens),
-            style(text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(" / {}  ·  {percent}%", human(data.budget_tokens)),
-            style(muted),
-        ),
-    ]));
-    if let Some(rate) = data.cache.hit_rate() {
+    if compact {
         rows.push(Line::from(vec![
-            Span::styled("cache    ", style(muted)),
+            Span::styled("ctx ", style(muted)),
             Span::styled(
-                format!("{:.0}% hit", rate * 100.0),
-                style(if rate >= 0.5 { ok } else { warn }).add_modifier(Modifier::BOLD),
+                human(data.total_tokens),
+                style(text).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(format!("/{}", human(data.budget_tokens)), style(muted)),
+            Span::styled(format!(" {percent}%"), style(muted)),
+        ]));
+    } else {
+        rows.push(Line::from(vec![
+            Span::styled("context  ", style(muted)),
+            Span::styled(
+                human(data.total_tokens),
+                style(text).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                format!(
-                    "  ·  {} reused  ·  {} written  ·  {} step(s)",
-                    human(data.cache.read as usize),
-                    human(data.cache.written as usize),
-                    data.cache.steps
-                ),
+                format!(" / {}  ·  {percent}%", human(data.budget_tokens)),
                 style(muted),
             ),
         ]));
+    }
+    if let Some(rate) = data.cache.hit_rate() {
+        let hit = format!("{:.0}% hit", rate * 100.0);
+        let hit_style = style(if rate >= 0.5 { ok } else { warn }).add_modifier(Modifier::BOLD);
+        if compact {
+            rows.push(Line::from(vec![
+                Span::styled("hit ", style(muted)),
+                Span::styled(hit, hit_style),
+                Span::styled(
+                    format!(
+                        " {}r {}w",
+                        human(data.cache.read as usize),
+                        data.cache.steps
+                    ),
+                    style(muted),
+                ),
+            ]));
+        } else {
+            rows.push(Line::from(vec![
+                Span::styled("cache    ", style(muted)),
+                Span::styled(hit, hit_style),
+                Span::styled(
+                    format!(
+                        "  ·  {} reused  ·  {} written  ·  {} step(s)",
+                        human(data.cache.read as usize),
+                        human(data.cache.written as usize),
+                        data.cache.steps
+                    ),
+                    style(muted),
+                ),
+            ]));
+        }
     }
     if data.trimmed > 0 || data.untrimmed_tokens > data.total_tokens {
         rows.push(Line::from(vec![
@@ -377,17 +426,31 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         for (index, sector) in data.sectors.iter().enumerate() {
             let color = SECTOR_COLORS[index % SECTOR_COLORS.len()];
             let share = sector.tokens as f64 / used as f64;
-            rows.push(Line::from(vec![
-                Span::styled("■ ", style(color)),
-                Span::styled(format!("{:<12}", truncate(&sector.name, 12)), style(text)),
-                Span::styled(format!("{:>7}", human(sector.tokens)), style(text)),
-                Span::styled(format!(" / {:<7}", human(sector.budget)), style(muted)),
-                Span::styled(bar(share, meter), style(color)),
-                Span::styled(
-                    format!(" {:>5.1}%  {} entr(ies)", share * 100.0, sector.entries),
-                    style(muted),
-                ),
-            ]));
+            if compact {
+                // One column per sector is all a fifth of the screen affords:
+                // the colour square carries the identity, the number the cost.
+                rows.push(Line::from(vec![
+                    Span::styled("■", style(color)),
+                    Span::styled(
+                        format!(" {:>5.1}%", share * 100.0),
+                        style(text).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(format!(" {:>5} ", human(sector.tokens)), style(text)),
+                    Span::styled(truncate(&sector.name, 8).to_string(), style(muted)),
+                ]));
+            } else {
+                rows.push(Line::from(vec![
+                    Span::styled("■ ", style(color)),
+                    Span::styled(format!("{:<12}", truncate(&sector.name, 12)), style(text)),
+                    Span::styled(format!("{:>7}", human(sector.tokens)), style(text)),
+                    Span::styled(format!(" / {:<7}", human(sector.budget)), style(muted)),
+                    Span::styled(bar(share, meter), style(color)),
+                    Span::styled(
+                        format!(" {:>5.1}%  {} entr(ies)", share * 100.0, sector.entries),
+                        style(muted),
+                    ),
+                ]));
+            }
         }
         rows.push(Line::from(""));
     }
@@ -400,23 +463,43 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         let top = data.budget_tokens.max(1) as f64;
         let peak = pressure.iter().copied().fold(0.0, f64::max);
         let spent: u64 = data.steps.iter().map(|step| step.total).sum();
-        rows.push(Line::from(vec![
-            Span::styled("pressure  ", style(muted)),
-            Span::styled(
-                format!(
-                    "prompt size per step · peak {} of {} budget · {} spent over {} step(s)",
-                    human(peak as usize),
-                    human(data.budget_tokens),
-                    human(spent as usize),
-                    data.steps.len()
+        if compact {
+            rows.push(Line::from(vec![
+                Span::styled("peak ", style(muted)),
+                Span::styled(
+                    format!("{} ", human(peak as usize)),
+                    style(text).add_modifier(Modifier::BOLD),
                 ),
-                style(text),
-            ),
-        ]));
+                Span::styled(
+                    format!(
+                        "· {} spent · {} step(s)",
+                        human(spent as usize),
+                        data.steps.len()
+                    ),
+                    style(muted),
+                ),
+            ]));
+        } else {
+            rows.push(Line::from(vec![
+                Span::styled("pressure  ", style(muted)),
+                Span::styled(
+                    format!(
+                        "prompt size per step · peak {} of {} budget · {} spent over {} step(s)",
+                        human(peak as usize),
+                        human(data.budget_tokens),
+                        human(spent as usize),
+                        data.steps.len()
+                    ),
+                    style(text),
+                ),
+            ]));
+        }
         let plot = braille_chart(&pressure, top, chart, CHART_HEIGHT);
         let height = plot.len();
         for (index, line) in plot.into_iter().enumerate() {
-            let axis = if index == 0 {
+            let axis = if compact {
+                String::new()
+            } else if index == 0 {
                 format!("{:>6} ┤", human(data.budget_tokens))
             } else if index + 1 == height {
                 "     0 ┴".to_string()
@@ -444,14 +527,21 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         })
         .collect();
     if rates.iter().any(|rate| *rate > 0.0) {
-        rows.push(Line::from(vec![
-            Span::styled("cache hit per step  ", style(muted)),
-            Span::styled(format!("{} step(s)", rates.len()), style(text)),
-        ]));
+        if compact {
+            rows.push(Line::from(vec![
+                Span::styled("hit/step ", style(muted)),
+                Span::styled(format!("{}", rates.len()), style(text)),
+            ]));
+        } else {
+            rows.push(Line::from(vec![
+                Span::styled("cache hit per step  ", style(muted)),
+                Span::styled(format!("{} step(s)", rates.len()), style(text)),
+            ]));
+        }
         let plot = braille_chart(&rates, 1.0, chart, 2);
         for line in plot {
             rows.push(Line::from(vec![
-                Span::styled("       │", style(muted)),
+                Span::styled(if compact { "" } else { "       │" }, style(muted)),
                 Span::styled(line, style(ok)),
             ]));
         }
@@ -461,13 +551,20 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
     // --- tool latency -------------------------------------------------------
     if !data.tools.is_empty() {
         let slowest = data.tools.first().map(|tool| tool.ms).unwrap_or(1).max(1);
-        rows.push(Line::from(vec![
-            Span::styled("slowest calls  ", style(muted)),
-            Span::styled(
-                format!("{} finished call(s)", data.tools.len()),
-                style(text),
-            ),
-        ]));
+        if compact {
+            rows.push(Line::from(vec![
+                Span::styled("slowest ", style(muted)),
+                Span::styled(format!("{} call(s)", data.tools.len()), style(text)),
+            ]));
+        } else {
+            rows.push(Line::from(vec![
+                Span::styled("slowest calls  ", style(muted)),
+                Span::styled(
+                    format!("{} finished call(s)", data.tools.len()),
+                    style(text),
+                ),
+            ]));
+        }
         for tool in &data.tools {
             let share = tool.ms as f64 / slowest as f64;
             let color = if tool.ms * 4 > slowest * 3 {
@@ -477,14 +574,28 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             } else {
                 ok
             };
-            rows.push(Line::from(vec![
-                Span::styled(
-                    format!(" └ {:<label$}", truncate(&tool.label, label)),
-                    style(text),
-                ),
-                Span::styled(bar(share, meter), style(color)),
-                Span::styled(format!(" {:>8}", duration(tool.ms)), style(muted)),
-            ]));
+            if compact {
+                rows.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            "{:<width$}",
+                            truncate(&tool.label, compact_label),
+                            width = compact_label
+                        ),
+                        style(text),
+                    ),
+                    Span::styled(format!(" {:>6}", duration(tool.ms)), style(color)),
+                ]));
+            } else {
+                rows.push(Line::from(vec![
+                    Span::styled(
+                        format!(" └ {:<label$}", truncate(&tool.label, label)),
+                        style(text),
+                    ),
+                    Span::styled(bar(share, meter), style(color)),
+                    Span::styled(format!(" {:>8}", duration(tool.ms)), style(muted)),
+                ]));
+            }
         }
         rows.push(Line::from(""));
     }
@@ -498,29 +609,52 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             .max()
             .unwrap_or(1)
             .max(1);
-        rows.push(Line::from(vec![
-            Span::styled("patch size  ", style(muted)),
-            Span::styled(
-                format!(
-                    "{} file(s)  ·  +{} −{}",
-                    data.files.len(),
-                    data.files.iter().map(|file| file.added).sum::<usize>(),
-                    data.files.iter().map(|file| file.removed).sum::<usize>()
-                ),
-                style(text),
-            ),
-        ]));
-        for file in &data.files {
-            let (added, removed) = diff_cells(file.added, file.removed, largest, meter);
+        let totals = format!(
+            "+{} −{}",
+            data.files.iter().map(|file| file.added).sum::<usize>(),
+            data.files.iter().map(|file| file.removed).sum::<usize>()
+        );
+        if compact {
             rows.push(Line::from(vec![
+                Span::styled("patch ", style(muted)),
+                Span::styled(format!("{} ", data.files.len()), style(text)),
+                Span::styled(totals, style(muted)),
+            ]));
+        } else {
+            rows.push(Line::from(vec![
+                Span::styled("patch size  ", style(muted)),
                 Span::styled(
-                    format!(" └ {:<label$}", truncate(&file.path, label)),
+                    format!("{} file(s)  ·  {totals}", data.files.len()),
                     style(text),
                 ),
-                Span::styled("+".repeat(added), style(ok)),
-                Span::styled("−".repeat(removed), style(danger)),
-                Span::styled(format!("  +{} −{}", file.added, file.removed), style(muted)),
             ]));
+        }
+        for file in &data.files {
+            if compact {
+                rows.push(Line::from(vec![
+                    Span::styled(
+                        format!(
+                            "{:<width$}",
+                            truncate(&file.path, compact_label),
+                            width = compact_label
+                        ),
+                        style(text),
+                    ),
+                    Span::styled(format!(" +{}", file.added), style(ok)),
+                    Span::styled(format!(" −{}", file.removed), style(danger)),
+                ]));
+            } else {
+                let (added, removed) = diff_cells(file.added, file.removed, largest, meter);
+                rows.push(Line::from(vec![
+                    Span::styled(
+                        format!(" └ {:<label$}", truncate(&file.path, label)),
+                        style(text),
+                    ),
+                    Span::styled("+".repeat(added), style(ok)),
+                    Span::styled("−".repeat(removed), style(danger)),
+                    Span::styled(format!("  +{} −{}", file.added, file.removed), style(muted)),
+                ]));
+            }
         }
     }
     // Summary lines and file names vary in length, so the width budget above
@@ -907,9 +1041,9 @@ mod tests {
 
     #[test]
     fn no_row_is_wider_than_the_overlay() {
-        // 80 columns is the smallest terminal the app runs in; the dialog takes
-        // 80% of it and loses two border cells, so 62 is the real budget there.
-        for width in [MIN_WIDTH, 40, 62, DEFAULT_WIDTH, 120, 240] {
+        // The sidebar loses two border cells, so on the smallest terminal the
+        // app runs in (80 columns) the real budget is 14.
+        for width in [MIN_WIDTH, 14, 22, 40, DEFAULT_WIDTH, 120, 240] {
             let rows = report(&busy(), Theme::default(), width);
             for row in &rows {
                 let text = text_line(row);
@@ -939,5 +1073,31 @@ mod tests {
         };
         assert!(widest(&narrow) < widest(&wide));
         assert!(widest(&wide) <= 200);
+    }
+
+    #[test]
+    fn the_sidebar_takes_a_fifth_and_leaves_the_panes_room() {
+        // A fifth of the frame on the terminals people actually use.
+        assert_eq!(sidebar_width(120), 24);
+        assert_eq!(sidebar_width(200), 40);
+        // A narrow terminal keeps a floor the braille grid can still use...
+        assert_eq!(sidebar_width(80), 16);
+        // ...but the panes never drop below ten columns for it.
+        assert_eq!(sidebar_width(24), 14);
+        assert_eq!(sidebar_width(0), 1);
+    }
+
+    #[test]
+    fn the_sidebar_clips_rows_to_its_own_width() {
+        // The sidebar is drawn narrower than DEFAULT_WIDTH, so every row has to
+        // fit the area it is given without the renderer truncating it.
+        for total in [80, 120, 200] {
+            let width = usize::from(sidebar_width(total) - 2);
+            for row in report(&busy(), Theme::default(), width) {
+                let text = text_line(&row);
+                let cells = UnicodeWidthStr::width(text.as_str());
+                assert!(cells <= width, "width {width}: {cells} cells in {text:?}");
+            }
+        }
     }
 }

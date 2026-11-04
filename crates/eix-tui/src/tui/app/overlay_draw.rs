@@ -601,6 +601,13 @@ impl App {
     }
 
     pub(super) fn draw_text_view(&mut self, frame: &mut Frame, area: Rect) {
+        let rect = search_dialog_rect(area);
+        self.draw_text_view_in(frame, rect);
+    }
+
+    /// The same overlay inside an explicit rectangle, which is how `/stats`
+    /// takes the right edge instead of the centre of the screen.
+    pub(super) fn draw_text_view_in(&mut self, frame: &mut Frame, rect: Rect) {
         let theme = self.theme;
         let dialog_bg = dialog_background(theme);
         let accent = composer_accent(theme);
@@ -608,19 +615,16 @@ impl App {
         let Some(view) = &mut self.text_view else {
             return;
         };
-        let rect = search_dialog_rect(area);
         frame.render_widget(Clear, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
+        let hint = " j/k scroll · PgUp/PgDn · g/G · Esc close ";
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(accent).bg(dialog_bg))
             .title_style(Style::default().bg(dialog_bg).fg(accent))
             .style(Style::default().bg(dialog_bg))
             .title(format!(" {} ", view.title))
-            .title_bottom(Span::styled(
-                " j/k scroll · PgUp/PgDn · g/G · Esc close ",
-                Style::default().fg(muted).bg(dialog_bg),
-            ));
+            .title_bottom(Span::styled(hint, Style::default().fg(muted).bg(dialog_bg)));
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
         let height = inner.height as usize;
@@ -645,14 +649,6 @@ impl App {
         // (or `/doctor`'s structured report, or `/stats`' charts).
         let body: Vec<Line> = if let Some(styled) = styled {
             styled.into_iter().skip(scroll).take(height).collect()
-        } else if let Some(data) = view.insights.as_deref() {
-            // Rebuilt per draw rather than cached: the rows depend on the
-            // palette, and the overlay is only open on demand.
-            insights::report(data, theme, inner.width as usize)
-                .into_iter()
-                .skip(scroll)
-                .take(height)
-                .collect()
         } else if view.diff.is_some() {
             let highlighted = view.highlighted(theme, dialog_bg);
             highlighted

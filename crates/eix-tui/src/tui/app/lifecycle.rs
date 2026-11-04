@@ -71,6 +71,7 @@ impl App {
             goals: HashMap::new(),
             diff_view: None,
             text_view: None,
+            stats_sidebar: None,
             process_view: None,
             transcript_search: None,
             status: "connecting…".into(),
@@ -401,6 +402,7 @@ impl App {
         }
         self.refresh_git_branch();
         self.refresh_git_changes();
+        self.sync_stats(tx);
         self.sync_draft(tx);
         self.flush_picker_query(tx);
         self.flush_queues(tx);

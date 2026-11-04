@@ -12609,22 +12609,145 @@ fn stats_command_requests_the_ledger_and_draws_charts() {
         },
         &tx,
     );
-    let view = app.text_view.as_ref().expect("stats overlay");
-    assert!(view.insights.is_some(), "stats overlay carries chart data");
-    let text = view.lines.join("\n");
-    assert!(text.contains("500 / 1.0k"), "{text}");
-    assert!(text.contains("80% hit"), "{text}");
-    assert!(text.contains("system"), "{text}");
+    // The reply fills the sidebar, not a modal overlay: `/stats` must never take
+    // the screen or the keyboard.
+    assert!(app.stats_sidebar_open(), "the sidebar stays open");
+    assert!(app.text_view.is_none(), "no modal overlay was opened");
+    let data = &app.stats_sidebar.as_ref().expect("sidebar").data;
+    assert_eq!(data.total_tokens, 500);
+    assert_eq!(data.cache.read, 800);
+    assert_eq!(data.sectors.len(), 2);
 
-    // The charts are drawn from the same data, and the braille plot renders as
-    // dot characters rather than as the placeholder text.
+    // The braille plot renders as dot characters, in the right fifth of the
+    // frame, while the transcript keeps the rest.
     let drawn = render_text(&mut app, 120, 50);
-    assert!(drawn.contains("context"), "{drawn}");
+    assert!(drawn.contains("ctx 500/1.0k"), "{drawn}");
+    let sidebar_col = 120 - 24;
+    assert!(
+        drawn.lines().any(|line| {
+            let cells: Vec<char> = line.chars().collect();
+            cells.len() >= 120
+                && cells[sidebar_col..]
+                    .iter()
+                    .collect::<String>()
+                    .contains("stats ·")
+        }),
+        "expected the stats title in the right fifth:\n{drawn}"
+    );
+    assert!(
+        drawn.contains("rewind"),
+        "the transcript stays visible:\n{drawn}"
+    );
     assert!(
         drawn
             .chars()
             .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
         "expected braille dots in:\n{drawn}"
+    );
+
+    // Running `/stats` again hides it, and the panes get the full width back.
+    assert!(app.handle_command_text("/stats", &tx, true));
+    assert!(!app.stats_sidebar_open(), "the second /stats closes it");
+    let drawn = render_text(&mut app, 120, 50);
+    assert!(!drawn.contains("stats · s1"), "{drawn}");
+}
+
+#[test]
+fn stats_sidebar_intercepts_no_keys() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/stats", &tx, true));
+    assert!(app.stats_sidebar_open());
+
+    // `Esc` is not the way out, and a modal overlay never opens: keys keep
+    // reaching the editor exactly as they did before the sidebar appeared.
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.stats_sidebar_open(), "Esc leaves the sidebar alone");
+    assert!(app.text_view.is_none(), "no modal overlay took the keys");
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.input.mode(),
+        Mode::Insert,
+        "the prompt still takes keys"
+    );
+    for character in "hello".chars() {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+            &tx,
+        );
+    }
+    assert_eq!(app.input.text(), "hello");
+    assert!(app.stats_sidebar_open(), "typing never closes it");
+}
+
+#[test]
+fn stats_sidebar_follows_the_focused_pane() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    app.views.push(SessionView::new(
+        Session::new("s2", "other", "/tmp"),
+        Vec::new(),
+    ));
+    assert!(app.handle_command_text("/stats", &tx, true));
+    drain_commands(&mut rx);
+    assert_eq!(app.stats_sidebar.as_ref().unwrap().session_id, "s1");
+
+    app.focus_tab(1);
+    // A pane switch has to re-poll at once rather than wait out the timer.
+    app.stats_sidebar.as_mut().unwrap().requested = None;
+    app.tick(&tx);
+
+    let sidebar = app.stats_sidebar.as_ref().expect("sidebar stays open");
+    assert_eq!(sidebar.session_id, "s2");
+    assert!(
+        sidebar.info.is_none(),
+        "the other session's ledger is dropped"
+    );
+    assert!(
+        drain_commands(&mut rx).iter().any(|command| matches!(
+            command,
+            Command::Stats { session_id } if session_id == "s2"
+        )),
+        "the switch asks for the new session's ledger"
+    );
+}
+
+#[test]
+fn stats_sidebar_rebuilds_the_charts_as_the_turn_grows() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/stats", &tx, true));
+    app.handle_event(
+        Event::Stats {
+            session_id: "s1".into(),
+            info: eix_core::ContextLedgerResult {
+                total_tokens: 500,
+                budget_tokens: 1_000,
+                ..Default::default()
+            },
+        },
+        &tx,
+    );
+    let before = app.stats_sidebar.as_ref().unwrap().data.steps.len();
+
+    // A step that reports usage mid-turn, the way streaming events arrive.
+    app.views[0].events.push(SessionEvent::new(
+        "s1",
+        9,
+        EventKind::AssistantMessage,
+        serde_json::json!({"text": "", "model": "test",
+            "usage": {"prompt_tokens": 400, "completion_tokens": 10,
+                      "cache_read_tokens": 200}}),
+    ));
+    app.views[0].events_rev += 1;
+    app.tick(&tx);
+
+    let sidebar = app.stats_sidebar.as_ref().unwrap();
+    assert_eq!(
+        sidebar.data.steps.len(),
+        before + 1,
+        "the pressure plot picked up the new step without reopening /stats"
     );
 }
 
