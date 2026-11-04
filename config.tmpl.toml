@@ -534,6 +534,14 @@ layout_hacker = "leader d"
 layout_cycle = "leader l"
 git_changes = "leader g"
 
+# The git window's own keys are configurable too, as git_<panel>_<action> or
+# git_<action> for the shared ones. Each replaces the built-in key.
+# git_files_commit = "c"
+# git_files_ignore = "i"
+# git_branches_rebase = "r"
+# git_commits_rebase_todo = "i"
+# git_close = "q"
+
 # --- Git changes -----------------------------------------------------------
 # The git window for the focused session's workspace, laid out like lazygit's
 # left column: `1` files, `2` branches, `3` commits, `4` stash (or `]`/`[`).

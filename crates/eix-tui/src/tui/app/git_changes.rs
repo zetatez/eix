@@ -1259,6 +1259,7 @@ enum GitChangesInputKind {
     CheckoutByName,
     SetUpstream,
     PushTag,
+    MoveToNewBranch,
 }
 
 struct GitChangesInput {
@@ -1699,6 +1700,10 @@ impl App {
             ),
             GitChangesInputKind::SetUpstream => ("set upstream", "Enter sets it · Esc cancels"),
             GitChangesInputKind::PushTag => ("push tag", "Enter pushes · Esc cancels"),
+            GitChangesInputKind::MoveToNewBranch => (
+                "move to a new branch",
+                "Enter creates it and rewinds this one · Esc cancels",
+            ),
         };
         let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
         if width < 8 || area.height < 3 {
@@ -3019,6 +3024,9 @@ impl App {
         text.push_str("  +          half screen: give the panes the bottom half\n");
         text.push_str("  W          split the diff into old and new columns\n");
         text.push_str("  w          commit the index without running the hooks\n");
+        text.push_str("  S          squash the row and every commit above it into one\n");
+        text.push_str("  F          commit the staged fix as a fixup for the row\n");
+        text.push_str("  N          move the row and everything above to a new branch\n");
         text.push_str("  i          edit the rebase todo in the window: j/k move,\n");
         text.push_str("             p/r/e/s/f/d set pick/reword/edit/squash/fixup/drop,\n");
         text.push_str("             Ctrl-j/Ctrl-k move a line, Enter runs it\n");
@@ -3861,6 +3869,36 @@ impl App {
                     branch,
                 ]
             }
+            GitChangesInputKind::MoveToNewBranch => {
+                if message.is_empty() {
+                    self.status = "empty branch name: cancelled".into();
+                    return;
+                }
+                let Some(parent) = self.git_changes.pending_target.take() else {
+                    self.status = "nothing to move".into();
+                    return;
+                };
+                let Some(cwd) = self.git_changes.cwd.clone() else {
+                    return;
+                };
+                // The rewind is `reset --hard`, so uncommitted work would go
+                // with it. Refusing beats destroying it.
+                if !git_capture(&cwd, &["status", "--porcelain"])
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty()
+                {
+                    self.git_changes.pending_target = Some(parent);
+                    self.status =
+                        "move would discard uncommitted changes: commit or stash first".into();
+                    return;
+                }
+                // The branch keeps the commits, the current one steps back to
+                // where they started, so a move is a branch plus a rewind.
+                self.git_changes.queued_ops = vec![vec!["reset".into(), "--hard".into(), parent]];
+                self.run_git_changes_op(cwd, vec!["branch".into(), message]);
+                return;
+            }
             GitChangesInputKind::PushTag => {
                 let Some(tag) = row_of(&self.git_changes, Panel::Tags).map(|row| row.key.clone())
                 else {
@@ -4573,6 +4611,90 @@ impl App {
             .cloned()
     }
 
+    /// `S`: fold the selected commit and every commit above it into one. The
+    /// soft reset keeps their combined tree in the index, so one commit files
+    /// it under the selected commit's message.
+    fn squash_above_selected(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick the oldest commit to squash".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let Some(parent) = git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)])
+            .map(|hash| hash.trim().to_string())
+        else {
+            self.status = format!("{} is the first commit: nothing below it", row.short);
+            return;
+        };
+        // Nothing above HEAD: a soft reset would empty the commit and the
+        // follow-up would put it straight back, rewriting the hash for nothing.
+        if git_capture(&cwd, &["rev-parse", "HEAD"]).is_some_and(|head| head.trim() == row.hash) {
+            self.status = format!("{} is the top commit: nothing above it", row.short);
+            return;
+        }
+        // The follow-up rides in `then`: answering the prompt installs it as
+        // `queued_ops`, so the commit runs only once the reset succeeded.
+        self.git_changes.confirm = Some(GitChangesConfirm {
+            summary: format!("squash {} and every commit above it into one?", row.short),
+            args: vec!["reset".into(), "--soft".into(), parent],
+            then: vec![vec!["commit".into(), "-C".into(), row.hash]],
+        });
+        self.status = "squash above · Enter confirms · Esc cancels".into();
+    }
+
+    /// `F`: park the staged changes in a fixup commit for the selected one.
+    fn create_fixup_commit(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        if !self
+            .git_changes
+            .changes
+            .iter()
+            .any(|change| change.stage == Stage::Staged)
+        {
+            self.status = "nothing staged: stage the fix first".into();
+            return;
+        }
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick the commit this fixes".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        self.run_git_changes_op(cwd, vec!["commit".into(), format!("--fixup={}", row.hash)]);
+    }
+
+    /// `N`: lift the selected commit and everything above it onto a new branch,
+    /// rewinding the current one to where they started.
+    fn move_commits_to_new_branch(&mut self) {
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick the oldest commit to move".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let Some(parent) = git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)])
+            .map(|hash| hash.trim().to_string())
+        else {
+            self.status = "the first commit has nowhere to rewind to".into();
+            return;
+        };
+        // The new branch is cut at HEAD, so the rewind point is all the dialog
+        // has to remember.
+        self.git_changes.pending_target = Some(parent);
+        self.start_dialog(GitChangesInputKind::MoveToNewBranch);
+    }
+
     /// `x`: lazygit's discard menu. Both entries act on the rows `v` selected;
     /// eix lists a half-staged file twice, so the unstaged row is the one that
     /// carries only the worktree half.
@@ -5057,6 +5179,14 @@ impl App {
         if self.pending_leader {
             self.pending_leader = false;
         }
+        // `[keys] git_<panel>_<action>` moves a key: map it back onto the one
+        // this dispatch table reads, so the table itself stays the single list
+        // of what each key does.
+        let key = match self.keybinds.git_remap(key, self.git_changes.panel.label()) {
+            crate::tui::keys::GitKey::Act(default) => default,
+            // The action moved to another key, so this one no longer runs it.
+            crate::tui::keys::GitKey::Blocked => return,
+        };
         // `1`–`4` focus a band, the way lazygit numbers its left column.
         if let KeyCode::Char(character @ '1'..='4') = key.code {
             let section = Section::ALL[(character as u8 - b'1') as usize];
@@ -5332,6 +5462,18 @@ impl App {
             }
             KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Commits => {
                 self.squash_selected_commit(false)
+            }
+            // `S` folds everything above the row into one commit, `F` parks the
+            // staged fix in a fixup commit for it, `N` lifts the row and
+            // everything above onto a new branch.
+            KeyCode::Char('S') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.squash_above_selected()
+            }
+            KeyCode::Char('F') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.create_fixup_commit()
+            }
+            KeyCode::Char('N') if !ctrl && self.git_changes.panel == Panel::Branches => {
+                self.move_commits_to_new_branch()
             }
             KeyCode::Char('f') if !ctrl && self.git_changes.panel == Panel::Commits => {
                 self.squash_selected_commit(true)

@@ -135,6 +135,15 @@ enum KeyScope {
     Normal,
 }
 
+/// What `[keys]` decided for a key pressed in the git window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GitKey {
+    /// Run the action the window binds to this (possibly remapped) key.
+    Act(KeyEvent),
+    /// The action moved elsewhere, so this key does nothing any more.
+    Blocked,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Binding {
     action: KeyAction,
@@ -147,6 +156,105 @@ struct Binding {
 pub struct Keybinds {
     leader: KeyEvent,
     bindings: Vec<Binding>,
+    /// `[keys] git_<panel>_<action>` overrides for the git window.
+    git: BTreeMap<String, KeyEvent>,
+}
+
+/// Every key the git window reads, under the name config spells it. A panel
+/// prefix scopes the ones that mean different things per panel (`s` stashes in
+/// files and squashes in commits); a bare name is shared by all of them.
+fn git_key_defaults() -> &'static BTreeMap<String, KeyEvent> {
+    static DEFAULTS: std::sync::OnceLock<BTreeMap<String, KeyEvent>> = std::sync::OnceLock::new();
+    DEFAULTS.get_or_init(build_git_key_defaults)
+}
+
+fn build_git_key_defaults() -> BTreeMap<String, KeyEvent> {
+    const SPECS: &[(&str, &str)] = &[
+        ("close", "q"),
+        ("escape", "Esc"),
+        ("down", "j"),
+        ("up", "k"),
+        ("page_down", "Ctrl-f"),
+        ("page_up", "Ctrl-b"),
+        ("half_page_down", "Ctrl-e"),
+        ("half_page_up", "Ctrl-y"),
+        ("first", "Home"),
+        ("last", "End"),
+        ("next_panel", "]"),
+        ("prev_panel", "["),
+        ("band_next", "l"),
+        ("band_prev", "h"),
+        ("band_1", "1"),
+        ("band_2", "2"),
+        ("band_3", "3"),
+        ("band_4", "4"),
+        ("filter", "/"),
+        ("help", "?"),
+        ("enter", "Enter"),
+        ("fold", "Tab"),
+        ("open", "o"),
+        ("select", "Space"),
+        ("discard", "d"),
+        ("copy", "C"),
+        ("paste", "V"),
+        ("refresh", "R"),
+        ("fetch", "F"),
+        ("push", "P"),
+        ("undo", "z"),
+        ("redo", "Ctrl-z"),
+        ("half_screen", "+"),
+        ("scroll_left", "H"),
+        ("scroll_right", "L"),
+        ("split_diff", "W"),
+        ("files.commit", "c"),
+        ("files.amend", "A"),
+        ("files.stage_all", "a"),
+        ("files.unstage", "u"),
+        ("files.stash", "s"),
+        ("files.stash_message", "S"),
+        ("files.discard_all", "D"),
+        ("files.range", "v"),
+        ("files.edit", "e"),
+        ("files.fetch", "f"),
+        ("files.copy_path", "y"),
+        ("files.ignore", "i"),
+        ("files.flat", "`"),
+        ("files.no_hooks", "w"),
+        ("files.discard_menu", "x"),
+        ("branches.checkout_name", "c"),
+        ("branches.force_checkout", "F"),
+        ("branches.rebase", "r"),
+        ("branches.fast_forward", "f"),
+        ("branches.upstream", "u"),
+        ("branches.new", "n"),
+        ("branches.rename", "R"),
+        ("branches.merge", "M"),
+        ("branches.tag", "T"),
+        ("branches.delete", "d"),
+        ("branches.previous", "-"),
+        ("branches.move_to_new_branch", "N"),
+        ("commits.reword", "r"),
+        ("commits.reword_editor", "R"),
+        ("commits.reset", "g"),
+        ("commits.rebase_todo", "i"),
+        ("commits.edit", "e"),
+        ("commits.fixup_message", "c"),
+        ("commits.squash", "s"),
+        ("commits.fixup", "f"),
+        ("commits.squash_above", "S"),
+        ("commits.create_fixup", "F"),
+        ("commits.pick", "p"),
+        ("commits.amend", "A"),
+        ("commits.tag", "T"),
+        ("commits.revert", "t"),
+        ("commits.drop", "d"),
+        ("commits.rebase_options", "m"),
+        ("stash.pop", "g"),
+    ];
+    SPECS
+        .iter()
+        .filter_map(|(name, spec)| parse_key(spec).map(|key| ((*name).to_string(), key)))
+        .collect()
 }
 
 impl Default for Keybinds {
@@ -154,6 +262,7 @@ impl Default for Keybinds {
         Self {
             leader: parse_key("Space").expect("Space is a valid key"),
             bindings: default_bindings(),
+            git: BTreeMap::new(),
         }
     }
 }
@@ -195,10 +304,54 @@ impl Keybinds {
         let defaults = default_bindings()
             .into_iter()
             .filter(|binding| !overridden.contains(&binding.action));
+        // `git_<panel>_<action>` names a key of the git window; the panel is
+        // optional and, when given, scopes it to that panel.
+        let mut git = BTreeMap::new();
+        for (name, spec) in config {
+            let Some(action) = name
+                .to_ascii_lowercase()
+                .strip_prefix("git_")
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            if let Some(key) = parse_key(spec) {
+                git.insert(action, key);
+            }
+        }
         Self {
             leader,
             bindings: overrides.into_iter().chain(defaults).collect(),
+            git,
         }
+    }
+
+    /// How `[keys]` decides a git-window key before the window's own table.
+    /// Config spells a panel action `git_files_commit`, so the dotted default
+    /// name is looked up with its dot turned into an underscore.
+    pub fn git_remap(&self, key: KeyEvent, panel: &str) -> GitKey {
+        if self.git.is_empty() {
+            return GitKey::Act(key);
+        }
+        let panel = panel.to_ascii_lowercase();
+        for (action, default) in git_key_defaults() {
+            if let Some((scope, _)) = action.rsplit_once('.') {
+                // `files.stash` moves the key inside that panel only; a bare
+                // `undo` moves it everywhere.
+                if scope != panel {
+                    continue;
+                }
+            }
+            match self.git.get(&action.replace('.', "_")) {
+                Some(bound) if key_matches(*bound, key) => return GitKey::Act(*default),
+                // An override replaces its action: the key that used to run it
+                // stops doing so, the way every other `[keys]` entry replaces
+                // rather than aliases.
+                Some(_) if key_matches(*default, key) => return GitKey::Blocked,
+                _ => {}
+            }
+        }
+        GitKey::Act(key)
     }
 
     /// A global action that works from every editor mode. Overlay handlers run
@@ -640,6 +793,38 @@ mod tests {
         assert_eq!(
             binds.global_action(key(KeyCode::Char('7'), KeyModifiers::CONTROL)),
             Some(KeyAction::Models)
+        );
+    }
+
+    #[test]
+    fn git_window_keys_follow_the_keys_table() {
+        // A panel action moves only inside that panel.
+        let binds = Keybinds::from_config(&config(&[("git_files_commit", "C-n")]));
+        assert_eq!(
+            binds.git_remap(key(KeyCode::Char('n'), KeyModifiers::CONTROL), "files"),
+            GitKey::Act(key(KeyCode::Char('c'), KeyModifiers::NONE))
+        );
+        // The built-in key stops running the action, instead of aliasing it.
+        assert_eq!(
+            binds.git_remap(key(KeyCode::Char('c'), KeyModifiers::NONE), "files"),
+            GitKey::Blocked
+        );
+        // Another panel is untouched by that entry.
+        assert_eq!(
+            binds.git_remap(key(KeyCode::Char('n'), KeyModifiers::CONTROL), "branches"),
+            GitKey::Act(key(KeyCode::Char('n'), KeyModifiers::CONTROL))
+        );
+        // A bare action moves everywhere.
+        let binds = Keybinds::from_config(&config(&[("git_undo", "u")]));
+        assert_eq!(
+            binds.git_remap(key(KeyCode::Char('u'), KeyModifiers::NONE), "commits"),
+            GitKey::Act(key(KeyCode::Char('z'), KeyModifiers::NONE))
+        );
+        // With no git overrides the window keeps its own table.
+        let binds = Keybinds::default();
+        assert_eq!(
+            binds.git_remap(key(KeyCode::Char('c'), KeyModifiers::NONE), "files"),
+            GitKey::Act(key(KeyCode::Char('c'), KeyModifiers::NONE))
         );
     }
 
