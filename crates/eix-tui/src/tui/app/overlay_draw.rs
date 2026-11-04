@@ -745,7 +745,7 @@ impl App {
         frame.render_widget(block, rect);
         let body = draw_search_field(frame, inner, &query, accent, preview_text, muted, dialog_bg);
         let (list_area, preview_area) = if body.width >= 64 && kind.shows_preview() {
-            let list_width = self.picker_list_width(&filtered, body.width);
+            let list_width = picker_list_width(kind, body.width);
             let columns = Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])
                 .split(body);
             (columns[0], Some(columns[1]))
@@ -862,91 +862,6 @@ impl App {
         // The picker covers the transcript, which may have been redrawn by the
         // image pipeline; resend the whole popup so its border stays on top.
         repaint_overlay(frame, rect);
-    }
-
-    /// List rows for the open picker. Session kinds render live session state;
-    /// other kinds render the provider's label and detail.
-    fn picker_list_width(&self, filtered: &[usize], width: u16) -> u16 {
-        let Some(picker) = &self.picker else {
-            return width / 2;
-        };
-        if picker.kind == PickerKind::SubagentActivity {
-            return (width / 3).clamp(30, 34);
-        }
-        // Measure raw content, not wrapped previews: the chosen width must
-        // not feed back into its own estimate on the next frame.
-        let label_width = picker
-            .items
-            .iter()
-            .map(|item| UnicodeWidthStr::width(item.label.as_str()))
-            .max()
-            .unwrap_or(0)
-            .min(PICKER_LABEL_MAX);
-        let list_content = filtered
-            .iter()
-            .take(256)
-            .map(|&index| {
-                if picker.kind == PickerKind::Sessions {
-                    return self
-                        .sessions
-                        .get(index)
-                        .map(|session| {
-                            48 + UnicodeWidthStr::width(session.cwd.to_string_lossy().as_ref())
-                        })
-                        .unwrap_or(0);
-                }
-                let Some(item) = picker.items.get(index) else {
-                    return 0;
-                };
-                let label = UnicodeWidthStr::width(item.label.as_str());
-                if picker.kind == PickerKind::Timeline {
-                    return label;
-                }
-                match item.detail.as_deref().filter(|detail| !detail.is_empty()) {
-                    Some(detail) => {
-                        let label = match picker.kind {
-                            PickerKind::Commands => COMMAND_NAME_WIDTH,
-                            PickerKind::Models | PickerKind::PlanModels => label_width + 2,
-                            _ => label_width,
-                        };
-                        label
-                            + 2
-                            + UnicodeWidthStr::width(detail.lines().next().unwrap_or_default())
-                    }
-                    None => label,
-                }
-            })
-            .max()
-            .unwrap_or(24)
-            .saturating_add(3)
-            .clamp(24, 160);
-        let preview = self.picker_preview_lines(filtered, 80);
-        let preview_content = preview
-            .iter()
-            .map(|line| UnicodeWidthStr::width(line.as_str()))
-            .max()
-            .unwrap_or(0)
-            .saturating_add(3);
-        // Code, diffs and documents need useful space even while their lazy
-        // preview is loading. Multiline prose also benefits from fewer wraps.
-        // A diff is drawn side by side, so it needs two readable code columns
-        // before more rows are worth more than the file list.
-        let preview_min = if picker.kind == PickerKind::Diff {
-            80
-        } else if matches!(
-            picker.kind,
-            PickerKind::Files | PickerKind::Grep | PickerKind::Skills
-        ) || preview.len() >= 8
-        {
-            64
-        } else {
-            26
-        };
-        let preview_content = preview_content.clamp(preview_min, 160);
-        let desired = usize::from(width) * list_content / (list_content + preview_content);
-        let minimum = (width * 30 / 100).max(24);
-        let maximum = (width * 68 / 100).min(width.saturating_sub(26));
-        (desired as u16).clamp(minimum, maximum)
     }
 
     pub(super) fn picker_rows(
@@ -1527,6 +1442,31 @@ impl App {
     }
 }
 
+/// Columns the preview keeps for itself so a code line does not wrap.
+const PICKER_PREVIEW_MIN: u16 = 56;
+
+/// Width of a picker's list column. It is a fixed share of the dialog rather
+/// than a measurement of the rows or the preview, so the split does not jump
+/// when the cursor moves between short and long entries and a lazy preview is
+/// still loading. Two constraints decide it: the list never takes more than
+/// 45% of the dialog, and the preview always keeps [`PICKER_PREVIEW_MIN`].
+fn picker_list_width(kind: PickerKind, width: u16) -> u16 {
+    // The live sub-agent rail is a status strip, not a file list: a third of
+    // the dialog keeps the child name and its status readable while the
+    // preview keeps the rest.
+    if kind == PickerKind::SubagentActivity {
+        return (width / 3).clamp(30, 34);
+    }
+    // A session row carries a pane number, a status icon, a padded name, the
+    // origin marker, an id and a cwd, so it needs half the dialog to stay
+    // readable. The preview beside it is a conversation, not code.
+    if kind == PickerKind::Sessions {
+        return (width / 2).clamp(30, width.saturating_sub(20));
+    }
+    let share = (u32::from(width) * 45 / 100) as u16;
+    share.min(width.saturating_sub(PICKER_PREVIEW_MIN)).max(26)
+}
+
 /// Shared suggestion panel above the prompt. Used by the `/` command menu and
 /// the `/cd` directory completion, so both keep the same marker/selection
 /// styling and column alignment.
@@ -1917,4 +1857,29 @@ fn reason_window(text: &str, cursor: usize, width: usize) -> (String, u16) {
         .sum::<usize>();
     let caret = usize::from(prefix) + hidden_caret;
     (visible, caret as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{picker_list_width, PickerKind};
+
+    #[test]
+    fn picker_list_width_is_a_fixed_share_of_the_dialog() {
+        // 45% of the dialog until the preview hits its floor, so every picker
+        // splits the same way no matter which row is selected or whether its
+        // preview has loaded.
+        assert_eq!(picker_list_width(PickerKind::Files, 240), 108);
+        assert_eq!(picker_list_width(PickerKind::Files, 128), 57);
+        // Below 125 columns the preview floor wins over the share.
+        assert_eq!(picker_list_width(PickerKind::Files, 120), 54);
+        assert_eq!(picker_list_width(PickerKind::Files, 94), 38);
+        // A narrow dialog keeps the list readable instead of collapsing it.
+        assert_eq!(picker_list_width(PickerKind::Files, 64), 26);
+        // Session rows carry a cwd, so that picker keeps half the dialog.
+        assert_eq!(picker_list_width(PickerKind::Sessions, 120), 60);
+        assert_eq!(picker_list_width(PickerKind::Sessions, 94), 47);
+        // The sub-agent strip keeps its own fixed, narrow rail.
+        assert_eq!(picker_list_width(PickerKind::SubagentActivity, 240), 34);
+        assert_eq!(picker_list_width(PickerKind::SubagentActivity, 78), 30);
+    }
 }
