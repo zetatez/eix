@@ -423,7 +423,7 @@ impl Panel {
     fn hint(self) -> &'static str {
         match self {
             Self::Files => {
-                "Space stage · u unstage · x/d discard · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold"
+                "Space stage · u unstage · x/d discard · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
             }
             Self::Worktrees => "n new · d remove",
             Self::Submodules => "Enter previews the submodule",
@@ -577,17 +577,22 @@ fn change_preview(
             // one is bare contents, so the path selects the syntax.
             Some((title, diff_text(cwd, change), Some(change.path.clone())))
         }
-        ChangeRow::Dir {
-            stage, path, files, ..
-        } => {
+        ChangeRow::Dir { path, files, .. } => {
             let count = if *files == 1 {
                 "1 file".to_string()
             } else {
                 format!("{files} files")
             };
+            // One stage's diff is what a directory preview has always shown;
+            // pick the half the first change under it belongs to.
+            let stage = changes
+                .iter()
+                .find(|change| change.path == *path || change.path.starts_with(&format!("{path}/")))
+                .map(|change| change.stage)
+                .unwrap_or(Stage::Unstaged);
             Some((
                 format!("{path}/ · {count}"),
-                directory_diff_text(cwd, path, *stage, changes),
+                directory_diff_text(cwd, path, stage, changes),
                 None,
             ))
         }
@@ -685,11 +690,6 @@ pub(super) enum Stage {
     Untracked,
 }
 
-impl Stage {
-    /// Display order: staged first, the way a commit reads.
-    const ALL: [Stage; 3] = [Stage::Staged, Stage::Unstaged, Stage::Untracked];
-}
-
 /// One changed file in one stage. A file whose index and worktree halves both
 /// changed (`MM`) appears twice, once per group.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -726,25 +726,33 @@ impl FileChange {
 pub(super) enum ChangeRow {
     /// A directory with at least one changed file beneath it. `path` is the
     /// full directory path without a trailing slash and `files` counts every
-    /// changed file under it, folded or not.
+    /// changed file under it, folded or not. `staged` says at least one of
+    /// them sits in the index, which is what colours the row.
     Dir {
-        stage: Stage,
         path: String,
         depth: usize,
         files: usize,
         added: u32,
         removed: u32,
+        staged: bool,
     },
-    /// Index into `GitChanges::changes`.
-    File { index: usize, depth: usize },
+    /// Index into `GitChanges::changes`. A path that is both staged and
+    /// unstaged lists one row: `index` points at the staged half, `alt` at the
+    /// worktree half, and `staged` colours the row.
+    File {
+        index: usize,
+        alt: Option<usize>,
+        depth: usize,
+        staged: bool,
+    },
 }
 
 /// What the cursor was on, in a form that survives a rebuilt row list. Files
 /// are keyed by path rather than index, because a refresh renumbers `changes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowKey {
-    Dir(Stage, String),
-    File(Stage, String),
+    Dir(String),
+    File(String),
 }
 
 /// The identity of a row, or `None` for a row that points past the end of the
@@ -752,10 +760,10 @@ enum RowKey {
 /// rebuild).
 fn row_key(row: &ChangeRow, changes: &[FileChange]) -> Option<RowKey> {
     match row {
-        ChangeRow::Dir { stage, path, .. } => Some(RowKey::Dir(*stage, path.clone())),
+        ChangeRow::Dir { path, .. } => Some(RowKey::Dir(path.clone())),
         ChangeRow::File { index, .. } => changes
             .get(*index)
-            .map(|change| RowKey::File(change.stage, change.path.clone())),
+            .map(|change| RowKey::File(change.path.clone())),
     }
 }
 
@@ -763,7 +771,7 @@ fn row_key(row: &ChangeRow, changes: &[FileChange]) -> Option<RowKey> {
 /// the file under the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FoldTarget {
-    Dir(Stage, String),
+    Dir(String),
 }
 
 /// Changed files nested by path. Building it per stage keeps a file that is
@@ -775,7 +783,8 @@ struct DirTree {
 
 enum Node {
     Dir(DirTree),
-    File(usize),
+    /// Every change for that path, staged half first.
+    File(Vec<usize>),
 }
 
 impl DirTree {
@@ -784,7 +793,16 @@ impl DirTree {
             return;
         };
         if rest.is_empty() {
-            self.entries.insert((*head).to_string(), Node::File(index));
+            match self.entries.entry((*head).to_string()) {
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    if let Node::File(indices) = slot.get_mut() {
+                        indices.push(index);
+                    }
+                }
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(Node::File(vec![index]));
+                }
+            }
             return;
         }
         let node = self
@@ -801,10 +819,9 @@ impl DirTree {
 /// directory followed by its own contents unless it is folded.
 fn push_tree_rows(
     tree: &DirTree,
-    stage: Stage,
     prefix: &str,
     depth: usize,
-    folded: &HashSet<(Stage, String)>,
+    folded: &HashSet<String>,
     changes: &[FileChange],
     rows: &mut Vec<ChangeRow>,
 ) {
@@ -815,23 +832,38 @@ fn push_tree_rows(
             format!("{prefix}/{name}")
         };
         match node {
-            Node::File(index) => rows.push(ChangeRow::File {
-                index: *index,
-                depth,
-            }),
+            Node::File(indices) => {
+                // One row per path: the staged half carries the colour and the
+                // index the keys act on, the worktree half hangs off it.
+                let staged_index = indices.iter().copied().find(|index| {
+                    changes
+                        .get(*index)
+                        .is_some_and(|c| c.stage == Stage::Staged)
+                });
+                let primary = staged_index
+                    .or_else(|| indices.first().copied())
+                    .unwrap_or(0);
+                let alt = indices.iter().copied().find(|index| *index != primary);
+                rows.push(ChangeRow::File {
+                    index: primary,
+                    alt,
+                    depth,
+                    staged: staged_index.is_some(),
+                });
+            }
             Node::Dir(sub) => {
-                let (files, added, removed) = subtree_stats(sub, changes);
-                let is_folded = folded.contains(&(stage, path.clone()));
+                let (files, added, removed, staged) = subtree_stats(sub, changes);
+                let is_folded = folded.contains(&path);
                 rows.push(ChangeRow::Dir {
-                    stage,
                     path: path.clone(),
                     depth,
                     files,
                     added,
                     removed,
+                    staged,
                 });
                 if !is_folded {
-                    push_tree_rows(sub, stage, &path, depth + 1, folded, changes, rows);
+                    push_tree_rows(sub, &path, depth + 1, folded, changes, rows);
                 }
             }
         }
@@ -839,16 +871,33 @@ fn push_tree_rows(
 }
 
 /// Files and line counts under a directory, folded or not, so a folded
-/// directory still reports what it hides.
-fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32) {
+/// directory still reports what it hides. `staged` says at least one of them
+/// sits in the index.
+fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32, bool) {
     let mut files = 0;
     let mut added = 0;
     let mut removed = 0;
+    let mut staged = false;
     for node in node.entries.values() {
         match node {
-            Node::File(index) => {
+            Node::File(indices) => {
                 files += 1;
-                if let Some(change) = changes.get(*index) {
+                // The staged half is the one that counts: it is what the row
+                // shows before the change lands.
+                if let Some(change) = indices
+                    .iter()
+                    .filter_map(|index| changes.get(*index))
+                    .find(|change| change.stage == Stage::Staged)
+                    .or_else(|| {
+                        indices
+                            .iter()
+                            .filter_map(|index| changes.get(*index))
+                            .next()
+                    })
+                {
+                    if change.stage == Stage::Staged {
+                        staged = true;
+                    }
                     if change.counted {
                         added += change.added;
                         removed += change.removed;
@@ -856,14 +905,16 @@ fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32) {
                 }
             }
             Node::Dir(sub) => {
-                let (nested_files, nested_added, nested_removed) = subtree_stats(sub, changes);
+                let (nested_files, nested_added, nested_removed, nested_staged) =
+                    subtree_stats(sub, changes);
                 files += nested_files;
                 added += nested_added;
                 removed += nested_removed;
+                staged |= nested_staged;
             }
         }
     }
-    (files, added, removed)
+    (files, added, removed, staged)
 }
 
 pub(super) struct GitChanges {
@@ -920,7 +971,7 @@ pub(super) struct GitChanges {
     /// Folded directories, keyed by stage and directory path. A directory only
     /// ever appears under one stage, but keying on both keeps the staged and
     /// unstaged halves of the same tree independent.
-    folded: HashSet<(Stage, String)>,
+    folded: HashSet<String>,
     /// Case-insensitive path filter from `/`.
     query: String,
     /// True while `/` is being typed into.
@@ -2380,31 +2431,44 @@ impl App {
             .and_then(|row| row_key(row, &self.git_changes.changes));
         let needle = self.git_changes.query.to_lowercase();
         let mut rows = Vec::new();
-        for stage in Stage::ALL {
-            let matching: Vec<usize> = self
-                .git_changes
-                .changes
-                .iter()
-                .enumerate()
-                .filter(|(_, change)| change.stage == stage)
-                .filter(|(_, change)| {
-                    needle.is_empty() || change.path.to_lowercase().contains(&needle)
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if matching.is_empty() {
-                continue;
-            }
-            // lazygit keeps one tree and tells the stages apart by colour, so
-            // no header row separates them here.
-            // `` ` `` toggles lazygit's flat list: the full path on one row and
-            // no directories to fold.
-            if self.git_changes.flat_list {
-                for index in matching {
-                    rows.push(ChangeRow::File { index, depth: 0 });
+        // One tree for the whole worktree: a path that is both staged and
+        // unstaged is a single row, coloured by whether it sits in the index.
+        let matching: Vec<usize> = self
+            .git_changes
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, change)| needle.is_empty() || change.path.to_lowercase().contains(&needle))
+            .map(|(index, _)| index)
+            .collect();
+        if self.git_changes.flat_list {
+            // `` ` ``: the full path on one row and no directories to fold.
+            let mut seen = HashSet::new();
+            for index in matching {
+                let change = &self.git_changes.changes[index];
+                if !seen.insert(change.path.clone()) {
+                    continue;
                 }
-                continue;
+                let alt = self
+                    .git_changes
+                    .changes
+                    .iter()
+                    .position(|other| other.path == change.path && other.stage != change.stage);
+                let staged = change.stage == Stage::Staged;
+                let primary = if staged {
+                    index
+                } else {
+                    alt.filter(|other| self.git_changes.changes[*other].stage == Stage::Staged)
+                        .unwrap_or(index)
+                };
+                rows.push(ChangeRow::File {
+                    index: primary,
+                    alt: (primary != index).then_some(index),
+                    depth: 0,
+                    staged: primary != index,
+                });
             }
+        } else if !matching.is_empty() {
             let mut tree = DirTree::default();
             for index in matching {
                 let parts: Vec<&str> = self.git_changes.changes[index].path.split('/').collect();
@@ -2412,7 +2476,6 @@ impl App {
             }
             push_tree_rows(
                 &tree,
-                stage,
                 "",
                 0,
                 &self.git_changes.folded,
@@ -2456,7 +2519,7 @@ impl App {
             self.git_changes.entries.get(index)?,
             &self.git_changes.changes,
         )? {
-            RowKey::Dir(_, path) | RowKey::File(_, path) => Some(path),
+            RowKey::Dir(path) | RowKey::File(path) => Some(path),
         }
     }
 
@@ -2469,11 +2532,11 @@ impl App {
         let mut dir = None;
         for (index, row) in self.git_changes.entries.iter().enumerate() {
             match row_key(row, &self.git_changes.changes) {
-                Some(RowKey::File(_, candidate)) if candidate == path => {
+                Some(RowKey::File(candidate)) if candidate == path => {
                     file = Some(index);
                     break;
                 }
-                Some(RowKey::Dir(_, candidate))
+                Some(RowKey::Dir(candidate))
                     if path
                         .strip_prefix(candidate.as_str())
                         .is_some_and(|rest| rest.starts_with('/')) =>
@@ -2515,10 +2578,10 @@ impl App {
     /// row, so the cursor stays on it and `Tab` immediately unfolds it again.
     fn toggle_git_changes_fold(&mut self) {
         let target = match self.git_changes.entries.get(self.git_changes.selected) {
-            Some(ChangeRow::Dir { stage, path, .. }) => FoldTarget::Dir(*stage, path.clone()),
+            Some(ChangeRow::Dir { path, .. }) => FoldTarget::Dir(path.clone()),
             Some(ChangeRow::File { index, .. }) => match self.git_changes.changes.get(*index) {
                 Some(change) => match change.path.rsplit_once('/') {
-                    Some((dir, _)) => FoldTarget::Dir(change.stage, dir.to_string()),
+                    Some((dir, _)) => FoldTarget::Dir(dir.to_string()),
                     // A file at the repository root has no directory of its
                     // own, so there is nothing to fold.
                     None => {
@@ -2531,18 +2594,16 @@ impl App {
             None => return,
         };
         match target {
-            FoldTarget::Dir(stage, path) => {
-                let key = (stage, path.clone());
-                if !self.git_changes.folded.remove(&key) {
-                    self.git_changes.folded.insert(key);
+            FoldTarget::Dir(path) => {
+                if !self.git_changes.folded.remove(&path) {
+                    self.git_changes.folded.insert(path.clone());
                 }
                 self.rebuild_git_changes_rows();
                 // Folding from a file removes that file's row, so move the
                 // cursor onto the directory that swallowed it.
-                if let Some(index) = self.git_changes.entries.iter().position(|row| {
-                    matches!(row, ChangeRow::Dir { stage: row_stage, path: row_path, .. }
-                        if *row_stage == stage && *row_path == path)
-                }) {
+                if let Some(index) = self.git_changes.entries.iter().position(
+                    |row| matches!(row, ChangeRow::Dir { path: row_path, .. } if *row_path == path),
+                ) {
                     self.git_changes.selected = index;
                 }
             }
@@ -2821,7 +2882,14 @@ impl App {
                 let change = self.git_changes.changes.get(*index)?;
                 Some((change.path.clone(), change.stage))
             }
-            Some(ChangeRow::Dir { stage, path, .. }) => Some((path.clone(), *stage)),
+            Some(ChangeRow::Dir { staged, path, .. }) => Some((
+                path.clone(),
+                if *staged {
+                    Stage::Staged
+                } else {
+                    Stage::Unstaged
+                },
+            )),
             _ => None,
         }
     }
@@ -2872,25 +2940,42 @@ impl App {
         self.git_changes.range_anchor = None;
     }
 
-    /// Paths the cursor acts on: the single row, or every file and directory
-    /// the range covers. A directory row stands for everything below it, which
-    /// is exactly what `git add`/`checkout` accept.
-    fn target_paths(&self) -> Vec<(String, Stage)> {
-        let Some((first, last)) = self.range_bounds() else {
-            return self.selected_path().into_iter().collect();
-        };
-        let mut paths = Vec::new();
-        for row in self.git_changes.entries.iter().take(last + 1).skip(first) {
-            match row {
-                ChangeRow::File { index, .. } => {
-                    if let Some(change) = self.git_changes.changes.get(*index) {
-                        paths.push((change.path.clone(), change.stage));
+    /// Every change one row stands for. A merged row carries both halves, so
+    /// `Space` finds the worktree side to stage and `u` the index side to take
+    /// back out; a directory row stands for everything below it, which is what
+    /// `git add`/`checkout` accept.
+    fn row_targets(&self, index: usize) -> Vec<(String, Stage)> {
+        match self.git_changes.entries.get(index) {
+            Some(ChangeRow::File { index, alt, .. }) => {
+                let mut targets = Vec::with_capacity(2);
+                for candidate in [Some(*index), *alt].into_iter().flatten() {
+                    if let Some(change) = self.git_changes.changes.get(candidate) {
+                        targets.push((change.path.clone(), change.stage));
                     }
                 }
-                ChangeRow::Dir { stage, path, .. } => paths.push((path.clone(), *stage)),
+                targets
             }
+            Some(ChangeRow::Dir { staged, path, .. }) => vec![(
+                path.clone(),
+                if *staged {
+                    Stage::Staged
+                } else {
+                    Stage::Unstaged
+                },
+            )],
+            _ => Vec::new(),
         }
-        paths
+    }
+
+    /// Paths the cursor acts on: the rows under the cursor, or every file and
+    /// directory a `v` range covers.
+    fn target_paths(&self) -> Vec<(String, Stage)> {
+        match self.range_bounds() {
+            Some((first, last)) => (first..=last)
+                .flat_map(|index| self.row_targets(index))
+                .collect(),
+            None => self.row_targets(self.git_changes.selected),
+        }
     }
 
     fn range_label(count: usize) -> String {
@@ -2978,6 +3063,8 @@ impl App {
         text.push_str("  Tab        fold a directory\n");
         text.push_str("  - =        fold / unfold everything (files)\n");
         text.push_str("  /          filter the working tree\n");
+        text.push_str("             one tree: a staged path is green, an\n");
+        text.push_str("             unstaged one keeps the plain colour\n");
         text.push_str("  R          rescan (except in branches, which renames)\n\n");
         text.push_str("act\n");
         text.push_str("  Enter      on a file: a line cursor over its diff\n");
@@ -3207,24 +3294,32 @@ impl App {
     /// Ask before throwing away worktree changes. A range can mix tracked and
     /// untracked rows, which need two different commands, so the confirmation
     /// queues the second one behind the first.
-    fn discard_selected(&mut self) {
+    fn discard_selected(&mut self, unstaged_only: bool) {
         let targets = self.target_paths();
         if targets.is_empty() {
             self.status = "pick a file or a directory to discard".into();
             return;
         }
-        if targets.iter().any(|(_, stage)| *stage == Stage::Staged) {
-            self.status = "unstage that change first (u), then discard it".into();
-            return;
-        }
         let mut tracked = Vec::new();
         let mut untracked = Vec::new();
         for (path, stage) in targets {
-            if stage == Stage::Untracked {
-                untracked.push(path);
-            } else {
-                tracked.push(path);
+            match stage {
+                Stage::Untracked => untracked.push(path),
+                // One row stands for both halves now. Discarding the worktree
+                // half leaves the index alone; discarding everything still
+                // starts by asking for the change to be unstaged first, which
+                // is what this key has always said.
+                Stage::Staged if unstaged_only => {}
+                Stage::Staged => {
+                    self.status = "unstage that change first (u), then discard it".into();
+                    return;
+                }
+                _ => tracked.push(path),
             }
+        }
+        if tracked.is_empty() && untracked.is_empty() {
+            self.status = "that change is staged: u unstages it first".into();
+            return;
         }
         let count = tracked.len() + untracked.len();
         let summary = if count == 1 {
@@ -3246,6 +3341,8 @@ impl App {
             args.extend(untracked);
             args
         } else {
+            // `checkout --` restores from the index, so a staged half survives
+            // the discard, which is what "unstaged half only" promises.
             let mut args = vec!["checkout".into(), "--".into()];
             args.extend(tracked);
             if !untracked.is_empty() {
@@ -3464,7 +3561,7 @@ impl App {
     fn collapse_all_folds(&mut self) {
         // Ancestors of every changed path, derived before the borrow ends so the
         // new set can be assigned in one go.
-        let dirs: HashSet<(Stage, String)> = self
+        let dirs: HashSet<String> = self
             .git_changes
             .changes
             .iter()
@@ -3472,7 +3569,7 @@ impl App {
                 change
                     .path
                     .match_indices('/')
-                    .map(move |(index, _)| (change.stage, change.path[..index].to_string()))
+                    .map(move |(index, _)| change.path[..index].to_string())
             })
             .collect();
         self.git_changes.folded = dirs;
@@ -4696,19 +4793,10 @@ impl App {
     }
 
     /// `x`: lazygit's discard menu. Both entries act on the rows `v` selected;
-    /// eix lists a half-staged file twice, so the unstaged row is the one that
-    /// carries only the worktree half.
+    /// a merged row carries both halves, so the "unstaged only" entry drops the
+    /// index half from its targets instead of refusing the row.
     fn discard_selection(&mut self, unstaged_only: bool) {
-        if unstaged_only
-            && self
-                .target_paths()
-                .iter()
-                .any(|(_, stage)| *stage == Stage::Staged)
-        {
-            self.status = "that row is staged: pick its unstaged row first".into();
-            return;
-        }
-        self.discard_selected();
+        self.discard_selected(unstaged_only);
     }
 
     /// `m` on a commit: lazygit's merge/rebase options. Mid-rebase this is the
@@ -5366,7 +5454,7 @@ impl App {
                     ],
                 ),
             KeyCode::Char('d') if !ctrl => match self.git_changes.panel {
-                Panel::Files => self.discard_selected(),
+                Panel::Files => self.discard_selected(false),
                 Panel::Branches => self.delete_selected_branch(),
                 Panel::Worktrees => self.delete_selected_worktree(),
                 Panel::Stash => self.drop_selected_stash(),
@@ -5826,24 +5914,30 @@ impl App {
         let mut line = match panel {
             Panel::Files => match &self.git_changes.entries[index] {
                 ChangeRow::Dir {
-                    stage,
                     path,
                     depth,
                     files,
                     added,
                     removed,
+                    staged,
                 } => {
-                    let folded = self.git_changes.folded.contains(&(*stage, path.clone()));
+                    let folded = self.git_changes.folded.contains(path);
                     let stats = DirStats {
                         files: *files,
                         added: *added,
                         removed: *removed,
                     };
-                    dir_line(path, *depth, folded, stats, width, theme)
+                    dir_line(path, *depth, folded, *staged, stats, width, theme)
                 }
-                ChangeRow::File { index, depth } => file_line(
+                ChangeRow::File {
+                    index,
+                    depth,
+                    staged,
+                    ..
+                } => file_line(
                     &self.git_changes.changes[*index],
                     *depth,
+                    *staged,
                     self.git_changes.flat_list,
                     width,
                     theme,
@@ -5988,6 +6082,7 @@ fn dir_line(
     path: &str,
     depth: usize,
     folded: bool,
+    staged: bool,
     stats: DirStats,
     width: usize,
     theme: Theme,
@@ -6021,9 +6116,15 @@ fn dir_line(
             if folded { "▸ " } else { "▾ " },
             Style::default().fg(composer_muted(theme)),
         ),
+        // The directory takes the colour of the half it reports, so a staged
+        // tree reads the same as the files inside it.
         Span::styled(
             truncate(&label, room),
-            Style::default().fg(composer_text(theme)),
+            Style::default().fg(if staged {
+                composer_success(theme)
+            } else {
+                composer_text(theme)
+            }),
         ),
     ];
     if !counts.is_empty() {
@@ -6195,6 +6296,7 @@ fn stash_line(row: &StashRow, selected: bool, width: usize, theme: Theme) -> Lin
 fn file_line(
     change: &FileChange,
     depth: usize,
+    staged: bool,
     flat: bool,
     width: usize,
     theme: Theme,
@@ -6211,14 +6313,15 @@ fn file_line(
         .max(1);
     let mut spans = vec![Span::raw("  ".repeat(depth))];
     spans.extend([
-        // lazygit tells the halves apart by colour instead of a header: the
-        // status letter of a staged change is green, anything still in the
-        // worktree is red.
+        // One row per path, so the colour has to come from the merged row and
+        // not from whichever half happens to be the primary index: a staged
+        // change is green, one still in the worktree is red.
         Span::styled(
             change.code.to_string(),
-            Style::default().fg(match change.stage {
-                Stage::Staged => composer_success(theme),
-                _ => composer_danger(theme),
+            Style::default().fg(if staged {
+                composer_success(theme)
+            } else {
+                composer_danger(theme)
             }),
         ),
         Span::raw(" "),
@@ -7235,54 +7338,88 @@ mod tests {
             change("src/a.rs", Stage::Staged, 'A'),
         ]);
         let rows = &app.git_changes.entries;
-        // No stage header: `src/`, src/a.rs, then the unstaged `src/`, src/b.rs.
-        assert_eq!(rows.len(), 4);
+        // One tree for the whole worktree: `src/` holds both halves, so the
+        // path lists once with its name sorted files below it.
+        assert_eq!(rows.len(), 3, "src/, src/a.rs, src/b.rs");
         assert!(matches!(
             &rows[0],
-            ChangeRow::Dir { path, depth: 0, files: 1, .. } if path == "src"
+            ChangeRow::Dir { path, depth: 0, files: 2, staged: true, .. } if path == "src"
         ));
-        assert!(matches!(&rows[1], ChangeRow::File { depth: 1, .. }));
-        // The stages are still separate trees, told apart by colour.
-        let stage_of = |row: &ChangeRow| match row {
-            ChangeRow::Dir { stage, .. } => *stage,
-            _ => unreachable!(),
-        };
-        assert_eq!(stage_of(&rows[0]), Stage::Staged);
-        assert_eq!(stage_of(&rows[2]), Stage::Unstaged);
+        assert!(matches!(
+            &rows[1],
+            ChangeRow::File {
+                depth: 1,
+                staged: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &rows[2],
+            ChangeRow::File {
+                depth: 1,
+                staged: false,
+                ..
+            }
+        ));
         assert_eq!(app.git_changes.selected, 0);
 
         let mut app = app;
         app.move_git_changes(1);
         assert_eq!(app.git_changes.selected, 1);
         app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 2, "the unstaged directory");
-        app.move_git_changes(-1);
-        assert_eq!(app.git_changes.selected, 1);
+        assert_eq!(app.git_changes.selected, 2, "the unstaged file");
         app.move_git_changes(1);
-        app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 3, "clamped at the last file");
+        assert_eq!(app.git_changes.selected, 2, "clamped at the last row");
     }
 
     #[test]
-    fn a_folded_stage_header_stays_reachable_from_the_keyboard() {
+    fn a_path_changed_on_both_sides_lists_once() {
+        let mut app = app_with(vec![
+            change("src/a.rs", Stage::Unstaged, 'M'),
+            change("src/a.rs", Stage::Staged, 'M'),
+        ]);
+        let rows = &app.git_changes.entries;
+        // One tree: the path lists once even though git reports both halves.
+        assert_eq!(rows.len(), 2, "src/, src/a.rs");
+        assert!(matches!(
+            &rows[1],
+            ChangeRow::File {
+                index,
+                alt: Some(_),
+                staged: true,
+                ..
+            } if app.git_changes.changes[*index].stage == Stage::Staged
+        ));
+
+        // Both halves stay reachable from that one row: `Space` stages the
+        // worktree side and `u` takes the index side back out.
+        app.git_changes.selected = 1;
+        let targets = app.target_paths();
+        assert_eq!(targets.len(), 2, "{targets:?}");
+        assert!(targets.iter().any(|(_, stage)| *stage == Stage::Staged));
+        assert!(targets.iter().any(|(_, stage)| *stage == Stage::Unstaged));
+    }
+
+    #[test]
+    fn tab_on_a_root_file_has_no_directory_to_fold() {
         let mut app = app_with(vec![
             change("src/a.rs", Stage::Unstaged, 'M'),
             change("notes.md", Stage::Untracked, '?'),
         ]);
-        // `src/`, `src/a.rs`, `notes.md`, with no header rows between them.
+        // One tree sorted by name: `notes.md`, `src/`, `src/a.rs`.
         assert_eq!(app.git_changes.entries.len(), 3);
-        assert_eq!(app.git_changes.selected, 0, "the unstaged directory");
-        app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 1, "the unstaged file");
-        app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 2, "the untracked file");
+        assert_eq!(app.git_changes.selected, 0, "the root file leads");
         app.toggle_git_changes_fold();
-
-        // A file at the repository root has no directory to fold, so the rows
-        // stay as they are.
-        assert_eq!(app.git_changes.entries.len(), 3);
+        assert_eq!(app.git_changes.entries.len(), 3, "nothing to fold");
+        assert!(
+            app.status.contains("no directory to fold"),
+            "{}",
+            app.status
+        );
         app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 2, "clamped at the last row");
+        assert_eq!(app.git_changes.selected, 1, "the directory");
+        app.move_git_changes(1);
+        assert_eq!(app.git_changes.selected, 2, "the file under it");
     }
 
     #[test]
@@ -7331,9 +7468,9 @@ mod tests {
     }
 
     #[test]
-    fn j_walks_from_unstaged_into_untracked() {
-        // The reported case: two stages sitting next to each other, reached with
-        // the keyboard instead of the mouse.
+    fn j_walks_the_merged_tree_in_path_order() {
+        // One tree over every change: the rows follow their paths, not the
+        // stage each file sits in.
         let mut app = app_with(vec![
             change("src/a.rs", Stage::Unstaged, 'M'),
             change("src/b.rs", Stage::Unstaged, 'M'),
@@ -7345,21 +7482,25 @@ mod tests {
             app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE), &tx);
         };
 
-        // [0] `src/`, [1] `src/a.rs`, [2] `src/b.rs`, [3] `notes.md`.
+        // [0] `notes.md`, [1] `src/`, [2] `src/a.rs`, [3] `src/b.rs`.
+        assert_eq!(app.git_changes.selected, 0, "the untracked file leads");
         press(&mut app, 'j');
+        assert_eq!(app.git_changes.selected, 1, "the directory");
         press(&mut app, 'j');
-        assert_eq!(app.git_changes.selected, 2, "last unstaged file");
+        assert_eq!(app.git_changes.selected, 2, "the first unstaged file");
         press(&mut app, 'j');
-        assert_eq!(app.git_changes.selected, 3, "into the untracked file");
+        assert_eq!(app.git_changes.selected, 3, "the second unstaged file");
         let Some(ChangeRow::File { index, .. }) =
             app.git_changes.entries.get(app.git_changes.selected)
         else {
-            panic!("j should land on the untracked file");
+            panic!("j should land on a file");
         };
-        assert_eq!(app.git_changes.changes[*index].stage, Stage::Untracked);
+        assert_eq!(app.git_changes.changes[*index].stage, Stage::Unstaged);
+        press(&mut app, 'j');
+        assert_eq!(app.git_changes.selected, 3, "clamped at the last row");
 
         press(&mut app, 'k');
-        assert_eq!(app.git_changes.selected, 2, "k walks back into Unstaged");
+        assert_eq!(app.git_changes.selected, 2, "k walks back up the tree");
     }
 
     #[test]
@@ -7381,10 +7522,7 @@ mod tests {
         app.toggle_git_changes_fold();
         // The folded directory keeps its own row: src/, app/, lib.rs.
         assert_eq!(app.git_changes.entries.len(), 3, "src/, app/, lib.rs");
-        assert!(app
-            .git_changes
-            .folded
-            .contains(&(Stage::Staged, "src/app".to_string())));
+        assert!(app.git_changes.folded.contains("src/app"));
         assert_eq!(
             app.git_changes.selected, 1,
             "the folded directory keeps the cursor"
@@ -7504,16 +7642,10 @@ mod tests {
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert!(!app.pending_leader, "Tab never starts a chord");
-        assert!(app
-            .git_changes
-            .folded
-            .contains(&(Stage::Staged, "src".to_string())));
+        assert!(app.git_changes.folded.contains("src"));
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-        assert!(!app
-            .git_changes
-            .folded
-            .contains(&(Stage::Staged, "src".to_string())));
+        assert!(!app.git_changes.folded.contains("src"));
 
         // The window has no leader: `Space` does not arm a chord here, so it is
         // free to be the stage key instead of a prefix.
@@ -7522,10 +7654,7 @@ mod tests {
             !app.pending_leader,
             "the git window resolves every key itself"
         );
-        assert!(!app
-            .git_changes
-            .folded
-            .contains(&(Stage::Staged, "src".to_string())));
+        assert!(!app.git_changes.folded.contains("src"));
     }
 
     #[test]
@@ -7598,10 +7727,7 @@ mod tests {
         let tx = tx();
 
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-        assert!(app
-            .git_changes
-            .folded
-            .contains(&(Stage::Staged, "src".to_string())));
+        assert!(app.git_changes.folded.contains("src"));
         assert!(matches!(app.focus, Focus::GitChanges), "focus stays put");
     }
 
@@ -9202,8 +9328,7 @@ mod tests {
             .entries
             .iter()
             .position(|row| {
-                row_key(row, &app.git_changes.changes)
-                    == Some(RowKey::File(Stage::Unstaged, "src/b.rs".into()))
+                row_key(row, &app.git_changes.changes) == Some(RowKey::File("src/b.rs".into()))
             })
             .expect("the file row");
         app.git_changes.selected = index;
