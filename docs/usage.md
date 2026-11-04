@@ -154,7 +154,7 @@ references one still resolves.
 | `/ready`  `/integrate` | Queue for integration / show integration status |
 | `/new-worktree` | Move the current session into a new worktree |
 | `/doctor`  `/voice` | Self-check / voice input |
-| `/config [project\|path]` | Edit the config in `$EDITOR`, in a window of the terminal eix runs in |
+| `/config` | Edit the config in `$EDITOR`, in a window of the terminal eix runs in |
 | `/share`  `/share stop` | Create a password-protected web link for this session / revoke it |
 | `/code-review`  `/security-review`  `/simplify`  `/verify` | Built-in prompt templates |
 

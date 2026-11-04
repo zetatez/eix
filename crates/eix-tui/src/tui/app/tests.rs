@@ -9727,28 +9727,22 @@ fn session_pane(id: &str, name: &str) -> SessionView {
 }
 
 #[test]
-fn config_reports_the_path_it_would_edit_without_launching_an_editor() {
+fn config_rejects_arguments_instead_of_opening_the_wrong_file() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(session_pane("s1", "one"));
     app.focused = 0;
     app.config_path = Some("/tmp/eix-explicit/config.toml".into());
 
-    // `path` is a question, not an edit: it must answer without handing the
-    // terminal to an editor.
-    assert!(app.handle_command_text("/config path", &tx, true));
-    assert_eq!(app.status, "config: /tmp/eix-explicit/config.toml");
-
-    // The project layer belongs to the focused session's workspace.
-    assert!(app.handle_command_text("/config project path", &tx, true));
-    assert_eq!(app.status, "config: /tmp/.eix/config.toml");
-
-    // A typo says so instead of silently editing the global file.
-    assert!(app.handle_command_text("/config projects", &tx, true));
+    // `/config` opens one file. A trailing word is a usage error rather than a
+    // sub-option, so a typo never launches an editor on the wrong path.
+    assert!(app.handle_command_text("/config project", &tx, true));
     assert!(
-        app.status.contains("unknown option projects"),
-        "{}",
-        app.status
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("takes no arguments")),
+        "{:?}",
+        app.error
     );
 }
 

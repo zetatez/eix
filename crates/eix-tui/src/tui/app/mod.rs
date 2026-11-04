@@ -283,7 +283,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         builtin("reload", "", "re-read the daemon config files"),
         builtin(
             "config",
-            "[project|path]",
+            "",
             "open the config in $EDITOR, in a window of this terminal",
         ),
         builtin(
@@ -3779,8 +3779,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "draft AGENTS.md; you review before sending",
             },
             HelpEntry {
-                key: "/config [project|path]",
-                description: "edit the config in $EDITOR (/config project: this workspace)",
+                key: "/config",
+                description: "edit the config in $EDITOR, in a window of this terminal",
             },
             HelpEntry {
                 key: "/new-worktree",

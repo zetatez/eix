@@ -516,11 +516,8 @@ ignored, which makes it the right tool for reproducing a report.
 
 ## 19. Editing the config from the TUI
 
-```text
-/config            edit the global file (or --config / EIX_CONFIG when set)
-/config project    edit the project layer for the focused session's workspace
-/config path       print the path without opening an editor
-```
+`/config` edits the global file, or the explicit `--config` / `EIX_CONFIG` file when one is set. It
+takes no arguments: a trailing word is a usage error, so a typo never opens the wrong file.
 
 `/config` hands the file to `$VISUAL`, then `$EDITOR`, and finally `nvim`. A missing file is created
 with a comment header first, so the editor never opens a nonexistent path or a directory that does

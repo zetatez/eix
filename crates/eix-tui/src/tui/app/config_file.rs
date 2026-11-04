@@ -8,7 +8,7 @@
 //! `TERM=xterm-256color` still hands over the current terminal instead of
 //! launching a stray xterm.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 /// Body of a config file eix creates on demand. Every option has a default, so
@@ -241,18 +241,6 @@ fn shell_quote(arg: &str) -> String {
     format!("'{}'", arg.replace('\'', r"'\''"))
 }
 
-/// The `.eix/config.toml` that applies to `cwd`: the nearest ancestor file, or
-/// the one eix would create right here when no project config exists yet.
-pub(super) fn project_config_file(cwd: &Path) -> PathBuf {
-    for dir in cwd.ancestors() {
-        let candidate = dir.join(".eix").join("config.toml");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    cwd.join(".eix").join("config.toml")
-}
-
 /// Create `path` (and its parents) with a starter header when it is missing.
 /// An existing file is left untouched: this runs before every edit.
 pub(super) fn ensure_file(path: &Path) -> std::io::Result<()> {
@@ -404,25 +392,6 @@ mod tests {
         assert_eq!(shell_quote("/tmp/a b.toml"), "'/tmp/a b.toml'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote(""), "''");
-    }
-
-    #[test]
-    fn project_config_prefers_the_nearest_ancestor_file() {
-        let root = std::env::temp_dir().join(format!("eix-cfg-{}", std::process::id()));
-        let nested = root.join("a/b/c");
-        std::fs::create_dir_all(&nested).expect("mkdir");
-        // Nothing on disk yet: the file eix would create next to the session.
-        assert_eq!(
-            project_config_file(&nested),
-            nested.join(".eix/config.toml")
-        );
-        std::fs::create_dir_all(root.join("a/.eix")).expect("mkdir");
-        std::fs::write(root.join("a/.eix/config.toml"), "").expect("write");
-        assert_eq!(
-            project_config_file(&nested),
-            root.join("a/.eix/config.toml")
-        );
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
