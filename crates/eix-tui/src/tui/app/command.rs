@@ -1103,11 +1103,16 @@ impl App {
             self.status = "no session".into();
             return;
         };
+        // Compaction is one action, not a prompt: the summary is written from
+        // the session itself, so there is nothing for the user to steer.
+        if !args.is_empty() {
+            self.error = Some("usage: /compact · it takes no arguments".into());
+            return;
+        }
         // Compaction is asynchronous, so a running turn is not a blocker: the
         // summary is appended when ready and the next round reloads it.
-        let notes = (!args.is_empty()).then(|| args.to_string());
         self.status = "compacting the conversation…".into();
-        let _ = tx.send(Command::CompactContext { session_id, notes });
+        let _ = tx.send(Command::CompactContext { session_id });
     }
 
     pub(super) fn command_btw(&mut self, question: &str, tx: &UnboundedSender<Command>) {

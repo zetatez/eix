@@ -10940,15 +10940,34 @@ fn slash_commands_dispatch_requests_and_clear_the_prompt() {
     }
     assert_eq!(cwd.as_deref(), Some("/tmp"));
 
-    app.input.set_text("/compact tighten it");
+    app.input.set_text("/compact");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    let mut notes = None;
+    let mut compacted = false;
     while let Ok(command) = rx.try_recv() {
-        if let Command::CompactContext { notes: value, .. } = command {
-            notes = value;
+        if let Command::CompactContext { .. } = command {
+            compacted = true;
         }
     }
-    assert_eq!(notes.as_deref(), Some("tighten it"));
+    assert!(compacted);
+
+    // Compaction reads the session itself, so a stray argument is a usage
+    // error rather than a prompt for the summary model.
+    app.input.set_text("/compact tighten it");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let mut rejected = false;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::CompactContext { .. } = command {
+            rejected = true;
+        }
+    }
+    assert!(!rejected);
+    assert!(
+        app.error
+            .as_deref()
+            .is_some_and(|error| error.contains("takes no arguments")),
+        "{:?}",
+        app.error
+    );
 
     app.input.set_text("/btw why is the sky blue?");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);

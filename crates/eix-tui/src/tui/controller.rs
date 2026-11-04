@@ -74,7 +74,6 @@ pub enum Command {
     /// Summarize the whole context so the next turn starts small.
     CompactContext {
         session_id: String,
-        notes: Option<String>,
     },
     /// Change the session's execution mode.
     SetMode {
@@ -897,13 +896,12 @@ async fn dispatch(
             let _: eix_core::ContextLedgerResult = decode(value)?;
             send(events, Event::Reset { session_id })
         }
-        Command::CompactContext { session_id, notes } => {
+        Command::CompactContext { session_id } => {
             let value = requester
                 .request(
                     "context.compact",
                     json!({
                         "session_id": session_id,
-                        "guidance": notes,
                         "generate": true,
                     }),
                 )

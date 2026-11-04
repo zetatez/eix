@@ -235,11 +235,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         builtin("approvals", "", "open the approval inbox"),
         builtin("abort", "", "abort the focused session's running turn"),
         builtin("clear", "", "delete this session's history, context and memory"),
-        builtin(
-            "compact",
-            "[notes]",
-            "summarize the history to free context",
-        ),
+        builtin("compact", "", "summarize the history to free context"),
         builtin(
             "btw",
             "<question>",
@@ -3700,7 +3696,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
         entries: &[
             HelpEntry {
                 key: "/compact",
-                description: "summarize the history (/compact optional notes)",
+                description: "compress the conversation into a summary; no arguments",
             },
             HelpEntry {
                 key: "/btw",

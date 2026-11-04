@@ -81,7 +81,7 @@ This content lands in the "instructions" sector and is preserved ahead of conver
 | Command | Effect |
 | --- | --- |
 | `/context` | Show current usage: per-sector estimates, budget, headroom |
-| `/compact [notes]` | Summarize the conversation once, now; `notes` steers what the summary keeps |
+| `/compact` | Compress the conversation into a summary once, now; takes no arguments |
 | `/effort` | Change the reasoning-effort level, which shifts output length per turn |
 
 Automatic compaction is checked before each turn and after every tool batch. It folds older history

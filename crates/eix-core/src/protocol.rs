@@ -951,11 +951,6 @@ pub struct ContextCompactParams {
     /// mechanical placeholder. Used by the `/compact` command.
     #[serde(default)]
     pub generate: bool,
-    /// Extra instructions for the summary model, for example
-    /// `/compact keep the migration details`. This steers the summary; it does
-    /// not replace the conversation, unlike `summary`.
-    #[serde(default)]
-    pub guidance: Option<String>,
 }
 
 /// Acknowledgement for `context.compact`. Compaction runs in the background;

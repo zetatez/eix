@@ -1457,9 +1457,6 @@ async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
             json!({
                 "session_id": session_id,
                 "generate": true,
-                // `/compact <notes>` steers the summary instead of replacing
-                // it with literal text.
-                "guidance": "keep the database migration details",
             }),
         )
         .await?;
@@ -1507,10 +1504,6 @@ async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
         summary_prompt.contains("Do not include the <template> tags"),
         "the model is told not to echo the wrapper: {summary_prompt}"
     );
-    assert!(
-        summary_prompt.contains("keep the database migration details"),
-        "guidance steers the summary: {summary_prompt}"
-    );
     let follow_up: Value = serde_json::from_str(&bodies[2])?;
     let text = follow_up["messages"].to_string();
     assert!(
@@ -1536,9 +1529,10 @@ async fn context_compact_is_accepted_while_a_turn_is_running() -> anyhow::Result
 
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let mock = tokio::spawn(mock_provider_delayed(
         listener,
-        Arc::new(Mutex::new(Vec::<String>::new())),
+        Arc::clone(&bodies),
         Duration::from_millis(500),
     ));
 
@@ -1591,6 +1585,34 @@ async fn context_compact_is_accepted_while_a_turn_is_running() -> anyhow::Result
             _ => {}
         }
     }
+
+    // The point of accepting mid-turn is that the *next* request starts from
+    // the summary: the compacted prompt must be gone from what the provider
+    // sees, and the summary text must be there instead.
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "carry on"}),
+        )
+        .await?;
+    wait_turn(&mut client).await?;
+    let last = {
+        let bodies = bodies.lock().await;
+        bodies
+            .iter()
+            .rev()
+            .find(|body| body.contains("carry on"))
+            .cloned()
+            .expect("the follow-up request reached the provider")
+    };
+    assert!(
+        !last.contains("long discussion"),
+        "the compacted prompt is still sent: {last}"
+    );
+    assert!(
+        last.contains("Hello from mock"),
+        "the summary did not replace the compacted range: {last}"
+    );
 
     daemon.abort();
     mock.abort();
