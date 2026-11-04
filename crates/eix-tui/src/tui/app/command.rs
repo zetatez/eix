@@ -419,6 +419,17 @@ impl App {
                 }
                 true
             }
+            "stats" => {
+                if !args.is_empty() {
+                    self.error = Some("usage: /stats".into());
+                } else if let Some(session_id) = self.focused_session_id() {
+                    let _ = tx.send(Command::Stats { session_id });
+                    self.status = "stats: reading ledger…".into();
+                } else {
+                    self.status = "stats: no session".into();
+                }
+                true
+            }
             "effort" => {
                 if args.is_empty() {
                     self.open_picker(PickerKind::Effort, tx);

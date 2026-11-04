@@ -48,6 +48,7 @@ mod command;
 mod event;
 mod git_changes;
 mod help;
+mod insights;
 mod lifecycle;
 mod notification;
 mod overlay;
@@ -308,6 +309,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "context",
             "[all]",
             "show the context token ledger and budget",
+        ),
+        builtin(
+            "stats",
+            "",
+            "plot context pressure, cache reuse, tool latency and patch size",
         ),
         builtin(
             "effort",
@@ -2135,6 +2141,10 @@ struct TextView {
     /// Syntax-highlighted rows, when this is a diff. `lines` stay authoritative
     /// for scrolling and only the visible page is copied out of `rows`.
     diff: Option<DiffBody>,
+    /// Chart data, when this is `/stats`. `lines` hold the same report as plain
+    /// text, so scrolling and copy still work; drawing re-renders the rows for
+    /// the current palette.
+    insights: Option<Box<insights::Data>>,
 }
 
 /// A highlighted diff, plus the palette it was built with. Highlighting costs a
@@ -2161,6 +2171,7 @@ impl TextView {
             scroll: 0,
             doctor: None,
             diff: None,
+            insights: None,
         }
     }
 
@@ -3210,8 +3221,8 @@ fn command_category(name: &str) -> CommandCategory {
     match name {
         "help" | "fzf" | "grep" | "git" | "sessions" | "abort" | "perm" => CommandCategory::Common,
         "diff" | "image" => CommandCategory::Files,
-        "btw" | "clear" | "compact" | "context" | "goal" | "init" | "loop" | "redo" | "rewind"
-        | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
+        "btw" | "clear" | "compact" | "context" | "stats" | "goal" | "init" | "loop" | "redo"
+        | "rewind" | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
         "new" | "new-worktree" | "ready" | "integrate" | "cd" | "projects" | "rename"
         | "archive" | "delete" | "fork" | "branch" | "close" | "exit" | "quit" => {
             CommandCategory::Sessions
@@ -3664,6 +3675,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/context [all]",
                 description: "show the context token ledger, budget and sector usage",
+            },
+            HelpEntry {
+                key: "/stats",
+                description: "charts for context pressure, cache reuse, tool latency and patch size",
             },
             HelpEntry {
                 key: "/timeline",

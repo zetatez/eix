@@ -642,9 +642,17 @@ impl App {
         });
         let scroll = view.scroll;
         // A diff owns pre-highlighted rows; every other overlay is plain text
-        // (or `/doctor`'s structured report).
+        // (or `/doctor`'s structured report, or `/stats`' charts).
         let body: Vec<Line> = if let Some(styled) = styled {
             styled.into_iter().skip(scroll).take(height).collect()
+        } else if let Some(data) = view.insights.as_deref() {
+            // Rebuilt per draw rather than cached: the rows depend on the
+            // palette, and the overlay is only open on demand.
+            insights::report(data, theme, inner.width as usize)
+                .into_iter()
+                .skip(scroll)
+                .take(height)
+                .collect()
         } else if view.diff.is_some() {
             let highlighted = view.highlighted(theme, dialog_bg);
             highlighted

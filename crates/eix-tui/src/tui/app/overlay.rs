@@ -135,6 +135,25 @@ impl App {
         self.text_view = Some(view);
     }
 
+    /// `/stats` keeps the scrollable text overlay but replaces its rows with
+    /// charts on every draw, so the palette can change while it is open.
+    pub(super) fn open_stats_view(&mut self, title: impl Into<String>, data: insights::Data) {
+        self.plugin_panel = None;
+        let theme = self.theme;
+        // The frame has not reported the dialog's width yet, so the plain-text
+        // copy (scrolling and copying only) uses the usual dialog width. Row
+        // count does not depend on width, so the scroll bounds stay exact.
+        let rows = insights::report(&data, theme, insights::DEFAULT_WIDTH);
+        let text = rows
+            .iter()
+            .map(super::text_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut view = TextView::new(title, &text);
+        view.insights = Some(Box::new(data));
+        self.text_view = Some(view);
+    }
+
     pub(super) fn open_processes(&mut self, tx: &UnboundedSender<Command>) {
         let Some(session_id) = self.focused_view().map(|view| view.session.id.clone()) else {
             self.status = "no session to inspect".into();

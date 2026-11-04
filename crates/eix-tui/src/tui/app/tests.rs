@@ -12376,6 +12376,85 @@ fn context_command_requests_the_ledger_and_renders_it() {
 }
 
 #[test]
+fn stats_command_requests_the_ledger_and_draws_charts() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/stats", &tx, true));
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::Stats { session_id } if session_id == "s1"
+    )));
+
+    let info = eix_core::ContextLedgerResult {
+        entries: Vec::new(),
+        sectors: vec![
+            eix_core::ContextSectorInfo {
+                sector: eix_core::Sector::System,
+                tokens: 300,
+                budget_tokens: 1_000,
+                entries: 1,
+                pinned: 1,
+                dropped: 0,
+            },
+            eix_core::ContextSectorInfo {
+                sector: eix_core::Sector::History,
+                tokens: 200,
+                budget_tokens: 1_000,
+                entries: 2,
+                pinned: 0,
+                dropped: 0,
+            },
+        ],
+        total_tokens: 500,
+        untrimmed_tokens: 500,
+        budget_tokens: 1_000,
+        trimmed: 0,
+        cache: eix_core::ContextCacheInfo {
+            prompt_tokens: 1_000,
+            cache_read_tokens: 800,
+            cache_creation_tokens: 100,
+            steps: 2,
+        },
+    };
+    // The pressure and cache plots need two steps that reported usage; the
+    // fixture's assistant events carry none.
+    for (seq, prompt, cached) in [(6, 400, 200), (7, 900, 700)] {
+        app.views[0].events.push(SessionEvent::new(
+            "s1",
+            seq,
+            EventKind::AssistantMessage,
+            serde_json::json!({"text": "", "model": "test",
+                "usage": {"prompt_tokens": prompt, "completion_tokens": 10,
+                          "cache_read_tokens": cached}}),
+        ));
+    }
+    app.handle_event(
+        Event::Stats {
+            session_id: "s1".into(),
+            info,
+        },
+        &tx,
+    );
+    let view = app.text_view.as_ref().expect("stats overlay");
+    assert!(view.insights.is_some(), "stats overlay carries chart data");
+    let text = view.lines.join("\n");
+    assert!(text.contains("500 / 1.0k"), "{text}");
+    assert!(text.contains("80% hit"), "{text}");
+    assert!(text.contains("system"), "{text}");
+
+    // The charts are drawn from the same data, and the braille plot renders as
+    // dot characters rather than as the placeholder text.
+    let drawn = render_text(&mut app, 120, 50);
+    assert!(drawn.contains("context"), "{drawn}");
+    assert!(
+        drawn
+            .chars()
+            .any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
+        "expected braille dots in:\n{drawn}"
+    );
+}
+
+#[test]
 fn effort_sets_the_model_variant() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();

@@ -765,6 +765,29 @@ impl App {
                     info.total_tokens, info.budget_tokens
                 );
             }
+            Event::Stats { session_id, info } => {
+                // The charts come from the focused pane, so switch to the
+                // session that asked: a background pane may have finished a
+                // turn while the request was in flight.
+                if let Some(index) = self
+                    .views
+                    .iter()
+                    .position(|view| view.session.id == session_id)
+                {
+                    self.focused = index;
+                }
+                let events = self
+                    .focused_view()
+                    .map(|view| view.events.as_slice())
+                    .unwrap_or_default();
+                let data = insights::collect(&info, events);
+                let title = format!("stats · {} · j/k scroll · Esc close", short_id(&session_id));
+                self.open_stats_view(title, data);
+                self.status = format!(
+                    "{} / {} tokens · Esc close",
+                    info.total_tokens, info.budget_tokens
+                );
+            }
             Event::PickerData { kind, items, query } => {
                 let Some(picker) = &mut self.picker else {
                     return;

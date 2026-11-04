@@ -219,6 +219,11 @@ pub enum Command {
         /// Include the per-entry breakdown, not just the sector table.
         all: bool,
     },
+    /// Read the same ledger for `/stats`, which plots it alongside the
+    /// focused pane's event history.
+    Stats {
+        session_id: String,
+    },
     /// Show the repository diff for the session workspace.
     WorkspaceDiff {
         session_id: String,
@@ -401,6 +406,7 @@ impl Command {
             Self::Rewind { .. } => "rewind",
             Self::RevertTurn { .. } => "revert",
             Self::ContextInfo { .. } => "context",
+            Self::Stats { .. } => "stats",
             Self::WorkspaceDiff { .. } => "diff",
             Self::Doctor => "doctor",
             Self::Share { .. } => "share",
@@ -502,6 +508,10 @@ pub enum Event {
     ContextInfo {
         session_id: String,
         all: bool,
+        info: eix_core::ContextLedgerResult,
+    },
+    Stats {
+        session_id: String,
         info: eix_core::ContextLedgerResult,
     },
     PickerData {
@@ -1351,6 +1361,13 @@ async fn dispatch(
                     info,
                 },
             )
+        }
+        Command::Stats { session_id } => {
+            let value = requester
+                .request("context.info", json!({ "session_id": session_id }))
+                .await?;
+            let info: eix_core::ContextLedgerResult = decode(value)?;
+            send(events, Event::Stats { session_id, info })
         }
         Command::WorkspaceDiff { session_id, staged } => {
             let value = requester
