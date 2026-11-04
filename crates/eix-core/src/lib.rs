@@ -90,12 +90,12 @@ pub use protocol::{
     ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult,
     ServerMessage, SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport,
     SessionExportResult, SessionImportParams, SessionList, SessionModelParams, SessionReadyParams,
-    SessionRef, SessionResult, ShareCreateParams, ShareCreated, ShareInfo, ShareListResult,
-    ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult, StatsResult,
-    SubagentConcurrencyParams, SubagentConcurrencyResult, SubmitParams, SubmitResult,
-    SubscribeParams, SubscribeResult, TimelineItem, TimelineResult, TodoItem, TodoList, UndoResult,
-    WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams, WorktreeRemoveParams,
-    WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
+    SessionRef, SessionResult, SessionWaitParams, SessionWaitResult, ShareCreateParams,
+    ShareCreated, ShareInfo, ShareListResult, ShareStopParams, ShareStopResult, ShellRunParams,
+    ShellRunResult, StatsResult, SubagentConcurrencyParams, SubagentConcurrencyResult,
+    SubmitParams, SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult,
+    TodoItem, TodoList, UndoResult, WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams,
+    WorktreeRemoveParams, WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
 };
 pub use risk::{
     analyze_command, assess_command, assess_read_path, assess_write_path, path_is_private_key,

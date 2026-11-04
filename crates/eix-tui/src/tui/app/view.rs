@@ -17,7 +17,7 @@ impl App {
         // closed popup stops re-sending its old rectangle.
         clear_repaint_hints(frame);
 
-        // `Space g` hands the whole frame to the git panel: no prompt box, no
+        // The git window hands the whole frame to the panel: no prompt box, no
         // status bar, so every row belongs to the three bands.
         let fullscreen_git = self.git_changes.enabled && self.git_changes.fullscreen;
 

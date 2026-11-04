@@ -284,6 +284,24 @@ pi = false                           # $PI_CODING_AGENT_DIR + .pi
 # always keep their aspect ratio; lower this if screenshots feel too large.
 # thumbnail_width_ratio = 0.45
 
+# --- Retention ---------------------------------------------------------------
+# Disk growth controls. Every value is a number of days counted back from now;
+# 0 turns that category off. The sweep runs hourly inside the daemon.
+# [retention]
+# Delete sessions no client has opened for this long, together with their
+# events, snapshots, spill files and staged patches. Sessions that own a git
+# worktree are skipped so the worktree is never orphaned; delete those by hand.
+# session_days = 90
+# Rotate <data>/eixd.log once a day and delete rotated copies past this window.
+# The live log is always kept.
+# daemon_log_days = 7
+# Delete <data>/processes/<session>/<id>.log files older than this. A running
+# process keeps appending, so its log never expires.
+# process_log_days = 14
+# Delete revoked client tokens and revoked browser shares older than this.
+# Active credentials are never touched. 0 keeps the audit trail forever.
+# credential_days = 90
+
 # --- Math --------------------------------------------------------------------
 # Display math is rendered as a terminal image (Kitty, Sixel or iTerm2) when
 # the terminal supports it, and as 2D ASCII text otherwise. Inline math uses a

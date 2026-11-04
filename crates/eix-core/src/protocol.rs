@@ -482,6 +482,42 @@ pub struct AttachParams {
     pub tail: Option<usize>,
 }
 
+/// `session.wait`: block until a session stops working. An orchestrator that
+/// hands out work with `prompt.submit` uses this instead of polling
+/// `session.get`, so a slow turn costs one call rather than one call per
+/// second.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionWaitParams {
+    pub session_id: SessionId,
+    /// Finish when this turn's `turn.completed` arrives. Without it the call
+    /// returns as soon as the session is no longer busy, which also covers the
+    /// next queued prompt starting immediately.
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// Give up after this many seconds and report `timed_out`. `None` waits
+    /// until the session settles; values above a day are clamped.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Return as soon as the session needs a human (approval, question or
+    /// error) instead of blocking until its turn finishes. An orchestrator
+    /// that cannot answer cards should leave this off.
+    #[serde(default)]
+    pub stop_on_attention: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionWaitResult {
+    pub session: Session,
+    /// The wait hit its deadline; the session is still busy.
+    #[serde(default)]
+    pub timed_out: bool,
+    /// The observed `turn.completed` payload: `cancelled`, `error`, `usage`,
+    /// `cost`, `duration_ms` and `rounds`. Absent when the session was already
+    /// idle and `turn_id` was not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn: Option<Value>,
+}
+
 /// `session.ready`: request integration for a session worktree.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionReadyParams {
@@ -1055,6 +1091,10 @@ pub struct AttachResult {
     /// True when older events exist before the returned tail.
     #[serde(default)]
     pub has_more: bool,
+    /// Prompts the daemon accepted while the session was busy and has not run
+    /// yet, oldest first. A reconnecting client shows them as queued rows.
+    #[serde(default)]
+    pub queued: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

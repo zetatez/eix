@@ -7,7 +7,8 @@
 //! - `GET /openapi.json` (no auth) describes this surface as OpenAPI 3.1.
 //! - `POST /pair` (no auth, but needs a one-time code) mints a client token.
 //! - `GET /stats` returns the daemon's `stats` RPC result.
-//! - `POST /rpc` takes one JSON-RPC request and returns one response.
+//! - `POST /rpc` takes one JSON-RPC request, or an array of them, and returns
+//!   one response (or one per request, in order).
 //! - `GET /events` streams daemon notifications as Server-Sent Events.
 //!   `?session_id=<id>` (repeatable or comma-separated) filters session
 //!   notifications; global notifications are always delivered.
@@ -34,6 +35,9 @@ use crate::server::Daemon;
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
+/// Calls accepted in one `/rpc` batch. An orchestrating client creates a
+/// handful of sessions and hands each one work, so a hundred is generous.
+const MAX_BATCH: usize = 128;
 const MAX_CONNECTIONS: usize = 128;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -277,6 +281,21 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
         }
     }
 
+    if path == "/api" || path.starts_with("/api/") {
+        return rest_route(
+            daemon,
+            &mut reader,
+            &mut writer,
+            &body_prefix,
+            content_length,
+            expect_continue,
+            &method,
+            &path,
+            &query,
+        )
+        .await;
+    }
+
     if path != "/rpc" || method != "POST" {
         return write_status(&mut writer, 404, "not found").await;
     }
@@ -291,8 +310,8 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     else {
         return Ok(());
     };
-    let request: Request = match serde_json::from_slice(&body) {
-        Ok(request) => request,
+    let value: Value = match serde_json::from_slice(&body) {
+        Ok(value) => value,
         Err(err) => {
             return write_json(
                 &mut writer,
@@ -302,8 +321,363 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             .await
         }
     };
-    let response = daemon.handle_remote(&request).await;
-    write_json(&mut writer, 200, &response).await
+    match parse_payload(value) {
+        Err(message) => write_json(&mut writer, 400, &json!({ "error": message })).await,
+        Ok(Payload::Single(request)) => {
+            let response = daemon.handle_remote(&request).await;
+            write_json(&mut writer, 200, &response).await
+        }
+        Ok(Payload::Batch(requests)) => {
+            // Calls run in order, so `session.create` followed by
+            // `prompt.submit` for the new id behaves like two round trips.
+            let mut responses = Vec::with_capacity(requests.len());
+            for request in requests {
+                responses.push(daemon.handle_remote(&request).await);
+            }
+            write_json(&mut writer, 200, &responses).await
+        }
+    }
+}
+
+/// One `POST /rpc` body: a single call or a JSON-RPC batch.
+enum Payload {
+    Single(Request),
+    Batch(Vec<Request>),
+}
+
+/// A malformed entry rejects the whole batch instead of answering with a mix
+/// of results and errors, because a caller that is handed three responses for
+/// four calls cannot tell which one failed.
+fn parse_payload(value: Value) -> std::result::Result<Payload, String> {
+    let Value::Array(entries) = value else {
+        return serde_json::from_value(value)
+            .map(Payload::Single)
+            .map_err(|err| format!("invalid JSON request: {err}"));
+    };
+    if entries.is_empty() {
+        return Err("invalid JSON request: empty batch".to_string());
+    }
+    if entries.len() > MAX_BATCH {
+        return Err(format!(
+            "batch of {} requests exceeds the limit of {MAX_BATCH}",
+            entries.len()
+        ));
+    }
+    let mut requests = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        let request = serde_json::from_value(entry)
+            .map_err(|err| format!("invalid JSON request[{index}]: {err}"))?;
+        requests.push(request);
+    }
+    Ok(Payload::Batch(requests))
+}
+
+/// One `/api/v1` failure, already mapped to an HTTP status.
+struct RestError {
+    status: u16,
+    code: String,
+    message: String,
+}
+
+impl RestError {
+    fn new(status: u16, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code: code.to_string(),
+            message: message.into(),
+        }
+    }
+}
+
+/// RPC error codes carry a stable meaning; translate them to status codes so
+/// REST clients can branch on the status instead of parsing strings.
+fn rest_status(code: &str) -> u16 {
+    match code {
+        "unauthorized" => 401,
+        "forbidden" => 403,
+        "not_found" | "method_not_found" => 404,
+        "busy" => 409,
+        "rate_limited" => 429,
+        "invalid_params" | "invalid_export" | "bad_request" => 400,
+        _ => 500,
+    }
+}
+
+async fn rest_fail(writer: &mut tokio::net::tcp::OwnedWriteHalf, err: RestError) -> Result<()> {
+    write_json(
+        writer,
+        err.status,
+        &json!({ "error": { "code": err.code, "message": err.message } }),
+    )
+    .await
+}
+
+/// Forward one REST call to the daemon's RPC dispatch. Both surfaces share the
+/// same implementation, so they cannot drift apart.
+async fn rest_call(
+    daemon: &Arc<Daemon>,
+    method: &str,
+    params: Value,
+) -> std::result::Result<Value, RestError> {
+    let response = daemon.handle_remote(&Request::new(0, method, params)).await;
+    if let Some(error) = response.error {
+        return Err(RestError::new(
+            rest_status(&error.code),
+            &error.code,
+            error.message,
+        ));
+    }
+    Ok(response.result.unwrap_or(Value::Null))
+}
+
+/// Body for `POST`/`PATCH`. An absent body is `null`, which every handler
+/// treats as "only the path and query decide".
+async fn rest_body(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    body_prefix: &[u8],
+    content_length: usize,
+    expect_continue: bool,
+) -> Result<Option<Value>> {
+    if content_length == 0 {
+        return Ok(Some(Value::Null));
+    }
+    let Some(body) =
+        read_body(reader, writer, body_prefix, content_length, expect_continue).await?
+    else {
+        return Ok(None);
+    };
+    match serde_json::from_slice::<Value>(&body) {
+        Ok(value) => Ok(Some(value)),
+        Err(err) => {
+            let failure = RestError::new(400, "invalid_json", format!("invalid JSON body: {err}"));
+            Ok(rest_fail(writer, failure)
+                .await
+                .map(|_| None)
+                .ok()
+                .flatten())
+        }
+    }
+}
+
+fn body_str<'a>(body: &'a Value, key: &str) -> Option<&'a str> {
+    body.get(key).and_then(Value::as_str)
+}
+
+/// `/api/v1`: REST view of the same methods `/rpc` exposes.
+///
+/// Collection endpoints return a JSON array, single resources an object, and
+/// failures `{"error":{"code","message"}}` with the matching status code.
+#[allow(clippy::too_many_arguments)]
+async fn rest_route(
+    daemon: Arc<Daemon>,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    body_prefix: &[u8],
+    content_length: usize,
+    expect_continue: bool,
+    method: &str,
+    path: &str,
+    query: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let rest = path
+        .strip_prefix("/api/v1")
+        .or_else(|| path.strip_prefix("/api"))
+        .unwrap_or(path);
+    let segments: Vec<String> = rest
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(percent_decode)
+        .collect();
+    let route: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let number = |key: &str| {
+        query
+            .get(key)
+            .and_then(|values| values.first())
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    let call = |method: &'static str, params: Value| {
+        let daemon = Arc::clone(&daemon);
+        async move { rest_call(&daemon, method, params).await }
+    };
+    let outcome =
+        match (method, route.as_slice()) {
+            ("GET", ["health"]) => Ok((
+                200,
+                json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
+                String::new(),
+            )),
+            ("GET", ["stats"]) => call("stats", json!({}))
+                .await
+                .map(|value| (200, value, String::new())),
+            ("GET", ["models"]) => call("model.list", json!({}))
+                .await
+                .map(|value| (200, value, String::new())),
+            ("GET", ["sessions"]) => {
+                let include_archived = query
+                    .get("include_archived")
+                    .and_then(|values| values.first())
+                    .is_some_and(|value| value == "1" || value == "true");
+                call(
+                    "session.list",
+                    json!({ "include_archived": include_archived }),
+                )
+                .await
+                .map(|value| {
+                    let mut sessions = value.get("sessions").cloned().unwrap_or(json!([]));
+                    if let Some(list) = sessions.as_array_mut() {
+                        list.retain(|session| {
+                            session.get("archived").and_then(Value::as_bool) != Some(true)
+                                || include_archived
+                        });
+                    }
+                    (200, sessions, String::new())
+                })
+            }
+            ("POST", ["sessions"]) => {
+                let Some(body) =
+                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                else {
+                    return Ok(());
+                };
+                let params = if body.is_null() { json!({}) } else { body };
+                call("session.create", params).await.map(|value| {
+                    let id = value
+                        .pointer("/session/id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let session = value.get("session").cloned().unwrap_or(Value::Null);
+                    (201, session, format!("Location: /api/v1/sessions/{id}\r\n"))
+                })
+            }
+            ("GET", ["sessions", id]) => call("session.get", json!({ "session_id": id }))
+                .await
+                .map(|value| {
+                    (
+                        200,
+                        value.get("session").cloned().unwrap_or(value),
+                        String::new(),
+                    )
+                }),
+            ("PATCH", ["sessions", id]) => {
+                let Some(body) =
+                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                else {
+                    return Ok(());
+                };
+                if let Some(name) = body_str(&body, "name") {
+                    call("session.rename", json!({ "session_id": id, "name": name })).await
+                } else if let Some(mode) = body_str(&body, "mode") {
+                    call("session.mode", json!({ "session_id": id, "mode": mode })).await
+                } else {
+                    Err(RestError::new(
+                        400,
+                        "invalid_params",
+                        "provide `name` or `mode`",
+                    ))
+                }
+                .map(|value| {
+                    (
+                        200,
+                        value.get("session").cloned().unwrap_or(value),
+                        String::new(),
+                    )
+                })
+            }
+            ("DELETE", ["sessions", id]) => call("session.delete", json!({ "session_id": id }))
+                .await
+                .map(|_| (204, Value::Null, String::new())),
+            ("GET", ["sessions", id, "events"]) => {
+                let mut params = json!({ "session_id": id });
+                if let Some(value) = number("after_seq") {
+                    params["after_seq"] = json!(value);
+                }
+                if let Some(value) = number("before_seq") {
+                    params["before_seq"] = json!(value);
+                }
+                if let Some(value) = number("limit") {
+                    params["limit"] = json!(value);
+                }
+                call("session.events", params)
+                    .await
+                    .map(|value| (200, value, String::new()))
+            }
+            ("POST", ["sessions", id, "prompts"]) => {
+                let Some(body) =
+                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                else {
+                    return Ok(());
+                };
+                let text = body_str(&body, "text").unwrap_or_default();
+                let images = body.get("images").cloned().unwrap_or(json!([]));
+                call(
+                    "prompt.submit",
+                    json!({ "session_id": id, "text": text, "images": images }),
+                )
+                .await
+                .map(|value| (202, value, String::new()))
+            }
+            ("DELETE", ["sessions", id, "prompts"]) => {
+                call("prompt.cancel", json!({ "session_id": id }))
+                    .await
+                    .map(|value| (200, value, String::new()))
+            }
+            ("POST", ["sessions", id, "wait"]) => {
+                let Some(body) =
+                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                else {
+                    return Ok(());
+                };
+                let mut params = json!({ "session_id": id });
+                for key in ["turn_id", "timeout_secs", "stop_on_attention"] {
+                    if let Some(value) = body.get(key) {
+                        params[key] = value.clone();
+                    }
+                }
+                call("session.wait", params)
+                    .await
+                    .map(|value| (200, value, String::new()))
+            }
+            ("GET", ["sessions", id, "approvals"]) => {
+                call("approval.list", json!({ "session_id": id }))
+                    .await
+                    .map(|value| (200, value, String::new()))
+            }
+            ("POST", ["sessions", id, "approvals", approval_id]) => {
+                let Some(body) =
+                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                else {
+                    return Ok(());
+                };
+                let decision = body_str(&body, "decision").unwrap_or_default();
+                let mut params = json!({
+                    "session_id": id,
+                    "approval_id": approval_id,
+                    "decision": decision,
+                });
+                for key in ["reason", "scope"] {
+                    if let Some(value) = body.get(key) {
+                        params[key] = value.clone();
+                    }
+                }
+                call("approval.respond", params)
+                    .await
+                    .map(|value| (200, value, String::new()))
+            }
+            _ => {
+                return rest_fail(
+                    writer,
+                    RestError::new(404, "not_found", format!("no route for {method} {path}")),
+                )
+                .await
+            }
+        };
+    match outcome {
+        Ok((204, _, _)) => write_empty(writer, 204).await,
+        Ok((status, value, extra)) => write_json_with_headers(writer, status, &value, &extra).await,
+        Err(err) => rest_fail(writer, err).await,
+    }
 }
 
 /// Routes under `/share/<id>`. Authentication is the share cookie, not the
@@ -1159,7 +1533,259 @@ async fn write_event(
 
 /// Well-known code for the HTTP surface. Generated by hand so the document
 /// stays dependency-free; keep it in sync with the routes above.
+/// `/api/v1` paths, merged into the base document below. Keeping them in a
+/// separate `json!` literal keeps each macro expansion under the recursion
+/// limit.
+fn openapi_rest_paths() -> serde_json::Map<String, Value> {
+    let secured = json!([{ "bearer": [] }, { "eixToken": [] }]);
+    let paths = json!({
+            "/api/v1/sessions": {
+                "get": {
+                    "summary": "List sessions as a JSON array",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "include_archived",
+                            "in": "query",
+                            "required": false,
+                            "schema": { "type": "boolean" }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Sessions",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "array",
+                                        "items": { "type": "object", "additionalProperties": true }
+                                    }
+                                }
+                            }
+                        },
+                        "401": { "description": "Missing or invalid token" }
+                    }
+                },
+                "post": {
+                    "summary": "Create a session",
+                    "security": secured,
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "type": "object" } } }
+                    },
+                    "responses": {
+                        "201": {
+                            "description": "Created; `Location` points at the new session",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "type": "object", "additionalProperties": true }
+                                }
+                            }
+                        },
+                        "400": { "description": "Invalid request" }
+                    }
+                }
+            },
+            "/api/v1/sessions/{session_id}": {
+                "parameters": [{ "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "get": {
+                    "summary": "One session",
+                    "security": secured,
+                    "responses": {
+                        "200": {
+                            "description": "Session",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "type": "object", "additionalProperties": true }
+                                }
+                            }
+                        },
+                        "404": { "description": "Unknown resource" }
+                    }
+                },
+                "patch": {
+                    "summary": "Rename a session or change its mode",
+                    "security": secured,
+                    "requestBody": {
+                        "required": true,
+                        "content": { "application/json": { "schema": { "type": "object" } } }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Updated session",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "type": "object", "additionalProperties": true }
+                                }
+                            }
+                        },
+                        "400": { "description": "Invalid request" }
+                    }
+                },
+                "delete": {
+                    "summary": "Delete a session",
+                    "security": secured,
+                    "responses": {
+                        "204": { "description": "Deleted" },
+                        "409": { "description": "Session is busy" }
+                    }
+                }
+            },
+            "/api/v1/sessions/{session_id}/events": {
+                "parameters": [{ "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "get": {
+                    "summary": "Persisted events, newest paging first",
+                    "security": secured,
+                    "parameters": [
+                        { "name": "after_seq", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "before_seq", "in": "query", "schema": { "type": "integer" } },
+                        { "name": "limit", "in": "query", "schema": { "type": "integer" } }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Events",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        }
+                    }
+                }
+            },
+            "/api/v1/sessions/{session_id}/prompts": {
+                "parameters": [{ "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "post": {
+                    "summary": "Submit a prompt; `202` with the session and `turn_id`",
+                    "security": secured,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["text"],
+                                    "properties": {
+                                        "text": { "type": "string" },
+                                        "images": {
+                                            "type": "array",
+                                            "items": { "type": "string" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "202": {
+                            "description": "Turn started or queued",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        },
+                        "409": { "description": "Session is busy" }
+                    }
+                },
+                "delete": {
+                    "summary": "Cancel the running turn and drop queued prompts",
+                    "security": secured,
+                    "responses": { "200": { "description": "Cancellation result" } }
+                }
+            },
+            "/api/v1/sessions/{session_id}/wait": {
+                "parameters": [{ "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "post": {
+                    "summary": "Block until the session settles",
+                    "security": secured,
+                    "requestBody": {
+                        "required": false,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "turn_id": { "type": "string" },
+                                        "timeout_secs": { "type": "integer" },
+                                        "stop_on_attention": { "type": "boolean" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Settled, timed out, or waiting for a human",
+                            "content": { "application/json": { "schema": { "type": "object" } } }
+                        }
+                    }
+                }
+            },
+            "/api/v1/sessions/{session_id}/approvals": {
+                "parameters": [{ "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } }],
+                "get": {
+                    "summary": "Pending approvals for the session",
+                    "security": secured,
+                    "responses": { "200": { "description": "Approvals" } }
+                }
+            },
+            "/api/v1/sessions/{session_id}/approvals/{approval_id}": {
+                "parameters": [
+                    { "name": "session_id", "in": "path", "required": true, "schema": { "type": "string" } },
+                    { "name": "approval_id", "in": "path", "required": true, "schema": { "type": "string" } }
+                ],
+                "post": {
+                    "summary": "Approve or deny a pending request",
+                    "security": secured,
+                    "requestBody": {
+                        "required": true,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["decision"],
+                                    "properties": {
+                                        "decision": { "type": "string" },
+                                        "reason": { "type": "string" },
+                                        "scope": { "type": "string" }
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": { "200": { "description": "Approval result" } }
+                }
+            },
+            "/api/v1/stats": {
+                "get": {
+                    "summary": "Daemon statistics",
+                    "security": secured,
+                    "responses": { "200": { "description": "Stats" } }
+                }
+            },
+            "/api/v1/models": {
+                "get": {
+                    "summary": "Model catalog",
+                    "security": secured,
+                    "responses": { "200": { "description": "Models" } }
+                }
+            },
+            "/api/v1/health": {
+                "get": {
+                    "summary": "Liveness probe",
+                    "security": [],
+                    "responses": { "200": { "description": "OK" } }
+                }
+            },
+    });
+    paths.as_object().cloned().unwrap_or_default()
+}
+
+/// OpenAPI 3.1 document for every HTTP route.
 fn openapi_document() -> Value {
+    let mut doc = openapi_base_document();
+    if let Some(paths) = doc.get_mut("paths").and_then(Value::as_object_mut) {
+        for (path, item) in openapi_rest_paths() {
+            paths.insert(path, item);
+        }
+    }
+    doc
+}
+
+fn openapi_base_document() -> Value {
     let secured = json!([{ "bearer": [] }, { "eixToken": [] }]);
     let share_secured = json!([{ "shareCookie": [] }]);
     json!({
@@ -1245,6 +1871,17 @@ fn openapi_document() -> Value {
                         "params": {}
                     }
                 },
+                "RpcBatch": {
+                    "type": "array",
+                    "description": "Up to 128 requests, executed in order. Batch calls share the connection and run sequentially, so a `session.create` followed by `prompt.submit` for the new id works.",
+                    "minItems": 1,
+                    "maxItems": MAX_BATCH,
+                    "items": { "$ref": "#/components/schemas/RpcRequest" }
+                },
+                "RpcResponseList": {
+                    "type": "array",
+                    "items": { "$ref": "#/components/schemas/RpcResponse" }
+                },
                 "RpcResponse": {
                     "type": "object",
                     "required": ["id"],
@@ -1328,20 +1965,38 @@ fn openapi_document() -> Value {
             },
             "/rpc": {
                 "post": {
-                    "summary": "One JSON-RPC request",
+                    "summary": "One JSON-RPC request, or a batch of them",
                     "security": secured,
                     "requestBody": {
                         "required": true,
                         "content": {
-                            "application/json": { "schema": { "$ref": "#/components/schemas/RpcRequest" } }
+                            "application/json": {
+                                "schema": {
+                                    "oneOf": [
+                                        { "$ref": "#/components/schemas/RpcRequest" },
+                                        { "$ref": "#/components/schemas/RpcBatch" }
+                                    ]
+                                }
+                            }
                         }
                     },
                     "responses": {
                         "200": {
-                            "description": "JSON-RPC response",
-                            "content": { "application/json": { "schema": { "$ref": "#/components/schemas/RpcResponse" } } }
+                            "description": "JSON-RPC response, or one response per batch entry in request order",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "oneOf": [
+                                            { "$ref": "#/components/schemas/RpcResponse" },
+                                            { "$ref": "#/components/schemas/RpcResponseList" }
+                                        ]
+                                    }
+                                }
+                            }
                         },
-                        "400": { "description": "Malformed JSON" },
+                        "400": {
+                            "description": "Malformed JSON, an empty batch, more than 128 entries, or one invalid entry (the whole batch is rejected)"
+                        },
                         "401": { "description": "Missing or invalid token" }
                     }
                 }

@@ -74,6 +74,8 @@ pub struct Config {
     pub plugins: BTreeMap<String, crate::plugin::PluginConfig>,
     /// Prompt image limits and blob retention.
     pub images: ImagesConfig,
+    /// How long idle sessions, their snapshots and their logs are kept.
+    pub retention: RetentionConfig,
     /// Display-math image rendering. Values are TUI-side; the daemon ignores
     /// them.
     pub math: MathConfig,
@@ -135,6 +137,7 @@ impl Default for Config {
             mcp: McpConfig::default(),
             plugins: BTreeMap::new(),
             images: ImagesConfig::default(),
+            retention: RetentionConfig::default(),
             math: MathConfig::default(),
             mermaid: MermaidConfig::default(),
             lsp: LspConfig::default(),
@@ -2169,6 +2172,36 @@ impl Default for ImagesConfig {
     }
 }
 
+/// Disk growth controls. Every window counts backwards from now; a value of 0
+/// disables that cleanup so a user can opt out per category.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionConfig {
+    /// Delete sessions no client opened for this many days, along with their
+    /// events, snapshots and logs. 0 keeps every session forever.
+    pub session_days: u64,
+    /// Rotated daemon logs older than this many days are removed. The live
+    /// `eixd.log` is always kept.
+    pub daemon_log_days: u64,
+    /// `processes/<session>/<id>.log` files older than this many days are
+    /// removed. 0 keeps them all.
+    pub process_log_days: u64,
+    /// Revoked client tokens and browser shares older than this many days are
+    /// deleted. Live credentials are never touched. 0 keeps the audit trail.
+    pub credential_days: u64,
+}
+
+impl Default for RetentionConfig {
+    fn default() -> Self {
+        Self {
+            session_days: 90,
+            daemon_log_days: 7,
+            process_log_days: 14,
+            credential_days: 90,
+        }
+    }
+}
+
 /// Display-math rendering settings for the TUI.
 ///
 /// `preamble` is only honored from the trusted (global) config: a project
@@ -3596,6 +3629,24 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "images.thumbnail_width_ratio must be greater than 0 and at most 1".into(),
             ));
+        }
+        // Retention windows are day counts; 0 means "never clean this up", so
+        // the only invalid value is one large enough to overflow the cutoff
+        // arithmetic in the daemon's sweep.
+        for (name, days) in [
+            ("retention.session_days", self.retention.session_days),
+            ("retention.daemon_log_days", self.retention.daemon_log_days),
+            (
+                "retention.process_log_days",
+                self.retention.process_log_days,
+            ),
+            ("retention.credential_days", self.retention.credential_days),
+        ] {
+            if days > 36_500 {
+                return Err(ConfigError::Invalid(format!(
+                    "{name} must be at most 36500 (100 years)"
+                )));
+            }
         }
         if !(50..=1200).contains(&self.math.dpi) {
             return Err(ConfigError::Invalid(

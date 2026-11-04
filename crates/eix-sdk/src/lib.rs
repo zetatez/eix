@@ -20,8 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eix_core::{
     ApprovalRespondParams, ApprovalResult, CancelResult, CreateSessionParams, Notification,
-    Request, Response, SessionList, SessionRef, SessionResult, StatsResult, SubmitParams,
-    SubmitResult,
+    Request, Response, SessionList, SessionRef, SessionResult, SessionWaitParams,
+    SessionWaitResult, StatsResult, SubmitParams, SubmitResult,
 };
 use futures_util::{stream, Stream, StreamExt};
 use serde::de::DeserializeOwned;
@@ -114,6 +114,17 @@ impl Client {
 
     pub async fn submit(&self, params: &SubmitParams) -> Result<SubmitResult> {
         self.request_typed("prompt.submit", params).await
+    }
+
+    /// Block until the session settles, a deadline passes, or it needs a human
+    /// (when `stop_on_attention` is set). Pass the `turn_id` from
+    /// [`submit`](Self::submit) to also receive that turn's outcome.
+    ///
+    /// This holds the HTTP connection open for as long as the turn runs, so
+    /// give the `reqwest` client a timeout window accordingly or leave
+    /// `timeout_secs` unset and rely on the daemon-side deadline.
+    pub async fn wait(&self, params: &SessionWaitParams) -> Result<SessionWaitResult> {
+        self.request_typed("session.wait", params).await
     }
 
     pub async fn cancel(&self, session_id: &str) -> Result<CancelResult> {

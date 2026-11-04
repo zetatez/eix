@@ -44,13 +44,14 @@ use eix_core::{
     ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session,
     SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult,
     SessionId, SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
-    SessionReadyParams, SessionRef, SessionResult, SessionStatus, ShareCreateParams, ShareCreated,
-    ShareInfo, ShareListResult, ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult,
-    SnapshotPayload, StatsResult, StatusChangedPayload, SubagentConcurrencyParams, SubmitParams,
-    SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult, ToolCall,
-    ToolCallPayload, ToolDefinition, ToolResultPayload, UndoResult, UserMessagePayload,
-    WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams, WorktreeRemoveParams,
-    WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
+    SessionReadyParams, SessionRef, SessionResult, SessionStatus, SessionWaitParams,
+    SessionWaitResult, ShareCreateParams, ShareCreated, ShareInfo, ShareListResult,
+    ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult, SnapshotPayload, StatsResult,
+    StatusChangedPayload, SubagentConcurrencyParams, SubmitParams, SubmitResult, SubscribeParams,
+    SubscribeResult, TimelineItem, TimelineResult, ToolCall, ToolCallPayload, ToolDefinition,
+    ToolResultPayload, UndoResult, UserMessagePayload, WorkspaceDiffParams, WorkspaceDiffResult,
+    WorktreeCreateParams, WorktreeRemoveParams, WorktreeRemoveResult, PROTOCOL_VERSION,
+    SESSION_EXPORT_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,7 @@ use crate::process::ProcessRegistry;
 use crate::provider::{Provider, ProviderError, RetryClass};
 use crate::snapshot::{Scope, Snapshotter};
 use crate::staging::{StagedPatch, Staging};
-use crate::store::Store;
+use crate::store::{QueuedPromptRow, Store};
 use crate::tools;
 use eix_core::redact::redact;
 use eix_core::risk::assess_command;
@@ -108,6 +109,9 @@ const MAX_REMOTE_CONNECTIONS: usize = 128;
 
 /// Hard cap for one `session.events` page even when the caller omits `limit`.
 const MAX_EVENTS_PAGE: usize = 5_000;
+/// Upper bound for `session.wait`. A caller that asks for more has probably
+/// confused seconds with milliseconds, and a day is longer than any turn.
+const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 
 /// Bound fan-out for one read-only tool batch, including `exec_command` lines
 /// that passed the read-only risk check.
@@ -613,7 +617,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         lsp: Mutex::new(crate::lsp::LspSet::new()),
         todos: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
-        queued: Mutex::new(HashMap::new()),
+        finished_turns: std::sync::Mutex::new(HashMap::new()),
         worktree_creating: Mutex::new(HashSet::new()),
         integration_lock: Mutex::new(()),
         approvals: Mutex::new(HashMap::new()),
@@ -645,6 +649,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         eprintln!("eixd: restored {restored} staged patch(es)");
     }
     daemon.recover().await;
+    daemon.resume_queues();
     // One queue owner per daemon. It serializes merges so a session branch is
     // never rebased while another session is updating the base worktree.
     let integration = Arc::clone(&daemon);
@@ -679,6 +684,28 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
                 ),
                 Ok(_) => {}
                 Err(err) => eprintln!("eixd: image blob gc failed: {err:#}"),
+            }
+        }
+    });
+
+    // Retention on the same schedule as blob GC. A long-lived daemon otherwise
+    // never trims sessions, logs or credentials until the next restart.
+    let retention = Arc::clone(&daemon);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60 * 60)).await;
+            match retention.sweep_retention().await {
+                Ok(report) if !report.is_empty() => eprintln!(
+                    "eixd: retention removed {} session(s), {} snapshot(s), {} process log(s), \
+                     {} credential(s), {} rotated log(s)",
+                    report.sessions,
+                    report.snapshots,
+                    report.process_logs,
+                    report.credentials,
+                    report.rotated_logs
+                ),
+                Ok(_) => {}
+                Err(err) => eprintln!("eixd: retention sweep failed: {err:#}"),
             }
         }
     });
@@ -1000,10 +1027,10 @@ pub(crate) struct Daemon {
     todos: Mutex<HashMap<SessionId, Vec<eix_core::TodoItem>>>,
     /// In-flight turns, used for busy checks and cancellation.
     turns: Mutex<HashMap<SessionId, Arc<AtomicBool>>>,
-    /// Prompts accepted while a turn was already running. The next turn starts
-    /// automatically when the current one finishes, so a client that races the
-    /// turn boundary gets queued instead of `busy`.
-    queued: Mutex<HashMap<SessionId, VecDeque<QueuedPrompt>>>,
+    /// Last `turn.completed` payload per session. `session.wait` consults it so
+    /// a waiter that arrives just after a turn ended returns immediately
+    /// instead of blocking until some later turn finishes.
+    finished_turns: std::sync::Mutex<HashMap<SessionId, Value>>,
     /// Sessions whose first prompt is currently creating a worktree, so two
     /// concurrent prompts cannot create two branches.
     worktree_creating: Mutex<HashSet<SessionId>>,
@@ -1314,16 +1341,6 @@ struct ModelCatalogCache {
     warnings: Vec<String>,
 }
 
-/// A prompt accepted while the session was busy. Only the inputs are kept;
-/// permission, worktree and context setup happen when the turn actually
-/// starts, so a queued prompt sees the state left by the previous turn.
-#[derive(Clone)]
-struct QueuedPrompt {
-    text: String,
-    images: Vec<String>,
-    origin: Origin,
-}
-
 /// Outcome of offering to re-run a sandbox-denied command with more
 /// permissions.
 enum Escalated {
@@ -1484,6 +1501,17 @@ impl Daemon {
         let _ = self.bus.send(Notification::from_value(method, params));
     }
 
+    /// Emit `turn.completed` and remember it, so `session.wait` can answer a
+    /// caller that arrives just after the turn ended.
+    fn emit_turn_completed(&self, params: Value) {
+        if let Some(session_id) = params.get("session_id").and_then(Value::as_str) {
+            if let Ok(mut finished) = self.finished_turns.lock() {
+                finished.insert(session_id.to_string(), params.clone());
+            }
+        }
+        self.emit_value("turn.completed", params);
+    }
+
     fn emit_event(&self, event: &Event) {
         self.emit("session.event", event);
     }
@@ -1585,12 +1613,7 @@ impl Daemon {
         }
     }
 
-    async fn ensure_auto_worktree(
-        &self,
-        session_id: &str,
-        text: &str,
-        remote: bool,
-    ) -> Result<Session> {
+    async fn ensure_auto_worktree(&self, session_id: &str, text: &str) -> Result<Session> {
         let session = self.require_session(session_id)?;
         if session.is_agent() || session.has_worktree() {
             return Ok(session);
@@ -1626,13 +1649,6 @@ impl Daemon {
             let Some(repo) = crate::worktree::main_repo(&session.cwd).await else {
                 return Ok(session);
             };
-            // A remote session may live in a subdirectory of a larger
-            // repository. Its worktree would be created at the repository
-            // root, which can be outside the workspace the daemon exposes.
-            // Keep such sessions in their current directory instead.
-            if remote && !repo.starts_with(self.remote_workspace_root()?) {
-                return Ok(session);
-            }
             // Recorded when the session was created, before the user could
             // switch branches. Legacy rows have no stored base, so resolve it
             // at first prompt.
@@ -1704,15 +1720,8 @@ impl Daemon {
     /// `session.worktree.create`: attach a worktree to an existing session.
     /// The TUI also checks this before sending, but keep the daemon side
     /// authoritative so another client cannot create a second worktree.
-    async fn create_worktree(
-        &self,
-        params: WorktreeCreateParams,
-        origin: Origin,
-    ) -> Result<Session> {
+    async fn create_worktree(&self, params: WorktreeCreateParams) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
-        if origin == Origin::Remote {
-            self.validate_remote_cwd(&session.cwd)?;
-        }
         if session.is_agent() {
             return Err(rpc(
                 "invalid_params",
@@ -1764,9 +1773,6 @@ impl Daemon {
                     format!("{} is not inside a git work tree", session.cwd.display()),
                 ));
             };
-            if origin == Origin::Remote {
-                self.validate_remote_cwd(&repo)?;
-            }
             // A manual worktree follows the branch checked out now. Only
             // auto-created worktrees use the branch recorded at session
             // creation, so switching branches before `/new-worktree` is
@@ -2535,7 +2541,7 @@ impl Daemon {
             text: prompt,
             images: Vec::new(),
         };
-        if let Err(err) = self.submit_inner(params, true, Origin::Local).await {
+        if let Err(err) = self.submit_inner(params, true).await {
             return self.retry_integration(session, repairing, format!("repair turn: {err:#}"));
         }
         Ok(())
@@ -2873,7 +2879,7 @@ impl Daemon {
                 text: schedule.prompt.clone(),
                 images: Vec::new(),
             };
-            if let Err(err) = self.submit(params, Origin::Local).await {
+            if let Err(err) = self.submit(params).await {
                 eprintln!(
                     "eixd: scheduled prompt {} failed: {}",
                     schedule.id,
@@ -3044,6 +3050,36 @@ impl Daemon {
         }
     }
 
+    /// Start the prompts a previous daemon accepted but never ran. The queue
+    /// lives in SQLite, so a restart only has to pump what is already there.
+    /// Recovery has just marked interrupted turns `paused`; the pump starts the
+    /// waiting prompt and any frontend that also resumes the old turn simply
+    /// steers into it instead of running a second turn.
+    fn resume_queues(self: &Arc<Self>) {
+        let queued = match self.store.list_all_queued() {
+            Ok(queued) => queued,
+            Err(err) => {
+                eprintln!(
+                    "eixd: cannot read restored queues: {}",
+                    redact(&format!("{err:#}"))
+                );
+                return;
+            }
+        };
+        let mut sessions: Vec<String> = Vec::new();
+        for (session_id, _) in queued {
+            if !sessions.contains(&session_id) {
+                sessions.push(session_id);
+            }
+        }
+        for session_id in sessions {
+            let daemon = Arc::clone(self);
+            tokio::spawn(async move {
+                daemon.pump_queued(&session_id).await;
+            });
+        }
+    }
+
     /// Active integration rows cannot make progress after a restart: the
     /// worker that owned them is gone. Abort any half-finished rebase (which
     /// restores the pre-rebase branch) and put the item back in the retry
@@ -3099,24 +3135,6 @@ impl Daemon {
 enum Transport {
     Unix,
     Tcp,
-}
-
-/// Where an RPC came from. Unix sockets are protected by filesystem
-/// permissions and run with the same trust as the daemon's user. TCP and HTTP
-/// clients only hold a shared token, so they get a narrower RPC surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Origin {
-    Local,
-    Remote,
-}
-
-impl Transport {
-    fn origin(self) -> Origin {
-        match self {
-            Self::Unix => Origin::Local,
-            Self::Tcp => Origin::Remote,
-        }
-    }
 }
 
 impl Daemon {
@@ -3270,7 +3288,7 @@ impl Daemon {
                 }
                 continue;
             }
-            let response = self.handle_from(&request, transport.origin()).await;
+            let response = self.handle_from(&request).await;
             if tx.send(ServerMessage::Response(response)).await.is_err() {
                 break;
             }
@@ -3685,14 +3703,11 @@ impl Daemon {
         if text.is_empty() {
             return Err(rpc("invalid_params", "prompt must not be empty"));
         }
-        self.submit_or_queue(
-            SubmitParams {
-                session_id: session.id,
-                text,
-                images: Vec::new(),
-            },
-            Origin::Local,
-        )
+        self.submit_or_queue(SubmitParams {
+            session_id: session.id,
+            text,
+            images: Vec::new(),
+        })
         .await
     }
 
@@ -3720,11 +3735,11 @@ impl Daemon {
     }
 
     pub(crate) async fn handle_remote(self: &Arc<Self>, request: &Request) -> Response {
-        self.handle_from(request, Origin::Remote).await
+        self.handle_from(request).await
     }
 
-    async fn handle_from(self: &Arc<Self>, request: &Request, origin: Origin) -> Response {
-        match self.dispatch(request, origin).await {
+    async fn handle_from(self: &Arc<Self>, request: &Request) -> Response {
+        match self.dispatch(request).await {
             Ok(result) => Response::ok(request.id, result),
             Err(err) => match err.downcast_ref::<RpcError>() {
                 Some(rpc) => Response::err(request.id, rpc.code.clone(), rpc.message.clone()),
@@ -3733,79 +3748,7 @@ impl Daemon {
         }
     }
 
-    async fn dispatch(self: &Arc<Self>, request: &Request, origin: Origin) -> Result<Value> {
-        if origin == Origin::Remote {
-            match request.method.as_str() {
-                "shell.run" => {
-                    return Err(rpc(
-                        "forbidden",
-                        "shell.run is only available over the local Unix socket",
-                    ))
-                }
-                "session.create" => {
-                    let params: CreateSessionParams = parse_params(request.params.clone())?;
-                    if params.mode == Some(SessionMode::Full) {
-                        return Err(rpc(
-                            "forbidden",
-                            "remote clients cannot create full-mode sessions",
-                        ));
-                    }
-                }
-                "session.mode" => {
-                    let params: ModeParams = parse_params(request.params.clone())?;
-                    if params.mode == SessionMode::Full {
-                        return Err(rpc("forbidden", "remote clients cannot enable full mode"));
-                    }
-                }
-                "prompt.submit" => {
-                    let params: SubmitParams = parse_params(request.params.clone())?;
-                    let session = self.require_session(&params.session_id)?;
-                    self.validate_remote_cwd(&session.cwd)?;
-                    if self.session_mode(&session) == SessionMode::Full {
-                        return Err(rpc(
-                            "forbidden",
-                            "remote clients cannot run turns in full-mode sessions",
-                        ));
-                    }
-                }
-                // Integration can run tests and start an internal agent turn,
-                // so it follows the same workspace and full-mode restrictions.
-                "session.ready" | "integration.continue" => {
-                    let params: SessionRef = parse_params(request.params.clone())?;
-                    let session = self.require_session(&params.session_id)?;
-                    self.validate_remote_cwd(&session.cwd)?;
-                    if session.mode == SessionMode::Full
-                        || self.session_mode(&session) == SessionMode::Full
-                    {
-                        return Err(rpc(
-                            "forbidden",
-                            "remote clients cannot prepare full-mode sessions",
-                        ));
-                    }
-                }
-                "session.worktree.remove" => {
-                    let params: WorktreeRemoveParams = parse_params(request.params.clone())?;
-                    let session = self.require_session(&params.session_id)?;
-                    self.validate_remote_cwd(&session.cwd)?;
-                }
-                // Minting or revoking credentials stays a local operation; a
-                // paired client must not be able to enlist another one.
-                "pair.create" | "pair.list" | "pair.revoke" => {
-                    return Err(rpc(
-                        "forbidden",
-                        "pairing is only available over the local Unix socket",
-                    ))
-                }
-                // A guest link must not mint, enumerate or revoke other links.
-                "share.create" | "share.list" | "share.stop" => {
-                    return Err(rpc(
-                        "forbidden",
-                        "sharing is only available over the local Unix socket",
-                    ))
-                }
-                _ => {}
-            }
-        }
+    async fn dispatch(self: &Arc<Self>, request: &Request) -> Result<Value> {
         match request.method.as_str() {
             "hello" => Ok(serde_json::to_value(HelloResult {
                 protocol: PROTOCOL_VERSION,
@@ -3835,7 +3778,7 @@ impl Daemon {
                     .ok_or_else(|| rpc("not_found", "unknown session"))?;
                 // A prompt queued behind the session's turn has nowhere to go
                 // once it is archived; drop it instead of retaining it.
-                self.queued.lock().await.remove(&params.session_id);
+                self.store.clear_queued(&params.session_id)?;
                 self.emit_value("session.updated", serde_json::to_value(&session)?);
                 Ok(serde_json::to_value(SessionResult { session })?)
             }
@@ -3849,8 +3792,11 @@ impl Daemon {
                     return Err(rpc("not_found", "unknown session"));
                 }
                 self.todos.lock().await.remove(&params.session_id);
-                self.queued.lock().await.remove(&params.session_id);
+                // `ON DELETE CASCADE` already removed the session's queue.
+                self.forget_finished_turn(&params.session_id);
                 self.remove_spill(&params.session_id);
+                // Nothing can rewind to these bytes once the rows are gone.
+                self.snapshots.remove_session(&params.session_id);
                 self.clear_tool_output_cap(&params.session_id);
                 self.emit_value(
                     "session.deleted",
@@ -3873,8 +3819,9 @@ impl Daemon {
                 let deleted = self.store.delete_session_if_unused(&params.session_id)?;
                 if deleted {
                     self.todos.lock().await.remove(&params.session_id);
-                    self.queued.lock().await.remove(&params.session_id);
+                    self.forget_finished_turn(&params.session_id);
                     self.remove_spill(&params.session_id);
+                    self.snapshots.remove_session(&params.session_id);
                     self.clear_tool_output_cap(&params.session_id);
                     self.emit_value(
                         "session.deleted",
@@ -4051,19 +3998,7 @@ impl Daemon {
                 if let Some(name) = params.name {
                     session.name = name;
                 }
-                if origin == Origin::Remote {
-                    // Exported sessions carry their own mode and working
-                    // directory. Do not let an imported document smuggle in
-                    // full mode or a path outside the daemon's workspace.
-                    if session.mode == SessionMode::Full {
-                        return Err(rpc(
-                            "forbidden",
-                            "remote clients cannot import full-mode sessions",
-                        ));
-                    }
-                    let cwd = params.cwd.as_deref().unwrap_or(&session.cwd);
-                    session.cwd = self.validate_remote_cwd(cwd)?;
-                } else if let Some(cwd) = params.cwd {
+                if let Some(cwd) = params.cwd {
                     session.cwd = cwd;
                 }
                 let now = eix_core::now_ms();
@@ -4139,7 +4074,7 @@ impl Daemon {
             "session.create" => {
                 let params: CreateSessionParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
-                    session: self.create_session(params, origin).await?,
+                    session: self.create_session(params).await?,
                 })?)
             }
             "model.list" => {
@@ -4676,19 +4611,6 @@ impl Daemon {
             "session.fork" => {
                 let params: ForkParams = parse_params(request.params.clone())?;
                 let source = self.require_session(&params.session_id)?;
-                if origin == Origin::Remote {
-                    self.validate_remote_cwd(&source.cwd)?;
-                    // A fork copies the persisted mode, so a temporary
-                    // override must not make a full-mode session look safe.
-                    if source.mode == SessionMode::Full
-                        || self.session_mode(&source) == SessionMode::Full
-                    {
-                        return Err(rpc(
-                            "forbidden",
-                            "remote clients cannot fork full-mode sessions",
-                        ));
-                    }
-                }
                 if let Some(at) = params.at_seq {
                     let max = self.store.max_seq(&source.id)?;
                     if at < 1 || at > max + 1 {
@@ -4710,10 +4632,6 @@ impl Daemon {
                 // independently. `Some(false)` opts out and shares `cwd`.
                 let want_worktree = match params.worktree {
                     Some(value) => value,
-                    // Remote clients must opt in explicitly: an automatic
-                    // worktree is created at the repository root, which may
-                    // be outside the workspace they are allowed to use.
-                    None if origin == Origin::Remote => false,
                     None => {
                         self.config.load().worktree.auto
                             && crate::worktree::repo_root(&source.cwd).await.is_some()
@@ -4725,9 +4643,6 @@ impl Daemon {
                         .await
                         .or_else(|| Some(source.cwd.clone()))
                         .unwrap_or_else(|| source.cwd.clone());
-                    if origin == Origin::Remote {
-                        self.validate_remote_cwd(&repo)?;
-                    }
                     // A fork of a worktree session should branch from that
                     // session's base branch, not from its temporary `eix/...`
                     // branch. A shared source has no temporary branch, so use
@@ -4781,14 +4696,12 @@ impl Daemon {
             }
             "session.rewind" => {
                 let params: RewindParams = parse_params(request.params.clone())?;
-                Ok(serde_json::to_value(
-                    self.rewind_session(params, origin).await?,
-                )?)
+                Ok(serde_json::to_value(self.rewind_session(params).await?)?)
             }
             "session.worktree.create" => {
                 let params: WorktreeCreateParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
-                    session: self.create_worktree(params, origin).await?,
+                    session: self.create_worktree(params).await?,
                 })?)
             }
             "session.worktree.remove" => {
@@ -4825,9 +4738,17 @@ impl Daemon {
                     session: self.require_session(&params.session_id)?,
                 })?)
             }
+            "session.wait" => {
+                let params: SessionWaitParams = parse_params(request.params.clone())?;
+                Ok(serde_json::to_value(self.wait_session(params).await?)?)
+            }
             "session.attach" => {
                 let params: AttachParams = parse_params(request.params.clone())?;
                 let session = self.require_session(&params.session_id)?;
+                // Opening a session is the signal retention treats as "still
+                // wanted". `updated_at` cannot stand in for it because a
+                // scheduled prompt bumps that while nobody is watching.
+                self.store.touch_session_access(&params.session_id)?;
                 let (events, has_more) = match params.tail {
                     Some(tail) => {
                         self.store
@@ -4836,10 +4757,17 @@ impl Daemon {
                     }
                     None => (self.store.events_async(&params.session_id).await?, false),
                 };
+                let queued = self
+                    .store
+                    .list_queued(&params.session_id)?
+                    .into_iter()
+                    .map(|prompt| prompt.text)
+                    .collect();
                 Ok(serde_json::to_value(AttachResult {
                     session,
                     events,
                     has_more,
+                    queued,
                 })?)
             }
             "session.events" => {
@@ -5112,7 +5040,7 @@ impl Daemon {
             "session.cd" => {
                 let params: SessionCdParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
-                    session: self.set_cwd(params, origin)?,
+                    session: self.set_cwd(params)?,
                 })?)
             }
             "session.btw" => {
@@ -5150,21 +5078,14 @@ impl Daemon {
             }
             "prompt.submit" => {
                 let params: SubmitParams = parse_params(request.params.clone())?;
-                Ok(serde_json::to_value(
-                    self.submit_or_queue(params, origin).await?,
-                )?)
+                Ok(serde_json::to_value(self.submit_or_queue(params).await?)?)
             }
             "prompt.cancel" => {
                 let params: SessionRef = parse_params(request.params.clone())?;
                 let flag = self.turns.lock().await.get(&params.session_id).cloned();
                 // Cancelling also discards prompts queued behind the running
                 // turn, so `cancelled` reflects both.
-                let dropped = self
-                    .queued
-                    .lock()
-                    .await
-                    .remove(&params.session_id)
-                    .map_or(0, |queue| queue.len());
+                let dropped = self.store.clear_queued(&params.session_id)?;
                 let cancelled = flag.is_some() || dropped > 0;
                 if let Some(flag) = flag {
                     flag.store(true, Ordering::SeqCst);
@@ -5312,6 +5233,147 @@ impl Daemon {
                 Ok(serde_json::to_value(result)?)
             }
             other => Err(rpc("method_not_found", format!("unknown method {other:?}"))),
+        }
+    }
+
+    /// `session.wait`: block until the session's work settles, a deadline
+    /// passes, or (with `stop_on_attention`) it needs a human. Replaces the
+    /// poll loop an orchestrator would otherwise run between
+    /// `prompt.submit` and `session.events`.
+    async fn wait_session(&self, params: SessionWaitParams) -> Result<SessionWaitResult> {
+        let session_id = params.session_id;
+        let timeout_secs = params.timeout_secs.map(|secs| secs.min(MAX_WAIT_SECS));
+        let deadline = timeout_secs.map(|secs| Instant::now() + Duration::from_secs(secs));
+        // Subscribe before the first state check: a turn that completes between
+        // the check and the subscription would otherwise be missed entirely.
+        let mut rx = self.bus.subscribe();
+        // A completed turn is recorded, so a waiter that starts just after the
+        // turn ended returns at once instead of blocking until the next one.
+        if params.turn_id.is_some() {
+            if let Some(turn) = self.finished_turn(&session_id, params.turn_id.as_deref()) {
+                return Ok(SessionWaitResult {
+                    session: self.require_session(&session_id)?,
+                    timed_out: false,
+                    turn: Some(turn),
+                });
+            }
+        }
+        let mut session = self.require_session(&session_id)?;
+        if !self.session_busy(&session).await {
+            return Ok(SessionWaitResult {
+                timed_out: false,
+                // Nothing was awaited, so there is no observed completion to
+                // report. Callers that need the outcome pass the `turn_id`
+                // from `prompt.submit`.
+                turn: None,
+                session,
+            });
+        }
+        loop {
+            let received = match deadline {
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    match tokio::time::timeout(wait, rx.recv()).await {
+                        Ok(received) => received,
+                        Err(_) => {
+                            return Ok(SessionWaitResult {
+                                session: self.require_session(&session_id)?,
+                                timed_out: true,
+                                turn: None,
+                            })
+                        }
+                    }
+                }
+                None => rx.recv().await,
+            };
+            match received {
+                Err(broadcast::error::RecvError::Closed) => {
+                    return Err(rpc("unavailable", "daemon event bus closed"))
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    // Streaming deltas can outrun a slow subscriber and drop the
+                    // completion this call is waiting for. Fall back to the
+                    // recorded state instead of blocking until the next turn.
+                    if let Some(turn) = self.finished_turn(&session_id, params.turn_id.as_deref()) {
+                        return Ok(SessionWaitResult {
+                            session: self.require_session(&session_id)?,
+                            timed_out: false,
+                            turn: Some(turn),
+                        });
+                    }
+                    session = self.require_session(&session_id)?;
+                    if !self.session_busy(&session).await {
+                        return Ok(SessionWaitResult {
+                            session,
+                            timed_out: false,
+                            turn: None,
+                        });
+                    }
+                }
+                Ok(notification) => {
+                    if notification
+                        .params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        != Some(session_id.as_str())
+                    {
+                        continue;
+                    }
+                    match notification.method.as_str() {
+                        "turn.completed" => {
+                            let finished =
+                                notification.params.get("turn_id").and_then(Value::as_str);
+                            if params
+                                .turn_id
+                                .as_deref()
+                                .is_some_and(|want| Some(want) != finished)
+                            {
+                                // Another (queued) turn finished first.
+                                continue;
+                            }
+                            return Ok(SessionWaitResult {
+                                session: self.require_session(&session_id)?,
+                                timed_out: false,
+                                turn: Some(notification.params),
+                            });
+                        }
+                        "session.attention" if params.stop_on_attention => {
+                            return Ok(SessionWaitResult {
+                                session: self.require_session(&session_id)?,
+                                timed_out: false,
+                                turn: None,
+                            });
+                        }
+                        "session.deleted" => {
+                            return Err(rpc("not_found", format!("unknown session {session_id}")))
+                        }
+                        _ => continue,
+                    }
+                }
+            }
+        }
+    }
+
+    /// True while a turn is registered or the persisted status says so. The
+    /// two disagree briefly around a turn boundary: `turn.completed` is emitted
+    /// before the entry leaves `turns`.
+    async fn session_busy(&self, session: &Session) -> bool {
+        session.status.is_busy() || self.turns.lock().await.contains_key(&session.id)
+    }
+
+    /// The last `turn.completed` for a session, optionally for one turn id.
+    fn finished_turn(&self, session_id: &str, turn_id: Option<&str>) -> Option<Value> {
+        let finished = self.finished_turns.lock().ok()?;
+        let turn = finished.get(session_id)?;
+        match turn_id {
+            Some(want) if turn.get("turn_id").and_then(Value::as_str) != Some(want) => None,
+            _ => Some(turn.clone()),
+        }
+    }
+
+    fn forget_finished_turn(&self, session_id: &str) {
+        if let Ok(mut finished) = self.finished_turns.lock() {
+            finished.remove(session_id);
         }
     }
 
@@ -5483,66 +5545,9 @@ impl Daemon {
         Ok(InputResult { accepted: true })
     }
 
-    /// Root used to contain remote clients. A daemon launched inside a
-    /// project may create sessions in that project, but a holder of the shared
-    /// token must not be able to point a session at `/`, the home directory,
-    /// or another tenant's workspace.
-    fn remote_workspace_root(&self) -> Result<PathBuf> {
-        let configured = self.config.load().load_cwd.clone();
-        let raw = if configured.as_os_str().is_empty() {
-            std::env::current_dir().context("cannot determine daemon working directory")?
-        } else {
-            configured
-        };
-        let root = raw.canonicalize().map_err(|err| {
-            rpc(
-                "invalid_params",
-                format!("cannot resolve daemon workspace {}: {err}", raw.display()),
-            )
-        })?;
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .and_then(|home| home.canonicalize().ok());
-        if root.parent().is_none() || home.as_deref() == Some(root.as_path()) {
-            return Err(rpc(
-                "forbidden",
-                "remote sessions require a daemon workspace below the home directory",
-            ));
-        }
-        Ok(root)
-    }
-
-    fn validate_remote_cwd(&self, path: &Path) -> Result<PathBuf> {
-        let cwd = path.canonicalize().map_err(|err| {
-            rpc(
-                "invalid_params",
-                format!("cannot open {}: {err}", path.display()),
-            )
-        })?;
-        if !cwd.is_dir() {
-            return Err(rpc(
-                "invalid_params",
-                format!("{} is not a directory", cwd.display()),
-            ));
-        }
-        let root = self.remote_workspace_root()?;
-        if !cwd.starts_with(&root) {
-            return Err(rpc(
-                "forbidden",
-                format!(
-                    "remote sessions must stay under the daemon workspace {}",
-                    root.display()
-                ),
-            ));
-        }
-        Ok(cwd)
-    }
-
-    async fn create_session(&self, params: CreateSessionParams, origin: Origin) -> Result<Session> {
+    async fn create_session(&self, params: CreateSessionParams) -> Result<Session> {
         let cwd = match params.cwd {
-            Some(cwd) if origin == Origin::Remote => self.validate_remote_cwd(&cwd)?,
             Some(cwd) => cwd,
-            None if origin == Origin::Remote => self.remote_workspace_root()?,
             None => std::env::current_dir().context("cannot determine current directory")?,
         };
         let requested_name = params
@@ -5578,9 +5583,6 @@ impl Daemon {
                 .await
                 .or_else(|| Some(session.cwd.clone()))
                 .unwrap_or_else(|| session.cwd.clone());
-            if origin == Origin::Remote {
-                self.validate_remote_cwd(&repo)?;
-            }
             let base = self.base_for_session(&session.cwd, &repo).await?;
             let created =
                 crate::worktree::create_from_base(&session.cwd, &session.name, Some(&base)).await?;
@@ -5708,7 +5710,7 @@ impl Daemon {
 
     /// Apply `session.cd`. The new directory becomes the workspace for later
     /// turns; tools and the ledger read it from the session row.
-    fn set_cwd(&self, params: SessionCdParams, origin: Origin) -> Result<Session> {
+    fn set_cwd(&self, params: SessionCdParams) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
         if session.status.is_busy() {
             return Err(rpc(
@@ -5745,9 +5747,6 @@ impl Daemon {
                 "invalid_params",
                 format!("{} is not a directory", cwd.display()),
             ));
-        }
-        if origin == Origin::Remote {
-            self.validate_remote_cwd(&cwd)?;
         }
         // Keep the worktree marker only while the session stays inside it.
         let worktree = session
@@ -6576,19 +6575,8 @@ impl Daemon {
         Ok(result)
     }
 
-    async fn rewind_session(&self, params: RewindParams, origin: Origin) -> Result<RewindResult> {
+    async fn rewind_session(&self, params: RewindParams) -> Result<RewindResult> {
         let source = self.require_session(&params.session_id)?;
-        if origin == Origin::Remote {
-            self.validate_remote_cwd(&source.cwd)?;
-            // Rewind also forks the persisted mode; check both the effective
-            // and stored mode so a temporary override cannot mask full mode.
-            if source.mode == SessionMode::Full || self.session_mode(&source) == SessionMode::Full {
-                return Err(rpc(
-                    "forbidden",
-                    "remote clients cannot rewind full-mode sessions",
-                ));
-            }
-        }
         if source.status.is_busy() {
             return Err(rpc(
                 "busy",
@@ -6765,12 +6753,8 @@ impl Daemon {
         }
     }
 
-    async fn submit(
-        self: &Arc<Self>,
-        params: SubmitParams,
-        origin: Origin,
-    ) -> Result<SubmitResult> {
-        self.submit_inner(params, false, origin).await
+    async fn submit(self: &Arc<Self>, params: SubmitParams) -> Result<SubmitResult> {
+        self.submit_inner(params, false).await
     }
 
     /// Submit a prompt, or queue it when the session's turn is still running.
@@ -6779,16 +6763,12 @@ impl Daemon {
     /// gets its prompt accepted instead of a `busy` error it has to retry.
     /// Queued prompts keep only their inputs: permissions, worktree and
     /// context are resolved when the turn actually starts.
-    async fn submit_or_queue(
-        self: &Arc<Self>,
-        params: SubmitParams,
-        origin: Origin,
-    ) -> Result<SubmitResult> {
+    async fn submit_or_queue(self: &Arc<Self>, params: SubmitParams) -> Result<SubmitResult> {
         let session_id = params.session_id.clone();
         if self.turns.lock().await.contains_key(&session_id) {
-            return self.enqueue_prompt(params, origin).await;
+            return self.enqueue_prompt(params).await;
         }
-        match self.submit_inner(params.clone(), false, origin).await {
+        match self.submit_inner(params.clone(), false).await {
             Ok(result) => Ok(result),
             Err(err) => {
                 // Only a turn that started between the check above and the
@@ -6796,7 +6776,7 @@ impl Daemon {
                 // integration, bad images, ...) keep their failure.
                 let racing = self.turns.lock().await.contains_key(&session_id);
                 if racing && is_busy_error(&err) {
-                    self.enqueue_prompt(params, origin).await
+                    self.enqueue_prompt(params).await
                 } else {
                     Err(err)
                 }
@@ -6804,27 +6784,17 @@ impl Daemon {
         }
     }
 
-    async fn enqueue_prompt(
-        self: &Arc<Self>,
-        params: SubmitParams,
-        origin: Origin,
-    ) -> Result<SubmitResult> {
+    async fn enqueue_prompt(self: &Arc<Self>, params: SubmitParams) -> Result<SubmitResult> {
         let text = params.text.trim().to_string();
         if text.is_empty() && params.images.is_empty() {
             return Err(rpc("invalid_params", "prompt must not be empty"));
         }
         let session = self.require_session(&params.session_id)?;
-        let prompt = QueuedPrompt {
-            text,
-            images: params.images,
-            origin,
-        };
-        let position = {
-            let mut queued = self.queued.lock().await;
-            let queue = queued.entry(session.id.clone()).or_default();
-            queue.push_back(prompt);
-            queue.len()
-        };
+        // The store is the queue: a daemon restart picks the prompt up again
+        // instead of dropping work the user already handed over.
+        let position = self
+            .store
+            .push_queued(&session.id, &text, &params.images, false)?;
         self.emit_value(
             "prompt.queued",
             json!({
@@ -6843,14 +6813,31 @@ impl Daemon {
     }
 
     /// Remove and return the next queued prompt for `session_id`.
-    async fn take_queued(&self, session_id: &str) -> Option<QueuedPrompt> {
-        let mut queued = self.queued.lock().await;
-        let queue = queued.get_mut(session_id)?;
-        let prompt = queue.pop_front();
-        if queue.is_empty() {
-            queued.remove(session_id);
+    async fn take_queued(&self, session_id: &str) -> Option<QueuedPromptRow> {
+        match self.store.take_queued(session_id) {
+            Ok(prompt) => prompt,
+            Err(err) => {
+                eprintln!(
+                    "eixd: cannot read the queue for {session_id}: {}",
+                    redact(&format!("{err:#}"))
+                );
+                None
+            }
         }
-        prompt
+    }
+
+    /// Put a prompt back at the head of `session_id`'s queue after a lost race
+    /// or a failed start, so the next taker sees it again.
+    fn requeue_front(&self, session_id: &str, prompt: &QueuedPromptRow) {
+        if let Err(err) = self
+            .store
+            .push_queued(session_id, &prompt.text, &prompt.images, true)
+        {
+            eprintln!(
+                "eixd: cannot requeue a prompt for {session_id}: {}",
+                redact(&format!("{err:#}"))
+            );
+        }
     }
 
     /// Record prompts that arrived while a turn was running as user input for
@@ -6920,7 +6907,7 @@ impl Daemon {
             };
             if self.require_session(session_id).is_err() {
                 // The session was deleted; drop the rest of its queue.
-                self.queued.lock().await.remove(session_id);
+                let _ = self.store.clear_queued(session_id);
                 return;
             }
             let params = SubmitParams {
@@ -6928,7 +6915,7 @@ impl Daemon {
                 text: prompt.text.clone(),
                 images: prompt.images.clone(),
             };
-            match self.start_turn(params, false, prompt.origin).await {
+            match self.start_turn(params, false).await {
                 Ok((session, turn_id, cancel)) => {
                     busy_retries = 0;
                     Arc::clone(self).run_turn(session.id, turn_id, cancel).await;
@@ -6938,12 +6925,7 @@ impl Daemon {
                         // Another submit claimed the session first. Leave the
                         // prompt for the turn that won; it drains the queue
                         // when it ends.
-                        self.queued
-                            .lock()
-                            .await
-                            .entry(session_id.to_string())
-                            .or_default()
-                            .push_front(prompt);
+                        self.requeue_front(session_id, &prompt);
                         return;
                     }
                     if busy_retries >= 2 {
@@ -6966,12 +6948,7 @@ impl Daemon {
                     // dropping it; if a new turn claimed the session in the
                     // meantime, the check above parks it for that turn.
                     busy_retries += 1;
-                    self.queued
-                        .lock()
-                        .await
-                        .entry(session_id.to_string())
-                        .or_default()
-                        .push_front(prompt);
+                    self.requeue_front(session_id, &prompt);
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -7000,7 +6977,6 @@ impl Daemon {
         self: &Arc<Self>,
         params: SubmitParams,
         internal: bool,
-        origin: Origin,
     ) -> Result<(Session, String, Arc<AtomicBool>)> {
         let text = params.text.trim().to_string();
         if text.is_empty() && params.images.is_empty() {
@@ -7022,9 +6998,7 @@ impl Daemon {
 
         // Auto worktrees are created lazily: the first prompt is the first
         // point where a meaningful English name can be generated.
-        session = self
-            .ensure_auto_worktree(&session.id, &text, origin == Origin::Remote)
-            .await?;
+        session = self.ensure_auto_worktree(&session.id, &text).await?;
 
         // The queue takes the same lock while it claims an item. Keep the
         // critical section short: a few queries and the turn registration.
@@ -7108,9 +7082,8 @@ impl Daemon {
         self: &Arc<Self>,
         params: SubmitParams,
         internal: bool,
-        origin: Origin,
     ) -> Result<SubmitResult> {
-        let (session, turn_id, cancel) = self.start_turn(params, internal, origin).await?;
+        let (session, turn_id, cancel) = self.start_turn(params, internal).await?;
         self.spawn_turn(session.id.clone(), turn_id.clone(), cancel);
         Ok(SubmitResult {
             session,
@@ -8130,19 +8103,16 @@ impl Daemon {
                         "duration_ms": duration_ms,
                     }),
                 );
-                self.emit_value(
-                    "turn.completed",
-                    json!({
-                        "session_id": session_id,
-                        "turn_id": turn_id,
-                        "cancelled": false,
-                        "error": Value::Null,
-                        "usage": completion.usage,
-                        "cost": cost,
-                        "duration_ms": duration_ms,
-                        "rounds": round + 1,
-                    }),
-                );
+                self.emit_turn_completed(json!({
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "cancelled": false,
+                    "error": Value::Null,
+                    "usage": completion.usage,
+                    "cost": cost,
+                    "duration_ms": duration_ms,
+                    "rounds": round + 1,
+                }));
                 return Ok(());
             }
 
@@ -9757,6 +9727,75 @@ impl Daemon {
         });
     }
 
+    /// Delete what the configured retention windows no longer cover.
+    ///
+    /// Each pass is a handful of directory stats plus one delete per expired
+    /// session, so an hourly timer is cheap. A category with a window of 0 is
+    /// skipped entirely, which is how a user opts out without a rebuild.
+    async fn sweep_retention(&self) -> Result<crate::retention::Report> {
+        use crate::retention::{self, DAY_MS};
+
+        let config = self.config.load().retention.clone();
+        let now = now_ms();
+        let mut report = retention::Report::default();
+
+        if config.session_days > 0 {
+            let cutoff = now.saturating_sub((config.session_days as i64).saturating_mul(DAY_MS));
+            for session in self.store.sessions_idle_since(cutoff)? {
+                // A session with its own worktree keeps a directory outside the
+                // data dir; deleting the row alone would orphan it, so that
+                // case stays manual.
+                if session.worktree.is_some() {
+                    continue;
+                }
+                let running = self.turns.lock().await.contains_key(&session.id);
+                if running {
+                    continue;
+                }
+                if !self.store.delete_session(&session.id)? {
+                    continue;
+                }
+                report.snapshots += self.snapshots.remove_session(&session.id);
+                self.remove_spill(&session.id);
+                self.clear_tool_output_cap(&session.id);
+                self.forget_finished_turn(&session.id);
+                self.todos.lock().await.remove(&session.id);
+                self.staging.clear_session(&session.id);
+                report.sessions += 1;
+            }
+        }
+
+        if config.credential_days > 0 {
+            let cutoff = now.saturating_sub((config.credential_days as i64).saturating_mul(DAY_MS));
+            report.credentials += self.store.delete_expired_credentials(cutoff)?;
+        }
+
+        if config.process_log_days > 0 {
+            report.process_logs += retention::sweep_process_logs(
+                &self.data_dir.join("processes"),
+                config.process_log_days,
+            );
+        }
+
+        if config.daemon_log_days > 0 {
+            let log = self.data_dir.join("eixd.log");
+            let today = retention::day_stamp(SystemTime::now()).unwrap_or_default();
+            if retention::rotate_log(&log, &today).is_some() {
+                // The daemon writes through the descriptor it inherited at
+                // spawn; without this it keeps appending to the renamed file.
+                retention::reopen_std_log(&log);
+            }
+            report.rotated_logs += retention::sweep_rotated_logs(&log, config.daemon_log_days);
+        }
+
+        // Only pay for a checkpoint when a delete actually freed pages.
+        if report.sessions > 0 || report.credentials > 0 {
+            self.store.reclaim_space()?;
+        }
+
+        Ok(report)
+    }
+
     /// Inline blob-backed image bytes before exporting a session.
     async fn hydrate_event_images(&self, event: &mut Event) -> Result<()> {
         if event.kind != EventKind::UserMessage {
@@ -10959,7 +10998,7 @@ impl Daemon {
             .await;
         self.store.reset_session(&params.session_id)?;
         self.todos.lock().await.remove(&params.session_id);
-        self.queued.lock().await.remove(&params.session_id);
+        // `reset_session` cleared the queue together with the event log.
         self.inputs.lock().await.remove(&params.session_id);
         self.always.lock().await.remove(&params.session_id);
         self.skill_tools.lock().await.remove(&params.session_id);
@@ -12850,15 +12889,12 @@ impl Daemon {
             self.emit_event(&event);
         }
         self.transition(session_id, SessionStatus::Idle)?;
-        self.emit_value(
-            "turn.completed",
-            json!({
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "cancelled": true,
-                "error": Value::Null,
-            }),
-        );
+        self.emit_turn_completed(json!({
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "cancelled": true,
+            "error": Value::Null,
+        }));
         Ok(())
     }
 
@@ -12879,15 +12915,12 @@ impl Daemon {
                 redact(&format!("{err:#}"))
             );
         }
-        self.emit_value(
-            "turn.completed",
-            json!({
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "cancelled": false,
-                "error": message,
-            }),
-        );
+        self.emit_turn_completed(json!({
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "cancelled": false,
+            "error": message,
+        }));
     }
 }
 

@@ -63,6 +63,70 @@ Responses follow JSON-RPC 2.0: success carries `result`, failure carries `error`
 Method names and parameter shapes are authoritative in `crates/eix-core/src/protocol.rs`, and
 `/openapi.json` lists the same set.
 
+`/rpc` also accepts a JSON array of up to 128 requests and answers with one response per entry, in
+request order. Calls run sequentially on the same connection, so a `session.create` followed by a
+`prompt.submit` for the new id works in one round trip. A malformed or empty batch is rejected with
+`400`; entries that fail at the RPC layer still return their own `error` object.
+
+### Driving sessions from an agent
+
+`prompt.submit` returns a `turn_id` and starts the turn asynchronously. Instead of polling
+`session.get`, call `session.wait` with that `turn_id`: it blocks until the turn emits
+`turn.completed` and returns the session plus the completion payload (`cancelled`, `error`, `cost`,
+`duration_ms`, `rounds`). `timeout_secs` caps the wait (clamped to one day) and sets `timed_out`
+when the deadline passes; `stop_on_attention` returns early when the session needs a human
+(approval, question, error) so a driver without an approval UI does not block forever.
+
+```bash
+curl -s http://127.0.0.1:7421/rpc -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' -d '[
+  {"id":1,"method":"session.create","params":{"name":"task-1","cwd":"/work/repo"}},
+  {"id":2,"method":"prompt.submit","params":{"session_id":"S","text":"run the tests"}},
+  {"id":3,"method":"session.wait","params":{"session_id":"S","turn_id":"T","timeout_secs":900}}
+]'
+```
+
+Read results back with `session.events` (paged with `before_seq`/`limit`) or the `/events` stream.
+
+### REST facade (`/api/v1`)
+
+For callers that prefer resources and status codes over JSON-RPC, `/api/v1` exposes the same
+methods with standard HTTP semantics. Both surfaces call the same daemon dispatch, so they cannot
+drift; `/rpc` remains the escape hatch for anything not listed here.
+
+| Method | Path | Status | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/api/v1/health` | 200 | Liveness (no auth) |
+| `GET` | `/api/v1/sessions` | 200 | Session array; `?include_archived=1` |
+| `POST` | `/api/v1/sessions` | 201 | Create; `Location` points at the new session |
+| `GET` | `/api/v1/sessions/{id}` | 200 | One session |
+| `PATCH` | `/api/v1/sessions/{id}` | 200 | `{"name"}` or `{"mode"}` |
+| `DELETE` | `/api/v1/sessions/{id}` | 204 | Delete (409 while running) |
+| `GET` | `/api/v1/sessions/{id}/events` | 200 | Persisted events; `after_seq`, `before_seq`, `limit` |
+| `POST` | `/api/v1/sessions/{id}/prompts` | 202 | `{"text","images"}`; returns `turn_id` |
+| `DELETE` | `/api/v1/sessions/{id}/prompts` | 200 | Cancel the turn and drop the queue |
+| `POST` | `/api/v1/sessions/{id}/wait` | 200 | Block until settled; same body as `session.wait` |
+| `GET` | `/api/v1/sessions/{id}/approvals` | 200 | Pending approvals |
+| `POST` | `/api/v1/sessions/{id}/approvals/{approval_id}` | 200 | `{"decision","reason","scope"}` |
+| `GET` | `/api/v1/stats` | 200 | Aggregate statistics |
+| `GET` | `/api/v1/models` | 200 | Model catalog |
+
+Failures use `{"error":{"code","message"}}` with `400` (invalid params/JSON), `401`, `403`, `404`
+(`not_found`), `409` (`busy`) or `429`, so clients can branch on the status.
+
+```bash
+B=http://127.0.0.1:7421/api/v1
+H="Authorization: Bearer $TOKEN"
+id=$(curl -s $B/sessions -H "$H" -H 'content-type: application/json' \
+  -d '{"name":"task-1","cwd":"/work/repo"}' | jq -r .id)
+turn=$(curl -s $B/sessions/$id/prompts -H "$H" -H 'content-type: application/json' \
+  -d '{"text":"run the tests"}' | jq -r .turn_id)
+curl -s $B/sessions/$id/wait -H "$H" -H 'content-type: application/json' \
+  -d "{\"turn_id\":\"$turn\",\"timeout_secs\":900}"
+```
+
+The HTTP and TCP transports are not restricted relative to the Unix socket: the bearer token is the
+only gate, so keep `[server] http` bound to a trusted interface.
+
 ## 4. Subscribing to events
 
 `GET /events` returns `text/event-stream`. Repeat the `session_id` query parameter to filter;

@@ -145,6 +145,8 @@ export interface AttachResult {
   session: Session;
   events: Event[];
   has_more: boolean;
+  /** Prompts the daemon queued behind a running turn and has not run yet. */
+  queued: string[];
 }
 
 export interface SubmitResult {
@@ -154,6 +156,23 @@ export interface SubmitResult {
 
 export interface CancelResult {
   cancelled: boolean;
+}
+
+export interface SessionWaitOptions {
+  /** Finish when this turn completes. Also returns its outcome. */
+  turnId?: string;
+  /** Daemon-side deadline in seconds. Omit to wait until the session settles. */
+  timeoutSecs?: number;
+  /** Return as soon as the session needs a human (approval, question, error). */
+  stopOnAttention?: boolean;
+}
+
+export interface SessionWaitResult {
+  session: Session;
+  /** The wait hit its deadline; the session is still busy. */
+  timed_out: boolean;
+  /** The observed `turn.completed` payload, when a turn was awaited. */
+  turn?: Record<string, unknown>;
 }
 
 export interface ApprovalInfo {
@@ -440,6 +459,18 @@ export class EixClient {
 
   async cancel(sessionId: SessionId): Promise<CancelResult> {
     return this.rpc<CancelResult>("prompt.cancel", { session_id: sessionId });
+  }
+
+  /**
+   * Block until the session settles instead of polling `session.get`. Pass the
+   * `turn_id` from `prompt()` to also receive that turn's outcome.
+   */
+  async wait(sessionId: SessionId, options: SessionWaitOptions = {}): Promise<SessionWaitResult> {
+    const params: Record<string, unknown> = { session_id: sessionId };
+    if (options.turnId !== undefined) params.turn_id = options.turnId;
+    if (options.timeoutSecs !== undefined) params.timeout_secs = options.timeoutSecs;
+    if (options.stopOnAttention !== undefined) params.stop_on_attention = options.stopOnAttention;
+    return this.rpc<SessionWaitResult>("session.wait", params);
   }
 
   async setMode(sessionId: SessionId, mode: SessionMode, temporary = false): Promise<Session> {

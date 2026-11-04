@@ -2,6 +2,9 @@
 //!
 //! It owns sessions, the SQLite event log and the provider turn loop. Frontends
 //! talk to it over a Unix socket using the protocol in `eix-core`.
+// The OpenAPI document is one large `json!` literal; the macro expands one
+// recursive layer per nesting level and overruns the default limit of 128.
+#![recursion_limit = "512"]
 
 pub mod asr;
 pub mod auth;
@@ -21,6 +24,7 @@ pub mod picker;
 pub mod plugin;
 pub mod process;
 pub mod provider;
+pub mod retention;
 pub mod revert;
 pub mod server;
 pub mod snapshot;

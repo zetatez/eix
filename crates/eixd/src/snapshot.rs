@@ -5,11 +5,12 @@
 //! restore. `apply_patch` snapshots only the files it names; `exec_command`
 //! snapshots the whole workspace, because a shell command can touch anything.
 //!
-//! Snapshots are a safety net, not a guarantee. Files over the per-file cap,
-//! symlinks, and everything under the excluded directories are counted as
-//! `skipped` instead of silently ignored, and a failed capture is recorded as a
-//! `snapshot` event with `ok = false`. The daemon never blocks a mutation on a
-//! snapshot; it makes the loss visible instead.
+//! Snapshots are a safety net, not a guarantee. There is no byte cap, so a large
+//! repository is copied whole; symlinks and everything under the excluded
+//! directories are counted as `skipped` instead of silently ignored, and a
+//! failed capture is recorded as a `snapshot` event with `ok = false`. The
+//! daemon never blocks a mutation on a snapshot; it makes the loss visible
+//! instead.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -21,10 +22,6 @@ use uuid::Uuid;
 
 /// Keep at most this many snapshots per session; older ones are pruned.
 pub const KEEP_PER_SESSION: usize = 20;
-/// Files larger than this are not copied, so they are not restorable.
-pub const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
-/// Stop copying once a tree snapshot reaches this size.
-pub const MAX_TOTAL_BYTES: u64 = 200 * 1024 * 1024;
 /// Stop after this many copied files in a tree snapshot.
 pub const MAX_FILES: usize = 20_000;
 /// Stop listing after this many files; the snapshot is marked incomplete and
@@ -275,6 +272,22 @@ impl Snapshotter {
     pub fn prune(&self, session_id: &str, keep: usize) -> usize {
         prune_dir(&self.root, session_id, keep)
     }
+
+    /// Remove every snapshot a session owns. Used when retention deletes the
+    /// session row, since nothing can rewind to those bytes afterwards.
+    pub fn remove_session(&self, session_id: &str) -> usize {
+        let dir = self.root.join(session_id);
+        let removed = std::fs::read_dir(&dir)
+            .map(|read| read.flatten().count())
+            .unwrap_or(0);
+        if let Err(err) = std::fs::remove_dir_all(&dir) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("eixd: cannot remove snapshots {}: {err}", dir.display());
+                return 0;
+            }
+        }
+        removed
+    }
 }
 
 /// Copy `src` to `dst`, preferring a copy-on-write reflink. An `exec_command`
@@ -365,7 +378,7 @@ fn capture_files_blocking(
             existed,
         });
         match metadata {
-            Some(meta) if meta.is_file() && meta.len() <= MAX_FILE_BYTES => {
+            Some(meta) if meta.is_file() => {
                 let target = files_dir.join(&rel);
                 if let Some(parent) = target.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -478,15 +491,14 @@ fn capture_tree_blocking(
             let Ok(rel) = path.strip_prefix(&cwd).map(Path::to_path_buf) else {
                 continue;
             };
-            let size = entry.metadata().map(|meta| meta.len()).unwrap_or(0);
             entries.push(Entry {
                 path: rel.clone(),
                 existed: true,
             });
-            if size > MAX_FILE_BYTES
-                || files >= MAX_FILES
-                || bytes.saturating_add(size) > MAX_TOTAL_BYTES
-            {
+            // No byte cap: a session snapshot copies the whole workspace so a
+            // rewind can restore it. Only the file-count bound below remains,
+            // to keep the metadata walk finite.
+            if files >= MAX_FILES {
                 skipped += 1;
                 continue;
             }
@@ -502,7 +514,7 @@ fn capture_tree_blocking(
             match copy_file(&path, &target) {
                 Ok(_) => {
                     files += 1;
-                    bytes += size;
+                    bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
                 }
                 Err(_) => skipped += 1,
             }

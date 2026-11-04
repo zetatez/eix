@@ -136,7 +136,11 @@ impl Store {
                 agent      TEXT,
                 archived   INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                updated_at INTEGER NOT NULL,
+                -- Last time a client opened this session. Retention reads this
+                -- instead of `updated_at`, which a background scheduler can
+                -- bump long after the user stopped caring about the session.
+                last_access_at INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS events (
@@ -185,6 +189,20 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS session_schedules_due
                 ON session_schedules(next_at);
+
+            -- Prompts accepted while a session's turn was still running. The
+            -- daemon drains them in `position` order, and keeping them here
+            -- means a restart no longer drops the user's pending turns.
+            -- `position` is rewritten on each add: `min - 1` pushes an item
+            -- back at the head, `max + 1` appends.
+            CREATE TABLE IF NOT EXISTS queued_prompts (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                position   INTEGER NOT NULL,
+                text       TEXT NOT NULL,
+                images     TEXT NOT NULL DEFAULT '[]',
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (session_id, position)
+            );
 
             -- Snapshot taken immediately before an undo rolls the workspace
             -- back, so redo can put those bytes back.
@@ -272,6 +290,18 @@ impl Store {
         add_column(&conn, "sessions", "agent", "TEXT")?;
         add_column(&conn, "sessions", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&conn, "sessions", "plan_model", "TEXT")?;
+        add_column(
+            &conn,
+            "sessions",
+            "last_access_at",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        // Sessions created before the column existed inherit their last write
+        // time so retention does not instantly delete an established history.
+        conn.execute(
+            "UPDATE sessions SET last_access_at = updated_at WHERE last_access_at = 0",
+            [],
+        )?;
         add_column(&conn, "events", "undone", "INTEGER NOT NULL DEFAULT 0")?;
         migrate_session_modes(&conn)?;
         migrate_session_mode_names(&conn)?;
@@ -287,8 +317,8 @@ impl Store {
         conn.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 mode, agent, archived, created_at, updated_at, last_access_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 session.id,
                 session.name,
@@ -304,6 +334,8 @@ impl Store {
                 session.agent,
                 session.archived as i64,
                 session.created_at,
+                session.updated_at,
+                // A fork is created by the user, so it starts out accessed.
                 session.updated_at,
             ],
         )?;
@@ -496,6 +528,38 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Record that a client just opened this session. Retention keys off this
+    /// value, so a prompt scheduled to fire in the background cannot keep an
+    /// abandoned session alive the way `updated_at` would.
+    pub fn touch_session_access(&self, id: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE sessions SET last_access_at = ?1 WHERE id = ?2",
+            params![now_ms(), id],
+        )?;
+        Ok(())
+    }
+
+    /// Sessions nobody has opened since `cutoff_ms`, oldest first. Running
+    /// turns are excluded: a live turn may not have persisted a recent access
+    /// bump yet and deleting it mid-flight would strand the caller.
+    pub fn sessions_idle_since(&self, cutoff_ms: i64) -> Result<Vec<Session>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, cwd, status, model, created_at, updated_at,
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+             FROM sessions
+             WHERE last_access_at > 0 AND last_access_at < ?1 AND status <> 'running'
+             ORDER BY last_access_at",
+        )?;
+        let rows = stmt.query_map(params![cutoff_ms], row_to_session)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
     /// Reset a session to an empty conversation. The row itself (id, name,
     /// cwd, model, worktree) survives so the user keeps the same pane; events,
     /// drafts, goals, schedules and undo snapshots are deleted so a reconnect
@@ -516,6 +580,7 @@ impl Store {
             ("drafts", "session_id"),
             ("session_goals", "session_id"),
             ("session_schedules", "session_id"),
+            ("queued_prompts", "session_id"),
             ("undo_snapshots", "session_id"),
         ] {
             tx.execute(
@@ -879,6 +944,107 @@ impl Store {
         Ok(changed)
     }
 
+    /// Append (`front == false`) or retry (`front == true`) a prompt on a
+    /// session's queue. Returns how many prompts are now waiting.
+    ///
+    /// Positions are relative, not indices: appending uses `max + 1` and
+    /// pushing back to the head uses `min - 1`, so neither has to rewrite the
+    /// rows already stored.
+    pub fn push_queued(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[String],
+        front: bool,
+    ) -> Result<usize> {
+        let images = serde_json::to_string(images)?;
+        let conn = self.conn();
+        let (position, waiting): (i64, i64) = conn.query_row(
+            "SELECT CASE WHEN ?2 THEN COALESCE(MIN(position), 1) - 1
+                         ELSE COALESCE(MAX(position), 0) + 1 END,
+                    COUNT(*)
+             FROM queued_prompts WHERE session_id = ?1",
+            params![session_id, front],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        conn.execute(
+            "INSERT INTO queued_prompts
+                (session_id, position, text, images, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![session_id, position, text, images, now_ms()],
+        )?;
+        Ok(waiting.max(0) as usize + 1)
+    }
+
+    /// Remove and return the oldest queued prompt for a session.
+    pub fn take_queued(&self, session_id: &str) -> Result<Option<QueuedPromptRow>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let head = tx
+            .query_row(
+                "SELECT position, text, images FROM queued_prompts
+                 WHERE session_id = ?1 ORDER BY position LIMIT 1",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((position, text, images)) = head else {
+            return Ok(None);
+        };
+        tx.execute(
+            "DELETE FROM queued_prompts WHERE session_id = ?1 AND position = ?2",
+            params![session_id, position],
+        )?;
+        tx.commit()?;
+        drop(conn);
+        Ok(Some(QueuedPromptRow {
+            text,
+            images: decode_images(&images),
+        }))
+    }
+
+    /// Prompts still waiting in `session_id`, oldest first.
+    pub fn list_queued(&self, session_id: &str) -> Result<Vec<QueuedPromptRow>> {
+        let conn = self.read_conn();
+        let mut statement = conn.prepare(
+            "SELECT text, images FROM queued_prompts
+             WHERE session_id = ?1 ORDER BY position",
+        )?;
+        let rows = statement.query_map(params![session_id], queued_row)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Every waiting prompt, grouped by session, oldest first. A daemon
+    /// restart uses this to resume the queues it inherited.
+    pub fn list_all_queued(&self) -> Result<Vec<(String, QueuedPromptRow)>> {
+        let conn = self.read_conn();
+        let mut statement = conn.prepare(
+            "SELECT session_id, text, images FROM queued_prompts
+             ORDER BY session_id, position",
+        )?;
+        let rows =
+            statement.query_map([], |row| Ok((row.get::<_, String>(0)?, queued_row(row)?)))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    }
+
+    /// Drop every queued prompt for a session, returning how many were removed.
+    pub fn clear_queued(&self, session_id: &str) -> Result<usize> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM queued_prompts WHERE session_id = ?1",
+            params![session_id],
+        )?;
+        Ok(changed)
+    }
+
     /// Highest event sequence in a session, or `None` when the session has no
     /// events (or does not exist).
     pub fn max_seq(&self, id: &str) -> Result<u64> {
@@ -1047,8 +1213,8 @@ impl Store {
         tx.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, archived, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 mode, agent, archived, created_at, updated_at, last_access_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 session.id,
                 session.name,
@@ -1064,6 +1230,9 @@ impl Store {
                 session.agent,
                 session.archived as i64,
                 session.created_at,
+                session.updated_at,
+                // Creating a session is itself the first access, so a brand new
+                // row is never eligible for retention.
                 session.updated_at,
             ],
         )?;
@@ -1126,6 +1295,15 @@ impl Store {
             "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
             params![ts, id],
         )?;
+        // Only real user input counts as access. Background schedulers and
+        // status flips also append events, and a session kept alive solely by a
+        // forgotten `/loop` should still be eligible for retention.
+        if kind == EventKind::UserMessage {
+            tx.execute(
+                "UPDATE sessions SET last_access_at = ?1 WHERE id = ?2",
+                params![ts, id],
+            )?;
+        }
         tx.commit()?;
         Ok(Event {
             session_id: id.to_string(),
@@ -1836,6 +2014,41 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Drop revoked credentials past the retention window. Active rows are kept
+    /// even when they are ancient: losing one would silently unpair a client.
+    pub fn delete_expired_credentials(&self, cutoff_ms: i64) -> Result<usize> {
+        let conn = self.conn();
+        let mut removed = conn.execute(
+            "DELETE FROM client_tokens
+             WHERE revoked_at IS NOT NULL AND revoked_at < ?1",
+            params![cutoff_ms],
+        )?;
+        removed += conn.execute(
+            "DELETE FROM session_shares
+             WHERE revoked_at IS NOT NULL AND revoked_at < ?1",
+            params![cutoff_ms],
+        )?;
+        Ok(removed)
+    }
+
+    /// Give deleted rows back to the filesystem.
+    ///
+    /// The WAL is truncated unconditionally: retention runs hourly and the side
+    /// file is pure overhead once its frames are checkpointed. The main file is
+    /// only rewritten when at least a quarter of its pages are free, because
+    /// `VACUUM` copies the whole database and doing that on every pass would
+    /// cost more than the space it returns.
+    pub fn reclaim_space(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        let pages: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        let free: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        if pages > 0 && free.saturating_mul(4) > pages {
+            conn.execute_batch("VACUUM;")?;
+        }
+        Ok(())
+    }
+
     /// Create a browser share. The caller has already hashed the generated
     /// password; only the hash and salt reach the database.
     pub fn create_share(
@@ -2010,6 +2223,26 @@ fn row_to_integration(row: &Row<'_>) -> rusqlite::Result<IntegrationState> {
         worktree_disabled: row.get::<_, i64>(10)? != 0,
         updated_at: row.get(11)?,
     })
+}
+
+/// One waiting prompt, decoded from `queued_prompts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedPromptRow {
+    pub text: String,
+    pub images: Vec<String>,
+}
+
+fn queued_row(row: &Row<'_>) -> rusqlite::Result<QueuedPromptRow> {
+    Ok(QueuedPromptRow {
+        text: row.get(0)?,
+        images: decode_images(&row.get::<_, String>(1)?),
+    })
+}
+
+/// Image lists are stored as a JSON array. A damaged value degrades to "no
+/// images" instead of making the whole queue unreadable.
+fn decode_images(text: &str) -> Vec<String> {
+    serde_json::from_str(text).unwrap_or_default()
 }
 
 fn row_to_schedule(row: &Row<'_>) -> rusqlite::Result<Schedule> {
@@ -2528,6 +2761,7 @@ mod tests {
             .add_schedule("sch1", "reset", "loop", "again", 60, 1)
             .unwrap();
         store.record_undo_snapshot("reset", 1, "snap").unwrap();
+        store.push_queued("reset", "waiting", &[], false).unwrap();
         store
             .append_event(
                 "reset",
@@ -2543,6 +2777,7 @@ mod tests {
         assert!(store.events("reset").unwrap().is_empty());
         assert!(store.goal("reset").unwrap().is_none());
         assert!(store.list_schedules(Some("reset")).unwrap().is_empty());
+        assert!(store.list_queued("reset").unwrap().is_empty());
         assert!(store.take_undo_snapshot("reset", 1).unwrap().is_none());
         assert_eq!(store.get_draft("reset").unwrap().0, "");
         // The next event starts a fresh sequence.
@@ -2554,6 +2789,56 @@ mod tests {
             )
             .unwrap();
         assert_eq!(event.seq, 1);
+    }
+
+    #[test]
+    fn queued_prompts_keep_order_and_survive_a_reopen() {
+        let dir = std::env::temp_dir().join(format!(
+            "eix-store-queue-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eix.sqlite3");
+
+        {
+            let store = Store::open(&path).unwrap();
+            store.create_session(&session("s1")).unwrap();
+            store.create_session(&session("s2")).unwrap();
+            store.push_queued("s1", "first", &[], false).unwrap();
+            store
+                .push_queued("s1", "second", &["a.png".into()], false)
+                .unwrap();
+            store.push_queued("s2", "other", &[], false).unwrap();
+            // A lost race puts a prompt back in front, not at the end.
+            store.push_queued("s1", "retry", &[], true).unwrap();
+            let texts: Vec<String> = store
+                .list_queued("s1")
+                .unwrap()
+                .into_iter()
+                .map(|prompt| prompt.text)
+                .collect();
+            assert_eq!(texts, ["retry", "first", "second"]);
+        }
+
+        // A restart reopens the same file; the queue is still there in order.
+        let store = Store::open(&path).unwrap();
+        let all = store.list_all_queued().unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(store.list_queued("s1").unwrap()[2].images, ["a.png"]);
+
+        let head = store.take_queued("s1").unwrap().unwrap();
+        assert_eq!(head.text, "retry");
+        assert_eq!(store.list_queued("s1").unwrap().len(), 2);
+
+        assert_eq!(store.clear_queued("s1").unwrap(), 2);
+        assert!(store.list_queued("s1").unwrap().is_empty());
+        // Deleting a session cascades to whatever is left of its queue.
+        assert!(store.delete_session("s2").unwrap());
+        assert!(store.list_all_queued().unwrap().is_empty());
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3096,5 +3381,104 @@ mod tests {
         );
         // Taking it forgets the mapping so a second redo cannot replay it.
         assert!(store.take_undo_snapshot("s1", 1).unwrap().is_none());
+    }
+
+    fn last_access(store: &Store, id: &str) -> i64 {
+        store
+            .conn()
+            .query_row(
+                "SELECT last_access_at FROM sessions WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn only_user_messages_count_as_session_access() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        let after_create = last_access(&store, "s1");
+        assert!(
+            after_create > 0,
+            "a new session starts out accessed so retention cannot race it"
+        );
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        // A status flip and a scheduled background event both bump
+        // `updated_at`, but neither means a user opened the session.
+        store
+            .set_status("s1", SessionStatus::Paused)
+            .unwrap()
+            .expect("session exists");
+        store
+            .append_event(
+                "s1",
+                EventKind::StatusChanged,
+                serde_json::json!({ "status": "paused" }),
+            )
+            .unwrap();
+        assert_eq!(last_access(&store, "s1"), after_create);
+
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        store
+            .append_event(
+                "s1",
+                EventKind::UserMessage,
+                serde_json::json!({ "text": "hi" }),
+            )
+            .unwrap();
+        assert!(last_access(&store, "s1") > after_create);
+    }
+
+    #[test]
+    fn retention_lists_only_idle_sessions_past_the_cutoff() {
+        let store = Store::in_memory().unwrap();
+        for id in ["old", "fresh", "busy"] {
+            store.create_session(&session(id)).unwrap();
+        }
+        store
+            .conn()
+            .execute(
+                "UPDATE sessions SET last_access_at = 1000 WHERE id = 'old'",
+                [],
+            )
+            .unwrap();
+        store
+            .conn()
+            .execute(
+                "UPDATE sessions SET last_access_at = 1000 WHERE id = 'busy'",
+                [],
+            )
+            .unwrap();
+        store.set_status("busy", SessionStatus::Running).unwrap();
+
+        let idle = store.sessions_idle_since(2000).unwrap();
+        let ids = idle.iter().map(|s| s.id.as_str()).collect::<Vec<_>>();
+        assert_eq!(ids, vec!["old"], "a running turn is never reaped");
+    }
+
+    #[test]
+    fn expired_credentials_are_deleted_but_active_ones_survive() {
+        let store = Store::in_memory().unwrap();
+        let revoked = store
+            .create_client_token("laptop", &"a".repeat(64))
+            .unwrap();
+        let active = store.create_client_token("phone", &"b".repeat(64)).unwrap();
+        store.revoke_client_token(&revoked.id).unwrap();
+
+        assert_eq!(store.delete_expired_credentials(i64::MAX).unwrap(), 1);
+        let left = store.list_client_tokens().unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, active.id);
+        assert!(!left[0].revoked, "a live pairing must never be dropped");
+    }
+
+    #[test]
+    fn reclaim_space_is_safe_on_a_small_database() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        store.reclaim_space().unwrap();
+        assert!(store.get_session("s1").unwrap().is_some());
     }
 }

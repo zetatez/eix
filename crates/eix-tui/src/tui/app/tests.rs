@@ -582,6 +582,7 @@ fn startup_restores_saved_panes_layout_and_focus() {
             session: sessions[0].clone(),
             events: Vec::new(),
             has_more: false,
+            queued: Vec::new(),
         }),
         &tx,
     );
@@ -592,6 +593,7 @@ fn startup_restores_saved_panes_layout_and_focus() {
             session: sessions[1].clone(),
             events: Vec::new(),
             has_more: false,
+            queued: Vec::new(),
         }),
         &tx,
     );
@@ -5580,6 +5582,7 @@ fn an_interrupted_turn_resumes_after_attach() {
             session,
             events,
             has_more: false,
+            queued: Vec::new(),
         }),
         &tx,
     );
@@ -5621,6 +5624,7 @@ fn errors_and_agent_sessions_do_not_resume() {
                 session,
                 events: Vec::new(),
                 has_more: false,
+                queued: Vec::new(),
             }),
             &tx,
         );
@@ -7543,6 +7547,7 @@ fn leader_n_keeps_the_prompt_in_normal_mode_after_attaching() {
             session: created,
             events: Vec::new(),
             has_more: false,
+            queued: Vec::new(),
         }),
         &tx,
     );

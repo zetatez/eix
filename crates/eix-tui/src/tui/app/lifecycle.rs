@@ -563,6 +563,10 @@ impl App {
         // Waiting-for-approval and waiting-for-input turns stay errored.
         let resume = !is_subagent && attached.session.status == SessionStatus::Paused;
         let has_more = attached.has_more;
+        // Prompts a previous daemon accepted are replayed from its queue. They
+        // are shown for information only: the daemon starts them itself, so
+        // re-submitting them here would run each prompt twice.
+        let queued = attached.queued.len();
         let mut view = SessionView::new(attached.session, attached.events);
         view.history_has_more = has_more;
 
@@ -589,7 +593,11 @@ impl App {
             self.selected = self.find_session(&session_id).unwrap_or(self.selected);
         }
         self.error = None;
-        self.status = "attached".into();
+        self.status = if queued > 0 {
+            format!("attached · {queued} prompt(s) queued at the daemon")
+        } else {
+            "attached".into()
+        };
         if resume {
             self.queue_resume(&session_id);
         }

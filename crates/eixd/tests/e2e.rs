@@ -392,6 +392,116 @@ async fn a_prompt_submitted_while_busy_is_queued_and_started() -> anyhow::Result
     Ok(())
 }
 
+/// User prompts recorded in a session transcript, in order.
+fn user_texts(attached: &AttachResult) -> Vec<String> {
+    attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::UserMessage)
+        .filter_map(|event| event.payload["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+#[tokio::test]
+async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order() -> anyhow::Result<()> {
+    let dir = temp_dir("queue-restart");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // Slow enough that both follow-ups land while the first turn runs.
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_millis(300),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config.clone(), socket.clone(), data.clone()));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "queue-restart", "cwd": dir}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "first"}),
+        )
+        .await?;
+    for text in ["second", "third"] {
+        let result: SubmitResult = client
+            .request(
+                "prompt.submit",
+                json!({"session_id": session_id, "text": text}),
+            )
+            .await?;
+        assert!(result.queued, "{text} should be queued");
+        while client.next_notification().await?.method != "prompt.queued" {}
+    }
+    drop(client);
+
+    // A hard stop, not a graceful shutdown: this is the case that used to drop
+    // the two waiting prompts.
+    daemon.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data.clone()));
+    let mut client = connect(&socket).await?;
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    // Restoring the queue also restarts it, so by the time the client gets
+    // here the daemon may already have taken the head. What has to hold is
+    // that nothing was lost: whatever is still queued plus what already ran
+    // is exactly the two prompts, in order.
+    let mut users = user_texts(&attached);
+    let mut queued = attached.queued.clone();
+    let mut pending: Vec<String> = users.iter().skip(1).cloned().collect();
+    pending.extend(queued.iter().cloned());
+    assert_eq!(
+        pending,
+        ["second", "third"],
+        "the restart dropped or reordered a queued prompt"
+    );
+
+    // Both prompts still run, and the transcript keeps their order.
+    for _ in 0..100 {
+        if users == ["first", "second", "third"] && queued.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        users = user_texts(&attached);
+        queued = attached.queued;
+    }
+    assert_eq!(
+        users,
+        ["first", "second", "third"],
+        "restored prompts keep their original order (queued: {queued:?})"
+    );
+    assert!(queued.is_empty(), "{queued:?}");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts() -> anyhow::Result<()> {
     let dir = temp_dir("queue-cancel");
@@ -5474,7 +5584,7 @@ async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
             .result
             .expect("session list"),
     )?;
-    assert!(sessions.sessions.is_empty());
+    assert_eq!(sessions.sessions.len(), 1);
 
     // An authenticated TCP client gets the same event broadcast as a local
     // Unix client.
@@ -5504,7 +5614,7 @@ async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn remote_worktree_cannot_escape_the_workspace() -> anyhow::Result<()> {
+async fn tcp_client_can_create_a_worktree_outside_the_load_cwd() -> anyhow::Result<()> {
     let root = temp_dir("remote-worktree");
     let repo = root.join("repo");
     let workspace = repo.join("workspace");
@@ -5529,25 +5639,26 @@ async fn remote_worktree_cannot_escape_the_workspace() -> anyhow::Result<()> {
     raw.send("auth", json!({"token": "worktree-secret"}))
         .await?
         .expect("response");
-    // The workspace is a subdirectory of the repository, so a worktree would
-    // be created outside the directory remote clients may use.
-    let denied = raw
+    // The workspace is a subdirectory of the repository, so the worktree is
+    // created at the repository root, outside `load_cwd`. TCP has the same
+    // capabilities as the Unix socket, so this must succeed.
+    let created = raw
         .send(
             "session.create",
             json!({"name": "escape", "cwd": workspace, "worktree": true}),
         )
         .await?
         .expect("response");
-    assert_eq!(denied.error.expect("forbidden error").code, "forbidden");
-
-    let sessions: eix_core::SessionList = serde_json::from_value(
-        raw.send("session.list", Value::Null)
-            .await?
-            .expect("response")
-            .result
-            .expect("session list"),
+    let session: eix_core::SessionResult = serde_json::from_value(
+        created
+            .error
+            .map_or_else(|| created.result.expect("session"), |err| panic!("{err:?}")),
     )?;
-    assert!(sessions.sessions.is_empty());
+    let worktree = session.session.worktree.expect("worktree path");
+    assert!(
+        worktree.starts_with(&repo),
+        "{worktree:?} is not in the repo"
+    );
 
     daemon.abort();
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -8894,14 +9005,14 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
             .await?;
         assert_eq!(response.status(), 200);
         let response: Value = response.json().await?;
-        assert_eq!(
+        assert_ne!(
             response["error"]["code"], "forbidden",
-            "{method} was not denied: {response}"
+            "{method} is still transport-restricted: {response}"
         );
     }
 
-    // A local full session cannot be used as a remote full session: importing,
-    // forking, or rewinding it is rejected as well.
+    // The HTTP transport has the same capabilities as the Unix socket, so a
+    // full-mode session can be imported, forked, rewound and prompted remotely.
     let local_session: SessionResult = local
         .request(
             "session.create",
@@ -8961,9 +9072,9 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
             .await?;
         assert_eq!(response.status(), 200);
         let response: Value = response.json().await?;
-        assert_eq!(
+        assert_ne!(
             response["error"]["code"], "forbidden",
-            "{method} was not denied: {response}"
+            "{method} is still transport-restricted: {response}"
         );
     }
 
@@ -9000,9 +9111,9 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
             .await?;
         assert_eq!(response.status(), 200);
         let response: Value = response.json().await?;
-        assert_eq!(
+        assert_ne!(
             response["error"]["code"], "forbidden",
-            "{method} escaped the workspace: {response}"
+            "{method} is still workspace-restricted: {response}"
         );
     }
 
@@ -9065,12 +9176,131 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
         .any(|session| session.id == target));
     assert!(sdk.stats().await?.sessions >= 2);
 
+    // One batch round trip covers the whole orchestration loop: a session that
+    // is already known plus a cheap liveness call, answered in request order.
+    let batch = http
+        .post(format!("{base}/rpc"))
+        .bearer_auth("http-secret")
+        .json(&json!([
+            {"id": 21, "method": "session.get", "params": {"session_id": target}},
+            {"id": 22, "method": "session.wait", "params": {"session_id": target}},
+            {"id": 23, "method": "ping"},
+        ]))
+        .send()
+        .await?;
+    assert_eq!(batch.status(), 200);
+    let batch: Value = batch.json().await?;
+    let batch = batch.as_array().expect("batch response is an array");
+    assert_eq!(batch.len(), 3);
+    for (response, id) in batch.iter().zip([21, 22, 23]) {
+        assert_eq!(response["id"], id, "responses keep request order");
+        assert!(
+            response.get("error").is_none(),
+            "batch entry {id} failed: {response}"
+        );
+    }
+    assert_eq!(batch[0]["result"]["session"]["id"], target.as_str());
+    // The session is idle, so the wait returns instead of blocking.
+    assert_eq!(batch[1]["result"]["timed_out"], false);
+    assert_eq!(batch[2]["result"]["pong"], true);
+
+    // A malformed entry rejects the batch instead of returning a partial list.
+    for (body, reason) in [
+        (json!([]), "empty batch"),
+        (
+            json!([{"id": 24, "method": "ping"}, {"method": "ping"}]),
+            "entry",
+        ),
+    ] {
+        let rejected = http
+            .post(format!("{base}/rpc"))
+            .bearer_auth("http-secret")
+            .json(&body)
+            .send()
+            .await?;
+        assert_eq!(rejected.status(), 400, "{reason} was accepted");
+    }
+    let unknown_wait = http
+        .post(format!("{base}/rpc"))
+        .bearer_auth("http-secret")
+        .json(&json!({
+            "id": 25,
+            "method": "session.wait",
+            "params": {"session_id": "nope", "timeout_secs": 1},
+        }))
+        .send()
+        .await?;
+    let unknown_wait: Value = unknown_wait.json().await?;
+    assert_eq!(unknown_wait["error"]["code"], "not_found");
+
+    // REST facade: resource paths, standard status codes, `Location` on create.
+    let created = http
+        .post(format!("{base}/api/v1/sessions"))
+        .bearer_auth("http-secret")
+        .json(&json!({"name": "rest", "cwd": dir}))
+        .send()
+        .await?;
+    assert_eq!(created.status(), 201);
+    let location = created
+        .headers()
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .expect("Location header")
+        .to_string();
+    let created: Value = created.json().await?;
+    assert_eq!(created["name"], "rest");
+    let listed: Value = http
+        .get(format!("{base}/api/v1/sessions"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert!(listed.as_array().is_some_and(|list| list.len() >= 2));
+    let fetched: Value = http
+        .get(format!("{base}{location}"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(fetched["id"], created["id"]);
+    // An idle session returns from `wait` immediately.
+    let waited: Value = http
+        .post(format!("{base}{location}/wait"))
+        .bearer_auth("http-secret")
+        .json(&json!({"timeout_secs": 5}))
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(waited["timed_out"], false);
+    let missing = http
+        .get(format!("{base}/api/v1/sessions/nope"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?;
+    assert_eq!(missing.status(), 404);
+    let missing: Value = missing.json().await?;
+    assert_eq!(missing["error"]["code"], "not_found");
+    let removed = http
+        .delete(format!("{base}{location}"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?;
+    assert_eq!(removed.status(), 204);
+
     // The OpenAPI document is public and describes the pairing route too.
     let openapi = http.get(format!("{base}/openapi.json")).send().await?;
     assert_eq!(openapi.status(), 200);
     let openapi: Value = openapi.json().await?;
     assert_eq!(openapi["openapi"], "3.1.0");
     assert_eq!(openapi["info"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        openapi["components"]["schemas"]["RpcBatch"]["maxItems"],
+        128
+    );
+    assert!(openapi["components"]["schemas"]["RpcResponseList"].is_object());
     for path in ["/health", "/stats", "/rpc", "/events", "/pair"] {
         assert!(
             openapi["paths"].get(path).is_some(),
@@ -9126,15 +9356,23 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
     let hello: Value = hello.json().await?;
     assert_eq!(hello["result"]["protocol"], PROTOCOL_VERSION);
 
-    // A paired client cannot mint or revoke other clients.
-    let denied = http
+    // The HTTP surface has the same capability set as the Unix socket, so a
+    // paired client can mint another pairing code (no client exists until that
+    // code is exchanged).
+    let minted = http
         .post(format!("{base}/rpc"))
         .bearer_auth(&paired)
         .json(&json!({"id": 91, "method": "pair.create", "params": {}}))
         .send()
         .await?;
-    let denied: Value = denied.json().await?;
-    assert_eq!(denied["error"]["code"], "forbidden");
+    let minted: Value = minted.json().await?;
+    assert!(
+        minted
+            .pointer("/result/code")
+            .and_then(Value::as_str)
+            .is_some_and(|code| !code.is_empty()),
+        "pair.create was refused: {minted}"
+    );
 
     let listed: Value = local.request("pair.list", json!({})).await?;
     let clients = listed["clients"].as_array().expect("client list");
