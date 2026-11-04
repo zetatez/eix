@@ -832,7 +832,8 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
   队列本身存在 SQLite 的 `queued_prompts` 表（按 `session_id, position` 排序，`ON DELETE
   CASCADE`），入队、出队与取消都直接写库，因此 daemon 重启不会丢掉用户已经提交的 prompt：
   启动时 `recover()` 之后按 session 重新 `pump` 队列，`session.attach` 也会带回仍在排队的
-  文本，让重新连接的前端显示同样的 `⏳ queued` 行。
+  文本。前端别把它当成本地队列回填：消费由 daemon 负责，重新提交会把同一条 prompt 跑两遍；
+  TUI 只把它显示在状态栏（`attached · N prompt(s) queued at the daemon`）。
 - **流式工具预取**：OpenAI 兼容流里，某个 tool call 的 `index` 升高或收到 `finish_reason` 时，
   其参数已经完整。daemon 对**连续只读前缀**（`web_fetch` / `web_search`）立即启动执行，等流
   结束、工具批次开始时再按调用顺序回收结果；写入、交互、审批类调用或参数解析失败会截断前缀。
