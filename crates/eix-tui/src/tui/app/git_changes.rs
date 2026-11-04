@@ -281,31 +281,32 @@ fn band_header(
     (Line::from(spans), tabs)
 }
 
-/// The share of the body each band asks for, in percent: the working tree half,
-/// refs a tenth, history the rest. Fixed, so the cursor never resizes a band.
-const BAND_SHARES: [usize; 3] = [50, 10, 40];
+/// The share of the body each band asks for, in percent: the working tree keeps
+/// the most room, refs a tenth, history a third and the stash a sliver. Fixed,
+/// so the cursor never resizes a band.
+const BAND_SHARES: [usize; 4] = [45, 10, 35, 5];
 /// A band needs its tab row plus one entry to say anything.
 const BAND_MIN_HEIGHT: usize = 2;
 
-/// Split the body over the three bands by `BAND_SHARES`. Rows the percentages
+/// Split the body over the four bands by `BAND_SHARES`. Rows the percentages
 /// leave over go to the largest remainders; on a body too short for every band
 /// to keep `BAND_MIN_HEIGHT` the taller bands lend a row rather than leave one
 /// band a bare header. The result always sums back to `available`.
-fn band_heights(available: usize) -> [usize; 3] {
-    let mut heights = [0; 3];
-    let mut remainder = [0; 3];
+fn band_heights(available: usize) -> [usize; 4] {
+    let mut heights = [0; 4];
+    let mut remainder = [0; 4];
     for (index, share) in BAND_SHARES.iter().enumerate() {
         heights[index] = available * share / 100;
         remainder[index] = available * share % 100;
     }
     for _ in heights.iter().sum::<usize>()..available {
-        let pick = (0..3).max_by_key(|index| remainder[*index]).unwrap_or(0);
+        let pick = (0..4).max_by_key(|index| remainder[*index]).unwrap_or(0);
         heights[pick] += 1;
         remainder[pick] = 0;
     }
-    let floor = BAND_MIN_HEIGHT.min(available / 3);
-    while let Some(short) = (0..3).find(|index| heights[*index] < floor) {
-        let Some(donor) = (0..3)
+    let floor = BAND_MIN_HEIGHT.min(available / 4);
+    while let Some(short) = (0..4).find(|index| heights[*index] < floor) {
+        let Some(donor) = (0..4)
             .filter(|index| heights[*index] >= BAND_MIN_HEIGHT)
             .max_by_key(|index| heights[*index])
         else {
@@ -317,24 +318,31 @@ fn band_heights(available: usize) -> [usize; 3] {
     heights
 }
 
-/// The three bands the window stacks. Each one keeps its own tabs, and only the
-/// focused band follows the cursor, so the other two stay where they were.
+/// The bands the window stacks, the stash last. Each one keeps its own tabs,
+/// and only the focused band follows the cursor, so the others stay put.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
     #[default]
     Top,
     Middle,
     Bottom,
+    Stash,
 }
 
 impl Section {
-    const ALL: [Section; 3] = [Section::Top, Section::Middle, Section::Bottom];
+    const ALL: [Section; 4] = [
+        Section::Top,
+        Section::Middle,
+        Section::Bottom,
+        Section::Stash,
+    ];
 
     fn index(self) -> usize {
         match self {
             Self::Top => 0,
             Self::Middle => 1,
             Self::Bottom => 2,
+            Self::Stash => 3,
         }
     }
 
@@ -343,12 +351,15 @@ impl Section {
         match self {
             Self::Top => &[Panel::Files, Panel::Worktrees, Panel::Submodules],
             Self::Middle => &[Panel::Branches, Panel::RemoteBranches, Panel::Tags],
-            Self::Bottom => &[Panel::Commits, Panel::Reflog, Panel::Stash],
+            Self::Bottom => &[Panel::Commits, Panel::Reflog],
+            // `stash` gets its own band at the bottom, the way lazygit's side
+            // panels end with it.
+            Self::Stash => &[Panel::Stash],
         }
     }
 }
 
-/// One panel of the window. The three bands are always on screen together, and
+/// One panel of the window. The bands are always on screen together, and
 /// each band shows one of its panels at a time.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Panel {
@@ -388,7 +399,9 @@ impl Panel {
         match self {
             Self::Files | Self::Worktrees | Self::Submodules => Section::Top,
             Self::Branches | Self::RemoteBranches | Self::Tags => Section::Middle,
-            Self::Commits | Self::Reflog | Self::Stash => Section::Bottom,
+            Self::Commits | Self::Reflog => Section::Bottom,
+            // The stash has a band of its own at the very bottom.
+            Self::Stash => Section::Stash,
         }
     }
 
@@ -527,6 +540,9 @@ pub(super) struct CommitRow {
     /// True when the commit is already on the branch's upstream. A branch with
     /// no upstream has pushed nothing, so all of its commits stay unpushed.
     pub pushed: bool,
+    /// Branch and tag names pointing at this commit, space separated, the way
+    /// lazygit decorates a row with its refs.
+    pub refs: String,
 }
 
 /// One stash entry as the `Stash` panel lists it.
@@ -870,7 +886,7 @@ pub(super) struct GitChanges {
     /// Panel displayed in each band, indexed by `Section::index`. A band keeps
     /// showing the panel it was last switched to while another band has focus;
     /// opening the window puts them all back on their first tab.
-    band: [Panel; 3],
+    band: [Panel; 4],
     /// Local branches, as the last scan reported them.
     branch_rows: Vec<BranchRow>,
     /// Linked worktrees, main worktree first.
@@ -945,7 +961,7 @@ pub(super) struct GitChanges {
     tabs: Vec<GitChangesTab>,
     /// Drawn rect of each band, indexed by `Section::index`, for paging and
     /// mouse routing.
-    section_areas: [Rect; 3],
+    section_areas: [Rect; 4],
     /// Change shown in the panes while the panel has focus, cached so `git`
     /// runs once per cursor move instead of once per frame.
     preview: Option<GitChangesPreview>,
@@ -968,6 +984,11 @@ pub(super) struct GitChanges {
     pending_target: Option<String>,
     /// lazygit's tree/flat toggle: flat lists the files with no directories.
     flat_list: bool,
+    /// Half-screen mode: the window owns the top half of the body and the
+    /// panes keep the bottom, lazygit's `+` between normal and full.
+    half: bool,
+    /// First column of the diff drawn, for `H`/`L`.
+    hscroll: usize,
     /// HEAD before each write that can move it, newest last. `z` resets back.
     undo: Vec<String>,
     /// Points `z` left behind, for `Ctrl-z` to replay.
@@ -1037,7 +1058,7 @@ impl Default for GitChanges {
             entries: Vec::new(),
             changes: Vec::new(),
             panel: Panel::Files,
-            band: [Panel::Files, Panel::Branches, Panel::Commits],
+            band: [Panel::Files, Panel::Branches, Panel::Commits, Panel::Stash],
             branch_rows: Vec::new(),
             worktree_rows: Vec::new(),
             submodule_rows: Vec::new(),
@@ -1070,7 +1091,7 @@ impl Default for GitChanges {
             area: Rect::new(0, 0, 0, 0),
             rows: Vec::new(),
             tabs: Vec::new(),
-            section_areas: [Rect::new(0, 0, 0, 0); 3],
+            section_areas: [Rect::new(0, 0, 0, 0); 4],
             preview: None,
             preview_due: None,
             preview_stale: false,
@@ -1079,6 +1100,8 @@ impl Default for GitChanges {
             reword_target: None,
             pending_target: None,
             flat_list: false,
+            half: false,
+            hscroll: 0,
             undo: Vec::new(),
             redo: Vec::new(),
             restoring: false,
@@ -1442,7 +1465,7 @@ impl App {
     /// width on narrow terminals.
     pub(super) fn git_changes_visible(&self, area: Rect) -> bool {
         self.git_changes.enabled
-            && area.height >= 3
+            && (self.git_changes.half || area.height >= 3)
             // The full-frame window is asked for explicitly, so it does not have
             // to leave the panes a readable width.
             && (self.git_changes.fullscreen
@@ -1798,6 +1821,9 @@ impl App {
             }
             None => (0, None),
         };
+        // `H`/`L` slide every line left by this many cells, so the part of a
+        // long diff line the pane cannot show is still reachable.
+        let hscroll = self.git_changes.hscroll;
         let mut body: Vec<Line> = {
             let Some(preview) = self.git_changes.preview.as_mut() else {
                 return;
@@ -1810,6 +1836,7 @@ impl App {
                     .skip(offset)
                     .take(height)
                     .cloned()
+                    .map(|line| shift_left(line, hscroll))
                     .collect()
             } else {
                 preview
@@ -1818,7 +1845,7 @@ impl App {
                     .iter()
                     .skip(offset)
                     .take(height)
-                    .map(|line| Line::from(line.clone()))
+                    .map(|line| shift_left(Line::from(line.clone()), hscroll))
                     .collect()
             }
         };
@@ -1844,6 +1871,14 @@ impl App {
     pub(super) fn git_changes_body_split(&self, area: Rect) -> Option<(Rect, Rect)> {
         if !self.git_changes_visible(area) {
             return None;
+        }
+        // Half screen: the window takes the top half and the panes keep the
+        // bottom, so the sessions stay readable while git has room to work.
+        if self.git_changes.half && self.git_changes.enabled {
+            let top = (area.height / 2).max(3);
+            let chunks =
+                Layout::vertical([Constraint::Length(top), Constraint::Min(1)]).split(area);
+            return Some((chunks[0], chunks[1]));
         }
         // One width for both shapes: the window keeps the sidebar's 25% edge
         // (or the pinned `width`) instead of re-splitting the frame.
@@ -2661,7 +2696,7 @@ impl App {
         text.push_str("  Ctrl-f/b   a page down / up · . , too\n");
         text.push_str("  < >        first / last row · Home End too\n");
         text.push_str("  h l        band above / below\n");
-        text.push_str("  1 2 3      focus a band\n");
+        text.push_str("  1 2 3 4    focus a band\n");
         text.push_str("  ] [        next / previous panel in the band\n");
         text.push_str("  Tab        fold a directory\n");
         text.push_str("  - =        fold / unfold everything (files)\n");
@@ -2709,6 +2744,8 @@ impl App {
         text.push_str("  F          fetch · force checkout (branches)\n");
         text.push_str("  P          push the tag under the cursor (tags) · else the branch\n");
         text.push_str("  a pushed commit dims; one still to push keeps the accent\n");
+        text.push_str("  +          half screen: give the panes the bottom half\n");
+        text.push_str("  H L        scroll the diff sideways\n");
         text.push_str("  z          undo the last write: reset HEAD to where it was\n");
         text.push_str("  Ctrl-z     redo, walking the z stack forward again\n");
         text.push_str("  -          back to the previous branch (branches)\n");
@@ -2774,7 +2811,7 @@ impl App {
         );
     }
 
-    /// `1`–`3`: focus a band, showing whichever panel it last had.
+    /// `1`–`4`: focus a band, showing whichever panel it last had.
     fn select_section(&mut self, section: Section) {
         let panel = self.git_changes.band[section.index()];
         self.git_changes.panel = panel;
@@ -2789,6 +2826,18 @@ impl App {
 
     /// `h`/`l`: move the focus to the band above/below, wrapping around, and
     /// restore the panel that band was showing.
+    /// `H`/`L`: scroll the diff sideways by `delta` columns, lazygit's pair for
+    /// the part of a long line the pane cannot show.
+    fn hscroll_preview(&mut self, delta: isize) {
+        let next = self.git_changes.hscroll as isize + delta;
+        self.git_changes.hscroll = next.max(0) as usize;
+        if self.git_changes.hscroll == 0 {
+            self.status = "diff columns · left edge".into();
+        } else {
+            self.status = format!("diff columns · from {}", self.git_changes.hscroll);
+        }
+    }
+
     fn step_section(&mut self, delta: isize) {
         let len = Section::ALL.len() as isize;
         let index = self.git_changes.panel.section().index() as isize;
@@ -4750,8 +4799,8 @@ impl App {
         if self.pending_leader {
             self.pending_leader = false;
         }
-        // `1`–`3` focus a band, the way lazygit numbers its left column.
-        if let KeyCode::Char(character @ '1'..='3') = key.code {
+        // `1`–`4` focus a band, the way lazygit numbers its left column.
+        if let KeyCode::Char(character @ '1'..='4') = key.code {
             let section = Section::ALL[(character as u8 - b'1') as usize];
             self.select_section(section);
             return;
@@ -4828,10 +4877,14 @@ impl App {
                 let panel = self.git_changes.panel.next(-1);
                 self.select_panel(panel);
             }
-            // `h`/`l` walk the three bands themselves, wrapping around, so the
+            // `h`/`l` walk the bands themselves, wrapping around, so the
             // cursor can leave a band without going back to its tabs.
             KeyCode::Char('h') if !ctrl => self.step_section(-1),
             KeyCode::Char('l') if !ctrl => self.step_section(1),
+            // lazygit scrolls a focused diff sideways when lines are wrapped
+            // off; `H`/`L` are the columns the panes cannot show.
+            KeyCode::Char('H') if !ctrl => self.hscroll_preview(-4),
+            KeyCode::Char('L') if !ctrl => self.hscroll_preview(4),
             KeyCode::Char('/') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.git_changes.filtering = true;
                 self.git_changes.query.clear();
@@ -5105,6 +5158,15 @@ impl App {
             }
             // lazygit's undo pair: `z` steps HEAD back to where the last write
             // found it, `Ctrl-z` replays that write.
+            // lazygit's `+`: the window gives half the body back to the panes.
+            KeyCode::Char('+') if !ctrl => {
+                self.git_changes.half = !self.git_changes.half;
+                self.status = if self.git_changes.half {
+                    "half screen · + goes back to the whole frame".into()
+                } else {
+                    "whole frame · + splits it with the panes".into()
+                };
+            }
             KeyCode::Char('z') if ctrl => self.redo_git_change(),
             KeyCode::Char('z') if !ctrl => self.undo_git_change(),
             _ => {}
@@ -5308,7 +5370,7 @@ impl App {
         };
         let available = (inner.height as usize).saturating_sub(1);
         let heights = band_heights(available);
-        self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 3];
+        self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 4];
         let mut y = inner.y;
         for section in Section::ALL {
             let height = heights[section.index()];
@@ -5644,10 +5706,19 @@ fn commit_line(
     } else {
         (composer_accent(theme), composer_text(theme))
     };
+    // The refs sit between the hash and the subject, the way lazygit marks
+    // `HEAD -> main, tag: v1` on the row that carries them.
+    let refs = if row.refs.is_empty() {
+        String::new()
+    } else {
+        format!("({}) ", truncate(&row.refs, room / 2))
+    };
+    let refs_width = UnicodeWidthStr::width(refs.as_str());
     spans.extend([
         Span::styled(format!("{} ", row.short), Style::default().fg(hash_color)),
+        Span::styled(refs, Style::default().fg(composer_success(theme))),
         Span::styled(
-            truncate(&row.subject, room),
+            truncate(&row.subject, room.saturating_sub(refs_width)),
             Style::default().fg(subject_color),
         ),
     ]);
@@ -5921,7 +5992,9 @@ fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
             "log",
             "-n",
             &COMMIT_LIMIT.to_string(),
-            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar",
+            // `%D` carries the refs pointing at the commit, so a row can show
+            // which branch or tag it belongs to without another `git` run.
+            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%D",
         ],
     ) else {
         return Vec::new();
@@ -5934,6 +6007,16 @@ fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
             let subject = fields.next()?.to_string();
             let author = fields.next().unwrap_or_default().to_string();
             let date = fields.next().unwrap_or_default().to_string();
+            // `%D` is `HEAD -> main, tag: v1`; lazygit draws the names alone.
+            let refs = fields
+                .next()
+                .unwrap_or_default()
+                .split(", ")
+                .map(|name| name.trim().strip_prefix("HEAD -> ").unwrap_or(name.trim()))
+                .map(|name| name.strip_prefix("tag: ").unwrap_or(name))
+                .filter(|name| !name.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
             let pushed = !unpushed.contains(&hash);
             (!hash.is_empty()).then_some(CommitRow {
                 hash,
@@ -5942,6 +6025,7 @@ fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
                 author,
                 date,
                 pushed,
+                refs,
             })
         })
         .collect()
@@ -6184,6 +6268,36 @@ fn linked_worktree(cwd: &Path) -> Option<String> {
 
 /// Run git and return its stdout, or `None` when it fails. The output is kept
 /// raw: `-z` output is NUL-separated and must not be trimmed.
+/// Drop the first `skip` display columns of a line, keeping each span's style,
+/// so `H`/`L` can reveal the right half of a diff too wide for the pane.
+fn shift_left(line: Line<'static>, skip: usize) -> Line<'static> {
+    if skip == 0 {
+        return line;
+    }
+    let base = line.style;
+    let mut left = skip;
+    let mut spans = Vec::new();
+    for span in line.spans {
+        let width = UnicodeWidthStr::width(span.content.as_ref());
+        if left >= width {
+            left -= width;
+            continue;
+        }
+        let mut kept = String::new();
+        for character in span.content.chars() {
+            let cell = UnicodeWidthStr::width(character.to_string().as_str());
+            if left > 0 {
+                // A wide character the edge cuts through goes whole.
+                left = left.saturating_sub(cell);
+                continue;
+            }
+            kept.push(character);
+        }
+        spans.push(Span::styled(kept, span.style));
+    }
+    Line::from(spans).style(base)
+}
+
 /// The text handed to `git commit -m`: the subject, then the description as a
 /// second paragraph. No subject means nothing to commit; an empty body adds no
 /// blank paragraph.
@@ -7470,11 +7584,16 @@ mod tests {
         assert_eq!(app.git_changes.panel, Panel::RemoteBranches);
         press(&mut app, KeyCode::Char('['));
         assert_eq!(app.git_changes.panel, Panel::Branches);
-        // `h`/`l` step between the bands themselves and wrap around.
+        // `h`/`l` step between the bands themselves and wrap around, with the
+        // stash band last now that it has one of its own.
         press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.git_changes.panel, Panel::Commits);
         press(&mut app, KeyCode::Char('l'));
+        assert_eq!(app.git_changes.panel, Panel::Stash);
+        press(&mut app, KeyCode::Char('l'));
         assert_eq!(app.git_changes.panel, Panel::Files);
+        press(&mut app, KeyCode::Char('h'));
+        assert_eq!(app.git_changes.panel, Panel::Stash);
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.git_changes.panel, Panel::Commits);
         press(&mut app, KeyCode::Char('h'));
@@ -7507,13 +7626,15 @@ mod tests {
         app.toggle_git_changes();
 
         // Leave the bands on other tabs, the way a session of `]`, `h`/`l` and
-        // `1`–`3` would.
+        // `1`–`4` would.
         app.select_panel(Panel::Submodules);
         app.select_panel(Panel::Tags);
+        // Selecting the stash moves the focus there, so the bottom band keeps
+        // `commits` and the stash band is the one that changes.
         app.select_panel(Panel::Stash);
         assert_eq!(
             app.git_changes.band,
-            [Panel::Submodules, Panel::Tags, Panel::Stash]
+            [Panel::Submodules, Panel::Tags, Panel::Commits, Panel::Stash]
         );
 
         app.toggle_git_changes();
@@ -7525,7 +7646,7 @@ mod tests {
         // on its first tab and the keys land on `files`.
         assert_eq!(
             app.git_changes.band,
-            [Panel::Files, Panel::Branches, Panel::Commits]
+            [Panel::Files, Panel::Branches, Panel::Commits, Panel::Stash]
         );
         assert_eq!(app.git_changes.panel, Panel::Files);
         assert_eq!(app.git_changes.shown(Section::Middle), Panel::Branches);
@@ -7534,13 +7655,11 @@ mod tests {
 
     #[test]
     fn the_bands_keep_fixed_shares() {
-        // 50 / 10 / 40, fixed: the shares never follow the cursor.
-        assert_eq!(band_heights(30), [15, 3, 12]);
-        assert_eq!(band_heights(20), [10, 2, 8]);
-        // A leftover row goes to the largest remainder, never to the cursor.
-        assert_eq!(band_heights(31), [16, 3, 12]);
-        // Too short for three usable bands: one row each beats a bare header.
-        assert_eq!(band_heights(3), [1, 1, 1]);
+        // 45 / 10 / 35 / 5, fixed: the shares never follow the cursor.
+        assert_eq!(band_heights(40), [18, 4, 14, 4]);
+        assert_eq!(band_heights(100), [45, 10, 35, 10]);
+        // Too short for four usable bands: one row each beats a bare header.
+        assert_eq!(band_heights(4), [1, 1, 1, 1]);
         for available in 0..200 {
             assert_eq!(
                 band_heights(available).iter().sum::<usize>(),
@@ -8002,6 +8121,7 @@ mod tests {
             author: "t".into(),
             date: "now".into(),
             pushed: false,
+            refs: String::new(),
         }];
         app.focus_git_changes();
         app.select_panel(Panel::Commits);
