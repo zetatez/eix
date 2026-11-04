@@ -45,6 +45,7 @@ use super::workspace::{ActiveWorkspace, WorkspaceLayout};
 
 mod approval;
 mod command;
+mod config_file;
 mod event;
 mod git_changes;
 mod help;
@@ -280,6 +281,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "inspect plugins, logs/doctor, lifecycle, settings and UI panels",
         ),
         builtin("reload", "", "re-read the daemon config files"),
+        builtin(
+            "config",
+            "[project|path]",
+            "open the config in $EDITOR, in a window of this terminal",
+        ),
         builtin(
             "math",
             "[on|off|reload|status]",
@@ -3264,8 +3270,8 @@ fn command_category(name: &str) -> CommandCategory {
         "processes" | "approvals" | "agents" | "mcp" | "plugins" | "skills" | "subagents"
         | "todos" | "voice" => CommandCategory::Tools,
         "code-review" | "security-review" | "simplify" | "verify" => CommandCategory::Review,
-        "effort" | "colorscheme" | "doctor" | "math" | "model" | "model-plan" | "reload"
-        | "share" => CommandCategory::Settings,
+        "effort" | "colorscheme" | "config" | "doctor" | "math" | "model" | "model-plan"
+        | "reload" | "share" => CommandCategory::Settings,
         _ => CommandCategory::Custom,
     }
 }
@@ -3771,6 +3777,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/init",
                 description: "draft AGENTS.md; you review before sending",
+            },
+            HelpEntry {
+                key: "/config [project|path]",
+                description: "edit the config in $EDITOR (/config project: this workspace)",
             },
             HelpEntry {
                 key: "/new-worktree",

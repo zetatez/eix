@@ -449,6 +449,10 @@ impl App {
                 self.command_init();
                 true
             }
+            "config" => {
+                self.command_config(args, tx);
+                true
+            }
             "sessions" => {
                 self.open_picker(PickerKind::Sessions, tx);
                 true
@@ -1153,6 +1157,65 @@ already exists, update it in place rather than rewriting it from scratch.";
         self.focus = Focus::Input;
         self.reset_history();
         self.status = "review the /init prompt, then press Enter to run it".into();
+    }
+
+    /// `/config [project] [path]` hands the config file to `$EDITOR`, hosted by
+    /// the terminal eix was started from, so the editor gets a window of the
+    /// same kind the TUI is running in. `path` only prints where the file is.
+    pub(super) fn command_config(&mut self, args: &str, tx: &UnboundedSender<Command>) {
+        let mut project = false;
+        let mut print_only = false;
+        for option in args.split_whitespace() {
+            match option.to_ascii_lowercase().as_str() {
+                "project" => project = true,
+                "path" => print_only = true,
+                other => {
+                    self.status = format!("config: unknown option {other} (project, path)");
+                    return;
+                }
+            }
+        }
+        let path = if project {
+            let cwd = self
+                .status_session()
+                .map(|session| session.cwd.clone())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            super::config_file::project_config_file(&cwd)
+        } else {
+            // `--config` / `EIX_CONFIG` win, exactly like the daemon's loader.
+            self.config_path
+                .clone()
+                .unwrap_or_else(eix_core::config::default_config_path)
+        };
+        if print_only {
+            self.status = format!("config: {}", path.display());
+            return;
+        }
+        // The file may not exist yet: an empty one is a valid config, and the
+        // editor must open a real path instead of a directory that is missing.
+        if let Err(err) = super::config_file::ensure_file(&path) {
+            self.status = format!("cannot create {}: {err}", path.display());
+            return;
+        }
+        let cwd = path
+            .parent()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default();
+        match super::config_file::open(&path, &cwd) {
+            Ok(opened) => {
+                self.force_clear = true;
+                if opened.finished {
+                    // The editor held this terminal, so the file is saved and
+                    // the daemon can pick it up without another keystroke.
+                    self.status = format!("edited {}", path.display());
+                    let _ = tx.send(Command::ReloadConfig);
+                } else {
+                    self.status = format!("editing {} in {}", path.display(), opened.target);
+                }
+            }
+            Err(err) => self.status = format!("config: {err:#}"),
+        }
     }
 
     pub(super) fn command_mode(&mut self, args: &str, tx: &UnboundedSender<Command>) {

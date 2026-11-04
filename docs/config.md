@@ -506,3 +506,33 @@ $ eix --config ./scratch.toml doctor
 
 An explicit config replaces the whole merge chain: the global file and every project layer are
 ignored, which makes it the right tool for reproducing a report.
+
+## 19. Editing the config from the TUI
+
+```text
+/config            edit the global file (or --config / EIX_CONFIG when set)
+/config project    edit the project layer for the focused session's workspace
+/config path       print the path without opening an editor
+```
+
+`/config` hands the file to `$VISUAL`, then `$EDITOR`, and finally `nvim`. A missing file is created
+with a comment header first, so the editor never opens a nonexistent path or a directory that does
+not exist yet.
+
+The editor gets a window of the kind eix itself is running in, detected from the variables that
+terminal sets rather than from `$TERM` alone:
+
+| Host | Opens |
+| --- | --- |
+| tmux (`$TMUX`) | `tmux new-window`, next to the running eix |
+| kitty, WezTerm, Ghostty, Alacritty, foot, Konsole, GNOME Terminal | a new window, or a new tab, of that terminal |
+| anything else (a plain TTY, SSH, an unknown emulator) | the current terminal, which eix hands over until the editor exits |
+
+A multiplexer wins over the emulator it runs inside, so `/config` inside tmux lands in the session
+you are already in. If the emulator's CLI cannot be spawned, eix falls back to handing over the
+current terminal instead of failing.
+
+When the editor held the current terminal, `/config` returns only after the editor exits and then
+asks the daemon to reload, so the edit takes effect without `/reload`. A window opened elsewhere
+outlives the command; run `/reload` once you have saved. Either way `eix doctor` remains the way to
+confirm what the merged config actually is.

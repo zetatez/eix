@@ -9727,6 +9727,32 @@ fn session_pane(id: &str, name: &str) -> SessionView {
 }
 
 #[test]
+fn config_reports_the_path_it_would_edit_without_launching_an_editor() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.config_path = Some("/tmp/eix-explicit/config.toml".into());
+
+    // `path` is a question, not an edit: it must answer without handing the
+    // terminal to an editor.
+    assert!(app.handle_command_text("/config path", &tx, true));
+    assert_eq!(app.status, "config: /tmp/eix-explicit/config.toml");
+
+    // The project layer belongs to the focused session's workspace.
+    assert!(app.handle_command_text("/config project path", &tx, true));
+    assert_eq!(app.status, "config: /tmp/.eix/config.toml");
+
+    // A typo says so instead of silently editing the global file.
+    assert!(app.handle_command_text("/config projects", &tx, true));
+    assert!(
+        app.status.contains("unknown option projects"),
+        "{}",
+        app.status
+    );
+}
+
+#[test]
 fn cleanup_deletes_a_created_session_that_was_never_used() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
