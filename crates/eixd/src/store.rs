@@ -43,12 +43,57 @@ pub struct StoreStats {
     pub db_bytes: u64,
 }
 
+/// Capability level carried by a paired credential. Levels nest: `Approve`
+/// implies `Submit`, which implies `Read`. `Full` is the trusted owner level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenScope {
+    Read,
+    Submit,
+    Approve,
+    Full,
+}
+
+impl TokenScope {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "read" | "read-only" | "read_only" => Some(Self::Read),
+            "submit" | "write" => Some(Self::Submit),
+            "approve" | "approval" => Some(Self::Approve),
+            "full" | "admin" => Some(Self::Full),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Submit => "submit",
+            Self::Approve => "approve",
+            Self::Full => "full",
+        }
+    }
+
+    /// Whether a credential holding `self` may perform an operation that needs
+    /// `needed`.
+    pub fn allows(self, needed: Self) -> bool {
+        self >= needed
+    }
+
+    /// Rows written by this version always hold a known value; anything else
+    /// (a hand-edited database) keeps the historical, unrestricted behavior.
+    fn from_db(value: &str) -> Self {
+        Self::parse(value).unwrap_or(Self::Full)
+    }
+}
+
 /// A long-lived credential minted by pairing. Only the hash is stored; the
 /// plaintext token is shown once and then lives with the client.
 #[derive(Debug, Clone, Serialize)]
 pub struct ClientToken {
     pub id: String,
     pub name: String,
+    pub scope: TokenScope,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
     pub revoked: bool,
@@ -258,6 +303,7 @@ impl Store {
                 id           TEXT PRIMARY KEY,
                 name         TEXT NOT NULL,
                 token_hash   TEXT NOT NULL UNIQUE,
+                scope        TEXT NOT NULL DEFAULT 'full',
                 created_at   INTEGER NOT NULL,
                 last_used_at INTEGER,
                 revoked_at   INTEGER
@@ -303,6 +349,14 @@ impl Store {
             [],
         )?;
         add_column(&conn, "events", "undone", "INTEGER NOT NULL DEFAULT 0")?;
+        // Pairing tokens predate capability scopes and were unrestricted, so
+        // existing rows keep the `full` level.
+        add_column(
+            &conn,
+            "client_tokens",
+            "scope",
+            "TEXT NOT NULL DEFAULT 'full'",
+        )?;
         migrate_session_modes(&conn)?;
         migrate_session_mode_names(&conn)?;
         drop_legacy_search_index(&conn)?;
@@ -1935,16 +1989,27 @@ impl Store {
     /// Register a paired client. `token_hash` is the SHA-256 of the plaintext
     /// token, which the caller shows to the client exactly once.
     pub fn create_client_token(&self, name: &str, token_hash: &str) -> Result<ClientToken> {
+        self.create_client_token_scoped(name, token_hash, TokenScope::Full)
+    }
+
+    /// Register a paired client at an explicit capability level.
+    pub fn create_client_token_scoped(
+        &self,
+        name: &str,
+        token_hash: &str,
+        scope: TokenScope,
+    ) -> Result<ClientToken> {
         let id = format!("ct_{}", &Uuid::new_v4().simple().to_string()[..12]);
         let now = now_ms();
         self.conn().execute(
-            "INSERT INTO client_tokens (id, name, token_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![id, name, token_hash, now],
+            "INSERT INTO client_tokens (id, name, token_hash, scope, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![id, name, token_hash, scope.as_str(), now],
         )?;
         Ok(ClientToken {
             id,
             name: name.to_string(),
+            scope,
             created_at: now,
             last_used_at: None,
             revoked: false,
@@ -1957,7 +2022,7 @@ impl Store {
         let conn = self.conn();
         let row = conn
             .query_row(
-                "SELECT id, name, created_at, last_used_at, revoked_at
+                "SELECT id, name, scope, created_at, last_used_at, revoked_at
                  FROM client_tokens WHERE token_hash = ?1",
                 params![token_hash],
                 row_to_client_token,
@@ -1994,7 +2059,7 @@ impl Store {
     pub fn list_client_tokens(&self) -> Result<Vec<ClientToken>> {
         let conn = self.conn();
         let mut statement = conn.prepare(
-            "SELECT id, name, created_at, last_used_at, revoked_at
+            "SELECT id, name, scope, created_at, last_used_at, revoked_at
              FROM client_tokens ORDER BY created_at DESC",
         )?;
         let rows = statement.query_map([], row_to_client_token)?;
@@ -2167,12 +2232,14 @@ impl Store {
 }
 
 fn row_to_client_token(row: &Row<'_>) -> rusqlite::Result<ClientToken> {
+    let scope: String = row.get(2)?;
     Ok(ClientToken {
         id: row.get(0)?,
         name: row.get(1)?,
-        created_at: row.get(2)?,
-        last_used_at: row.get(3)?,
-        revoked: row.get::<_, Option<i64>>(4)?.is_some(),
+        scope: TokenScope::from_db(&scope),
+        created_at: row.get(3)?,
+        last_used_at: row.get(4)?,
+        revoked: row.get::<_, Option<i64>>(5)?.is_some(),
     })
 }
 

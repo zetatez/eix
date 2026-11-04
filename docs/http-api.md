@@ -96,7 +96,7 @@ drift; `/rpc` remains the escape hatch for anything not listed here.
 | Method | Path | Status | Purpose |
 | --- | --- | --- | --- |
 | `GET` | `/api/v1/health` | 200 | Liveness (no auth) |
-| `GET` | `/api/v1/sessions` | 200 | Session array; `?include_archived=1` |
+| `GET` | `/api/v1/sessions` | 200 | `{items, next_cursor}`; `?include_archived=1`, `?limit=1-200`, `?cursor=` |
 | `POST` | `/api/v1/sessions` | 201 | Create; `Location` points at the new session |
 | `GET` | `/api/v1/sessions/{id}` | 200 | One session |
 | `PATCH` | `/api/v1/sessions/{id}` | 200 | `{"name"}` or `{"mode"}` |
@@ -110,8 +110,35 @@ drift; `/rpc` remains the escape hatch for anything not listed here.
 | `GET` | `/api/v1/stats` | 200 | Aggregate statistics |
 | `GET` | `/api/v1/models` | 200 | Model catalog |
 
-Failures use `{"error":{"code","message"}}` with `400` (invalid params/JSON), `401`, `403`, `404`
-(`not_found`), `409` (`busy`) or `429`, so clients can branch on the status.
+Failures are RFC 9457 `application/problem+json` bodies: `type`, `title`, `status`, `detail`, plus
+`code` (the stable RPC error code). Statuses are `400` (invalid params/JSON), `401`, `403`, `404`
+(`not_found`), `405` (path exists, wrong method — the `Allow` header lists the methods), `409`
+(`busy`) and `429` (with `Retry-After`).
+
+Send `Idempotency-Key: <value>` on a mutation to retry it safely: the daemon replays the first
+result for ten minutes with `Idempotent-Replayed: true`, so a timed-out `POST /prompts` never
+submits twice.
+
+Pagination: `GET /sessions` returns at most `limit` (default 50) sessions. Pass `next_cursor` back
+as `cursor` until it is `null`.
+
+### Token scopes
+
+The configured `[server] token` is the owner credential and holds `full`. Pairing codes carry a
+scope (`read`, `submit`, `approve`, `full`, default `full` so existing tools keep working) and the
+redeemer may narrow it but
+never widen it:
+
+- `read` — list and inspect sessions, events, diffs, todos, stats and models.
+- `submit` — everything `read` allows, plus creating sessions, submitting prompts and cancelling
+  turns.
+- `approve` — everything `submit` allows, plus answering approvals, running shell tools and
+  spawning sub-agents.
+- `full` — everything `approve` allows, plus minting and revoking pairing codes, creating shares
+  and reloading daemon configuration.
+
+Mint a code at the desired level with `pair.create` (`{"name":"ci","scope":"read"}`); `POST /pair`
+accepts an optional `scope` that can only lower it.
 
 ```bash
 B=http://127.0.0.1:7421/api/v1

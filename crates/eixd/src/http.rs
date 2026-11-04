@@ -32,6 +32,7 @@ use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
 use crate::server::Daemon;
+use crate::store::TokenScope;
 
 const MAX_HEAD: usize = 64 * 1024;
 const MAX_BODY: usize = 8 * 1024 * 1024;
@@ -105,6 +106,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     let mut chunked = false;
     let mut auth: Option<String> = None;
     let mut cookie: Option<String> = None;
+    let mut idempotency_key: Option<String> = None;
     for line in lines {
         let Some((key, value)) = line.split_once(':') else {
             continue;
@@ -127,6 +129,12 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             }
             "x-eix-token" => auth = Some(value.to_string()),
             "cookie" => cookie = Some(value.to_string()),
+            "idempotency-key" => {
+                let key = value.trim();
+                if !key.is_empty() && key.len() <= 128 {
+                    idempotency_key = Some(key.to_string());
+                }
+            }
             _ => {}
         }
     }
@@ -198,6 +206,20 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
                 .await
             }
         };
+        let scope = params
+            .get("scope")
+            .and_then(Value::as_str)
+            .map(|value| {
+                TokenScope::parse(value)
+                    .ok_or_else(|| "scope must be one of read, submit, approve, full".to_string())
+            })
+            .transpose();
+        let scope = match scope {
+            Ok(scope) => scope,
+            Err(message) => {
+                return write_json(&mut writer, 400, &json!({ "error": message })).await;
+            }
+        };
         let code = params
             .get("code")
             .and_then(Value::as_str)
@@ -206,7 +228,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             .get("name")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        return match daemon.pair_client(code, name) {
+        return match daemon.pair_client(code, name, scope) {
             Ok((paired, client)) => {
                 write_json(
                     &mut writer,
@@ -218,27 +240,32 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             Err(err) => {
                 let (status, code) = pair_error(&err);
                 eprintln!("http: pair rejected: {err:#}");
-                write_json(
+                write_json_with_headers(
                     &mut writer,
                     status,
                     &serde_json::json!({ "error": code, "message": format!("{err:#}") }),
+                    if status == 429 {
+                        "Retry-After: 60\r\n"
+                    } else {
+                        ""
+                    },
                 )
                 .await
             }
         };
     }
 
-    if !auth
+    let Some(scope) = auth
         .as_deref()
-        .is_some_and(|given| daemon.accepts_token(given, Some(token)))
-    {
+        .and_then(|given| daemon.token_scope(given, Some(token)))
+    else {
         return write_json(
             &mut writer,
             401,
             &serde_json::json!({ "error": "unauthorized" }),
         )
         .await;
-    }
+    };
 
     if path == "/stats" && method == "GET" {
         return match daemon.stats().await {
@@ -292,6 +319,8 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             &method,
             &path,
             &query,
+            scope,
+            idempotency_key.as_deref(),
         )
         .await;
     }
@@ -324,7 +353,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     match parse_payload(value) {
         Err(message) => write_json(&mut writer, 400, &json!({ "error": message })).await,
         Ok(Payload::Single(request)) => {
-            let response = daemon.handle_remote(&request).await;
+            let response = daemon.handle_remote_scoped(&request, scope).await;
             write_json(&mut writer, 200, &response).await
         }
         Ok(Payload::Batch(requests)) => {
@@ -332,7 +361,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             // `prompt.submit` for the new id behaves like two round trips.
             let mut responses = Vec::with_capacity(requests.len());
             for request in requests {
-                responses.push(daemon.handle_remote(&request).await);
+                responses.push(daemon.handle_remote_scoped(&request, scope).await);
             }
             write_json(&mut writer, 200, &responses).await
         }
@@ -372,11 +401,15 @@ fn parse_payload(value: Value) -> std::result::Result<Payload, String> {
     Ok(Payload::Batch(requests))
 }
 
-/// One `/api/v1` failure, already mapped to an HTTP status.
+/// One `/api/v1` failure, already mapped to an HTTP status. The body follows
+/// RFC 9457 (`application/problem+json`) so generic HTTP clients can read it
+/// without a schema; `code` keeps the stable RPC error code.
 struct RestError {
     status: u16,
     code: String,
     message: String,
+    /// Value for `Allow` when a path exists but not for this method.
+    allow: Option<String>,
 }
 
 impl RestError {
@@ -385,7 +418,31 @@ impl RestError {
             status,
             code: code.to_string(),
             message: message.into(),
+            allow: None,
         }
+    }
+
+    fn problem(&self) -> Value {
+        json!({
+            "type": "about:blank",
+            "title": status_reason(self.status),
+            "status": self.status,
+            "detail": self.message,
+            "code": self.code,
+        })
+    }
+
+    fn headers(&self) -> String {
+        let mut headers = String::new();
+        if let Some(allow) = &self.allow {
+            headers.push_str(&format!("Allow: {allow}\r\n"));
+        }
+        // The only rate limiter in the daemon is the pairing window, which
+        // resets a minute later.
+        if self.status == 429 {
+            headers.push_str("Retry-After: 60\r\n");
+        }
+        headers
     }
 }
 
@@ -395,7 +452,8 @@ fn rest_status(code: &str) -> u16 {
     match code {
         "unauthorized" => 401,
         "forbidden" => 403,
-        "not_found" | "method_not_found" => 404,
+        "not_found" => 404,
+        "method_not_found" => 405,
         "busy" => 409,
         "rate_limited" => 429,
         "invalid_params" | "invalid_export" | "bad_request" => 400,
@@ -404,10 +462,12 @@ fn rest_status(code: &str) -> u16 {
 }
 
 async fn rest_fail(writer: &mut tokio::net::tcp::OwnedWriteHalf, err: RestError) -> Result<()> {
-    write_json(
+    write_json_mime(
         writer,
         err.status,
-        &json!({ "error": { "code": err.code, "message": err.message } }),
+        &err.problem(),
+        "application/problem+json",
+        &err.headers(),
     )
     .await
 }
@@ -418,8 +478,11 @@ async fn rest_call(
     daemon: &Arc<Daemon>,
     method: &str,
     params: Value,
+    scope: TokenScope,
 ) -> std::result::Result<Value, RestError> {
-    let response = daemon.handle_remote(&Request::new(0, method, params)).await;
+    let response = daemon
+        .handle_remote_scoped(&Request::new(0, method, params), scope)
+        .await;
     if let Some(error) = response.error {
         return Err(RestError::new(
             rest_status(&error.code),
@@ -479,6 +542,8 @@ async fn rest_route(
     method: &str,
     path: &str,
     query: &BTreeMap<String, Vec<String>>,
+    scope: TokenScope,
+    idempotency_key: Option<&str>,
 ) -> Result<()> {
     let rest = path
         .strip_prefix("/api/v1")
@@ -498,60 +563,93 @@ async fn rest_route(
     };
     let call = |method: &'static str, params: Value| {
         let daemon = Arc::clone(&daemon);
-        async move { rest_call(&daemon, method, params).await }
+        async move { rest_call(&daemon, method, params, scope).await }
     };
-    let outcome =
-        match (method, route.as_slice()) {
-            ("GET", ["health"]) => Ok((
-                200,
-                json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
-                String::new(),
-            )),
-            ("GET", ["stats"]) => call("stats", json!({}))
-                .await
-                .map(|value| (200, value, String::new())),
-            ("GET", ["models"]) => call("model.list", json!({}))
-                .await
-                .map(|value| (200, value, String::new())),
-            ("GET", ["sessions"]) => {
-                let include_archived = query
-                    .get("include_archived")
-                    .and_then(|values| values.first())
-                    .is_some_and(|value| value == "1" || value == "true");
-                call(
-                    "session.list",
-                    json!({ "include_archived": include_archived }),
+    // Replaying a mutation after a timeout must not run it twice. Only
+    // non-GET calls are cached, and only when the caller supplied a key.
+    if let Some(key) = idempotency_key.filter(|_| method != "GET") {
+        let cache_key = format!("{key}\u{0}{method}\u{0}{path}");
+        if let Some((status, replay)) = daemon.idempotent_replay(&cache_key) {
+            // Consume the retried body before answering; closing a socket with
+            // unread bytes can reset the connection and lose the response.
+            let _ = read_body(reader, writer, body_prefix, content_length, expect_continue).await;
+            return write_json_with_headers(
+                writer,
+                status,
+                &replay,
+                "Idempotent-Replayed: true\r\n",
+            )
+            .await;
+        }
+    }
+    let outcome = match (method, route.as_slice()) {
+        ("GET", ["health"]) => Ok((
+            200,
+            json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
+            String::new(),
+        )),
+        ("GET", ["stats"]) => call("stats", json!({}))
+            .await
+            .map(|value| (200, value, String::new())),
+        ("GET", ["models"]) => call("model.list", json!({}))
+            .await
+            .map(|value| (200, value, String::new())),
+        ("GET", ["sessions"]) => {
+            let include_archived = query
+                .get("include_archived")
+                .and_then(|values| values.first())
+                .is_some_and(|value| value == "1" || value == "true");
+            // A bare array with no bound turns into thousands of rows on a
+            // long-lived daemon, so pages are capped and the cursor is the
+            // offset of the next page.
+            let limit = number("limit").unwrap_or(50).clamp(1, 200) as usize;
+            let offset = number("cursor").or_else(|| number("offset")).unwrap_or(0) as usize;
+            call(
+                "session.list",
+                json!({ "include_archived": include_archived }),
+            )
+            .await
+            .map(|value| {
+                let mut sessions = value.get("sessions").cloned().unwrap_or(json!([]));
+                if let Some(list) = sessions.as_array_mut() {
+                    list.retain(|session| {
+                        session.get("archived").and_then(Value::as_bool) != Some(true)
+                            || include_archived
+                    });
+                }
+                let total = sessions.as_array().map(Vec::len).unwrap_or(0);
+                let items: Vec<Value> = sessions
+                    .as_array_mut()
+                    .map(|list| list.drain(..).skip(offset).take(limit).collect())
+                    .unwrap_or_default();
+                let next = offset + items.len();
+                let next_cursor = (next < total).then(|| next.to_string());
+                (
+                    200,
+                    json!({ "items": items, "next_cursor": next_cursor }),
+                    String::new(),
                 )
-                .await
-                .map(|value| {
-                    let mut sessions = value.get("sessions").cloned().unwrap_or(json!([]));
-                    if let Some(list) = sessions.as_array_mut() {
-                        list.retain(|session| {
-                            session.get("archived").and_then(Value::as_bool) != Some(true)
-                                || include_archived
-                        });
-                    }
-                    (200, sessions, String::new())
-                })
-            }
-            ("POST", ["sessions"]) => {
-                let Some(body) =
-                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
-                else {
-                    return Ok(());
-                };
-                let params = if body.is_null() { json!({}) } else { body };
-                call("session.create", params).await.map(|value| {
-                    let id = value
-                        .pointer("/session/id")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string();
-                    let session = value.get("session").cloned().unwrap_or(Value::Null);
-                    (201, session, format!("Location: /api/v1/sessions/{id}\r\n"))
-                })
-            }
-            ("GET", ["sessions", id]) => call("session.get", json!({ "session_id": id }))
+            })
+        }
+        ("POST", ["sessions"]) => {
+            let Some(body) =
+                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            let params = if body.is_null() { json!({}) } else { body };
+            call("session.create", params).await.map(|value| {
+                let id = value
+                    .pointer("/session/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let session = value.get("session").cloned().unwrap_or(Value::Null);
+                (201, session, format!("Location: /api/v1/sessions/{id}\r\n"))
+            })
+        }
+        ("GET", ["sessions", id]) => {
+            call("session.get", json!({ "session_id": id }))
                 .await
                 .map(|value| {
                     (
@@ -559,125 +657,152 @@ async fn rest_route(
                         value.get("session").cloned().unwrap_or(value),
                         String::new(),
                     )
-                }),
-            ("PATCH", ["sessions", id]) => {
-                let Some(body) =
-                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
-                else {
-                    return Ok(());
-                };
-                if let Some(name) = body_str(&body, "name") {
-                    call("session.rename", json!({ "session_id": id, "name": name })).await
-                } else if let Some(mode) = body_str(&body, "mode") {
-                    call("session.mode", json!({ "session_id": id, "mode": mode })).await
-                } else {
-                    Err(RestError::new(
-                        400,
-                        "invalid_params",
-                        "provide `name` or `mode`",
-                    ))
-                }
-                .map(|value| {
-                    (
-                        200,
-                        value.get("session").cloned().unwrap_or(value),
-                        String::new(),
-                    )
                 })
+        }
+        ("PATCH", ["sessions", id]) => {
+            let Some(body) =
+                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            if let Some(name) = body_str(&body, "name") {
+                call("session.rename", json!({ "session_id": id, "name": name })).await
+            } else if let Some(mode) = body_str(&body, "mode") {
+                call("session.mode", json!({ "session_id": id, "mode": mode })).await
+            } else {
+                Err(RestError::new(
+                    400,
+                    "invalid_params",
+                    "provide `name` or `mode`",
+                ))
             }
-            ("DELETE", ["sessions", id]) => call("session.delete", json!({ "session_id": id }))
-                .await
-                .map(|_| (204, Value::Null, String::new())),
-            ("GET", ["sessions", id, "events"]) => {
-                let mut params = json!({ "session_id": id });
-                if let Some(value) = number("after_seq") {
-                    params["after_seq"] = json!(value);
-                }
-                if let Some(value) = number("before_seq") {
-                    params["before_seq"] = json!(value);
-                }
-                if let Some(value) = number("limit") {
-                    params["limit"] = json!(value);
-                }
-                call("session.events", params)
-                    .await
-                    .map(|value| (200, value, String::new()))
-            }
-            ("POST", ["sessions", id, "prompts"]) => {
-                let Some(body) =
-                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
-                else {
-                    return Ok(());
-                };
-                let text = body_str(&body, "text").unwrap_or_default();
-                let images = body.get("images").cloned().unwrap_or(json!([]));
-                call(
-                    "prompt.submit",
-                    json!({ "session_id": id, "text": text, "images": images }),
+            .map(|value| {
+                (
+                    200,
+                    value.get("session").cloned().unwrap_or(value),
+                    String::new(),
                 )
+            })
+        }
+        ("DELETE", ["sessions", id]) => call("session.delete", json!({ "session_id": id }))
+            .await
+            .map(|_| (204, Value::Null, String::new())),
+        ("GET", ["sessions", id, "events"]) => {
+            let mut params = json!({ "session_id": id });
+            if let Some(value) = number("after_seq") {
+                params["after_seq"] = json!(value);
+            }
+            if let Some(value) = number("before_seq") {
+                params["before_seq"] = json!(value);
+            }
+            if let Some(value) = number("limit") {
+                params["limit"] = json!(value);
+            }
+            call("session.events", params)
                 .await
-                .map(|value| (202, value, String::new()))
-            }
-            ("DELETE", ["sessions", id, "prompts"]) => {
-                call("prompt.cancel", json!({ "session_id": id }))
-                    .await
-                    .map(|value| (200, value, String::new()))
-            }
-            ("POST", ["sessions", id, "wait"]) => {
-                let Some(body) =
-                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
-                else {
-                    return Ok(());
-                };
-                let mut params = json!({ "session_id": id });
-                for key in ["turn_id", "timeout_secs", "stop_on_attention"] {
-                    if let Some(value) = body.get(key) {
-                        params[key] = value.clone();
-                    }
-                }
-                call("session.wait", params)
-                    .await
-                    .map(|value| (200, value, String::new()))
-            }
-            ("GET", ["sessions", id, "approvals"]) => {
-                call("approval.list", json!({ "session_id": id }))
-                    .await
-                    .map(|value| (200, value, String::new()))
-            }
-            ("POST", ["sessions", id, "approvals", approval_id]) => {
-                let Some(body) =
-                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
-                else {
-                    return Ok(());
-                };
-                let decision = body_str(&body, "decision").unwrap_or_default();
-                let mut params = json!({
-                    "session_id": id,
-                    "approval_id": approval_id,
-                    "decision": decision,
-                });
-                for key in ["reason", "scope"] {
-                    if let Some(value) = body.get(key) {
-                        params[key] = value.clone();
-                    }
-                }
-                call("approval.respond", params)
-                    .await
-                    .map(|value| (200, value, String::new()))
-            }
-            _ => {
-                return rest_fail(
-                    writer,
-                    RestError::new(404, "not_found", format!("no route for {method} {path}")),
-                )
+                .map(|value| (200, value, String::new()))
+        }
+        ("POST", ["sessions", id, "prompts"]) => {
+            let Some(body) =
+                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            let text = body_str(&body, "text").unwrap_or_default();
+            let images = body.get("images").cloned().unwrap_or(json!([]));
+            call(
+                "prompt.submit",
+                json!({ "session_id": id, "text": text, "images": images }),
+            )
+            .await
+            .map(|value| (202, value, String::new()))
+        }
+        ("DELETE", ["sessions", id, "prompts"]) => {
+            call("prompt.cancel", json!({ "session_id": id }))
                 .await
+                .map(|value| (200, value, String::new()))
+        }
+        ("POST", ["sessions", id, "wait"]) => {
+            let Some(body) =
+                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            let mut params = json!({ "session_id": id });
+            for key in ["turn_id", "timeout_secs", "stop_on_attention"] {
+                if let Some(value) = body.get(key) {
+                    params[key] = value.clone();
+                }
             }
-        };
+            call("session.wait", params)
+                .await
+                .map(|value| (200, value, String::new()))
+        }
+        ("GET", ["sessions", id, "approvals"]) => {
+            call("approval.list", json!({ "session_id": id }))
+                .await
+                .map(|value| (200, value, String::new()))
+        }
+        ("POST", ["sessions", id, "approvals", approval_id]) => {
+            let Some(body) =
+                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            let decision = body_str(&body, "decision").unwrap_or_default();
+            let mut params = json!({
+                "session_id": id,
+                "approval_id": approval_id,
+                "decision": decision,
+            });
+            for key in ["reason", "scope"] {
+                if let Some(value) = body.get(key) {
+                    params[key] = value.clone();
+                }
+            }
+            call("approval.respond", params)
+                .await
+                .map(|value| (200, value, String::new()))
+        }
+        _ => {
+            let allow = rest_allow(&route);
+            let mut err = match &allow {
+                Some(_) => RestError::new(
+                    405,
+                    "method_not_found",
+                    format!("{method} is not supported on {path}"),
+                ),
+                None => RestError::new(404, "not_found", format!("no route for {method} {path}")),
+            };
+            err.allow = allow;
+            return rest_fail(writer, err).await;
+        }
+    };
     match outcome {
         Ok((204, _, _)) => write_empty(writer, 204).await,
-        Ok((status, value, extra)) => write_json_with_headers(writer, status, &value, &extra).await,
+        Ok((status, value, extra)) => {
+            if let Some(key) = idempotency_key.filter(|_| method != "GET") {
+                daemon.idempotent_record(format!("{key}\u{0}{method}\u{0}{path}"), status, &value);
+            }
+            write_json_with_headers(writer, status, &value, &extra).await
+        }
         Err(err) => rest_fail(writer, err).await,
     }
+}
+
+/// Methods a known REST path accepts, for the `Allow` header on a 405.
+/// `None` means the path itself is unknown, which stays a 404.
+fn rest_allow(route: &[&str]) -> Option<String> {
+    let allow = match route {
+        ["health"] | ["stats"] | ["models"] => "GET",
+        ["sessions"] => "GET, POST",
+        ["sessions", _] => "GET, PATCH, DELETE",
+        ["sessions", _, "events"] | ["sessions", _, "approvals"] => "GET",
+        ["sessions", _, "prompts"] => "POST, DELETE",
+        ["sessions", _, "wait"] | ["sessions", _, "approvals", _] => "POST",
+        _ => return None,
+    };
+    Some(allow.to_string())
 }
 
 /// Routes under `/share/<id>`. Authentication is the share cookie, not the
@@ -1541,7 +1666,7 @@ fn openapi_rest_paths() -> serde_json::Map<String, Value> {
     let paths = json!({
             "/api/v1/sessions": {
                 "get": {
-                    "summary": "List sessions as a JSON array",
+                    "summary": "One page of sessions",
                     "security": secured,
                     "parameters": [
                         {
@@ -1549,26 +1674,47 @@ fn openapi_rest_paths() -> serde_json::Map<String, Value> {
                             "in": "query",
                             "required": false,
                             "schema": { "type": "boolean" }
+                        },
+                        {
+                            "name": "limit",
+                            "in": "query",
+                            "required": false,
+                            "description": "Page size, 1-200 (default 50)",
+                            "schema": { "type": "integer", "minimum": 1, "maximum": 200 }
+                        },
+                        {
+                            "name": "cursor",
+                            "in": "query",
+                            "required": false,
+                            "description": "`next_cursor` from the previous page",
+                            "schema": { "type": "string" }
                         }
                     ],
                     "responses": {
                         "200": {
-                            "description": "Sessions",
+                            "description": "Sessions plus the cursor for the next page",
                             "content": {
                                 "application/json": {
-                                    "schema": {
-                                        "type": "array",
-                                        "items": { "type": "object", "additionalProperties": true }
-                                    }
+                                    "schema": { "$ref": "#/components/schemas/SessionPage" }
                                 }
                             }
                         },
-                        "401": { "description": "Missing or invalid token" }
+                        "401": { "description": "Missing or invalid token" },
+                        "405": { "description": "Method not allowed; see `Allow`" }
                     }
                 },
                 "post": {
                     "summary": "Create a session",
                     "security": secured,
+                    "parameters": [
+                        {
+                            "name": "Idempotency-Key",
+                            "in": "header",
+                            "required": false,
+                            "description": "Repeat a create safely. The first result is replayed for 10 minutes with `Idempotent-Replayed: true`.",
+                            "schema": { "type": "string", "maxLength": 128 }
+                        }
+                    ],
                     "requestBody": {
                         "required": true,
                         "content": { "application/json": { "schema": { "type": "object" } } }
@@ -1582,7 +1728,8 @@ fn openapi_rest_paths() -> serde_json::Map<String, Value> {
                                 }
                             }
                         },
-                        "400": { "description": "Invalid request" }
+                        "400": { "description": "Invalid request", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } },
+                        "405": { "description": "Method not allowed; see `Allow`" }
                     }
                 }
             },
@@ -1810,6 +1957,32 @@ fn openapi_base_document() -> Value {
                 }
             },
             "schemas": {
+                "Problem": {
+                    "type": "object",
+                    "description": "RFC 9457 problem details; `code` is the stable RPC error code.",
+                    "required": ["type", "title", "status", "detail"],
+                    "properties": {
+                        "type": { "type": "string" },
+                        "title": { "type": "string" },
+                        "status": { "type": "integer" },
+                        "detail": { "type": "string" },
+                        "code": { "type": "string" }
+                    }
+                },
+                "SessionPage": {
+                    "type": "object",
+                    "required": ["items", "next_cursor"],
+                    "properties": {
+                        "items": {
+                            "type": "array",
+                            "items": { "type": "object", "additionalProperties": true }
+                        },
+                        "next_cursor": {
+                            "type": ["string", "null"],
+                            "description": "Pass as `cursor`; `null` means the last page."
+                        }
+                    }
+                },
                 "Error": {
                     "type": "object",
                     "required": ["error"],
@@ -2172,10 +2345,20 @@ async fn write_json_with_headers<T: serde::Serialize>(
     value: &T,
     extra: &str,
 ) -> Result<()> {
+    write_json_mime(writer, status, value, "application/json", extra).await
+}
+
+async fn write_json_mime<T: serde::Serialize>(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    value: &T,
+    mime: &str,
+    extra: &str,
+) -> Result<()> {
     let body = serde_json::to_vec(value).context("cannot encode response")?;
     let reason = status_reason(status);
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{CORS}{extra}\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n{CORS}{extra}\r\n",
         body.len()
     );
     let mut response = head.into_bytes();
@@ -2247,10 +2430,14 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 fn status_reason(status: u16) -> &'static str {
     match status {
         200 => "OK",
+        201 => "Created",
+        202 => "Accepted",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         409 => "Conflict",
         413 => "Payload Too Large",
         415 => "Unsupported Media Type",

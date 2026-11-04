@@ -73,7 +73,7 @@ use crate::process::ProcessRegistry;
 use crate::provider::{Provider, ProviderError, RetryClass};
 use crate::snapshot::{Scope, Snapshotter};
 use crate::staging::{StagedPatch, Staging};
-use crate::store::{QueuedPromptRow, Store};
+use crate::store::{QueuedPromptRow, Store, TokenScope};
 use crate::tools;
 use eix_core::redact::redact;
 use eix_core::risk::assess_command;
@@ -618,6 +618,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         todos: Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
+        idempotent: std::sync::Mutex::new(HashMap::new()),
         worktree_creating: Mutex::new(HashSet::new()),
         integration_lock: Mutex::new(()),
         approvals: Mutex::new(HashMap::new()),
@@ -1032,6 +1033,10 @@ pub(crate) struct Daemon {
     /// a waiter that arrives just after a turn ended returns immediately
     /// instead of blocking until some later turn finishes.
     finished_turns: std::sync::Mutex<HashMap<SessionId, Value>>,
+    /// Results of REST calls carrying an `Idempotency-Key`, so a client that
+    /// retries after a timeout gets the original answer instead of a second
+    /// prompt. Bounded and short-lived: it only needs to outlive one retry.
+    idempotent: std::sync::Mutex<HashMap<String, (u16, Value, Instant)>>,
     /// Sessions whose first prompt is currently creating a worktree, so two
     /// concurrent prompts cannot create two branches.
     worktree_creating: Mutex<HashSet<SessionId>>,
@@ -1117,6 +1122,8 @@ struct PairingCode {
     /// Optional label chosen by `eix pair --name`, used when the redeemer does
     /// not send one.
     name: Option<String>,
+    /// Capability the redeemed token will carry.
+    scope: TokenScope,
 }
 
 #[derive(Debug, Default)]
@@ -3161,6 +3168,9 @@ impl Daemon {
         let mut frame = Vec::new();
         // Unix sockets are already protected by filesystem permissions.
         let mut authorized = transport == Transport::Unix;
+        // A Unix client is the local owner; a remote one earns its level from
+        // the token it presents in `auth`.
+        let mut authorized_scope = TokenScope::Full;
         loop {
             let read = read_frame(&mut reader, &mut frame, MAX_FRAME_BYTES);
             let result = if authorized {
@@ -3233,14 +3243,14 @@ impl Daemon {
                 }
             };
             if !authorized {
-                let okay = if request.method == "auth" {
+                let scope = if request.method == "auth" {
                     serde_json::from_value::<AuthParams>(request.params.clone())
                         .ok()
-                        .is_some_and(|params| self.accepts_token(&params.token, token.as_deref()))
+                        .and_then(|params| self.token_scope(&params.token, token.as_deref()))
                 } else {
-                    false
+                    None
                 };
-                if !okay {
+                let Some(scope) = scope else {
                     let _ = tx
                         .send(ServerMessage::Response(Response::err(
                             request.id,
@@ -3249,8 +3259,9 @@ impl Daemon {
                         )))
                         .await;
                     break;
-                }
+                };
                 authorized = true;
+                authorized_scope = scope;
                 // From here on this connection sees the same broadcast as a
                 // local client.
                 bus_task = Some(spawn_bus(self.bus.clone(), tx.clone(), filter.clone()));
@@ -3289,7 +3300,7 @@ impl Daemon {
                 }
                 continue;
             }
-            let response = self.handle_from(&request).await;
+            let response = self.handle_remote_scoped(&request, authorized_scope).await;
             if tx.send(ServerMessage::Response(response)).await.is_err() {
                 break;
             }
@@ -3302,29 +3313,54 @@ impl Daemon {
         let _ = writer.await;
     }
 
-    /// Accept the configured server token or an active paired-client token.
-    /// Paired tokens are hashed before lookup; the plaintext never touches the
-    /// database.
-    pub(crate) fn accepts_token(&self, given: &str, configured: Option<&str>) -> bool {
+    /// Capability granted by a credential. The configured `[server] token` is
+    /// the owner credential and always holds `full`; paired tokens carry the
+    /// level they were minted with.
+    pub(crate) fn token_scope(&self, given: &str, configured: Option<&str>) -> Option<TokenScope> {
         if configured.is_some_and(|expected| secret_eq(given, expected)) {
-            return true;
+            return Some(TokenScope::Full);
         }
         if given.trim().is_empty() {
-            return false;
+            return None;
         }
         match self.store.use_client_token(&hash_token(given)) {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
+            Ok(Some(token)) => Some(token.scope),
+            Ok(None) => None,
             Err(err) => {
                 eprintln!("eixd: cannot verify a paired client token: {err:#}");
-                false
+                None
             }
         }
     }
 
+    /// Replay the result of an earlier call with the same idempotency key.
+    /// Entries expire after ten minutes, which outlives a client's retries but
+    /// keeps the map from growing without bound.
+    pub(crate) fn idempotent_replay(&self, key: &str) -> Option<(u16, Value)> {
+        let mut entries = self
+            .idempotent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        entries.retain(|_, (_, _, at)| at.elapsed() < IDEMPOTENCY_TTL);
+        entries
+            .get(key)
+            .map(|(status, value, _)| (*status, value.clone()))
+    }
+
+    pub(crate) fn idempotent_record(&self, key: String, status: u16, value: &Value) {
+        let mut entries = self
+            .idempotent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if entries.len() >= MAX_IDEMPOTENT {
+            entries.retain(|_, (_, _, at)| at.elapsed() < IDEMPOTENCY_TTL);
+        }
+        entries.insert(key, (status, value.clone(), Instant::now()));
+    }
+
     /// Mint a one-time pairing code. Codes are short-lived and single use; the
     /// client redeems one over HTTP for a durable token.
-    fn create_pairing_code(&self, name: Option<String>) -> (String, i64) {
+    fn create_pairing_code(&self, name: Option<String>, scope: TokenScope) -> (String, i64) {
         let code = new_pairing_code();
         let expires_at = now_ms().saturating_add(PAIRING_TTL_MS);
         let name = name
@@ -3338,12 +3374,16 @@ impl Daemon {
         codes.retain(|_, entry| entry.expires_at > now);
         codes.insert(
             canonical_pairing_code(&code),
-            PairingCode { expires_at, name },
+            PairingCode {
+                expires_at,
+                name,
+                scope,
+            },
         );
         (code, expires_at)
     }
 
-    fn redeem_pairing_code(&self, code: &str) -> Result<Option<String>> {
+    fn redeem_pairing_code(&self, code: &str) -> Result<(Option<String>, TokenScope)> {
         {
             let mut failures = self
                 .pairing_failures
@@ -3382,7 +3422,9 @@ impl Daemon {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if valid {
             failures.count = 0;
-            Ok(matched.and_then(|entry| entry.name))
+            Ok(matched
+                .map(|entry| (entry.name, entry.scope))
+                .unwrap_or((None, TokenScope::Full)))
         } else {
             failures.count = failures.count.saturating_add(1);
             Err(rpc("unauthorized", "invalid or expired pairing code"))
@@ -3395,16 +3437,24 @@ impl Daemon {
         &self,
         code: &str,
         name: &str,
+        scope: Option<TokenScope>,
     ) -> Result<(String, crate::store::ClientToken)> {
-        let stored_name = self.redeem_pairing_code(code)?;
+        let (stored_name, stored_scope) = self.redeem_pairing_code(code)?;
         let name: String = name.trim().chars().take(64).collect();
         let name = if name.is_empty() {
             stored_name.unwrap_or_else(|| "paired client".to_string())
         } else {
             name
         };
+        // A redeemer may narrow what the code offered but never widen it.
+        let scope = match scope {
+            Some(given) => given.min(stored_scope),
+            None => stored_scope,
+        };
         let token = random_token();
-        let client = self.store.create_client_token(&name, &hash_token(&token))?;
+        let client = self
+            .store
+            .create_client_token_scoped(&name, &hash_token(&token), scope)?;
         Ok((token, client))
     }
 
@@ -3735,7 +3785,27 @@ impl Daemon {
         }
     }
 
-    pub(crate) async fn handle_remote(self: &Arc<Self>, request: &Request) -> Response {
+    /// Remote call carrying the capability of the credential that authorized
+    /// it. `TokenScope::Read` cannot mutate, `Submit` cannot approve or run
+    /// work outside the sandbox, `Approve` cannot change daemon credentials.
+    pub(crate) async fn handle_remote_scoped(
+        self: &Arc<Self>,
+        request: &Request,
+        scope: TokenScope,
+    ) -> Response {
+        let needed = required_scope(&request.method);
+        if !scope.allows(needed) {
+            return Response::err(
+                request.id,
+                "forbidden",
+                format!(
+                    "`{}` needs the `{}` scope; this token has `{}`",
+                    request.method,
+                    needed.as_str(),
+                    scope.as_str()
+                ),
+            );
+        }
         self.handle_from(request).await
     }
 
@@ -4201,7 +4271,21 @@ impl Daemon {
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_string);
-                let (code, expires_at) = self.create_pairing_code(name);
+                let scope = request
+                    .params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(|value| {
+                        TokenScope::parse(value).ok_or_else(|| {
+                            rpc(
+                                "invalid_params",
+                                "scope must be one of read, submit, approve, full",
+                            )
+                        })
+                    })
+                    .transpose()?
+                    .unwrap_or(TokenScope::Full);
+                let (code, expires_at) = self.create_pairing_code(name, scope);
                 let http = self
                     .config
                     .load()
@@ -4215,6 +4299,7 @@ impl Daemon {
                     "code": code,
                     "expires_at": expires_at,
                     "http": http,
+                    "scope": scope,
                 }))
             }
             "pair.list" => Ok(json!({
@@ -13688,6 +13773,79 @@ fn rpc(code: impl Into<String>, message: impl Into<String>) -> anyhow::Error {
     })
 }
 
+/// Minimum capability a remote credential needs for one method. Read-only
+/// methods are listed explicitly; everything else is treated as mutating so a
+/// new method is closed by default instead of leaking through a read token.
+fn required_scope(method: &str) -> TokenScope {
+    match method {
+        // Runs arbitrary commands or answers a permission prompt: a token that
+        // can do either can escalate itself, so both need `approve`.
+        "shell.run" | "exec_command" | "approval.respond" | "tool_search" | "use_skill"
+        | "write_stdin" | "spawn_agent" | "web_fetch" | "view_image" | "voice.refine" => {
+            TokenScope::Approve
+        }
+        // Credential and daemon-wide control stay with the owner.
+        "pair.create"
+        | "pair.revoke"
+        | "share.create"
+        | "share.stop"
+        | "config.reload"
+        | "plugin.install"
+        | "plugin.uninstall"
+        | "plugin.start"
+        | "plugin.stop"
+        | "plugin.restart"
+        | "plugin.enable"
+        | "plugin.disable"
+        | "plugin.settings.set"
+        | "mcp.set_enabled"
+        | "mcp.reload" => TokenScope::Full,
+        "hello"
+        | "ping"
+        | "stats"
+        | "doctor.report"
+        | "model.list"
+        | "session.list"
+        | "session.get"
+        | "session.events"
+        | "session.timeline"
+        | "session.todos"
+        | "session.diff"
+        | "session.input_history"
+        | "session.export"
+        | "session.wait"
+        | "approval.list"
+        | "process.list"
+        | "process.output"
+        | "context.info"
+        | "draft.get"
+        | "plugin.list"
+        | "plugin.logs"
+        | "plugin.commands"
+        | "plugin.doctor"
+        | "plugin.settings"
+        | "plugin.ui.list"
+        | "plugin.ui.render"
+        | "mcp.list"
+        | "agent.list"
+        | "schedule.list"
+        | "integration.list"
+        | "patch.get"
+        | "picker.query"
+        | "picker.preview"
+        | "share.list"
+        | "pair.list"
+        | "asr.status"
+        | "lsp.workspace"
+        | "lsp_definition"
+        | "lsp_references"
+        | "lsp_hover"
+        | "lsp_document_symbols"
+        | "prompt.queued" => TokenScope::Read,
+        _ => TokenScope::Submit,
+    }
+}
+
 /// Map an ASR failure onto an RPC error a client can branch on: `unavailable`
 /// means "configure a backend", `invalid_params` means the audio is wrong.
 fn asr_error(err: eix_core::asr::AsrError) -> anyhow::Error {
@@ -13724,6 +13882,9 @@ pub(crate) fn secret_eq(a: &str, b: &str) -> bool {
 const PAIRING_TTL_MS: i64 = 5 * 60 * 1000;
 const PAIRING_WINDOW: Duration = Duration::from_secs(60);
 const PAIRING_MAX_FAILURES: u32 = 20;
+/// How long a REST `Idempotency-Key` result stays replayable.
+const IDEMPOTENCY_TTL: Duration = Duration::from_secs(600);
+const MAX_IDEMPOTENT: usize = 4096;
 
 /// Codes are displayed grouped, but stored and compared without dashes or
 /// case, so users can retype them loosely.

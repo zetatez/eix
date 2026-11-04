@@ -9256,7 +9256,20 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
         .await?
         .json()
         .await?;
-    assert!(listed.as_array().is_some_and(|list| list.len() >= 2));
+    assert!(listed["items"]
+        .as_array()
+        .is_some_and(|list| list.len() >= 2));
+    assert_eq!(listed["next_cursor"], Value::Null);
+    // Pages are bounded, and `limit` is honoured.
+    let page: Value = http
+        .get(format!("{base}/api/v1/sessions?limit=1"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1));
+    assert!(page["next_cursor"].is_string());
     let fetched: Value = http
         .get(format!("{base}{location}"))
         .bearer_auth("http-secret")
@@ -9281,8 +9294,63 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
         .send()
         .await?;
     assert_eq!(missing.status(), 404);
+    let missing_type = missing
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        missing_type.starts_with("application/problem+json"),
+        "errors are RFC 9457 problems, got {missing_type}"
+    );
     let missing: Value = missing.json().await?;
-    assert_eq!(missing["error"]["code"], "not_found");
+    assert_eq!(missing["status"], 404);
+    assert_eq!(missing["code"], "not_found");
+    // A known path with the wrong method is 405, not 404.
+    let wrong_method = http
+        .put(format!("{base}/api/v1/sessions"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?;
+    assert_eq!(wrong_method.status(), 405);
+    assert_eq!(
+        wrong_method
+            .headers()
+            .get("allow")
+            .and_then(|value| value.to_str().ok()),
+        Some("GET, POST")
+    );
+    // A retried create with the same key replays the first answer.
+    let mut replay = None;
+    for _ in 0..2 {
+        let response = http
+            .post(format!("{base}/api/v1/sessions"))
+            .bearer_auth("http-secret")
+            .header("idempotency-key", "e2e-create")
+            .json(&json!({"name": "idem", "cwd": dir}))
+            .send()
+            .await?;
+        replay = Some((
+            response.status(),
+            response
+                .headers()
+                .get("idempotent-replayed")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string),
+            response.json::<Value>().await?,
+        ));
+        if replay
+            .as_ref()
+            .is_some_and(|(_, marker, _)| marker.is_some())
+        {
+            break;
+        }
+    }
+    let (status, marker, body) = replay.expect("idempotent create");
+    assert_eq!(status, 201);
+    assert_eq!(marker.as_deref(), Some("true"));
+    assert_eq!(body["name"], "idem");
     let removed = http
         .delete(format!("{base}{location}"))
         .bearer_auth("http-secret")
