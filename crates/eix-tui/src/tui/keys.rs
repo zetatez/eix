@@ -315,6 +315,7 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutFibonacci, "r"),
         (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
+        // `Space g` opens the git window; `/git` still opens the picker.
         (KeyAction::GitChanges, "g"),
     ] {
         push_leader(&mut bindings, action, spec);
@@ -581,10 +582,9 @@ mod tests {
             binds.leader_action(key(KeyCode::Char('W'), KeyModifiers::NONE)),
             Some(KeyAction::NewWorktree)
         );
+        // `Space g` opens the git window; `Space e` binds nothing.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('g'), KeyModifiers::NONE)),
-            // The git picker lost its chord: `Space g` is the git window now,
-            // and `/git` still opens the picker from the prompt.
             Some(KeyAction::GitChanges)
         );
         assert_eq!(
