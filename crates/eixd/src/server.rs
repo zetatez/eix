@@ -696,10 +696,11 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
             tokio::time::sleep(Duration::from_secs(60 * 60)).await;
             match retention.sweep_retention().await {
                 Ok(report) if !report.is_empty() => eprintln!(
-                    "eixd: retention removed {} session(s), {} snapshot(s), {} process log(s), \
-                     {} credential(s), {} rotated log(s)",
+                    "eixd: retention removed {} session(s), {} snapshot(s), {} over-cap \
+                     snapshot(s), {} process log(s), {} credential(s), {} rotated log(s)",
                     report.sessions,
                     report.snapshots,
+                    report.trimmed,
                     report.process_logs,
                     report.credentials,
                     report.rotated_logs
@@ -9786,6 +9787,14 @@ impl Daemon {
                 retention::reopen_std_log(&log);
             }
             report.rotated_logs += retention::sweep_rotated_logs(&log, config.daemon_log_days);
+        }
+
+        // Capture prunes the session it just wrote to, so a lowered cap would
+        // otherwise wait for every idle session's next mutating tool. Take the
+        // snapshot lock so this cannot delete a directory a capture is writing.
+        {
+            let _guard = self.snapshot_lock.lock().await;
+            report.trimmed += self.snapshots.prune_all(crate::snapshot::KEEP_PER_SESSION);
         }
 
         // Only pay for a checkpoint when a delete actually freed pages.

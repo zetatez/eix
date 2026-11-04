@@ -21,6 +21,8 @@ pub const DAY_MS: i64 = 86_400_000;
 pub struct Report {
     pub sessions: usize,
     pub snapshots: usize,
+    /// Snapshots dropped because a session held more than the per-session cap.
+    pub trimmed: usize,
     pub process_logs: usize,
     pub credentials: usize,
     pub rotated_logs: usize,

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Keep at most this many snapshots per session; older ones are pruned.
-pub const KEEP_PER_SESSION: usize = 20;
+pub const KEEP_PER_SESSION: usize = 16;
 /// Stop after this many copied files in a tree snapshot.
 pub const MAX_FILES: usize = 20_000;
 /// Stop listing after this many files; the snapshot is marked incomplete and
@@ -271,6 +271,30 @@ impl Snapshotter {
     /// Drop all but the newest `keep` snapshots for a session.
     pub fn prune(&self, session_id: &str, keep: usize) -> usize {
         prune_dir(&self.root, session_id, keep)
+    }
+
+    /// Enforce `keep` for every session that has snapshots on disk.
+    ///
+    /// Capture already prunes the session it just wrote to, so a lowered cap
+    /// would otherwise wait for each session's next mutating tool. Retention
+    /// calls this to converge idle sessions too.
+    pub fn prune_all(&self, keep: usize) -> usize {
+        let Ok(read) = std::fs::read_dir(&self.root) else {
+            return 0;
+        };
+        let mut removed = 0;
+        for entry in read.flatten() {
+            // Skip non-directories and names that are not valid UTF-8; neither
+            // can be a session id this daemon created.
+            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                continue;
+            }
+            let Some(session_id) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            removed += prune_dir(&self.root, &session_id, keep);
+        }
+        removed
     }
 
     /// Remove every snapshot a session owns. Used when retention deletes the
@@ -844,6 +868,37 @@ mod tests {
         let dir = temp.snapshots.root().join("s1");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
         assert_eq!(left.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn prune_all_converges_every_session() {
+        let temp = Temp::new("prune-all");
+        let file = temp.cwd.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        for session in ["s1", "s2"] {
+            for index in 0..3 {
+                temp.snapshots
+                    .capture_file(
+                        session,
+                        "apply_patch",
+                        &format!("{session}_call_{index}"),
+                        &temp.cwd,
+                        &file,
+                    )
+                    .await
+                    .expect("capture");
+                // Distinct mtimes so the newest is unambiguous.
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        assert_eq!(temp.snapshots.prune_all(1), 4);
+        for session in ["s1", "s2"] {
+            let dir = temp.snapshots.root().join(session);
+            let left = std::fs::read_dir(&dir).unwrap().flatten().count();
+            assert_eq!(left, 1, "session {session} kept {left}");
+        }
+        // A second pass has nothing left to do.
+        assert_eq!(temp.snapshots.prune_all(1), 0);
     }
 
     #[tokio::test]

@@ -301,6 +301,9 @@ pi = false                           # $PI_CODING_AGENT_DIR + .pi
 # Delete revoked client tokens and revoked browser shares older than this.
 # Active credentials are never touched. 0 keeps the audit trail forever.
 # credential_days = 90
+# Independently of the windows above, every sweep also trims each session back
+# to the newest 16 pre-edit snapshots. Snapshots are not capped by size: one
+# session may hold as many bytes as its newest 16 captures need.
 
 # --- Math --------------------------------------------------------------------
 # Display math is rendered as a terminal image (Kitty, Sixel or iTerm2) when
