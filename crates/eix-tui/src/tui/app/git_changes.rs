@@ -168,7 +168,7 @@ fn parse_hunk_start(header: &str) -> Option<(usize, usize)> {
 }
 
 /// The cursor row's background: tinted harder while the window owns the keys
-/// than while it waits in the background, so `Space g` focus is visible at a
+/// than while it waits in the background, so the window's focus is visible at a
 /// glance instead of only on the border.
 fn git_changes_selection(theme: Theme, focused: bool) -> Color {
     if !focused {
@@ -573,7 +573,6 @@ fn change_preview(
                 None,
             ))
         }
-        ChangeRow::Header { .. } => None,
     }
 }
 
@@ -671,22 +670,6 @@ pub(super) enum Stage {
 impl Stage {
     /// Display order: staged first, the way a commit reads.
     const ALL: [Stage; 3] = [Stage::Staged, Stage::Unstaged, Stage::Untracked];
-
-    fn index(self) -> usize {
-        match self {
-            Self::Staged => 0,
-            Self::Unstaged => 1,
-            Self::Untracked => 2,
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Staged => "Staged",
-            Self::Unstaged => "Unstaged",
-            Self::Untracked => "Untracked",
-        }
-    }
 }
 
 /// One changed file in one stage. A file whose index and worktree halves both
@@ -719,13 +702,10 @@ impl FileChange {
     }
 }
 
-/// A visible row: a stage header, a directory, or one file.
+/// A visible row: a directory or one file. The staged and unstaged halves are
+/// told apart by colour, the way lazygit does, not by a header row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ChangeRow {
-    Header {
-        stage: Stage,
-        count: usize,
-    },
     /// A directory with at least one changed file beneath it. `path` is the
     /// full directory path without a trailing slash and `files` counts every
     /// changed file under it, folded or not.
@@ -738,31 +718,13 @@ pub(super) enum ChangeRow {
         removed: u32,
     },
     /// Index into `GitChanges::changes`.
-    File {
-        index: usize,
-        depth: usize,
-    },
-}
-
-impl ChangeRow {
-    /// Rows `j`/`k` may stop on. An expanded stage owns target rows below its
-    /// header, so the header stays pure context; a folded stage owns nothing
-    /// else, which makes its header the only row left. Since a header is what
-    /// `Tab` unfolds, skipping it would leave that stage reachable by mouse
-    /// only.
-    fn is_stop(&self, collapsed: &[bool; 3]) -> bool {
-        match self {
-            Self::Header { stage, .. } => collapsed[stage.index()],
-            Self::Dir { .. } | Self::File { .. } => true,
-        }
-    }
+    File { index: usize, depth: usize },
 }
 
 /// What the cursor was on, in a form that survives a rebuilt row list. Files
 /// are keyed by path rather than index, because a refresh renumbers `changes`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum RowKey {
-    Header(Stage),
     Dir(Stage, String),
     File(Stage, String),
 }
@@ -772,7 +734,6 @@ enum RowKey {
 /// rebuild).
 fn row_key(row: &ChangeRow, changes: &[FileChange]) -> Option<RowKey> {
     match row {
-        ChangeRow::Header { stage, .. } => Some(RowKey::Header(*stage)),
         ChangeRow::Dir { stage, path, .. } => Some(RowKey::Dir(*stage, path.clone())),
         ChangeRow::File { index, .. } => changes
             .get(*index)
@@ -784,7 +745,6 @@ fn row_key(row: &ChangeRow, changes: &[FileChange]) -> Option<RowKey> {
 /// the file under the cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum FoldTarget {
-    Stage(Stage),
     Dir(Stage, String),
 }
 
@@ -890,7 +850,7 @@ fn subtree_stats(node: &DirTree, changes: &[FileChange]) -> (usize, u32, u32) {
 
 pub(super) struct GitChanges {
     pub enabled: bool,
-    /// True while `Space g` shows the panel over the whole frame.
+    /// True while the panel takes the whole frame.
     pub fullscreen: bool,
     /// Body edge the panel docks to.
     pub position: GitChangesPosition,
@@ -939,7 +899,6 @@ pub(super) struct GitChanges {
     /// Background `git` write in flight.
     op: Option<GitChangesOp>,
     /// Folded stage groups, indexed by `Stage::index`.
-    collapsed: [bool; 3],
     /// Folded directories, keyed by stage and directory path. A directory only
     /// ever appears under one stage, but keying on both keeps the staged and
     /// unstaged halves of the same tree independent.
@@ -1084,7 +1043,6 @@ impl Default for GitChanges {
             confirm: None,
             input: None,
             op: None,
-            collapsed: [false; 3],
             folded: HashSet::new(),
             query: String::new(),
             filtering: false,
@@ -1384,13 +1342,13 @@ impl App {
     }
 
     pub(super) fn toggle_git_changes(&mut self) {
-        // `Space g` opens the window from the prompt. Inside it the leader is
+        // The window opens from the prompt. Inside it the leader is
         // off and `Esc`/`i`/`q` close it, so the toggle only ever closes from
         // the prompt or a configured binding.
         if self.git_changes.enabled
             && (self.git_changes.fullscreen || self.focus == Focus::GitChanges)
         {
-            // Closing hands the frame back to the panes; `Space g` opens it
+            // Closing hands the frame back to the panes; the binding opens it
             // again once the prompt has the keys.
             self.git_changes.fullscreen = false;
             self.set_git_changes_enabled(false);
@@ -1399,7 +1357,7 @@ impl App {
             return;
         }
         self.set_git_changes_enabled(true);
-        // `Space g` is a git window, not a strip: the three bands take the
+        // This is a git window, not a strip: the three bands take the
         // whole frame and the prompt box stays out of the way.
         self.git_changes.fullscreen = true;
         // Opening a docked window as a full-frame one is still an open, so the
@@ -1817,7 +1775,7 @@ impl App {
         if !self.git_changes_visible(area) {
             return None;
         }
-        // One width for both shapes: `Space g` keeps the sidebar's 25% edge
+        // One width for both shapes: the window keeps the sidebar's 25% edge
         // (or the pinned `width`) instead of re-splitting the frame.
         let panel = Constraint::Length(self.git_changes_width(area));
         let panes = Constraint::Min(20);
@@ -2055,13 +2013,8 @@ impl App {
             if matching.is_empty() {
                 continue;
             }
-            rows.push(ChangeRow::Header {
-                stage,
-                count: matching.len(),
-            });
-            if self.git_changes.collapsed[stage.index()] {
-                continue;
-            }
+            // lazygit keeps one tree and tells the stages apart by colour, so
+            // no header row separates them here.
             let mut tree = DirTree::default();
             for index in matching {
                 let parts: Vec<&str> = self.git_changes.changes[index].path.split('/').collect();
@@ -2089,7 +2042,6 @@ impl App {
             }
         }
         self.clamp_git_changes_selection();
-        self.snap_git_changes_selection();
     }
 
     fn clamp_git_changes_selection(&mut self) {
@@ -2107,28 +2059,6 @@ impl App {
     /// Keep the cursor on a row `j`/`k` could have stopped on. Expanded stage
     /// headers are context, so the cursor prefers the directory or file under
     /// them; a folded stage's header is a stop in its own right.
-    fn snap_git_changes_selection(&mut self) {
-        if self.git_changes.entries.is_empty() {
-            return;
-        }
-        let collapsed = self.git_changes.collapsed;
-        if self.git_changes.entries[self.git_changes.selected].is_stop(&collapsed) {
-            return;
-        }
-        if let Some(index) = (self.git_changes.selected..self.git_changes.entries.len())
-            .find(|index| self.git_changes.entries[*index].is_stop(&collapsed))
-        {
-            self.git_changes.selected = index;
-            return;
-        }
-        if let Some(index) = (0..self.git_changes.selected)
-            .rev()
-            .find(|index| self.git_changes.entries[*index].is_stop(&collapsed))
-        {
-            self.git_changes.selected = index;
-        }
-    }
-
     /// The path the files cursor is on, as a rebuild can still find it. A stage
     /// header has no path of its own, so it anchors nothing.
     fn files_row_path(&self, index: usize) -> Option<String> {
@@ -2137,7 +2067,6 @@ impl App {
             &self.git_changes.changes,
         )? {
             RowKey::Dir(_, path) | RowKey::File(_, path) => Some(path),
-            RowKey::Header(_) => None,
         }
     }
 
@@ -2168,7 +2097,6 @@ impl App {
         }
         if let Some(index) = file.or(dir) {
             self.git_changes.selected = index;
-            self.snap_git_changes_selection();
         }
     }
 
@@ -2178,60 +2106,41 @@ impl App {
         self.esc_at = None;
     }
 
-    /// Move the cursor by `delta` stops, stepping over expanded stage headers.
+    /// Move the cursor by `delta` rows. Every visible row is a target now that
+    /// no header row sits between the stages, so a plain clamp is enough.
     fn move_git_changes(&mut self, delta: isize) {
         if delta == 0 || self.git_changes.entries.is_empty() {
             return;
         }
-        let collapsed = self.git_changes.collapsed;
-        let step: isize = if delta > 0 { 1 } else { -1 };
-        let mut index = self.git_changes.selected as isize;
-        for _ in 0..delta.unsigned_abs() {
-            let mut probe = index + step;
-            let mut landed = false;
-            while probe >= 0 && (probe as usize) < self.git_changes.entries.len() {
-                if self.git_changes.entries[probe as usize].is_stop(&collapsed) {
-                    index = probe;
-                    landed = true;
-                    break;
-                }
-                probe += step;
-            }
-            if !landed {
-                break;
-            }
-        }
-        self.git_changes.selected = index.max(0) as usize;
+        let last = self.git_changes.entries.len() as isize - 1;
+        self.git_changes.selected =
+            (self.git_changes.selected as isize + delta).clamp(0, last) as usize;
         // Restart the preview timer: the row under the cursor changed, and the
         // old deadline must not fire a diff for a row the user already left.
         self.git_changes.preview_due = None;
     }
 
     /// Fold or unfold whatever the cursor is in: a directory folds itself, a
-    /// file folds the directory holding it, and a stage header folds the stage.
-    /// A folded directory keeps its own row, so the cursor stays on it and
-    /// `Tab` immediately unfolds it again.
+    /// file folds the directory holding it. A folded directory keeps its own
+    /// row, so the cursor stays on it and `Tab` immediately unfolds it again.
     fn toggle_git_changes_fold(&mut self) {
         let target = match self.git_changes.entries.get(self.git_changes.selected) {
-            Some(ChangeRow::Header { stage, .. }) => FoldTarget::Stage(*stage),
             Some(ChangeRow::Dir { stage, path, .. }) => FoldTarget::Dir(*stage, path.clone()),
             Some(ChangeRow::File { index, .. }) => match self.git_changes.changes.get(*index) {
                 Some(change) => match change.path.rsplit_once('/') {
                     Some((dir, _)) => FoldTarget::Dir(change.stage, dir.to_string()),
-                    // A file at the repository root has no directory of its own,
-                    // so folding it falls back to the stage it belongs to.
-                    None => FoldTarget::Stage(change.stage),
+                    // A file at the repository root has no directory of its
+                    // own, so there is nothing to fold.
+                    None => {
+                        self.status = format!("{} has no directory to fold", change.path);
+                        return;
+                    }
                 },
                 None => return,
             },
             None => return,
         };
         match target {
-            FoldTarget::Stage(stage) => {
-                self.git_changes.collapsed[stage.index()] =
-                    !self.git_changes.collapsed[stage.index()];
-                self.rebuild_git_changes_rows();
-            }
             FoldTarget::Dir(stage, path) => {
                 let key = (stage, path.clone());
                 if !self.git_changes.folded.remove(&key) {
@@ -2248,7 +2157,6 @@ impl App {
                 }
             }
         }
-        self.snap_git_changes_selection();
     }
 
     /// Open the cursor's entry in the scrollable overlay: a change, a branch's
@@ -2512,7 +2420,7 @@ impl App {
                 .min(self.git_changes.entries.len() - 1)],
             &self.git_changes.changes,
         );
-        let Some(anchor) = anchor.filter(|key| !matches!(key, RowKey::Header(_))) else {
+        let Some(anchor) = anchor else {
             self.status = "start the range on a file or a directory".into();
             return;
         };
@@ -2541,7 +2449,6 @@ impl App {
                     }
                 }
                 ChangeRow::Dir { stage, path, .. } => paths.push((path.clone(), *stage)),
-                ChangeRow::Header { .. } => {}
             }
         }
         paths
@@ -2629,7 +2536,7 @@ impl App {
         text.push_str("  h l        band above / below\n");
         text.push_str("  1 2 3      focus a band\n");
         text.push_str("  ] [        next / previous panel in the band\n");
-        text.push_str("  Tab        fold a directory / a stage\n");
+        text.push_str("  Tab        fold a directory\n");
         text.push_str("  - =        fold / unfold everything (files)\n");
         text.push_str("  /          filter the working tree\n");
         text.push_str("  R          rescan (except in branches, which renames)\n\n");
@@ -2682,7 +2589,7 @@ impl App {
         text.push_str("  P          push, after confirming · a rejected push offers\n");
         text.push_str("             --force-with-lease\n\n");
         text.push_str("window\n");
-        text.push_str("  Space g    opens the window from the session\n");
+        text.push_str("  no chord   opens the window: bind [keys] git_changes\n");
         text.push_str("  Esc q      back to the session · no leader chords in here\n");
         text.push_str("  i          back to the session, except on a commit (rebase)\n");
         self.open_text_view("git changes · keys", &text);
@@ -2711,7 +2618,6 @@ impl App {
             } else {
                 0
             };
-            self.snap_git_changes_selection();
         } else {
             let len = self.git_changes.len(panel);
             self.git_changes.cursor_mut(panel).selected =
@@ -3081,7 +2987,6 @@ impl App {
     /// `-` in the working tree: fold every stage and every directory, lazygit's
     /// collapse-all, so a long change list fits on one screen.
     fn collapse_all_folds(&mut self) {
-        self.git_changes.collapsed = [true; 3];
         // Ancestors of every changed path, derived before the borrow ends so the
         // new set can be assigned in one go.
         let dirs: HashSet<(Stage, String)> = self
@@ -3102,7 +3007,6 @@ impl App {
 
     /// `=`: the inverse of collapse-all.
     fn expand_all_folds(&mut self) {
-        self.git_changes.collapsed = [false; 3];
         self.git_changes.folded.clear();
         self.rebuild_git_changes_rows();
         self.status = "unfolded everything".into();
@@ -4906,7 +4810,7 @@ impl App {
                         // what `Tab` does on the same row.
                         let foldable = matches!(
                             self.git_changes.entries.get(hit.index),
-                            Some(ChangeRow::Header { .. }) | Some(ChangeRow::Dir { .. })
+                            Some(ChangeRow::Dir { .. })
                         );
                         if foldable {
                             self.toggle_git_changes_fold();
@@ -5085,19 +4989,6 @@ impl App {
     ) -> Line<'static> {
         let mut line = match panel {
             Panel::Files => match &self.git_changes.entries[index] {
-                ChangeRow::Header { stage, count } => {
-                    let glyph = if self.git_changes.collapsed[stage.index()] {
-                        "▸"
-                    } else {
-                        "▾"
-                    };
-                    Line::from(Span::styled(
-                        truncate(&format!("{glyph} {} ({count})", stage.label()), width),
-                        Style::default()
-                            .fg(composer_muted(theme))
-                            .add_modifier(Modifier::BOLD),
-                    ))
-                }
                 ChangeRow::Dir {
                     stage,
                     path,
@@ -5457,9 +5348,15 @@ fn file_line(change: &FileChange, depth: usize, width: usize, theme: Theme) -> L
         .max(1);
     let mut spans = vec![Span::raw("  ".repeat(depth))];
     spans.extend([
+        // lazygit tells the halves apart by colour instead of a header: the
+        // status letter of a staged change is green, anything still in the
+        // worktree is red.
         Span::styled(
             change.code.to_string(),
-            Style::default().fg(status_color(change.code, theme)),
+            Style::default().fg(match change.stage {
+                Stage::Staged => composer_success(theme),
+                _ => composer_danger(theme),
+            }),
         ),
         Span::raw(" "),
         Span::styled(
@@ -5487,16 +5384,6 @@ fn file_line(change: &FileChange, depth: usize, width: usize, theme: Theme) -> L
         ));
     }
     Line::from(spans)
-}
-
-fn status_color(status: char, theme: Theme) -> Color {
-    match status {
-        'M' | 'T' => composer_warn(theme),
-        'A' | '?' | 'C' => composer_success(theme),
-        'D' | 'U' => composer_danger(theme),
-        'R' => composer_accent(theme),
-        _ => composer_muted(theme),
-    }
 }
 
 /// What one background scan found. Runs on the window's scratch thread.
@@ -6329,47 +6216,32 @@ mod tests {
             change("src/a.rs", Stage::Staged, 'A'),
         ]);
         let rows = &app.git_changes.entries;
-        // staged header, `src/`, src/a.rs, unstaged header, `src/`, src/b.rs
-        assert_eq!(rows.len(), 6);
-        assert_eq!(
-            rows[0],
-            ChangeRow::Header {
-                stage: Stage::Staged,
-                count: 1
-            }
-        );
+        // No stage header: `src/`, src/a.rs, then the unstaged `src/`, src/b.rs.
+        assert_eq!(rows.len(), 4);
         assert!(matches!(
-            &rows[1],
+            &rows[0],
             ChangeRow::Dir { path, depth: 0, files: 1, .. } if path == "src"
         ));
-        assert!(matches!(&rows[2], ChangeRow::File { depth: 1, .. }));
-        // The cursor starts on a target row, never on the first header.
-        assert_eq!(app.git_changes.selected, 1);
+        assert!(matches!(&rows[1], ChangeRow::File { depth: 1, .. }));
+        // The stages are still separate trees, told apart by colour.
+        let stage_of = |row: &ChangeRow| match row {
+            ChangeRow::Dir { stage, .. } => *stage,
+            _ => unreachable!(),
+        };
+        assert_eq!(stage_of(&rows[0]), Stage::Staged);
+        assert_eq!(stage_of(&rows[2]), Stage::Unstaged);
+        assert_eq!(app.git_changes.selected, 0);
 
         let mut app = app;
         app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 2);
+        assert_eq!(app.git_changes.selected, 1);
         app.move_git_changes(1);
-        assert_eq!(
-            app.git_changes.selected, 4,
-            "stepped over the second header"
-        );
+        assert_eq!(app.git_changes.selected, 2, "the unstaged directory");
         app.move_git_changes(-1);
-        assert_eq!(app.git_changes.selected, 2);
+        assert_eq!(app.git_changes.selected, 1);
         app.move_git_changes(1);
         app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 5, "clamped at the last file");
-    }
-
-    #[test]
-    fn folding_a_stage_hides_its_whole_tree() {
-        let mut app = app_with(vec![change("src/a.rs", Stage::Staged, 'A')]);
-        app.git_changes.selected = 0;
-        app.toggle_git_changes_fold();
-        assert_eq!(app.git_changes.entries.len(), 1, "header only");
-        assert!(app.git_changes.collapsed[Stage::Staged.index()]);
-        app.toggle_git_changes_fold();
-        assert_eq!(app.git_changes.entries.len(), 3, "header, dir, file");
+        assert_eq!(app.git_changes.selected, 3, "clamped at the last file");
     }
 
     #[test]
@@ -6378,37 +6250,20 @@ mod tests {
             change("src/a.rs", Stage::Unstaged, 'M'),
             change("notes.md", Stage::Untracked, '?'),
         ]);
-        // Unstaged header, `src/`, `src/a.rs`, Untracked header, `notes.md`.
-        assert_eq!(app.git_changes.entries.len(), 5);
-        app.git_changes.collapsed[Stage::Untracked.index()] = true;
-        app.rebuild_git_changes_rows();
-        // A folded stage hides every row it owns, leaving only its header. The
-        // cursor has to be able to land there, or `Tab` could never unfold it
-        // and the mouse would be the only way in.
-        assert_eq!(app.git_changes.selected, 1, "the dir under Unstaged");
-
+        // `src/`, `src/a.rs`, `notes.md`, with no header rows between them.
+        assert_eq!(app.git_changes.entries.len(), 3);
+        assert_eq!(app.git_changes.selected, 0, "the unstaged directory");
         app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 2, "the unstaged file");
+        assert_eq!(app.git_changes.selected, 1, "the unstaged file");
         app.move_git_changes(1);
-        assert_eq!(app.git_changes.selected, 3, "the folded Untracked header");
-        assert!(matches!(
-            app.git_changes.entries[3],
-            ChangeRow::Header {
-                stage: Stage::Untracked,
-                ..
-            }
-        ));
-
-        // Tab on that header unfolds the stage, and the file becomes a stop.
+        assert_eq!(app.git_changes.selected, 2, "the untracked file");
         app.toggle_git_changes_fold();
-        assert_eq!(app.git_changes.entries.len(), 5);
+
+        // A file at the repository root has no directory to fold, so the rows
+        // stay as they are.
+        assert_eq!(app.git_changes.entries.len(), 3);
         app.move_git_changes(1);
-        let Some(ChangeRow::File { index, .. }) =
-            app.git_changes.entries.get(app.git_changes.selected)
-        else {
-            panic!("the cursor should rest on the untracked file");
-        };
-        assert_eq!(app.git_changes.changes[*index].path, "notes.md");
+        assert_eq!(app.git_changes.selected, 2, "clamped at the last row");
     }
 
     #[test]
@@ -6426,16 +6281,12 @@ mod tests {
             app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(code), KeyModifiers::NONE), &tx);
         };
 
-        // [0] Unstaged header, [1] `src/`, [2] `src/a.rs`, [3] `src/b.rs`,
-        // [4] Untracked header, [5] `notes.md`; the cursor starts on [1].
+        // [0] `src/`, [1] `src/a.rs`, [2] `src/b.rs`, [3] `notes.md`.
         press(&mut app, 'j');
         press(&mut app, 'j');
-        assert_eq!(app.git_changes.selected, 3, "last unstaged file");
+        assert_eq!(app.git_changes.selected, 2, "last unstaged file");
         press(&mut app, 'j');
-        assert_eq!(
-            app.git_changes.selected, 5,
-            "stepped over the Untracked header"
-        );
+        assert_eq!(app.git_changes.selected, 3, "into the untracked file");
         let Some(ChangeRow::File { index, .. }) =
             app.git_changes.entries.get(app.git_changes.selected)
         else {
@@ -6444,7 +6295,7 @@ mod tests {
         assert_eq!(app.git_changes.changes[*index].stage, Stage::Untracked);
 
         press(&mut app, 'k');
-        assert_eq!(app.git_changes.selected, 3, "k walks back into Unstaged");
+        assert_eq!(app.git_changes.selected, 2, "k walks back into Unstaged");
     }
 
     #[test]
@@ -6453,34 +6304,30 @@ mod tests {
             change("src/app/a.rs", Stage::Staged, 'A'),
             change("src/lib.rs", Stage::Staged, 'M'),
         ]);
-        // header, `src/`, `app/`, `a.rs`, `lib.rs`
-        assert_eq!(app.git_changes.entries.len(), 5);
+        // `src/`, `app/`, `a.rs`, `lib.rs`
+        assert_eq!(app.git_changes.entries.len(), 4);
         assert!(matches!(
-            &app.git_changes.entries[1],
+            &app.git_changes.entries[0],
             ChangeRow::Dir { path, files: 2, .. } if path == "src"
         ));
 
         // Folding the nested `src/app` hides only its own file: `src/lib.rs`
         // sits beside it and stays visible.
-        app.git_changes.selected = 2;
+        app.git_changes.selected = 1;
         app.toggle_git_changes_fold();
-        // The folded directory keeps its own row: header, src/, app/, lib.rs.
-        assert_eq!(
-            app.git_changes.entries.len(),
-            4,
-            "header, src/, app/, lib.rs"
-        );
+        // The folded directory keeps its own row: src/, app/, lib.rs.
+        assert_eq!(app.git_changes.entries.len(), 3, "src/, app/, lib.rs");
         assert!(app
             .git_changes
             .folded
             .contains(&(Stage::Staged, "src/app".to_string())));
         assert_eq!(
-            app.git_changes.selected, 2,
+            app.git_changes.selected, 1,
             "the folded directory keeps the cursor"
         );
 
         app.toggle_git_changes_fold();
-        assert_eq!(app.git_changes.entries.len(), 5, "unfolded again");
+        assert_eq!(app.git_changes.entries.len(), 4, "unfolded again");
     }
 
     #[test]
@@ -6489,15 +6336,11 @@ mod tests {
             change("src/app/a.rs", Stage::Staged, 'A'),
             change("src/lib.rs", Stage::Staged, 'M'),
         ]);
-        app.git_changes.selected = 1;
+        app.git_changes.selected = 0;
         app.toggle_git_changes_fold();
-        assert_eq!(
-            app.git_changes.entries.len(),
-            2,
-            "header and the folded src/"
-        );
+        assert_eq!(app.git_changes.entries.len(), 1, "the folded src/ only");
         assert!(matches!(
-            &app.git_changes.entries[1],
+            &app.git_changes.entries[0],
             ChangeRow::Dir { path, files: 2, .. } if path == "src"
         ));
     }
@@ -6505,15 +6348,15 @@ mod tests {
     #[test]
     fn folding_from_a_file_folds_the_directory_holding_it() {
         let mut app = app_with(vec![change("src/app/a.rs", Stage::Staged, 'A')]);
-        app.git_changes.selected = 3;
+        app.git_changes.selected = 2;
         app.toggle_git_changes_fold();
         // `app/` folded, so `a.rs` is gone and the cursor sits on `app/`.
-        assert_eq!(app.git_changes.entries.len(), 3);
+        assert_eq!(app.git_changes.entries.len(), 2);
         assert!(matches!(
-            &app.git_changes.entries[2],
+            &app.git_changes.entries[1],
             ChangeRow::Dir { path, .. } if path == "src/app"
         ));
-        assert_eq!(app.git_changes.selected, 2);
+        assert_eq!(app.git_changes.selected, 1);
     }
 
     #[test]
@@ -6537,7 +6380,7 @@ mod tests {
             .collect();
         assert_eq!(paths, vec!["docs/b.md"]);
         // The empty staged group is gone, not drawn as an empty header.
-        assert_eq!(app.git_changes.entries.len(), 3, "header, docs/, b.md");
+        assert_eq!(app.git_changes.entries.len(), 2, "docs/, b.md");
     }
 
     #[test]
@@ -6616,11 +6459,11 @@ mod tests {
         app.git_changes.enabled = true;
         app.focus_git_changes();
         let tx = tx();
-        // A leftover `Space g` from muscle memory must not close the window: the
+        // A leftover leader chord must not close the window: the
         // leader belongs to the prompt, and Esc is the way out of here.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-        assert!(app.git_changes.enabled, "Space g is not a chord in here");
+        assert!(app.git_changes.enabled, "no chord fires in here");
         assert!(!app.pending_leader);
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(
@@ -6635,8 +6478,7 @@ mod tests {
         let tx = tx();
         app.input.enter_normal();
 
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+        app.toggle_git_changes();
         assert!(app.git_changes.enabled && app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::GitChanges));
 
@@ -6766,22 +6608,12 @@ mod tests {
     #[test]
     fn the_panes_preview_the_change_under_the_cursor() {
         let (mut app, dir) = preview_app();
-        // The tree sorts by name: Untracked header, `notes.md`, `src/`,
-        // `src/a.rs`.
-        assert_eq!(app.git_changes.entries.len(), 4);
+        // The tree sorts by name: `notes.md`, `src/`, `src/a.rs`.
+        assert_eq!(app.git_changes.entries.len(), 3);
         let tx = tx();
 
-        // A stage header owns no diff, so the panes say where to go instead of
-        // going blank.
-        app.git_changes.selected = 0;
+        // The cursor opens on `notes.md`, whose diff the panes show.
         app.refresh_git_changes_preview();
-        assert_eq!(
-            preview_lines(&mut app),
-            vec!["j/k to a file or a directory to preview its diff"]
-        );
-
-        // `j` onto `notes.md` previews that file.
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
         assert_eq!(preview_lines(&mut app), vec!["+hello"]);
 
         // `j` onto `src/` splices every file under it into one diff.
@@ -6832,7 +6664,7 @@ mod tests {
         ));
         app.connected = true;
         // Onto `src/a.rs`, the last row of the tree.
-        app.git_changes.selected = 3;
+        app.git_changes.selected = 2;
 
         let backend = ratatui::backend::TestBackend::new(100, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -6872,7 +6704,7 @@ mod tests {
     fn the_preview_is_built_once_per_cursor_move() {
         let (mut app, dir) = preview_app();
         // Onto `src/a.rs`.
-        app.git_changes.selected = 3;
+        app.git_changes.selected = 2;
         assert_eq!(preview_lines(&mut app), vec!["+fn a() {}"]);
 
         // Editing the file between frames must not show up until the cursor
@@ -6975,7 +6807,7 @@ mod tests {
             .expect("narrow split");
         assert_eq!(panel.width, eix_core::GitChangesConfig::MIN_WIDTH);
 
-        // `Space g` opens the same split over the whole frame, so the edge
+        // The window opens the same split over the whole frame, so the edge
         // between the bands and the preview stays where the sidebar put it.
         app.git_changes.fullscreen = true;
         let (panel, panes) = app
@@ -7351,7 +7183,7 @@ mod tests {
         assert_eq!(branch_cursor(&app), 2);
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::NONE), &tx);
         assert_eq!(branch_cursor(&app), 0);
-        assert_eq!(app.git_changes.selected, 1, "files kept their own cursor");
+        assert_eq!(app.git_changes.selected, 0, "files kept their own cursor");
     }
 
     #[test]
@@ -7477,17 +7309,12 @@ mod tests {
         let tx = tx();
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), &tx);
-        assert!(app.git_changes.collapsed.iter().all(|folded| *folded));
-        assert_eq!(
-            app.git_changes.entries.len(),
-            2,
-            "only the two stage headers stay"
-        );
+        // Only the two top directories remain; the files are hidden under them.
+        assert_eq!(app.git_changes.entries.len(), 2, "src/ and notes.md");
 
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('='), KeyModifiers::NONE), &tx);
         assert_eq!(app.git_changes.entries.len(), expanded);
         assert!(app.git_changes.folded.is_empty());
-        assert!(app.git_changes.collapsed.iter().all(|folded| !*folded));
     }
 
     #[test]
@@ -7575,7 +7402,7 @@ mod tests {
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('-'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.op.is_some(), "git switch - started");
         assert!(
-            !app.git_changes.collapsed.iter().any(|folded| *folded),
+            app.git_changes.folded.is_empty(),
             "the branch panel does not fold"
         );
 
@@ -7800,16 +7627,13 @@ mod tests {
     }
 
     #[test]
-    fn space_g_opens_a_full_frame_window_with_no_prompt_box() {
+    fn the_git_window_opens_a_full_frame_with_no_prompt_box() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         let tx = tx();
 
         app.toggle_git_changes();
         assert!(app.git_changes.enabled);
-        assert!(
-            app.git_changes.fullscreen,
-            "Space g is a window, not a strip"
-        );
+        assert!(app.git_changes.fullscreen, "the window, not a strip");
         assert!(matches!(app.focus, Focus::GitChanges));
         // Narrow terminals still show it: the panes are not sharing the frame.
         assert!(app.git_changes_visible(Rect::new(0, 0, 40, 20)));
@@ -7835,15 +7659,14 @@ mod tests {
             "no prompt box in the git window: {screen}"
         );
 
-        // `Esc` hands the frame back; the leader, and with it `Space g`, starts
-        // working again from the prompt.
+        // `Esc` hands the frame back; the leader starts working again from the
+        // prompt.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
         assert!(!app.git_changes.enabled);
         assert!(!app.git_changes.fullscreen);
         assert!(matches!(app.focus, Focus::Input));
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-        assert!(app.git_changes.enabled, "the chord works again outside");
+        app.toggle_git_changes();
+        assert!(app.git_changes.enabled, "the window opens again outside");
     }
 
     #[test]
@@ -7976,7 +7799,7 @@ mod tests {
         );
         assert!(app.status.contains("already on main"));
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-        assert!(app.git_changes.enabled, "Space g did not close the window");
+        assert!(app.git_changes.enabled, "no chord closed the window");
 
         // Enter on the checked-out branch only says so.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
@@ -8205,7 +8028,7 @@ mod tests {
 
     #[test]
     fn the_focused_window_looks_different_from_the_background_one() {
-        // `Space g` hands the keys to the panel; that has to be visible on the
+        // The window hands the keys to the panel; that has to be visible on the
         // frame itself, not only in what `Tab` does next.
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.set_git_changes_enabled(true);
@@ -8505,6 +8328,6 @@ mod tests {
         assert!(view.title.contains("git changes"));
         let body = view.lines.join("\n");
         assert!(body.contains("range select"), "{body}");
-        assert!(body.contains("Space g"), "{body}");
+        assert!(body.contains("git_changes"), "{body}");
     }
 }
