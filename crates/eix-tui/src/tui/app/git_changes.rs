@@ -1704,7 +1704,7 @@ impl App {
             .title(Span::styled(format!(" {title} "), muted))
             .title_bottom(Span::styled(
                 if self.git_changes.stage_view.is_some() {
-                    " Space/s stage · u unstage · v range · Esc back to the files "
+                    " Space/s stage · u unstage · h/l hunk · a hunk select · v range · Esc back "
                 } else {
                     " Enter lines · o opens · Esc back to the session "
                 },
@@ -1838,7 +1838,7 @@ impl App {
             };
             if let (true, Some(args)) = (rejected, retry) {
                 let summary = "push was rejected · force push with lease?".to_string();
-                self.status = format!("{summary} · y/n");
+                self.status = format!("{summary} · Enter confirms · Esc cancels");
                 self.git_changes.confirm = Some(GitChangesConfirm {
                     summary,
                     args,
@@ -2258,12 +2258,28 @@ impl App {
             return false;
         }
         // The lines the cursor moves over: the preview of the open change.
-        let last = self
+        let lines = self
             .git_changes
             .preview
             .as_ref()
-            .map(|preview| preview.view.lines.len().saturating_sub(1))
-            .unwrap_or(0);
+            .map(|preview| preview.view.lines.clone())
+            .unwrap_or_default();
+        let last = lines.len().saturating_sub(1);
+        // Hunk boundaries: lazygit lets `h`/`l` hop between them and `a` take
+        // the whole one, so the same rows are computed once per keypress.
+        let hunks: Vec<(usize, usize)> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with("@@"))
+            .map(|(start, _)| {
+                let end = lines[start + 1..]
+                    .iter()
+                    .position(|line| line.starts_with("@@"))
+                    .map(|offset| start + offset)
+                    .unwrap_or(last);
+                (start, end)
+            })
+            .collect();
         enum Act {
             Stage,
             Unstage,
@@ -2278,6 +2294,39 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => view.cursor = view.cursor.saturating_sub(1),
             KeyCode::Char('g') => view.cursor = 0,
             KeyCode::Char('G') => view.cursor = last,
+            // lazygit's hunk keys: `h`/`l` step to the previous/next hunk.
+            KeyCode::Char('h') | KeyCode::Left => {
+                view.cursor = hunks
+                    .iter()
+                    .map(|(start, _)| *start)
+                    .take_while(|start| *start < view.cursor)
+                    .last()
+                    .unwrap_or(0);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                view.cursor = hunks
+                    .iter()
+                    .map(|(start, _)| *start)
+                    .find(|start| *start > view.cursor)
+                    .unwrap_or(last);
+            }
+            // `a` selects the whole hunk, or drops that selection again, so the
+            // stage key acts on it as one unit.
+            KeyCode::Char('a') => {
+                let hunk = hunks
+                    .iter()
+                    .find(|(start, end)| view.cursor >= *start && view.cursor <= *end);
+                match hunk {
+                    Some(&(start, end)) if view.anchor == Some(start) && view.cursor == end => {
+                        view.anchor = None;
+                    }
+                    Some(&(start, end)) => {
+                        view.anchor = Some(start);
+                        view.cursor = end;
+                    }
+                    None => {}
+                }
+            }
             KeyCode::Char('v') => {
                 view.anchor = if view.anchor.take().is_some() {
                     None
@@ -2546,6 +2595,8 @@ impl App {
         text.push_str("  o          open the full text\n");
         text.push_str("  in the line cursor\n");
         text.push_str("    j k      move a line · g G first / last\n");
+        text.push_str("    h l      previous / next hunk\n");
+        text.push_str("    a        select the whole hunk\n");
         text.push_str("    Space s  stage · u unstage the line or the v range\n");
         text.push_str("    Esc q    back to the file list\n");
         text.push_str("  Space      select: stage (files) · check out a branch,\n");
@@ -2589,7 +2640,7 @@ impl App {
         text.push_str("  P          push, after confirming · a rejected push offers\n");
         text.push_str("             --force-with-lease\n\n");
         text.push_str("window\n");
-        text.push_str("  no chord   opens the window: bind [keys] git_changes\n");
+        text.push_str("  Space g    opens the window from the session\n");
         text.push_str("  Esc q      back to the session · no leader chords in here\n");
         text.push_str("  i          back to the session, except on a commit (rebase)\n");
         self.open_text_view("git changes · keys", &text);
@@ -3835,7 +3886,7 @@ impl App {
     }
 
     fn ask_confirm(&mut self, summary: String, args: Vec<String>) {
-        self.status = format!("{summary} · y/n");
+        self.status = format!("{summary} · Enter confirms · Esc cancels");
         self.git_changes.confirm = Some(GitChangesConfirm {
             summary,
             args,
@@ -3995,6 +4046,52 @@ impl App {
             return;
         }
         self.discard_selected();
+    }
+
+    /// `m` on a commit: lazygit's merge/rebase options. Mid-rebase this is the
+    /// way out without leaving the TUI.
+    fn rebase_options(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        if rebase_todo_path(&cwd).is_none() {
+            self.status = "not mid-rebase: nothing to continue".into();
+            return;
+        }
+        // A conflicted `pick` waits on the index; a stopped `edit` does not.
+        let conflicts = !git_capture(&cwd, &["diff", "--name-only", "--diff-filter=U"])
+            .unwrap_or_default()
+            .trim()
+            .is_empty();
+        let run = |args: &[&str]| GitChangesMenuAction::Run {
+            summary: None,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            then: Vec::new(),
+        };
+        let mut items = vec![(
+            'c',
+            if conflicts {
+                "continue · resolve the conflicts and stage them first".to_string()
+            } else {
+                "continue · replay the rest onto the stopped commit".to_string()
+            },
+            run(&["rebase", "--continue"]),
+        )];
+        items.push((
+            's',
+            "skip · drop this commit".to_string(),
+            run(&["rebase", "--skip"]),
+        ));
+        items.push((
+            'a',
+            "abort · put the branch back".to_string(),
+            GitChangesMenuAction::Run {
+                summary: Some("abort the rebase? the branch goes back".into()),
+                args: vec!["rebase".into(), "--abort".into()],
+                then: Vec::new(),
+            },
+        ));
+        self.open_git_changes_menu("rebase".into(), items);
     }
 
     /// `c` on a commit: pick whether the fixup keeps its message.
@@ -4389,7 +4486,11 @@ impl App {
         // A destructive action asks first, and owns the keyboard while it does.
         if self.git_changes.confirm.is_some() {
             match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => self.execute_git_changes_confirm(true),
+                // Enter confirms, the way lazygit's own prompts do; `y`/`n`
+                // stay because the panel has always shown `y/n` in its line.
+                KeyCode::Enter | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.execute_git_changes_confirm(true)
+                }
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                     self.execute_git_changes_confirm(false)
                 }
@@ -4454,6 +4555,35 @@ impl App {
             // into the draft everywhere else; `q` and `Esc` still close.
             KeyCode::Char('i') if !ctrl && self.git_changes.panel == Panel::Commits => {
                 self.start_interactive_rebase()
+            }
+            // lazygit's ignore-file: append the path to `.gitignore` instead of
+            // leaving the window, which `i` still does in the other panels.
+            KeyCode::Char('i') if !ctrl && self.git_changes.panel == Panel::Files => {
+                let Some((path, _)) = self.selected_path() else {
+                    self.status = "pick a file to ignore".into();
+                    return;
+                };
+                let Some(cwd) = self.git_changes.cwd.clone() else {
+                    return;
+                };
+                let ignore = cwd.join(".gitignore");
+                let mut text = std::fs::read_to_string(&ignore).unwrap_or_default();
+                if text.lines().any(|line| line.trim() == path) {
+                    self.status = format!("{path} is already in .gitignore");
+                    return;
+                }
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&path);
+                text.push('\n');
+                match std::fs::write(&ignore, text) {
+                    Ok(()) => {
+                        self.git_changes_scanned_at = None;
+                        self.status = format!("ignored {path}");
+                    }
+                    Err(err) => self.status = format!("cannot write .gitignore: {err}"),
+                }
             }
             KeyCode::Char('i') | KeyCode::Char('q') if !ctrl => self.close_git_window(),
             KeyCode::Esc => {
@@ -4661,6 +4791,11 @@ impl App {
             }
             KeyCode::Char('e') if !ctrl && self.git_changes.panel == Panel::Commits => {
                 self.edit_selected_commit()
+            }
+            // `m` on a commit: continue / skip / abort the rebase that `i` or
+            // `e` left running, without leaving the window.
+            KeyCode::Char('m') if !ctrl && self.git_changes.panel == Panel::Commits => {
+                self.rebase_options()
             }
             KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Commits => {
                 self.squash_selected_commit(false)
@@ -4937,7 +5072,10 @@ impl App {
         // branch/worktree/commit editor is a dialog instead (see
         // `draw_git_changes_input_popup`), so typing a name never resizes a band.
         let prompt = if let Some(confirm) = self.git_changes.confirm.as_ref() {
-            Some((format!("{} · y/n", confirm.summary), composer_warn(theme)))
+            Some((
+                format!("{} · Enter confirms · Esc cancels", confirm.summary),
+                composer_warn(theme),
+            ))
         } else if self.git_changes.filtering {
             Some((
                 format!("/{}", self.git_changes.query),
@@ -6414,7 +6552,18 @@ mod tests {
         let view = app.text_view.as_ref().expect("diff overlay");
         assert_eq!(view.lines, vec!["+hello", "+world"]);
 
+        // `i` in the working tree is lazygit's ignore-file, not the way out:
+        // it writes the path into `.gitignore` and stays in the window.
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+        assert!(app.focus == Focus::GitChanges, "i no longer closes files");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".gitignore")).unwrap_or_default(),
+            "notes.md\n"
+        );
+        assert!(app.status.contains("ignored notes.md"), "{}", app.status);
+
+        // `q` is still the way back to the prompt.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
         assert!(matches!(app.focus, Focus::Input));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -8328,6 +8477,6 @@ mod tests {
         assert!(view.title.contains("git changes"));
         let body = view.lines.join("\n");
         assert!(body.contains("range select"), "{body}");
-        assert!(body.contains("git_changes"), "{body}");
+        assert!(body.contains("Space g"), "{body}");
     }
 }
