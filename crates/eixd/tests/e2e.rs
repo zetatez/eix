@@ -9547,6 +9547,61 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
         .await?;
     assert_eq!(removed.status(), 204);
 
+    // Discovery: a client can learn the whole surface without out-of-band docs.
+    let catalog: Value = http
+        .get(format!("{base}/api/v1/methods"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?
+        .json()
+        .await?;
+    let count = catalog["count"].as_u64().expect("method count");
+    assert!(count >= 95, "catalog only listed {count} methods");
+    let names: Vec<&str> = catalog["methods"]
+        .as_array()
+        .expect("methods")
+        .iter()
+        .filter_map(|method| method["name"].as_str())
+        .collect();
+    for expected in [
+        "prompt.submit",
+        "session.create",
+        "session.wait",
+        "shell.run",
+    ] {
+        assert!(names.contains(&expected), "catalog is missing {expected}");
+    }
+    // Every catalogued REST route is really served by the facade.
+    let rest_routes = catalog["rest"].as_array().expect("rest table");
+    assert!(rest_routes
+        .iter()
+        .any(|route| route["rpc"] == "prompt.submit"));
+    let prompt_submit: Value = http
+        .get(format!("{base}/api/v1/methods/prompt.submit"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?
+        .json()
+        .await?;
+    assert_eq!(prompt_submit["scope"], "submit");
+    assert_eq!(
+        prompt_submit["params_schema"]["properties"]["text"]["type"],
+        "string"
+    );
+    assert!(prompt_submit["params_schema"]["required"]
+        .as_array()
+        .is_some_and(|required| required.iter().any(|field| field == "text")));
+    assert!(prompt_submit["rpc"]["body"]["params"]["text"].is_string());
+    assert!(prompt_submit["rest_example"]
+        .as_str()
+        .is_some_and(|example| example.contains("/api/v1/sessions/{session_id}/prompts")));
+    let unknown = http
+        .get(format!("{base}/api/v1/methods/nope.nope"))
+        .bearer_auth("http-secret")
+        .send()
+        .await?;
+    assert_eq!(unknown.status(), 404);
+
     // The OpenAPI document is public and describes the pairing route too.
     let openapi = http.get(format!("{base}/openapi.json")).send().await?;
     assert_eq!(openapi.status(), 200);
@@ -9558,7 +9613,15 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
         128
     );
     assert!(openapi["components"]["schemas"]["RpcResponseList"].is_object());
-    for path in ["/health", "/stats", "/rpc", "/events", "/pair"] {
+    for path in [
+        "/health",
+        "/stats",
+        "/rpc",
+        "/events",
+        "/pair",
+        "/api/v1/methods",
+        "/api/v1/methods/{method}",
+    ] {
         assert!(
             openapi["paths"].get(path).is_some(),
             "openapi is missing {path}"

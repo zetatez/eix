@@ -588,6 +588,23 @@ async fn rest_route(
             json!({ "ok": true, "version": env!("CARGO_PKG_VERSION") }),
             String::new(),
         )),
+        // Discovery: what can I call, and how. Kept inside the REST facade so a
+        // client needs no out-of-band documentation to start.
+        ("GET", ["methods"]) => {
+            let prefix = query
+                .get("prefix")
+                .and_then(|values| values.first())
+                .map(String::as_str);
+            Ok((200, crate::api_catalog::list(prefix), String::new()))
+        }
+        ("GET", ["methods", name]) => match crate::api_catalog::detail(name) {
+            Some(detail) => Ok((200, detail, String::new())),
+            None => Err(RestError::new(
+                404,
+                "not_found",
+                format!("unknown method {name:?}"),
+            )),
+        },
         ("GET", ["stats"]) => call("stats", json!({}))
             .await
             .map(|value| (200, value, String::new())),
@@ -794,7 +811,7 @@ async fn rest_route(
 /// `None` means the path itself is unknown, which stays a 404.
 fn rest_allow(route: &[&str]) -> Option<String> {
     let allow = match route {
-        ["health"] | ["stats"] | ["models"] => "GET",
+        ["health"] | ["stats"] | ["models"] | ["methods"] | ["methods", _] => "GET",
         ["sessions"] => "GET, POST",
         ["sessions", _] => "GET, PATCH, DELETE",
         ["sessions", _, "events"] | ["sessions", _, "approvals"] => "GET",
@@ -1910,6 +1927,57 @@ fn openapi_rest_paths() -> serde_json::Map<String, Value> {
                     "responses": { "200": { "description": "Models" } }
                 }
             },
+            "/api/v1/methods": {
+                "get": {
+                    "summary": "Every RPC method, its scope, and the REST routes that map to it",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "prefix",
+                            "in": "query",
+                            "required": false,
+                            "description": "Only methods whose name starts with this, e.g. `session.`",
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": {
+                        "200": {
+                            "description": "Method inventory plus the REST route table",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/MethodCatalog" }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/api/v1/methods/{method}": {
+                "parameters": [
+                    {
+                        "name": "method",
+                        "in": "path",
+                        "required": true,
+                        "description": "Dotted method name, e.g. `session.create`",
+                        "schema": { "type": "string" }
+                    }
+                ],
+                "get": {
+                    "summary": "One method: params schema, result schema, a callable example and its scope",
+                    "security": secured,
+                    "responses": {
+                        "200": {
+                            "description": "Method detail",
+                            "content": {
+                                "application/json": {
+                                    "schema": { "$ref": "#/components/schemas/MethodDetail" }
+                                }
+                            }
+                        },
+                        "404": { "description": "Unknown method", "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/Problem" } } } }
+                    }
+                }
+            },
             "/api/v1/health": {
                 "get": {
                     "summary": "Liveness probe",
@@ -2072,6 +2140,90 @@ fn openapi_base_document() -> Value {
                     }
                 },
                 "Stats": { "type": "object", "additionalProperties": true },
+                "MethodCatalog": {
+                    "type": "object",
+                    "required": ["count", "methods"],
+                    "properties": {
+                        "count": { "type": "integer" },
+                        "documented": {
+                            "type": "integer",
+                            "description": "How many entries carry params/result schemas"
+                        },
+                        "methods": {
+                            "type": "array",
+                            "items": { "$ref": "#/components/schemas/MethodSummary" }
+                        },
+                        "rest": {
+                            "type": "array",
+                            "description": "The `/api/v1` route table, which also maps each route to its RPC method",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "method": { "type": "string" },
+                                    "path": { "type": "string" },
+                                    "status": { "type": "integer" },
+                                    "rpc": { "type": ["string", "null"] }
+                                }
+                            }
+                        },
+                        "detail": { "type": "string" },
+                        "rpc": { "type": "string" }
+                    }
+                },
+                "MethodSummary": {
+                    "type": "object",
+                    "required": ["name", "scope"],
+                    "properties": {
+                        "name": { "type": "string" },
+                        "group": { "type": "string" },
+                        "summary": { "type": "string" },
+                        "scope": {
+                            "type": "string",
+                            "enum": ["read", "submit", "approve", "full"]
+                        },
+                        "mutating": { "type": "boolean" },
+                        "documented": { "type": "boolean" },
+                        "rest": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "method": { "type": "string" },
+                                    "path": { "type": "string" },
+                                    "status": { "type": "integer" }
+                                }
+                            }
+                        }
+                    }
+                },
+                "MethodDetail": {
+                    "allOf": [
+                        { "$ref": "#/components/schemas/MethodSummary" },
+                        {
+                            "type": "object",
+                            "properties": {
+                                "params_schema": {
+                                    "type": ["object", "null"],
+                                    "description": "JSON Schema for the `params` object; null when undocumented"
+                                },
+                                "result_schema": { "type": ["object", "null"] },
+                                "rpc": {
+                                    "type": "object",
+                                    "properties": {
+                                        "transport": { "type": "string" },
+                                        "body": { "type": "object" }
+                                    }
+                                },
+                                "rest_example": {
+                                    "type": "string",
+                                    "description": "Copy-pasteable curl for the mapped REST route"
+                                },
+                                "errors": { "type": "array", "items": { "type": "object" } },
+                                "source": { "type": "string" }
+                            }
+                        }
+                    ]
+                },
                 "Notification": {
                     "type": "object",
                     "required": ["method"],
@@ -2493,6 +2645,11 @@ mod tests {
             "/share/{share_id}/api/prompt",
             "/share/{share_id}/api/image/{blob}",
         ] {
+            assert!(doc["paths"].get(path).is_some(), "missing {path}");
+        }
+        // Discovery routes must stay documented: they are what a new client
+        // reads before it can call anything else.
+        for path in ["/api/v1/methods", "/api/v1/methods/{method}"] {
             assert!(doc["paths"].get(path).is_some(), "missing {path}");
         }
         // The unauthenticated routes must not inherit the global requirement.

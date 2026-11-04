@@ -1199,8 +1199,6 @@ struct CompactionRequest {
     to_seq: Option<u64>,
     /// Explicit replacement text (API only); when set, no model call runs.
     summary: Option<String>,
-    /// Extra instructions for the summary model (`/compact <notes>`).
-    guidance: Option<String>,
     /// Ask the model for the summary. Automatic requests always do; a manual
     /// request without it writes the mechanical placeholder.
     generate: bool,
@@ -10471,10 +10469,6 @@ impl Daemon {
                 .summary
                 .map(|text| text.trim().to_string())
                 .filter(|text| !text.is_empty()),
-            guidance: params
-                .guidance
-                .map(|text| text.trim().to_string())
-                .filter(|text| !text.is_empty()),
             generate: params.generate,
             turn_id: None,
             tools: Vec::new(),
@@ -10716,15 +10710,8 @@ impl Daemon {
                 };
                 // The summary instruction is appended as the last user turn
                 // by `summarize_messages`.
-                self.summarize_messages(
-                    session_id,
-                    input,
-                    previous.as_deref(),
-                    &tools,
-                    request.guidance.as_deref(),
-                    incremental,
-                )
-                .await?
+                self.summarize_messages(session_id, input, previous.as_deref(), &tools, incremental)
+                    .await?
             }
             None => "(the user compacted these messages; their text remains in the event log, \
                      not in this request)"
@@ -10805,7 +10792,6 @@ impl Daemon {
         mut messages: Vec<ChatMessage>,
         previous: Option<&str>,
         tools: &[ToolDefinition],
-        guidance: Option<&str>,
         incremental: bool,
     ) -> Result<String> {
         let todos = self
@@ -10851,12 +10837,6 @@ impl Daemon {
                  it uses a different structure:\n\n",
             );
             instruction.push_str(&cap_text(previous, 12_000));
-        }
-        // `/compact <notes>` steers the summary; it never replaces the
-        // conversation. Keep the user's wording so specific requests survive.
-        if let Some(guidance) = guidance.map(str::trim).filter(|text| !text.is_empty()) {
-            instruction.push_str("\n\nThe user asked for this compaction to focus on:\n");
-            instruction.push_str(&cap_text(guidance, 4_000));
         }
         instruction.push_str(if incremental {
             "\n\nUpdate the summary now, covering both the previous summary and the new turns, so \
@@ -11017,7 +10997,6 @@ impl Daemon {
             from_seq: Some(from_seq),
             to_seq: Some(to_seq),
             summary: None,
-            guidance: None,
             generate: true,
             turn_id: Some(turn_id.to_string()),
             tools: tools.to_vec(),
@@ -13783,7 +13762,7 @@ fn rpc(code: impl Into<String>, message: impl Into<String>) -> anyhow::Error {
 /// Minimum capability a remote credential needs for one method. Read-only
 /// methods are listed explicitly; everything else is treated as mutating so a
 /// new method is closed by default instead of leaking through a read token.
-fn required_scope(method: &str) -> TokenScope {
+pub(crate) fn required_scope(method: &str) -> TokenScope {
     match method {
         // Runs arbitrary commands or answers a permission prompt: a token that
         // can do either can escalate itself, so both need `approve`.

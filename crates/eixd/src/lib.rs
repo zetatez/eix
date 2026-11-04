@@ -6,6 +6,7 @@
 // recursive layer per nesting level and overruns the default limit of 128.
 #![recursion_limit = "512"]
 
+pub mod api_catalog;
 pub mod asr;
 pub mod auth;
 pub mod blob;

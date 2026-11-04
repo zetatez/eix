@@ -1,5 +1,8 @@
 # HTTP API and SDK
 
+For the full method-by-method reference (parameters, results, scopes, error codes), see
+[API reference](./api-reference.md).
+
 Besides its Unix socket, the daemon can listen on TCP and HTTP. Frontends (TUI, CLI, Neovim,
 third-party scripts) all speak the same JSON-RPC methods, defined in
 `crates/eix-core/src/protocol.rs`.
@@ -109,6 +112,8 @@ drift; `/rpc` remains the escape hatch for anything not listed here.
 | `POST` | `/api/v1/sessions/{id}/approvals/{approval_id}` | 200 | `{"decision","reason","scope"}` |
 | `GET` | `/api/v1/stats` | 200 | Aggregate statistics |
 | `GET` | `/api/v1/models` | 200 | Model catalog |
+| `GET` | `/api/v1/methods` | 200 | Every RPC method, its scope and its REST route; `?prefix=session.` filters |
+| `GET` | `/api/v1/methods/{method}` | 200 | Params/result schema, a callable RPC example and a `curl` for the REST route |
 
 Failures are RFC 9457 `application/problem+json` bodies: `type`, `title`, `status`, `detail`, plus
 `code` (the stable RPC error code). Statuses are `400` (invalid params/JSON), `401`, `403`, `404`
@@ -121,6 +126,30 @@ submits twice.
 
 Pagination: `GET /sessions` returns at most `limit` (default 50) sessions. Pass `next_cursor` back
 as `cursor` until it is `null`.
+
+### Discovering the API
+
+Two routes make the daemon self-describing, so a client can be written without reading this file:
+
+```bash
+curl -s http://127.0.0.1:7421/api/v1/methods -H "Authorization: Bearer $TOKEN"
+curl -s http://127.0.0.1:7421/api/v1/methods/prompt.submit -H "Authorization: Bearer $TOKEN"
+```
+
+The collection answers `{count, documented, methods, rest}`. Each entry carries `name`, `group`,
+`summary`, the `scope` the token needs, whether it `mutating`, and the REST routes that map to it.
+`rest` is the whole route table inverted, so a client that prefers resources can see which URL
+reaches which method. `documented` counts the entries that carry full schemas.
+
+The single-method answer adds `params_schema` and `result_schema` (JSON Schema, derived from the
+DTOs in `crates/eix-core/src/protocol.rs`), an `rpc` example body to copy, `errors` with the
+statuses that apply, and `rest_example` with a ready `curl` when a REST route exists. An unknown
+name is a `404` problem.
+
+The catalog is declared in `crates/eixd/src/api_catalog.rs`. Two tests keep it honest: every listed
+name must exist as a dispatch arm in `server.rs`, and every documented entry must carry both
+schemas. Methods whose payload belongs to a subsystem with no stable struct (plugins, ASR) are
+listed with `documented: false` and a `source` pointer instead of a guessed schema.
 
 ### Token scopes
 

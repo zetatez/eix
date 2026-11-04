@@ -21,7 +21,8 @@ replaceable frontends. Closing the terminal does not stop a running turn.
 [Config template](./config.tmpl.toml) ·
 [Permissions](./docs/permissions.md) · [Context](./docs/context.md) · [MCP](./docs/mcp.md) ·
 [Skills, commands, agents](./docs/skills.md) · [Sub-agents](./docs/subagents.md) ·
-[HTTP API and SDK](./docs/http-api.md) · [Protocol contract](./crates/eix-core/src/protocol.rs) ·
+[HTTP API and SDK](./docs/http-api.md) · [API reference](./docs/api-reference.md) ·
+[Protocol contract](./crates/eix-core/src/protocol.rs) ·
 [Plugin example](./examples/plugins/echo) · [Plugin design](./docs/plugins.md) ·
 [LSP](./docs/lsp.md) · [Worktrees](./docs/worktree.md) ·
 [Neovim integration](./docs/nvim.md) · [Voice](./docs/voice.md)
