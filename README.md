@@ -404,13 +404,15 @@ implementation reference live in [DESIGN.md](./DESIGN.md).
 make release                  # current OS/arch + native package
 make dist                     # all supported formats for this OS
 make dist-glibc               # portable packages built in ubuntu:22.04
+make icons                    # re-render assets/icon from its SVGs
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
 For local use, `make install` builds an incremental `local` profile and installs
-`eix` and `eixd` to `~/.local/bin` (`PREFIX=/path make install` to change it).
+`eix` and `eixd` to `~/.local/bin`, plus the launcher icon and entry to
+`~/.local/share` (`PREFIX=/path make install` to change it).
 Repeated installs only rebuild changed crates, and on Linux the link step uses
 `lld` when it is installed (`NO_LLD=1` opts out). Packaging keeps the plain
 non-incremental release profile.

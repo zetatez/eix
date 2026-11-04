@@ -117,17 +117,27 @@ RPM_IMAGE ?= fedora:latest
 SKIP_BUILD ?=
 BUILD_DEPS = $(if $(SKIP_BUILD),,build-release)
 
-# $(call stage,bin_dir,doc_dir): install release binaries and docs into a tree.
+# $(call stage-icons,share_dir): hicolor PNGs, the SVG master, and the entry.
+ICON_SIZES := 16 22 24 32 48 64 128 256 512
+stage-icons = install -Dm0644 assets/icon/eix.svg '$(1)/icons/hicolor/scalable/apps/eix.svg' \
+	&& install -Dm0644 assets/icon/eix.desktop '$(1)/applications/eix.desktop' \
+	&& for size in $(ICON_SIZES); do \
+		install -Dm0644 assets/icon/png/eix-$$size.png '$(1)/icons/hicolor/'$${size}x$${size}'/apps/eix.png'; \
+	done
+
+# $(call stage,bin_dir,doc_dir[,share_dir]): install release binaries, docs, and
+# (when share_dir is given) the launcher icon into a tree.
 stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
-	&& install -m 0644 README.md DESIGN.md '$(2)/'
+	&& install -m 0644 README.md DESIGN.md '$(2)/' \
+	$(if $(3),&& $(call stage-icons,$(3)))
 
 # $(call unstage,dir): drop a staging tree, then the shared parent if empty.
 unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-install build-release build-glibc test run deps install release package \
+.PHONY: help build build-install build-release build-glibc test run deps install release package icons \
 	package-arch package-deb package-rpm package-darwin package-tar \
 	compat compat-glibc dist dist-linux dist-glibc clean
 
@@ -181,7 +191,11 @@ install: build-install ## Install eix/eixd to PREFIX/bin (fast incremental build
 	@mkdir -p '$(BINDIR)'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(BINDIR)/eix'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(BINDIR)/eixd'
-	@printf 'installed eix and eixd to %s\n' '$(BINDIR)'
+	@$(call stage-icons,$(PREFIX)/share)
+	@printf 'installed eix and eixd to %s (icons in %s)\n' '$(BINDIR)' '$(PREFIX)/share'
+
+icons: ## Regenerate the launcher icon PNG/ICNS/ICO from assets/icon/*.svg
+	@scripts/icons.sh
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
@@ -213,6 +227,7 @@ package-deb: $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
 	@mkdir -p '$(STAGE_DIR)/deb/DEBIAN' '$(STAGE_DIR)/deb/usr/bin' \
 		'$(STAGE_DIR)/deb/usr/share/doc/eix'
 	$(call stage,$(STAGE_DIR)/deb/usr/bin,$(STAGE_DIR)/deb/usr/share/doc/eix)
+	$(call stage-icons,$(STAGE_DIR)/deb/usr/share)
 	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6 (>= %s), libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
 		'$(VERSION)' '$(DEB_ARCH)' '$(GLIBC_FLOOR)' > '$(STAGE_DIR)/deb/DEBIAN/control'
 	@chmod 0644 '$(STAGE_DIR)/deb/DEBIAN/control'
@@ -245,7 +260,7 @@ package-tar: $(BUILD_DEPS) ## Build a portable tar.gz for this OS/arch
 	@mkdir -p '$(DIST_DIR)'
 	@rm -rf '$(STAGE_DIR)/tar' '$(ARCHIVE)'
 	@mkdir -p '$(STAGE_DIR)/tar/eix-$(VERSION)'
-	$(call stage,$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION))
+	$(call stage,$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION),$(STAGE_DIR)/tar/eix-$(VERSION)/share)
 	@tar -czf '$(ARCHIVE)' -C '$(STAGE_DIR)/tar' 'eix-$(VERSION)'
 	@$(call unstage,$(STAGE_DIR)/tar)
 	@printf 'Portable archive: %s\n' '$(ARCHIVE)'

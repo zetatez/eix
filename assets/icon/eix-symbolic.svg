@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-label="eix">
+  <title>eix</title>
+  <desc>The e monogram without a field, for panels, trays and symbolic icon themes.
+    Inherits the foreground color.</desc>
+
+  <g fill="none" stroke="currentColor" stroke-width="1.94" stroke-linecap="butt">
+    <path d="M11.63 8 A3.88 3.88 0 1 0 10.49 10.74"/>
+    <path d="M2.59 8 H12.41"/>
+  </g>
+</svg>
