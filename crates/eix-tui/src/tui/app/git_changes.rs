@@ -543,6 +543,8 @@ pub(super) struct CommitRow {
     /// Branch and tag names pointing at this commit, space separated, the way
     /// lazygit decorates a row with its refs.
     pub refs: String,
+    /// `git log --graph` lanes for this row, drawn before the hash.
+    pub graph: String,
 }
 
 /// One stash entry as the `Stash` panel lists it.
@@ -989,6 +991,12 @@ pub(super) struct GitChanges {
     half: bool,
     /// First column of the diff drawn, for `H`/`L`.
     hscroll: usize,
+    /// `W`: old and new lines side by side instead of one column.
+    split_diff: bool,
+    /// The interactive rebase being edited in the window.
+    todo: Option<TodoEdit>,
+    /// `w`: the commit dialog that is open skips the pre-commit hooks.
+    skip_hooks: bool,
     /// HEAD before each write that can move it, newest last. `z` resets back.
     undo: Vec<String>,
     /// Points `z` left behind, for `Ctrl-z` to replay.
@@ -1102,6 +1110,9 @@ impl Default for GitChanges {
             flat_list: false,
             half: false,
             hscroll: 0,
+            split_diff: false,
+            todo: None,
+            skip_hooks: false,
             undo: Vec::new(),
             redo: Vec::new(),
             restoring: false,
@@ -1288,6 +1299,31 @@ impl GitChangesInput {
         }
         self.body.get_or_insert_with(|| CmdLine::new('>'))
     }
+}
+
+/// One line of the rebase todo being edited in the window.
+struct TodoLine {
+    action: String,
+    hash: String,
+    subject: String,
+}
+
+/// lazygit's interactive rebase: `i` fills this from the commits above the
+/// selected one, the keys rewrite the actions, `Enter` hands the file to git.
+struct TodoEdit {
+    /// `None` means `--root`: the whole history is up for rewriting.
+    base: Option<String>,
+    lines: Vec<TodoLine>,
+    cursor: usize,
+}
+
+/// What one keypress asked the todo editor to do, so the borrow ends before the
+/// action runs.
+enum TodoAct {
+    Set(&'static str),
+    Move(isize),
+    Run,
+    Cancel,
 }
 
 /// A key that offers a few related actions, lazygit's menu: `j`/`k` move,
@@ -1772,6 +1808,12 @@ impl App {
     }
 
     pub(super) fn draw_git_changes_preview(&mut self, frame: &mut Frame, area: Rect) {
+        // The rebase todo stands in for the diff: it is what the keys act on
+        // while it is open.
+        if self.git_changes.todo.is_some() {
+            self.draw_todo_view(frame, area);
+            return;
+        }
         // The panes are not drawn in this mode, so their hit boxes would go
         // stale and keep answering clicks.
         self.pane_areas.clear();
@@ -1824,11 +1866,21 @@ impl App {
         // `H`/`L` slide every line left by this many cells, so the part of a
         // long diff line the pane cannot show is still reachable.
         let hscroll = self.git_changes.hscroll;
+        let split = self.git_changes.split_diff;
         let mut body: Vec<Line> = {
             let Some(preview) = self.git_changes.preview.as_mut() else {
                 return;
             };
-            if preview.view.diff.is_some() {
+            if split {
+                // `W`: old on the left, new on the right, so a rewrite reads as
+                // one row instead of two distant ones.
+                split_diff_rows(&preview.view.lines, inner.width as usize, theme)
+                    .into_iter()
+                    .skip(offset)
+                    .take(height)
+                    .map(|line| shift_left(line, hscroll))
+                    .collect()
+            } else if preview.view.diff.is_some() {
                 preview
                     .view
                     .highlighted(theme, background)
@@ -1863,6 +1915,226 @@ impl App {
             Paragraph::new(body).style(Style::default().fg(composer_text(theme)).bg(background)),
             inner,
         );
+    }
+
+    /// The rebase todo, drawn where the diff usually sits.
+    fn draw_todo_view(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
+        let background = theme.background.unwrap_or_else(|| dialog_background(theme));
+        let Some(todo) = self.git_changes.todo.as_ref() else {
+            return;
+        };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(composer_focus(theme)).bg(background))
+            .style(Style::default().bg(background))
+            .title(Span::styled(
+                " interactive rebase ",
+                Style::default().fg(composer_accent(theme)),
+            ))
+            .title_bottom(Span::styled(
+                " j/k move · p pick · r reword · e edit · s squash · f fixup · d drop · J/K move line · Enter runs ",
+                Style::default().fg(composer_muted(theme)),
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        let width = inner.width as usize;
+        let height = inner.height as usize;
+        // Keep the cursor in view without a scroll field of its own.
+        let start = todo.cursor.saturating_sub(height.saturating_sub(1));
+        let mut lines = Vec::new();
+        for (index, line) in todo.lines.iter().enumerate().skip(start).take(height) {
+            let color = match line.action.as_str() {
+                "drop" => composer_danger(theme),
+                "squash" | "fixup" => composer_warn(theme),
+                "reword" | "edit" => composer_accent(theme),
+                _ => composer_text(theme),
+            };
+            let text = format!(
+                "{:<6} {} {}",
+                line.action,
+                &line.hash[..line.hash.len().min(7)],
+                line.subject
+            );
+            let mut row = Line::from(Span::styled(
+                truncate(&text, width),
+                Style::default().fg(color),
+            ));
+            if index == todo.cursor {
+                row = row.style(Style::default().add_modifier(Modifier::REVERSED));
+            }
+            lines.push(row);
+        }
+        frame.render_widget(
+            Paragraph::new(lines).style(Style::default().fg(composer_text(theme)).bg(background)),
+            inner,
+        );
+    }
+
+    /// Keys of the open todo editor. It owns the keyboard until `Enter` runs it
+    /// or `Esc` drops it.
+    fn handle_todo_key(&mut self, key: KeyEvent) {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let mut act = None;
+        {
+            let Some(todo) = self.git_changes.todo.as_mut() else {
+                return;
+            };
+            let last = todo.lines.len().saturating_sub(1);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => act = Some(TodoAct::Cancel),
+                KeyCode::Enter => act = Some(TodoAct::Run),
+                KeyCode::Char('j') | KeyCode::Down if !ctrl => {
+                    todo.cursor = (todo.cursor + 1).min(last)
+                }
+                KeyCode::Char('k') | KeyCode::Up if !ctrl => {
+                    todo.cursor = todo.cursor.saturating_sub(1)
+                }
+                // lazygit moves a line with Ctrl-j/Ctrl-k.
+                KeyCode::Char('J') if ctrl => act = Some(TodoAct::Move(1)),
+                KeyCode::Char('K') if ctrl => act = Some(TodoAct::Move(-1)),
+                KeyCode::Char('p') => act = Some(TodoAct::Set("pick")),
+                KeyCode::Char('r') => act = Some(TodoAct::Set("reword")),
+                KeyCode::Char('e') => act = Some(TodoAct::Set("edit")),
+                KeyCode::Char('s') => act = Some(TodoAct::Set("squash")),
+                KeyCode::Char('f') => act = Some(TodoAct::Set("fixup")),
+                KeyCode::Char('d') => act = Some(TodoAct::Set("drop")),
+                _ => {}
+            }
+        }
+        match act {
+            Some(TodoAct::Set(action)) => {
+                if let Some(todo) = self.git_changes.todo.as_mut() {
+                    if let Some(line) = todo.lines.get_mut(todo.cursor) {
+                        line.action = action.to_string();
+                    }
+                }
+                self.status = format!("{action} · Enter runs the rebase");
+            }
+            Some(TodoAct::Move(delta)) => {
+                if let Some(todo) = self.git_changes.todo.as_mut() {
+                    let from = todo.cursor;
+                    let to =
+                        (from as isize + delta).clamp(0, todo.lines.len() as isize - 1) as usize;
+                    todo.lines.swap(from, to);
+                    todo.cursor = to;
+                }
+            }
+            Some(TodoAct::Run) => self.run_todo_rebase(),
+            Some(TodoAct::Cancel) => {
+                self.git_changes.todo = None;
+                self.status = "rebase cancelled".into();
+            }
+            None => {}
+        }
+    }
+
+    /// Write the edited todo and let git run it. The sequence editor is `cp`,
+    /// so git takes our file verbatim, and the terminal is handed over because
+    /// a reword or a conflict needs the editor and the prompt.
+    fn run_todo_rebase(&mut self) {
+        let Some(todo) = self.git_changes.todo.take() else {
+            return;
+        };
+        if !todo.lines.iter().any(|line| line.action != "drop") {
+            self.status = "every line is dropped: nothing to rebase".into();
+            return;
+        }
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!("eix-rebase-todo-{}", std::process::id()));
+        let body = todo
+            .lines
+            .iter()
+            .map(|line| format!("{} {} {}\n", line.action, line.hash, line.subject))
+            .collect::<String>();
+        if let Err(err) = std::fs::write(&path, body) {
+            self.status = format!("cannot write the todo: {err}");
+            return;
+        }
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| "nvim".to_string());
+        let mut command = std::process::Command::new("git");
+        command.current_dir(&cwd).args(["rebase", "--interactive"]);
+        match &todo.base {
+            Some(base) => {
+                command.arg(base);
+            }
+            None => {
+                command.arg("--root");
+            }
+        }
+        command
+            .env("GIT_SEQUENCE_EDITOR", format!("cp {}", path.display()))
+            .env("GIT_EDITOR", &editor);
+        let outcome = super::run_with_terminal(&mut command);
+        let _ = std::fs::remove_file(&path);
+        self.force_clear = true;
+        self.git_changes_scanned_at = None;
+        self.status = match outcome {
+            Ok(()) => "rebase finished".into(),
+            Err(err) => format!("rebase: {err:#}"),
+        };
+    }
+
+    /// `i`'s body: collect the commits above the selected one for the todo.
+    fn open_todo_rebase(&mut self) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some(row) = self.selected_commit() else {
+            self.status = "pick a commit to rebase from".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let base = git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)])
+            .map(|hash| hash.trim().to_string());
+        let mut args = vec!["rev-list".to_string(), "--reverse".to_string()];
+        match &base {
+            Some(base) => args.push(format!("{base}..HEAD")),
+            None => args.push("HEAD".to_string()),
+        }
+        let Some(list) = git_capture(&cwd, &args.iter().map(String::as_str).collect::<Vec<_>>())
+        else {
+            self.status = "could not list the commits to rebase".into();
+            return;
+        };
+        let lines: Vec<TodoLine> = list
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|hash| {
+                let hash = hash.trim().to_string();
+                let subject = git_capture(&cwd, &["log", "-1", "--format=%s", &hash])
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                TodoLine {
+                    action: "pick".to_string(),
+                    hash,
+                    subject,
+                }
+            })
+            .collect();
+        if lines.is_empty() {
+            self.status = "nothing to rebase".into();
+            return;
+        }
+        let count = lines.len();
+        self.git_changes.todo = Some(TodoEdit {
+            base,
+            lines,
+            cursor: 0,
+        });
+        self.status = format!("{count} commits · edit the todo, Enter runs it");
     }
 
     /// Split the body into `(window, panes)` according to `[git_changes]
@@ -2745,6 +3017,11 @@ impl App {
         text.push_str("  P          push the tag under the cursor (tags) · else the branch\n");
         text.push_str("  a pushed commit dims; one still to push keeps the accent\n");
         text.push_str("  +          half screen: give the panes the bottom half\n");
+        text.push_str("  W          split the diff into old and new columns\n");
+        text.push_str("  w          commit the index without running the hooks\n");
+        text.push_str("  i          edit the rebase todo in the window: j/k move,\n");
+        text.push_str("             p/r/e/s/f/d set pick/reword/edit/squash/fixup/drop,\n");
+        text.push_str("             Ctrl-j/Ctrl-k move a line, Enter runs it\n");
         text.push_str("  H L        scroll the diff sideways\n");
         text.push_str("  z          undo the last write: reset HEAD to where it was\n");
         text.push_str("  Ctrl-z     redo, walking the z stack forward again\n");
@@ -3465,7 +3742,13 @@ impl App {
                     self.status = "empty message: commit cancelled".into();
                     return;
                 }
-                vec!["commit".into(), "-m".into(), message]
+                let mut args = vec!["commit".into()];
+                if std::mem::take(&mut self.git_changes.skip_hooks) {
+                    args.push("--no-verify".into());
+                }
+                args.push("-m".into());
+                args.push(message);
+                args
             }
             GitChangesInputKind::Amend => {
                 let mut args = vec!["commit".into(), "--amend".into()];
@@ -3624,6 +3907,9 @@ impl App {
                 self.git_changes.input = None;
                 self.git_changes.rename_base = None;
                 self.git_changes.tag_target = None;
+                // A cancelled `w` must not make the next plain `c` skip the
+                // hooks: the flag belongs to the dialog that asked for it.
+                self.git_changes.skip_hooks = false;
                 self.status = "cancelled".into();
             }
             KeyCode::Backspace => {
@@ -4664,39 +4950,6 @@ impl App {
         );
     }
 
-    /// `i` on a commit: hand the terminal to the editor over the rebase todo.
-    fn start_interactive_rebase(&mut self) {
-        if self.git_changes.op.is_some() {
-            self.status = "git is still running".into();
-            return;
-        }
-        let Some(row) = self.selected_commit() else {
-            self.status = "pick a commit to rebase from".into();
-            return;
-        };
-        let Some(cwd) = self.git_changes.cwd.clone() else {
-            return;
-        };
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| "nvim".to_string());
-        let mut command = std::process::Command::new("git");
-        command.current_dir(&cwd).args(["rebase", "--interactive"]);
-        match git_capture(&cwd, &["rev-parse", "--verify", &format!("{}^", row.hash)]) {
-            Some(base) => command.arg(base.trim()),
-            None => command.arg("--root"),
-        };
-        command.env("GIT_SEQUENCE_EDITOR", &editor);
-        command.env("GIT_EDITOR", &editor);
-        let outcome = super::run_with_terminal(&mut command);
-        self.force_clear = true;
-        self.git_changes_scanned_at = None;
-        self.status = match outcome {
-            Ok(()) => format!("rebased from {}", row.short),
-            Err(err) => format!("rebase: {err:#}"),
-        };
-    }
-
     /// `e` on a commit: stop at it so it can be amended. The todo is rewritten
     /// in place instead of opened, so the rebase halts exactly on that commit.
     fn edit_selected_commit(&mut self) {
@@ -4765,6 +5018,11 @@ impl App {
         if self.handle_git_changes_menu_key(key) {
             return;
         }
+        // The rebase todo owns the keyboard while it is open.
+        if self.git_changes.todo.is_some() {
+            self.handle_todo_key(key);
+            return;
+        }
         // The filter is modal: every key edits it until Enter or Esc.
         if self.git_changes.filtering {
             match key.code {
@@ -4811,7 +5069,7 @@ impl App {
             // `i` is lazygit's interactive rebase on a commit and the way back
             // into the draft everywhere else; `q` and `Esc` still close.
             KeyCode::Char('i') if !ctrl && self.git_changes.panel == Panel::Commits => {
-                self.start_interactive_rebase()
+                self.open_todo_rebase()
             }
             // lazygit's ignore-file: append the path to `.gitignore` instead of
             // leaving the window, which `i` still does in the other panels.
@@ -4885,6 +5143,15 @@ impl App {
             // off; `H`/`L` are the columns the panes cannot show.
             KeyCode::Char('H') if !ctrl => self.hscroll_preview(-4),
             KeyCode::Char('L') if !ctrl => self.hscroll_preview(4),
+            // lazygit's `W`: one column of diff, or old and new side by side.
+            KeyCode::Char('W') if !ctrl => {
+                self.git_changes.split_diff = !self.git_changes.split_diff;
+                self.status = if self.git_changes.split_diff {
+                    "split diff · W goes back to one column".into()
+                } else {
+                    "unified diff · W splits the columns".into()
+                };
+            }
             KeyCode::Char('/') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.git_changes.filtering = true;
                 self.git_changes.query.clear();
@@ -4938,6 +5205,11 @@ impl App {
             }
             KeyCode::Char('A') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.start_commit_input(true)
+            }
+            // lazygit's `w`: commit the index without running the hooks.
+            KeyCode::Char('w') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.git_changes.skip_hooks = true;
+                self.start_commit_input(false);
             }
             KeyCode::Char('u') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.unstage_selected()
@@ -5697,6 +5969,14 @@ fn commit_line(
     } else {
         Span::raw(marker)
     });
+    // The graph lanes frame the row, so they stay muted while the hash and
+    // subject carry the colour that says pushed or unpushed.
+    if !row.graph.is_empty() {
+        spans.push(Span::styled(
+            format!("{} ", truncate(&row.graph, 16)),
+            Style::default().fg(composer_muted(theme)),
+        ));
+    }
     // Pushed commits are history the remote already has, so they dim; a commit
     // still waiting to be pushed keeps the bright accent. The split is per
     // commit, not per branch, so a rebased or partially pushed branch reads
@@ -5989,19 +6269,24 @@ fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
     let Some(text) = git_capture(
         cwd,
         &[
+            // `--graph` draws the lanes; the leading separator keeps them in
+            // one field so the rest parses as before.
             "log",
+            "--graph",
             "-n",
             &COMMIT_LIMIT.to_string(),
             // `%D` carries the refs pointing at the commit, so a row can show
             // which branch or tag it belongs to without another `git` run.
-            "--format=%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%D",
+            "--format=%x1f%H%x1f%h%x1f%s%x1f%an%x1f%ar%x1f%D",
         ],
     ) else {
         return Vec::new();
     };
     text.lines()
         .filter_map(|line| {
-            let mut fields = line.split('\u{1f}');
+            // A lane continuation carries no commit and so has no separator.
+            let (graph, rest) = line.split_once('\u{1f}')?;
+            let mut fields = rest.split('\u{1f}');
             let hash = fields.next()?.to_string();
             let short = fields.next()?.to_string();
             let subject = fields.next()?.to_string();
@@ -6026,6 +6311,7 @@ fn scan_commits(cwd: &Path) -> Vec<CommitRow> {
                 date,
                 pushed,
                 refs,
+                graph: graph.trim().to_string(),
             })
         })
         .collect()
@@ -6268,6 +6554,88 @@ fn linked_worktree(cwd: &Path) -> Option<String> {
 
 /// Run git and return its stdout, or `None` when it fails. The output is kept
 /// raw: `-z` output is NUL-separated and must not be trimmed.
+/// Pair a unified diff into two columns, lazygit's `W`: removed lines on the
+/// left, added lines on the right, context repeated on both sides so a rewrite
+/// reads as one row instead of two distant ones.
+fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'static>> {
+    let half = width.saturating_sub(3).max(8) / 2;
+    let mut rows = Vec::with_capacity(lines.len());
+    let mut index = 0;
+    while index < lines.len() {
+        let line = &lines[index];
+        let header = line.starts_with("@@")
+            || line.starts_with("diff ")
+            || line.starts_with("index ")
+            || line.starts_with("--- ")
+            || line.starts_with("+++ ")
+            || line.starts_with("new file")
+            || line.starts_with("deleted file")
+            || line.starts_with("similarity")
+            || line.starts_with("rename ");
+        if header {
+            rows.push(Line::from(Span::styled(
+                truncate(line, width),
+                Style::default().fg(composer_muted(theme)),
+            )));
+            index += 1;
+            continue;
+        }
+        let mut removed = Vec::new();
+        while index < lines.len()
+            && lines[index].starts_with('-')
+            && !lines[index].starts_with("--- ")
+        {
+            removed.push(lines[index].clone());
+            index += 1;
+        }
+        let mut added = Vec::new();
+        while index < lines.len()
+            && lines[index].starts_with('+')
+            && !lines[index].starts_with("+++ ")
+        {
+            added.push(lines[index].clone());
+            index += 1;
+        }
+        if removed.is_empty() && added.is_empty() {
+            // Context: the same text on both sides, so the columns stay aligned.
+            let text = &lines[index];
+            let pad = " ".repeat(half.saturating_sub(UnicodeWidthStr::width(text.as_str())));
+            rows.push(Line::from(vec![
+                Span::styled(
+                    truncate(text, half),
+                    Style::default().fg(composer_text(theme)),
+                ),
+                Span::raw(pad),
+                Span::styled(" │ ", Style::default().fg(composer_muted(theme))),
+                Span::styled(
+                    truncate(text, half),
+                    Style::default().fg(composer_text(theme)),
+                ),
+            ]));
+            index += 1;
+            continue;
+        }
+        for row in 0..removed.len().max(added.len()) {
+            let left = removed.get(row).map(String::as_str).unwrap_or_default();
+            let right = added.get(row).map(String::as_str).unwrap_or_default();
+            let pad = " ".repeat(half.saturating_sub(UnicodeWidthStr::width(left)));
+            rows.push(Line::from(vec![
+                Span::styled(
+                    truncate(left, half),
+                    Style::default().fg(composer_danger(theme)),
+                ),
+                Span::raw(pad),
+                Span::styled(" │ ", Style::default().fg(composer_muted(theme))),
+                Span::styled(
+                    truncate(right, half),
+                    Style::default().fg(composer_success(theme)),
+                ),
+            ]));
+        }
+    }
+    rows
+}
+
 /// Drop the first `skip` display columns of a line, keeping each span's style,
 /// so `H`/`L` can reveal the right half of a diff too wide for the pane.
 fn shift_left(line: Line<'static>, skip: usize) -> Line<'static> {
@@ -8122,6 +8490,7 @@ mod tests {
             date: "now".into(),
             pushed: false,
             refs: String::new(),
+            graph: String::new(),
         }];
         app.focus_git_changes();
         app.select_panel(Panel::Commits);
