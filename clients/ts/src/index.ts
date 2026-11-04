@@ -141,12 +141,21 @@ export interface SessionList {
   sessions: Session[];
 }
 
+export interface Goal {
+  text: string;
+  done: boolean;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface AttachResult {
   session: Session;
   events: Event[];
   has_more: boolean;
   /** Prompts the daemon queued behind a running turn and has not run yet. */
   queued: string[];
+  /** The session goal, when one is set. */
+  goal?: Goal;
 }
 
 export interface SubmitResult {

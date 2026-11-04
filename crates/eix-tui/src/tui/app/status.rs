@@ -552,6 +552,15 @@ impl App {
             compact_path(&session.cwd.display().to_string()),
             Style::default().fg(muted).bg(panel),
         )];
+        // An open goal is the reason the turn exists, so it rides next to the
+        // workspace instead of scrolling away with a one-off status line.
+        if let Some(goal) = self.goals.get(&session.id).filter(|goal| !goal.done) {
+            spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+            spans.push(Span::styled(
+                format!("◎ {}", truncate(&goal.text, 40)),
+                Style::default().fg(accent).bg(panel),
+            ));
+        }
         if self.git_cwd.as_ref() == Some(&session.cwd) {
             if let Some(branch) = &self.git_branch {
                 spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));

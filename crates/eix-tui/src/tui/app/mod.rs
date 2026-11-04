@@ -2505,6 +2505,9 @@ pub struct App {
     diff_body: Option<DiffBodyCache>,
     /// `ask_user` questions waiting on an answer, keyed by session id.
     inputs: HashMap<String, PendingInput>,
+    /// Persistent goal per session, as the daemon last reported it. Kept here
+    /// so the statusline can show the focused session's goal without a poll.
+    goals: HashMap<String, eix_core::Goal>,
     /// Full-screen diff review, when open.
     diff_view: Option<DiffView>,
     /// Read-only text overlay (`/diff`, `/doctor`, `/schedule` listing).

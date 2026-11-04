@@ -12735,3 +12735,75 @@ async fn context_length_error_forces_compaction_and_retries() -> anyhow::Result<
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn the_session_goal_rides_on_attach() -> anyhow::Result<()> {
+    let dir = temp_dir("goal");
+    std::fs::create_dir_all(&dir)?;
+
+    // Setting and reading a goal never calls a model, so no provider is served.
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "goal", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(attached.goal.is_none(), "a fresh session has no goal");
+
+    let set: eix_core::GoalResult = client
+        .request(
+            "session.goal",
+            json!({"session_id": session_id, "text": "ship the release"}),
+        )
+        .await?;
+    let goal = set.goal.expect("goal result");
+    assert_eq!(goal.text, "ship the release");
+    assert!(!goal.done);
+
+    // A reconnecting client gets the goal with the attach, so it can show the
+    // marker without a second round trip.
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert_eq!(
+        attached.goal.expect("goal on attach").text,
+        "ship the release"
+    );
+
+    // Completing it keeps it visible to the client but out of the context
+    // injection, which only carries open goals.
+    let done: eix_core::GoalResult = client
+        .request(
+            "session.goal",
+            json!({"session_id": session_id, "done": true}),
+        )
+        .await?;
+    assert!(done.goal.expect("goal result").done);
+
+    let cleared: eix_core::GoalResult = client
+        .request(
+            "session.goal",
+            json!({"session_id": session_id, "clear": true}),
+        )
+        .await?;
+    assert!(cleared.goal.is_none());
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(attached.goal.is_none());
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

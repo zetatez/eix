@@ -1095,6 +1095,10 @@ pub struct AttachResult {
     /// yet, oldest first. A reconnecting client shows them as queued rows.
     #[serde(default)]
     pub queued: Vec<String>,
+    /// The session goal, if one is set. Without it a reconnecting client would
+    /// have to ask separately just to restore the goal marker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<Goal>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

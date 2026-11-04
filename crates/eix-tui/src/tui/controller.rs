@@ -604,7 +604,10 @@ pub enum Event {
     ShareStopped {
         revoked: usize,
     },
-    Goal(Option<eix_core::Goal>),
+    Goal {
+        session_id: String,
+        goal: Option<eix_core::Goal>,
+    },
     Schedules {
         session_id: Option<String>,
         schedules: Vec<eix_core::Schedule>,
@@ -1430,7 +1433,13 @@ async fn dispatch(
                 )
                 .await?;
             let result: eix_core::GoalResult = decode(value)?;
-            send(events, Event::Goal(result.goal))
+            send(
+                events,
+                Event::Goal {
+                    session_id,
+                    goal: result.goal,
+                },
+            )
         }
         Command::ListSchedules { session_id } => {
             let value = requester

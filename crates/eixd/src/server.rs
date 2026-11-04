@@ -4854,6 +4854,9 @@ impl Daemon {
                     events,
                     has_more,
                     queued,
+                    // Carried on attach so a reconnecting client can show the
+                    // goal marker without a second round trip.
+                    goal: self.store.goal(&params.session_id)?,
                 })?)
             }
             "session.events" => {

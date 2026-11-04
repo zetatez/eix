@@ -68,6 +68,7 @@ impl App {
             card_diff: None,
             diff_body: None,
             inputs: HashMap::new(),
+            goals: HashMap::new(),
             diff_view: None,
             text_view: None,
             process_view: None,
@@ -589,6 +590,16 @@ impl App {
         self.focused = self.focused.min(self.views.len().saturating_sub(1));
         self.reload_pending(&session_id);
         self.reload_input(&session_id);
+        // The goal is daemon state, so a reconnect has to restore it here;
+        // `Event::Goal` only fires when the goal changes.
+        match attached.goal {
+            Some(goal) => {
+                self.goals.insert(session_id.clone(), goal);
+            }
+            None => {
+                self.goals.remove(&session_id);
+            }
+        }
         if !is_subagent {
             self.selected = self.find_session(&session_id).unwrap_or(self.selected);
         }

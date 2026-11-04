@@ -1343,13 +1343,25 @@ impl App {
                     format!("share: revoked {revoked} link(s)")
                 };
             }
-            Event::Goal(goal) => {
+            Event::Goal { session_id, goal } => {
+                // The daemon owns the goal; this map only mirrors it so the
+                // statusline can show the focused session's goal without a poll.
+                let had_goal = match &goal {
+                    Some(goal) => {
+                        self.goals.insert(session_id.clone(), goal.clone());
+                        true
+                    }
+                    None => self.goals.remove(&session_id).is_some(),
+                };
                 self.status = match goal {
                     Some(goal) if goal.done => {
                         format!("goal completed · {}", truncate(&goal.text, 80))
                     }
                     Some(goal) => format!("goal · {}", truncate(&goal.text, 100)),
-                    None => "goal cleared".into(),
+                    // `/goal` with no argument is a query, so an empty answer
+                    // means "none set", not "just cleared".
+                    None if had_goal => "goal cleared".into(),
+                    None => "no goal set".into(),
                 };
             }
             Event::Schedules {
