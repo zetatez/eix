@@ -5,12 +5,19 @@
 //! restore. `apply_patch` snapshots only the files it names; `exec_command`
 //! snapshots the whole workspace, because a shell command can touch anything.
 //!
-//! Snapshots are a safety net, not a guarantee. There is no byte cap, so a large
-//! repository is copied whole; symlinks and everything under the excluded
+//! A tree snapshot in a git worktree copies only the dirty and untracked files:
+//! git itself can hand back a clean tree, so copying it buys nothing and one
+//! command run from `$HOME` once cost 48G. Anywhere else the walk covers the
+//! whole workspace.
+//!
+//! Snapshots are a safety net, not a guarantee. A capture stops at a byte budget
+//! and is then marked incomplete, so a rewind restores what was copied instead
+//! of deleting what it never saw; symlinks and everything under the excluded
 //! directories are counted as `skipped` instead of silently ignored, and a
 //! failed capture is recorded as a `snapshot` event with `ok = false`. The
 //! daemon never blocks a mutation on a snapshot; it makes the loss visible
-//! instead.
+//! instead. The store as a whole has a byte budget: the oldest snapshots go
+//! first when it is exceeded.
 
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
@@ -24,9 +31,18 @@ use uuid::Uuid;
 pub const KEEP_PER_SESSION: usize = 16;
 /// Stop after this many copied files in a tree snapshot.
 pub const MAX_FILES: usize = 20_000;
+/// Stop after this many copied bytes in one snapshot. A tree snapshot takes the
+/// whole workspace, and a command run from `$HOME` would otherwise copy every
+/// project and every archive under it; that once filled the disk with two 48G
+/// snapshots of one session.
+pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Stop listing after this many files; the snapshot is marked incomplete and
 /// restore will not delete files it did not see.
 pub const MAX_ENTRIES: usize = 50_000;
+/// Budget for the whole snapshot store. Per-session limits are not enough on
+/// their own: sixteen fat trees per session still fill a disk, so the store
+/// drops its oldest snapshots once it grows past this.
+pub const STORE_LIMIT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 
 /// Derived, huge, or metadata directories that are never snapshotted. Kept in
 /// the manifest so restore never deletes files inside them either.
@@ -100,6 +116,10 @@ struct Manifest {
     /// did not see.
     #[serde(default = "default_true")]
     complete: bool,
+    /// True when only the dirty files of a git worktree were copied, which is
+    /// also why `complete` is false: the clean half is git's to restore.
+    #[serde(default)]
+    git_scoped: bool,
     files: usize,
     bytes: u64,
     skipped: usize,
@@ -202,7 +222,7 @@ impl Snapshotter {
         let call_id = call_id.to_string();
         let cwd = cwd.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            capture_tree_blocking(&root, &session_id, &tool, &call_id, &cwd)
+            capture_tree_blocking(&root, &session_id, &tool, &call_id, &cwd, MAX_BYTES)
         })
         .await
         .context("snapshot task panicked")?
@@ -294,7 +314,17 @@ impl Snapshotter {
             };
             removed += prune_dir(&self.root, &session_id, keep);
         }
-        removed
+        removed + enforce_store_limit(&self.root, STORE_LIMIT_BYTES)
+    }
+
+    /// Bytes the store occupies on disk.
+    pub fn store_bytes(&self) -> u64 {
+        dir_bytes(&self.root)
+    }
+
+    /// Drop the oldest snapshots until the store fits `limit` bytes.
+    pub fn enforce_store_limit(&self, limit: u64) -> usize {
+        enforce_store_limit(&self.root, limit)
     }
 
     /// Remove every snapshot a session owns. Used when retention deletes the
@@ -342,6 +372,72 @@ fn copy_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
         }
     }
     std::fs::copy(src, dst)
+}
+
+/// One tree capture in progress. The git-scoped path and the full walk share
+/// it, so the budget, the entry list and the copy step exist once.
+struct Capture<'a> {
+    cwd: &'a Path,
+    files_dir: &'a Path,
+    own_store: &'a Path,
+    max_bytes: u64,
+    entries: Vec<Entry>,
+    files: usize,
+    bytes: u64,
+    skipped: usize,
+    complete: bool,
+}
+
+impl Capture<'_> {
+    /// Record and copy one file. False ends the walk: the budget ran out.
+    fn one(&mut self, path: &Path) -> bool {
+        if path.starts_with(self.own_store) {
+            return true;
+        }
+        let Ok(rel) = path.strip_prefix(self.cwd).map(Path::to_path_buf) else {
+            return true;
+        };
+        let Ok(meta) = std::fs::metadata(path) else {
+            // Deleted or unreadable: nothing to copy, and a git-scoped capture
+            // never records it, so restore leaves it alone.
+            return true;
+        };
+        if !meta.is_file() {
+            self.skipped += 1;
+            return true;
+        }
+        if self.entries.len() >= MAX_ENTRIES
+            || self.bytes.saturating_add(meta.len()) > self.max_bytes
+        {
+            self.complete = false;
+            return false;
+        }
+        self.entries.push(Entry {
+            path: rel.clone(),
+            existed: true,
+        });
+        if self.files >= MAX_FILES {
+            self.skipped += 1;
+            return true;
+        }
+        let target = self.files_dir.join(&rel);
+        let Some(parent) = target.parent() else {
+            self.skipped += 1;
+            return true;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            self.skipped += 1;
+            return true;
+        }
+        match copy_file(path, &target) {
+            Ok(copied) => {
+                self.files += 1;
+                self.bytes += copied;
+            }
+            Err(_) => self.skipped += 1,
+        }
+        true
+    }
 }
 
 fn capture_file_blocking(
@@ -431,6 +527,7 @@ fn capture_files_blocking(
         cwd: canonical(&cwd),
         excluded: Vec::new(),
         complete: true,
+        git_scoped: false,
         files,
         bytes,
         skipped,
@@ -438,6 +535,7 @@ fn capture_files_blocking(
     };
     write_manifest(&dir, &manifest)?;
     prune_dir(root, session_id, KEEP_PER_SESSION);
+    enforce_store_limit(root, STORE_LIMIT_BYTES);
     Ok(Snapshot {
         id,
         scope: Scope::File,
@@ -453,100 +551,100 @@ fn capture_tree_blocking(
     tool: &str,
     call_id: &str,
     cwd: &Path,
+    max_bytes: u64,
 ) -> Result<Snapshot> {
     let cwd = canonical(cwd);
     let id = Uuid::new_v4().to_string();
     let dir = root.join(session_id).join(&id);
+    // A command run from a directory above the snapshot store would otherwise
+    // copy the store into itself: every capture contains the previous ones.
+    let own_store = canonical(root);
     let files_dir = dir.join("files");
     std::fs::create_dir_all(&files_dir)
         .with_context(|| format!("cannot create {}", files_dir.display()))?;
 
-    let mut entries = Vec::new();
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    let mut skipped = 0usize;
-    let mut complete = true;
-
-    let mut stack = vec![cwd.clone()];
-    while let Some(current) = stack.pop() {
-        let read = match std::fs::read_dir(&current) {
-            Ok(read) => read,
-            Err(_) => {
-                skipped += 1;
-                continue;
-            }
-        };
-        for entry in read {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
+    // In a git worktree the clean half is reproducible from the index, so only
+    // what git reports as dirty is worth copying. A command run from `$HOME`
+    // once snapshotted every project under it, 48G at a time.
+    let dirty = git_dirty_files(&cwd);
+    let git_scoped = dirty.is_some();
+    let mut capture = Capture {
+        cwd: &cwd,
+        files_dir: &files_dir,
+        own_store: &own_store,
+        max_bytes,
+        entries: Vec::new(),
+        files: 0,
+        bytes: 0,
+        skipped: 0,
+        // A git-scoped capture never listed the clean files, so restore must
+        // not delete them.
+        complete: !git_scoped,
+    };
+    match dirty {
+        Some(paths) => {
+            for path in paths {
+                if !capture.one(&cwd.join(path)) {
+                    break;
                 }
-            };
-            let name = entry.file_name();
-            if is_excluded_dir(&name) {
-                continue;
-            }
-            let path = entry.path();
-            let file_type = match entry.file_type() {
-                Ok(kind) => kind,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
-            };
-            if file_type.is_symlink() {
-                skipped += 1;
-                continue;
-            }
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !file_type.is_file() {
-                skipped += 1;
-                continue;
-            }
-            if entries.len() >= MAX_ENTRIES {
-                complete = false;
-                break;
-            }
-            let Ok(rel) = path.strip_prefix(&cwd).map(Path::to_path_buf) else {
-                continue;
-            };
-            entries.push(Entry {
-                path: rel.clone(),
-                existed: true,
-            });
-            // No byte cap: a session snapshot copies the whole workspace so a
-            // rewind can restore it. Only the file-count bound below remains,
-            // to keep the metadata walk finite.
-            if files >= MAX_FILES {
-                skipped += 1;
-                continue;
-            }
-            let target = files_dir.join(&rel);
-            let Some(parent) = target.parent() else {
-                skipped += 1;
-                continue;
-            };
-            if std::fs::create_dir_all(parent).is_err() {
-                skipped += 1;
-                continue;
-            }
-            match copy_file(&path, &target) {
-                Ok(_) => {
-                    files += 1;
-                    bytes += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
-                }
-                Err(_) => skipped += 1,
             }
         }
-        if !complete {
-            break;
+        None => {
+            let mut stack = vec![cwd.clone()];
+            while let Some(current) = stack.pop() {
+                let read = match std::fs::read_dir(&current) {
+                    Ok(read) => read,
+                    Err(_) => {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                };
+                for entry in read {
+                    let Ok(entry) = entry else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    if is_excluded_dir(&entry.file_name()) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    if path.starts_with(&own_store) {
+                        continue;
+                    }
+                    let Ok(file_type) = entry.file_type() else {
+                        capture.skipped += 1;
+                        continue;
+                    };
+                    if file_type.is_symlink() {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    if file_type.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    if !file_type.is_file() {
+                        capture.skipped += 1;
+                        continue;
+                    }
+                    if !capture.one(&path) {
+                        break;
+                    }
+                }
+                if !capture.complete {
+                    break;
+                }
+            }
         }
     }
+    let Capture {
+        entries,
+        files,
+        bytes,
+        skipped,
+        complete,
+        ..
+    } = capture;
 
     let manifest = Manifest {
         version: 1,
@@ -559,6 +657,7 @@ fn capture_tree_blocking(
         cwd,
         excluded: EXCLUDED.iter().map(|name| (*name).to_string()).collect(),
         complete,
+        git_scoped,
         files,
         bytes,
         skipped,
@@ -566,6 +665,7 @@ fn capture_tree_blocking(
     };
     write_manifest(&dir, &manifest)?;
     prune_dir(root, session_id, KEEP_PER_SESSION);
+    enforce_store_limit(root, STORE_LIMIT_BYTES);
     Ok(Snapshot {
         id,
         scope: Scope::Tree,
@@ -693,6 +793,151 @@ fn prune_dir(root: &Path, session_id: &str, keep: usize) -> usize {
     let mut removed = 0;
     for (_, path) in dirs.into_iter().skip(keep) {
         if std::fs::remove_dir_all(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Paths a git worktree reports as dirty or untracked, relative to `root`.
+///
+/// `None` means "not a worktree, capture everything": without git there is no
+/// cheap way to tell which files the command could touch, so the walk stands.
+/// The list is what makes a snapshot of a big checkout cheap: a clean tree is
+/// reproducible from the index, and copying it buys nothing.
+fn git_dirty_files(root: &Path) -> Option<Vec<PathBuf>> {
+    let output = std::process::Command::new("git")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ])
+        .current_dir(root)
+        // A repository we do not own must not wedge the capture on a prompt.
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    // `git status` always reports paths from the repository root, even when run
+    // in a subdirectory, so the session's own prefix has to come off before the
+    // paths line up with `cwd`.
+    let prefix = std::process::Command::new("git")
+        .args(["rev-parse", "--show-prefix"])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .unwrap_or_default();
+    let relative = |path: &str| -> Option<PathBuf> {
+        let path = path.strip_prefix(prefix.as_str())?;
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut paths = Vec::new();
+    let mut records = text.split('\0').filter(|record| !record.is_empty());
+    while let Some(record) = records.next() {
+        // `XY path`. In `-z` a rename or copy puts the new name here and the
+        // old one in the next record; both ends changed, so both are captured.
+        let Some((meta, path)) = record.split_at_checked(3.min(record.len())) else {
+            continue;
+        };
+        paths.extend(relative(path));
+        if meta.starts_with('R') || meta.starts_with('C') {
+            if let Some(source) = records.next().filter(|source| !source.is_empty()) {
+                paths.extend(relative(source));
+            }
+        }
+    }
+    Some(paths)
+}
+
+/// Bytes one directory tree occupies, following the same rule `du` uses: the
+/// file lengths of everything under it.
+fn dir_bytes(dir: &Path) -> u64 {
+    let mut total = 0;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&current) else {
+            continue;
+        };
+        for entry in read.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push(entry.path());
+            } else if file_type.is_file() {
+                total += entry.metadata().map(|meta| meta.len()).unwrap_or(0);
+            }
+        }
+    }
+    total
+}
+
+/// Drop the oldest snapshots in the whole store until it fits `limit` bytes.
+///
+/// Per-session caps alone cannot bound the disk: sixteen fat trees in each of a
+/// dozen sessions still fill it. Oldest first is the right order because a
+/// rewind reaches for the newest snapshot of the turn it is undoing.
+fn enforce_store_limit(root: &Path, limit: u64) -> usize {
+    let Ok(read) = std::fs::read_dir(root) else {
+        return 0;
+    };
+    // Every snapshot directory in every session, oldest first.
+    let mut snapshots: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total = 0u64;
+    for session in read.flatten() {
+        if !session
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(session.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if !file_type.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            // The manifest already counted what was copied, so the budget check
+            // costs one small read per snapshot instead of walking every file
+            // in the store on each capture.
+            let bytes = read_manifest(&path).map_or_else(|_| dir_bytes(&path), |m| m.bytes);
+            total += bytes;
+            // The manifest carries the real creation time; the directory's own
+            // mtime is a close enough order and needs no parse per snapshot.
+            let modified = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .unwrap_or(std::time::UNIX_EPOCH);
+            snapshots.push((modified, bytes, path));
+        }
+    }
+    if total <= limit {
+        return 0;
+    }
+    snapshots.sort_by_key(|(modified, _, _)| *modified);
+    let mut removed = 0;
+    for (_, bytes, path) in snapshots {
+        if total <= limit {
+            break;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            total = total.saturating_sub(bytes);
             removed += 1;
         }
     }
@@ -951,5 +1196,103 @@ mod tests {
         assert_eq!(snapshot.files, 1);
         let saved = temp.snapshots.dir("s1", &snapshot.id).join("files/a.txt");
         assert_eq!(std::fs::read_to_string(saved).unwrap(), "one");
+    }
+
+    /// Run git in `dir` with a throwaway identity, asserting it worked.
+    fn git(dir: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .stdin(std::process::Stdio::null())
+            .status()
+            .expect("git runs");
+        assert!(status.success(), "git {args:?} failed");
+    }
+
+    #[tokio::test]
+    async fn a_git_worktree_snapshots_only_what_git_calls_dirty() {
+        let temp = Temp::new("git-dirty");
+        git(&temp.cwd, &["init", "-q"]);
+        std::fs::write(temp.cwd.join("clean.txt"), "clean").unwrap();
+        std::fs::write(temp.cwd.join("dirty.txt"), "one").unwrap();
+        git(&temp.cwd, &["add", "."]);
+        git(&temp.cwd, &["commit", "-q", "-m", "first"]);
+        // One tracked file changes and one appears; everything else is clean
+        // and reproducible from the index.
+        std::fs::write(temp.cwd.join("dirty.txt"), "two").unwrap();
+        std::fs::write(temp.cwd.join("fresh.txt"), "fresh").unwrap();
+
+        let snapshot = temp
+            .snapshots
+            .capture_tree("s1", "exec_command", "call_1", &temp.cwd)
+            .await
+            .expect("capture");
+        let files = temp.snapshots.dir("s1", &snapshot.id).join("files");
+        assert!(files.join("dirty.txt").is_file(), "the modified file");
+        assert!(files.join("fresh.txt").is_file(), "the untracked file");
+        assert!(
+            !files.join("clean.txt").exists(),
+            "a clean file is git's to restore, not ours to copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_store_limit_drops_the_oldest_snapshots() {
+        let temp = Temp::new("store-limit");
+        let file = temp.cwd.join("a.txt");
+        for index in 0..4 {
+            std::fs::write(&file, format!("{index}")).unwrap();
+            temp.snapshots
+                .capture_file(
+                    "s1",
+                    "apply_patch",
+                    &format!("call_{index}"),
+                    &temp.cwd,
+                    &file,
+                )
+                .await
+                .expect("capture");
+            // Distinct mtimes so "oldest" is unambiguous.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let before = temp.snapshots.store_bytes();
+        assert!(before > 0);
+
+        // A limit of zero is the strictest form: nothing may survive.
+        let removed = temp.snapshots.enforce_store_limit(0);
+        assert_eq!(removed, 4, "every snapshot went");
+        assert_eq!(temp.snapshots.store_bytes(), 0);
+
+        // One snapshot, then a limit above its size keeps it.
+        std::fs::write(&file, "x").unwrap();
+        temp.snapshots
+            .capture_file("s1", "apply_patch", "call_again", &temp.cwd, &file)
+            .await
+            .expect("capture");
+        let kept = temp.snapshots.store_bytes();
+        assert_eq!(temp.snapshots.enforce_store_limit(kept * 2), 0);
+        assert_eq!(temp.snapshots.store_bytes(), kept, "fits, so nothing goes");
+    }
+
+    #[test]
+    fn a_capture_stops_at_its_byte_budget_and_says_so() {
+        let temp = Temp::new("budget");
+        std::fs::write(temp.cwd.join("big.bin"), vec![0u8; 4096]).unwrap();
+
+        // One byte of budget cannot hold the first file, so the walk stops
+        // before recording it and the manifest says the tree is incomplete.
+        let root = temp.snapshots.root().to_path_buf();
+        let snapshot = capture_tree_blocking(&root, "s1", "exec_command", "call_1", &temp.cwd, 1)
+            .expect("capture");
+        assert_eq!(snapshot.files, 0);
+        let manifest = read_manifest(&temp.snapshots.dir("s1", &snapshot.id)).unwrap();
+        assert!(
+            !manifest.complete,
+            "restore must not delete what it never saw"
+        );
     }
 }
