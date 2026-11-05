@@ -8242,13 +8242,23 @@ impl Daemon {
                 if let Ok(completion) = &outcome {
                     self.observe_prompt_usage(&model, estimated_prompt, completion.usage.as_ref());
                     let info = ledger.info();
-                    if let Some(budget) = self.context_limits.observe_success(
-                        &limit_key,
-                        info.untrimmed_tokens as u64,
-                        info.budget_tokens,
-                    ) {
+                    // Grow from the prompt that actually fit the window, not
+                    // from the untrimmed backlog: trimming can leave a huge
+                    // amount of history out of one request, and using that
+                    // backlog as the target once jumped a 4.19M budget past a
+                    // 1.05M model window.
+                    let sent = completion
+                        .usage
+                        .as_ref()
+                        .map(|usage| usage.prompt_tokens)
+                        .filter(|tokens| *tokens > 0)
+                        .unwrap_or(info.total_tokens as u64);
+                    if let Some(budget) =
+                        self.context_limits
+                            .observe_success(&limit_key, sent, info.budget_tokens)
+                    {
                         eprintln!(
-                            "eixd: turn {turn_id} context budget raised to {budget} tokens after real demand"
+                            "eixd: turn {turn_id} context budget raised to {budget} tokens after a {sent}-token request"
                         );
                     }
                 }
@@ -8329,9 +8339,6 @@ impl Daemon {
                                 &static_context,
                             )
                             .await;
-                        if !compacted {
-                            return Err(anyhow::anyhow!("{err}"));
-                        }
                         messages = ledger.messages();
                         append_planning_note(&mut messages, planning_note.as_deref());
                         self.emit_context(session_id, &ledger);
@@ -8344,8 +8351,13 @@ impl Daemon {
                                 }),
                             );
                         }
+                        // Even when no summary was produced, the rebuilt
+                        // ledger is already trimmed to the learned budget. A
+                        // context-length error must never end the turn before
+                        // that trimmed request gets one retry.
                         eprintln!(
-                            "eixd: turn {turn_id} context window exceeded; compacted and retrying"
+                            "eixd: turn {turn_id} context window exceeded; {} and retrying",
+                            if compacted { "compacted" } else { "trimmed" }
                         );
                         continue;
                     }

@@ -115,8 +115,9 @@ a 1M model gets 983,616. The window comes from the model entry,
 `[provider_runtime].context_tokens`, or a provider catalog entry that has already been fetched, so
 the budget adapts to each model's maximum. When the window is unknown, eix starts from a
 conservative 32k fallback and learns the route's real budget from the task's own traffic: a
-successful request whose untrimmed context approaches the current budget raises it by 1.5x, and a
-context-length error lowers it (using a limit named in the error when present). The result is stored
+successful request whose prompt approaches the current budget raises it by 1.5x (one step per
+request, never a jump to the untrimmed backlog), and a context-length error lowers it (using a limit
+named in the error when present). The result is stored
 in `<data>/model_limits.json`, keyed by endpoint and model, so later turns, sessions, and restarts
 reuse it. A small task never approaches the budget, so it neither grows the budget nor pays for a
 separate probe request. Set an explicit `budget_tokens` to cap spending or to compact earlier; a

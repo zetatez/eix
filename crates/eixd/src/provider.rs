@@ -3153,4 +3153,18 @@ mod tests {
         );
         assert_eq!(parse_context_limit("rate limit exceeded"), None);
     }
+
+    #[test]
+    fn gateway_wrapped_context_errors_are_recoverable() {
+        let err = ProviderError::Api {
+            status: 502,
+            body: r#"{"error":{"message":"channel opencode: upstream status 400: {\"error\":{\"param\":null,\"type\":\"invalid_request_error\",\"code\":\"invalid_request_error\",\"message\":\"Upstream request failed: [invalid_request_error] This model's maximum context length is 1048576 tokens; the prompt has 1631604 tokens (max_model_len)\"}}","type":"upstream_error"}}"#
+                .into(),
+            retry_after_secs: None,
+        };
+        // A gateway wraps the upstream 400 in a 502. The body, not the status,
+        // decides that this is a context-length error worth compacting.
+        assert_eq!(err.retry_class(), RetryClass::ContextLength);
+        assert_eq!(err.context_limit_hint(), Some(1_048_576));
+    }
 }

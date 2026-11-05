@@ -5,8 +5,8 @@
 //! files every time trimming drops an earlier result. Instead of probing with a
 //! separate request, the daemon learns from the task's own traffic:
 //!
-//! - a successful request reports how large the untrimmed context wanted to be;
-//!   when that approaches the current budget, the budget grows for the next
+//! - a successful request reports the prompt size that actually fit; when it
+//!   approaches the current budget, the budget grows one 1.5x step for the next
 //!   round (so a small task never grows and pays nothing);
 //! - a context-length error records the request size that failed and sets a
 //!   smaller budget, which the existing compact-and-retry path then uses;
@@ -132,8 +132,11 @@ impl ContextLimits {
             ceiling
         };
         let wanted = (limit.budget as f64 * GROWTH) as usize;
+        // One step per successful request, never a jump straight to `demand`.
+        // `demand` is the prompt that actually fit; a backlog larger than the
+        // budget must not drag the next budget past the model window in one
+        // step, or the next request pays for the overflow.
         let next = wanted
-            .max(demand as usize)
             .max(limit.budget + 1)
             .min(ceiling)
             .min(PROBE_MAX_TOKENS);
@@ -286,6 +289,21 @@ mod tests {
             .observe_success(&key, next as u64 - 1, next)
             .expect("second growth");
         assert!(next > 32_000);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_huge_backlog_grows_the_budget_one_step_at_a_time() {
+        let dir = temp_dir("jump");
+        let limits = ContextLimits::load(&dir);
+        let key = key("http://localhost:1/v1", "model");
+        // The untrimmed backlog can be far larger than the request that just
+        // succeeded. Growth must still be a single 1.5x step so it cannot
+        // overshoot the model window in one jump.
+        assert_eq!(
+            limits.observe_success(&key, 4_000_000, 32_000),
+            Some(48_000)
+        );
         let _ = fs::remove_dir_all(dir);
     }
 
