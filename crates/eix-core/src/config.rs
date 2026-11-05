@@ -913,6 +913,9 @@ pub struct CustomTheme {
     pub diff_add: Option<String>,
     pub diff_delete: Option<String>,
     pub panel: Option<String>,
+    /// Alternate-row tint painted across a ruled-paper page. Omitted keeps the
+    /// background flat.
+    pub stripe: Option<String>,
 }
 
 impl CustomTheme {
@@ -927,12 +930,13 @@ impl CustomTheme {
             "diff_add" => self.diff_add.as_deref(),
             "diff_delete" => self.diff_delete.as_deref(),
             "panel" => self.panel.as_deref(),
+            "stripe" => self.stripe.as_deref(),
             _ => None,
         }
     }
 
     /// Slots in the order the theme picker previews them.
-    pub fn slots(&self) -> [(&'static str, Option<&str>); 9] {
+    pub fn slots(&self) -> [(&'static str, Option<&str>); 10] {
         [
             ("normal", self.normal.as_deref()),
             ("comment", self.comment.as_deref()),
@@ -943,6 +947,7 @@ impl CustomTheme {
             ("diff_delete", self.diff_delete.as_deref()),
             ("panel", self.panel.as_deref()),
             ("background", self.background.as_deref()),
+            ("stripe", self.stripe.as_deref()),
         ]
     }
 }
@@ -993,6 +998,9 @@ pub struct ThemePreset {
     pub diff_add: Option<&'static str>,
     pub diff_delete: Option<&'static str>,
     pub panel: Option<&'static str>,
+    /// Faint alternate-row tint painted across the page. `None` leaves the
+    /// background flat.
+    pub stripe: Option<&'static str>,
 }
 
 impl ThemePreset {
@@ -1007,6 +1015,7 @@ impl ThemePreset {
             "diff_add" => self.diff_add,
             "diff_delete" => self.diff_delete,
             "panel" => self.panel,
+            "stripe" => self.stripe,
             _ => None,
         }
     }
@@ -1016,7 +1025,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 27] = [
+pub const THEME_PRESETS: [ThemePreset; 29] = [
     ThemePreset {
         name: "light-ayu",
         description: "Ayu Light (readability adapted)",
@@ -1031,6 +1040,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#387b28"),
         diff_delete: Some("#bf344b"),
         panel: Some("#f8f9fa"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-ayu",
@@ -1046,6 +1056,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#70bf56"),
         diff_delete: Some("#f26d78"),
         panel: Some("#141821"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-catppuccin",
@@ -1059,6 +1070,42 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#40a02b"),
         diff_delete: Some("#d20f39"),
         panel: Some("#e6e9ef"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-cornell",
+        description: "Cornell Notes (cream paper, red margin)",
+        // Paper white with the two lines a Cornell page is built from: the red
+        // margin that separates cues from notes, and the blue rule under the
+        // title. Text is ink, never a syntax hue, so a long transcript reads
+        // like a written page.
+        background: Some("#fbf7e8"),
+        normal: Some("#2f2b23"),
+        comment: Some("#6f6653"),
+        string: Some("#8a5a1f"),
+        function: Some("#2f5f8f"),
+        error: Some("#b23a34"),
+        diff_add: Some("#3a7148"),
+        diff_delete: Some("#b23a34"),
+        panel: Some("#f4efdd"),
+        // One shade off the paper, the way a ruled page reads at arm's length.
+        stripe: Some("#f4eeda"),
+    },
+    ThemePreset {
+        name: "dark-cornell",
+        description: "Cornell Notes (slate board, chalk)",
+        // The same page after dark: warm slate instead of cream, chalk instead
+        // of ink, and the margin red lifted so it still reads at 5.5:1.
+        background: Some("#1c1a17"),
+        normal: Some("#e8e0cc"),
+        comment: Some("#a89c82"),
+        string: Some("#d9a05b"),
+        function: Some("#8fb8de"),
+        error: Some("#e0705f"),
+        diff_add: Some("#8fbf7f"),
+        diff_delete: Some("#e07a68"),
+        panel: Some("#24211c"),
+        stripe: Some("#221f1a"),
     },
     ThemePreset {
         name: "light-delek",
@@ -1072,6 +1119,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#5f875f"),
         diff_delete: Some("#af5faf"),
         panel: Some("#add8e6"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-desert",
@@ -1085,6 +1133,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#5f875f"),
         diff_delete: Some("#af5faf"),
         panel: Some("#666666"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-dracula",
@@ -1098,6 +1147,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#50fa7b"),
         diff_delete: Some("#ff5555"),
         panel: Some("#44475a"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-eink",
@@ -1113,6 +1163,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#46574a"),
         diff_delete: Some("#8a3a30"),
         panel: Some("#e9e6dc"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-eix",
@@ -1130,6 +1181,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#80b979"),
         diff_delete: Some("#ec5f66"),
         panel: Some("#ebeeef"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-eix",
@@ -1147,6 +1199,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#80b979"),
         diff_delete: Some("#ec5f66"),
         panel: Some("#202627"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-everforest",
@@ -1162,6 +1215,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#5c6b00"),
         diff_delete: Some("#bc3937"),
         panel: Some("#f4f0d9"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-everforest",
@@ -1175,6 +1229,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#a7c080"),
         diff_delete: Some("#e67e80"),
         panel: Some("#343f44"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-github",
@@ -1188,6 +1243,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#1a7f37"),
         diff_delete: Some("#cf222e"),
         panel: Some("#f6f8fa"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-github",
@@ -1201,6 +1257,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#3fb950"),
         diff_delete: Some("#f85149"),
         panel: Some("#161b22"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-gruvbox",
@@ -1214,6 +1271,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#98971a"),
         diff_delete: Some("#cc241d"),
         panel: Some("#3c3836"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-kanagawa",
@@ -1229,6 +1287,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#90ad82"),
         diff_delete: Some("#e46876"),
         panel: Some("#2a2a37"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-modus",
@@ -1243,6 +1302,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#316500"),
         diff_delete: Some("#a60000"),
         panel: Some("#f2f2f2"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-modus",
@@ -1256,6 +1316,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#70b900"),
         diff_delete: Some("#ff5f59"),
         panel: Some("#1e1e1e"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-monokai",
@@ -1269,6 +1330,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#a6e22e"),
         diff_delete: Some("#f92672"),
         panel: Some("#3e3d32"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-one",
@@ -1282,6 +1344,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#50a14f"),
         diff_delete: Some("#e45649"),
         panel: Some("#f0f0f1"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-one",
@@ -1295,6 +1358,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#98c379"),
         diff_delete: Some("#e06c75"),
         panel: Some("#21252b"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-papercolor",
@@ -1310,6 +1374,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#007000"),
         diff_delete: Some("#af0000"),
         panel: Some("#e4e4e4"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-ron",
@@ -1323,6 +1388,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#5f875f"),
         diff_delete: Some("#af5faf"),
         panel: Some("#444444"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-rose-pine",
@@ -1336,6 +1402,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#56949f"),
         diff_delete: Some("#b4637a"),
         panel: Some("#f2e9e1"),
+        stripe: None,
     },
     ThemePreset {
         name: "light-sixteen",
@@ -1352,6 +1419,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#9dbf40"),
         diff_delete: Some("#d2322d"),
         panel: Some("#ededed"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-solarized",
@@ -1365,6 +1433,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#859900"),
         diff_delete: Some("#dc322f"),
         panel: Some("#073642"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-vesper",
@@ -1380,6 +1449,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#99ffe4"),
         diff_delete: Some("#ff8080"),
         panel: Some("#1c1c1c"),
+        stripe: None,
     },
     ThemePreset {
         name: "dark-zenwritten",
@@ -1396,6 +1466,7 @@ pub const THEME_PRESETS: [ThemePreset; 27] = [
         diff_add: Some("#819b69"),
         diff_delete: Some("#de6e7c"),
         panel: Some("#303030"),
+        stripe: None,
     },
 ];
 
@@ -5070,6 +5141,16 @@ persistent_mode = true
                     preset.name
                 );
             }
+            // `stripe` is optional, but a preset that sets it must still be a
+            // real color rather than a typo the renderer silently skips.
+            if let Some(stripe) = preset.stripe {
+                assert!(
+                    stripe.len() == 7 && stripe.starts_with('#'),
+                    "{} stripe should be #rrggbb, got {stripe}",
+                    preset.name
+                );
+                assert_ne!(stripe, preset.background.expect("stripe needs a page"));
+            }
         }
         assert_eq!(names.len(), THEME_PRESETS.len());
     }
@@ -5102,6 +5183,8 @@ persistent_mode = true
             "light-papercolor",
             "dark-vesper",
             "dark-zenwritten",
+            "light-cornell",
+            "dark-cornell",
         ] {
             let preset = theme_preset(name).expect("new preset resolves");
             let mut config = Config::default();

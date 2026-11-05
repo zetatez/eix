@@ -67,6 +67,11 @@ impl App {
         .split(area);
 
         self.draw_body(frame, chunks[0]);
+        // A ruled-paper palette tints alternate rows of the page. The git window
+        // keeps its own flat surface, since its rows are not prose.
+        if !fullscreen_git && !self.git_changes_visible(chunks[0]) {
+            self.paint_page_stripes(frame, chunks[0]);
+        }
         // The frame that touches the terminal edge competes with the prompt for
         // attention; keep its box glyphs muted while titles and internal
         // dividers stay at full contrast.
@@ -922,6 +927,34 @@ impl App {
             spans.push(selection_span(run, run_selected, self.theme));
         }
         Line::from(spans)
+    }
+
+    /// Tint alternate rows of the page for palettes that stand for ruled paper.
+    /// Only `bg` changes, so glyphs, borders and their colors stay as drawn.
+    /// Cells that already carry another fill - a selection, an approval card, a
+    /// dialog - are left alone, and the prompt and status bar sit outside
+    /// `area` entirely.
+    fn paint_page_stripes(&self, frame: &mut Frame, area: Rect) {
+        let (Some(stripe), Some(page)) = (self.theme.stripe, self.theme.background) else {
+            return;
+        };
+        if area.is_empty() {
+            return;
+        }
+        let view = frame.area().intersection(area);
+        let buffer = frame.buffer_mut();
+        for y in view.top()..view.bottom() {
+            // Absolute row parity keeps the rules from sliding when the prompt
+            // grows or a pane is closed.
+            if y % 2 == 0 {
+                continue;
+            }
+            for x in view.left()..view.right() {
+                if buffer[(x, y)].bg == page {
+                    buffer[(x, y)].bg = stripe;
+                }
+            }
+        }
     }
 }
 

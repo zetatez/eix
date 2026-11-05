@@ -2920,6 +2920,7 @@ fn theme_picker_items(custom: &BTreeMap<String, eix_core::CustomTheme>) -> Vec<P
             ("diff_delete", preset.diff_delete),
             ("panel", preset.panel),
             ("background", preset.background),
+            ("stripe", preset.stripe),
         ];
         PickerItem::new(preset.name)
             .with_label(preset.name)
@@ -2938,7 +2939,7 @@ fn theme_picker_items(custom: &BTreeMap<String, eix_core::CustomTheme>) -> Vec<P
 fn theme_preview(
     name: &str,
     description: &str,
-    slots: [(&'static str, Option<&str>); 9],
+    slots: [(&'static str, Option<&str>); 10],
 ) -> String {
     let mut preview = format!("{name}\n\n{description}");
     for (slot, value) in slots {

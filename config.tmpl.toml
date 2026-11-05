@@ -447,12 +447,12 @@ enabled = true
 # extensions = ["md"]
 
 # --- Theme ------------------------------------------------------------------
-# Presets: light-ayu, dark-ayu, light-catppuccin, light-delek, dark-desert,
-# dark-dracula, light-eink, light-eix, dark-eix, light-everforest, dark-everforest,
-# light-github, dark-github, dark-gruvbox, dark-kanagawa, light-modus, dark-modus,
-# dark-monokai, light-one, dark-one, light-papercolor,
-# dark-ron, light-rose-pine, light-sixteen, dark-solarized, dark-vesper,
-# dark-zenwritten.
+# Presets: light-ayu, dark-ayu, light-catppuccin, light-cornell, dark-cornell,
+# light-delek, dark-desert, dark-dracula, light-eink, light-eix, dark-eix,
+# light-everforest, dark-everforest, light-github, dark-github, dark-gruvbox,
+# dark-kanagawa, light-modus, dark-modus, dark-monokai, light-one, dark-one,
+# light-papercolor, dark-ron, light-rose-pine, light-sixteen, dark-solarized,
+# dark-vesper, dark-zenwritten.
 # `inherit` keeps the terminal's own colors and a transparent background.
 [theme]
 preset = "light-eix"
@@ -471,6 +471,7 @@ preset = "light-eix"
 # diff_add = "#46574a"
 # diff_delete = "#8a3a30"
 # panel = "#e9e6dc"
+# stripe = "#efece2"   # optional: tints alternate rows of the pane area
 
 # --- Layout -----------------------------------------------------------------
 # Enabled pane layouts and the order `Space l` cycles through them. Names are

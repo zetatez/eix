@@ -279,15 +279,20 @@ error = "#8a3a30"
 diff_add = "#46574a"
 diff_delete = "#8a3a30"
 panel = "#e9e6dc"
+stripe = "#efece2"
 ```
 
 Slots: `background`, `normal`, `comment`, `string`, `function`, `error`, `diff_add`, `diff_delete`,
-`panel`. Each takes a color name, `#rrggbb`, or a 0-255 ANSI index. A slot you leave out keeps the
+`panel`, `stripe`. Each takes a color name, `#rrggbb`, or a 0-255 ANSI index. A slot you leave out keeps the
 colour that element uses without a theme, so a partial palette still works. `preset` matches
 case-insensitively and treats `_` and spaces as `-`; it looks at the built-in table first, then at
 `custom`. Names that collide with a built-in preset, two custom names that differ only in case or
 separators, and any unparsable color are configuration errors. Custom palettes also appear at the
 end of the `/colorscheme` picker.
+
+`stripe` tints every other row of the pane area, so a palette can stand for ruled paper. It needs a
+`background` to sit on, only recolours cells still showing that background, and leaves the prompt,
+status bar and dialogs flat. The two Cornell presets (`light-cornell`, `dark-cornell`) set it.
 
 The authoritative list of built-in presets is the comment block above `[theme]` in
 [`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.

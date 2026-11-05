@@ -27,6 +27,9 @@ pub struct Theme {
     pub diff_delete: Option<Color>,
     /// Bubble/menu background.
     pub panel: Option<Color>,
+    /// Alternate-row tint, for palettes that stand for ruled paper. `None`
+    /// keeps the page flat.
+    pub stripe: Option<Color>,
     /// Name of the preset or custom palette this came from, if any.
     pub preset: Option<&'static str>,
 }
@@ -56,6 +59,7 @@ impl Theme {
             diff_add: slot("diff_add"),
             diff_delete: slot("diff_delete"),
             panel: slot("panel"),
+            stripe: slot("stripe"),
             preset: source.as_ref().map(|source| intern(source.name())),
         }
     }

@@ -6164,6 +6164,36 @@ fn theme_background_paints_panes_and_dialogs() {
 }
 
 #[test]
+fn a_ruled_paper_preset_stripes_the_page_but_not_the_prompt() {
+    let mut app = App::new(None);
+    app.theme_config.preset = Some("light-cornell".into());
+    app.theme = Theme::from_config(&app.theme_config);
+    let session = Session::new("s1", "stripes", "/home/shiyi/git/eix");
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+
+    let page = app.theme.background.expect("cornell has a page");
+    let stripe = app.theme.stripe.expect("cornell has stripes");
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+
+    // Odd rows inside the pane carry the tint, even rows keep the page.
+    assert_eq!(terminal.backend().buffer()[(5, 1)].bg, stripe);
+    assert_eq!(terminal.backend().buffer()[(5, 2)].bg, page);
+    assert_eq!(terminal.backend().buffer()[(5, 3)].bg, stripe);
+    // The border row is part of the page, so it stripes with it.
+    assert_eq!(terminal.backend().buffer()[(5, 0)].bg, page);
+
+    // The status bar and command line sit below the body: an odd row there must
+    // stay flat, otherwise the tint would leak past the panes.
+    let status = terminal.backend().buffer()[(30, 22)].bg;
+    let cmdline = terminal.backend().buffer()[(30, 23)].bg;
+    assert_ne!(status, stripe, "status bar must not stripe");
+    assert_ne!(cmdline, stripe, "command line must not stripe");
+}
+
+#[test]
 fn theme_picker_enter_commits_the_preview() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
