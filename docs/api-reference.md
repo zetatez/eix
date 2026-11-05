@@ -208,7 +208,7 @@ above apply unchanged.
 | `GET` | `/api/v1/sessions` | 200 | `session.list` |
 | `POST` | `/api/v1/sessions` | 201 | `session.create` |
 | `GET` | `/api/v1/sessions/{id}` | 200 | `session.get` |
-| `PATCH` | `/api/v1/sessions/{id}` | 200 | `session.rename` or `session.mode` |
+| `PATCH` | `/api/v1/sessions/{id}` | 200 | `session.rename`, `session.mode` or `session.interrupt` |
 | `DELETE` | `/api/v1/sessions/{id}` | 204 | `session.delete` |
 | `GET` | `/api/v1/sessions/{id}/events` | 200 | `session.events` (`after_seq`, `before_seq`, `limit`) |
 | `POST` | `/api/v1/sessions/{id}/prompts` | 202 | `prompt.submit` |
@@ -602,6 +602,46 @@ curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
   -H "Authorization: Bearer $EIX_TOKEN" \
   -H 'content-type: application/json' \
   -d '{"mode":"string"}'
+```
+
+### `session.interrupt`
+
+Choose when approval and question cards may interrupt the user. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"session.interrupt","params":{"policy":"string","session_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `policy` | string | yes | always, focused or never |
+| `session_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "session": {
+    "cwd": "string",
+    "id": "string",
+    "name": "string",
+    "status": "string"
+  }
+}
+```
+
+**REST**: `PATCH /api/v1/sessions/{session_id}` → `200`
+
+```bash
+curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"policy":"string"}'
 ```
 
 ### `session.model`

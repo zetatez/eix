@@ -12951,6 +12951,156 @@ fn effort_opens_a_picker_with_the_current_level_selected() {
 }
 
 #[test]
+fn interrupt_policy_names_round_trip_and_ignore_unknown_values() {
+    for policy in [
+        InterruptPolicy::Always,
+        InterruptPolicy::Focused,
+        InterruptPolicy::Never,
+    ] {
+        assert_eq!(InterruptPolicy::parse(policy.as_str()), Some(policy));
+        // Spelling is forgiving here too, like the other text commands.
+        assert_eq!(
+            InterruptPolicy::parse(&policy.as_str().to_uppercase()),
+            Some(policy)
+        );
+    }
+    assert_eq!(InterruptPolicy::parse("sometimes"), None);
+    assert_eq!(InterruptPolicy::default(), InterruptPolicy::Always);
+}
+
+#[test]
+fn interrupt_opens_a_picker_with_the_current_choice_selected() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+
+    assert!(app.handle_command_text("/interrupt", &tx, true));
+    let picker = app.picker.as_ref().expect("interrupt picker");
+    assert_eq!(picker.kind, PickerKind::Interrupt);
+    assert_eq!(
+        picker
+            .items
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["always", "focused", "never"]
+    );
+    assert_eq!(picker.selected, 0, "always is the default");
+
+    app.picker.as_mut().unwrap().selected = 2;
+    app.picker_enter(PickerKind::Interrupt, &tx);
+    assert!(app.picker.is_none());
+    // The policy lives on the session, so other clients read the same value.
+    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Never);
+    assert!(
+        drain_commands(&mut rx).iter().any(|command| matches!(
+            command,
+            Command::SetInterrupt { session_id, policy }
+                if session_id == "s1" && *policy == InterruptPolicy::Never
+        )),
+        "the choice is sent to the daemon, not only kept locally"
+    );
+
+    // The text form sets the same preference, and a typo is a usage error
+    // rather than a silent fallback to some other policy.
+    assert!(app.handle_command_text("/interrupt focused", &tx, true));
+    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Focused);
+    assert!(app.handle_command_text("/interrupt sometimes", &tx, true));
+    assert!(app.error.is_some(), "an unknown policy is rejected");
+    assert_eq!(
+        app.views[0].session.interrupt,
+        InterruptPolicy::Focused,
+        "unchanged"
+    );
+}
+
+fn approval_notification(session_id: &str, approval_id: &str) -> Event {
+    Event::Notification(eix_core::Notification::new(
+        "tool.approval_required",
+        serde_json::json!({
+            "session_id": session_id,
+            "turn_id": "t1",
+            "approval_id": approval_id,
+            "call_id": format!("call-{approval_id}"),
+            "tool": "exec_command",
+            "summary": "exec_command: ls",
+            "arguments": {"command": "ls"},
+            "risk": "medium",
+            "allow_always": true,
+        }),
+    ))
+}
+
+#[test]
+fn never_lets_a_card_wait_without_taking_the_keyboard() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    app.views.push(SessionView::new(
+        Session::new("s2", "other", "/tmp"),
+        Vec::new(),
+    ));
+    // Focus the other pane, so `s1` is a background pane. The status bar's
+    // attention counter deliberately skips the focused pane, and this policy is
+    // about cards the user is *not* looking at.
+    app.focused = 1;
+    app.views[0].session.interrupt = InterruptPolicy::Never;
+    app.focus = Focus::Input;
+    app.views[0].follow = false;
+
+    app.handle_event(approval_notification("s1", "a1"), &tx);
+
+    assert!(app.approvals.contains_key("s1"), "the card still exists");
+    assert_eq!(app.focus, Focus::Input, "the prompt keeps the keyboard");
+    assert!(!app.views[0].follow, "the pane does not scroll to the card");
+    assert_eq!(
+        app.attention_count(),
+        1,
+        "the background card is counted, so it is not silently lost"
+    );
+
+    // A question blocks its turn the same way, so it follows the same policy.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "input.required",
+            serde_json::json!({
+                "session_id": "s1",
+                "input_id": "i1",
+                "call_id": "c1",
+                "questions": [],
+            }),
+        )),
+        &tx,
+    );
+    assert!(app.inputs.contains_key("s1"));
+    assert_eq!(app.focus, Focus::Input);
+}
+
+#[test]
+fn focused_only_interrupts_for_the_pane_in_view() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    app.views.push(SessionView::new(
+        Session::new("s2", "other", "/tmp"),
+        Vec::new(),
+    ));
+    app.views[0].session.interrupt = InterruptPolicy::Focused;
+    app.views[1].session.interrupt = InterruptPolicy::Focused;
+    app.focus = Focus::Input;
+    app.views[1].follow = false;
+
+    // The card belongs to the background pane: it must not steal the keyboard.
+    app.handle_event(approval_notification("s2", "a2"), &tx);
+    assert_eq!(app.focus, Focus::Input);
+    assert!(!app.views[1].follow);
+    assert!(app.approvals.contains_key("s2"));
+
+    // The same policy still interrupts for the pane already in view.
+    app.views[0].follow = false;
+    app.handle_event(approval_notification("s1", "a1"), &tx);
+    assert_eq!(app.focus, Focus::Transcript);
+    assert!(app.views[0].follow);
+}
+
+#[test]
 fn diff_command_opens_a_loading_picker_and_requests_the_workspace_diff() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{Event, IntegrationState, Session, SessionId, SessionMode};
+use crate::{Event, IntegrationState, InterruptPolicy, Session, SessionId, SessionMode};
 
 /// Bumped whenever a change breaks older clients.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -182,6 +182,14 @@ pub struct ModeParams {
     /// daemon restart. Recorded as a `mode` event either way.
     #[serde(default)]
     pub temporary: bool,
+}
+
+/// `session.interrupt`: change when approval and question cards may interrupt
+/// the user. Persisted on the session so every client reads the same policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InterruptParams {
+    pub session_id: SessionId,
+    pub policy: InterruptPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

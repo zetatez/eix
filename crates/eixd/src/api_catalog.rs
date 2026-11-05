@@ -113,6 +113,10 @@ fn session() -> Value {
             "worktree": { "type": ["string", "null"] },
             "origin": { "type": "string", "description": "user, fork or agent" },
             "mode": { "type": "string", "description": "chat, plan, build, auto or full" },
+            "interrupt": {
+                "type": "string",
+                "description": "always, focused or never: when approval and question cards may interrupt the user"
+            },
             "agent": { "type": ["string", "null"] },
             "archived": { "type": "boolean" },
             "created_at": { "type": "integer" },
@@ -265,6 +269,23 @@ pub fn specs() -> Vec<MethodSpec> {
                     "session_id": { "type": "string" },
                     "mode": { "type": "string" },
                     "temporary": { "type": "boolean" }
+                }),
+            ),
+            session_result(),
+            P,
+        )
+        .rest("PATCH", "/api/v1/sessions/{session_id}", 200),
+        d(
+            "session.interrupt",
+            "Choose when approval and question cards may interrupt the user.",
+            obj(
+                &["session_id", "policy"],
+                json!({
+                    "session_id": { "type": "string" },
+                    "policy": {
+                        "type": "string",
+                        "description": "always, focused or never"
+                    }
                 }),
             ),
             session_result(),
@@ -1956,7 +1977,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 101, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 102, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

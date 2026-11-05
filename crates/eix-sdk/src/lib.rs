@@ -112,6 +112,33 @@ impl Client {
         self.request_typed("session.create", params).await
     }
 
+    /// Change the session's execution mode (`chat`/`plan`/`build`/`auto`/`full`).
+    pub async fn set_mode(
+        &self,
+        session_id: &str,
+        mode: eix_core::SessionMode,
+    ) -> Result<SessionResult> {
+        self.request_typed(
+            "session.mode",
+            serde_json::json!({ "session_id": session_id, "mode": mode }),
+        )
+        .await
+    }
+
+    /// Choose when approval and question cards may interrupt the user. The
+    /// policy is stored on the session, so every client sees the same value.
+    pub async fn set_interrupt(
+        &self,
+        session_id: &str,
+        policy: eix_core::InterruptPolicy,
+    ) -> Result<SessionResult> {
+        self.request_typed(
+            "session.interrupt",
+            serde_json::json!({ "session_id": session_id, "policy": policy }),
+        )
+        .await
+    }
+
     pub async fn submit(&self, params: &SubmitParams) -> Result<SubmitResult> {
         self.request_typed("prompt.submit", params).await
     }

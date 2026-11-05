@@ -646,23 +646,35 @@ impl App {
             }
             "tool.approval_required" => {
                 if let Ok(params) = serde_json::from_value::<ApprovalParams>(notification.params) {
-                    if let Some(view) = self
-                        .views
-                        .iter_mut()
-                        .find(|view| view.session.id == params.session_id)
-                    {
-                        view.follow = true;
-                    }
-                    if self
+                    let is_focused = self
                         .views
                         .get(self.focused)
-                        .is_some_and(|view| view.session.id == params.session_id)
-                    {
-                        // The turn is blocked on the card; let j/k/Enter drive
-                        // it without first leaving the prompt.
-                        self.focus = Focus::Transcript;
+                        .is_some_and(|view| view.session.id == params.session_id);
+                    let policy = self
+                        .views
+                        .iter()
+                        .find(|view| view.session.id == params.session_id)
+                        .map(|view| view.session.interrupt)
+                        .unwrap_or_default();
+                    // A `never` policy must not move the cursor, scroll a pane
+                    // or take the keyboard: the card still exists, it just
+                    // waits for the user to come to it.
+                    let interrupt = policy.may_interrupt(is_focused);
+                    if interrupt {
+                        if let Some(view) = self
+                            .views
+                            .iter_mut()
+                            .find(|view| view.session.id == params.session_id)
+                        {
+                            view.follow = true;
+                        }
+                        if is_focused {
+                            // The turn is blocked on the card; let j/k/Enter drive
+                            // it without first leaving the prompt.
+                            self.focus = Focus::Transcript;
+                        }
+                        self.status = format!("approval needed: {}", params.summary);
                     }
-                    self.status = format!("approval needed: {}", params.summary);
                     let mut summary = if matches!(params.tool.as_str(), "exec_command") {
                         params
                             .arguments
@@ -720,25 +732,35 @@ impl App {
             }
             "input.required" => {
                 if let Ok(params) = serde_json::from_value::<InputParams>(notification.params) {
-                    if let Some(view) = self
-                        .views
-                        .iter_mut()
-                        .find(|view| view.session.id == params.session_id)
-                    {
-                        view.follow = true;
-                    }
-                    if self
+                    let is_focused = self
                         .views
                         .get(self.focused)
-                        .is_some_and(|view| view.session.id == params.session_id)
-                    {
-                        self.focus = Focus::Transcript;
+                        .is_some_and(|view| view.session.id == params.session_id);
+                    let policy = self
+                        .views
+                        .iter()
+                        .find(|view| view.session.id == params.session_id)
+                        .map(|view| view.session.interrupt)
+                        .unwrap_or_default();
+                    // A question blocks its turn the same way an approval does,
+                    // so it follows the same policy instead of always jumping.
+                    if policy.may_interrupt(is_focused) {
+                        if let Some(view) = self
+                            .views
+                            .iter_mut()
+                            .find(|view| view.session.id == params.session_id)
+                        {
+                            view.follow = true;
+                        }
+                        if is_focused {
+                            self.focus = Focus::Transcript;
+                        }
+                        self.status = params
+                            .questions
+                            .first()
+                            .map(|question| format!("question: {}", truncate(&question.header, 40)))
+                            .unwrap_or_else(|| "question".to_string());
                     }
-                    self.status = params
-                        .questions
-                        .first()
-                        .map(|question| format!("question: {}", truncate(&question.header, 40)))
-                        .unwrap_or_else(|| "question".to_string());
                     self.inputs.insert(
                         params.session_id,
                         PendingInput::new(params.input_id, params.call_id, params.questions),

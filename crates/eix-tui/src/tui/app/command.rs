@@ -447,6 +447,16 @@ impl App {
                 }
                 true
             }
+            "interrupt" => {
+                if args.is_empty() {
+                    self.open_picker(PickerKind::Interrupt, tx);
+                } else if let Some(policy) = InterruptPolicy::parse(args) {
+                    self.set_interrupt(policy, tx);
+                } else {
+                    self.error = Some("usage: /interrupt [always|focused|never]".into());
+                }
+                true
+            }
             "btw" => {
                 self.command_btw(args, tx);
                 true

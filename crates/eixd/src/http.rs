@@ -686,11 +686,17 @@ async fn rest_route(
                 call("session.rename", json!({ "session_id": id, "name": name })).await
             } else if let Some(mode) = body_str(&body, "mode") {
                 call("session.mode", json!({ "session_id": id, "mode": mode })).await
+            } else if let Some(policy) = body_str(&body, "interrupt") {
+                call(
+                    "session.interrupt",
+                    json!({ "session_id": id, "policy": policy }),
+                )
+                .await
             } else {
                 Err(RestError::new(
                     400,
                     "invalid_params",
-                    "provide `name` or `mode`",
+                    "provide `name`, `mode` or `interrupt`",
                 ))
             }
             .map(|value| {

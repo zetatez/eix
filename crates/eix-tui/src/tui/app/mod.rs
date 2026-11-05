@@ -15,9 +15,9 @@ use eix_core::{
     ApprovalDecision, ApprovalRequiredPayload, AssistantMessagePayload, AttachResult,
     ContextCompactedPayload, Event as SessionEvent, EventKind, GitChangesPosition, HelloResult,
     HunkInfo, InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState,
-    IntegrationStatus, ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo, ProcessList,
-    ProcessOutput, ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult, TodoItem,
-    ToolResultPayload, UserMessagePayload, THEME_PRESETS,
+    IntegrationStatus, InterruptPolicy, ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo,
+    ProcessList, ProcessOutput, ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult,
+    TodoItem, ToolResultPayload, UserMessagePayload, THEME_PRESETS,
 };
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -66,7 +66,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Focus {
     Transcript,
     Input,
@@ -327,6 +327,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "effort",
             "[low|medium|high]",
             "set reasoning effort; empty opens a picker",
+        ),
+        builtin(
+            "interrupt",
+            "[always|focused|never]",
+            "choose when approval and question cards may interrupt you",
         ),
         builtin("rename", "<name>", "rename this session"),
         builtin(
@@ -1513,6 +1518,8 @@ enum PickerKind {
     MessageActions,
     /// Pick the reasoning effort for the current model.
     Effort,
+    /// Choose how eagerly a pending card may interrupt the user.
+    Interrupt,
     /// Browse the workspace diff, one row per changed file.
     Diff,
 }
@@ -1563,6 +1570,7 @@ impl PickerKind {
             | Self::Fork
             | Self::MessageActions
             | Self::Effort
+            | Self::Interrupt
             | Self::Diff => None,
         }
     }
@@ -1609,6 +1617,7 @@ impl PickerKind {
             Self::Fork => "fork — pick a user message",
             Self::MessageActions => "message — fork, revert or rewind here",
             Self::Effort => "effort — reasoning level",
+            Self::Interrupt => "interrupt — when cards may pull you away",
             Self::Diff => "diff — changed files",
         }
     }
@@ -1646,6 +1655,7 @@ impl PickerKind {
             Self::Fork => "type to search · Enter fork before it · Esc close",
             Self::MessageActions => "Enter run · ↑/↓ choose an action · Esc close",
             Self::Effort => "Enter apply · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
+            Self::Interrupt => "Enter apply · ↑/↓ select · Esc close",
             Self::Diff => "type to search · Enter open · preview on the right · Esc close",
         }
     }
@@ -2845,6 +2855,44 @@ fn effort_picker_items() -> Vec<PickerItem> {
     .collect()
 }
 
+/// Rows for `/interrupt`. The status bar and the card both stay honest about
+/// what each choice does, so picking `never` is not a surprise later.
+fn interrupt_picker_items(current: InterruptPolicy) -> Vec<PickerItem> {
+    [
+        (
+            InterruptPolicy::Always,
+            "jump to any pane that needs an answer",
+            "A card takes the keyboard and sheets the pane to itself, whichever \
+             session it came from. The terminal bell still follows `--bell`.",
+        ),
+        (
+            InterruptPolicy::Focused,
+            "only interrupt for the pane you are reading",
+            "The visible pane still takes the keyboard. A background pane's card \
+             waits in its own pane and the status bar counts it.",
+        ),
+        (
+            InterruptPolicy::Never,
+            "never move focus; cards wait for you",
+            "Approvals and questions queue silently. The status bar counts them, \
+             and `/approvals` answers them without visiting each pane.",
+        ),
+    ]
+    .into_iter()
+    .map(|(policy, detail, preview)| {
+        let label = if policy == current {
+            format!("{}  (current)", policy.label())
+        } else {
+            policy.label().to_string()
+        };
+        PickerItem::new(policy.as_str())
+            .with_label(label)
+            .with_detail(detail)
+            .with_preview(format!("{}\n\n{preview}", policy.label()))
+    })
+    .collect()
+}
+
 /// What `/rewind` restores after a checkpoint is chosen.
 fn rewind_scope_picker_items() -> Vec<PickerItem> {
     [
@@ -3272,7 +3320,7 @@ fn command_category(name: &str) -> CommandCategory {
         | "todos" | "voice" => CommandCategory::Tools,
         "code-review" | "security-review" | "simplify" | "verify" => CommandCategory::Review,
         "effort" | "colorscheme" | "config" | "doctor" | "math" | "model" | "model-plan"
-        | "reload" | "share" => CommandCategory::Settings,
+        | "reload" | "share" | "interrupt" => CommandCategory::Settings,
         _ => CommandCategory::Custom,
     }
 }
@@ -3676,6 +3724,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/perm",
                 description: "choose Plan · Build · Auto · Full in a search picker",
+            },
+            HelpEntry {
+                key: "/interrupt [always|focused|never]",
+                description: "when approval and question cards may pull you away; empty opens a picker",
             },
             HelpEntry {
                 key: "!<cmd>",

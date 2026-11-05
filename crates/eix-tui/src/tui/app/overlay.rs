@@ -541,6 +541,29 @@ impl App {
             .unwrap_or_else(|| THEME_INHERIT_VALUE.to_string())
     }
 
+    /// Apply an `/interrupt` choice. The policy is stored on the session, so
+    /// every client attached to it agrees. It never changes whether the daemon
+    /// asks, only whether a card may take the keyboard.
+    pub(super) fn set_interrupt(&mut self, policy: InterruptPolicy, tx: &UnboundedSender<Command>) {
+        let Some(session_id) = self.focused_session_id() else {
+            self.status = "interrupt: no session".into();
+            return;
+        };
+        // Update locally first so a second `/interrupt` keeps moving before the
+        // round-trip lands; the session event reconciles the final state.
+        if let Some(view) = self.focused_view_mut() {
+            view.session.interrupt = policy;
+        }
+        let _ = tx.send(Command::SetInterrupt { session_id, policy });
+        self.status = match policy {
+            InterruptPolicy::Always => "interrupt: always".to_string(),
+            InterruptPolicy::Focused => "interrupt: focused (background panes wait)".to_string(),
+            InterruptPolicy::Never => {
+                "interrupt: never (cards wait; /approvals answers them)".to_string()
+            }
+        };
+    }
+
     /// Rows for the open picker: session indices or item indices. The result is
     /// cached until the query or the source rows change, because both the draw
     /// path and key handling ask for it more than once per keystroke.
@@ -899,6 +922,14 @@ impl App {
                     }
                 }
             }
+            PickerKind::Interrupt => {
+                if let Some(value) = value {
+                    self.picker = None;
+                    if let Some(policy) = InterruptPolicy::parse(&value) {
+                        self.set_interrupt(policy, tx);
+                    }
+                }
+            }
             PickerKind::Agents => {
                 if let Some(value) = value {
                     self.picker = None;
@@ -1183,6 +1214,18 @@ impl App {
                 .position(|item| item.value == current)
                 .unwrap_or(1);
             self.status = format!("effort: {current}");
+        } else if kind == PickerKind::Interrupt {
+            let current = self
+                .focused_view()
+                .map(|view| view.session.interrupt)
+                .unwrap_or_default();
+            picker.set_items(interrupt_picker_items(current));
+            picker.selected = picker
+                .items
+                .iter()
+                .position(|item| item.value == current.as_str())
+                .unwrap_or(0);
+            self.status = format!("interrupt: {}", current.as_str());
         } else if kind == PickerKind::Timeline {
             let Some(view) = self.focused_view() else {
                 self.status = "attach a session first".into();

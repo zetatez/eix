@@ -81,6 +81,11 @@ pub enum Command {
         mode: eix_core::SessionMode,
         temporary: bool,
     },
+    /// Change when approval and question cards may interrupt the user.
+    SetInterrupt {
+        session_id: String,
+        policy: eix_core::InterruptPolicy,
+    },
     /// Pin the session to one of the configured models.
     SetModel {
         session_id: String,
@@ -375,6 +380,7 @@ impl Command {
             Self::ClearContext { .. } => "clear",
             Self::CompactContext { .. } => "compact",
             Self::SetMode { .. } => "mode",
+            Self::SetInterrupt { .. } => "interrupt",
             Self::SetModel { .. } => "model",
             Self::SetPlanModel { .. } => "model plan",
             Self::UseModel { .. } => "model default",
@@ -864,6 +870,16 @@ async fn dispatch(
                 .request(
                     "session.worktree.create",
                     json!({ "session_id": session_id, "name": name }),
+                )
+                .await?;
+            let result: SessionResult = decode(value)?;
+            send(events, Event::Updated(result.session))
+        }
+        Command::SetInterrupt { session_id, policy } => {
+            let value = requester
+                .request(
+                    "session.interrupt",
+                    json!({ "session_id": session_id, "policy": policy }),
                 )
                 .await?;
             let result: SessionResult = decode(value)?;

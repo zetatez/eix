@@ -31,27 +31,27 @@ use eix_core::{
     EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult, ImageAttachment,
     ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams, InputResult,
     IntegrationContinueParams, IntegrationListParams, IntegrationListResult, IntegrationState,
-    IntegrationStatus, LspWorkspaceParams, McpListResult, McpServerInfo, ModeParams,
-    ModelListResult, ModelRole, ModelUseParams, ModelUseResult, Notification, PatchApplyParams,
-    PatchGetParams, PatchGetResult, PatchProposedPayload, PatchRejectParams, PatchResult,
-    PatchResultPayload, PatchReviseParams, PermissionAction, PermissionRule, PickerParams,
-    PickerPreviewParams, PickerPreviewResult, PluginCommandList, PluginCommandRunParams,
-    PluginListResult, PluginLogsParams, PluginSettingsResult, PluginUiActionParams,
-    PluginUiPickParams, PluginUiRenderParams, ProcessKillParams, ProcessKillResult, ProcessList,
-    ProcessListParams, ProcessOutputParams, ProviderAuthInfo, RenameParams, Request, Response,
-    RevertPayload, RevertTurnParams, RevertTurnResult, RewindParams, RewindResult, RewindScope,
-    RewindToParams, RewindToResult, RuleSource, ScheduleAddParams, ScheduleListParams,
-    ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session,
-    SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult,
-    SessionId, SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
-    SessionReadyParams, SessionRef, SessionResult, SessionStatus, SessionWaitParams,
-    SessionWaitResult, ShareCreateParams, ShareCreated, ShareInfo, ShareListResult,
-    ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult, SnapshotPayload, StatsResult,
-    StatusChangedPayload, SubagentConcurrencyParams, SubmitParams, SubmitResult, SubscribeParams,
-    SubscribeResult, TimelineItem, TimelineResult, ToolCall, ToolCallPayload, ToolDefinition,
-    ToolResultPayload, UndoResult, UserMessagePayload, WorkspaceDiffParams, WorkspaceDiffResult,
-    WorktreeCreateParams, WorktreeRemoveParams, WorktreeRemoveResult, PROTOCOL_VERSION,
-    SESSION_EXPORT_VERSION,
+    IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult, McpServerInfo,
+    ModeParams, ModelListResult, ModelRole, ModelUseParams, ModelUseResult, Notification,
+    PatchApplyParams, PatchGetParams, PatchGetResult, PatchProposedPayload, PatchRejectParams,
+    PatchResult, PatchResultPayload, PatchReviseParams, PermissionAction, PermissionRule,
+    PickerParams, PickerPreviewParams, PickerPreviewResult, PluginCommandList,
+    PluginCommandRunParams, PluginListResult, PluginLogsParams, PluginSettingsResult,
+    PluginUiActionParams, PluginUiPickParams, PluginUiRenderParams, ProcessKillParams,
+    ProcessKillResult, ProcessList, ProcessListParams, ProcessOutputParams, ProviderAuthInfo,
+    RenameParams, Request, Response, RevertPayload, RevertTurnParams, RevertTurnResult,
+    RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult, RuleSource,
+    ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+    ScheduleRemoveResult, ServerMessage, Session, SessionAgentParams, SessionArchiveParams,
+    SessionCdParams, SessionExport, SessionExportResult, SessionId, SessionImportParams,
+    SessionList, SessionMode, SessionModelParams, SessionOrigin, SessionReadyParams, SessionRef,
+    SessionResult, SessionStatus, SessionWaitParams, SessionWaitResult, ShareCreateParams,
+    ShareCreated, ShareInfo, ShareListResult, ShareStopParams, ShareStopResult, ShellRunParams,
+    ShellRunResult, SnapshotPayload, StatsResult, StatusChangedPayload, SubagentConcurrencyParams,
+    SubmitParams, SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult,
+    ToolCall, ToolCallPayload, ToolDefinition, ToolResultPayload, UndoResult, UserMessagePayload,
+    WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams, WorktreeRemoveParams,
+    WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -5124,6 +5124,11 @@ impl Daemon {
                 let session = self.set_mode(params)?;
                 Ok(serde_json::to_value(SessionResult { session })?)
             }
+            "session.interrupt" => {
+                let params: InterruptParams = parse_params(request.params.clone())?;
+                let session = self.set_interrupt(params)?;
+                Ok(serde_json::to_value(SessionResult { session })?)
+            }
             "session.cd" => {
                 let params: SessionCdParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
@@ -5747,6 +5752,18 @@ impl Daemon {
         let updated = self
             .store
             .set_session_model(&session.id, model.as_deref())?
+            .ok_or_else(|| rpc("not_found", "no such session"))?;
+        self.emit_session(&updated);
+        Ok(updated)
+    }
+
+    /// Apply `session.interrupt`. The policy lives on the session so every
+    /// client reads the same answer to "may a card pull me away".
+    fn set_interrupt(&self, params: InterruptParams) -> Result<Session> {
+        let session = self.require_session(&params.session_id)?;
+        let updated = self
+            .store
+            .set_session_interrupt(&session.id, params.policy)?
             .ok_or_else(|| rpc("not_found", "no such session"))?;
         self.emit_session(&updated);
         Ok(updated)

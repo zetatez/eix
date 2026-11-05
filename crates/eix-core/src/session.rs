@@ -20,6 +20,70 @@ pub enum SessionStatus {
     Paused,
 }
 
+/// How eagerly an approval or question card may pull a client away from what
+/// the user is doing. It is stored per session so every client agrees, and it
+/// never changes whether the daemon asks: a blocked turn waits either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InterruptPolicy {
+    /// Any card takes the keyboard, whichever pane it came from.
+    #[default]
+    Always,
+    /// Only the pane the user is already reading interrupts them.
+    Focused,
+    /// Nothing moves; cards wait and the client counts them.
+    Never,
+}
+
+impl InterruptPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Focused => "focused",
+            Self::Never => "never",
+        }
+    }
+
+    /// Display label used by pickers and the status bar.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Always => "Always",
+            Self::Focused => "Focused",
+            Self::Never => "Never",
+        }
+    }
+
+    /// Parse a stored or requested value. Unknown names are rejected so a typo
+    /// cannot silently pick a different policy.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "always" => Some(Self::Always),
+            "focused" => Some(Self::Focused),
+            "never" => Some(Self::Never),
+            _ => None,
+        }
+    }
+
+    /// Whether a request from this pane may take the keyboard and scroll the
+    /// transcript. `is_focused` is true when the request's session is the pane
+    /// the user is already looking at.
+    pub fn may_interrupt(self, is_focused: bool) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Focused => is_focused,
+            Self::Never => false,
+        }
+    }
+}
+
+impl std::str::FromStr for InterruptPolicy {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::parse(value).ok_or(())
+    }
+}
+
 impl SessionStatus {
     pub fn symbol(self) -> &'static str {
         match self {
@@ -378,6 +442,11 @@ pub struct Session {
     /// prompt. Agents no longer carry a mode or permission of their own.
     #[serde(default)]
     pub agent: Option<String>,
+    /// How eagerly a client may interrupt the user for this session's approval
+    /// and question cards. Stored on the session so every client agrees, and
+    /// independent of `mode`: it never changes whether the daemon asks.
+    #[serde(default)]
+    pub interrupt: InterruptPolicy,
     /// Hidden from the default session list, events kept.
     #[serde(default)]
     pub archived: bool,
@@ -401,6 +470,7 @@ impl Session {
             origin: SessionOrigin::User,
             mode: SessionMode::default(),
             agent: None,
+            interrupt: InterruptPolicy::default(),
             archived: false,
             created_at: now,
             updated_at: now,

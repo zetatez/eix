@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use eix_core::{
-    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, Schedule, Session,
-    SessionMode, SessionStatus,
+    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy, Schedule,
+    Session, SessionMode, SessionStatus,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
@@ -339,6 +339,12 @@ impl Store {
         add_column(
             &conn,
             "sessions",
+            "interrupt",
+            "TEXT NOT NULL DEFAULT 'always'",
+        )?;
+        add_column(
+            &conn,
+            "sessions",
             "last_access_at",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
@@ -371,8 +377,8 @@ impl Store {
         conn.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, archived, created_at, updated_at, last_access_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 mode, agent, interrupt, archived, created_at, updated_at, last_access_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 session.id,
                 session.name,
@@ -386,6 +392,7 @@ impl Store {
                 session.origin.as_str(),
                 session.mode.as_str(),
                 session.agent,
+                session.interrupt.as_str(),
                 session.archived as i64,
                 session.created_at,
                 session.updated_at,
@@ -406,11 +413,11 @@ impl Store {
         let conn = self.read_conn();
         let sql = if include_archived {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
              FROM sessions ORDER BY updated_at DESC, created_at DESC"
         } else {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
              FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -427,7 +434,33 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// Change a session's interrupt policy. Returns the updated row, or `None`
+    /// when the session does not exist.
+    pub fn set_session_interrupt(
+        &self,
+        id: &str,
+        policy: InterruptPolicy,
+    ) -> Result<Option<Session>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET interrupt = ?1, updated_at = ?2 WHERE id = ?3",
+            params![policy.as_str(), now_ms(), id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT id, name, cwd, status, model, created_at, updated_at,
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -449,7 +482,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -471,7 +504,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -493,7 +526,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -514,7 +547,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -535,7 +568,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -601,7 +634,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
              FROM sessions
              WHERE last_access_at > 0 AND last_access_at < ?1 AND status <> 'running'
              ORDER BY last_access_at",
@@ -1210,10 +1243,11 @@ impl Store {
             plan_model: Option<String>,
             mode: String,
             agent: Option<String>,
+            interrupt: Option<String>,
         }
         let source: Option<ForkSource> = tx
             .query_row(
-                "SELECT cwd, model, plan_model, mode, agent FROM sessions WHERE id = ?1",
+                "SELECT cwd, model, plan_model, mode, agent, interrupt FROM sessions WHERE id = ?1",
                 params![source_id],
                 |row| {
                     Ok(ForkSource {
@@ -1222,6 +1256,7 @@ impl Store {
                         plan_model: row.get(2)?,
                         mode: row.get(3)?,
                         agent: row.get(4)?,
+                        interrupt: row.get(5)?,
                     })
                 },
             )
@@ -1232,6 +1267,7 @@ impl Store {
             plan_model,
             mode,
             agent,
+            interrupt,
         }) = source
         else {
             return Ok(None);
@@ -1264,11 +1300,14 @@ impl Store {
         session.origin = eix_core::SessionOrigin::Fork;
         session.archived = false;
         session.mode = mode.parse().unwrap_or_default();
+        session.interrupt = interrupt
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default();
         tx.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, archived, created_at, updated_at, last_access_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 mode, agent, interrupt, archived, created_at, updated_at, last_access_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 session.id,
                 session.name,
@@ -1282,6 +1321,7 @@ impl Store {
                 session.origin.as_str(),
                 session.mode.as_str(),
                 session.agent,
+                session.interrupt.as_str(),
                 session.archived as i64,
                 session.created_at,
                 session.updated_at,
@@ -1722,7 +1762,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
              FROM sessions WHERE status IN ('running', 'awaiting_approval', 'awaiting_input')",
         )?;
         let rows = stmt.query_map([], row_to_session)?;
@@ -2355,6 +2395,10 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         agent: row.get(12)?,
         archived: row.get::<_, i64>(13)? != 0,
         plan_model: row.get(14)?,
+        interrupt: row
+            .get::<_, Option<String>>(15)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -2560,6 +2604,40 @@ mod tests {
 
         assert!(store
             .set_session_mode("missing", SessionMode::Auto)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn interrupt_round_trips_and_fork_inherits_it() {
+        let store = Store::in_memory().unwrap();
+        let mut parent = session("s1");
+        parent.interrupt = InterruptPolicy::Focused;
+        store.create_session(&parent).unwrap();
+        assert_eq!(
+            store.get_session("s1").unwrap().unwrap().interrupt,
+            InterruptPolicy::Focused
+        );
+
+        let updated = store
+            .set_session_interrupt("s1", InterruptPolicy::Never)
+            .unwrap()
+            .expect("updated row");
+        assert_eq!(updated.interrupt, InterruptPolicy::Never);
+        // The change is persisted, not only echoed back in the returned row.
+        assert_eq!(
+            store.get_session("s1").unwrap().unwrap().interrupt,
+            InterruptPolicy::Never
+        );
+
+        let forked = store
+            .fork_session("s1", None, "fork", None, None)
+            .unwrap()
+            .expect("fork");
+        assert_eq!(forked.interrupt, InterruptPolicy::Never);
+
+        assert!(store
+            .set_session_interrupt("missing", InterruptPolicy::Always)
             .unwrap()
             .is_none());
     }

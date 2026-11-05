@@ -151,6 +151,7 @@ references one still resolves.
 | `/model`  `/model-plan` | Pin this session's execution / planning model |
 | `/rewind`  `/undo`  `/redo` | Checkpoint rollback for files and conversation |
 | `/context`  `/stats`  `/effort` | Context usage / toggle the charts sidebar / reasoning level |
+| `/interrupt` | When approval and question cards may interrupt you |
 | `/branch`  `/diff`  `/goal`  `/loop`  `/schedule` | Branch, show the diff, long-running goals, loops, schedules |
 | `/ready`  `/integrate` | Queue for integration / show integration status |
 | `/new-worktree` | Move the current session into a new worktree |
@@ -170,6 +171,26 @@ The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
 
 High-risk patches open a **per-hunk** diff, and both approve and deny accept a reason. `Space a`
 opens the cross-session approval inbox. Without the TUI, use the CLI:
+
+`/interrupt` decides how eagerly a card waiting on you may pull you away. The policy is stored on
+the session (`session.interrupt` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP), so every
+client attached to it agrees. It never changes whether the daemon asks, because a blocked turn
+still waits for an answer either way.
+
+| Value | Behavior |
+| --- | --- |
+| `always` | A card from any pane takes the keyboard and scrolls its pane to itself (the default). |
+| `focused` | Only the pane you are reading interrupts; a background pane's card waits silently. |
+| `never` | Nothing moves. Cards queue in their panes, `⚠n` in the status bar counts them, and `/approvals` answers them without visiting each pane. |
+
+Run `/interrupt` with no argument for a picker, or pass the value directly (`/interrupt never`).
+The same choice is available outside the TUI:
+
+```sh
+curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
+  -H "X-Eix-Token: $EIX_TOKEN" -H 'content-type: application/json' \
+  -d '{"interrupt":"never"}'
+```
 
 ```sh
 eix approvals            # list every pending approval
