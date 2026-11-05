@@ -4,7 +4,7 @@
     Inherits the foreground color.</desc>
 
   <g fill="none" stroke="currentColor" stroke-width="1.94" stroke-linecap="butt">
-    <path d="M11.63 8 A3.88 3.88 0 1 0 10.49 10.74"/>
-    <path d="M2.59 8 H12.41"/>
+    <path d="M12.65 7.78 A4.66 4.66 0 1 0 11.46 11.12"/>
+    <path d="M2.38 7.78 H13.62"/>
   </g>
 </svg>

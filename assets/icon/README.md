@@ -1,14 +1,14 @@
 # eix icon
 
-The mark is Euler's formula, which is where the name comes from:
-`e^{ix} = cos x + i·sin x`. A unit circle, the vector at angle `x`, the point it
-lands on, and the angle swept from the real axis. The axis itself is the other
-meaning of the name: *eix* is Catalan for "axis".
+The mark is a lowercase **e**: the initial of `eix`, and Euler's number. It is
+drawn the way a bold sans draws an `e` -- a bowl with the mouth open at the
+lower right and a crossbar that meets the bowl's outer edge -- rather than as a
+circle with a line through it. Geometry and colors are flat, so it holds up
+from 16 px to 1024 px.
 
 | File | Use |
 | --- | --- |
 | `eix.svg` | Master, 1024 grid. Launcher icons 48 px and up, docs, README. |
-| `eix-small.svg` | 16-32 px variant: no angle arc, thicker ring and vector. |
 | `eix-symbolic.svg` | Monochrome, `currentColor`. Panels, trays, symbolic themes. |
 | `png/eix-*.png` | Rendered launcher sizes for hicolor. |
 | `eix.icns` / `eix.ico` | macOS and Windows single-file bundles. |
@@ -19,28 +19,31 @@ Regenerate with `scripts/icons.sh` (`make icons`); it needs `rsvg-convert`,
 
 ## Palette
 
-Every color is taken from the `dark-eix` TUI preset so the icon and the app read
-as one product.
+Both colors are taken from the `dark-eix` TUI preset so the icon and the app
+read as one product. Green is the preset's string color, the ink is its
+background.
 
-| Role | Color | Contrast on tile |
+| Role | Color | Contrast |
 | --- | --- | --- |
-| Tile | `#232a2b` → `#141819` | 14.6:1 against a white desktop |
-| Circle (ink) | `#d8dad8` | 12.0:1 |
-| Vector (string) | `#80b979` | 7.3:1 |
-| Endpoint (string) | `#80b979` | 7.3:1 |
-| Angle (function) | `#1e66f5` | 3.4:1 |
-| Origin (error) | `#ec5f66` | 5.1:1 |
+| Tile | `#80b979` | 2.3:1 against white, so the tile needs no rim |
+| Glyph | `#171b1c` | 7.6:1 on the tile |
+
+The swapped variant (dark tile `#171b1c`, green e) measures the same 7.6:1.
+Blue and white are available as alternates (`#1e66f5` with `#fcfdfd`, and the
+reverse) at 4.8:1.
 
 ## Geometry
 
-On the 1024 grid, centered at `(512, 512)`:
+On the 1024 grid, centered at `(512, 512)`, with the tile inset 32 and corner
+radius 224:
 
-- circle radius `292`, stroke `72`
-- vector to `(691.8, 281.9)`, i.e. radius `292` at `52°` above the real axis
-- angle arc radius `196`, from the real axis to the vector
-- endpoint radius `46`, origin radius `38`
+- bowl radius `298` (outer diameter `720`, 70% of the grid), stroke `124`
+- stroke is 17% of the x-height, the crossbar sits 14 units above center (52%)
+- bowl starts at `2.7°` (the crossbar's lower edge) and runs 315° to `-42°`,
+  leaving the mouth open at the lower right
+- crossbar runs from `x=152.3` to `x=871.7`, flush with the bowl's outer edge
 
-At 16 px the small source keeps only the circle, the vector, the endpoint and
-the origin, at a `8.2` radius inside a 32 grid. The full mark's arc and 2 px
-ring turn to grey mush below about 48 px, so the small variant is a separate
-drawing rather than a scaled copy.
+These ratios come from bold sans `e`s (Noto Sans, Liberation Sans, DejaVu Sans):
+width/x-height `0.88-1.03`, stroke/x-height `0.16-0.19`, crossbar at `0.51-0.53`
+of the x-height. One source serves every size; at 16 px the counter stays open
+and the two strokes stay separate.

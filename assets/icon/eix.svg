@@ -1,16 +1,18 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="eix">
   <title>eix</title>
-  <desc>A geometric lowercase e in two flat colors: the monogram of eix, and Euler's number.</desc>
+  <desc>A lowercase e in two flat colors on a rounded square: the initial of eix, and Euler's number.</desc>
 
-  <!-- Flat field. No gradient, no rim, no shadow: the mark has to survive 16 px. -->
+  <!-- Flat field. No gradient, no rim, no shadow: two colors, so the mark still
+       reads at 16 px. -->
   <rect x="32" y="32" width="960" height="960" rx="224" fill="#80b979"/>
 
-  <!-- One stroke weight everywhere: 124 units of stroke match 124 units of counter.
-       The bowl runs 315 degrees and ends in a radial cut; the crossbar is flush with
-       the bowl on both sides, which is what makes the shape read as an e rather than
-       a circle with a line through it. -->
+  <!-- Geometry of a bold sans lowercase e: outer diameter 720, stroke 124 (17% of
+       the x-height), crossbar 14 units above the center (52% of the x-height), and
+       the mouth opens to the lower right at -42 degrees. The bowl ends in a radial
+       cut and the crossbar meets the bowl's outer edge on both sides, so the shape
+       reads as an e and not as a circle with a line through it. -->
   <g fill="none" stroke="#171b1c" stroke-width="124" stroke-linecap="butt">
-    <path d="M760 512 A248 248 0 1 0 687.4 687.4"/>
-    <path d="M202 512 H822"/>
+    <path d="M809.7 498 A298 298 0 1 0 733.5 711.4"/>
+    <path d="M152.3 498 H871.7"/>
   </g>
 </svg>
