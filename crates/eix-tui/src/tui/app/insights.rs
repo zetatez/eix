@@ -277,28 +277,58 @@ fn tool_call_summary(tool: &str, arguments: Option<&Value>) -> String {
     tool.to_string()
 }
 
-/// Width of the label column. Values start in the same cell on every row, so
-/// the numbers line up down the sidebar instead of stepping in and out with the
-/// label's length. `write` and `spend` are the longest labels and set the width.
-const LABEL_COL: usize = 5;
-
-/// Width of the right-aligned value column. One fixed column is what makes the
-/// figures read as a column: every number in the panel, from `ctx` down to the
-/// last sector's token count, ends on the same cell. Eight cells fit the widest
-/// headline value (`900/1.0k`, `1.2k→900`) without truncation.
-const VALUE_COL: usize = 8;
-
-/// Width of the value column at this panel width. A narrow sidebar keeps the
-/// figures in their column and lets the text beside them give up cells, so the
-/// numbers never step in and out from row to row.
+/// Widest a figure may get before it is cut. It is a share of the panel rather
+/// than the widest value on screen: a limit sized from content would move
+/// whenever one number grew a digit, and the sidebar is redrawn on every step.
+/// The floor keeps a token pair like `1.3k` whole on the narrowest sidebar.
 fn value_col(width: usize) -> usize {
-    VALUE_COL.min(width.saturating_sub(LABEL_COL + 3)).max(1)
+    (width / 2).clamp(4, 9)
 }
 
-/// One metric: a short label, then its number right-aligned in the panel's
-/// value column. The shape lives in the charts below, which run the full width
-/// of the panel like this row does, so nothing has to be squeezed into the gap
-/// between a number and the edge.
+/// One row of the sidebar's table: the label on the left, its figure
+/// right-aligned on the panel's last cell, and a dim dotted leader filling the
+/// distance between them. The leader is what makes the columns read as columns:
+/// without it the gap between a four-cell label and an eight-cell figure is
+/// just whitespace, and the eye has nothing to follow across rows.
+///
+/// The leader takes whatever the label and the figure leave, so a short figure
+/// gets more dots instead of a hole between the dots and the number. The row is
+/// budgeted to `width` exactly, which is why every figure in the report ends on
+/// the same cell.
+fn leader_row(
+    label: &str,
+    label_style: Style,
+    value: String,
+    value_style: Style,
+    leader_style: Style,
+    width: usize,
+) -> Line<'static> {
+    // A figure wider than its share of the row is cut rather than allowed to
+    // push the label off the left edge.
+    let value = truncate(&value, value_col(width));
+    let value_width = UnicodeWidthStr::width(value.as_str());
+    // The label keeps what the figure and the leader's two gutters leave. One
+    // cell is the floor: a label cut to nothing would leave a row of dots with
+    // no name on it.
+    let label = truncate(label, width.saturating_sub(value_width + 3).max(1));
+    let label_width = UnicodeWidthStr::width(label.as_str());
+    let gap = width.saturating_sub(label_width + value_width);
+    let mut spans = vec![Span::styled(label, label_style)];
+    if gap >= 3 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled("·".repeat(gap - 2), leader_style));
+        spans.push(Span::raw(" "));
+    } else {
+        // Too tight for a leader: the gap becomes plain padding, which still
+        // lands the figure on the last cell.
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    spans.push(Span::styled(value, value_style));
+    Line::from(spans)
+}
+
+/// One metric: a short label and its figure, with the leader dimmed so the
+/// labels and the numbers stay the only high-contrast content on the row.
 fn metric_row(
     label: &str,
     value: String,
@@ -306,15 +336,14 @@ fn metric_row(
     label_style: Style,
     value_style: Style,
 ) -> Line<'static> {
-    let label = truncate(label, LABEL_COL);
-    // A value wider than its column is cut rather than allowed to shift the
-    // column on that row alone.
-    let value_col = value_col(width);
-    let value = format!("{:>value_col$}", truncate(&value, value_col));
-    Line::from(vec![
-        Span::styled(format!("{label:<LABEL_COL$}  "), label_style),
-        Span::styled(value, value_style),
-    ])
+    leader_row(
+        label,
+        label_style,
+        value,
+        value_style,
+        label_style.add_modifier(Modifier::DIM),
+        width,
+    )
 }
 
 /// Pad `spans` so `tail` ends on the last cell of a `width`-cell row. Every
@@ -377,10 +406,8 @@ fn truncate_spans(spans: &mut Vec<Span<'static>>, budget: usize) {
     spans.truncate(keep);
 }
 
-/// A section heading: the name on the left, the section's total on the right,
-/// and a leader rule between them. The rule carries the eye across the gap
-/// without a word, and the total ends on the same cell as the figures of the
-/// rows underneath, so the column reads straight down.
+/// A section heading: the same table row in the section's colour, used for the
+/// ranked lists where the figure on the right is the section's total.
 fn section_row(
     label: &str,
     value: String,
@@ -388,21 +415,7 @@ fn section_row(
     label_style: Style,
     rule_style: Style,
 ) -> Line<'static> {
-    let label_span = Span::styled(label.to_string(), label_style);
-    let value_span = Span::styled(value, label_style);
-    let used = UnicodeWidthStr::width(label) + UnicodeWidthStr::width(value_span.content.as_ref());
-    let mut spans = vec![label_span];
-    // Two cells of padding keep the rule off both ends; below that the figure
-    // alone still lands on the right cell.
-    if width > used + 2 {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("─".repeat(width - used - 2), rule_style));
-        spans.push(Span::raw(" "));
-    } else {
-        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
-    }
-    spans.push(value_span);
-    Line::from(spans)
+    leader_row(label, label_style, value, label_style, rule_style, width)
 }
 
 /// Cells of tree stub in front of a ranked name on a wide sidebar.
@@ -443,18 +456,13 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
     let danger = composer_danger(theme);
     let style = |color: Color| Style::default().fg(color);
     let mut rows: Vec<Line<'static>> = Vec::new();
-    // Plots sit behind an axis gutter, so they get what is left after it. A
-    // dialog narrower than the gutter still gets a grid instead of arithmetic
-    // that collapses to zero; the clip at the end is the backstop.
+    // A dialog narrower than the grid still gets one instead of arithmetic that
+    // collapses to zero; the clip at the end is the backstop.
     let width = width.max(MIN_WIDTH);
-    // The sidebar spends its columns on data, not on labels: below this width
-    // the axis numbers would eat the plot, so the gutter goes and the plots
-    // keep their columns. Measured in plot cells rather than in total cells so
-    // the cutoff follows the grid instead of a hand-tuned number.
-    let compact = width < AXIS_WIDTH + MIN_PLOT;
-    let chart = width
-        .saturating_sub(if compact { 0 } else { AXIS_WIDTH })
-        .clamp(4, MAX_CHART_WIDTH);
+    // Plots take the panel's whole width: the axis gutter squeezed the curve
+    // into two thirds of a sidebar that is already only a fifth of the frame,
+    // and its numbers repeated the scale the `peak` row already gives.
+    let chart = width.clamp(4, MAX_CHART_WIDTH);
     // A ranked row is a stub, a name, a bar and a right-aligned figure. On a
     // sidebar too narrow for all four the bar goes and the figure keeps the
     // edge, which is the only part of the row that cannot be inferred.
@@ -484,21 +492,33 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
     rows.push(metric_row(
         "ctx",
         format!("{}/{}", human(total), human(data.budget_tokens)),
-        percent as f64 / 100.0,
         width,
         style(muted),
         style(text).add_modifier(Modifier::BOLD),
-        style(accent),
     ));
+    // The share of the budget is a shape, not a figure: a full-width meter
+    // under the count shows how close the window is to full at a glance, and
+    // its colour says whether that is worth worrying about.
+    let fill = total as f64 / data.budget_tokens.max(1) as f64;
+    let fill_color = if percent >= 80 {
+        danger
+    } else if percent >= 50 {
+        warn
+    } else {
+        accent
+    };
+    rows.push(Line::from(Span::styled(
+        bar(fill, width.min(MAX_CHART_WIDTH)),
+        style(fill_color),
+    )));
+    rows.push(Line::from(""));
     if let Some(rate) = data.cache.hit_rate() {
         let hit_style = style(if rate >= 0.5 { ok } else { warn }).add_modifier(Modifier::BOLD);
         rows.push(metric_row(
             "hit",
             format!("{:.0}%", rate * 100.0),
-            rate,
             width,
             style(muted),
-            hit_style,
             hit_style,
         ));
         // What the cache wrote is a second measurement, not a suffix: on its own
@@ -508,11 +528,9 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             rows.push(metric_row(
                 "write",
                 human(written),
-                written as f64 / data.cache.prompt.max(1) as f64,
                 width,
                 style(muted),
                 style(text),
-                hit_style,
             ));
         }
     }
@@ -526,11 +544,8 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
                 human(data.untrimmed_tokens),
                 human(data.total_tokens)
             ),
-            data.untrimmed_tokens.saturating_sub(data.total_tokens) as f64
-                / data.untrimmed_tokens.max(1) as f64,
             width,
             style(muted),
-            style(warn),
             style(warn),
         ));
     }
@@ -555,45 +570,21 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         }
         rows.push(Line::from(spans));
         rows.push(Line::from(""));
-        // The legend rows share the metric rows' columns, so the numbers line up
-        // with the numbers above them: `■ ` takes two cells, the name fills up to
-        // the value column, and the token count ends where every other value
-        // ends. The colour square is the legend for the stacked bar, so the
-        // panel does not repeat that share as a second bar.
-        // The legend's figure is right-aligned to the same cell as every metric
-        // value above it (`METER_COL - 2`), so the token counts form one column
-        // from the top of the panel down, and its bar starts on `METER_COL`.
-        // The figure column is sized from the widest count: five cells fit
-        // `1.0k`, but `200.0k` would push that row's bar one cell right.
-        let token_col = data
-            .sectors
-            .iter()
-            .map(|sector| human(sector.tokens).chars().count())
-            .max()
-            .unwrap_or(5)
-            .max(5);
-        let legend_head = METER_COL.saturating_sub(4 + token_col);
-        let legend_bars = width > METER_COL + 2 && legend_head >= 4;
+        // The legend rows use the same two columns as the metrics: the colour
+        // square and the name on the left, the token count right-aligned to the
+        // panel's last cell, and the same leader between them. The square is the
+        // legend for the stacked bar, so the share is not drawn a second time as
+        // a bar of its own.
         for (index, sector) in data.sectors.iter().enumerate() {
             let color = SECTOR_COLORS[index % SECTOR_COLORS.len()];
-            let share = sector.tokens as f64 / used as f64;
-            let name = if legend_bars {
-                legend_head
-            } else {
-                width.saturating_sub(8).clamp(1, 10)
-            };
-            let mut spans = vec![
-                Span::styled(
-                    format!("■ {:<name$} ", truncate(&sector.name, name)),
-                    style(color),
-                ),
-                Span::styled(format!("{:>token_col$}", human(sector.tokens)), style(text)),
-            ];
-            if legend_bars {
-                spans.push(Span::raw(" "));
-                spans.push(Span::styled(bar(share, width - METER_COL), style(color)));
-            }
-            rows.push(Line::from(spans));
+            rows.push(leader_row(
+                &format!("■ {}", sector.name),
+                style(color),
+                human(sector.tokens),
+                style(text),
+                style(muted),
+                width,
+            ));
         }
         rows.push(Line::from(""));
     }
@@ -612,40 +603,22 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         rows.push(metric_row(
             "peak",
             human(peak as usize),
-            peak / top,
             width,
             style(muted),
             style(text).add_modifier(Modifier::BOLD),
-            style(accent),
         ));
         rows.push(metric_row(
             "spend",
             human(spent as usize),
-            spent as f64 / top,
             width,
             style(muted),
             style(text),
-            style(accent),
         ));
-        let plot = braille_chart(&pressure, top, chart, CHART_HEIGHT);
-        let height = plot.len();
-        for (index, line) in plot.into_iter().enumerate() {
-            // The rule sits against the plot body so the body lands on
-            // `METER_COL`, level with every bar in the panel. A hand-padded
-            // gutter would put the curve eight cells left of the meters.
-            let axis = if compact {
-                String::new()
-            } else if index == 0 {
-                axis_row(&human(data.budget_tokens), '┤')
-            } else if index + 1 == height {
-                axis_row("0", '┴')
-            } else {
-                axis_row("", '│')
-            };
-            rows.push(Line::from(vec![
-                Span::styled(axis, style(muted)),
-                Span::styled(line, style(accent)),
-            ]));
+        // The plot runs edge to edge: an axis gutter would squeeze the curve
+        // into two thirds of a sidebar that is already only a fifth of the
+        // frame, and its numbers repeat the scale the `peak` row gives.
+        for line in braille_chart(&pressure, top, chart, CHART_HEIGHT) {
+            rows.push(Line::from(Span::styled(line, style(accent))));
         }
         rows.push(Line::from(""));
     }
@@ -669,28 +642,12 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         rows.push(metric_row(
             "step",
             format!("{:.0}%", mean * 100.0),
-            mean,
             width,
             style(muted),
             style(ok),
-            style(ok),
         ));
-        let plot = braille_chart(&rates, 1.0, chart, 2);
-        for line in plot {
-            rows.push(Line::from(vec![
-                // Same gutter as the pressure plot, so both curves start in the
-                // same column. The trailing space belongs to the plot width, not
-                // the gutter, or this chart would sit one cell to the right.
-                Span::styled(
-                    if compact {
-                        String::new()
-                    } else {
-                        axis_row("", '│')
-                    },
-                    style(muted),
-                ),
-                Span::styled(line, style(ok)),
-            ]));
+        for line in braille_chart(&rates, 1.0, chart, 2) {
+            rows.push(Line::from(Span::styled(line, style(ok))));
         }
         rows.push(Line::from(""));
     }
@@ -1190,10 +1147,12 @@ mod tests {
 
     #[test]
     fn every_metric_ends_its_value_in_the_same_column() {
-        // Labels differ in length (`ctx`, `hit/step`) and so do the numbers
-        // (`900/1.0k`, `75%`), so both columns are fixed: the label pads to
-        // `LABEL_COL` and the value is right-aligned in `VALUE_COL`. Sizing
-        // either from its own content puts every meter on a different cell.
+        // Labels differ in length (`ctx`, `write`) and so do the numbers
+        // (`900/1.0k`, `75%`), so the figure is right-aligned to the panel's
+        // last cell and the leader takes the slack. Sizing the value side from
+        // its own content would step the figures in and out from row to row,
+        // which is what made the panel read as a paragraph of numbers instead of
+        // a table.
         let labels = ["ctx", "hit", "write", "trim", "peak", "spend", "step"];
         for width in [22, 40, DEFAULT_WIDTH] {
             let mut checked = 0;
@@ -1206,26 +1165,26 @@ mod tests {
                     continue;
                 }
                 let cells: Vec<char> = text.chars().collect();
+                // The leader's right-hand gutter is the only thing between the
+                // dots and the figure, so the label side never butts against a
+                // number.
+                let last_dot = cells.iter().rposition(|cell| *cell == '·').unwrap();
                 assert_eq!(
-                    cells.get(LABEL_COL),
+                    cells.get(last_dot + 1),
                     Some(&' '),
-                    "width {width}: no separator after {label:?} in {text:?}"
+                    "width {width}: no gutter after the leader of {label:?} in {text:?}"
                 );
                 assert!(
-                    cells
-                        .get(LABEL_COL + VALUE_COL)
-                        .is_some_and(|cell| *cell != ' '),
-                    "width {width}: {label:?} does not end its value in column {}: {text:?}",
-                    LABEL_COL + VALUE_COL
+                    width - (last_dot + 2) <= value_col(width),
+                    "width {width}: {label:?} leaves its value {} cells: {text:?}",
+                    width - (last_dot + 2)
                 );
-                assert_eq!(
-                    cells.get(METER_COL - 1),
-                    Some(&' '),
-                    "width {width}: no gap before the meter on {label:?}: {text:?}"
-                );
+                // The figure ends on the panel's last cell, which is also where
+                // the section totals and the legend counts end.
+                let end = UnicodeWidthStr::width(text.trim_end());
                 assert!(
-                    cells.get(METER_COL).is_some_and(|cell| *cell != ' '),
-                    "width {width}: {label:?} does not start its meter on column {METER_COL}: {text:?}"
+                    end == width,
+                    "width {width}: {label:?} ends its value on column {end}: {text:?}"
                 );
                 checked += 1;
             }
@@ -1233,6 +1192,32 @@ mod tests {
                 checked >= labels.len(),
                 "width {width}: saw only {checked} metrics"
             );
+        }
+    }
+
+    #[test]
+    fn the_leader_runs_between_the_columns_without_touching_either() {
+        // The leader is the only thing marking the two columns as columns; if it
+        // touched the label or the figure the row would read as one long word.
+        for width in [22, 40, DEFAULT_WIDTH] {
+            for row in report(&busy(), Theme::default(), width) {
+                let text = text_line(&row);
+                if !text.contains('·') {
+                    continue;
+                }
+                let cells: Vec<char> = text.chars().collect();
+                let first = cells.iter().position(|cell| *cell == '·').unwrap();
+                let last = cells.iter().rposition(|cell| *cell == '·').unwrap();
+                assert!(
+                    first > 0 && cells[first - 1] == ' ',
+                    "width {width}: leader touches the label in {text:?}"
+                );
+                assert_eq!(
+                    cells.get(last + 1),
+                    Some(&' '),
+                    "width {width}: leader touches the value in {text:?}"
+                );
+            }
         }
     }
 
