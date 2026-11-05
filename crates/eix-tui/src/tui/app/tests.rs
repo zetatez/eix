@@ -8577,7 +8577,7 @@ fn status_bar_keeps_every_session_mode_aligned() {
     let reference = left(&app);
     assert_eq!(
         reference,
-        " N · Build · □ · deepseek-v4.1-flash · llmgate · high"
+        " N · Build · □ · deepseek-v4.1-flash · llmgate · high · focused"
     );
     let first_dot = reference.find('·').expect("separator");
 
@@ -8593,6 +8593,26 @@ fn status_bar_keeps_every_session_mode_aligned() {
             SESSION_MODE_WIDTH,
             "{mode:?}"
         );
+    }
+}
+
+#[test]
+fn status_bar_shows_the_interrupt_policy_beside_the_effort() {
+    let mut app = App::new(None);
+    app.connected = true;
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.model = Some("llmgate/deepseek/deepseek-v4.1-flash#high".into());
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+
+    for (policy, badge) in [
+        (InterruptPolicy::Focused, "focused"),
+        (InterruptPolicy::Never, "never"),
+        (InterruptPolicy::Always, "always"),
+    ] {
+        app.views[0].session.interrupt = policy;
+        let line = line_text(&app.status_bar_left());
+        assert!(line.ends_with(&format!("high · {badge}")), "{}", line);
     }
 }
 

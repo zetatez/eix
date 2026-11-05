@@ -358,6 +358,7 @@ impl App {
         let panel = composer_background(theme);
         let muted = composer_muted(theme);
         let warn = composer_warn(theme);
+        let accent = composer_accent(theme);
         let active = self.focus == Focus::Input;
         let input_mode = if active {
             self.input.mode()
@@ -452,6 +453,20 @@ impl App {
                     spans.push(Span::styled(variant, Style::default().fg(warn).bg(panel)));
                 }
             }
+            // Keep the `/interrupt` policy beside the reasoning effort: a
+            // session left in `never` should be obvious before the user waits
+            // for a card that will not come. `always` is loud enough to warn
+            // about, while `never` gets the accent so unattended runs stand out.
+            let (interrupt_color, interrupt_label) = match session.interrupt {
+                InterruptPolicy::Always => (warn, "always"),
+                InterruptPolicy::Focused => (muted, "focused"),
+                InterruptPolicy::Never => (accent, "never"),
+            };
+            spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+            spans.push(Span::styled(
+                interrupt_label,
+                Style::default().fg(interrupt_color).bg(panel),
+            ));
         } else if self.connected {
             spans.push(Span::styled(
                 "no session",
