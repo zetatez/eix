@@ -7689,7 +7689,7 @@ impl Daemon {
         // Doomloop guard: a model that keeps re-issuing the same tool batch
         // burns tokens without learning anything new. It is the main safety
         // net now that there is no fixed round cap.
-        let mut repeats = RepeatGuard::default();
+        let mut dooms = DoomLoopGuard::default();
         // Only sessions that can edit get the action contract. Plan turns keep
         // the proposal workflow; a sub-agent that was given `apply_patch` gets
         // the same contract as its parent.
@@ -7698,10 +7698,14 @@ impl Daemon {
                 .iter()
                 .any(|tool| tool.function.name == "apply_patch");
         let mut inspections = InspectionGuard::default();
-        // Set when the inspection budget is exhausted: the next request stops
-        // advertising `exec_command` so the model must patch or report a
-        // blocker. A write resets the guard and restores the tool.
+        // Set when the inspection budget is exhausted: shell calls are refused
+        // until an edit resets the guard. The tool list itself stays stable so
+        // the cached prompt prefix survives.
         let mut inspect_blocked = false;
+        // Refused shell calls since the last edit. A model that keeps trying
+        // different commands never trips the identical-call detector, so cap
+        // this separately instead of letting it loop until compaction.
+        let mut blocked_shell_calls = 0u32;
         // Reminders for the next request. Rebuilt every round from the event
         // log, so they are re-emitted while the condition still holds.
         let mut notices: Vec<String> = Vec::new();
@@ -7811,20 +7815,12 @@ impl Daemon {
                     }
                 }
             }
-            // Past the inspection budget, hide the shell entirely for this
-            // request. `apply_patch` and other mutating tools stay available;
-            // the next write resets the guard and brings `exec_command` back.
-            let filtered_tools;
-            let request_tools: &[ToolDefinition] = if inspect_blocked {
-                filtered_tools = tools
-                    .iter()
-                    .filter(|tool| tool.function.name != "exec_command")
-                    .cloned()
-                    .collect::<Vec<_>>();
-                &filtered_tools
-            } else {
-                tools.as_slice()
-            };
+            // Keep the tool list stable even after the inspection budget is
+            // spent: changing it mid-conversation breaks the cached prompt
+            // prefix (Codex avoids this). The block is enforced per call
+            // below, and the resulting refusal plus the doom-loop notice steer
+            // the model to patch or report a blocker.
+            let request_tools = tools.as_slice();
             // Serializing schemas once per round keeps the token estimate in
             // step with tools discovered by `tool_search`.
             let tool_schema_tokens = estimate_tool_schema_tokens(request_tools);
@@ -8252,28 +8248,34 @@ impl Daemon {
             // stays honest, then run each call and feed the results back.
             // Checked before anything is recorded, so an aborted turn leaves no
             // assistant message whose tool calls never got results.
-            match repeats.observe(&completion.tool_calls) {
-                RepeatVerdict::Abort { count } => bail!(
-                    "stopped after {count} identical `{}` batches in a row (round {round}, \
-                     {turn_tokens} tokens so far): the model kept asking for the same call \
-                     without making progress. Change the approach, narrow the request into \
-                     smaller turns, or run the command yourself",
-                    tool_batch_names(&completion.tool_calls)
+            //
+            // A doom loop is answered with a prompt, not by changing the tool
+            // list: Codex keeps tools stable mid-conversation so the prompt
+            // prefix stays cacheable.
+            match dooms.observe(&completion.tool_calls) {
+                DoomLoopVerdict::Abort { count, what } => bail!(
+                    "stopped after {count} identical calls in a row ({what}; round {round}, \
+                     {turn_tokens} tokens so far): the model is in a doom loop and is not \
+                     making progress. Change the approach, narrow the request into smaller \
+                     turns, or run the command yourself. To break the loop, state a one-line \
+                     visible plan, use a different tool or arguments, or report the exact blocker"
                 ),
-                RepeatVerdict::Warn { count } => {
-                    notices.push(format!(
-                        "You have issued this exact same tool batch {count} times in a row and \
-                         learned nothing new from it. Do not send it again: change the arguments, \
-                         switch tools, or stop and report what is still unverified."
-                    ));
+                DoomLoopVerdict::LastWarning { count, what } => {
+                    notices.push(doom_loop_last_warning(count, &what));
                 }
-                RepeatVerdict::Fresh => {}
+                DoomLoopVerdict::Warn { count, what } => {
+                    notices.push(doom_loop_notice(count, &what));
+                }
+                DoomLoopVerdict::Fresh => {}
             }
             if can_edit {
                 if let Some(notice) = inspections.observe(&completion.tool_calls, &session.cwd) {
                     notices.push(notice);
                 }
                 inspect_blocked = inspections.blocked();
+                if !inspect_blocked {
+                    blocked_shell_calls = 0;
+                }
             }
             let assistant_images = std::mem::take(&mut completion.images);
             let event = self.store.append_event(
@@ -8306,23 +8308,33 @@ impl Daemon {
                 ) + estimate_tool_schema_tokens(&tools),
                 budget_tokens: ledger.info().budget_tokens,
             };
-            self.run_tool_batch(
-                session_id,
-                turn_id,
-                &completion.tool_calls,
-                &static_context,
-                &mut messages,
-                &mut tools,
-                cancel,
-                &mut batch_prefetched,
-                context,
-                inspect_blocked,
-            )
-            .await?;
+            let refused = self
+                .run_tool_batch(
+                    session_id,
+                    turn_id,
+                    &completion.tool_calls,
+                    &static_context,
+                    &mut messages,
+                    &mut tools,
+                    cancel,
+                    &mut batch_prefetched,
+                    context,
+                    inspect_blocked,
+                )
+                .await?;
+            blocked_shell_calls = blocked_shell_calls.saturating_add(refused);
             tool_calls_run += completion.tool_calls.len();
             if cancel.load(Ordering::SeqCst) {
                 self.finish_cancelled(session_id, turn_id, "", "", &model)?;
                 return Ok(());
+            }
+            if blocked_shell_calls >= BLOCKED_SHELL_ABORT_AT {
+                bail!(
+                    "stopped after {blocked_shell_calls} blocked `exec_command` calls this turn: \
+                     the inspection budget is spent and the model kept trying the shell. Make \
+                     the change with `apply_patch`, or report the exact blocker. The session is \
+                     still open"
+                );
             }
         }
         Ok(())
@@ -8387,7 +8399,7 @@ impl Daemon {
         prefetched: &mut PrefetchBatch,
         context: ContextStatus,
         inspect_blocked: bool,
-    ) -> Result<()> {
+    ) -> Result<u32> {
         let session = self.require_session(session_id)?;
         let agent_calls: Vec<ToolCall> = calls
             .iter()
@@ -8415,6 +8427,7 @@ impl Daemon {
 
         let mut index = 0;
         let mut tool_error = None;
+        let mut refused = 0u32;
         while index < calls.len() && tool_error.is_none() {
             if cancel.load(Ordering::SeqCst) {
                 break;
@@ -8436,15 +8449,16 @@ impl Daemon {
                 index += 1;
                 continue;
             }
-            // Hiding the schema is the main signal, but a model can still emit
-            // a call it was not offered. Refuse it instead of letting one
-            // hallucinated shell call spend the whole block.
+            // The tool stays advertised so the prompt prefix stays cacheable,
+            // but a call that would spend the exhausted inspection budget is
+            // refused with an actionable result.
             if inspect_blocked && call.function.name == "exec_command" {
-                let output = "`exec_command` is disabled because this turn has spent its \
-                              read-only inspection budget. Make the change with `apply_patch`, \
-                              or reply with the exact blocker.";
+                let output = "`exec_command` is blocked until you make an edit because this \
+                              turn has spent its read-only inspection budget. Make the change \
+                              with `apply_patch`, or reply with the exact blocker.";
                 self.record_tool_result(session_id, call, false, true, output, 0)?;
                 messages.push(ChatMessage::tool(call.id.clone(), output.to_string()));
+                refused = refused.saturating_add(1);
                 index += 1;
                 continue;
             }
@@ -8564,7 +8578,7 @@ impl Daemon {
         if let Some(err) = tool_error {
             return Err(err);
         }
-        Ok(())
+        Ok(refused)
     }
 
     /// Decide whether a call can join a concurrent segment and return the
@@ -13203,10 +13217,12 @@ async fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> bool {
     }
 }
 
-/// How many *consecutive* identical tool batches are tolerated before the model
-/// is nudged, and before the turn is stopped.
-const REPEAT_WARNING_AT: u32 = 3;
-const REPEAT_ABORT_AT: u32 = 5;
+/// How many *consecutive* identical calls or batches are tolerated before the
+/// model is told it is in a doom loop, when the last warning is issued, and
+/// when the turn is stopped.
+const DOOM_LOOP_NOTICE_AT: u32 = 3;
+const DOOM_LOOP_LAST_WARNING_AT: u32 = 4;
+const DOOM_LOOP_ABORT_AT: u32 = 5;
 
 /// Arguments in a stable form, so key order and stray whitespace do not make
 /// two identical calls look different.
@@ -13243,41 +13259,131 @@ fn tool_batch_names(calls: &[ToolCall]) -> String {
     truncate_ui(&names.join(", "), 200)
 }
 
-enum RepeatVerdict {
-    /// A different batch than the previous round, so the streak restarts.
+enum DoomLoopVerdict {
+    /// A different call or batch than the previous one, so the streak restarts.
     Fresh,
-    /// Same batch as the previous round: inject a reminder and carry on.
-    Warn { count: u32 },
+    /// OpenCode-style detection: the model is repeating itself. Prompt it to
+    /// change strategy instead of silently burning rounds.
+    Warn { count: u32, what: String },
+    /// The warning was ignored. Make the next step the last chance.
+    LastWarning { count: u32, what: String },
     /// The model is spinning. Stop instead of burning the round budget.
-    Abort { count: u32 },
+    Abort { count: u32, what: String },
 }
 
-/// Counts consecutive identical tool batches. A model that re-issues the exact
-/// same calls with nothing in between is not making progress: every round
-/// re-sends the whole prompt for a decision it already made, which costs full
-/// price and yields nothing. With no fixed round cap this is the main guard
-/// against a model that never chooses to stop.
+/// One call's stable identity: name plus canonical arguments. Call ids change
+/// every round, so they are excluded.
+#[derive(Clone, PartialEq, Eq)]
+struct CallSignature {
+    tool: String,
+    arguments: String,
+}
+
+impl CallSignature {
+    fn of(call: &ToolCall) -> Self {
+        Self {
+            tool: call.function.name.clone(),
+            arguments: canonical_arguments(&call.function.arguments),
+        }
+    }
+
+    /// One-line rendering for a notice. Arguments can hold a whole patch or
+    /// command, so cap the length.
+    fn describe(&self) -> String {
+        let arguments = self.arguments.replace('\n', " ");
+        format!(
+            "`{}` {}",
+            truncate_ui(&self.tool, 60),
+            truncate_ui(arguments.trim(), 160)
+        )
+    }
+}
+
+fn doom_loop_notice(count: u32, what: &str) -> String {
+    format!(
+        "Doom loop detected: you have repeated {what} {count} times in a row and learned \
+         nothing new. Break out before the next tool call. (1) Send a one-line visible plan \
+         for the next concrete step; for multi-step work, revise it with `update_plan`. \
+         (2) If the plan is unchanged, use a different tool or different arguments, or make \
+         the smallest edit with `apply_patch`. (3) If you cannot proceed, state the exact \
+         blocker and finish the turn. Do not repeat this call."
+    )
+}
+
+fn doom_loop_last_warning(count: u32, what: &str) -> String {
+    format!(
+        "Doom loop still active: {what} has now repeated {count} times. This is the last \
+         warning before the turn stops. Do not call it again. Reply with a one-line visible \
+         plan and a different next action, or report the exact blocker and finish."
+    )
+}
+
+/// Counts consecutive identical tool calls and batches.
+///
+/// OpenCode stops a doom loop by asking the user after three identical calls.
+/// The daemon cannot rely on a human being present, so it injects an explicit
+/// escape prompt instead: state a one-line plan, change the tool or arguments,
+/// or report the blocker. The per-call streak catches the same command repeated
+/// inside one batch; the batch streak catches a multi-call batch re-issued
+/// verbatim. Only *consecutive* repeats count, so an edit or a different read
+/// resets the streak and a legitimate long implementation is not flagged.
 #[derive(Default)]
-struct RepeatGuard {
-    last: Option<(u64, u32)>,
+struct DoomLoopGuard {
+    last_call: Option<(CallSignature, u32)>,
+    last_batch: Option<(u64, u32)>,
 }
 
-impl RepeatGuard {
-    /// Record one batch. Only *consecutive* repeats count, so an `edit` between
-    /// two identical `exec_command` batches resets the streak.
-    fn observe(&mut self, calls: &[ToolCall]) -> RepeatVerdict {
-        let signature = tool_batch_signature(calls);
-        let count = match self.last {
-            Some((last, count)) if last == signature => count.saturating_add(1),
+impl DoomLoopGuard {
+    fn observe(&mut self, calls: &[ToolCall]) -> DoomLoopVerdict {
+        if calls.is_empty() {
+            return DoomLoopVerdict::Fresh;
+        }
+
+        // Track each call in order. A batch of three identical reads is a
+        // loop even though the whole batch is seen only once.
+        let mut strongest_call: Option<(CallSignature, u32)> = None;
+        for call in calls {
+            let signature = CallSignature::of(call);
+            let count = match &self.last_call {
+                Some((last, count)) if last == &signature => count.saturating_add(1),
+                _ => 1,
+            };
+            self.last_call = Some((signature.clone(), count));
+            if strongest_call
+                .as_ref()
+                .is_none_or(|(_, strongest)| count > *strongest)
+            {
+                strongest_call = Some((signature, count));
+            }
+        }
+
+        let batch_signature = tool_batch_signature(calls);
+        let batch_count = match self.last_batch {
+            Some((last, count)) if last == batch_signature => count.saturating_add(1),
             _ => 1,
         };
-        self.last = Some((signature, count));
-        if count >= REPEAT_ABORT_AT {
-            RepeatVerdict::Abort { count }
-        } else if count >= REPEAT_WARNING_AT {
-            RepeatVerdict::Warn { count }
+        self.last_batch = Some((batch_signature, batch_count));
+
+        let (count, what) = match strongest_call {
+            Some((signature, count)) if count >= batch_count => (count, signature.describe()),
+            _ => (
+                batch_count,
+                format!(
+                    "the same {}-call batch ({})",
+                    calls.len(),
+                    tool_batch_names(calls)
+                ),
+            ),
+        };
+
+        if count >= DOOM_LOOP_ABORT_AT {
+            DoomLoopVerdict::Abort { count, what }
+        } else if count >= DOOM_LOOP_LAST_WARNING_AT {
+            DoomLoopVerdict::LastWarning { count, what }
+        } else if count >= DOOM_LOOP_NOTICE_AT {
+            DoomLoopVerdict::Warn { count, what }
         } else {
-            RepeatVerdict::Fresh
+            DoomLoopVerdict::Fresh
         }
     }
 }
@@ -13287,12 +13393,16 @@ impl RepeatGuard {
 /// a long implementation is not mistaken for a survey.
 const INSPECTION_CALL_NOTICE_AT: u32 = 10;
 const INSPECTION_ROUND_NOTICE_AT: u32 = 5;
-/// After this much read-only work without an edit the next request drops
-/// `exec_command`, so the model has to patch or report a blocker instead of
-/// surveying forever. The thresholds sit above the notice thresholds to give
-/// the model a chance to change course after the first reminder.
+/// After this much read-only work without an edit, `exec_command` calls are
+/// refused until a write, so the model has to patch or report a blocker
+/// instead of surveying forever. The thresholds sit above the notice thresholds
+/// to give the model a chance to change course after the first reminder.
 const INSPECTION_CALL_BLOCK_AT: u32 = 24;
 const INSPECTION_ROUND_BLOCK_AT: u32 = 8;
+/// A model that keeps trying different shell commands after the block never
+/// trips the identical-call detector. Cap refused attempts separately so the
+/// turn cannot loop on refusals.
+const BLOCKED_SHELL_ABORT_AT: u32 = 5;
 /// Reading the same file this many times is thrashing: another range is
 /// unlikely to change the decision, and the earlier result may have been
 /// trimmed out of a small context budget.
@@ -13300,14 +13410,14 @@ const REPEATED_READ_NOTICE_AT: u32 = 3;
 
 /// Tracks read-only work that has not produced an edit yet.
 ///
-/// [`RepeatGuard`] only catches identical batches. A model that varies its
+/// [`DoomLoopGuard`] only catches identical calls. A model that varies its
 /// arguments (`sed -n 1,40p`, then `41,80p`, then `rg`, ...) never trips it,
 /// and on a small context budget earlier results are trimmed, so it re-reads
 /// the same files forever. This guard watches the files a command reads and the
 /// total read-only volume, then injects an action reminder. Past the block
-/// threshold the turn loop removes `exec_command` from the next request; a
-/// read-only request (a question, review, or Plan turn) still ends normally
-/// because the model can answer without tools.
+/// threshold the turn loop refuses `exec_command` calls until an edit resets
+/// the guard. A read-only request (a question, review, or Plan turn) still ends
+/// normally because the model can answer without tools.
 #[derive(Default)]
 struct InspectionGuard {
     calls: u32,
@@ -13341,9 +13451,9 @@ impl InspectionGuard {
             let rounds = self.rounds;
             return Some(format!(
                 "Action check: {calls} read-only calls over {rounds} rounds since the last edit. \
-                 `exec_command` is disabled for the next request: make the smallest correct \
-                 change with `apply_patch`, or reply with the exact blocker. It returns after a \
-                 write."
+                 `exec_command` calls are blocked until you make an edit: make the smallest \
+                 correct change with `apply_patch`, or reply with the exact blocker. They return \
+                 after a write."
             ));
         }
 
@@ -14953,6 +15063,7 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's te
 
 ## How to work
 - Read what the edit needs; don't survey the repo or re-read what context shows. Inspection is not progress: after roughly 8 read-only calls without an edit, stop and patch or state the exact blocker. Be ambitious on new work, surgical in existing code; keep changes minimal and local in style, fix root causes, match comment density, and skip placeholders, license headers, and one-letter names.
+- If the same call or tool batch returns the same result twice, don't send it a third time: state a one-line visible plan, change the tool or arguments, or report the exact blocker.
 - Use `update_plan` for multi-phase or ambiguous work; skip straightforward and single-step tasks, keep one step in progress, don't repeat the plan.
 - After `apply_patch`, don't re-read, `git diff`/`git status`, or rebuild a harness; run the workspace tests once. No temp tests, scratch files/crates, `/tmp` probes, or `include!` harnesses; don't delete generated files.
 - A green test run ends the task only once your logic matches the stated contract: check the spec in that same edit, then no second run, warning-only rebuilds, `cargo clean`, `touch`-forced rebuilds, or git.
@@ -15847,42 +15958,91 @@ mod tests {
     }
 
     #[test]
-    fn repeat_guard_warns_then_aborts_on_identical_batches() {
-        let mut guard = RepeatGuard::default();
+    fn doom_loop_warns_then_aborts_on_identical_batches() {
+        let mut guard = DoomLoopGuard::default();
         let batch = vec![tool_call("exec_command", r#"{"cmd":"cargo test"}"#)];
 
-        // Fresh, fresh, warn, warn, abort.
-        assert!(matches!(guard.observe(&batch), RepeatVerdict::Fresh));
-        assert!(matches!(guard.observe(&batch), RepeatVerdict::Fresh));
+        // Fresh, fresh, warn, last warning, abort.
+        assert!(matches!(guard.observe(&batch), DoomLoopVerdict::Fresh));
+        assert!(matches!(guard.observe(&batch), DoomLoopVerdict::Fresh));
         assert!(matches!(
             guard.observe(&batch),
-            RepeatVerdict::Warn { count: 3 }
+            DoomLoopVerdict::Warn { count: 3, .. }
         ));
         assert!(matches!(
             guard.observe(&batch),
-            RepeatVerdict::Warn { count: 4 }
+            DoomLoopVerdict::LastWarning { count: 4, .. }
         ));
         assert!(matches!(
             guard.observe(&batch),
-            RepeatVerdict::Abort { count: 5 }
+            DoomLoopVerdict::Abort { count: 5, .. }
         ));
     }
 
     #[test]
-    fn repeat_guard_resets_on_a_different_batch() {
-        let mut guard = RepeatGuard::default();
+    fn doom_loop_catches_a_call_repeated_inside_one_batch() {
+        let mut guard = DoomLoopGuard::default();
+        let read = || tool_call("exec_command", r#"{"cmd":"cat a.rs"}"#);
+        let batch = vec![read(), read(), read()];
+
+        let DoomLoopVerdict::Warn { count, what } = guard.observe(&batch) else {
+            panic!("three identical calls should be a doom loop");
+        };
+        assert_eq!(count, 3);
+        assert!(what.contains("cat a.rs"), "{what}");
+        assert!(what.starts_with("`exec_command`"), "{what}");
+    }
+
+    #[test]
+    fn doom_loop_notice_tells_the_model_how_to_break_out() {
+        let notice = doom_loop_notice(3, "`exec_command` cat a.rs");
+        assert!(notice.contains("Doom loop detected"), "{notice}");
+        assert!(notice.contains("one-line visible plan"), "{notice}");
+        assert!(notice.contains("update_plan"), "{notice}");
+        assert!(notice.contains("apply_patch"), "{notice}");
+        assert!(notice.contains("blocker"), "{notice}");
+        assert!(notice.contains("Do not repeat"), "{notice}");
+
+        let last = doom_loop_last_warning(4, "`exec_command` cat a.rs");
+        assert!(last.contains("last warning"), "{last}");
+        assert!(last.contains("different next action"), "{last}");
+    }
+
+    #[test]
+    fn doom_loop_resets_on_a_different_batch() {
+        let mut guard = DoomLoopGuard::default();
         let test = vec![tool_call("exec_command", r#"{"cmd":"cargo test"}"#)];
         let edit = vec![tool_call(
             "apply_patch",
             r#"{"patchText":"*** Begin Patch\n*** End Patch\n"}"#,
         )];
 
-        assert!(matches!(guard.observe(&test), RepeatVerdict::Fresh));
-        assert!(matches!(guard.observe(&test), RepeatVerdict::Fresh));
-        assert!(matches!(guard.observe(&test), RepeatVerdict::Warn { .. }));
+        assert!(matches!(guard.observe(&test), DoomLoopVerdict::Fresh));
+        assert!(matches!(guard.observe(&test), DoomLoopVerdict::Fresh));
+        assert!(matches!(guard.observe(&test), DoomLoopVerdict::Warn { .. }));
         // An edit in between is progress, so the streak restarts.
-        assert!(matches!(guard.observe(&edit), RepeatVerdict::Fresh));
-        assert!(matches!(guard.observe(&test), RepeatVerdict::Fresh));
+        assert!(matches!(guard.observe(&edit), DoomLoopVerdict::Fresh));
+        assert!(matches!(guard.observe(&test), DoomLoopVerdict::Fresh));
+    }
+
+    #[test]
+    fn doom_loop_detects_equivalent_arguments_across_batches() {
+        let mut guard = DoomLoopGuard::default();
+        let first = vec![tool_call(
+            "exec_command",
+            r#"{"cmd":"cat a.rs","workdir":"src"}"#,
+        )];
+        let second = vec![tool_call(
+            "exec_command",
+            r#"{ "workdir": "src", "cmd": "cat a.rs" }"#,
+        )];
+
+        assert!(matches!(guard.observe(&first), DoomLoopVerdict::Fresh));
+        assert!(matches!(guard.observe(&second), DoomLoopVerdict::Fresh));
+        assert!(matches!(
+            guard.observe(&first),
+            DoomLoopVerdict::Warn { count: 3, .. }
+        ));
     }
 
     #[test]
@@ -16048,7 +16208,10 @@ mod tests {
             .expect("the call cap should produce a notice");
         assert_eq!(batch_guard.rounds, 1);
         assert!(batch_guard.blocked());
-        assert!(notice.contains("`exec_command` is disabled"), "{notice}");
+        assert!(
+            notice.contains("`exec_command` calls are blocked"),
+            "{notice}"
+        );
         assert!(notice.contains("apply_patch"), "{notice}");
 
         // The round cap blocks a model that inspects a little in every round.
@@ -16163,8 +16326,10 @@ mod tests {
         // workspace-only rule and the three lines that ask for a figure when
         // one explains a relationship better than prose are part of it.
         // The figure lines also fix the in-figure language (English unless
-        // asked otherwise), which moved the ceiling from 1100 to 1150.
-        assert!(tokens < 1150, "base system prompt is {tokens} tokens");
+        // asked otherwise), which moved the ceiling from 1100 to 1150. The
+        // doom-loop contract ("don't send the same call a third time") adds the
+        // escape prompt the runtime notice reinforces, moving it to 1200.
+        assert!(tokens < 1200, "base system prompt is {tokens} tokens");
 
         let session = Session::new("id", "eix", "/home/me/eix");
         let tools = test_tools();
@@ -16211,6 +16376,8 @@ mod tests {
             "fix root causes",
             "match comment density",
             "skip placeholders, license headers, and one-letter names",
+            "don't send it a third time",
+            "state a one-line visible plan",
             "Use `update_plan` for multi-phase or ambiguous work",
             "skip straightforward and single-step tasks",
             "keep one step in progress",
