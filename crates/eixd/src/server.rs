@@ -24,18 +24,18 @@ use eix_core::event::COMPACTION_PREFIX;
 use eix_core::{
     now_ms, payload, AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams,
     ApprovalListResult, ApprovalRequiredPayload, ApprovalRespondParams, ApprovalResult,
-    ApprovalScope, AttachParams, AttachResult, AuthParams, BtwParams, BtwResult, CancelResult,
-    ChatMessage, ClassifierAuditPayload, Config, ContextClearParams, ContextCompactParams,
-    ContextCompactResult, ContextCompactedPayload, ContextInfoParams, CreateSessionParams,
-    DoctorReport, DraftParams, DraftResult, ErrorPayload, Event, EventKind, EventsParams,
-    EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult, ImageAttachment,
-    ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams, InputResult,
-    IntegrationContinueParams, IntegrationListParams, IntegrationListResult, IntegrationState,
-    IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult, McpServerInfo,
-    ModeParams, ModelListResult, ModelRole, ModelUseParams, ModelUseResult, Notification,
-    PatchApplyParams, PatchGetParams, PatchGetResult, PatchProposedPayload, PatchRejectParams,
-    PatchResult, PatchResultPayload, PatchReviseParams, PermissionAction, PermissionRule,
-    PickerParams, PickerPreviewParams, PickerPreviewResult, PluginCommandList,
+    ApprovalScope, AskParams, AttachParams, AttachResult, AuthParams, BtwParams, BtwResult,
+    CancelResult, ChatMessage, ClassifierAuditPayload, Config, ContextClearParams,
+    ContextCompactParams, ContextCompactResult, ContextCompactedPayload, ContextInfoParams,
+    CreateSessionParams, DoctorReport, DraftParams, DraftResult, ErrorPayload, Event, EventKind,
+    EventsParams, EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult,
+    ImageAttachment, ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams,
+    InputResult, IntegrationContinueParams, IntegrationListParams, IntegrationListResult,
+    IntegrationState, IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult,
+    McpServerInfo, ModeParams, ModelListResult, ModelRole, ModelUseParams, ModelUseResult,
+    Notification, PatchApplyParams, PatchGetParams, PatchGetResult, PatchProposedPayload,
+    PatchRejectParams, PatchResult, PatchResultPayload, PatchReviseParams, PermissionAction,
+    PermissionRule, PickerParams, PickerPreviewParams, PickerPreviewResult, PluginCommandList,
     PluginCommandRunParams, PluginListResult, PluginLogsParams, PluginSettingsResult,
     PluginUiActionParams, PluginUiPickParams, PluginUiRenderParams, ProcessKillParams,
     ProcessKillResult, ProcessList, ProcessListParams, ProcessOutputParams, ProviderAuthInfo,
@@ -5129,6 +5129,11 @@ impl Daemon {
                 let session = self.set_interrupt(params)?;
                 Ok(serde_json::to_value(SessionResult { session })?)
             }
+            "session.ask" => {
+                let params: AskParams = parse_params(request.params.clone())?;
+                let session = self.set_ask(params)?;
+                Ok(serde_json::to_value(SessionResult { session })?)
+            }
             "session.cd" => {
                 let params: SessionCdParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
@@ -5758,12 +5763,25 @@ impl Daemon {
     }
 
     /// Apply `session.interrupt`. The policy lives on the session so every
-    /// client reads the same answer to "may a card pull me away".
+    /// client reads the same answer to "may a card pull me away" and the turn
+    /// loop reads the same answer to "may this agent ask at all".
     fn set_interrupt(&self, params: InterruptParams) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
         let updated = self
             .store
             .set_session_interrupt(&session.id, params.policy)?
+            .ok_or_else(|| rpc("not_found", "no such session"))?;
+        self.emit_session(&updated);
+        Ok(updated)
+    }
+
+    /// Apply `session.ask`. This decides whether a card is raised at all;
+    /// `interrupt` only decides whether an existing card may pull focus.
+    fn set_ask(&self, params: AskParams) -> Result<Session> {
+        let session = self.require_session(&params.session_id)?;
+        let updated = self
+            .store
+            .set_session_ask(&session.id, params.policy)?
             .ok_or_else(|| rpc("not_found", "no such session"))?;
         self.emit_session(&updated);
         Ok(updated)
@@ -7562,17 +7580,21 @@ impl Daemon {
             .map(|session| session.origin == SessionOrigin::Agent)
             .unwrap_or(true);
         let approvals = mode != SessionMode::Full;
+        let asks = self
+            .require_session(&session_id)
+            .map(|session| session.ask.allows_questions())
+            .unwrap_or(true);
         let mut definitions = if mode.is_chat() {
-            tools::chat_definitions()
+            tools::chat_definitions_for(asks)
         } else if sub_agent {
-            tools::subagent_definitions(approvals)
+            tools::subagent_definitions_for(approvals, asks)
         } else {
             // Full mode never prompts, so the approval fields and
             // `request_user_input` are not advertised there. Optional
             // capabilities (web, images, LSP) wait for `tool_search` instead of
             // costing tokens on every request. Both depend only on the session,
             // not on the turn, so the prefix stays stable while work continues.
-            tools::turn_definitions(approvals)
+            tools::turn_definitions_for(approvals, asks)
         };
         // MCP tools always need approval. Starting the servers lazily keeps
         // startup cheap. Resource and prompt helpers remain visible when
@@ -7699,6 +7721,13 @@ impl Daemon {
         // Notices for the next request. Each is pushed once for the condition
         // it reports and drained before that request, so they do not pile up.
         let mut notices: Vec<String> = Vec::new();
+        // A session that never asks has to be told so in words as well as in
+        // the tool list: the model may remember the schema from an earlier
+        // session, and it needs the fallback policy (pick, state, verify).
+        // Pushed once here, drained before the first request.
+        if let Some(notice) = session.ask.self_directed_notice() {
+            notices.push(notice.to_string());
+        }
         // Cumulative provider tokens for this turn, used in failure
         // diagnostics.
         let mut turn_tokens = 0u64;
@@ -7794,8 +7823,10 @@ impl Daemon {
                 messages.push(ChatMessage::system(notice));
             }
             if session.origin == SessionOrigin::Agent {
-                let schemas =
-                    tools::turn_definitions(self.session_mode(&session) != SessionMode::Full);
+                let schemas = tools::turn_definitions_for(
+                    self.session_mode(&session) != SessionMode::Full,
+                    session.ask.allows_questions(),
+                );
                 for tool in &mut tools {
                     if let Some(schema) = schemas
                         .iter()
@@ -9021,8 +9052,10 @@ impl Daemon {
         self.transition(&child.id, SessionStatus::Running)?;
 
         let turn_id = Uuid::new_v4().to_string();
-        let child_tools =
-            tools::subagent_definitions(self.session_mode(child) != SessionMode::Full);
+        let child_tools = tools::subagent_definitions_for(
+            self.session_mode(child) != SessionMode::Full,
+            child.ask.allows_questions(),
+        );
         self.emit_value(
             "turn.started",
             json!({
@@ -9168,6 +9201,20 @@ impl Daemon {
         let classifier_audit = self
             .classify_auto(&session, messages, tool, &args, &mut decision, cancel)
             .await;
+        // The session's ask policy decides whether the remaining card is
+        // raised at all. It runs after classification so an `auto` allow is
+        // not downgraded, and after the deny check above, so explicit denies
+        // and hard denies are never softened. Escalation requests (running
+        // unsandboxed on the model's word) stay cards: auto-approving them
+        // would silently widen the sandbox without a human.
+        if decision.action == PermissionAction::Ask
+            && !decision.force_ask
+            && !session
+                .ask
+                .needs_approval(decision.risk.level >= eix_core::RiskLevel::High)
+        {
+            decision.action = PermissionAction::Allow;
+        }
         self.record_permission(
             session_id,
             &call.id,
@@ -9420,6 +9467,21 @@ impl Daemon {
         // `request_user_input` is interactive rather than mutating: it blocks
         // the turn until the user answers (or the turn is cancelled).
         if tool == "request_user_input" {
+            // The tool list already hides this tool when questions are off,
+            // but a model can still call it from an older prompt or from
+            // memory. Reject it here so `never` cannot strand the turn on a
+            // card nobody will answer.
+            if !session.ask.allows_questions() {
+                let output = format!(
+                    "error: questions are disabled for this session ({}); no user is \
+                     available to answer. Pick the most defensible option, state the \
+                     assumption, verify the result yourself, and continue.",
+                    session.ask.as_str()
+                );
+                self.record_tool_result(session_id, call, false, false, &output, 0)?;
+                messages.push(ChatMessage::tool(call.id.clone(), output));
+                return Ok(());
+            }
             return self
                 .request_user_input(session_id, turn_id, call, &args, messages, cancel)
                 .await;
@@ -10039,18 +10101,19 @@ impl Daemon {
     /// tools are already initialized, so they can be included exactly.
     async fn standard_tool_definitions(&self, session: &Session) -> Vec<ToolDefinition> {
         let mode = self.session_mode(session);
+        let asks = session.ask.allows_questions();
         if mode.is_chat() {
-            return tools::chat_definitions();
+            return tools::chat_definitions_for(asks);
         }
         let sub_agent = session.origin == SessionOrigin::Agent;
         let mut definitions = if sub_agent {
-            tools::subagent_definitions(mode != SessionMode::Full)
+            tools::subagent_definitions_for(mode != SessionMode::Full, asks)
         } else {
             // Mirrors the turn's own list: Full mode drops the approval-only
             // schemas, and optional capabilities are only reachable through
             // `tool_search`. Keeping both in sync matters because this list is
             // what the context ledger charges the request for.
-            tools::turn_definitions(mode != SessionMode::Full)
+            tools::turn_definitions_for(mode != SessionMode::Full, asks)
         };
         let mcp_configured = self
             .config

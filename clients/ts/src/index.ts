@@ -19,6 +19,8 @@ export type SessionId = string;
 export type SessionMode = "chat" | "plan" | "build" | "auto" | "full";
 /** When approval and question cards may pull the user away from their work. */
 export type InterruptPolicy = "always" | "focused" | "never";
+/** Whether the agent may stop and ask the user at all. */
+export type AskPolicy = "always" | "risky" | "never";
 export type SessionOrigin = "user" | "fork" | "agent";
 export type SessionStatus =
   | "idle"
@@ -70,6 +72,7 @@ export interface Session {
   origin: SessionOrigin;
   mode: SessionMode;
   interrupt: InterruptPolicy;
+  ask: AskPolicy;
   agent: string | null;
   archived: boolean;
   created_at: number;
@@ -501,6 +504,19 @@ export class EixClient {
    */
   async setInterrupt(sessionId: SessionId, policy: InterruptPolicy): Promise<Session> {
     const result = await this.rpc<SessionResult>("session.interrupt", {
+      session_id: sessionId,
+      policy,
+    });
+    return result.session;
+  }
+
+  /**
+   * Choose whether the agent may stop and ask the user at all. `never` raises
+   * no approval cards and hides `request_user_input`, so the agent decides and
+   * verifies on its own. This is stored on the session.
+   */
+  async setAsk(sessionId: SessionId, policy: AskPolicy): Promise<Session> {
+    const result = await this.rpc<SessionResult>("session.ask", {
       session_id: sessionId,
       policy,
     });

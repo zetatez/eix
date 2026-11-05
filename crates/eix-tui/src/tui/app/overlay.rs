@@ -564,6 +564,23 @@ impl App {
         };
     }
 
+    /// Apply an `/ask` choice. This decides whether the agent may stop and ask
+    /// at all: `never` drops the question tool, auto-approves cards the rules
+    /// would have raised, and tells the agent to decide and verify on its own.
+    pub(super) fn set_ask(&mut self, policy: eix_core::AskPolicy, tx: &UnboundedSender<Command>) {
+        let Some(session_id) = self.focused_session_id() else {
+            self.status = "ask: no session".into();
+            return;
+        };
+        // Update locally first so a second `/ask` keeps moving before the
+        // round-trip lands; the session event reconciles the final state.
+        if let Some(view) = self.focused_view_mut() {
+            view.session.ask = policy;
+        }
+        let _ = tx.send(Command::SetAsk { session_id, policy });
+        self.status = format!("ask: {} ({})", policy.as_str(), policy.hint());
+    }
+
     /// Rows for the open picker: session indices or item indices. The result is
     /// cached until the query or the source rows change, because both the draw
     /// path and key handling ask for it more than once per keystroke.
@@ -930,6 +947,14 @@ impl App {
                     }
                 }
             }
+            PickerKind::Ask => {
+                if let Some(value) = value {
+                    self.picker = None;
+                    if let Some(policy) = AskPolicy::parse(&value) {
+                        self.set_ask(policy, tx);
+                    }
+                }
+            }
             PickerKind::Agents => {
                 if let Some(value) = value {
                     self.picker = None;
@@ -1226,6 +1251,18 @@ impl App {
                 .position(|item| item.value == current.as_str())
                 .unwrap_or(0);
             self.status = format!("interrupt: {}", current.as_str());
+        } else if kind == PickerKind::Ask {
+            let current = self
+                .focused_view()
+                .map(|view| view.session.ask)
+                .unwrap_or_default();
+            picker.set_items(ask_picker_items(current));
+            picker.selected = picker
+                .items
+                .iter()
+                .position(|item| item.value == current.as_str())
+                .unwrap_or(0);
+            self.status = format!("ask: {}", current.as_str());
         } else if kind == PickerKind::Timeline {
             let Some(view) = self.focused_view() else {
                 self.status = "attach a session first".into();

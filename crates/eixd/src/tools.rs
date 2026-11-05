@@ -283,6 +283,18 @@ pub fn chat_definitions() -> Vec<ToolDefinition> {
     .clone()
 }
 
+/// [`chat_definitions`] with the session's ask policy applied.
+///
+/// Must agree with the daemon's refusal in the turn loop: a schema that is
+/// advertised but always rejected only burns a round.
+pub fn chat_definitions_for(asks: bool) -> Vec<ToolDefinition> {
+    let mut tools = chat_definitions();
+    if !asks {
+        tools.retain(|tool| tool.function.name != "request_user_input");
+    }
+    tools
+}
+
 /// Optional built-in schemas, for the deferred catalog.
 pub fn optional_definitions() -> Vec<ToolDefinition> {
     definitions()
@@ -320,6 +332,19 @@ pub fn turn_definitions(approvals: bool) -> Vec<ToolDefinition> {
             tools
         })
         .clone()
+}
+
+/// [`turn_definitions`] with the session's ask policy applied.
+///
+/// `asks == false` (the `never` ask policy) drops `request_user_input`,
+/// so the model never spends a round on a question the session would reject
+/// anyway; it has to pick the best feasible approach and verify it itself.
+pub fn turn_definitions_for(approvals: bool, asks: bool) -> Vec<ToolDefinition> {
+    let mut tools = turn_definitions(approvals);
+    if !asks {
+        tools.retain(|tool| tool.function.name != "request_user_input");
+    }
+    tools
 }
 
 /// Drop the fields that only matter when a call may be shown to the user.
@@ -628,6 +653,14 @@ fn build_definitions() -> Vec<ToolDefinition> {
 /// spawn nested agents, ask the user questions, or mark a worktree ready.
 pub fn subagent_definitions(approvals: bool) -> Vec<ToolDefinition> {
     turn_definitions(approvals)
+        .into_iter()
+        .filter(|tool| subagent_allowed(&tool.function.name))
+        .collect()
+}
+
+/// [`subagent_definitions`] with the session's ask policy applied.
+pub fn subagent_definitions_for(approvals: bool, asks: bool) -> Vec<ToolDefinition> {
+    turn_definitions_for(approvals, asks)
         .into_iter()
         .filter(|tool| subagent_allowed(&tool.function.name))
         .collect()

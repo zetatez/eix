@@ -95,9 +95,9 @@ questions, but **hard denials and explicit rules still apply**. Switch with `Tab
 the TUI, or `eix mode build`.
 
 **Context**: `AGENTS.md`, the workspace summary, the per-sector token budget, automatic compaction, and
-cross-session memory are all assembled daemon-side. `/context` shows usage, `/stats` toggles a sidebar on the
-right fifth of the screen that plots pressure, cache reuse, tool latency and patch size, and `/effort` changes
-the reasoning level.
+cross-session memory are all assembled daemon-side. `/context` shows usage, `/stats` (or `/status`, and
+`Space s` from normal mode) toggles a sidebar on the right fifth of the screen that plots pressure, cache
+reuse, tool latency and patch size, and `/effort` changes the reasoning level.
 
 The `/stats` sidebar never takes the keyboard: panes keep focus, the prompt keeps typing, and running `/stats`
 again hides it. It follows the focused pane, so switching sessions shows that session's numbers, and it
@@ -118,6 +118,7 @@ eix [--session ID]
 | `Space m` (hold) | Hold to talk; release to stop and transcribe |
 | `Ctrl-p` | Command palette |
 | `Ctrl-t` | Cycle reasoning level |
+| `Ctrl-e` | Cycle interrupt policy (`focused` → `never` → `always`) |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
 | `Space o` / `Space h` | Session picker / input timeline |
 | `Space f` / `Space e` / `Space s` | File picker / content search / stats sidebar |
@@ -144,21 +145,22 @@ references one still resolves.
 
 ### Slash commands
 
-| Command | Action |
-| --- | --- |
-| `/help`  `/abort`  `/exit`  `/q` | Help / abort the turn / quit (`/quit` still works) |
-| `/new`  `/log` | New session / reprint the transcript |
-| `/model`  `/model-plan` | Pin this session's execution / planning model |
-| `/rewind`  `/undo`  `/redo` | Checkpoint rollback for files and conversation |
-| `/context`  `/stats`  `/effort` | Context usage / toggle the charts sidebar / reasoning level |
-| `/interrupt` | When approval and question cards may interrupt you |
-| `/branch`  `/diff`  `/goal`  `/loop`  `/schedule` | Branch, show the diff, long-running goals, loops, schedules |
-| `/ready`  `/integrate` | Queue for integration / show integration status |
-| `/new-worktree` | Move the current session into a new worktree |
-| `/doctor`  `/voice` | Self-check / voice input |
-| `/config` | Edit the config in `$EDITOR`, in a window of the terminal eix runs in |
-| `/share`  `/share stop` | Create a password-protected web link for this session / revoke it |
-| `/code-review`  `/security-review`  `/simplify`  `/verify` | Built-in prompt templates |
+| Command                                                    | Action                                                                |
+| ---                                                        | ---                                                                   |
+| `/help`  `/abort`  `/exit`  `/q`                           | Help / abort the turn / quit (`/quit` still works)                    |
+| `/new`  `/log`                                             | New session / reprint the transcript                                  |
+| `/model`  `/model-plan`                                    | Pin this session's execution / planning model                         |
+| `/rewind`  `/undo`  `/redo`                                | Checkpoint rollback for files and conversation                        |
+| `/context`  `/stats`  `/effort`                            | Context usage / toggle the charts sidebar / reasoning level           |
+| `/interrupt`                                               | When approval and question cards may interrupt you                    |
+| `/ask`                                                     | Whether the agent may stop and ask you at all                         |
+| `/branch`  `/diff`  `/goal`  `/loop`  `/schedule`          | Branch, show the diff, long-running goals, loops, schedules           |
+| `/ready`  `/integrate`                                     | Queue for integration / show integration status                       |
+| `/new-worktree`                                            | Move the current session into a new worktree                          |
+| `/doctor`  `/voice`                                        | Self-check / voice input                                              |
+| `/config`                                                  | Edit the config in `$EDITOR`, in a window of the terminal eix runs in |
+| `/share`  `/share stop`                                    | Create a password-protected web link for this session / revoke it     |
+| `/code-review`  `/security-review`  `/simplify`  `/verify` | Built-in prompt templates                                             |
 
 `/share` needs `[server] http` and prints a URL plus a generated password. Guests see user and
 assistant messages and attached images, and can send prompts; tool calls, reasoning and system
@@ -174,17 +176,36 @@ opens the cross-session approval inbox. Without the TUI, use the CLI:
 
 `/interrupt` decides how eagerly a card waiting on you may pull you away. The policy is stored on
 the session (`session.interrupt` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP), so every
-client attached to it agrees. It never changes whether the daemon asks, because a blocked turn
-still waits for an answer either way.
+client attached to it agrees. It never changes whether the daemon asks.
 
 | Value | Behavior |
 | --- | --- |
-| `always` | A card from any pane takes the keyboard and scrolls its pane to itself (the default). |
-| `focused` | Only the pane you are reading interrupts; a background pane's card waits silently. |
+| `always` | A card from any pane takes the keyboard and scrolls its pane to itself. |
+| `focused` | Only the pane you are reading interrupts; a background pane's card waits silently (the default). |
 | `never` | Nothing moves. Cards queue in their panes, `⚠n` in the status bar counts them, and `/approvals` answers them without visiting each pane. |
 
-Run `/interrupt` with no argument for a picker, or pass the value directly (`/interrupt never`).
-The same choice is available outside the TUI:
+`/ask` is the separate, stronger control: it decides whether the agent may stop and ask at all.
+It is stored on the session (`session.ask` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP).
+
+| Value | Behavior |
+| --- | --- |
+| `always` | Every card the permission rules ask for is raised, and the agent may ask clarifying questions (the default). |
+| `risky` | Low and medium risk calls run without a card; high and critical risk calls still ask, and clarifying questions stay available. |
+| `never` | No approval cards and no `request_user_input`. The agent picks the best feasible option, states the assumption, verifies the result itself and fixes it if verification fails. |
+
+`never` is for unattended runs: the turn keeps going instead of blocking on a card nobody will
+answer. Explicit deny rules, secret paths and catastrophic commands still stop the turn, and
+auto-approved calls are recorded as permission events, so the decision stays auditable.
+
+Run either command with no argument for a picker, or pass the value directly (`/ask never`).
+`Ctrl-e` cycles the focused session through the three `/interrupt` values from normal mode.
+The same choices are available outside the TUI:
+
+```sh
+curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
+  -H "X-Eix-Token: $EIX_TOKEN" -H 'content-type: application/json' \
+  -d '{"ask":"never"}'
+```
 
 ```sh
 curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \

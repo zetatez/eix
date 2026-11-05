@@ -52,6 +52,8 @@ pub enum KeyAction {
     CycleMode,
     CycleModeBack,
     CycleReasoning,
+    /// Advance the focused session through the `/interrupt` policies.
+    CycleInterrupt,
     /// Hold to dictate: the press opens the microphone, the release closes the
     /// utterance.
     Voice,
@@ -111,6 +113,7 @@ impl KeyAction {
             "cycle_mode" | "toggle_mode" => Self::CycleMode,
             "cycle_mode_back" => Self::CycleModeBack,
             "cycle_reasoning" | "reasoning" => Self::CycleReasoning,
+            "cycle_interrupt" | "interrupt" => Self::CycleInterrupt,
             "voice" | "dictate" => Self::Voice,
             "voice_toggle" | "dictate_toggle" => Self::VoiceToggle,
             _ => return None,
@@ -443,6 +446,14 @@ fn default_bindings() -> Vec<Binding> {
         }
     }
 
+    // `Ctrl-e` cycles how eagerly cards may interrupt. It stays out of insert
+    // mode, where the editor uses it for end-of-line.
+    push_direct(
+        &mut bindings,
+        KeyAction::CycleInterrupt,
+        "C-e",
+        KeyScope::Normal,
+    );
     push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "PageUp", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-b", KeyScope::Normal);
@@ -748,6 +759,16 @@ mod tests {
         assert_eq!(
             binds.normal_action(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
             Some(KeyAction::Palette)
+        );
+        // `Ctrl-e` cycles the interrupt policy outside insert mode; inside the
+        // prompt it must stay available to the editor for end-of-line.
+        assert_eq!(
+            binds.normal_action(key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            Some(KeyAction::CycleInterrupt)
+        );
+        assert_eq!(
+            binds.global_action(key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            None
         );
         assert_eq!(
             binds.normal_action(key(KeyCode::Char('q'), KeyModifiers::NONE)),

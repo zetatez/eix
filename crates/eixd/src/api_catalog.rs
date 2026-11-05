@@ -293,6 +293,23 @@ pub fn specs() -> Vec<MethodSpec> {
         )
         .rest("PATCH", "/api/v1/sessions/{session_id}", 200),
         d(
+            "session.ask",
+            "Choose whether the agent may stop and ask the user at all.",
+            obj(
+                &["session_id", "policy"],
+                json!({
+                    "session_id": { "type": "string" },
+                    "policy": {
+                        "type": "string",
+                        "description": "always, risky or never"
+                    }
+                }),
+            ),
+            session_result(),
+            P,
+        )
+        .rest("PATCH", "/api/v1/sessions/{session_id}", 200),
+        d(
             "session.model",
             "Pin the model for normal turns; omit to fall back to config.",
             obj(
@@ -1977,7 +1994,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 102, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 103, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

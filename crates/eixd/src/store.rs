@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use eix_core::{
-    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy, Schedule,
-    Session, SessionMode, SessionStatus,
+    now_ms, AskPolicy, Event, EventKind, Goal, IntegrationState, IntegrationStatus,
+    InterruptPolicy, Schedule, Session, SessionMode, SessionStatus,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
@@ -340,8 +340,9 @@ impl Store {
             &conn,
             "sessions",
             "interrupt",
-            "TEXT NOT NULL DEFAULT 'always'",
+            "TEXT NOT NULL DEFAULT 'focused'",
         )?;
+        add_column(&conn, "sessions", "ask", "TEXT NOT NULL DEFAULT 'always'")?;
         add_column(
             &conn,
             "sessions",
@@ -377,8 +378,8 @@ impl Store {
         conn.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, interrupt, archived, created_at, updated_at, last_access_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 session.id,
                 session.name,
@@ -393,6 +394,7 @@ impl Store {
                 session.mode.as_str(),
                 session.agent,
                 session.interrupt.as_str(),
+                session.ask.as_str(),
                 session.archived as i64,
                 session.created_at,
                 session.updated_at,
@@ -413,11 +415,11 @@ impl Store {
         let conn = self.read_conn();
         let sql = if include_archived {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
              FROM sessions ORDER BY updated_at DESC, created_at DESC"
         } else {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
              FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -434,7 +436,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -460,7 +462,31 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
+                        interrupt, ask
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// Change how much the agent may stop and ask. Returns the updated row, or
+    /// `None` when the session does not exist.
+    pub fn set_session_ask(&self, id: &str, policy: AskPolicy) -> Result<Option<Session>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET ask = ?1, updated_at = ?2 WHERE id = ?3",
+            params![policy.as_str(), now_ms(), id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT id, name, cwd, status, model, created_at, updated_at,
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
+                        interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -482,7 +508,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -504,7 +530,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -526,7 +552,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -547,7 +573,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -568,7 +594,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -634,7 +660,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
              FROM sessions
              WHERE last_access_at > 0 AND last_access_at < ?1 AND status <> 'running'
              ORDER BY last_access_at",
@@ -1244,10 +1270,11 @@ impl Store {
             mode: String,
             agent: Option<String>,
             interrupt: Option<String>,
+            ask: Option<String>,
         }
         let source: Option<ForkSource> = tx
             .query_row(
-                "SELECT cwd, model, plan_model, mode, agent, interrupt FROM sessions WHERE id = ?1",
+                "SELECT cwd, model, plan_model, mode, agent, interrupt, ask FROM sessions WHERE id = ?1",
                 params![source_id],
                 |row| {
                     Ok(ForkSource {
@@ -1257,6 +1284,7 @@ impl Store {
                         mode: row.get(3)?,
                         agent: row.get(4)?,
                         interrupt: row.get(5)?,
+                        ask: row.get(6)?,
                     })
                 },
             )
@@ -1268,6 +1296,7 @@ impl Store {
             mode,
             agent,
             interrupt,
+            ask,
         }) = source
         else {
             return Ok(None);
@@ -1303,11 +1332,12 @@ impl Store {
         session.interrupt = interrupt
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
+        session.ask = ask.and_then(|value| value.parse().ok()).unwrap_or_default();
         tx.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, interrupt, archived, created_at, updated_at, last_access_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 session.id,
                 session.name,
@@ -1322,6 +1352,7 @@ impl Store {
                 session.mode.as_str(),
                 session.agent,
                 session.interrupt.as_str(),
+                session.ask.as_str(),
                 session.archived as i64,
                 session.created_at,
                 session.updated_at,
@@ -1762,7 +1793,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
              FROM sessions WHERE status IN ('running', 'awaiting_approval', 'awaiting_input')",
         )?;
         let rows = stmt.query_map([], row_to_session)?;
@@ -2397,6 +2428,10 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
         plan_model: row.get(14)?,
         interrupt: row
             .get::<_, Option<String>>(15)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default(),
+        ask: row
+            .get::<_, Option<String>>(16)?
             .and_then(|value| value.parse().ok())
             .unwrap_or_default(),
     })

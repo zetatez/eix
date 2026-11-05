@@ -12,7 +12,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use eix_core::{
-    ApprovalDecision, ApprovalRequiredPayload, AssistantMessagePayload, AttachResult,
+    ApprovalDecision, ApprovalRequiredPayload, AskPolicy, AssistantMessagePayload, AttachResult,
     ContextCompactedPayload, Event as SessionEvent, EventKind, GitChangesPosition, HelloResult,
     HunkInfo, InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState,
     IntegrationStatus, InterruptPolicy, ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo,
@@ -187,6 +187,7 @@ const COMMAND_ALIASES: &[(&str, &str)] = &[
     ("branches", "git"),
     ("undo", "rewind"),
     ("files", "fzf"),
+    ("status", "stats"),
 ];
 
 fn command_alias(name: &str) -> Option<&'static str> {
@@ -1520,6 +1521,8 @@ enum PickerKind {
     Effort,
     /// Choose how eagerly a pending card may interrupt the user.
     Interrupt,
+    /// Choose how much the agent may stop and ask at all.
+    Ask,
     /// Browse the workspace diff, one row per changed file.
     Diff,
 }
@@ -1571,6 +1574,7 @@ impl PickerKind {
             | Self::MessageActions
             | Self::Effort
             | Self::Interrupt
+            | Self::Ask
             | Self::Diff => None,
         }
     }
@@ -1618,6 +1622,7 @@ impl PickerKind {
             Self::MessageActions => "message — fork, revert or rewind here",
             Self::Effort => "effort — reasoning level",
             Self::Interrupt => "interrupt — when cards may pull you away",
+            Self::Ask => "ask — when the agent may stop and ask",
             Self::Diff => "diff — changed files",
         }
     }
@@ -1656,6 +1661,7 @@ impl PickerKind {
             Self::MessageActions => "Enter run · ↑/↓ choose an action · Esc close",
             Self::Effort => "Enter apply · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Interrupt => "Enter apply · ↑/↓ select · Esc close",
+            Self::Ask => "Enter apply · ↑/↓ select · Esc close",
             Self::Diff => "type to search · Enter open · preview on the right · Esc close",
         }
     }
@@ -2794,6 +2800,47 @@ fn mode_picker_items(current: SessionMode) -> Vec<PickerItem> {
         PickerItem::new(mode.as_str())
             .with_label(label)
             .with_detail(detail)
+    })
+    .collect()
+}
+
+/// Rows for `/ask`: how much the agent may stop and ask the user, from
+/// "ask whenever the rules say so" down to "decide alone and verify".
+fn ask_picker_items(current: eix_core::AskPolicy) -> Vec<PickerItem> {
+    [
+        (
+            eix_core::AskPolicy::Always,
+            "ask whenever the rules call for it",
+            "Approval cards and clarifying questions are raised exactly as the \
+             permission rules decide. This is the historical behaviour.",
+        ),
+        (
+            eix_core::AskPolicy::Risky,
+            "decide low and medium risk alone",
+            "Low and medium risk calls run without a card; the agent may still \
+             stop for a clarifying question. High and critical risk calls still \
+             ask before they run.",
+        ),
+        (
+            eix_core::AskPolicy::Never,
+            "never ask; decide and verify on its own",
+            "No approval cards and no question tool. The agent picks the best \
+             feasible option, states the assumption it made, verifies the result \
+             itself and fixes it if verification fails. Explicit deny rules, \
+             secret paths and catastrophic commands still stop the turn.",
+        ),
+    ]
+    .into_iter()
+    .map(|(policy, detail, preview)| {
+        let label = if policy == current {
+            format!("{}  (current)", policy.label())
+        } else {
+            policy.label().to_string()
+        };
+        PickerItem::new(policy.as_str())
+            .with_label(label)
+            .with_detail(detail)
+            .with_preview(format!("{}\n\n{preview}", policy.label()))
     })
     .collect()
 }
@@ -4116,6 +4163,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "Ctrl-T",
                 description: "cycle reasoning (default medium): low / medium / high",
+            },
+            HelpEntry {
+                key: "Ctrl-E",
+                description: "cycle interrupt policy (default focused): focused / never / always",
             },
             HelpEntry {
                 key: "Ctrl-/",

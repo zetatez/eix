@@ -644,6 +644,46 @@ curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
   -d '{"policy":"string"}'
 ```
 
+### `session.ask`
+
+Choose whether the agent may stop and ask the user at all. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"session.ask","params":{"policy":"string","session_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `policy` | string | yes | always, risky or never |
+| `session_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "session": {
+    "cwd": "string",
+    "id": "string",
+    "name": "string",
+    "status": "string"
+  }
+}
+```
+
+**REST**: `PATCH /api/v1/sessions/{session_id}` → `200`
+
+```bash
+curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"policy":"string"}'
+```
+
 ### `session.model`
 
 Pin the model for normal turns; omit to fall back to config. Scope: `submit`. Mutating.

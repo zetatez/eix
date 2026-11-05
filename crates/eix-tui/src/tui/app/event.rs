@@ -2313,6 +2313,7 @@ impl App {
             KeyAction::CycleMode => self.toggle_mode(tx),
             KeyAction::CycleModeBack => self.cycle_mode(-1, tx),
             KeyAction::CycleReasoning => self.cycle_reasoning(tx),
+            KeyAction::CycleInterrupt => self.cycle_interrupt(tx),
             // Press opens the microphone, the release (handled in
             // `handle_key`) closes the utterance.
             KeyAction::Voice => {

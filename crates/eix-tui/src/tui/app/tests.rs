@@ -12825,6 +12825,22 @@ fn stats_sidebar_intercepts_no_keys() {
 }
 
 #[test]
+fn status_is_an_alias_for_stats() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+
+    // `leader s` and `/stats` are the same toggle; `/status` stays accepted so
+    // the sidebar can be reached by either spelling. The menu only lists the
+    // canonical name, so the alias never widens the picker.
+    assert_eq!(command_alias("status"), Some("stats"));
+    assert!(app.handle_command_text("/status", &tx, true));
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(app.stats_sidebar_open(), "/status opens the sidebar");
+    assert!(app.handle_command_text("/status", &tx, true));
+    assert!(!app.stats_sidebar_open(), "the second /status closes it");
+}
+
+#[test]
 fn stats_sidebar_follows_the_focused_pane() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
@@ -12978,7 +12994,7 @@ fn interrupt_policy_names_round_trip_and_ignore_unknown_values() {
         );
     }
     assert_eq!(InterruptPolicy::parse("sometimes"), None);
-    assert_eq!(InterruptPolicy::default(), InterruptPolicy::Always);
+    assert_eq!(InterruptPolicy::default(), InterruptPolicy::Focused);
 }
 
 #[test]
@@ -12997,7 +13013,7 @@ fn interrupt_opens_a_picker_with_the_current_choice_selected() {
             .collect::<Vec<_>>(),
         vec!["always", "focused", "never"]
     );
-    assert_eq!(picker.selected, 0, "always is the default");
+    assert_eq!(picker.selected, 1, "focused is the default");
 
     app.picker.as_mut().unwrap().selected = 2;
     app.picker_enter(PickerKind::Interrupt, &tx);
@@ -13024,6 +13040,34 @@ fn interrupt_opens_a_picker_with_the_current_choice_selected() {
         InterruptPolicy::Focused,
         "unchanged"
     );
+}
+
+#[test]
+fn ctrl_e_cycles_the_interrupt_policy_from_normal_mode() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    app.focus = Focus::Transcript;
+    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Focused);
+
+    for expected in [
+        InterruptPolicy::Never,
+        InterruptPolicy::Always,
+        InterruptPolicy::Focused,
+    ] {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert_eq!(app.views[0].session.interrupt, expected);
+        assert!(
+            drain_commands(&mut rx).iter().any(|command| matches!(
+                command,
+                Command::SetInterrupt { session_id, policy }
+                    if session_id == "s1" && *policy == expected
+            )),
+            "each step is sent to the daemon, not only kept locally"
+        );
+    }
 }
 
 fn approval_notification(session_id: &str, approval_id: &str) -> Event {
