@@ -1,10 +1,38 @@
 # eix — AI Agent 交互设计
 
-> 状态：v0.3（2026-10-27）
+> 状态：v0.4（2026-11-06）
 > 定位：面向 vim / dwm / Arch 工作流的 coding agent；本文件是交互与技术契约，随实现修订。
 > 名字：`eix`，取自欧拉公式 `e^{ix} = cos x + i·sin x`；加泰罗尼亚语中意为「轴」。
 > v0.2 变更：命名统一为 `eix`（`g:eix_prompt` / `:Eix` / `eix pick`）；补充实测的 redraw/linegrid 契约；修正 `<leader>ac` 键位冲突；加入实现状态快照。
 > v0.3 变更：README 收敛为项目级介绍；TUI 完整键位、工具/沙箱参考、扩展系统、HTTP/远程 attach 与实现清单合并为 §19–§20。
+> v0.4 变更：键位、键位文案与配置模板统一到 §7 / §19.1 的单一来源；§16 的四个实现快照压缩为阶段结论表加设计转向；
+> §20 只保留结论并链到细节章节。
+
+## 目录
+
+1. [目标与非目标](#1-目标与非目标)
+2. [核心决策](#2-核心决策)
+3. [架构](#3-架构)
+4. [Session 模型](#4-session-模型)
+5. [输入层：自研 Vim 风格编辑器](#5-输入层自研-vim-风格编辑器)
+6. [布局与焦点](#6-布局与焦点)
+7. [键位总表](#7-键位总表)
+8. [Picker 规格](#8-picker-规格)
+9. [审批与工作区](#9-审批与工作区)
+10. [自动上下文管理](#10-自动上下文管理)
+11. [事件与协议](#11-事件与协议草案)
+12. [持久化](#12-持久化)
+13. [通知](#13-通知)
+14. [安全](#14-安全)
+15. [风险](#15-风险)
+16. [Roadmap 与演进史](#16-roadmap-与演进史)
+17. [待定](#17-待定)
+18. [命名](#18-命名)
+19. [实现参考](#19-实现参考)
+20. [实现状态](#20-实现状态)
+
+> 阅读顺序：§1–§15 是设计与约束，§16 是里程碑与设计转向记录，§19 是操作 / 配置参考，
+> §20 是当前实现清单与已知限制。三者冲突时以代码和 `crates/eix-core/src/protocol.rs` 为准。
 
 ## 1. 目标与非目标
 
@@ -23,7 +51,7 @@
 ## 2. 核心决策
 
 | 决策 | 选择 | 理由 | 代价 |
-|---|---|---|---|
+| --- | --- | --- | --- |
 | 形态 | daemon + TUI/CLI 主前端，编辑器插件走协议 | session 需跨终端/崩溃存活；前端可替换 | 协议先行，工程量最大 |
 | 语言 | Rust | 渲染性能、单二进制、类型化协议 | 开发速度慢于 TS |
 | session | append-only 事件日志，SQLite 持久化 | rewind/fork/审计/搜索都是推论 | 需处理"工作区不可重放" |
@@ -202,7 +230,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 ### 5.1 模式与按键
 
 | 模式 | 进入 | 主要按键 |
-|---|---|---|
+| --- | --- | --- |
 | insert | `i a I A o O` / 聚焦输入框 | 文本输入、`Backspace`/`Delete`、方向键、`Home`/`End`、`Tab`（4 空格）、`Ctrl-w/u/k/a/e`；`Ctrl-J` / `Shift-Enter` / `Alt-Enter` 换行；`Ctrl-V` 粘贴系统剪贴板（图片直接作为附件）；`Enter` 提交 |
 | normal | `Esc` | `h j k l w W b B e E 0 ^ $ gg G f F t T ; ,`；`d c y` + motion / `dd cc yy` / `iw aw`；`x X D C s S r ~ J p P u Ctrl-r`；`v`/`V`；`Tab` 正向循环 Chat → Plan → Build → Auto → Full，`Shift-Tab` 反向循环 |
 | visual / v-line | `v` / `V` | 同 normal 的 motion；`d x y c p ~ o`，选区反色 |
@@ -349,183 +377,80 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 
 ## 7. 键位总表
 
-> 内置编辑器与转录区共用一套可配置的全局 / normal / leader 键位；leader 前缀默认 `<Space>`，
-> 可用 `[keys].leader` 修改（下表以 `<Space>` 为例）。
+> 本节是键位的唯一权威来源：内置编辑器与转录区共用一套可配置键位；leader 前缀默认 `<Space>`，
+> 可用 `[keys].leader` 修改（下表 `<Space>` 即 leader）。prompt 命令与审批卡片键见 §19.1，
+> picker 键见 §8，编辑器 motion / operator 见 §5。
+
+**分层规则**：全局键（`F1`、`Ctrl-*`、`Esc Esc Esc`）在任意焦点可用；窗口动作（`q`、`Z`、`<` / `>`、
+`Ctrl-W Ctrl-W`、`Tab`、`Shift-Tab`）是 normal / 转录区默认键；其余 TUI 动作统一走 leader，
+单字母留给 vim 编辑。insert 模式下 TUI 键不可用。
 
 **全局与窗口**
 
 | 键 | 行为 |
-|---|---|
+| --- | --- |
 | `F1` | 任意模式：打开/关闭可搜索帮助（已打开时再次按下关闭） |
-| `<Space>n` | 转录区 / 输入框 normal：新建 session（有 worktree 则复用） |
-| `<Space>W` | 把当前 session 移入新的 git worktree |
-| `<Space>o` | 转录区 / 输入框 normal：session picker（已打开则聚焦，否则开新 pane） |
-| `<Space>f` | 工作区文件 picker（插入 `@path`） |
-| `<Space>s` | 搜索文件内容并插入 `@path:line` |
-| `<Space>g` | 转录区 / 输入框 normal：git 窗口（files / branches / commits / stash） |
-| `<Space>h` | 转录区 / 输入框 normal：当前 session 的 user-input timeline |
-| `<Space>b` | 后台进程 |
-| `<Space>a` | 跨 session 审批收件箱 |
-| `<Space>x` | 取消当前 turn |
-| `<Space>c` | colorscheme picker（实时预览；Enter 应用，Esc 还原） |
-| `<C-t>` | 任意模式：reasoning low / medium / high |
+| `<C-t>` | 任意模式：reasoning low → medium → high → low（默认 medium） |
+| `<C-r>` | normal：循环当前 session 的中断策略 `focused` → `never` → `always`（同 `/interrupt`） |
+| `<C-m>` | 任意模式：切换听写（同 `/voice`；需要终端上报按键释放事件时，按住 `Space m` 的语义不变） |
 | `<C-/>` / `<C-_>` / `<C-7>` | 任意模式：模型 picker |
 | `Ctrl-1…9` | 聚焦第 N 个已打开 session（`tabby` 下为第 N 个 tab；需 kitty 键盘协议；`Ctrl-7` 通常留给模型 picker） |
-| `<Space>v/t/r/d` | horizontal / tabby / fibonacci / hacker 布局 |
-| `<Space>l` | 循环 fibonacci → fibonacci-diagonal → grid → stack-hori → stack-vert → hacker → tabby → horizontal |
-| `q` | 转录区 / 输入框 normal：关闭当前 pane（最后一个 pane 保持打开） |
 | `<` / `>` | 转录区 / 输入框 normal：上一个 / 下一个 pane |
-| `Ctrl-W Ctrl-W` | 转录区 / 输入框 normal 模式 1 秒内连按两次：聚焦下一个 pane，最后一个回绕到第一个 |
+| `Ctrl-W Ctrl-W` | 1 秒内连按两次：聚焦下一个 pane，最后一个回绕到第一个 |
+| `Esc Esc Esc` | normal 模式：中止运行中的 turn，或进入转录区 |
+| `q` | 转录区 / 输入框 normal：关闭当前 pane（最后一个 pane 保持打开） |
+| `Z` | normal / 转录区：退出 |
 | `Ctrl-C` / `Ctrl-D` | 任意模式：保存草稿并退出 |
+| `<Space>v` / `t` / `r` / `d` | horizontal / tabby / fibonacci / hacker 布局 |
+| `<Space>l` | 循环 fibonacci → fibonacci-diagonal → grid → stack-hori → stack-vert → hacker → tabby → horizontal |
+| `<Space>c` | colorscheme picker（实时预览；`Enter` 应用，`Esc` 还原） |
+| `<Space>x` | 取消当前 turn |
+| `<Space>a` | 跨 session 审批收件箱 |
+
+**leader 入口（picker / 窗口）**
+
+| 键 | 行为 |
+| --- | --- |
+| `<Space>o` | session picker：已打开则聚焦，否则开新 pane |
+| `<Space>n` | 新建 session（有 worktree 则复用） |
+| `<Space>W` | 把当前 session 移入新的 git worktree |
+| `<Space>f` | 工作区文件 picker（插入 `@path`） |
+| `<Space>s` | 内容 picker：搜索 workspace 文件内容，插入 `@path:line` |
+| `<Space>w` | 切换 `/stats` 侧栏（不抢键盘焦点） |
+| `<Space>m` | 按住听写，松开停止并转写（无按键释放事件时退化为按一下开、再按一下关） |
+| `<Space>g` | git 变更窗口：整个 frame 换成四个 band（files / branches / commits / stash）加 diff 预览 |
+| `<Space>h` | 当前 session 的 user-input timeline |
+| `<Space>b` | 后台进程列表 |
 
 **输入条（内置编辑器）**
 
 | 键 | 行为 |
-|---|---|
-| `<CR>` | insert 提交（turn 运行中进入 prompt 队列）；normal 模式把当前 pane 的 session 提到第一位 |
-| `/命令` | 整条消息作为 prompt 命令处理，不发给模型（见下表） |
-| `<C-j>` / `<S-Enter>` / `<M-Enter>` | 换行（仅 insert）。`<C-j>` 不依赖终端扩展，任何终端可用；`<S-Enter>` 需要 kitty 键盘协议（tmux 下还需 `extended-keys on`），`<M-Enter>` 走传统 ESC 前缀，没有协议支持时用它；`<C-Enter>` 不是换行键，等同 `<CR>` 发送 |
+| --- | --- |
+| `<CR>` | insert 提交（turn 运行中进入 prompt 队列）；normal 把当前 pane 的 session 提到第一位 |
+| `<C-j>` / `<S-Enter>` / `<M-Enter>` | 换行（仅 insert）。`<C-j>` 不依赖终端扩展；`<S-Enter>` 需 kitty 键盘协议（tmux 下还需 `extended-keys on`），`<M-Enter>` 走传统 ESC 前缀；`<C-Enter>` 等同 `<CR>` 发送 |
 | `@` | 文件 picker（行首/空白后） |
-| `<Space>s` / `/grep [query]` | 内容 picker：逐字防抖搜索 workspace，插入 `@path:line` |
 | `Esc` | insert/visual → normal；normal 下 500ms 内再按一次：有 turn 在跑时中断它，否则回到转录区 |
-| `:` | normal 模式：激活 statusline 下方的命令行；`Tab` 才显示匹配命令并补全；菜单中 `Ctrl-J`/`Ctrl-K`、`Ctrl-N`/`Ctrl-P` 上下选择，`Enter` 执行选中项；菜单打开时 `Esc` 先收起菜单并保留输入，再按一次关闭命令行，`↑`/`↓` 历史；`:!cmd` / `:r!cmd` 直接执行/读取 shell |
-| `/` / `?` / `#` | normal 模式：在当前 session 对话中搜索；`/` 向前，`?`/`#` 向后；`n`/`N` 跳匹配，`Esc` 清除高亮 |
-| `F1` / `/help` | 打开可搜索帮助（按常用 / 主题分组），已打开时 `F1` 关闭；`/`、`?`、`#` 在 normal 模式打开命令行 |
-| `Ctrl-J` / `Ctrl-K` | normal 模式下浏览已提交的 prompt 历史（newer / older） |
-| `Ctrl-T` | 任意焦点：推理强度 low → medium → high → low（默认 medium） |
-| `Ctrl-/` | 任意焦点：打开可搜索的模型 picker（`Ctrl-_` / `Ctrl-7` 也兼容） |
-| `Ctrl-P` | 转录区 / 输入框 normal 模式：打开命令面板（按常用 / 功能分组） |
-| `Tab` | normal 模式下正向循环 Chat → Plan → Build → Auto → Full（命令面板的 `cycle execution mode` 同义） |
-| `Shift-Tab` | normal 模式下反向循环 Build → Plan → Chat → Full → Auto |
-| `j` / `k` | normal 模式下在草稿内上下行移动（`3j`、`dj`、方向键同样可用） |
-| `<Space>n/W/o/f/s/g/h/b/a/x/c/v/t/r/l` | TUI 动作（见 5.1）；可用 `[keys]` 覆盖 |
+| `:` | normal：激活 statusline 下方的命令行（补全、历史与 `:!cmd` / `:r!cmd` 见 §5.3） |
+| `/` / `?` / `#` | normal：在当前 session 对话中搜索（`/` 向前，`?` / `#` 向后）；`n` / `N` 跳匹配，`Esc` 清除高亮 |
+| `Ctrl-J` / `Ctrl-K` | normal：浏览已提交的 prompt 历史（newer / older） |
+| `Ctrl-P` | normal / 转录区：命令面板（按常用 / 功能分组） |
+| `Tab` / `Shift-Tab` | normal：Chat → Plan → Build → Auto → Full 循环 / 反向循环 |
+| `j` / `k` | normal：在草稿内上下行移动（`3j`、`dj`、方向键同样可用） |
 | `i a I A o O x X D C s S r ~ J p P u C-r` | 常用 vim 编辑 |
 | `d c y` + motion / `dd cc yy` / `iw aw` | 操作符 |
 | `v V` + `d x y c p ~ o` | visual |
 
-**prompt 命令**（输入框里以整条消息发送的 `/命令`；输入 `/` 时在输入框上方弹出补全菜单，
-`↑↓`/`C-n`/`C-p` 选择、`Tab` 补全、`Enter` 执行）
-
-| 命令 | 行为 |
-|---|---|
-| `/help [query]` | 可搜索帮助（命令 / 快捷键 / notes，按常用 / 主题分组），可带初始查询 |
-| `/new` | `/sessions` 的别名：session picker（已打开则聚焦，否则开新 pane，同 `<Space>o`） |
-| `/new-worktree [name]` | 把当前 session 移入独立 git worktree；已有 worktree 时只提示 |
-| `/clear` | 清空模型上下文（事件日志与转录保留），追加 `ContextCleared` 事件 |
-| `/compact` | 无参数，异步压缩整个会话；省略 from/to 时压缩 `message_range()`，`generate: true` 让模型写摘要；RPC 仅返回已受理，完成后由 `ContextCompacted` 事件驱动 transcript |
-| `/btw <question>` | 一次性旁支问答，不写事件日志；`btw.delta` / `btw.completed` 通知，`btw.cancel` 中断 |
-| `/cd [path]` | 切换 session cwd（`session.cd`，canonicalize 后校验在 worktree 内）；输入路径前缀时在输入框上方列出匹配的子目录，`Tab` 补全、`Enter` 切换 |
-| `/init` | 生成 AGENTS.md 初始化 prompt 放进输入框，供审阅后发送 |
-| `/sessions` / `/fork` | session picker（已打开则聚焦，否则开新 pane）/ fork 当前 session |
-| `/projects` | 按工作目录聚合 session，项目与目录内 session 都按最新时间倒序；可搜索，`Enter` 进入该项目后选择 session |
-| `/fzf` / `/grep` / `/git` | picker；`/fzf` 插入 `@路径`（旧名 `/files` 仍可用），`/grep [query]` 搜索内容并插入 `@路径:行号`，`/git` 插入 worktree 路径或分支名（旧名 `/worktrees`、`/branches` 仍可用） |
-| `/processes` / `/approvals` | 进程 / 审批收件箱 |
-| `/mcp` / `/todos` | MCP server picker / 任务列表 picker（均可搜索和预览；`/mcp` 中 `Space` 启用/停用 server） |
-| `/abort` | 中止运行（同时丢弃该 session 的排队 prompt） |
-| `/perm` | picker 搜索并选择 `chat` / `plan` / `build` / `auto` / `full`；也可直接带 mode |
-| `/exit` / `/q` | 保存草稿并退出整个 eix 客户端（不关闭 session pane；旧名 `/quit` 仍可用） |
-| `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
-
-队列按 session 保存在 TUI 内存（`HashMap<SessionId, VecDeque<String>>`），tick 时空闲即取一条
-发送；`turn.completed` 与 daemon `turns` 移除之间的竞态用“出错重排到队首、下个 tick 重试”处理。
-
 **转录区**
 
-转录按对话渲染：用户消息右对齐并包在圆角气泡框中，agent 输出左对齐并保留 2 空格缩进；
-消息正文使用普通文本，不使用 `you>` / `eix>` 前缀。agent 的 reasoning（provider 的 `reasoning_content` / `reasoning`）
-以 `Thinking` 模块流式展开，标题前用 Nerd Font 的 brain 字形（单色，随主题 dim 色）；turn 结束后默认保持展开（可点击折叠）；工具调用按 `call_id` 合并
-call/approval/patch/result 事件，摘要行显示工具/命令图标和命令或路径摘要，标题不带折叠箭头，
-下一行以状态圆点加状态文字显示状态（`● ok` / `✗ failed` / `◐ running` / `⚠ needs approval` 等）；
-图标按工具区分（读文件、搜索、列目录、构建、git、web、MCP、
-plugin 等，兜底 shell 用 `>_`），均为单色符号并跟随主题色，`exec_command` 按命令中首个有图标的程序归类（跳过 `cd`、`sudo`、环境变量前缀、
-管道/`&&` 链，以及 `for`/`while`/`if` 等复合命令的头部，继续找 `do`/`then` 里的实际命令）。
-展开后用四空格左缩进直接显示参数、输出和 diff；
-diff 采用 Vim 风格左右分栏（左旧右新），按文件扩展名用 syntect 做语法高亮，多文件 patch 在
-正文中保留文件名分隔，窄 pane 回退 unified。`apply_patch` 结束后默认保持展开；
-审批卡片对补丁使用可用的完整 diff 高度，其他工具仍只显示短预览。命令与路径已由
-折叠摘要给出，不再重复 `input` / `output` 标签；摘要因宽度截断时，展开后会在正文补回完整命令。
-`thinking` 与工具块都可用鼠标点击折叠；左键或右键点击用户消息气泡弹出 `fork`（复制此前的对话并
-打开新 pane）、`revert`（只撤销这一条提问引入的文件改动，后续提问的改动与对话都保留）、
-`rewind`（连对话带文件一起回退到这条消息之前）三个动作，每行可直接点击执行，弹窗不显示右侧
-预览；气泡右侧对齐留下的空白仍用于选区。排队中的 prompt 以 `⏳ queued` 行显示在转录末尾，
-双击整行取消排队并把文本放回输入框继续编辑（已有草稿会被保留）。
-中止 turn（`/abort`、三次 `Esc`、`<Space>x`）会连同该 session 的整个队列一起丢弃：这些
-prompt 永远不会被发送，也不会进入后续 turn 的上下文；它们以删除线样式的 `⏳ cancelled`
-行留在原处，双击同样可放回输入框继续编辑，下一次 turn 开始时清除。
-消息正文（用户消息与 agent 输出）经 `tui/markdown.rs` 渲染：pulldown-cmark 解析 CommonMark
-与 GFM 表格/任务列表/删除线，转成保留样式的 `Line`；链接显示目标地址，点击链接文字
-或地址会用系统 opener 打开（仅 `http://` / `https://` / `mailto:` / `file://`），相对
-路径和锚点保持惰性；图片在支持 Kitty / Sixel / iTerm2 的终端显示缩略图，否则显示
-`🖼 alt (path)` 占位；`$...$` / `$$...$$` 数学公式：行内公式转成紧凑 Unicode，块级公式用
-2D Unicode 网格排版（分数横线、根号、上下极限、矩阵、可伸缩括号），不引入 TeX 排版引擎。
-鼠标按住左键拖拽可选择转录文本（反色高亮），松开后自动复制，并在右上角短暂显示
-`Copied N chars`；优先调用
-`wl-copy` / `xclip` / `xsel` / `pbcopy`，不可用时回退到 OSC 52。
-`/colorscheme` 打开带实时预览的 colorscheme picker：上下移动立即重绘界面，`Enter` 应用，`Esc`
-恢复打开前的配色；不再通过 `/colorscheme <name>` 直接切换。内置 preset 统一命名为
-`<light|dark>-<scheme>`（如 `dark-github`、`light-github`），覆盖 GitHub、One、Monokai、
-Gruvbox Dark、Catppuccin、Rosé Pine、Sixteen、Solarized、Modus、Everforest、Ayu、Kanagawa、PaperColor 以及 Vim 的 Delek、Ron、Desert 的
-亮色/暗色版本；Modus 使用 Operandi / Vivendi，Everforest 使用 Medium，Ayu 使用 Light / Dark 而非 Mirage。
-Kanagawa 使用 Wave 暗色版，PaperColor 使用默认亮色版。
-`dark-vesper` 使用中性黑底、暖桃色与薄荷绿；`dark-zenwritten` 的正文与语法保持近单色，
-只在错误和 diff 使用红绿语义色。两者的文本槽位均保证对背景至少 4.5:1 的对比度。
-`light-cornell` / `dark-cornell` 取自康奈尔笔记的纸面配色：米白纸底、墨色正文、
-分隔线索栏与笔记栏的红色边线，以及标题下的蓝色横线；暗色版把纸底换成暖石板色、
-墨色换成粉笔色。正文取 13:1 的墨色对比度，最弱的文本槽也分别有 5.29:1（亮）与
-5.50:1（暗），都在 4.5:1 的可读性门槛之上。
-两个康奈尔预设还带一个可选的 `stripe` 槽位，用来给 pane 区域铺淡条纹：只改背景色，
-且只重染仍是页面底色的单元格，所以选中高亮、审批卡片和对话框不会被冲掉；prompt
-与状态栏在正文区之外，保持平坦。条纹与纸底的对比度仅 1.082:1（亮）/ 1.057:1（暗），
-远低于正文，读起来只是纸的质感而不是格子。
-Ayu、Everforest、Kanagawa 和 PaperColor 的部分文本色为可读性做了调整；`light-eink` 提供纸质墨水屏配色。`light-eix` / `dark-eix` 是 eix 自有配色：
-纸白底配近黑正文、雾面海绿与亮蓝强调色，`dark-eix` 沿用同一组色相并换成深蓝灰底色，
-让公式与标题像纸上的印刷墨色而不是发光的语法色。亮色主题下
-模式徽标会保留色相并自动压暗，保证至少 3:1 的对比度。预设里的 `background` 会同时应用到转录区、
-colorscheme picker 和其他浮层；默认配色继续使用终端背景。
-`[theme.custom.<name>]` 定义具名自定义主题（九个槽位全部可选，未填的槽位回落到该元素的默认色），
-`preset` 先查内置表再查 `custom`，同名遮蔽内置预设、颜色解析失败都在加载时报错而不是静默回退；
-自定义主题同样出现在 picker 末尾并按名字排序。`[theme]` 不再接受散落的槽位覆盖键，
-避免同一套配色出现两套互相覆盖的来源。
-输入框不再使用独立的 `panel` 填充，始终跟随主题 `background`（默认即终端背景）。
-picker 里选定的 preset 会在退出（含 `Ctrl-C` / `Ctrl-D`）时写入 `<data_dir>/prefs.json`，下次启动
-自动恢复并覆盖 `[theme] preset`；选 `inherit` 也会被记住（清除 preset），不会回落到配置文件里的
-旧值。不直接改写 `config.toml`，避免破坏用户手写配置的注释与格式。
-转录渲染按 pane 缓存已存储事件：只有 live tail 和当前可见窗口每帧重绘，长会话的滚动、
-选择与流式输出不会反复解析整段历史；事件、宽度、主题或折叠状态变化时才重建缓存。
-attach 时只取最近 1000 条事件；滚动到顶部时按 `before_seq` 加载更早的分页，合并后按新增行数
-校正 scroll，避免视口跳动。
-
 | 键 | 行为 |
-|---|---|
-| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制，右上角短暂显示 `Copied N chars`；点击 `Thinking` / 工具块折叠或展开；左键或右键点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；滚轮滚动转录 |
-| `j/k`、`PgUp/PgDn`、`<C-u>`、`gg/G`、`<C-f>/<C-b>` | 滚动（`Ctrl-D` 保留给退出） |
-| `/`、`n/N` | 搜索 |
-| `za`、`zR/zM` | 折叠当前/全部 |
-| `Tab` | 正向循环 Chat → Plan → Build → Auto → Full |
-| `Shift-Tab` | 反向循环 Build → Plan → Chat → Full → Auto |
-| `<CR>` | 提交输入（insert 模式） |
+| --- | --- |
+| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；滚轮滚动转录 |
+| `j/k`、`PgUp/PgDn`、`<C-u>` / `<C-f>` / `<C-b>`、`gg/G` | 滚动（`Ctrl-D` 保留给退出） |
+| `/`、`n` / `N` | 搜索 transcript |
+| `za`、`zR` / `zM` | 折叠当前 / 全部 |
 | `y` / `Y` / `v` | 复制当前块 / 整条消息 / 可视选择 |
 | `gf` / `gx` | 打开路径 / URL |
-| `i` | 聚焦输入（insert） |
-| `<leader>a…`、`<C-g>` | 同全局 |
-
-**Picker**
-
-| 键 | 行为 |
-|---|---|
-| 输入 | 模糊过滤（fzf 语法：`'`、`^`、`$`、`!`、`|`） |
-| `<C-j>/<C-k>` 或 `<C-n>/<C-p>` | 移动 |
-| `<CR>` | 主动作（打开/应用/切换） |
-| `Tab` | 多选 |
-| `<C-v>` | 切换预览 |
-| `<C-x>` | 删除/关闭 |
-| `<C-r>` | 重命名 |
-| `<C-f>` | fork |
-| `<C-n>` | 新建 |
-| `<C-y>` | 复制 |
-| `<C-o>` | 在 `$EDITOR`（默认 nvim）中打开 |
-| `status:` / `branch:` / `tag:` / `cwd:` | 字段过滤 |
-| `Esc` | 关闭 |
+| `i` | 聚焦输入框并进入 insert |
 
 ## 8. Picker 规格
 
@@ -688,13 +613,16 @@ daemon 追加 `input_required` 事件、广播 `input.required`、把 session �
      `apply_patch` 默认直接应用（保留 snapshot 和 auto-patch 记录）；
      `[tools] auto_apply_workspace_edits = false` 可改回逐次审批。外部/secret 路径、
      高风险写入和 shell 写操作按风险、规则和模式默认值决定。
-   - `auto`：workspace-write。未命中规则且风险默认为 `ask` 的调用交给意图分类器。
+   - `auto`：workspace-write。未命中规则且风险默认为 `ask` 的调用先过静态规则筛，只有被
+     判定为有风险的 call 才交给意图分类器。静态筛先跑硬拒绝、显式规则、工作区 auto-apply
+     路径和风险分析；显式 `ask` 规则（`force_ask`）不进入分类器，直接询问用户；剩余 ask 中，
+     静态低风险（level 为 `low`）直接询问用户，不花模型调用；
+     secret read/exfil、external write、destructive、plugin、privilege 和 `apply_patch`
+     一律不进入模型；只有风险分析器给出 `medium` / `high` 的 ask 才由模型复核。
      分类器固定启用，始终使用 session 当前模型（没有 session model 时用默认模型），不暴露
      配置；内置 6 秒超时、最低置信度 `0.8`、最高自动放行风险 `high`、allow 缓存 10 分钟、
-     上下文/参数上限 6000 字符。分类器只能把 `ask` 改成 `allow`，不能创建 `deny`；文件工具
-     （`apply_patch` / `exec_command`）和 secret / destructive / privilege / external
-     write 类别不进入分类器。超时、非法 JSON、低置信度或无用户意图都保持 `ask`。它不会像
-     `full` 一样解除外部路径限制。
+     上下文/参数上限 6000 字符。分类器只能把 `ask` 改成 `allow`，不能创建 `deny`。
+     超时、非法 JSON、低置信度或无用户意图都保持 `ask`。它不会像 `full` 一样解除外部路径限制。
    - `full`：近似 Claude Code 的 `bypassPermissions`：解除 workspace 路径限制、默认 ask
      直接放行；没有 sandbox 时构建命令也直接执行。仍然执行硬拒绝、secret 路径保护、`deny` /
      显式 `ask` 规则。
@@ -714,7 +642,8 @@ daemon 追加 `input_required` 事件、广播 `input.required`、把 session �
    `command = ["rm"]`），非 deny 规则要求所有 segment 都满足，且带重定向的命令不会命中
    `command` 前缀，避免 `cargo test && rm` 或 `echo hi > /etc/passwd` 被 allow。
 4. **模式默认值 / sandbox**：`Mode` 只决定未命中规则的默认 ask 如何处理：`build` 询问；
-   `auto` 先交给分类器，分类器低置信度 / 超时 / 非法输出仍询问；`full` 直接放行。分类器
+   `auto` 先做静态风险筛，只有被判为有风险的 ask 才交给分类器，低风险 ask 直接询问；分类器
+   低置信度 / 超时 / 非法输出仍询问；`full` 直接放行。分类器
    输入包含最近用户意图、工具名与参数、静态风险等级 / categories / reasons、workspace；
    输出严格 JSON `{decision, confidence, reason}`，只接受 `allow` 且 confidence
    ≥ `0.8`，其余全部按 `ask`。相同 session + 意图 + 参数 + 模型 + 风险 + categories
@@ -749,7 +678,7 @@ sandbox 只读/可写路径会被忽略；项目 `allow` / `sandbox` 规则降�
 context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界面；它按 sector 分组：
 
 | sector | 内容 | 预算 |
-|---|---|---|
+| --- | --- | --- |
 | system | 系统提示 | 5% |
 | instructions | AGENTS.md（仓库根 → cwd）、项目约定、技能目录 | 5% |
 | workspace | 文件树、选中文件 | 12% |
@@ -887,7 +816,9 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
 
 - `hello`（版本握手）
 - `auth {token}`（仅 TCP：必须是第一个请求）
-- `session.list|create|attach|detach|rename|archive|fork|rewind|revert_turn`
+- `session.list|create|attach|detach|rename|archive|delete|fork|rewind|revert_turn`
+- `session.export|import`、`session.timeline|rewind_to|undo|redo|todos`
+- `session.diff`、`doctor.report`、`config.reload`、`context.info`
 - `session.worktree.create {session_id, name?}`
 - `session.worktree.remove {session_id, force?}`
 - `session.ready {session_id, auto_commit?}`
@@ -935,6 +866,9 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 - 桌面：`notify-send`（dunst），可通过配置替换命令。
 - dwmblocks：`agent status --json` 输出 `{running, approval, error}`。
 - 仅在状态跃迁时通知；当前聚焦 session 不通知；冷却时间可配。
+- 外部命令：daemon 在 attention 时以 `sh -c` 执行 `[notifications] command`，并传入
+  `EIX_SESSION_ID` / `EIX_SESSION_NAME` / `EIX_SESSION_CWD` / `EIX_STATUS`；同一 session 在
+  `cooldown_secs` 内不重复触发，TUI 内提醒只显示在右上角浮动通知（`bell = true` 可加响铃）。
 
 ## 14. 安全
 
@@ -956,335 +890,42 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 5. **rewind 的诚实性**，一次说谎就失去信任。
 6. **范围膨胀**：UI 复杂度吃掉内核打磨时间。
 
-## 16. Roadmap
+## 16. Roadmap 与演进史
 
-> 本节保留阶段计划与当时的实现快照，用于追溯设计决策；当前完整实现状态见 §20。
+> 本节只记录阶段目标、落地结论与导致现状的设计转向；当前能力清单见 §20，键位以 §7 为准，
+> 实现细节见 §19。下面带日期的条目是决策记录，不是待办。
 
-**Spike（已弃用）**
+| 阶段 | 目标 | 结论 |
+| --- | --- | --- |
+| Spike（弃用） | 把 Neovim `--embed` 成完整前端（linegrid 渲染 + 按键转发） | 放弃，改为内置 TUI + 协议插件，见 §5.4 和 [`docs/nvim.md`](docs/nvim.md) |
+| Phase 0 | daemon + SQLite + OpenAI 兼容流式 + 单 session + attach/detach | 完成，见 §20「内核与协议」 |
+| Phase 1 | 多 session、picker、pane 分屏、attention 队列、通知、dwm/tmux 集成 | 完成，见 §20「TUI 与输入层」 |
+| Phase 2 | 工具执行、staging、审批、diff hunk、沙箱、自动上下文管理、process view | 完成，见 §20「工具、沙箱与审批」「Session 与上下文」 |
+| Phase 3 | rewind / fork、worktree、子 agent、编辑器插件接口、远程 attach、扩展系统 | 完成，见 §20「扩展系统」「客户端、API 与集成」 |
+| 之后 | 插件 TUI widget host、picker 增强、开放问题 | 见 §20.1、§17 |
 
-- 早期计划把 Neovim 以 `--embed` 方式嵌入为完整前端（linegrid 渲染、按键转发）。
-- 后来改为内置 TUI + 外部 Neovim 插件走协议，见 §5.4 和 [`docs/nvim.md`](docs/nvim.md)。
+**设计转向**
 
-**Phase 0（1–2 周）**
-
-- daemon + SQLite + OpenAI 兼容 provider 流式 + 单 session + 转录渲染 + 持久化 + attach/detach。
-- 验收：完成 20 轮真实编码对话；关终端再 attach，对话与 draft 都在。
-
-> 实现快照（2026-10-18）：daemon（`eixd`）、SQLite 事件日志、OpenAI 兼容流式 provider、
-> CLI（`eix chat/send/log/ls/new/rename/abort/doctor`）和 auto-start 已落地。
-> 未命名 session 在第一轮 user turn 完成后由 daemon 调模型生成短标题；标题保留 Unicode
-> 字母/数字和英文词间空格，截到 32 字符（含空格），其他标点会被去掉；手动重命名优先。
-> 实际协议以 `crates/eix-core/src/protocol.rs` 为准：Phase 0 的事件通知按连接广播
-> （0600 socket 是边界），`detach` 等同于断开连接；转录渲染暂由 CLI 完成，TUI 与工具审批尚未开始。
-
-**Phase 1**
-
-- 多 session、picker、pane 分屏、attention 队列、通知、dwm/tmux 集成。
-
-> 实现快照（2026-10-18）：多 pane TUI 已落地（`eix` 无命令默认打开，或 `eix tui`）。左侧 session 栏 + 右侧自动
-> 平铺 pane（1/2/3/4+ 分别全屏、左右、左大右二、网格），每个 pane 独立维护 session、
-> 转录、滚动与流式跟随；`<Space>o` 在新 pane 打开，`Ctrl-G` 切换聚焦 pane 的 session，
-> `Shift+,` / `Shift+.` 切换 pane、`<Space>n` 新建 session（有 worktree 则复用）、`<Space>c` 关闭；同一 session 只出现一次，
-> picker 选中已打开 session 会聚焦既有 pane。输入框是自研的 Vim 风格模态编辑器
-> （`tui/editor.rs`）：normal / insert / visual / visual-line，常用 motion + operator +
-> count、`u`/`Ctrl-r`、未命名寄存器；不启动子进程、不加载 nvim 配置，按键零往返。
-> `<CR>` 只在 insert 提交，`<C-j>`/`Shift-Enter` 换行；输入框默认 3 行内容（加边框共 5 行），
-> 长草稿最多增长到 10 行内容（总 12 行）后在框内滚动，提交失败会把 draft 放回 buffer。
-> 后台 pane 的 attention 已接入：daemon 在进入 `awaiting_approval` / `error` 时发送
-> `session.attention`，TUI 标记边框/侧栏并支持 `<Space>A` 跳到下一个；重新 attach 会从事件日志
-> 恢复未完成的审批卡片。外部通知也已接入：`[notifications] command` 由 daemon 在 attention
-> 时用 `sh -c` 执行并传入 `EIX_SESSION_ID` / `EIX_SESSION_NAME` / `EIX_SESSION_CWD` /
-> `EIX_STATUS`，同一 session 有 `cooldown_secs` 冷却；TUI 内提醒显示在右上角浮动通知中，
-> 不挤动 statusline，可用 `bell = true` 额外响终端铃。
-> 输入框补齐（2026-10-18）：`@`（词首）打开 `picker.query` 的 files provider，选中后以
-> `@<相对路径>` 插入；编辑变化按 200ms tick 镜像到 `draft.set`，切 session 时 `draft.get` 回填。
-> 独立前端补上 `<C-g>` session picker、`<C-g><C-g>` 回上一个 session、`:Eix pick [KIND]` 与 `:Eix doctor`。
-> 统一 picker（2026-10-18）：TUI 用单一 overlay 承载 sessions / files / worktrees / branches /
-> context / commands，左侧列表右侧预览；`Ctrl-G`/`<Space>o`/`Ctrl-P`/`<Space>w`/`<Space>b`/`@` 为入口，files 插入 `@path`，
-> worktrees/branches 插入值，commands 与 prompt 的 `/` 菜单共用同一份 built-in / 自定义命令表，按 `/命令` 执行。daemon `picker.query` 新增
-> `worktrees`（porcelain）、`branches`（`git branch`）两个 provider；
-> 独立前端 `:Eix pick files|worktrees|branches|context` 用 `vim.ui.select` 选择。
-> 合并 git picker（2026-10-25）：TUI 的 `<Space>w` / `<Space>b` 合并为 `<Space>g`，一次列出
-> worktrees 和 branches；daemon 新增 `git` provider，旧的两个 provider 继续供独立前端和兼容使用。
-> 内容 picker（2026-10-26）：daemon 新增 `grep` provider，按 case-insensitive 字面量搜索
-> workspace 文件内容并返回 `path:line`；TUI 用 `<Space>s` / `/grep [query]` 打开，查询按 tick
-> 防抖，Enter 插入 `@path:line`。搜索跳过派生目录、二进制文件和大于 4 MiB 的文件。
-> 快捷键调整（2026-10-26）：TUI 的 sessions 从 `Ctrl-G` 移到 `<Space>g`，timeline 从
-> `Ctrl-H` / `Ctrl-Backspace` 移到 `<Space>h`；git picker 从 `<Space>g` 移到 `<Space>G`。
-> 合并 session 入口（2026-10-30）：`<Space>g` 与 `<Space>o` 合为一个入口 `<Space>o`——已打开的
-> session 直接聚焦其 pane，未打开则开新 pane；git picker 回到 `<Space>g`，`<Space>G` 取消。
-> `/new` 成为 `/sessions` 的别名。同日后台进程从 `<Space>p` 移到 `<Space>b`；subagents 使用频率
-> 低，不再绑定 leader 键，统一用 `/subagents` 打开。`/files` 更名为 `/fzf`（旧名保留为别名）；
-> `<Space>c` 从关闭 pane 改为打开 colorscheme picker，关闭 pane 仍可用裸 `q`。`<Space>m` 解绑，
-> 模式切换只保留 `Tab` / `Shift-Tab` 循环与 `/perm` picker。
-> 输入焦点（2026-10-18）：`Esc` 只在 insert/visual 下回到 normal 并保留焦点，500ms 内
-> 再按一次才回到转录；`<CR>` 只在 insert 提交；`<C-g>` 在任意模式打开 picker；
-> `Ctrl-J` / `Ctrl-Enter` / `Shift-Enter` 只在 insert 换行；`F1` 全局帮助；
-> `Ctrl-C` / `Ctrl-D` 在任意模式保存草稿并退出整个 TUI。
-> 布局（2026-10-18）：移除左侧常驻 session 栏，pane 占满 body；历史 session 只经浮动
-> picker（`Ctrl-G`）打开。normal 模式新增 `<Space>xx` leader 动作
-> （复用命令面板动作），单键编辑命令全部留给编辑器。
-
-**Phase 2**
-
-- 工具执行、staging、审批、diff hunk、沙箱、自动上下文管理、process view。
-
-> 实现快照（2026-10-18，2026-10-28 更新）：工具调用与审批门禁已落地。daemon 暴露
-> `apply_patch`（唯一写入入口）、`exec_command` / `write_stdin`（同步命令与后台会话）、
-> `view_image` 等只读工具；读文件和检索统一用 `exec_command` 里的 `rg` / `sed` / `cat`。
-> 所有路径经 workspace 沙箱（相对 `..` 与 symlink 逃逸一律拒绝，`tools.external_directory`
-> 是唯一豁免），输出按字节截断，`exec_command` 带超时并可为长任务返回后台会话 id。
-> provider 侧支持 OpenAI `tools` / `tool_calls` 的流式增量累积，
-> 一次 turn 不设固定工具往返上限：模型返回不含工具调用的回答即结束，用户可随时中断；
-> 重复相同的工具批次会被 doomloop 守卫提前终止；只读检查过多（重读同一文件或长时间不编辑）
-> 会先收到 `Action check` 提醒，但不会强制终止只读任务。每轮写入
-> `tool_call` / `approval_required` / `tool_result` 事件并广播
-> `tool.approval_required` / `tool.started` / `tool.completed`。TUI 渲染工具卡片，
-> 聚焦 pane 有 `[y]/[n]` 审批卡片，`eix approve/deny` 可无头处理（`--hunks 0,2` 只应用
-> 选中的 hunk）。
-> 策略：`SessionMode`（`chat` / `plan` / `build` / `auto` / `full`）加 `[[tools.rules]]`；低/中风险
-> `apply_patch` 在 workspace-write 模式（`build` / `auto`）下默认直接应用，否则阻塞审批并
-> 展示 unified diff 与逐 hunk 预览，TUI 卡片与 `d` 全屏审阅将 unified diff 转成左旧右新的
-> side-by-side 视图（syntax highlight，窄宽回退 unified），CLI 保留 unified 输出。
-> 高风险/forced ask 写入不自动应用，直接弹出带风险元数据的审批卡片。`d` 审阅里
-> `[`/`]`（或 `J`/`K`）跳 hunk、`Space` 勾选、`a` 全选/全不选、`y` 只应用选中的 hunk
-> （全选时整文件），`n` 拒绝；`patch.apply` / `approval.respond` 接受可选 `hunks` 索引列表。
-> 应用时用基准内容拼出结果再落盘，并重新校验文件内容：审批后被外部修改则记 conflict、不覆盖。
-> `exec_command` 默认用 bubblewrap 隔离（`[tools] sandbox = auto|required|off`，
-> `sandbox_network` 控制是否 `--unshare-net`，`sandbox_read_paths` 逐个只读挂载工具链缓存，
-> `sandbox_writable_roots` 额外开放目录）：系统只读、仅 session workspace 可写、`/tmp`
-> 为私有 tmpfs，默认不挂载整个 `$HOME`。bwrap 缺失时 `auto` 把需要沙箱的命令降级为强制
-> 审批，`required` 直接阻断。
-> 执行前快照已落地：`apply_patch` 复制它要改的文件（含“原本不存在”这一事实），
-> `exec_command` 复制整个 workspace；排除 `.git` / `target` / `node_modules` / `.venv` /
-> `dist` 等派生目录，单文件 8 MB、总量 200 MB、条目 5 万上限，跳过数与失败都记入 `snapshot`
-> 事件（失败时工具输出也带一行说明），每个 session 保留 20 份。`Snapshotter::restore` 已实现
-> 并有测试覆盖，供 Phase 3 的 rewind 调用；事件日志只存索引，快照字节在
-> `<data>/snapshots/<session>/<id>/`。`[tools] snapshots = false` 可在大仓库里关闭。
-> Staging store 仅保留给历史 pending 补丁：新的模型编辑直接走 `apply_patch`，不再生成 staged
-> 补丁；daemon 仍能恢复并 `patch.apply` / `patch.reject` 旧的
-> `<data>/staging/<session>/<patch_id>.json`，落盘前重新校验基准，被外部修改则记
-> `patch_conflict` 且不覆盖。pending 补丁跨 daemon 重启恢复；TUI 卡片、attention、
-> `eix approve` / `eix deny`、`eix log` 均已支持补丁。`exec_command` 直接读写真实工作区，
-> 因此与补丁审批串行，shell 看到的是已落盘内容。
-> Context ledger 是内部机制：`eixd/src/context.rs` 从事件日志重建 provider 上下文并按 sector
-> 记账（system 5% / instructions 5% / workspace 12% / environment 3% / history 60% / tools 10% /
-> memory 5%），不向普通用户暴露 ledger 或手动 drop / pin 命令。
-> `AGENTS.md`（仓库根 → cwd 与 config 目录）以 `<instructions file scope>` 注入 `instructions`
-> sector；更深的文件覆盖外层，模型在触碰 cwd 之外的目录时需自行检查该目录的 AGENTS.md。
-> workspace summary 只含顶层文件树，cwd/git/sandbox/mode 等易变事实放在历史之后的
-> `environment` 段。上下文压缩落成 `context_compacted` 事件，重启后重放一致；
-> `tools` / `history` 超预算时从最旧条目自动裁剪（保留最新 4 条，必要时 emergency trim 到最新
-> 一条）。固定 sector 只在极端超预算时让步：先 instructions、workspace，再 environment
-> （可重建），`memory` 最后且优先二分之一截断并附显式截断标记，仅到 400 字符下限才整块丢弃，
-> 因为这些事实无法从仓库重建。`memory` 工具把记忆写入 `<data>/memory/<hash>.md`，key 取
-> git 仓库根（`rev-parse --show-toplevel`，linked worktree 回落主仓库），因此 `repo/sub`、
-> worktree 与主 checkout 共享一份，旧 cwd key 的文件在首次读取时惰性迁移。写入走临时文件 +
-> rename 原子替换，创建即 0600；同一路径的读改写由路径级锁串行化。sub-agent 不写共享文件，
-> 而是写 `<key>.staging.md`，由父 turn 的 `spawn_agent` 结果一次性排空并提示取舍。每次重建
-> 上下文都注入 `memory` sector；当前 todo 每轮追加为易变 `tasks` 段。自动压缩在 turn 开始和
-> 每个工具批次后运行；provider 返回 context-length
-> 错误时强制压缩并重试。工具批次按只读段并发执行（含已放行且风险分析判定只读的
-> `exec_command`）；写入、审批和交互调用作为屏障，结果保持调用顺序。
-> Process view 已落地：`exec_command` 支持后台会话（`yield_time_ms` 立即返回 session id），
-> `write_stdin {session_id, chars?, yield_time_ms?}` 写入 stdin 或轮询新输出。进程归属 daemon、
-> 按 session 分组，关闭前端不影响；daemon 退出时 `kill_all` 对整个进程组 SIGTERM，2 秒后
-> SIGKILL。输出流式广播 `process.output` 并镜像到 `<data>/processes/<session>/<id>.log`
-> （0600，文件 16 MB 上限），内存保留 128 KB 尾部；事件日志只写
-> `process_started|process_exited`，避免刷爆，广播 8 MB 后停止推送但尾部继续更新。
-> 后台会话不抓执行前快照：长跑进程的改动不是一个可回滚的单元。
-> `process.list|output|kill` 请求与 `process.started|exited` 通知已接入；TUI `P` 打开全屏
-> 列表（`j/k` 选择、`x` kill、`r` 刷新、`PgUp/PgDn` 滚动、Esc 关闭），列表下方实时跟随选中
-> 进程输出；CLI 为 `eix ps`、`eix tail <id>`、`eix kill <id>`，`eix log` 以 `proc>` 行展示
-> 进程事件。限制：只管理 daemon 的直接子进程组，daemon 重启后 registry 为空（事件日志里可能
-> 出现有 start 无 exit）。
-
-**Phase 3**
-
-- rewind/fork、worktree、子 agent、编辑器插件接口、远程 attach。
-
-> Fork / rewind 已落地（2026-10-18）：`session.fork {session_id, at_seq?, name?}` 把源
-> session 的 `seq < at_seq`（`None` 表示全部）事件复制到新 session，序号原样保留，因此
-> 上下文重建结果与源前缀一致；新 session 为 `idle`，复制 `cwd` / 模型 pin，并记录
-> `parent_id` + `forked_from_seq`（独占切点）。默认命名去掉已有的数值 `~N` 后取
-> `name~2`、`name~3`…；`sessions` 表用 `PRAGMA table_info` 做幂等加列迁移。原 session
-> 完全不变。TUI `F` 在末尾 fork，CLI `eix fork --at` 可在选中消息之前 fork；
-> 新 session 自动在新 pane attach。CLI 为 `eix fork [--session ID] [--at SEQ] [--name NAME]`。
-> **真正的 rewind**：`session.rewind {session_id, at_seq?, name?}` 先 fork，再把
-> `seq >= at_seq` 的快照按 seq 倒序（最新先撤）交给 `Snapshotter::restore`；busy session
-> 直接拒绝。返回 `RewindResult { restored, snapshots, files_restored, files_removed,
-> files_missing, warnings }`，`restored = failed_restores == 0 && files_missing == 0`；
-> 没有快照 / 快照关闭 / 被 prune / 恢复失败 / 文件缺失都会进 `warnings`，并提示“eix 之外的
-> 改动无法察觉”。CLI `eix rewind` 走这条路径，纯 fork 仍标 `files unchanged`。
->
-> Worktree 已落地（2026-10-18，2026-10-24 扩展）：`session.create` / `session.fork` 接受
-> `worktree: bool?`。`create` 的 `None` 现在表示“首条 prompt 时自动建英文名 worktree”，
-> `Some(true)` 立即建，`Some(false)` 共享；fork 的 `None` 仍在 repo 内自动建。
-> `eixd/src/worktree.rs` 用 `git rev-parse --git-common-dir` 解析主仓库（支持 subdir / linked
-> worktree，canonicalize 后比较），`git worktree add -b eix/<slug> .worktrees/<slug>`；slug
-> 来自 session 名，冲突时加 `-N`。worktree 路径存 `sessions.worktree`，fork 未指定新
-> worktree 时继承源值。`session.worktree.create {session_id, name?}` 把已有 session
-> 移入新 worktree（TUI `/new-worktree`，已有 worktree 时返回 `invalid_params`）；
-> `eix worktree list` / `remove SESSION [--force]` 对
-> `session.worktree.remove`：先确定主仓库再 `git worktree remove [--force]`，成功后
-> `set_session_cwd(repo_root)` 并清空 worktree；dirty 且没 `--force` 时返回 `removed:false`。
-> `.worktrees` 已在快照排除表里，避免把 worktree 自身复制进快照。
->
-> 子 agent 已落地（2026-10-18）：模型工具 `spawn_agent {label, prompt}` 由 daemon 建 child
-> session（`origin = agent`、`parent_id`、名字 `parent/<label>-N`、cwd 继承），只读工具集
-> （`exec_command` / `view_image` / `lsp_diagnostics` / `use_skill` 等）；
-> agent session 在 `run_tool_call` 里对写工具
-> 直接拒绝，深度上限 1（child 不能再 spawn）。同一 assistant 批次里的多个 `spawn_agent`
-> 用 `tokio::spawn` 并发跑，默认上限由 `[tools] max_parallel_subagents` 配置（默认 32，支持
-> 2/4/8/16/32/64/128/256）；TUI `/subagents` 在有子 agent 时打开实时活动 picker，
-> `/subagents limit` 或 `/subagents <n>` 调整并发上限并通过 `config.subagents` RPC 覆盖运行时值（不写回配置）。
-> 同一批次里连续的只读调用（风险分析判定只读、权限决定为 allow 的 `exec_command`）在段内
-> 并发执行；写入、审批和交互调用作为屏障，结果按调用顺序回填；写入结束后合并收集一次
-> LSP 诊断，避免逐文件等待。
-> 纯只读 + `spawn_agent` 批次会先启动 child，再与读取并行；含写入或不可证明只读调用的批次
-> 会在最后一个此类调用完成后启动 child，并与尾随只读调用重叠，避免 child 观察半写入状态。child 使用精简
-> 只读 system prompt，而不是重复完整父 prompt；同时复用父 turn 的 instructions/workspace
-> 快照（与父 turn 每轮所用快照一致，文件读取仍读实时内容），避免大规模 fan-out 重复
-> walk/git。child 的完整 turn 写进自己的事件日志，失败作为
-> 普通 tool 结果返回，不打断父 turn。TUI 在父 transcript 里用 subagent 卡片显示；
-> 点击卡片会在新 pane 打开 child session；child transcript 底部有可点击的
-> `← parent agent`，点击回到父 agent。
->
-> Neovim 集成不再内置（2026-10-27）：`eix nvim`、内嵌 Lua 前端和 headless e2e 已移除；
-> daemon 继续提供换行 JSON-RPC、`session.subscribe` 和 `session.events`，插件作者按
-> [`docs/nvim.md`](docs/nvim.md) 自行实现前端。
->
-> 远程 attach 已落地（2026-10-18）：`[server] tcp` / `token`（env `EIX_TCP` / `EIX_TCP_TOKEN`），
-> 设置 `tcp` 时 token 必填（配置校验拒绝空值）。daemon 用泛型 `serve<S: AsyncRead + AsyncWrite>`
-> 同时处理 Unix 和 TCP；TCP 连接首请求必须是 `auth {token}`，`secret_eq` 做常数时间比较，
-> 失败返回 `unauthorized` 并断开，认证前不广播任何事件。Unix 保持免认证。CLI/TUI 的
-> `--tcp` / `--token` 选择 `Endpoint::Tcp`，`ensure_daemon` 对 TCP 端点不自动拉起本地 daemon。
-> 广播过滤已落地（2026-10-18）：连接可发 `session.subscribe {session_ids?}` 把广播收窄到
-> 指定 session（`null` 恢复全部）；`session.updated` 用 `id`、其余事件用 `session_id` 判定归属，
-> 无归属的事件（如 `stream.lagged`）放行。默认（不订阅）仍收到所有 session；外部 client
-> attach 后应只订阅自己打开的 session。
->
->
-> **P0 补齐（2026-10-19）**
->
-> 工具：只读与检索统一走 `exec_command`（`rg`、`find`、`sed`、`cat` 等），写入统一走
-> `apply_patch`（解析 `*** Begin Patch` 的 Add/Update/Delete，先校验全部文件再写入，并抓
-> 工作区快照）。`apply_patch` 在 workspace-write 模式下默认直接应用，`ask` 决策下阻塞审批；
-> 旧的独立读取/检索/编辑工具已移除，工具面只保留 `apply_patch` 与 `exec_command` 系列。
->
-> 扩展：`eix-core/src/commands.rs` 始终加载 `~/.config/eix/cmds`（兼容旧的 `commands/`）
-> 和项目祖先目录的 `.eix/cmds` / `.eix/commands`；命令就是提示词模板，嵌套目录映射为
-> `team/name`，frontmatter 支持 `description` / `agent` / `model`，模板支持 `$ARGUMENTS` 和
-> `$1..$9`。`[compations]` 可按 Claude Code / OpenCode / Codex CLI / Gemini CLI / Pi 分别打开
-> 外部 commands / prompts（Gemini TOML 的 `{{args}}` 转为 `$ARGUMENTS`）。`eix-core/src/agents.rs`
-> 同样加载原生 agent 与可选兼容 agent，frontmatter 支持 `role` / `model`，
-> 正文追加到 system prompt；内置 `explore`。`session.agent` 持久化到
-> `sessions.agent`，`spawn_agent` 接受 `agent` 参数；执行能力只由 session mode 决定。
->
-> 模型：`[providers.<name>]` 提供命名 OpenAI 兼容 endpoint，恰好一个 provider 设置
-> `default = true`；表名即选择前缀。`/model` 自动拉取每个 provider 的 `/models`，选择 id 为
-> `<provider>/<api-model-id>`。`[[models]]` 仍可手动固定模型、补充成本/上下文/variants，或用
-> `provider` 复用命名 endpoint。timeout / retry / context_tokens / system_prompt / prompt_profile /
-> persistent_mode 属于独立的 `[provider_runtime]`，不重复放在每个 provider 表里。`prompt_profile`
-> 是 `default` 或 `concise`，仅在 `system_prompt` 未设置时选用内置提示词；`persistent_mode`
-> 默认 false，为 schedule/heartbeat 等会自动恢复 session 的集成追加续接契约。
-> `Config::route` 解析 provider 前缀和 `id#variant`，变体作为 `reasoning_effort`
-> 发送；未指定变体时默认 `medium`，保留值 `#none` 表示不发送。`model.list` / `session.model` /
-> `/model` picker（含变体行）已接入；`turn.completed`
-> 带 `usage` / `cost` / `duration_ms`，用于内部统计与状态消息。
->
-> 角色模型：`[model_roles]` 的 `plan` / `execute` 复用同一套 `/model` id。
-> `execute` 用于普通主会话 turn、`spawn_agent` 子会话，以及标题、压缩、权限分类等后台
-> 调用；`plan` 只用于 `SessionMode::Plan` 的主会话 turn。Plan 模式的优先级是
-> session 的 `/model-plan` → `plan` → session 的 `/model` → `execute` → daemon 默认模型
-> （含 `model.use` 运行时覆盖）；非 Plan 模式是 session 的 `/model` → `execute` →
-> daemon 默认。`/model-plan default` 清除 session pin 并回退，不报错。子代理选择顺序是
-> agent frontmatter `model:` → 父 session 的 `/model` → `execute` → daemon 默认，不会继承
-> 父 session 的 Plan 模型，因此父会话用昂贵模型规划时，探索子代理仍使用便宜模型。
-> `model_roles` 属于可信全局配置，项目层会被忽略并记录安全警告。
->
-> MCP：`eixd/src/mcp.rs` 实现 stdio JSON-RPC 客户端，`[mcp.servers.<name>]` 懒启动并缓存进程。
-> `tools/list` / `resources/list` / `resources/templates/list` / `prompts/list` 都支持分页
-> cursor；工具名为 `mcp__<server>__<tool>`，始终需要审批（`auto` / `full` 除外），执行前抓树
-> 快照；资源、resource template 与 prompt 通过只读的 `mcp_list_resources` /
-> `mcp_list_resource_templates` / `mcp_read_resource` / `mcp_list_prompts` / `mcp_get_prompt`
-> 暴露，不需要审批。MCP 工具默认不进基础请求，由 `tool_search` 按需发现（见 §19 工具发现）。
-> `notifications/*/list_changed` 标记缓存失效，下次 turn 或 `/mcp` 刷新。
-> `allowed_tools` / `denied_tools` 支持 `*` / `?`（`*` 也匹配 `/`，deny 优先）；`mcp.list` 与
-> `/mcp` 显示状态、工具/资源/prompt 数量和错误。
->
-> Plugins：`eix-core/src/plugin.rs` 定义 `eix-plugin.toml`（schema / API v2）、`PluginConfig`、
-> `PLUGIN_API_VERSION = 2`、JSON-RPC 2.0 DTO 和 content blocks；`eixd/src/plugin/` 由
-> `mod.rs`（注册表与生命周期）、`client.rs`（进程与多路复用）、`host_api.rs`（能力 API）
-> 组成。每个启用的 server plugin 启动一个子进程并完成 `initialize` 握手；只有声明式命令的
-> 包不启动进程。manifest 的 capabilities 是申请，全局 config 的 `capabilities` 是授权
-> （可收窄、不可扩大）；未授权的贡献会让启动失败。
-> 工具暴露为 `plugin__<plugin>__<tool>`，默认走 `RiskCategory::Plugin` 审批并抓树快照
-> （显式 `allow` 规则或 `full` 模式除外；`auto` 分类器不放行），
-> `plan` / sub-agent 不可见；命令暴露为 `plugin/<plugin>/<command>`，支持提示词模板和
-> manifest 声明式命令，action command 尚未启用。请求按 id 多路复用，慢工具不会阻塞事件或
-> 同插件的第二个调用；超时会发送 `$/cancel`。
-> 事件通过 mpsc fire-and-forget 投递，慢插件不会阻塞 turn；storage 由 `plugin_kv` 表按
-> 插件名和 `global` / `workspace:<path>` 隔离，每个插件限制 10,000 行 / 16 MiB。
-> `plugin.list` / 工具 / 命令刷新会检测子进程退出并转为 `failed`、移除其贡献；daemon
-> 退出时发送 `shutdown` 通知，500ms 后强制回收。项目层 config 在 merge 前删除
-> 整个 `plugins` 表。进程边界只隔离崩溃，不是 OS sandbox：插件仍以 daemon 用户权限运行。
-> TUI widget host、action command、hooks / UI / rpc / network / workspace / secrets API 仍是后续阶段。
->
-> Session 管理：`session.archive` / `session.delete` / `session.export` / `session.import` /
-> `session.timeline` / `session.rewind_to` / `session.undo` / `session.redo` / `session.todos`
-> RPC；archive 是持久化标记且默认列表隐藏，delete 级联事件/草稿/搜索，export/import 保留
-> 事件 seq（压缩范围仍然有效）。rewind 用 `events.undone` 批次标记隐藏任意可见 user turn
-> 及其后的事件，并同步 FTS 索引；`scope` 决定是否隐藏对话、是否把该范围的可见 snapshot
-> 逆序重放来回滚工作区。回滚前会抓一份 tree snapshot 存入 `undo_snapshots`，`/redo` 用它
-> 把文件也恢复；files-only 回滚不隐藏事件，但仍占用一个 rewind round，因此也能 redo。
-> 快照缺失、被 prune 或 `tools.snapshots` 关闭时在结果里给出 warning，而不是静默失败。
-> `context.info` 返回只读 token ledger（sector 预算、entry、trimmed 数），供 `/context`
-> 渲染。`session.diff` / `doctor.report` 分别服务 `/diff` 和 `/doctor`；`session.goal` +
-> `session_goals` 表让 goal 跨轮注入上下文，`schedule.*` + `session_schedules` 表由 daemon
-> 每秒检查、仅在 session 空闲时提交（loop 先推进 `next_at`，once 先删除，避免失败后反复
-> 重试）。TUI 对应 `/rewind`（`/undo` 别名）、`/revert`、`/redo`、`/context`、`/effort`、`/branch`、
-> `/rename`、`/diff`、`/doctor`、`/goal`、`/loop`、`/schedule`、`/timeline`、`/archive`、
-> `/delete`（立即删除）、`/todos`；JSON 导出/导入仅保留 CLI
-> 的 `eix export` / `eix import`。
->
-> Skills：`eix-core/src/skills.rs` 始终加载内置 `frontend` / `engineering` / `review` 和原生
-> `.eix`，再按 `[compations]` 开关加载 Claude Code / OpenCode / Codex CLI / Gemini CLI / Pi 的
-> `<name>/SKILL.md`（`.agents/skills` 由 Gemini 或 Pi 开关启用；同目录原生 `.eix` 优先）。
-> system prompt 只放紧凑的 `<available_skills>` 目录（名称、截短后的 description、path；总预算
-> 为上下文的 2% 或 8 KiB，超限时先截 description，再省略条目），`allowed_tools` 只在
-> `use_skill` 的返回体出现。模型用只读 `use_skill {name, arguments}` 按需取正文，正文展开
-> `$ARGUMENTS` / `$1..$9`。
-> `allowed-tools` 支持通配，加载后在本 turn 内限制工具（并集，`use_skill` 始终可用，下一条
-> user prompt 清空）；Claude 风格工具名映射到 eix 名称。TUI `/skills` 是带正文预览的 picker。
-> Post-write formatter：默认按扩展名从内置表（Go/Rust/Python/JS/TS/C/C++/Shell/Lua/TOML/
-> SQL/Terraform/Nix/Kotlin/Swift/Dart/Elixir/Haskell/OCaml/Scala/Ruby/PHP/R/Zig/Nim/V/Crystal/
-> Gleam/Elm/Clojure/Solidity/Cairo/GDScript/Jsonnet/CMake/Markdown/JSON/YAML/HTML/CSS/GraphQL/
-> Proto 等）选择，缺失的可执行文件静默跳过；显式 `[[formatter]]` / `formatter` 条目优先，命令
-> 不存在时回退到内置候选，`command: None` 可禁用某扩展，`formatter_defaults = false` 关闭内置
-> 回退。直接写入、blocking apply、staged apply 后运行
-> （`$1` 为路径，按顺序首个匹配，失败只附注）。`update_plan` / `webfetch` / `websearch`
-> 为新增工具；`update_plan` 是 daemon 内存态任务表，网络工具无 API key（DuckDuckGo HTML），
-> 读取结果会截断。
-> TUI 支持 `[theme]` 调色板、`[keys]` 全局 / TUI 动作与 leader 覆盖（输入框的 vim 编辑键仍由编辑器
-> 自己处理），以及 prompt 里的
-> `!<cmd>`：直接执行 shell（同样沙箱、先抓 tree snapshot、只读 session 拒绝），命令和输出写入 tool 事件。
->
-> 图片：`prompt.submit` 接受 `images: [path]`，daemon 经 `resolve_path_in` 校验后按 SHA-256 写入
-> `<data>/blobs/<前两位>/<hash>`，事件只存 blob id / MIME / 大小；`ChatMessage::to_wire` 把带图
-> 消息编成 OpenAI 多模态 content 数组（text + image_url data URL），文本消息仍保持字符串
-> content。旧的内联 base64 事件仍可回放；export 会内联图片，import 重新落 blob。默认最多 4 张、
-> 每张 8 MB、无引用 blob 保留 30 天（`[images]` 可调），启动/删除 session/后台每 6 小时 GC。
-> TUI `/image`、直接粘贴/拖入路径或 `file://` URI、CLI `eix send --image` 是入口。
->
-> LSP：默认内置 bash/cpp/css/go/html/json/lua/markdown/python/rust/sql/toml/typescript/yaml
-> 的 server 定义，无需配置；显式 `[lsp.servers.<name>]` 与内置列表合并，同名项覆盖。
-> `eixd/src/lsp.rs` 是精简 stdio 客户端（Content-Length framing），按 server+workspace root
-> 懒启动并缓存；写入/编辑/apply 成功后收集 `textDocument/publishDiagnostics`，作为附注追加到工具
-> 输出，`lsp_diagnostics` 只读工具可主动查询。`lsp.workspace` 扫描 workspace（默认 200 文件、上限
-> 2000，跳过 `.git` / `target` / `node_modules` 等，最多 2000 条诊断、5 秒收集窗口），仅保留
-> RPC 能力。初始化失败按 key 缓存；配置热重载 `clear()` 后重建。只支持 diagnostics，不支持
-> completion/hover/rename。
+- **2026-10-18 前端形态**：放弃把 Neovim 嵌成前端，改为内置 TUI（自研 Vim 模态输入框，按键
+  零往返）加外部 Neovim 插件走 JSON-RPC；`eix nvim`、内嵌 Lua 前端与 headless e2e 已于
+  2026-10-27 移除，daemon 保留 `session.subscribe` / `session.events`，见 §5.4。
+- **2026-10-18 布局**：移除左侧常驻 session 栏，pane 占满 body；历史 session 只经浮动 picker
+  打开。normal 模式的单键编辑命令全部留给编辑器，TUI 动作一律走 leader（默认 `Space`）。
+- **2026-10-18 工具面收敛**：读和检索统一 `exec_command`（`rg` / `find` / `sed` / `cat`），写统一
+  `apply_patch`，独立的读 / 写工具移除。staging store 只服务历史 pending 补丁，新的模型编辑不再
+  生成 staged patch。
+- **2026-10-19 P0 补齐**：commands / agents、`[providers.<name>]` + `[model_roles]`、MCP、
+  插件、session 管理（archive / delete / export / import / timeline）进入主线。
+- **2026-10-25 git picker**：worktrees（`Space w`）与 branches（`Space b`）合并为 `Space g`，
+  daemon 新增 `git` provider。
+- **2026-10-26 内容搜索**：daemon 新增 `grep` provider，TUI 用 `Space s`；leader 连带调整
+  （sessions → `Space g`、timeline → `Space h`、git → `Space G`）。
+- **2026-10-28 审批默认值**：`build` / `auto` 下工作区内的低 / 中风险 `apply_patch` 直接应用，
+  仍保留快照与 patch 记录；TUI 审批改用 side-by-side diff，窄宽回退 unified。
+- **2026-10-30 入口合并**：sessions 与「新建」合并为 `Space o`（已打开则聚焦），git 回到
+  `Space g`；`/files` 更名 `/fzf`；`Space c` 改为 colorscheme picker，关闭 pane 用 `q`；
+  `Space m` 解绑，模式切换只留 `Tab` / `Shift-Tab` 与 `/perm`；subagent 不再占用 leader 键。
+- **2026-11-06 侧栏**：`/stats` 固定在 `Space w`，内容搜索保持 `Space s`（`Space e` 不再绑定）。
 
 ## 17. 待定
 
@@ -1321,62 +962,10 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 本节是从 README 合并过来的详细操作与实现参考，补充前文的设计决策；两者冲突时以代码和
 `crates/eix-core/src/protocol.rs` 为准。
 
-### 19.1 TUI 键位与 prompt 命令
+### 19.1 prompt 命令与卡片键位
 
-#### 全局与窗口
-
-| 快捷键 | 功能 |
-| --- | --- |
-| `F1` | 打开/关闭可搜索帮助（任意模式） |
-| `Ctrl-T` | 切换 reasoning：low / medium / high（任意模式） |
-| `Ctrl-/` | 模型 picker（任意模式；部分终端为 `Ctrl-_` / `Ctrl-7`） |
-| `Ctrl-1` … `Ctrl-9` | 跳到第 N 个已打开 session / tabby tab（`Ctrl-7` 通常留给模型 picker） |
-| `<` / `>` | 转录区 / 输入框 normal：上一个 / 下一个 pane（`Shift+,` / `Shift+.`） |
-| `Ctrl-W` `Ctrl-W` | 转录区 / 输入框 normal：1 秒内连按两次聚焦下一个 pane |
-| `Z` | normal / 转录区退出 |
-| `q` | normal / 转录区关闭当前 pane（最后一个 pane 保持打开） |
-| `Ctrl-C` / `Ctrl-D` | 任意模式退出（先保存草稿） |
-| `Esc Esc Esc` | normal 模式：中止运行中的 turn，或进入转录区 |
-
-#### 输入框 / 转录区
-
-| 快捷键 | 功能 |
-| --- | --- |
-| `i` | 聚焦输入框并进入 insert 模式 |
-| `Esc` | 输入框：回到 normal 模式 |
-| `:` | 打开命令行 |
-| `/` / `?` / `#` | 搜索当前 transcript；`n` / `N` 跳下一个 / 上一个，`Esc` 清除 |
-| `Enter` | insert 模式发送（turn 运行中自动排队）；normal / 转录区把当前 session 提到第一位 |
-| `Ctrl-J` | insert 模式换行 |
-| `Ctrl-P` | 命令面板（输入框 normal / 转录区；按常用 / 功能分组，分组标题不参与选择） |
-| `Tab` | 输入框 normal / 转录区：Chat → Plan → Build → Auto → Full 循环 |
-| `Shift-Tab` | 反向循环：Build → Plan → Chat → Full → Auto |
-| `j` / `k` | 转录区滚动；输入框 normal 下移动草稿行 |
-| `Ctrl-J` / `Ctrl-K` | 输入框 normal：浏览已提交的 prompt 历史 |
-| `gg` / `G` | 转录区顶部 / 跟随末尾 |
-| `PageUp` / `PageDown` | 翻页 |
-| `Ctrl-B` / `Ctrl-U` | 快速向上翻页（`Ctrl-F` 向下） |
-
-#### Leader（默认 `Space`，可配置）+ 键
-
-| 快捷键 | 功能 |
-| --- | --- |
-| `Space o` | session picker：已打开则聚焦，否则开新 pane |
-| `Space n` | 新建 session（有 worktree 则复用） |
-| `Space W` | 把当前 session 移入新 worktree |
-| `Space c` | colorscheme picker |
-| `Space x` | 取消当前 turn |
-| `Space a` | 跨 session 审批收件箱 |
-| `Space f` | 文件 picker |
-| `Space s` | 搜索文件内容并插入 `@path:line` |
-| `Space g` | git 窗口（files/branches/commits/stash） |
-| `Space h` | 用户输入 timeline picker |
-| `Space b` | 后台进程列表 |
-| `Space v` | horizontal 布局 |
-| `Space t` | tabby 布局 |
-| `Space r` | fibonacci 布局 |
-| `Space d` | hacker 布局（dwm 层叠卡片） |
-| `Space l` | 循环切换布局（`fibonacci-diagonal` / `grid` / `stack-hori` / `stack-vert` 也在这里） |
+键位总表见 §7（全局、输入条、转录区、leader），picker 键见 §8；本小节只保留参考型内容：
+审批 / 问题卡片的键、命令行快捷键，以及 prompt 命令全表。
 
 #### 审批 / 问题卡片
 
@@ -1456,13 +1045,13 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/model [id]` | 打开可搜索的模型 picker：合并默认 provider 的 model、所有 `providers.*` 自动拉取的 `/models` 和 `models:`（含变体行）；直接 `/model provider/model#variant` 可固定到某个模型 |
 | `/model-plan [id]` | 为当前 session 固定 Plan 模式模型（同样支持 picker 与 `id#variant`）；`default` 清除，回退到 `model_roles.plan` 或 `/model` |
 | `/agents [name]` | 选择当前 session 的 primary agent；`build` / `plan` 是内置的 |
-| `/subagents [n|limit]` | 有子 agent 时打开实时 picker（搜索 child，右侧预览事件/工具调用/流式 thinking 与 answer，`Enter` 在新 pane 打开）；`limit` 或 `<n>` 调整 daemon 当前运行时的 `spawn_agent` 并发上限（默认 32，可选 2/4/8/16/32/64/128/256，仅本次 daemon 生命周期，`/reload` 或重启后回到配置文件默认值） |
+| `/subagents [n\|limit]` | 有子 agent 时打开实时 picker（搜索 child，右侧预览事件/工具调用/流式 thinking 与 answer，`Enter` 在新 pane 打开）；`limit` 或 `<n>` 调整 daemon 当前运行时的 `spawn_agent` 并发上限（默认 32，可选 2/4/8/16/32/64/128/256，仅本次 daemon 生命周期，`/reload` 或重启后回到配置文件默认值） |
 | `/mcp` | 打开 MCP server picker（搜索 server，右侧显示命令、工具数、错误；`Space` 在启用/停用之间切换并写回配置） |
 | `/reload` | 重新读取 daemon 的分层配置（等价于 `config.reload` RPC），并重新加载自定义 Markdown 命令 |
 | `/colorscheme` | 打开 colorscheme picker：`↑`/`↓` 或 `Ctrl-J`/`Ctrl-K` 实时预览，`Enter` 应用并在退出时保存，下次启动自动恢复，`Esc` 取消并恢复原配色 |
 | `/skills [name] [args]` | 打开 skill picker（右侧预览正文）；选中后插入 `@name`；带名字时插入 `@name`，额外参数附在后面 |
 | `/todos` | 打开任务列表 picker（搜索任务，显示状态和详情；内存态，daemon 重启后清空） |
-| `/image [path|clear]` | 不带参数时打开可搜索的图片 picker（png / jpg / jpeg / gif / webp），`Enter` 把图片挂到下一条 prompt 并插入 `@路径`；带路径直接挂载（最多 4 张、每张 8 MB），`/image clear` 清空；也支持直接粘贴或拖入路径 / `file://` URI |
+| `/image [path\|clear]` | 不带参数时打开可搜索的图片 picker（png / jpg / jpeg / gif / webp），`Enter` 把图片挂到下一条 prompt 并插入 `@路径`；带路径直接挂载（最多 4 张、每张 8 MB），`/image clear` 清空；也支持直接粘贴或拖入路径 / `file://` URI |
 | `/timeline` | 当前 session 用户输入历史，按时间倒序；带时间戳、搜索和完整预览，`Ctrl-J/K` 或 `Ctrl-N/P` 选择，`Enter` 跳到对应消息位置（`Space h` 同效） |
 | `/archive` | 归档当前 session（从 picker/列表隐藏，事件保留） |
 | `/delete` | 立即删除当前 session（不再二次确认） |
@@ -1670,8 +1259,9 @@ session workspace 可写；`sandbox_read_paths` 里的工具链缓存逐个只�
 `bwrap` 未安装时 `sandbox = "auto"` 会把需要沙箱的命令降级为强制审批，`required` 直接
 阻断，`off` 完全关闭沙箱。`eix doctor` 会显示规则数量、网络和 bwrap 状态。
 
-`build` 对未命中规则的默认 `ask` 仍然询问；`auto` 把这些调用交给意图分类器，只有高置信度、
-与当前请求直接相关的安全步骤才放行，超时 / 非法输出 / 低置信度仍然询问；`full` 直接放行。
+`build` 对未命中规则的默认 `ask` 仍然询问；`auto` 先把这些调用过静态风险筛：低风险 ask
+直接询问，被风险分析器判为 `medium` / `high` 的才交给意图分类器，只有高置信度、与当前请求
+直接相关的安全步骤才放行，超时 / 非法输出 / 低置信度仍然询问；`full` 直接放行。
 三者都不会绕过硬拒绝、`deny` / 显式 `ask` 规则、`plan` 的只读上限或“必须沙箱”的失败路径
 （`full` 在无 sandbox 时是例外）。一次 turn 不设固定工具往返上限，由模型自行结束
 或用户中断；重复工具批次仍会被 doomloop 守卫终止。
@@ -2124,73 +1714,23 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
 
 ## 20. 实现状态
 
-以下清单记录当前已落地的能力，更早的阶段计划见 §16；这不是稳定 API 承诺，具体以代码和
-`protocol.rs` 为准。
+> 只列结论；实现细节见 §19，阶段计划与设计转向见 §16。这不是稳定 API 承诺，
+> 以代码和 `crates/eix-core/src/protocol.rs` 为准。
 
-- [x] 设计文档 v0.1
-- [x] workspace 骨架
-- [x] 自研 Vim 风格输入框（normal / insert / visual、motion + operator + count、undo/redo、leader `<Space>xx`，无子进程；`y`/`yy` 与 `dd`/visual `d` 自动复制到系统剪贴板）
-- [x] daemon + OpenAI 兼容 provider（流式 SSE、取消、错误处理）
-- [x] session 事件日志 + SQLite 持久化 + attach 协议（事件流广播）
-- [x] `eix` CLI（chat / send / log / ls / new / rename / abort / approve[--hunks] / deny / answer / doctor）
-- [x] TUI v1（多 pane 自动平铺、焦点切换、转录、session 栏、fuzzy picker、多行输入、流式跟随）
-- [x] 转录 Markdown 渲染（强调、代码、列表、引用、表格、链接点击、终端图片缩略图/占位、Unicode 行内公式与 2D 块级公式）
-- [x] 转录鼠标选择 + 松开自动复制（native clipboard helper，失败时 OSC 52；右上角短暂确认）
-- [x] 工具调用 + 审批门禁（`apply_patch` / `exec_command`、workspace 沙箱、审批卡片）
-- [x] 写入前 Vim 风格 side-by-side diff 预览（左旧右新、语法高亮、窄宽回退 unified；TUI 卡片、`d` 全屏审阅、`eix chat` / `eix log`）
-- [x] stale-write 冲突检测（stage 后文件被外部修改 → `patch_conflict`，不会覆盖）
-- [x] hunk 级审批（TUI `d` 审阅里勾选 hunk，daemon 按选择应用部分改动）
-- [x] attention 标记（后台 pane 高亮、`a` 跳转、审批卡片重放）
-- [x] 外部 attention 通知（`[notifications]` command + TUI 终端铃、冷却、重放）
-- [x] bubblewrap 沙箱（`exec_command` 默认隔离，`[tools] sandbox` 可配，写入只限 workspace）
-- [x] 补丁审批与 staging store（`patch.apply` / `patch.reject`、冲突检测、跨重启恢复历史 pending 补丁）
-- [x] 执行前快照（`apply_patch` 目标文件 / `exec_command` 整个 workspace，`snapshot` 事件，保留 20 份）
-- [x] 自动上下文管理（sector 预算 / token 记账、AGENTS.md + workspace 注入、自动 drop / pin / compact）
-- [x] process view（daemon 托管后台进程、`exec_command` / `write_stdin`、流式输出与日志、TUI `P`、`eix ps/tail/kill`）
-- [x] fork / rewind（按消息裁剪历史复制到新 session；`eix rewind` 还会按快照倒序回滚工作区，并报告无法恢复的改动）
-- [x] git worktree（默认共享工作区；`eix new --worktree` 新建隔离 session，TUI `/new-worktree` 把当前 session 移入 `.worktrees/<slug>`，`eix worktree list|remove`）
-- [x] 集成队列（`ready` 工具 / `eix ready`、rebase → 测试 → base ff merge、冲突/测试失败注入修复、退避重试与 `eix integrate`）
-- [x] 子 agent（`spawn_agent`、只读工具集、并发批次、深度上限 1、独立事件日志）
-- [x] `request_user_input`（1-3 个问题、每题 2-3 个选项、TUI 多 tab + Other 自由输入、阻塞式交互、`eix answer <id>=<value>` / `eix answer N` 无头回答）
-- [x] 编辑器插件协议接口（Unix socket / TCP JSON-RPC、`session.subscribe`、`session.events`；见 `docs/nvim.md`）
-- [x] 远程 attach（TCP + 强制 token、首请求 `auth`、CLI `--tcp/--token`）
-- [x] 按连接过滤广播（`session.subscribe`，`null` = 全部；client 可只订阅自己打开的 session）
-- [x] 审批增强（`e` 编辑 staged 内容、`o` 打开真实文件、`r` 带理由拒绝、`<Space>a` 跨 session 审批 inbox、风险标签）
-- [x] 审批/提问卡片改为 Markdown checkbox 列表（`Ctrl-J/K` / `j/k` 选择、`Enter` 执行、`1-9` 直选、首项推荐；prompt 聚焦和 `tabby` 布局下按键优先给卡片）
-- [x] `eix pick`（fzf/rofi 友好的按行输出）、`eix status [--json]`、`eix approvals`
-- [x] 输入草稿持久化（`draft.get` / `draft.set`，按 session，重启/重连可恢复）
-- [x] 客户端通知（后台 attention 在底部状态栏居中提示，可选 `bell`，不弹桌面通知）
-- [x] 日志脱敏（`redact`：Bearer / `sk-` / 敏感键赋值）与 provider 上下行可逆脱敏
-- [x] GitHub Actions CI（fmt / clippy `-D warnings` / test；无 git 时自动 skip）
-- [x] session 执行模式（`chat` / `plan` / `build` / `auto` / `full`；`session.mode` 支持临时切换并记录事件；旧库从 permission/agent 自动迁移）
-- [x] 显式权限规则（`[[tools.rules]]`：工具名 + 路径 glob + argv 前缀 / 正则 / signature；deny 全局优先、按具体度选择、项目配置只能收紧）
-- [x] 统一风险分析与审计（只读命令分析、硬 deny、network/secret 保护、`permission_evaluated` 事件、审批 scope / risk UX、`external_directory`）
-- [x] `auto` 意图分类器（固定启用、使用 session 模型、内置 timeout / confidence / max risk / cache；只把默认 ask 降为 allow，失败回退询问；审计写入 `permission_evaluated.classifier`）
-- [x] 自动压缩（超过 `auto_compact_threshold` 时总结旧 turn，保留最近 N 轮；`context_compacted` 事件）
-- [x] 配置分层 + 占位符 + 热重载 + `cli.json`（全局 → 祖先 `.eix/config.toml`、`{env:}` / `{file:}`、mtime 轮询 + `/reload`、项目默认 model/agent/mode）
-- [x] session 管理（undo/redo、export/import、delete、archive、timeline、队列 `rm`/`move`；CLI `eix undo/redo/export/import/delete/archive/timeline`）
-- [x] Skills（原生 `.eix` + 可配置 Claude Code / OpenCode / Codex CLI / Gemini CLI / Pi 兼容、system prompt 摘要 + `use_skill {name, arguments}`、`$ARGUMENTS` / `$1..$9`、`allowed-tools` 单 turn 限制、带预览的 `/skills` picker）
-- [x] 写入后 formatter（`[[formatter]]` command/extensions/timeout；按顺序首个匹配；直接写入与 staged apply 都生效）
-- [x] `update_plan` 任务计划 + `web_fetch` / `web_search` 网络工具
-- [x] 可配置 TUI 调色板（`[theme]`，颜色名 / hex / ANSI 索引）
-- [x] HTTP API（`[server] http`；`/health`、`/openapi.json`、`/pair`、`/stats`、POST `/rpc`、SSE `/events` + `session_id` 过滤，Bearer token、CORS/OPTIONS；`eix-sdk` 类型化 Rust client、`clients/ts` 无依赖 TypeScript client）
-- [x] 客户端配对（`eix pair [--name]` / `pair list` / `pair revoke`；一次性 code、SHA-256 token、60 秒 20 次失败限流、撤销即时生效）
-- [x] 图片附件（`eix send --image` / TUI `/image` / 粘贴拖入路径或 `file://`，OpenAI 多模态 content，SHA-256 blob 存储、保留/GC、export/import 往返）
-- [x] 可配置全局 / TUI / leader 快捷键（`[keys] action = "Ctrl-x"`、`action = "leader N"` 或逗号分隔的 `"Ctrl-x, F2"`，含命名键/F1-F12；overlay 导航键固定）
-- [x] LSP diagnostics（内置常见语言 server、懒启动 stdio client、写入后附诊断、`lsp_diagnostics`、`lsp.workspace` 全工作区扫描 RPC；可按语言覆盖）
-- [x] prompt `!<cmd>` 直接执行 shell（sandbox + snapshot + 只读拒绝，保留 tool 事件）
-- [x] Neovim 插件集成文档（`docs/nvim.md`：传输、消息格式、常用请求/通知、最小 Lua 传输层）
-- [x] 输入框 `@` 打开文件 picker（`picker.query` 的 `files` provider）、两次 `Esc` 回转录区、长草稿自动增高（默认 3 行，总高上限 12 行）
-- [x] 草稿镜像（编辑器变更同步到 `draft.set`，切 session 时从 daemon 回填）
-- [x] 统一 picker 体系（单一 overlay + 右侧预览；`picker.query` 提供 files / grep / git / worktrees / branches，`o`/`Ctrl-P`/`g`/`s`/`@` 入口）
-- [x] 工具面收敛（`apply_patch` 合并 write/edit/patch，`exec_command` 承接读/搜/列并鼓励 `rg`/`fd`/`sed`/`nl`，`write_stdin` 轮询长任务，`view_image` 视觉检查；截断提示续读行、二进制输出摘要、`..`/symlink 逃逸拒绝）
-- [x] 自定义 Markdown 命令（`~/.config/eix/cmds`、项目 `.eix/cmds`，兼容旧 `commands` 目录；`/name` 快速调用、`$ARGUMENTS` / `$1..$9`、frontmatter `description`/`agent`/`model`）
-- [x] 自定义 Markdown agent（`~/.config/eix/agents`、项目 `.eix/agents`；`role`/`model`，`/agents` 选择 primary、`spawn_agent agent:` 选择 subagent）
-- [x] 多 provider 模型目录（`providers.*` 命名 endpoint、自动拉取 `/models`、`models[]` 手动补充成本/变体、`/model` 搜索切换；token usage 与成本记录在事件日志，不在状态栏常驻）
-- [x] Provider 原生协议（`kind` = `openai` / `anthropic` / `gemini`；Anthropic Messages、Gemini `streamGenerateContent`、工具调用、usage、reasoning 与 finish reason 归一；`model.list` 附带认证来源）
-- [x] Provider 凭据与登录（`eix auth login|list|logout`：API key 走 `--api-key`/`--stdin`/交互，OAuth 走配置驱动的 authorization-code + PKCE + loopback、token 自动 refresh；凭据存 `<data_dir>/auth/<provider>.json`，0600，daemon 按需读取）
-- [x] 运行时默认模型（`model.use` / `eix model use` / `/model global` 通过 `ArcSwap` 覆盖，`model.updated` 广播，不影响 pinned session，不写回配置）
-- [x] MCP stdio client（`mcp.servers.*`、懒启动、`tools/list` / `tools/call` / `resources/*` / `prompts/*`、分页、`list_changed` 刷新、`allowed_tools` / `denied_tools`、`mcp__server__tool` 审批 + 树快照、`/mcp` 状态）
-- [x] MCP Streamable HTTP（`url` / `headers`、JSON + SSE、`Mcp-Session-Id`、`MCP-Protocol-Version`、`mcp.reload`）与 OAuth（discovery、DCR、PKCE、loopback callback、token 刷新；`eix mcp auth/logout`）
-- [x] ACP 适配器（`eix acp`：initialize、session/new/load/close、prompt 流式、tool call、approval、request_user_input、模式切换、取消；stdin/stdout JSON-RPC + mock daemon e2e）
-- [x] 外部插件基础（`plugins.*`、`eix-plugin.toml`、`initialize` 握手、`plugin__*` 工具审批 + 快照、`plugin/*` 提示词命令、`session.*` 事件订阅、SQLite 插件存储、`plugin.list` / `plugin.commands` / `plugin.restart`；TUI widget host 与 action command 尚未实现）
+| 领域 | 已落地 |
+| --- | --- |
+| 内核与协议 | `eixd` daemon（SQLite 事件日志、attach / detach、广播、被 `eix` 自动拉起）；OpenAI 兼容流式（SSE / 取消 / 错误）；按连接订阅过滤（`session.subscribe`）；TCP + token 远程 attach |
+| TUI 与输入层 | 多 pane 自动平铺与焦点切换；自研 Vim 输入框（normal / insert / visual、motion + operator + count、undo、复制到剪贴板）；转录 Markdown / 公式 / 图片渲染，选择即复制、块折叠、`gf` / `gx`、fork / revert / rewind 菜单；统一 picker（sessions / files / grep / git / worktrees / branches / images / context）；草稿持久化、`@` 补全、自适应高度；attention 与通知；`[theme]` 与可配置键位；内嵌面板 `/stats`（`<Space>w`）、`/context`、`/timeline`、`/doctor` |
+| 工具、沙箱与审批 | 工具面收敛为 `apply_patch` + `exec_command` + `write_stdin` / `view_image` / `update_plan` / `web_fetch` / `web_search`；workspace 沙箱（`..` / symlink 拒绝、bubblewrap）；审批门禁（mode × rules、风险分析、`auto` 分类器、deny 优先）；side-by-side diff 审批、hunk 勾选、编辑 / 打开 / 拒绝；staging store；执行前快照、写入后 formatter、prompt `!<cmd>` |
+| Session 与上下文 | 五种执行模式；sector 预算与 token 记账、AGENTS.md 注入、自动 drop / pin / compact；fork / rewind / revert / redo 与工作区回滚；git worktree；集成队列（rebase → 测试 → ff merge）；session archive / delete / export / import / timeline / undo / redo；`request_user_input` |
+| 扩展系统 | 子 agent（`spawn_agent`）；Skills（原生 + 五种兼容）；Markdown 命令与 agent；MCP（stdio + HTTP、OAuth、`mcp__*` 审批）；外部插件（`eix-plugin.toml`、`plugin__*`、插件存储）；编辑器插件协议（`session.subscribe` / `session.events`）；LSP diagnostics；图片附件 |
+| Provider 与模型 | 多 provider 命名 endpoint 与 `/models` 自动拉取；`openai` / `anthropic` / `gemini` 原生协议；`eix auth` 与 OAuth 凭据（0600）；`model.use` 运行时默认模型（`ArcSwap`） |
+| 客户端、API 与集成 | CLI 子命令族；HTTP API（`/health`、`/openapi.json`、`/pair`、`/stats`、`POST /rpc`、SSE `/events`）；客户端配对与撤销；SDK（Rust / TypeScript）；ACP 适配器；Neovim 插件文档 |
+| 工程 | 配置分层 + 占位符 + 热重载 + `cli.json`；日志脱敏；GitHub Actions CI（fmt / clippy `-D warnings` / test） |
+
+### 20.1 尚未实现
+
+- [ ] 外部插件的 TUI widget host 与 action command（插件其余基础已落地，见 §19.4）
+- [ ] picker：diff hunks provider、多选（多文件 / 多 session / 多 hunk）、frecency 排序与
+      `#` 匹配度模式、文件语法高亮预览
+- [ ] 开放问题（默认模型端点、`@` 转义、远程广播默认范围）见 §17
