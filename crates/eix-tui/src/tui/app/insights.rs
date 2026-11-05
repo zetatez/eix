@@ -16,8 +16,6 @@ use super::*;
 /// horizontal dots, so extra cells only repeat them.
 const MAX_CHART_WIDTH: usize = 72;
 const CHART_HEIGHT: usize = 6;
-/// Room for the `1.0M ┤` axis label and its gutter.
-const AXIS_WIDTH: usize = 8;
 /// Narrowest report worth drawing. A sidebar takes a fifth of the frame, and on
 /// a small terminal that leaves very little after both borders; below this
 /// there is nothing to plot, only rows to clip.
@@ -85,8 +83,6 @@ fn diff_cells(added: usize, removed: usize, largest: usize, width: usize) -> (us
 pub(super) struct SectorUsage {
     pub name: String,
     pub tokens: usize,
-    pub budget: usize,
-    pub entries: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -94,7 +90,6 @@ pub(super) struct CacheUsage {
     pub prompt: u64,
     pub read: u64,
     pub written: u64,
-    pub steps: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -147,15 +142,12 @@ pub(super) fn collect(info: &eix_core::ContextLedgerResult, events: &[SessionEve
             .map(|sector| SectorUsage {
                 name: sector.sector.as_str().to_string(),
                 tokens: sector.tokens,
-                budget: sector.budget_tokens,
-                entries: sector.entries,
             })
             .collect(),
         cache: CacheUsage {
             prompt: info.cache.prompt_tokens,
             read: info.cache.cache_read_tokens,
             written: info.cache.cache_creation_tokens,
-            steps: info.cache.steps,
         },
         ..Data::default()
     };
@@ -285,9 +277,163 @@ fn tool_call_summary(tool: &str, arguments: Option<&Value>) -> String {
     tool.to_string()
 }
 
+/// Width of the label column. Values start in the same cell on every row, so
+/// the numbers line up down the sidebar instead of stepping in and out with the
+/// label's length. `write` and `spend` are the longest labels and set the width.
+const LABEL_COL: usize = 5;
+
+/// Width of the right-aligned value column. One fixed column is what makes the
+/// figures read as a column: every number in the panel, from `ctx` down to the
+/// last sector's token count, ends on the same cell. Eight cells fit the widest
+/// headline value (`900/1.0k`, `1.2k→900`) without truncation.
+const VALUE_COL: usize = 8;
+
+/// Width of the value column at this panel width. A narrow sidebar keeps the
+/// figures in their column and lets the text beside them give up cells, so the
+/// numbers never step in and out from row to row.
+fn value_col(width: usize) -> usize {
+    VALUE_COL.min(width.saturating_sub(LABEL_COL + 3)).max(1)
+}
+
+/// One metric: a short label, then its number right-aligned in the panel's
+/// value column. The shape lives in the charts below, which run the full width
+/// of the panel like this row does, so nothing has to be squeezed into the gap
+/// between a number and the edge.
+fn metric_row(
+    label: &str,
+    value: String,
+    width: usize,
+    label_style: Style,
+    value_style: Style,
+) -> Line<'static> {
+    let label = truncate(label, LABEL_COL);
+    // A value wider than its column is cut rather than allowed to shift the
+    // column on that row alone.
+    let value_col = value_col(width);
+    let value = format!("{:>value_col$}", truncate(&value, value_col));
+    Line::from(vec![
+        Span::styled(format!("{label:<LABEL_COL$}  "), label_style),
+        Span::styled(value, value_style),
+    ])
+}
+
+/// Pad `spans` so `tail` ends on the last cell of a `width`-cell row. Every
+/// ranked row goes through here, which is what keeps one numeric column across
+/// the two lists even when a name or a diff is shorter than its neighbours. The
+/// pad never has a floor: a minimum gap would push the tail past the edge on a
+/// very narrow sidebar, and clipping there would cut the unit off the number,
+/// while no space at all would weld the two columns into `c2500ms`. The head is
+/// shortened instead, and one cell stays reserved for the gap.
+fn append_right(mut spans: Vec<Span<'static>>, tail: Span<'static>, width: usize) -> Line<'static> {
+    append_right_spans(spans.split_off(0), vec![tail], width)
+}
+
+/// [`append_right`] for a tail that needs more than one colour, such as
+/// `+3 −1`. The tail is never truncated: it is the whole measurement, and a
+/// budget that squeezes it would turn `+3` into `+…`. The head gives up its
+/// cells instead.
+fn append_right_spans(
+    mut spans: Vec<Span<'static>>,
+    tail: Vec<Span<'static>>,
+    width: usize,
+) -> Line<'static> {
+    let tail_width: usize = tail
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    let budget = width.saturating_sub(tail_width + 1);
+    truncate_spans(&mut spans, budget);
+    let used: usize = spans
+        .iter()
+        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .sum();
+    // `truncate_spans` already reserved a cell for this gap, so the subtraction
+    // lands on at least one and the tail never pushes the row past `width`.
+    let pad = width.saturating_sub(used + tail_width);
+    spans.push(Span::raw(" ".repeat(pad)));
+    spans.extend(tail);
+    Line::from(spans)
+}
+
+/// Cut `spans` down to `budget` cells, dropping whole spans once the budget runs
+/// out and cutting the one that straddles the edge.
+fn truncate_spans(spans: &mut Vec<Span<'static>>, budget: usize) {
+    let mut used = 0;
+    let mut keep = 0;
+    for (index, span) in spans.iter().enumerate() {
+        let span_width = UnicodeWidthStr::width(span.content.as_ref());
+        if used + span_width <= budget {
+            used += span_width;
+            keep = index + 1;
+            continue;
+        }
+        let room = budget.saturating_sub(used);
+        if room > 0 {
+            spans[index] = Span::styled(truncate(&span.content, room), span.style);
+            keep = index + 1;
+        }
+        break;
+    }
+    spans.truncate(keep);
+}
+
+/// A section heading: the name on the left, the section's total on the right,
+/// and a leader rule between them. The rule carries the eye across the gap
+/// without a word, and the total ends on the same cell as the figures of the
+/// rows underneath, so the column reads straight down.
+fn section_row(
+    label: &str,
+    value: String,
+    width: usize,
+    label_style: Style,
+    rule_style: Style,
+) -> Line<'static> {
+    let label_span = Span::styled(label.to_string(), label_style);
+    let value_span = Span::styled(value, label_style);
+    let used = UnicodeWidthStr::width(label) + UnicodeWidthStr::width(value_span.content.as_ref());
+    let mut spans = vec![label_span];
+    // Two cells of padding keep the rule off both ends; below that the figure
+    // alone still lands on the right cell.
+    if width > used + 2 {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled("─".repeat(width - used - 2), rule_style));
+        spans.push(Span::raw(" "));
+    } else {
+        spans.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    }
+    spans.push(value_span);
+    Line::from(spans)
+}
+
+/// Cells of tree stub in front of a ranked name on a wide sidebar.
+const RANKED_LEAD: usize = 2;
+
+/// Columns for one ranked row: the name column and the cells its bar gets.
+/// Both come from the row width and the figure's width, never from the name's,
+/// so every bar starts on one column and every figure ends on another. The stub
+/// and the bar are dropped rather than squeezed when the sidebar is narrow: a
+/// three-cell bar is decoration, not a measurement.
+fn ranked_columns(width: usize, tail: usize, roomy: bool) -> (usize, usize) {
+    let lead = if roomy { RANKED_LEAD } else { 0 };
+    // The gap between the head and the figure is part of the budget: without
+    // it the head fills the row and the bar's last cell is dropped for an
+    // ellipsis, which reads as a clipped measurement instead of a full one.
+    let free = width.saturating_sub(tail + lead + 2);
+    if !roomy || free < 12 {
+        return (free.max(1), 0);
+    }
+    let bars = (free / 2).clamp(5, 16);
+    (free - bars, bars)
+}
+
 /// Render one report at `width` columns. Returns plain rows so [`TextView`]
 /// can scroll them and styled rows for the frame; both always have the same
 /// length.
+///
+/// A sidebar is a fifth of the frame, so every row is a label and a number:
+/// the plots carry the shape and the numbers carry the scale, leaving the
+/// explaining to the docs. Only the width decides whether a row gets a meter,
+/// so resizing the terminal never changes how many rows there are.
 pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'static>> {
     let accent = composer_accent(theme);
     let muted = composer_muted(theme);
@@ -302,23 +448,21 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
     // that collapses to zero; the clip at the end is the backstop.
     let width = width.max(MIN_WIDTH);
     // The sidebar spends its columns on data, not on labels: below this width
-    // the axis numbers would eat the plot, so the gutter goes and the ranked
-    // rows drop their meters.
-    let compact = width < 40;
+    // the axis numbers would eat the plot, so the gutter goes and the plots
+    // keep their columns. Measured in plot cells rather than in total cells so
+    // the cutoff follows the grid instead of a hand-tuned number.
+    let compact = width < AXIS_WIDTH + MIN_PLOT;
     let chart = width
         .saturating_sub(if compact { 0 } else { AXIS_WIDTH })
         .clamp(4, MAX_CHART_WIDTH);
-    // A ranked row is ` └ label`, a bar and a right-aligned figure. The label
-    // and bar split the budget so the longest line still ends in the dialog.
-    let label = width.saturating_sub(18).clamp(6, 32);
-    let meter = width.saturating_sub(label + 14).clamp(4, 40);
-    let compact_label = width.saturating_sub(if compact { 10 } else { 18 }).max(1);
+    // A ranked row is a stub, a name, a bar and a right-aligned figure. On a
+    // sidebar too narrow for all four the bar goes and the figure keeps the
+    // edge, which is the only part of the row that cannot be inferred.
+    let roomy = width >= 30;
+    let rule = style(muted);
 
     if data.is_empty() {
-        rows.push(Line::from(vec![Span::styled(
-            "nothing recorded yet: send a prompt or run a tool first",
-            style(muted),
-        )]));
+        rows.push(Line::from(vec![Span::styled("no data yet", style(muted))]));
         // The sidebar is narrow, so even this sentence has to be clipped.
         return rows
             .into_iter()
@@ -326,84 +470,72 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             .collect();
     }
 
-    // --- context composition ------------------------------------------------
-    let percent = data
-        .total_tokens
+    // One stacked bar shows who owns the window; the legend names them.
+    let used: usize = data.sectors.iter().map(|sector| sector.tokens).sum();
+
+    // --- how full the window is ---------------------------------------------
+    // Fullness comes from the ledger's own total: the sector sum grows as the
+    // window slims and would drift past the budget while pressure stayed put.
+    let total = data.total_tokens.max(used);
+    let percent = total
         .saturating_mul(100)
         .checked_div(data.budget_tokens.max(1))
         .unwrap_or(0);
-    if compact {
-        rows.push(Line::from(vec![
-            Span::styled("ctx ", style(muted)),
-            Span::styled(
-                human(data.total_tokens),
-                style(text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(format!("/{}", human(data.budget_tokens)), style(muted)),
-            Span::styled(format!(" {percent}%"), style(muted)),
-        ]));
-    } else {
-        rows.push(Line::from(vec![
-            Span::styled("context  ", style(muted)),
-            Span::styled(
-                human(data.total_tokens),
-                style(text).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                format!(" / {}  ·  {percent}%", human(data.budget_tokens)),
-                style(muted),
-            ),
-        ]));
-    }
+    rows.push(metric_row(
+        "ctx",
+        format!("{}/{}", human(total), human(data.budget_tokens)),
+        percent as f64 / 100.0,
+        width,
+        style(muted),
+        style(text).add_modifier(Modifier::BOLD),
+        style(accent),
+    ));
     if let Some(rate) = data.cache.hit_rate() {
-        let hit = format!("{:.0}% hit", rate * 100.0);
         let hit_style = style(if rate >= 0.5 { ok } else { warn }).add_modifier(Modifier::BOLD);
-        if compact {
-            rows.push(Line::from(vec![
-                Span::styled("hit ", style(muted)),
-                Span::styled(hit, hit_style),
-                Span::styled(
-                    format!(
-                        " {}r {}w",
-                        human(data.cache.read as usize),
-                        data.cache.steps
-                    ),
-                    style(muted),
-                ),
-            ]));
-        } else {
-            rows.push(Line::from(vec![
-                Span::styled("cache    ", style(muted)),
-                Span::styled(hit, hit_style),
-                Span::styled(
-                    format!(
-                        "  ·  {} reused  ·  {} written  ·  {} step(s)",
-                        human(data.cache.read as usize),
-                        human(data.cache.written as usize),
-                        data.cache.steps
-                    ),
-                    style(muted),
-                ),
-            ]));
+        rows.push(metric_row(
+            "hit",
+            format!("{:.0}%", rate * 100.0),
+            rate,
+            width,
+            style(muted),
+            hit_style,
+            hit_style,
+        ));
+        // What the cache wrote is a second measurement, not a suffix: on its own
+        // row it keeps the percent column readable at sidebar widths.
+        if data.cache.written > 0 {
+            let written = data.cache.written as usize;
+            rows.push(metric_row(
+                "write",
+                human(written),
+                written as f64 / data.cache.prompt.max(1) as f64,
+                width,
+                style(muted),
+                style(text),
+                hit_style,
+            ));
         }
     }
     if data.trimmed > 0 || data.untrimmed_tokens > data.total_tokens {
-        rows.push(Line::from(vec![
-            Span::styled("trimmed  ", style(muted)),
-            Span::styled(
-                format!(
-                    "{} dropped automatically  ·  {} before trimming",
-                    data.trimmed,
-                    human(data.untrimmed_tokens)
-                ),
-                style(warn),
+        // The arrow carries the before/after; the count of dropped entries
+        // would be a third number on a row that already has two.
+        rows.push(metric_row(
+            "trim",
+            format!(
+                "{}→{}",
+                human(data.untrimmed_tokens),
+                human(data.total_tokens)
             ),
-        ]));
+            data.untrimmed_tokens.saturating_sub(data.total_tokens) as f64
+                / data.untrimmed_tokens.max(1) as f64,
+            width,
+            style(muted),
+            style(warn),
+            style(warn),
+        ));
     }
     rows.push(Line::from(""));
 
-    // One stacked bar shows who owns the window; the legend names them.
-    let used: usize = data.sectors.iter().map(|sector| sector.tokens).sum();
     if used > 0 {
         let shares: Vec<f64> = data
             .sectors
@@ -423,34 +555,45 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         }
         rows.push(Line::from(spans));
         rows.push(Line::from(""));
+        // The legend rows share the metric rows' columns, so the numbers line up
+        // with the numbers above them: `■ ` takes two cells, the name fills up to
+        // the value column, and the token count ends where every other value
+        // ends. The colour square is the legend for the stacked bar, so the
+        // panel does not repeat that share as a second bar.
+        // The legend's figure is right-aligned to the same cell as every metric
+        // value above it (`METER_COL - 2`), so the token counts form one column
+        // from the top of the panel down, and its bar starts on `METER_COL`.
+        // The figure column is sized from the widest count: five cells fit
+        // `1.0k`, but `200.0k` would push that row's bar one cell right.
+        let token_col = data
+            .sectors
+            .iter()
+            .map(|sector| human(sector.tokens).chars().count())
+            .max()
+            .unwrap_or(5)
+            .max(5);
+        let legend_head = METER_COL.saturating_sub(4 + token_col);
+        let legend_bars = width > METER_COL + 2 && legend_head >= 4;
         for (index, sector) in data.sectors.iter().enumerate() {
             let color = SECTOR_COLORS[index % SECTOR_COLORS.len()];
             let share = sector.tokens as f64 / used as f64;
-            if compact {
-                // One column per sector is all a fifth of the screen affords:
-                // the colour square carries the identity, the number the cost.
-                rows.push(Line::from(vec![
-                    Span::styled("■", style(color)),
-                    Span::styled(
-                        format!(" {:>5.1}%", share * 100.0),
-                        style(text).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(format!(" {:>5} ", human(sector.tokens)), style(text)),
-                    Span::styled(truncate(&sector.name, 8).to_string(), style(muted)),
-                ]));
+            let name = if legend_bars {
+                legend_head
             } else {
-                rows.push(Line::from(vec![
-                    Span::styled("■ ", style(color)),
-                    Span::styled(format!("{:<12}", truncate(&sector.name, 12)), style(text)),
-                    Span::styled(format!("{:>7}", human(sector.tokens)), style(text)),
-                    Span::styled(format!(" / {:<7}", human(sector.budget)), style(muted)),
-                    Span::styled(bar(share, meter), style(color)),
-                    Span::styled(
-                        format!(" {:>5.1}%  {} entr(ies)", share * 100.0, sector.entries),
-                        style(muted),
-                    ),
-                ]));
+                width.saturating_sub(8).clamp(1, 10)
+            };
+            let mut spans = vec![
+                Span::styled(
+                    format!("■ {:<name$} ", truncate(&sector.name, name)),
+                    style(color),
+                ),
+                Span::styled(format!("{:>token_col$}", human(sector.tokens)), style(text)),
+            ];
+            if legend_bars {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(bar(share, width - METER_COL), style(color)));
             }
+            rows.push(Line::from(spans));
         }
         rows.push(Line::from(""));
     }
@@ -463,48 +606,41 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         let top = data.budget_tokens.max(1) as f64;
         let peak = pressure.iter().copied().fold(0.0, f64::max);
         let spent: u64 = data.steps.iter().map(|step| step.total).sum();
-        if compact {
-            rows.push(Line::from(vec![
-                Span::styled("peak ", style(muted)),
-                Span::styled(
-                    format!("{} ", human(peak as usize)),
-                    style(text).add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!(
-                        "· {} spent · {} step(s)",
-                        human(spent as usize),
-                        data.steps.len()
-                    ),
-                    style(muted),
-                ),
-            ]));
-        } else {
-            rows.push(Line::from(vec![
-                Span::styled("pressure  ", style(muted)),
-                Span::styled(
-                    format!(
-                        "prompt size per step · peak {} of {} budget · {} spent over {} step(s)",
-                        human(peak as usize),
-                        human(data.budget_tokens),
-                        human(spent as usize),
-                        data.steps.len()
-                    ),
-                    style(text),
-                ),
-            ]));
-        }
+        // The curve and the peak share the top of the plot; what they cannot
+        // show is what the session has spent in total, so that gets its own row
+        // rather than riding three fields deep on the peak row.
+        rows.push(metric_row(
+            "peak",
+            human(peak as usize),
+            peak / top,
+            width,
+            style(muted),
+            style(text).add_modifier(Modifier::BOLD),
+            style(accent),
+        ));
+        rows.push(metric_row(
+            "spend",
+            human(spent as usize),
+            spent as f64 / top,
+            width,
+            style(muted),
+            style(text),
+            style(accent),
+        ));
         let plot = braille_chart(&pressure, top, chart, CHART_HEIGHT);
         let height = plot.len();
         for (index, line) in plot.into_iter().enumerate() {
+            // The rule sits against the plot body so the body lands on
+            // `METER_COL`, level with every bar in the panel. A hand-padded
+            // gutter would put the curve eight cells left of the meters.
             let axis = if compact {
                 String::new()
             } else if index == 0 {
-                format!("{:>6} ┤", human(data.budget_tokens))
+                axis_row(&human(data.budget_tokens), '┤')
             } else if index + 1 == height {
-                "     0 ┴".to_string()
+                axis_row("0", '┴')
             } else {
-                "       │".to_string()
+                axis_row("", '│')
             };
             rows.push(Line::from(vec![
                 Span::styled(axis, style(muted)),
@@ -527,21 +663,32 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         })
         .collect();
     if rates.iter().any(|rate| *rate > 0.0) {
-        if compact {
-            rows.push(Line::from(vec![
-                Span::styled("hit/step ", style(muted)),
-                Span::styled(format!("{}", rates.len()), style(text)),
-            ]));
-        } else {
-            rows.push(Line::from(vec![
-                Span::styled("cache hit per step  ", style(muted)),
-                Span::styled(format!("{} step(s)", rates.len()), style(text)),
-            ]));
-        }
+        // The plot below is the per-step view; one number says where it sits on
+        // average, which the eye cannot average out of two braille rows.
+        let mean = rates.iter().sum::<f64>() / rates.len() as f64;
+        rows.push(metric_row(
+            "step",
+            format!("{:.0}%", mean * 100.0),
+            mean,
+            width,
+            style(muted),
+            style(ok),
+            style(ok),
+        ));
         let plot = braille_chart(&rates, 1.0, chart, 2);
         for line in plot {
             rows.push(Line::from(vec![
-                Span::styled(if compact { "" } else { "       │" }, style(muted)),
+                // Same gutter as the pressure plot, so both curves start in the
+                // same column. The trailing space belongs to the plot width, not
+                // the gutter, or this chart would sit one cell to the right.
+                Span::styled(
+                    if compact {
+                        String::new()
+                    } else {
+                        axis_row("", '│')
+                    },
+                    style(muted),
+                ),
                 Span::styled(line, style(ok)),
             ]));
         }
@@ -551,20 +698,22 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
     // --- tool latency -------------------------------------------------------
     if !data.tools.is_empty() {
         let slowest = data.tools.first().map(|tool| tool.ms).unwrap_or(1).max(1);
-        if compact {
-            rows.push(Line::from(vec![
-                Span::styled("slowest ", style(muted)),
-                Span::styled(format!("{} call(s)", data.tools.len()), style(text)),
-            ]));
-        } else {
-            rows.push(Line::from(vec![
-                Span::styled("slowest calls  ", style(muted)),
-                Span::styled(
-                    format!("{} finished call(s)", data.tools.len()),
-                    style(text),
-                ),
-            ]));
-        }
+        // The duration column is sized to the widest one, so every figure ends
+        // on the same cell and the bars all start on another.
+        let tail_col = data
+            .tools
+            .iter()
+            .map(|tool| duration(tool.ms).chars().count())
+            .max()
+            .unwrap_or(1);
+        let (name_col, bars) = ranked_columns(width, tail_col, roomy);
+        rows.push(section_row(
+            &format!("slow {}", data.tools.len()),
+            duration(slowest),
+            width,
+            style(muted),
+            rule,
+        ));
         for tool in &data.tools {
             let share = tool.ms as f64 / slowest as f64;
             let color = if tool.ms * 4 > slowest * 3 {
@@ -574,28 +723,22 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             } else {
                 ok
             };
-            if compact {
-                rows.push(Line::from(vec![
-                    Span::styled(
-                        format!(
-                            "{:<width$}",
-                            truncate(&tool.label, compact_label),
-                            width = compact_label
-                        ),
-                        style(text),
-                    ),
-                    Span::styled(format!(" {:>6}", duration(tool.ms)), style(color)),
-                ]));
-            } else {
-                rows.push(Line::from(vec![
-                    Span::styled(
-                        format!(" └ {:<label$}", truncate(&tool.label, label)),
-                        style(text),
-                    ),
-                    Span::styled(bar(share, meter), style(color)),
-                    Span::styled(format!(" {:>8}", duration(tool.ms)), style(muted)),
-                ]));
+            let mut spans = vec![Span::styled(
+                format!(
+                    "{}{:<name_col$} ",
+                    if roomy { "└ " } else { "" },
+                    truncate(&tool.label, name_col)
+                ),
+                style(text),
+            )];
+            if bars > 0 {
+                spans.push(Span::styled(bar(share, bars), style(color)));
             }
+            rows.push(append_right(
+                spans,
+                Span::styled(format!("{:>tail_col$}", duration(tool.ms)), style(color)),
+                width,
+            ));
         }
         rows.push(Line::from(""));
     }
@@ -614,47 +757,53 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             data.files.iter().map(|file| file.added).sum::<usize>(),
             data.files.iter().map(|file| file.removed).sum::<usize>()
         );
-        if compact {
-            rows.push(Line::from(vec![
-                Span::styled("patch ", style(muted)),
-                Span::styled(format!("{} ", data.files.len()), style(text)),
-                Span::styled(totals, style(muted)),
-            ]));
-        } else {
-            rows.push(Line::from(vec![
-                Span::styled("patch size  ", style(muted)),
-                Span::styled(
-                    format!("{} file(s)  ·  {totals}", data.files.len()),
-                    style(text),
-                ),
-            ]));
-        }
+        // The counts are the only columns here, so reserve their widest value:
+        // `+3 −1` and `+128 −64` then read as one column per side instead of
+        // shifting the row with the number's length.
+        let added_col = data
+            .files
+            .iter()
+            .map(|file| file.added.to_string().len())
+            .max()
+            .unwrap_or(1);
+        let removed_col = data
+            .files
+            .iter()
+            .map(|file| file.removed.to_string().len())
+            .max()
+            .unwrap_or(1);
+        // `+N −M` is the tail, so the name gets what the two counts and their
+        // signs leave behind.
+        let (name_col, bars) = ranked_columns(width, added_col + removed_col + 3, roomy);
+        rows.push(section_row(
+            &format!("patch {}", data.files.len()),
+            totals,
+            width,
+            style(muted),
+            rule,
+        ));
         for file in &data.files {
-            if compact {
-                rows.push(Line::from(vec![
-                    Span::styled(
-                        format!(
-                            "{:<width$}",
-                            truncate(&file.path, compact_label),
-                            width = compact_label
-                        ),
-                        style(text),
-                    ),
-                    Span::styled(format!(" +{}", file.added), style(ok)),
-                    Span::styled(format!(" −{}", file.removed), style(danger)),
-                ]));
-            } else {
-                let (added, removed) = diff_cells(file.added, file.removed, largest, meter);
-                rows.push(Line::from(vec![
-                    Span::styled(
-                        format!(" └ {:<label$}", truncate(&file.path, label)),
-                        style(text),
-                    ),
-                    Span::styled("+".repeat(added), style(ok)),
-                    Span::styled("−".repeat(removed), style(danger)),
-                    Span::styled(format!("  +{} −{}", file.added, file.removed), style(muted)),
-                ]));
+            let mut spans = vec![Span::styled(
+                format!(
+                    "{}{:<name_col$} ",
+                    if roomy { "└ " } else { "" },
+                    truncate(&file.path, name_col)
+                ),
+                style(text),
+            )];
+            if bars > 0 {
+                let (added, removed) = diff_cells(file.added, file.removed, largest, bars);
+                spans.push(Span::styled("+".repeat(added), style(ok)));
+                spans.push(Span::styled("−".repeat(removed), style(danger)));
             }
+            rows.push(append_right_spans(
+                spans,
+                vec![
+                    Span::styled(format!("+{:>added_col$} ", file.added), style(ok)),
+                    Span::styled(format!("−{:>removed_col$}", file.removed), style(danger)),
+                ],
+                width,
+            ));
         }
     }
     // Summary lines and file names vary in length, so the width budget above
@@ -965,7 +1114,7 @@ mod tests {
         let data = collect(&eix_core::ContextLedgerResult::default(), &[]);
         let rows = report(&data, Theme::default(), DEFAULT_WIDTH);
         assert_eq!(rows.len(), 1);
-        assert!(text_line(&rows[0]).contains("nothing recorded yet"));
+        assert!(text_line(&rows[0]).contains("no data yet"));
     }
 
     /// A session with every section populated, for width tests.
@@ -1037,6 +1186,123 @@ mod tests {
             ),
         ];
         collect(&info, &events)
+    }
+
+    #[test]
+    fn every_metric_ends_its_value_in_the_same_column() {
+        // Labels differ in length (`ctx`, `hit/step`) and so do the numbers
+        // (`900/1.0k`, `75%`), so both columns are fixed: the label pads to
+        // `LABEL_COL` and the value is right-aligned in `VALUE_COL`. Sizing
+        // either from its own content puts every meter on a different cell.
+        let labels = ["ctx", "hit", "write", "trim", "peak", "spend", "step"];
+        for width in [22, 40, DEFAULT_WIDTH] {
+            let mut checked = 0;
+            for row in report(&busy(), Theme::default(), width) {
+                let text = text_line(&row);
+                let Some(label) = text.split_whitespace().next() else {
+                    continue;
+                };
+                if !labels.contains(&label) {
+                    continue;
+                }
+                let cells: Vec<char> = text.chars().collect();
+                assert_eq!(
+                    cells.get(LABEL_COL),
+                    Some(&' '),
+                    "width {width}: no separator after {label:?} in {text:?}"
+                );
+                assert!(
+                    cells
+                        .get(LABEL_COL + VALUE_COL)
+                        .is_some_and(|cell| *cell != ' '),
+                    "width {width}: {label:?} does not end its value in column {}: {text:?}",
+                    LABEL_COL + VALUE_COL
+                );
+                assert_eq!(
+                    cells.get(METER_COL - 1),
+                    Some(&' '),
+                    "width {width}: no gap before the meter on {label:?}: {text:?}"
+                );
+                assert!(
+                    cells.get(METER_COL).is_some_and(|cell| *cell != ' '),
+                    "width {width}: {label:?} does not start its meter on column {METER_COL}: {text:?}"
+                );
+                checked += 1;
+            }
+            assert!(
+                checked >= labels.len(),
+                "width {width}: saw only {checked} metrics"
+            );
+        }
+    }
+
+    #[test]
+    fn every_ranked_row_ends_in_the_same_column() {
+        for width in [22, 24, 32, 40, 80] {
+            for row in report(&busy(), Theme::default(), width) {
+                eprintln!("[{width:>2}] {}", text_line(&row));
+            }
+            eprintln!();
+        }
+        // Tool and file rows have no meter column: the name takes what it needs
+        // and the figure is pushed to the last cell. A bar of varying length
+        // must not drag that figure left or right.
+        let data = busy();
+        // Rows are matched by the figure the data contributes rather than by
+        // their spacing: a tool label can carry a ` · cmd` suffix, which is still
+        // one row with one figure on the end.
+        let mut tails: Vec<String> = data.tools.iter().map(|tool| duration(tool.ms)).collect();
+        tails.extend(data.files.iter().map(|file| format!("−{}", file.removed)));
+        for width in [MIN_WIDTH, 14, 22, 40, DEFAULT_WIDTH] {
+            let rows = report(&data, Theme::default(), width);
+            let mut ends = Vec::new();
+            for row in &rows {
+                let text = text_line(row);
+                let trimmed = text.trim_end();
+                if tails.iter().any(|tail| trimmed.ends_with(tail.as_str())) {
+                    ends.push(UnicodeWidthStr::width(trimmed));
+                }
+            }
+            assert!(!ends.is_empty(), "width {width}: no ranked rows found");
+            assert_eq!(
+                ends.iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len(),
+                1,
+                "width {width}: ranked rows end in different columns: {ends:?}"
+            );
+            let end = ends[0];
+            assert!(
+                end == width || end == width - 1,
+                "width {width}: ranked rows end on column {end}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_row_explains_in_prose_what_the_numbers_already_show() {
+        // The sidebar is a fifth of the frame: a sentence per section pushes
+        // the plots out of it. Words belong in the docs; rows carry a label and
+        // its data.
+        for width in [MIN_WIDTH, 22, DEFAULT_WIDTH, 200] {
+            for row in report(&busy(), Theme::default(), width) {
+                let text = text_line(&row);
+                for prose in [
+                    "entr(ies)",
+                    "step(s)",
+                    "file(s)",
+                    "call(s)",
+                    "automatically",
+                    "prompt size per step",
+                ] {
+                    assert!(
+                        !text.contains(prose),
+                        "width {width}: {prose:?} in {text:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

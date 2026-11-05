@@ -12744,7 +12744,14 @@ fn stats_command_requests_the_ledger_and_draws_charts() {
     // The braille plot renders as dot characters, in the right fifth of the
     // frame, while the transcript keeps the rest.
     let drawn = render_text(&mut app, 120, 50);
-    assert!(drawn.contains("ctx 500/1.0k"), "{drawn}");
+    // The label column is padded so every metric starts its value in the same
+    // cell; assert the label and the value rather than their spacing.
+    assert!(
+        drawn
+            .lines()
+            .any(|line| { line.contains("ctx") && line.contains("500/1.0k") }),
+        "{drawn}"
+    );
     let sidebar_col = 120 - 24;
     assert!(
         drawn.lines().any(|line| {
