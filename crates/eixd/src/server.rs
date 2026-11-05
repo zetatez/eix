@@ -7698,6 +7698,10 @@ impl Daemon {
                 .iter()
                 .any(|tool| tool.function.name == "apply_patch");
         let mut inspections = InspectionGuard::default();
+        // Set when the inspection budget is exhausted: the next request stops
+        // advertising `exec_command` so the model must patch or report a
+        // blocker. A write resets the guard and restores the tool.
+        let mut inspect_blocked = false;
         // Reminders for the next request. Rebuilt every round from the event
         // log, so they are re-emitted while the condition still holds.
         let mut notices: Vec<String> = Vec::new();
@@ -7807,7 +7811,20 @@ impl Daemon {
                     }
                 }
             }
-            let request_tools = tools.as_slice();
+            // Past the inspection budget, hide the shell entirely for this
+            // request. `apply_patch` and other mutating tools stay available;
+            // the next write resets the guard and brings `exec_command` back.
+            let filtered_tools;
+            let request_tools: &[ToolDefinition] = if inspect_blocked {
+                filtered_tools = tools
+                    .iter()
+                    .filter(|tool| tool.function.name != "exec_command")
+                    .cloned()
+                    .collect::<Vec<_>>();
+                &filtered_tools
+            } else {
+                tools.as_slice()
+            };
             // Serializing schemas once per round keeps the token estimate in
             // step with tools discovered by `tool_search`.
             let tool_schema_tokens = estimate_tool_schema_tokens(request_tools);
@@ -7869,6 +7886,13 @@ impl Daemon {
                             // calls may depend on an earlier one, so nothing
                             // after a barrier may start early.
                             if serde_json::from_str::<Value>(&call.function.arguments).is_err() {
+                                allow_prefetch = false;
+                                return;
+                            }
+                            // A blocked shell call is refused below. Never
+                            // start it early: the prefetch path bypasses the
+                            // batch's per-call guard.
+                            if inspect_blocked && call.function.name == "exec_command" {
                                 allow_prefetch = false;
                                 return;
                             }
@@ -8249,6 +8273,7 @@ impl Daemon {
                 if let Some(notice) = inspections.observe(&completion.tool_calls, &session.cwd) {
                     notices.push(notice);
                 }
+                inspect_blocked = inspections.blocked();
             }
             let assistant_images = std::mem::take(&mut completion.images);
             let event = self.store.append_event(
@@ -8291,6 +8316,7 @@ impl Daemon {
                 cancel,
                 &mut batch_prefetched,
                 context,
+                inspect_blocked,
             )
             .await?;
             tool_calls_run += completion.tool_calls.len();
@@ -8360,6 +8386,7 @@ impl Daemon {
         cancel: &Arc<AtomicBool>,
         prefetched: &mut PrefetchBatch,
         context: ContextStatus,
+        inspect_blocked: bool,
     ) -> Result<()> {
         let session = self.require_session(session_id)?;
         let agent_calls: Vec<ToolCall> = calls
@@ -8409,6 +8436,18 @@ impl Daemon {
                 index += 1;
                 continue;
             }
+            // Hiding the schema is the main signal, but a model can still emit
+            // a call it was not offered. Refuse it instead of letting one
+            // hallucinated shell call spend the whole block.
+            if inspect_blocked && call.function.name == "exec_command" {
+                let output = "`exec_command` is disabled because this turn has spent its \
+                              read-only inspection budget. Make the change with `apply_patch`, \
+                              or reply with the exact blocker.";
+                self.record_tool_result(session_id, call, false, true, output, 0)?;
+                messages.push(ChatMessage::tool(call.id.clone(), output.to_string()));
+                index += 1;
+                continue;
+            }
 
             let Some(kind) = self.parallel_call_kind(&session, call).await else {
                 let prefetched = prefetched.take(&call.id);
@@ -8442,7 +8481,9 @@ impl Daemon {
                     index += 1;
                     while index < calls.len() {
                         let next = &calls[index];
-                        if next.function.name == "spawn_agent" {
+                        if next.function.name == "spawn_agent"
+                            || (inspect_blocked && next.function.name == "exec_command")
+                        {
                             break;
                         }
                         match self.parallel_call_kind(&session, next).await {
@@ -13246,6 +13287,12 @@ impl RepeatGuard {
 /// a long implementation is not mistaken for a survey.
 const INSPECTION_CALL_NOTICE_AT: u32 = 10;
 const INSPECTION_ROUND_NOTICE_AT: u32 = 5;
+/// After this much read-only work without an edit the next request drops
+/// `exec_command`, so the model has to patch or report a blocker instead of
+/// surveying forever. The thresholds sit above the notice thresholds to give
+/// the model a chance to change course after the first reminder.
+const INSPECTION_CALL_BLOCK_AT: u32 = 24;
+const INSPECTION_ROUND_BLOCK_AT: u32 = 8;
 /// Reading the same file this many times is thrashing: another range is
 /// unlikely to change the decision, and the earlier result may have been
 /// trimmed out of a small context budget.
@@ -13257,8 +13304,10 @@ const REPEATED_READ_NOTICE_AT: u32 = 3;
 /// arguments (`sed -n 1,40p`, then `41,80p`, then `rg`, ...) never trips it,
 /// and on a small context budget earlier results are trimmed, so it re-reads
 /// the same files forever. This guard watches the files a command reads and the
-/// total read-only volume, then injects an action reminder. It never aborts:
-/// a read-only request (a question, review, or Plan turn) is legitimate.
+/// total read-only volume, then injects an action reminder. Past the block
+/// threshold the turn loop removes `exec_command` from the next request; a
+/// read-only request (a question, review, or Plan turn) still ends normally
+/// because the model can answer without tools.
 #[derive(Default)]
 struct InspectionGuard {
     calls: u32,
@@ -13287,6 +13336,17 @@ impl InspectionGuard {
             self.rounds = self.rounds.saturating_add(1);
         }
 
+        if self.blocked() {
+            let calls = self.calls;
+            let rounds = self.rounds;
+            return Some(format!(
+                "Action check: {calls} read-only calls over {rounds} rounds since the last edit. \
+                 `exec_command` is disabled for the next request: make the smallest correct \
+                 change with `apply_patch`, or reply with the exact blocker. It returns after a \
+                 write."
+            ));
+        }
+
         // Name the most re-read file: a concrete target is more actionable
         // than a generic budget warning. Ties are broken by path so the same
         // prompt is produced on every round.
@@ -13311,6 +13371,13 @@ impl InspectionGuard {
         }
         None
     }
+
+    /// True once the model has ignored the reminders long enough that another
+    /// read-only call is unlikely to change the decision. The turn loop stops
+    /// advertising `exec_command` while this holds.
+    fn blocked(&self) -> bool {
+        self.calls >= INSPECTION_CALL_BLOCK_AT || self.rounds >= INSPECTION_ROUND_BLOCK_AT
+    }
 }
 
 fn command_of(call: &ToolCall) -> Option<String> {
@@ -13324,6 +13391,8 @@ fn command_of(call: &ToolCall) -> Option<String> {
 
 /// A call that changes the workspace resets the inspection budget. Shell edits
 /// count too, so a model that uses `python` or `cargo fmt` is not nagged.
+/// `ExecUnknown` does not count: an unproven command (for example `rg` with a
+/// brace-expanded path list) is not evidence that an edit happened.
 fn call_produces_change(call: &ToolCall, cwd: &Path) -> bool {
     match call.function.name.as_str() {
         "apply_patch" | "ready" | "memory" => true,
@@ -13331,9 +13400,8 @@ fn call_produces_change(call: &ToolCall, cwd: &Path) -> bool {
             .ok()
             .and_then(|args| args.get("chars").and_then(Value::as_str).map(str::to_owned))
             .is_some_and(|chars| !chars.is_empty()),
-        "exec_command" => {
-            command_of(call).is_some_and(|cmd| assess_command(&cmd, cwd).mutates_workspace())
-        }
+        "exec_command" => command_of(call)
+            .is_some_and(|cmd| assess_command(&cmd, cwd).definitely_mutates_workspace()),
         _ => false,
     }
 }
@@ -15956,6 +16024,71 @@ mod tests {
         let plan = vec![tool_call("update_plan", r#"{"plan":[]}"#)];
         assert!(guard.observe(&plan, &dir).is_some());
         assert_eq!(guard.calls, INSPECTION_CALL_NOTICE_AT);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inspection_guard_blocks_shell_after_the_hard_cap_and_resets_on_edit() {
+        let dir = scratch_dir("block");
+        for index in 0..INSPECTION_CALL_BLOCK_AT {
+            fs::write(dir.join(format!("f{index}.rs")), "x\n").unwrap();
+        }
+        let read = |index: u32| {
+            tool_call(
+                "exec_command",
+                &json!({"cmd": format!("cat f{index}.rs")}).to_string(),
+            )
+        };
+
+        // A single wide batch trips the call cap even though it is one round.
+        let batch: Vec<_> = (0..INSPECTION_CALL_BLOCK_AT).map(read).collect();
+        let mut batch_guard = InspectionGuard::default();
+        let notice = batch_guard
+            .observe(&batch, &dir)
+            .expect("the call cap should produce a notice");
+        assert_eq!(batch_guard.rounds, 1);
+        assert!(batch_guard.blocked());
+        assert!(notice.contains("`exec_command` is disabled"), "{notice}");
+        assert!(notice.contains("apply_patch"), "{notice}");
+
+        // The round cap blocks a model that inspects a little in every round.
+        let mut guard = InspectionGuard::default();
+        for index in 0..INSPECTION_ROUND_BLOCK_AT {
+            guard.observe(&[read(index)], &dir);
+            if index + 1 < INSPECTION_ROUND_BLOCK_AT {
+                assert!(!guard.blocked(), "blocked after {} rounds", index + 1);
+            }
+        }
+        assert!(guard.blocked());
+
+        let edit = vec![tool_call("apply_patch", r#"{"input":"x"}"#)];
+        assert!(guard.observe(&edit, &dir).is_none());
+        assert!(!guard.blocked());
+        assert_eq!(guard.calls, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unproven_read_only_commands_do_not_reset_the_inspection_budget() {
+        let dir = scratch_dir("unproven");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        for name in ["a.rs", "b.rs"] {
+            fs::write(dir.join("src").join(name), "x\n").unwrap();
+        }
+
+        // Brace expansion is read-only, but the analyzer cannot prove it and
+        // records `ExecUnknown`. That must not look like an edit.
+        let read = tool_call(
+            "exec_command",
+            &json!({"cmd": "rg -n x src/{a,b}.rs"}).to_string(),
+        );
+        assert!(!call_produces_change(&read, &dir));
+
+        let edit = tool_call(
+            "exec_command",
+            &json!({"cmd": "sed -i 's/x/y/' src/a.rs"}).to_string(),
+        );
+        assert!(call_produces_change(&edit, &dir));
         let _ = fs::remove_dir_all(&dir);
     }
 

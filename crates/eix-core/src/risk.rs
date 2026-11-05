@@ -143,6 +143,26 @@ impl RiskAssessment {
         })
     }
 
+    /// Whether the analyzer found a concrete write or arbitrary execution.
+    /// Unlike [`Self::mutates_workspace`], `ExecUnknown` alone does not count:
+    /// it means the command could not be *proven* read-only, not that it
+    /// writes. Callers that only need to know whether an edit happened (for
+    /// example the inspection guard) should use this method, so a read-only
+    /// command with a glob or brace expansion does not look like progress.
+    pub fn definitely_mutates_workspace(&self) -> bool {
+        self.categories.iter().any(|category| {
+            matches!(
+                category,
+                RiskCategory::WriteLocal
+                    | RiskCategory::WriteExternal
+                    | RiskCategory::ExecSandboxed
+                    | RiskCategory::Destructive
+                    | RiskCategory::GitRewrite
+                    | RiskCategory::Plugin
+            )
+        })
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -4828,6 +4848,19 @@ mod tests {
         assess_command(command, &cwd())
             .categories
             .contains(&category)
+    }
+
+    #[test]
+    fn definite_mutation_ignores_unproven_commands() {
+        let mut unproven = RiskAssessment::new();
+        unproven.add(RiskCategory::Read, RiskLevel::Low, "");
+        unproven.add(RiskCategory::ExecUnknown, RiskLevel::High, "");
+        assert!(unproven.mutates_workspace());
+        assert!(!unproven.definitely_mutates_workspace());
+
+        let mut write = RiskAssessment::new();
+        write.add(RiskCategory::WriteLocal, RiskLevel::Medium, "");
+        assert!(write.definitely_mutates_workspace());
     }
 
     #[test]
