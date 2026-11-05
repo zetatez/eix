@@ -391,7 +391,6 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | --- | --- |
 | `F1` | 任意模式：打开/关闭可搜索帮助（已打开时再次按下关闭） |
 | `<C-t>` | 任意模式：reasoning low → medium → high → low（默认 medium） |
-| `<C-r>` | normal：循环当前 session 的中断策略 `focused` → `never` → `always`（同 `/interrupt`） |
 | `<C-m>` | 任意模式：切换听写（同 `/voice`；需要终端上报按键释放事件时，按住 `Space m` 的语义不变） |
 | `<C-/>` / `<C-_>` / `<C-7>` | 任意模式：模型 picker |
 | `Ctrl-1…9` | 聚焦第 N 个已打开 session（`tabby` 下为第 N 个 tab；需 kitty 键盘协议；`Ctrl-7` 通常留给模型 picker） |

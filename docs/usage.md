@@ -124,7 +124,6 @@ eix [--session ID]
 | `Space m` (hold) | Hold to talk; release to stop and transcribe |
 | `Ctrl-p` | Command palette |
 | `Ctrl-t` | Cycle reasoning level |
-| `Ctrl-r` | Cycle interrupt policy (`focused` → `never` → `always`) |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
 | `Space o` / `Space h` | Session picker / input timeline |
 | `Space f` / `Space s` / `Space w` | File picker / content search / stats sidebar |
@@ -204,7 +203,7 @@ answer. Explicit deny rules, secret paths and catastrophic commands still stop t
 auto-approved calls are recorded as permission events, so the decision stays auditable.
 
 Run either command with no argument for a picker, or pass the value directly (`/ask never`).
-`Ctrl-r` cycles the focused session through the three `/interrupt` values from normal mode.
+The interrupt policy has no keyboard shortcut: set it with `/interrupt [always|focused|never]`.
 The same choices are available outside the TUI:
 
 ```sh

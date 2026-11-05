@@ -191,7 +191,9 @@ impl App {
             Some((name, args)) => (name, args.trim()),
             None => (trimmed, ""),
         };
-        let typed = name.trim_start_matches('/');
+        // `/name` is the prompt form and `:name` the Vim command line form;
+        // both dispatch the same command.
+        let typed = name.trim_start_matches(['/', ':']);
         if typed.is_empty() {
             return false;
         }

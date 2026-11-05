@@ -8586,7 +8586,7 @@ fn status_bar_keeps_every_session_mode_aligned() {
     let reference = left(&app);
     assert_eq!(
         reference,
-        " N · Build · □ · deepseek-v4.1-flash · llmgate · high · focused"
+        " N · Build · □ · deepseek-v4.1-flash · llmgate · high"
     );
     let first_dot = reference.find('·').expect("separator");
 
@@ -8606,7 +8606,7 @@ fn status_bar_keeps_every_session_mode_aligned() {
 }
 
 #[test]
-fn status_bar_shows_the_interrupt_policy_beside_the_effort() {
+fn status_bar_keeps_the_interrupt_policy_out_of_the_badge_row() {
     let mut app = App::new(None);
     app.connected = true;
     let mut session = Session::new("s1", "one", "/tmp");
@@ -8614,14 +8614,19 @@ fn status_bar_shows_the_interrupt_policy_beside_the_effort() {
     app.views.push(SessionView::new(session, Vec::new()));
     app.focused = 0;
 
-    for (policy, badge) in [
-        (InterruptPolicy::Focused, "focused"),
-        (InterruptPolicy::Never, "never"),
-        (InterruptPolicy::Always, "always"),
+    // `/interrupt` is opt-in: the status bar ends at the reasoning effort and
+    // never gains a policy badge, whatever the session is set to.
+    for policy in [
+        InterruptPolicy::Focused,
+        InterruptPolicy::Never,
+        InterruptPolicy::Always,
     ] {
         app.views[0].session.interrupt = policy;
         let line = line_text(&app.status_bar_left());
-        assert!(line.ends_with(&format!("high · {badge}")), "{}", line);
+        assert!(line.ends_with("high"), "{policy:?}: {line}");
+        assert!(!line.contains("focused"), "{policy:?}: {line}");
+        assert!(!line.contains("always"), "{policy:?}: {line}");
+        assert!(!line.contains("never"), "{policy:?}: {line}");
     }
 }
 
@@ -13062,6 +13067,11 @@ fn interrupt_opens_a_picker_with_the_current_choice_selected() {
     // rather than a silent fallback to some other policy.
     assert!(app.handle_command_text("/interrupt focused", &tx, true));
     assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Focused);
+    // The Vim command line form reaches the same command.
+    assert!(app.handle_command_text(":interrupt always", &tx, true));
+    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Always);
+    assert!(app.handle_command_text("/interrupt focused", &tx, true));
+    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Focused);
     assert!(app.handle_command_text("/interrupt sometimes", &tx, true));
     assert!(app.error.is_some(), "an unknown policy is rejected");
     assert_eq!(
@@ -13072,31 +13082,23 @@ fn interrupt_opens_a_picker_with_the_current_choice_selected() {
 }
 
 #[test]
-fn ctrl_r_cycles_the_interrupt_policy_from_normal_mode() {
+fn ctrl_r_no_longer_changes_the_interrupt_policy() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
     app.focus = Focus::Transcript;
-    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Focused);
+    app.views[0].session.interrupt = InterruptPolicy::Focused;
 
-    for expected in [
-        InterruptPolicy::Never,
-        InterruptPolicy::Always,
-        InterruptPolicy::Focused,
-    ] {
-        app.handle_key(
-            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
-            &tx,
-        );
-        assert_eq!(app.views[0].session.interrupt, expected);
-        assert!(
-            drain_commands(&mut rx).iter().any(|command| matches!(
-                command,
-                Command::SetInterrupt { session_id, policy }
-                    if session_id == "s1" && *policy == expected
-            )),
-            "each step is sent to the daemon, not only kept locally"
-        );
-    }
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert_eq!(app.views[0].session.interrupt, InterruptPolicy::Focused);
+    assert!(
+        !drain_commands(&mut rx)
+            .iter()
+            .any(|command| matches!(command, Command::SetInterrupt { .. })),
+        "the shortcut is gone; only /interrupt sets the policy"
+    );
 }
 
 fn approval_notification(session_id: &str, approval_id: &str) -> Event {

@@ -2902,8 +2902,8 @@ fn effort_picker_items() -> Vec<PickerItem> {
     .collect()
 }
 
-/// Rows for `/interrupt`. The status bar and the card both stay honest about
-/// what each choice does, so picking `never` is not a surprise later.
+/// Rows for `/interrupt`. Each preview spells out what the choice does, since
+/// the status bar no longer carries a policy badge.
 fn interrupt_picker_items(current: InterruptPolicy) -> Vec<PickerItem> {
     [
         (
@@ -4163,10 +4163,6 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "Ctrl-T",
                 description: "cycle reasoning (default medium): low / medium / high",
-            },
-            HelpEntry {
-                key: "Ctrl-R",
-                description: "cycle interrupt policy (default focused): focused / never / always",
             },
             HelpEntry {
                 key: "Ctrl-/",

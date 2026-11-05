@@ -1109,23 +1109,6 @@ impl App {
         (base.to_string(), provider, variant)
     }
 
-    /// Advance the focused session through the interrupt policies:
-    /// `Focused → Never → Always → Focused`. Starting at the default,
-    /// `focused`, the first press quiets background cards, the second lets any
-    /// pane interrupt, and the third returns to the default.
-    pub(super) fn cycle_interrupt(&mut self, tx: &UnboundedSender<Command>) {
-        let current = self
-            .focused_view()
-            .map(|view| view.session.interrupt)
-            .unwrap_or_default();
-        let next = match current {
-            InterruptPolicy::Focused => InterruptPolicy::Never,
-            InterruptPolicy::Never => InterruptPolicy::Always,
-            InterruptPolicy::Always => InterruptPolicy::Focused,
-        };
-        self.set_interrupt(next, tx);
-    }
-
     /// Cycle the focused session's reasoning strength:
     /// low → medium → high → low. A model without an explicit variant starts
     /// at the default medium, so the first step is high.
