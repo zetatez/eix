@@ -438,6 +438,48 @@ impl Capture<'_> {
         }
         true
     }
+
+    /// Record a file the worktree no longer has. `bytes` is its pre-image as of
+    /// `HEAD`, which is the only copy left once `rm` ran; without it a rewind
+    /// could not tell a deleted file from one that never existed.
+    fn deleted(&mut self, bytes: Option<Vec<u8>>, rel: &Path) -> bool {
+        let Some(bytes) = bytes else {
+            // Untracked and already gone, or HEAD never had it: nothing to save.
+            self.skipped += 1;
+            return true;
+        };
+        if self.entries.len() >= MAX_ENTRIES
+            || self.bytes.saturating_add(bytes.len() as u64) > self.max_bytes
+        {
+            self.complete = false;
+            return false;
+        }
+        self.entries.push(Entry {
+            path: rel.to_path_buf(),
+            existed: true,
+        });
+        if self.files >= MAX_FILES {
+            self.skipped += 1;
+            return true;
+        }
+        let target = self.files_dir.join(rel);
+        let Some(parent) = target.parent() else {
+            self.skipped += 1;
+            return true;
+        };
+        if std::fs::create_dir_all(parent).is_err() {
+            self.skipped += 1;
+            return true;
+        }
+        match std::fs::write(&target, &bytes) {
+            Ok(()) => {
+                self.files += 1;
+                self.bytes += bytes.len() as u64;
+            }
+            Err(_) => self.skipped += 1,
+        }
+        true
+    }
 }
 
 fn capture_file_blocking(
@@ -583,8 +625,14 @@ fn capture_tree_blocking(
     };
     match dirty {
         Some(paths) => {
-            for path in paths {
-                if !capture.one(&cwd.join(path)) {
+            for (path, deleted) in paths {
+                let done = if deleted {
+                    // `rm` already ran, so `HEAD` is the only copy left.
+                    capture.deleted(git_show(&cwd, &path), &path)
+                } else {
+                    capture.one(&cwd.join(&path))
+                };
+                if !done {
                     break;
                 }
             }
@@ -799,13 +847,14 @@ fn prune_dir(root: &Path, session_id: &str, keep: usize) -> usize {
     removed
 }
 
-/// Paths a git worktree reports as dirty or untracked, relative to `root`.
+/// Paths a git worktree reports as dirty or untracked, relative to `root`, with
+/// a flag saying the file is gone from the worktree.
 ///
 /// `None` means "not a worktree, capture everything": without git there is no
 /// cheap way to tell which files the command could touch, so the walk stands.
 /// The list is what makes a snapshot of a big checkout cheap: a clean tree is
 /// reproducible from the index, and copying it buys nothing.
-fn git_dirty_files(root: &Path) -> Option<Vec<PathBuf>> {
+fn git_dirty_files(root: &Path) -> Option<Vec<(PathBuf, bool)>> {
     let output = std::process::Command::new("git")
         .args([
             "status",
@@ -849,14 +898,41 @@ fn git_dirty_files(root: &Path) -> Option<Vec<PathBuf>> {
         let Some((meta, path)) = record.split_at_checked(3.min(record.len())) else {
             continue;
         };
-        paths.extend(relative(path));
+        // The record begins with the two status columns of `XY path`. `D` in
+        // either means the worktree no longer has the file, and `HEAD` then
+        // holds the only pre-image left. `meta` keeps the trailing space, so
+        // the columns are read by position instead of by prefix.
+        let mut columns = meta.chars();
+        let index_status = columns.next().unwrap_or(' ');
+        let worktree_status = columns.next().unwrap_or(' ');
+        let deleted = index_status == 'D' || worktree_status == 'D';
+        paths.extend(relative(path).map(|path| (path, deleted)));
         if meta.starts_with('R') || meta.starts_with('C') {
             if let Some(source) = records.next().filter(|source| !source.is_empty()) {
-                paths.extend(relative(source));
+                // A rename's source is gone; its pre-image is the old content.
+                paths.extend(relative(source).map(|path| (path, true)));
             }
         }
     }
     Some(paths)
+}
+
+/// The committed bytes of `path`, for a file the worktree no longer has.
+///
+/// `HEAD:./path` keeps the lookup relative to the session's cwd, so the caller
+/// does not have to rebuild a repository-root path. `None` means `HEAD` never
+/// carried the file (an untracked file that was deleted), which leaves nothing
+/// to restore.
+fn git_show(root: &Path, path: &Path) -> Option<Vec<u8>> {
+    let spec = format!("HEAD:./{}", path.display());
+    let output = std::process::Command::new("git")
+        .args(["cat-file", "blob", &spec])
+        .current_dir(root)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 /// Bytes one directory tree occupies, following the same rule `du` uses: the
@@ -1237,6 +1313,44 @@ mod tests {
         assert!(
             !files.join("clean.txt").exists(),
             "a clean file is git's to restore, not ours to copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_deleted_tracked_file_is_captured_from_head() {
+        let temp = Temp::new("git-deleted");
+        git(&temp.cwd, &["init", "-q"]);
+        std::fs::write(temp.cwd.join("gone.txt"), "before").unwrap();
+        git(&temp.cwd, &["add", "."]);
+        git(&temp.cwd, &["commit", "-q", "-m", "first"]);
+        // The worktree copy is gone, so `HEAD` holds the only pre-image left.
+        std::fs::remove_file(temp.cwd.join("gone.txt")).unwrap();
+
+        let snapshot = temp
+            .snapshots
+            .capture_tree("s1", "exec_command", "call_1", &temp.cwd)
+            .await
+            .expect("capture");
+        let saved = temp
+            .snapshots
+            .dir("s1", &snapshot.id)
+            .join("files/gone.txt");
+        assert_eq!(
+            std::fs::read_to_string(&saved).unwrap(),
+            "before",
+            "the committed bytes stand in for the removed file"
+        );
+
+        // A rewind puts it back instead of leaving the delete permanent.
+        let report = temp
+            .snapshots
+            .restore("s1", &snapshot.id, &temp.cwd)
+            .await
+            .expect("restore");
+        assert_eq!(report.restored, 1, "{report:?}");
+        assert_eq!(
+            std::fs::read_to_string(temp.cwd.join("gone.txt")).unwrap(),
+            "before"
         );
     }
 
