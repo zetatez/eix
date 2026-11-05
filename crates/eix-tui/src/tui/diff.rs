@@ -99,7 +99,10 @@ pub(super) fn highlight_diff(
             rows.push(plain_row(line, Style::default().fg(text_fg), base));
             continue;
         };
-        let text = &line[1..];
+        // The marker is a char, not a byte: a diff line can start with a
+        // multi-byte character (`马…`), and slicing at index 1 would panic
+        // inside it. Skip exactly the marker's own length.
+        let text = &line[marker.len_utf8()..];
         let (marker_fg, background, highlighter) = match marker {
             '+' => (add_fg, add_bg, Some(&mut new)),
             '-' => (delete_fg, delete_bg, Some(&mut old)),
@@ -1064,6 +1067,21 @@ mod tests {
     #[test]
     fn reset_diff_backgrounds_do_not_tint_the_terminal() {
         assert_eq!(diff_backgrounds(Color::Reset), (Color::Reset, Color::Reset));
+    }
+
+    #[test]
+    fn highlight_diff_survives_a_multibyte_first_character() {
+        // A diff line whose first character is not a marker (`马` is three
+        // bytes) must fall through as plain text instead of slicing inside it.
+        let raw = lines(&["马 eix", "+马 added"]);
+        let base = Color::Rgb(18, 18, 18);
+        let rows = highlight_diff(&raw, None, Theme::default(), base);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(text(&rows[0]), "马 eix");
+        // A real marker still loses exactly its own byte, not a fixed one.
+        assert_eq!(text(&rows[1]), "+马 added");
+        assert_eq!(rows[1].spans[0].content.as_ref(), "+");
+        assert_eq!(rows[1].spans[1].content.as_ref(), "马 added");
     }
 
     #[test]

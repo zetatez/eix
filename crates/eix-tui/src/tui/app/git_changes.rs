@@ -318,6 +318,16 @@ fn band_heights(available: usize) -> [usize; 4] {
     heights
 }
 
+/// A rule across the sidebar, drawn between two bands the way lazygit boxes each
+/// side panel apart. Without it the bands only differ by their tab rows, and two
+/// panels whose contents start at the same column read as one list.
+fn band_divider(width: usize, theme: Theme) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width),
+        Style::default().fg(composer_inactive_border(theme)),
+    ))
+}
+
 /// The bands the window stacks, the stash last. Each one keeps its own tabs,
 /// and only the focused band follows the cursor, so the others stay put.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -5871,10 +5881,19 @@ impl App {
             None
         };
         let available = (inner.height as usize).saturating_sub(1);
-        let heights = band_heights(available);
+        // One rule between each pair of bands, the way lazygit boxes its side
+        // panels apart. On a body too short to hold a rule and four usable
+        // bands the rules go, so a small terminal still shows every panel.
+        let dividers = if available >= Section::ALL.len() * BAND_MIN_HEIGHT + Section::ALL.len() - 1
+        {
+            Section::ALL.len() - 1
+        } else {
+            0
+        };
+        let heights = band_heights(available.saturating_sub(dividers));
         self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 4];
         let mut y = inner.y;
-        for section in Section::ALL {
+        for (index, section) in Section::ALL.into_iter().enumerate() {
             let height = heights[section.index()];
             if height == 0 {
                 continue;
@@ -5883,6 +5902,10 @@ impl App {
             self.git_changes.section_areas[section.index()] = band;
             self.draw_band(&mut lines, section, band, width, theme);
             y += height as u16;
+            if index + 1 < Section::ALL.len() && dividers > 0 {
+                lines.push(band_divider(width, theme));
+                y += 1;
+            }
         }
         frame.render_widget(
             Paragraph::new(lines),
@@ -8303,6 +8326,38 @@ mod tests {
                 "every row is used at {available}"
             );
         }
+    }
+
+    #[test]
+    fn a_rule_separates_each_pair_of_bands() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.focus_git_changes();
+        let backend = ratatui::backend::TestBackend::new(80, 30);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let area = Rect::new(0, 0, 80, 30);
+        terminal
+            .draw(|frame| app.draw_git_changes(frame, area))
+            .unwrap();
+        let areas = app.git_changes.section_areas;
+
+        // Neighbouring bands never touch: the row between them is a rule, so a
+        // panel's last row cannot be mistaken for the next panel's first.
+        for pair in areas.windows(2) {
+            let (above, below) = (pair[0], pair[1]);
+            assert!(above.height > 0 && below.height > 0, "{areas:?}");
+            assert_eq!(
+                below.y,
+                above.y + above.height + 1,
+                "one rule row between {areas:?}"
+            );
+        }
+
+        // The rules are drawn, not just reserved: the gap row carries `─`.
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..buffer.area.width)
+            .map(|x| buffer[(x, areas[0].y + areas[0].height)].symbol())
+            .collect();
+        assert!(row.contains('─'), "the rule row is drawn: {row:?}");
     }
 
     #[test]

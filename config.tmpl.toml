@@ -98,7 +98,7 @@ retry_attempts = 8
 retry_base_ms = 250
 retry_max_secs = 20
 retry_window_secs = 180          # keep auto-recovering transient failures for 3 min
-max_output_tokens = 8192             # required by Anthropic / Gemini
+max_output_tokens = 8192         # required by Anthropic / Gemini
 # context_tokens = 128000
 # system_prompt = "You are eix..."
 # prompt_profile = "concise"         # default | concise
@@ -204,25 +204,27 @@ base = "auto"                        # or "main"
 # cooldown_secs = 10
 
 # --- Context ----------------------------------------------------------------
-# [context]
+[context]
 # 0 = fill the model window minus reserve_tokens. Without a known window it
-# falls back to 32000. Set an explicit value to cap large models.
-# budget_tokens = 0
+# starts at 32000 and learns the route's real budget from successful requests
+# (one 1.5x step at a time) and context-length errors; the learned value is
+# cached in <data>/model_limits.json. Set an explicit value to cap large models.
+budget_tokens = 0
 # Fixed headroom for the completion and estimate error. The reserve is raised
 # when provider_runtime.max_output_tokens needs more and is capped at half of
 # very small windows.
-# reserve_tokens = 16384
-# auto_compact = true
+reserve_tokens = 16384
+auto_compact = true
 # 1.0 compacts when the request reaches the budget (window - reserve); lower
 # values compact earlier.
-# auto_compact_threshold = 1.0
+auto_compact_threshold = 1.0
 # Recent tokens kept verbatim beside the summary.
-# auto_compact_keep_tokens = 16000
-# tool_output_tokens = 4000
-# image_tokens = 1024
-# max_tool_schema_tokens = 12000
-# instructions_files = ["AGENTS.md"]
-# workspace_summary = true
+auto_compact_keep_tokens = 24000
+tool_output_tokens = 6000
+image_tokens = 1024
+max_tool_schema_tokens = 12000
+instructions_files = ["AGENTS.md"]
+workspace_summary = true
 
 # --- Memory -----------------------------------------------------------------
 # Cross-session notes the `memory` tool writes, one set per repository: the key
