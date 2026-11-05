@@ -5734,7 +5734,7 @@ fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color
 }
 
 /// The five execution modes use five different colors: Chat is cyan, Plan is
-/// read-only amber, Build is workspace-write blue, Auto is classifier-gated
+/// read-only amber, Build is workspace-write blue, Auto is screen-then-classifier
 /// light orange and Full is unguarded pink. Chat and Auto keep their own colors
 /// because the theme palettes have no slot that stays distinct from every
 /// other mode color.

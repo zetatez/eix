@@ -113,9 +113,15 @@ with a 128k or 1M model instead of compacting at a fixed 32k ceiling. The effect
 window minus a fixed `reserve_tokens` (16,384 by default), so a 200k model gets 183,616 tokens and
 a 1M model gets 983,616. The window comes from the model entry,
 `[provider_runtime].context_tokens`, or a provider catalog entry that has already been fetched, so
-the budget adapts to each model's maximum. When the window is unknown, eix keeps a conservative 32k
-fallback so an 8k local model is not sent a 1M prompt. Set an explicit `budget_tokens` to cap
-spending or to compact earlier; a value above the window is clamped automatically.
+the budget adapts to each model's maximum. When the window is unknown, eix starts from a
+conservative 32k fallback and learns the route's real budget from the task's own traffic: a
+successful request whose untrimmed context approaches the current budget raises it by 1.5x, and a
+context-length error lowers it (using a limit named in the error when present). The result is stored
+in `<data>/model_limits.json`, keyed by endpoint and model, so later turns, sessions, and restarts
+reuse it. A small task never approaches the budget, so it neither grows the budget nor pays for a
+separate probe request. Set an explicit `budget_tokens` to cap spending or to compact earlier; a
+value above the window is clamped automatically, and an explicit budget or a reported window still
+overrides the learned value.
 
 Auto-compaction compares the **untrimmed** request size with the effective budget. With the default
 `auto_compact_threshold = 1.0`, it starts when usage reaches `window - reserve_tokens` — the same
@@ -163,10 +169,11 @@ instruction files consume most of the budget; an oversized tool-output cap also 
 **The model "forgot" earlier decisions after compaction.** A summary keeps only the essentials.
 Put hard constraints in `AGENTS.md`, which compaction leaves untouched.
 
-**Compaction fires after a few messages.** Check whether the model declares `context_tokens`
-(otherwise eix cannot grow the auto budget past its 32k fallback), whether an explicit
-`budget_tokens` is set below the real window, and whether `auto_compact_threshold` is too small.
-Opening `/model` once fetches the provider catalog, which can supply the window for listed models.
+**Compaction fires after a few messages.** Check whether the model declares `context_tokens`,
+whether an explicit `budget_tokens` is set below the real window, and whether
+`auto_compact_threshold` is too small. With an unknown window eix stays at 32k until a real request
+needs more, then caches the learned budget in `<data>/model_limits.json`; opening `/model` once
+fetches the provider catalog, which can supply the window for listed models directly.
 
 **Some skills are missing from the catalog.** The catalog is capped at 2% of the context window
 and at most 8 KiB; entries at the end are dropped in order once the cap is hit.

@@ -125,6 +125,65 @@ impl ProviderError {
             _ => None,
         }
     }
+
+    /// Context window named in a context-length error body, when the provider
+    /// reports one. Used to set a precise budget instead of guessing.
+    pub fn context_limit_hint(&self) -> Option<usize> {
+        let Self::Api { body, .. } = self else {
+            return None;
+        };
+        parse_context_limit(body)
+    }
+}
+
+/// Extract a token limit from a provider error. OpenAI-compatible servers
+/// phrase it as "maximum context length is N tokens"; JSON error bodies often
+/// carry `context_length`. A number below 1k is treated as noise.
+fn parse_context_limit(body: &str) -> Option<usize> {
+    const MARKERS: [&str; 5] = [
+        "maximum context length",
+        "max context length",
+        "context window",
+        "context_length",
+        "max_context_length",
+    ];
+    let lower = body.to_ascii_lowercase();
+    for marker in MARKERS {
+        let Some(at) = lower.find(marker) else {
+            continue;
+        };
+        if let Some(tokens) = first_token_number(&lower[at + marker.len()..]) {
+            return Some(tokens);
+        }
+    }
+    None
+}
+
+fn first_token_number(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index].is_ascii_digit() {
+            let start = index;
+            while index < bytes.len()
+                && (bytes[index].is_ascii_digit() || matches!(bytes[index], b',' | b'_'))
+            {
+                index += 1;
+            }
+            let digits: String = text[start..index]
+                .chars()
+                .filter(|ch| ch.is_ascii_digit())
+                .collect();
+            if let Ok(value) = digits.parse::<usize>() {
+                if value >= 1_024 {
+                    return Some(value);
+                }
+            }
+            continue;
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Parse an OpenAI-compatible usage object, including the nested cache and
@@ -809,6 +868,23 @@ fn anthropic_body(
     let mut system = Vec::new();
     let mut wire: Vec<Value> = Vec::new();
     let mut in_history = false;
+    // Flat content-block count in `wire`, and the last block that came from a
+    // non-transient message. The cache breakpoint goes there so the next round
+    // still finds the append-only history as a prefix, even though the movable
+    // tail moves forward each round.
+    let mut wire_blocks = 0usize;
+    let mut last_persistent_block: Option<usize> = None;
+    macro_rules! push_wire {
+        ($role:expr, $blocks:expr, $transient:expr) => {{
+            let added = push_anthropic(&mut wire, $role, $blocks);
+            if added > 0 {
+                wire_blocks += added;
+                if !$transient {
+                    last_persistent_block = Some(wire_blocks - 1);
+                }
+            }
+        }};
+    }
     for message in messages {
         match message.role {
             Role::System => {
@@ -819,10 +895,10 @@ fn anthropic_body(
                 // prompt/tool update. Keeping it at its original position
                 // preserves the preceding cache prefix.
                 if route.kind.deepseek_messages() && in_history {
-                    push_anthropic(
-                        &mut wire,
+                    push_wire!(
                         "system",
                         vec![json!({"type": "text", "text": message.content})],
+                        message.transient
                     );
                 } else {
                     system.push(message.content.clone());
@@ -843,7 +919,7 @@ fn anthropic_body(
                         }
                     }));
                 }
-                push_anthropic(&mut wire, "user", blocks);
+                push_wire!("user", blocks, message.transient);
             }
             Role::Assistant => {
                 let mut blocks = Vec::new();
@@ -879,7 +955,7 @@ fn anthropic_body(
                 if blocks.is_empty() {
                     blocks.push(json!({"type": "text", "text": ""}));
                 }
-                push_anthropic(&mut wire, "assistant", blocks);
+                push_wire!("assistant", blocks, message.transient);
             }
             Role::Tool => {
                 let block = json!({
@@ -887,7 +963,7 @@ fn anthropic_body(
                     "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
                     "content": message.content,
                 });
-                push_anthropic(&mut wire, "user", vec![block]);
+                push_wire!("user", vec![block], message.transient);
             }
         }
         if message.role != Role::System {
@@ -938,14 +1014,19 @@ fn anthropic_body(
         body["tools"] = json!(wire_tools);
         body["tool_choice"] = json!({"type": "auto"});
     }
-    if cache {
-        if let Some(last_block) = body["messages"]
-            .as_array_mut()
-            .and_then(|messages| messages.last_mut())
-            .and_then(|message| message["content"].as_array_mut())
-            .and_then(|blocks| blocks.last_mut())
-        {
-            last_block["cache_control"] = json!({"type": "ephemeral"});
+    if cache && wire_blocks > 0 {
+        if let Some(messages) = body["messages"].as_array_mut() {
+            // End the cached prefix at the last persistent history block. The
+            // movable tail (tasks/goal/directives/environment and notices)
+            // follows it and is re-rendered each round, so a breakpoint on the
+            // very last block would be discarded as soon as the next tool
+            // result is appended.
+            if let Some(index) = last_persistent_block {
+                if index + 1 != wire_blocks {
+                    mark_anthropic_block(messages, index);
+                }
+            }
+            mark_anthropic_block(messages, wire_blocks - 1);
         }
     }
     if route.kind.deepseek_messages() {
@@ -969,19 +1050,37 @@ fn anthropic_body(
 
 /// Append blocks, merging consecutive messages with the same role. Anthropic
 /// requires every `tool_result` for one assistant turn to share a user message.
-fn push_anthropic(wire: &mut Vec<Value>, role: &str, blocks: Vec<Value>) {
+fn push_anthropic(wire: &mut Vec<Value>, role: &str, blocks: Vec<Value>) -> usize {
     if blocks.is_empty() {
-        return;
+        return 0;
     }
+    let added = blocks.len();
     if let Some(last) = wire.last_mut() {
         if last.get("role").and_then(Value::as_str) == Some(role) {
             if let Some(content) = last.get_mut("content").and_then(Value::as_array_mut) {
                 content.extend(blocks);
-                return;
+                return added;
             }
         }
     }
     wire.push(json!({"role": role, "content": blocks}));
+    added
+}
+
+/// Set `cache_control` on the block at a flat index across all messages.
+fn mark_anthropic_block(messages: &mut [Value], index: usize) {
+    let mut seen = 0usize;
+    for message in messages.iter_mut() {
+        let Some(content) = message["content"].as_array_mut() else {
+            continue;
+        };
+        let len = content.len();
+        if index < seen + len {
+            content[index - seen]["cache_control"] = json!({"type": "ephemeral"});
+            return;
+        }
+        seen += len;
+    }
 }
 
 struct AnthropicAccumulator {
@@ -2734,6 +2833,61 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_body_breakpoints_at_the_end_of_persistent_history() {
+        let call = ToolCall {
+            id: "toolu_1".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "exec_command".into(),
+                arguments: r#"{"cmd":"cat a.rs"}"#.into(),
+            },
+        };
+        let mut tail = ChatMessage::user("<tasks>\n1. fix it\n</tasks>");
+        tail.transient = true;
+        let messages = vec![
+            ChatMessage::system("be brief"),
+            ChatMessage::user("read it"),
+            ChatMessage::assistant_with_tools("", vec![call]),
+            ChatMessage::tool("toolu_1", "contents"),
+            tail,
+        ];
+        let route = ModelRoute {
+            provider: "test".into(),
+            kind: ProviderKind::Anthropic,
+            model: "claude-sonnet".into(),
+            endpoint: String::new(),
+            api_key: None,
+            reasoning_effort: None,
+            input_cost: None,
+            output_cost: None,
+            cache_read_cost: None,
+            context_tokens: None,
+        };
+        let body = anthropic_body(
+            &messages,
+            &route,
+            "claude-sonnet",
+            &[tool_definition()],
+            4096,
+        )
+        .unwrap();
+        // The tool result and the transient task list merge into one user
+        // message. The cached prefix must end at the tool result, before the
+        // tail that moves on the next round.
+        let blocks = body["messages"][2]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(
+            blocks[0]["cache_control"]["type"], "ephemeral",
+            "history end keeps the cached prefix across tool rounds"
+        );
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(
+            blocks[1]["cache_control"]["type"], "ephemeral",
+            "the newest block stays a breakpoint for the next request"
+        );
+    }
+
+    #[test]
     fn applies_anthropic_stream_events() {
         let mut acc = AnthropicAccumulator::new("fallback");
         let mut seen = String::new();
@@ -2977,5 +3131,26 @@ mod tests {
         assert_eq!(gemini_finish_reason("MAX_TOKENS"), "length");
         assert_eq!(gemini_finish_reason("SAFETY"), "content_filter");
         assert_eq!(gemini_finish_reason("STOP"), "stop");
+    }
+
+    #[test]
+    fn parses_context_limits_from_provider_errors() {
+        assert_eq!(
+            parse_context_limit(
+                "This model's maximum context length is 131072 tokens. However, you requested 900000 tokens."
+            ),
+            Some(131_072)
+        );
+        assert_eq!(
+            parse_context_limit(
+                r#"{"error":{"code":"context_length_exceeded","max_context_length":65536}}"#
+            ),
+            Some(65_536)
+        );
+        assert_eq!(
+            parse_context_limit("prompt is too long: 200000 tokens > 200000 maximum"),
+            None
+        );
+        assert_eq!(parse_context_limit("rate limit exceeded"), None);
     }
 }

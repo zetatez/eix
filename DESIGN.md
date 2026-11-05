@@ -1313,7 +1313,7 @@ daemon 仍保留 staging store，用于读取旧 pending 补丁并支持 `patch.
 
 - `retry_attempts` 是首次请求之外的额外次数，默认 8 次；瞬时故障从 `retry_base_ms`
   开始按 1x → 2x → 4x 增长（默认 250ms → 500ms → 1s → 2s …），加入最多 25% 抖动，
-  单次不超过 `retry_max_secs`（默认 60s）。早期重试更密，后期等待更长，兼顾快速恢复和
+  单次不超过 `retry_max_secs`（默认 20s）。早期重试更密，后期等待更长，兼顾快速恢复和
   避免持续打满上游。
 - `turn.retrying` 会带 `kind`（`transient` / `rate_limited` / `empty_response`），
   TUI 状态栏会显示“upstream error”“rate limited”或“empty response”。

@@ -7,7 +7,8 @@
 //! 3. explicit rules (`deny` always wins, then the most specific rule),
 //! 4. the mode's default-ask policy (only applies to unruled `ask` results).
 //!
-//! `Auto` leaves unruled default asks in place for the daemon's intent-aware
+//! `Auto` leaves unruled default asks in place for the daemon, which screens
+//! them statically and sends only risk-flagged calls to the intent-aware
 //! classifier; `Full` allows them directly. The classifier can only turn a
 //! remaining `ask` into `allow`, and it never widens the workspace boundary.
 
@@ -595,7 +596,7 @@ pub fn decide(
 }
 
 /// Why an unruled default `ask` was allowed. Only `Full` takes this path;
-/// `Auto` is handled by the daemon's classifier.
+/// `Auto` is handled by the daemon's static screen and classifier.
 fn auto_allow_reason(mode: SessionMode) -> String {
     match mode {
         SessionMode::Full => "session mode full allows unruled asks".to_string(),

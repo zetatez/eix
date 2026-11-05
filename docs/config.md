@@ -11,11 +11,11 @@ The annotated reference is [`config.tmpl.toml`](../config.tmpl.toml). Copy it to
 
 Precedence, highest first:
 
-| Layer | Path | Notes |
-| --- | --- | --- |
-| Explicit | `--config PATH` or `EIX_CONFIG` | Highest priority, and the project layer is **not merged**. Use it for reproducible setups |
-| Global | `~/.config/eix/config.toml` (or `$EIX_CONFIG_DIR/config.toml`) | Your defaults; the only layer allowed to hold executable policy |
-| Project | `.eix/config.toml` in each ancestor directory | Nearest directory wins; tighten-only |
+| Layer    | Path                                                           | Notes                                                                                     |
+| ---      | ---                                                            | ---                                                                                       |
+| Explicit | `--config PATH` or `EIX_CONFIG`                                | Highest priority, and the project layer is **not merged**. Use it for reproducible setups |
+| Global   | `~/.config/eix/config.toml` (or `$EIX_CONFIG_DIR/config.toml`) | Your defaults; the only layer allowed to hold executable policy                           |
+| Project  | `.eix/config.toml` in each ancestor directory                  | Nearest directory wins; tighten-only                                                      |
 
 Tables merge and arrays replace. Scalar values from a nearer layer win outright.
 
@@ -32,29 +32,29 @@ rejected key produces a warning, visible through `eix doctor`.
 
 Dropped entirely:
 
-| Key | Why |
-| --- | --- |
-| `provider`, `providers`, `provider_runtime` | Chooses where prompts and keys go |
-| `models`, `model_roles` | Same |
-| `server` | Opens network listeners |
-| `mcp`, `lsp`, `formatter`, `formatter_defaults` | Spawn processes |
-| `notifications` | Runs an arbitrary command |
-| `plugins` | Executes code |
-| `integration`, `worktree` | Commits, rebases, merges, and pushes |
-| `context.instructions_files` | Would let a repo point at arbitrary host files |
-| `math.preamble` | Raw LaTeX injected into TeX input |
-| `tools.sandbox` | Picks the isolation mode |
-| `tools.sandbox_network` | Lets sandboxed commands reach the network |
-| `tools.max_output_bytes`, `tools.command_timeout_secs` | Raises resource limits |
-| `external_directory`, `sandbox_read_paths`, `sandbox_writable_roots`, `network_allow` | Widens filesystem or network reach |
+| Key                                                                                   | Why                                            |
+| ---                                                                                   | ---                                            |
+| `provider`, `providers`, `provider_runtime`                                           | Chooses where prompts and keys go              |
+| `models`, `model_roles`                                                               | Same                                           |
+| `server`                                                                              | Opens network listeners                        |
+| `mcp`, `lsp`, `formatter`, `formatter_defaults`                                       | Spawn processes                                |
+| `notifications`                                                                       | Runs an arbitrary command                      |
+| `plugins`                                                                             | Executes code                                  |
+| `integration`, `worktree`                                                             | Commits, rebases, merges, and pushes           |
+| `context.instructions_files`                                                          | Would let a repo point at arbitrary host files |
+| `math.preamble`                                                                       | Raw LaTeX injected into TeX input              |
+| `tools.sandbox`                                                                       | Picks the isolation mode                       |
+| `tools.sandbox_network`                                                               | Lets sandboxed commands reach the network      |
+| `tools.max_output_bytes`, `tools.command_timeout_secs`                                | Raises resource limits                         |
+| `external_directory`, `sandbox_read_paths`, `sandbox_writable_roots`, `network_allow` | Widens filesystem or network reach             |
 
 Three keys are conditional rather than dropped outright, because tightening is always allowed:
 
-| Key | Dropped when | Warning |
-| --- | --- | --- |
-| `tools.snapshots` | set to `false` | `project config cannot disable snapshots; ignored` |
-| `tools.auto_apply_workspace_edits` | set to `true` | `project config cannot enable tools.auto_apply_workspace_edits; ignored` |
-| `compations.<key>` | set to `true` | `project config cannot enable compations.<key>; forced false` |
+| Key                                | Dropped when   | Warning                                                                  |
+| ---                                | ---            | ---                                                                      |
+| `tools.snapshots`                  | set to `false` | `project config cannot disable snapshots; ignored`                       |
+| `tools.auto_apply_workspace_edits` | set to `true`  | `project config cannot enable tools.auto_apply_workspace_edits; ignored` |
+| `compations.<key>`                 | set to `true`  | `project config cannot enable compations.<key>; forced false`            |
 
 A project may therefore turn snapshots on, turn auto-apply off, and turn a compatibility source
 off, but never the reverse.
@@ -76,15 +76,15 @@ model = "gpt-4o-mini"
 api_key_env = "OPENAI_API_KEY"
 ```
 
-| Key | Meaning |
-| --- | --- |
-| `default` | Marks the single default provider |
-| `name` | Display name |
-| `base_url` | Endpoint root |
-| `model` | Default model for this provider |
-| `kind` | `openai` (default), `anthropic`, `gemini`, `deepseek` |
-| `api_key` | Literal key; keep it out of a shared config |
-| `api_key_env` | Name of the environment variable holding the key |
+| Key           | Meaning                                               |
+| ---           | ---                                                   |
+| `default`     | Marks the single default provider                     |
+| `name`        | Display name                                          |
+| `base_url`    | Endpoint root                                         |
+| `model`       | Default model for this provider                       |
+| `kind`        | `openai` (default), `anthropic`, `gemini`, `deepseek` |
+| `api_key`     | Literal key; keep it out of a shared config           |
+| `api_key_env` | Name of the environment variable holding the key      |
 
 Prefer `eix auth login <name>` over writing keys: the credential then lives in the data directory,
 not the config. `api_key_env` is for CI and containers.
@@ -97,52 +97,58 @@ Groq, xAI, Ollama, and anything else exposing `/v1`.
 
 `[providers.<name>.oauth]` enables the browser flow used by `eix auth login <name>`:
 
-| Key | Meaning |
-| --- | --- |
-| `authorization_endpoint` / `token_endpoint` | OAuth endpoints |
-| `client_id` / `client_secret` | Client credentials; the secret is optional for public clients |
-| `scopes` | Requested scopes |
-| `redirect_uri` | Loopback callback; optional |
-| `extra_authorize_params` / `extra_token_params` | Extra query or form fields |
+| Key                                             | Meaning                                                       |
+| ---                                             | ---                                                           |
+| `authorization_endpoint` / `token_endpoint`     | OAuth endpoints                                               |
+| `client_id` / `client_secret`                   | Client credentials; the secret is optional for public clients |
+| `scopes`                                        | Requested scopes                                              |
+| `redirect_uri`                                  | Loopback callback; optional                                   |
+| `extra_authorize_params` / `extra_token_params` | Extra query or form fields                                    |
 
 ## 4. Runtime knobs
 
 `[provider_runtime]` applies to every provider; it is not per-provider state.
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `timeout_secs` | `300` | Per-request wall clock |
-| `retry_attempts` | `8` | Attempts for transient failures |
-| `retry_base_ms` | `250` | Base backoff |
-| `retry_max_secs` | `60` | Backoff ceiling |
-| `retry_window_secs` | `600` | Keep auto-recovering for this long before surfacing the error |
-| `max_output_tokens` | `8192` | Required by Anthropic and Gemini |
-| `context_tokens` | unset | Default window when the model does not declare one |
-| `system_prompt` | unset | Replaces the built-in system prompt |
-| `prompt_profile` | `default` | `default` or `concise` |
-| `persistent_mode` | unset | Schedules and heartbeats only |
+| Key                 | Default   | Meaning                                                       |
+| ---                 | ---       | ---                                                           |
+| `timeout_secs`      | `300`     | Per-request wall clock                                        |
+| `retry_attempts`    | `8`       | Attempts for transient failures                               |
+| `retry_base_ms`     | `250`     | Base backoff                                                  |
+| `retry_max_secs`    | `20`      | Backoff ceiling                                               |
+| `retry_window_secs` | `180`     | Keep auto-recovering for this long before surfacing the error |
+| `max_output_tokens` | `8192`    | Required by Anthropic and Gemini                              |
+| `context_tokens`    | unset     | Default window when the model does not declare one            |
+| `system_prompt`     | unset     | Replaces the built-in system prompt                           |
+| `prompt_profile`    | `default` | `default` or `concise`                                        |
+| `persistent_mode`   | unset     | Schedules and heartbeats only                                 |
 
 ## 5. Models and roles
 
 `[[models]]` adds entries to the `/model` picker. The default provider's model is always present
 and listed first.
 
-| Key | Meaning |
-| --- | --- |
-| `id` | Selection id, `provider/model` |
-| `provider` | Reuses that provider's endpoint and credential |
-| `kind` | Overrides the provider's protocol for this entry |
-| `model` / `name` | Wire name and display name |
-| `variants` | Reasoning efforts offered in the picker |
-| `input_cost` / `output_cost` | USD per 1M tokens, for cost reporting |
-| `context_tokens` | Window size for budgeting |
+| Key                          | Meaning                                          |
+| ---                          | ---                                              |
+| `id`                         | Selection id, `provider/model`                   |
+| `provider`                   | Reuses that provider's endpoint and credential   |
+| `kind`                       | Overrides the provider's protocol for this entry |
+| `model` / `name`             | Wire name and display name                       |
+| `variants`                   | Reasoning efforts offered in the picker          |
+| `input_cost` / `output_cost` | USD per 1M tokens, for cost reporting            |
+| `context_tokens`             | Window size for budgeting                        |
 
 `[model_roles]` pins a model per task:
 
-| Key | Used by |
-| --- | --- |
-| `execute` | Normal turns and exploration sub-agents |
-| `plan` | Plan mode; falls back to the session's `/model` pin, then to `execute` |
+| Key       | Used by                                                                |
+| ---       | ---                                                                    |
+| `execute` | Normal turns and exploration sub-agents                                |
+| `plan`    | Plan mode; falls back to the session's `/model` pin, then to `execute` |
+
+When the `plan` role (or a session's `/model-plan` pin) names a different model from the
+executor, eix also uses it for an automatic read-only planning pass on complex prompts. The pass
+runs once at the start of the turn, may inspect the workspace with read-only commands, and hands
+a plan to the normal executor; simple prompts skip it entirely. Removing the `plan` role or
+pointing it at the same model as `execute` disables the pass.
 
 ## 6. Tools, permissions, and the sandbox
 
@@ -166,19 +172,19 @@ command_regex = "^rm "
 action = "deny"
 ```
 
-| Key | Default | Meaning |
-| --- | --- | --- |
-| `auto_apply_workspace_edits` | `true` | Apply low and medium-risk writes without a per-edit prompt |
-| `max_output_bytes` | see template | Cap on a single tool result |
-| `command_timeout_secs` | `60` | Wall clock for one `exec_command` |
-| `max_parallel_subagents` | `32` | One of 2, 4, 8, 16, 32, 64, 128, 256 |
-| `sandbox` | `auto` | `auto` (bwrap when present), `required`, `off` |
-| `sandbox_network` | `false` | Let sandboxed commands reach the network |
-| `snapshots` | `true` | Rollback snapshots before mutating tools |
-| `sandbox_read_paths` | empty | Read-only mounts, `~` supported; add toolchain caches here |
-| `sandbox_writable_roots` | empty | Extra writable paths |
-| `external_directory` | empty | Paths outside the workspace that tools may touch |
-| `network_allow` | empty | Allowed hosts for web tools; empty means unrestricted |
+| Key                          | Default      | Meaning                                                    |
+| ---                          | ---          | ---                                                        |
+| `auto_apply_workspace_edits` | `true`       | Apply low and medium-risk writes without a per-edit prompt |
+| `max_output_bytes`           | see template | Cap on a single tool result                                |
+| `command_timeout_secs`       | `60`         | Wall clock for one `exec_command`                          |
+| `max_parallel_subagents`     | `32`         | One of 2, 4, 8, 16, 32, 64, 128, 256                       |
+| `sandbox`                    | `auto`       | `auto` (bwrap when present), `required`, `off`             |
+| `sandbox_network`            | `false`      | Let sandboxed commands reach the network                   |
+| `snapshots`                  | `true`       | Rollback snapshots before mutating tools                   |
+| `sandbox_read_paths`         | empty        | Read-only mounts, `~` supported; add toolchain caches here |
+| `sandbox_writable_roots`     | empty        | Extra writable paths                                       |
+| `external_directory`         | empty        | Paths outside the workspace that tools may touch           |
+| `network_allow`              | empty        | Allowed hosts for web tools; empty means unrestricted      |
 
 Each `[[tools.rules]]` entry takes `id`, `tool`, and optionally `path`, `command`,
 `command_regex`, `signature`, and `action` (`allow`, `ask`, `deny`, `sandbox`; default `ask`).
@@ -236,12 +242,12 @@ extensions = ["rs"]
 extensions = ["md"]
 ```
 
-| Item | Meaning |
-| --- | --- |
+| Item                 | Meaning                                                                 |
+| ---                  | ---                                                                     |
 | `formatter_defaults` | Root key. When `true`, the built-in table fills in unmatched extensions |
-| `command` | Shell command; the file path is appended |
-| `extensions` | Extensions this entry owns, without the dot |
-| empty `command` | Disables that extension, e.g. to stop formatting Markdown |
+| `command`            | Shell command; the file path is appended                                |
+| `extensions`         | Extensions this entry owns, without the dot                             |
+| empty `command`      | Disables that extension, e.g. to stop formatting Markdown               |
 
 ## 10. MCP servers
 
@@ -428,25 +434,25 @@ listeners on loopback and reach them through an SSH tunnel.
 
 `[images]` bounds what a prompt may carry and how long blobs live:
 
-| Key | Meaning |
-| --- | --- |
-| `max_prompt_images` | Images per prompt (default `4`) |
-| `max_image_bytes` | Size cap per image |
-| `retention_days` | Delete unreferenced blobs after this many days; `0` disables |
-| `max_store_bytes` | Cap for the blob directory; `0` means no cap |
+| Key                     | Meaning                                                                                                         |
+| ---                     | ---                                                                                                             |
+| `max_prompt_images`     | Images per prompt (default `4`)                                                                                 |
+| `max_image_bytes`       | Size cap per image                                                                                              |
+| `retention_days`        | Delete unreferenced blobs after this many days; `0` disables                                                    |
+| `max_store_bytes`       | Cap for the blob directory; `0` means no cap                                                                    |
 | `thumbnail_width_ratio` | Share of the pane width a thumbnail may take, `0 < r <= 1` (default `0.45`); thumbnails keep their aspect ratio |
 
 Referenced blobs are never removed by retention.
 
 `[math]` is TUI-side rendering of display math; the daemon ignores it:
 
-| Key | Meaning |
-| --- | --- |
-| `images` | Render through the terminal graphics protocol |
-| `dpi` | Rasterisation DPI passed to `dvipng` or poppler |
-| `max_source_bytes` | Reject longer formulas before invoking TeX |
+| Key                      | Meaning                                         |
+| ---                      | ---                                             |
+| `images`                 | Render through the terminal graphics protocol   |
+| `dpi`                    | Rasterisation DPI passed to `dvipng` or poppler |
+| `max_source_bytes`       | Reject longer formulas before invoking TeX      |
 | `min_scale` / `max_rows` | Fall back to ASCII instead of shrinking further |
-| `preamble` | Extra LaTeX preamble; global-only |
+| `preamble`               | Extra LaTeX preamble; global-only               |
 
 `[mermaid]` renders `mermaid` fenced blocks through mermaid-cli. The TUI shells
 out to `mmdc`, so it needs Node and a headless Chromium
@@ -460,11 +466,11 @@ reason is logged to the `math.log` in the data directory:
 environment that starts `eix`; the renderer inherits it. Charts are rendered
 only when they scroll into view, because each one launches a browser.
 
-| Key | Meaning |
-| --- | --- |
-| `images` | Render `mermaid` fences through `mmdc` (default `true`) |
-| `command` | Executable name or path, resolved through `PATH` (default `mmdc`) |
-| `max_pixels` | Refuse charts wider or taller than this (default `4096`) |
+| Key            | Meaning                                                               |
+| ---            | ---                                                                   |
+| `images`       | Render `mermaid` fences through `mmdc` (default `true`)               |
+| `command`      | Executable name or path, resolved through `PATH` (default `mmdc`)     |
+| `max_pixels`   | Refuse charts wider or taller than this (default `4096`)              |
 | `timeout_secs` | Wall-clock limit per chart; Chromium startup dominates (default `60`) |
 
 ## 17. Compatibility with other harnesses
@@ -472,13 +478,13 @@ only when they scroll into view, because each one launches a browser.
 `[compations]` opts in to reading another agent tool's global and project resources. All switches
 default to `false`, and native `.eix` sources always load.
 
-| Key | Reads |
-| --- | --- |
-| `claude_code` | `~/.claude` and `.claude` |
-| `opencode` | `~/.config/opencode` and `.opencode` |
-| `codex_cli` | `$CODEX_HOME` and `.codex` |
-| `gemini_cli` | `~/.gemini` and `.gemini` |
-| `pi` | `$PI_CODING_AGENT_DIR` and `.pi` |
+| Key           | Reads                                |
+| ---           | ---                                  |
+| `claude_code` | `~/.claude` and `.claude`            |
+| `opencode`    | `~/.config/opencode` and `.opencode` |
+| `codex_cli`   | `$CODEX_HOME` and `.codex`           |
+| `gemini_cli`  | `~/.gemini` and `.gemini`            |
+| `pi`          | `$PI_CODING_AGENT_DIR` and `.pi`     |
 
 The mapping per source is described in [Skills, commands, and agents](./skills.md). The layer is
 read-only and never writes to those directories.
@@ -533,11 +539,11 @@ not exist yet.
 The editor gets a window of the kind eix itself is running in, detected from the variables that
 terminal sets rather than from `$TERM` alone:
 
-| Host | Opens |
-| --- | --- |
-| tmux (`$TMUX`) | `tmux new-window`, next to the running eix |
-| kitty, WezTerm, Ghostty, Alacritty, foot, Konsole, GNOME Terminal | a new window, or a new tab, of that terminal |
-| anything else (a plain TTY, SSH, an unknown emulator) | the current terminal, which eix hands over until the editor exits |
+| Host                                                              | Opens                                                             |
+| ---                                                               | ---                                                               |
+| tmux (`$TMUX`)                                                    | `tmux new-window`, next to the running eix                        |
+| kitty, WezTerm, Ghostty, Alacritty, foot, Konsole, GNOME Terminal | a new window, or a new tab, of that terminal                      |
+| anything else (a plain TTY, SSH, an unknown emulator)             | the current terminal, which eix hands over until the editor exits |
 
 A multiplexer wins over the emulator it runs inside, so `/config` inside tmux lands in the session
 you are already in. If the emulator's CLI cannot be spawned, eix falls back to handing over the

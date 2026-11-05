@@ -1681,6 +1681,19 @@ impl ContextConfig {
         model_context_tokens: Option<usize>,
         max_output_tokens: usize,
     ) -> usize {
+        self.effective_budget_tokens_with_learned(None, model_context_tokens, max_output_tokens)
+    }
+
+    /// Like [`effective_budget_tokens`](Self::effective_budget_tokens), but
+    /// uses a budget learned from real requests when the model window is
+    /// unknown. An explicit `budget_tokens` or a reported window still wins:
+    /// only the conservative fallback is replaced by observed behavior.
+    pub fn effective_budget_tokens_with_learned(
+        &self,
+        learned: Option<usize>,
+        model_context_tokens: Option<usize>,
+        max_output_tokens: usize,
+    ) -> usize {
         // A zero budget means "auto": use the model window. This keeps modern
         // 128k-1M models from compacting at a legacy 32k ceiling while still
         // protecting endpoints whose window is unknown.
@@ -1691,7 +1704,12 @@ impl ContextConfig {
             Some(self.budget_tokens.max(1))
         };
         let Some(window) = model_context_tokens.filter(|tokens| *tokens > 0) else {
-            return configured.unwrap_or(AUTO_FALLBACK);
+            if let Some(budget) = configured {
+                return budget;
+            }
+            return learned
+                .filter(|tokens| *tokens > 0)
+                .unwrap_or(AUTO_FALLBACK);
         };
         // The prompt and the completion share one window. Reserve a fixed
         // amount (16k by default), raised only when the configured output
@@ -1959,8 +1977,8 @@ impl Default for ProviderRuntimeConfig {
             context_tokens: None,
             retry_attempts: 8,
             retry_base_ms: 250,
-            retry_max_secs: 60,
-            retry_window_secs: 600,
+            retry_max_secs: 20,
+            retry_window_secs: 180,
             max_output_tokens: 8_192,
             system_prompt: None,
             prompt_profile: PromptProfile::Default,
@@ -4995,6 +5013,34 @@ persistent_mode = true
         );
         // The reserve is still capped on a tiny window.
         assert_eq!(context.effective_budget_tokens(Some(8_000), 8_192), 4_000);
+    }
+
+    #[test]
+    fn learned_budget_replaces_only_the_unknown_window_fallback() {
+        let context = ContextConfig {
+            budget_tokens: 0,
+            ..ContextConfig::default()
+        };
+        // No reported window: the budget learned from real requests wins over
+        // the conservative 32k fallback.
+        assert_eq!(
+            context.effective_budget_tokens_with_learned(Some(96_000), None, 8_192),
+            96_000
+        );
+        // A reported window still wins over the learned budget.
+        assert_eq!(
+            context.effective_budget_tokens_with_learned(Some(96_000), Some(32_000), 8_192),
+            16_000
+        );
+        // An explicit `budget_tokens` wins over both.
+        let explicit = ContextConfig {
+            budget_tokens: 40_000,
+            ..ContextConfig::default()
+        };
+        assert_eq!(
+            explicit.effective_budget_tokens_with_learned(Some(96_000), None, 8_192),
+            40_000
+        );
     }
 
     #[test]

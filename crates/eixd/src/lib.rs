@@ -12,6 +12,7 @@ pub mod auth;
 pub mod blob;
 pub mod classifier;
 pub mod context;
+pub mod context_limits;
 pub mod http;
 pub mod integration;
 pub mod lsp;

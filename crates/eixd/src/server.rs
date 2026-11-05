@@ -635,9 +635,11 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         compactions: std::sync::Mutex::new(HashMap::new()),
         compaction_guards: std::sync::Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(ModelCatalogCache::default()),
+        context_limits: crate::context_limits::ContextLimits::load(&data_dir),
         classifier_cache: Mutex::new(HashMap::new()),
         read_cache: Mutex::new(ReadCache::default()),
         prompt_cache: Mutex::new(PromptCache::default()),
+        workspace_summaries: Mutex::new(HashMap::new()),
         config_rev: AtomicUsize::new(0),
         self_config_write: AtomicBool::new(false),
         pairing: std::sync::Mutex::new(HashMap::new()),
@@ -1087,6 +1089,8 @@ pub(crate) struct Daemon {
     /// Cached merged model catalog. `/model` may be opened repeatedly; don't
     /// hit every provider on each open.
     model_catalog: Mutex<ModelCatalogCache>,
+    /// Context budgets learned from real requests per endpoint + model.
+    context_limits: crate::context_limits::ContextLimits,
     /// Recent `allow` verdicts for identical tool calls + intent. Asking again
     /// should not pay for another classifier request.
     classifier_cache: Mutex<HashMap<String, CachedClassifier>>,
@@ -1096,6 +1100,11 @@ pub(crate) struct Daemon {
     /// Rendered skills + loaded agents per workspace. `system_prompt` used to
     /// rescan those directories on every tool round.
     prompt_cache: Mutex<PromptCache>,
+    /// Top-level workspace listing captured when a session first builds its
+    /// ledger. Refreshing it after the agent creates a file would rewrite the
+    /// cached system prefix. Keyed by session and validated against `cwd` so
+    /// `session.cd` gets a fresh summary.
+    workspace_summaries: Mutex<HashMap<SessionId, (PathBuf, Option<String>)>>,
     /// Incremented on every successful config reload so the prompt cache cannot
     /// keep serving a previous `[compat]` / skill configuration.
     config_rev: AtomicUsize,
@@ -2977,7 +2986,9 @@ impl Daemon {
             }
         ));
         let route = config.route(&self.default_model());
-        let budget = config.context.effective_budget_tokens(
+        let key = crate::context_limits::key(&route.endpoint, &route.model);
+        let budget = config.context.effective_budget_tokens_with_learned(
+            self.context_limits.budget(&key),
             route.context_tokens,
             config.provider_runtime.max_output_tokens as usize,
         );
@@ -7316,6 +7327,34 @@ impl Daemon {
             .and_then(|info| info.context_tokens)
     }
 
+    /// Budget for one request. An explicit window or `context.budget_tokens`
+    /// wins; otherwise use the budget learned from this route's real traffic,
+    /// falling back to the conservative default until a task needs more.
+    fn context_budget(
+        &self,
+        config: &Config,
+        route: &eix_core::ModelRoute,
+        context_tokens: Option<usize>,
+    ) -> usize {
+        let key = crate::context_limits::key(&route.endpoint, &route.model);
+        config.context.effective_budget_tokens_with_learned(
+            self.context_limits.budget(&key),
+            context_tokens,
+            config.provider_runtime.max_output_tokens as usize,
+        )
+    }
+
+    /// Completion headroom withheld from a reported window. Mirrors the
+    /// reserve calculation in `ContextConfig::effective_budget_tokens`.
+    fn context_reserve(config: &Config) -> usize {
+        let output_reserve = config.provider_runtime.max_output_tokens.saturating_mul(5) / 4;
+        config
+            .context
+            .reserve_tokens
+            .max(output_reserve as usize)
+            .max(1_024)
+    }
+
     async fn model_catalog(&self) -> (Vec<eix_core::ModelInfo>, Vec<String>) {
         const CACHE_TTL: Duration = Duration::from_secs(300);
         const FAILED_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -7417,6 +7456,54 @@ impl Daemon {
             .resources
             .insert(cwd.to_path_buf(), Arc::clone(&resources));
         resources
+    }
+
+    /// The top-level workspace listing shown in the stable system prefix. It is
+    /// captured on the session's first ledger build and reused afterwards:
+    /// re-reading it after the agent creates a file would change the cached
+    /// prefix on the next turn. `session.cd` changes `cwd`, which refreshes it.
+    async fn session_workspace_summary(
+        &self,
+        session_id: &str,
+        config: &Config,
+        cwd: &Path,
+    ) -> Option<String> {
+        if !config.context.workspace_summary {
+            return None;
+        }
+        {
+            let cache = self.workspace_summaries.lock().await;
+            if let Some((cached_cwd, summary)) = cache.get(session_id) {
+                if cached_cwd == cwd {
+                    return summary.clone();
+                }
+            }
+        }
+        let summary = crate::context::workspace_summary(cwd).await;
+        let mut cache = self.workspace_summaries.lock().await;
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(session_id.to_string(), (cwd.to_path_buf(), summary.clone()));
+        summary
+    }
+
+    /// Memory for this request. A turn uses the snapshot taken when it started
+    /// (so a mid-turn `memory` write does not rewrite the cached system
+    /// prefix); one-shot ledger paths read live.
+    async fn context_memory(
+        &self,
+        mode: SessionMode,
+        session: &Session,
+        static_context: &StaticContext,
+    ) -> Option<String> {
+        if mode.is_chat() {
+            None
+        } else if static_context.has_memory_snapshot() {
+            static_context.memory_snapshot().map(str::to_string)
+        } else {
+            self.memory.read(&session.cwd).await
+        }
     }
 
     fn require_session(&self, id: &str) -> Result<Session> {
@@ -7641,6 +7728,160 @@ impl Daemon {
         self.maybe_auto_name_session(&session_id).await;
     }
 
+    /// The model for an automatic planning pass, when one is configured.
+    ///
+    /// Reuses the `/model-plan` pin and the `plan` role so there is no extra
+    /// configuration surface. Agents and chat sessions never plan: the former
+    /// inherit their parent's budget, the latter have no file tools.
+    fn planning_model(&self, session: &Session, execute_model: &str) -> Option<String> {
+        if session.origin == SessionOrigin::Agent {
+            return None;
+        }
+        let config = self.config.load();
+        escalation_model(
+            session.plan_model.as_deref(),
+            config.role_model(ModelRole::Plan),
+            execute_model,
+        )
+    }
+
+    /// Run a bounded, read-only planning pass and return the resulting plan.
+    ///
+    /// Any failure returns `None`; the normal executor still runs, so planning
+    /// can only add context, never fail a turn. Tool calls are checked through
+    /// the same permission pipeline in Plan mode and are not written to the
+    /// session event log: the switch stays invisible and the trace does not
+    /// become executor history.
+    async fn plan_turn(
+        self: &Arc<Self>,
+        session: &Session,
+        planner_model: &str,
+        messages: &[ChatMessage],
+        cancel: &Arc<AtomicBool>,
+    ) -> Option<String> {
+        let config = self.config.load_full();
+        let route = config.route(planner_model);
+        let plan_tools = tools::planning_definitions();
+        let provider = self.provider.load_full();
+        let mut planner_messages = messages.to_vec();
+        planner_messages.push(ChatMessage::user(
+            "You are doing a read-only planning pass before another model executes the user's \
+             latest request. Inspect the workspace with read-only commands if that helps. Do not \
+             edit files, run mutating commands, or ask the user questions. Finish with a concrete, \
+             concise execution plan: the key files and symbols involved, the intended changes, \
+             the verification steps, and any risks or open questions. The executor will follow \
+             this plan.",
+        ));
+        self.emit_value(
+            "turn.planning",
+            json!({
+                "session_id": session.id,
+                "model": planner_model,
+            }),
+        );
+
+        for _ in 0..MAX_PLANNER_TOOL_ROUNDS {
+            if cancel.load(Ordering::SeqCst) {
+                return None;
+            }
+            let completion = match provider
+                .stream_chat(
+                    &planner_messages,
+                    &route,
+                    &plan_tools,
+                    cancel.as_ref(),
+                    |_| {},
+                    |_| {},
+                )
+                .await
+            {
+                Ok(completion) => completion,
+                Err(err) => {
+                    eprintln!("eixd: planning pass failed on {planner_model}: {err}");
+                    return None;
+                }
+            };
+            if completion.tool_calls.is_empty() {
+                return planned_note(&completion.text);
+            }
+            planner_messages.push(ChatMessage::assistant_with_reasoning(
+                completion.text,
+                Some(completion.tool_calls.clone()),
+                (!completion.reasoning.is_empty()).then_some(completion.reasoning),
+                completion.reasoning_signature,
+            ));
+            for call in completion.tool_calls {
+                let output = self
+                    .run_planning_call(&config, session, &call, cancel)
+                    .await;
+                planner_messages.push(ChatMessage::tool(call.id, output));
+            }
+        }
+
+        // A planner that keeps exploring still has to hand the executor a
+        // plan, so make one final request with no tools available.
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        let no_tools: &[ToolDefinition] = &[];
+        let completion = provider
+            .stream_chat(
+                &planner_messages,
+                &route,
+                no_tools,
+                cancel.as_ref(),
+                |_| {},
+                |_| {},
+            )
+            .await
+            .ok()?;
+        planned_note(&completion.text)
+    }
+
+    /// Execute one planner tool call, or explain why it was refused. The
+    /// planner only gets read-only tools, and Plan mode plus the session's
+    /// explicit rules are the final gate.
+    async fn run_planning_call(
+        &self,
+        config: &Config,
+        session: &Session,
+        call: &ToolCall,
+        cancel: &Arc<AtomicBool>,
+    ) -> String {
+        let args: Value = match serde_json::from_str(&call.function.arguments) {
+            Ok(args) => args,
+            Err(err) => return format!("invalid JSON arguments: {err}"),
+        };
+        let rules = self.session_rules(session).await;
+        let decision = permission_decide(
+            &call.function.name,
+            &args,
+            &session.cwd,
+            config,
+            SessionMode::Plan,
+            &rules,
+            false,
+        );
+        if decision.action != PermissionAction::Allow || decision.force_ask {
+            return format!(
+                "The read-only planning pass did not run this call: {}. Use read-only commands \
+                 instead.",
+                decision.reason
+            );
+        }
+        let outcome = tools::execute_in(
+            &call.function.name,
+            &args,
+            &session.cwd,
+            config,
+            Some(cancel.as_ref()),
+            session.worktree.as_deref(),
+            false,
+        )
+        .await;
+        outcome.output
+    }
+
     async fn run_turn_inner(
         self: &Arc<Self>,
         session_id: &str,
@@ -7662,7 +7903,22 @@ impl Daemon {
         let static_context = match static_context {
             Some(context) => context,
             None if mode.is_chat() => Arc::new(StaticContext::empty(&config)),
-            None => Arc::new(StaticContext::load(&config, &session.cwd).await),
+            None => {
+                // Capture the parts that must stay byte-identical for every
+                // round of this turn. Reloading memory or the top-level
+                // workspace listing after a tool changed them would rewrite
+                // the provider's cached system prefix.
+                let workspace = self
+                    .session_workspace_summary(session_id, &config, &session.cwd)
+                    .await;
+                let memory = self.memory.read(&session.cwd).await;
+                Arc::new(
+                    StaticContext::load(&config, &session.cwd)
+                        .await
+                        .with_workspace(workspace)
+                        .with_memory(memory),
+                )
+            }
         };
         let mut events = self.store.events_async(session_id).await?;
         let mut last_seq = events.last().map(|event| event.seq).unwrap_or(0);
@@ -7687,11 +7943,49 @@ impl Daemon {
                 (ledger, false)
             };
         let mut messages = ledger.messages();
+        // One planning decision per turn, before the executor's first request.
+        // The pass only runs for prompts that clear the local complexity bar
+        // and only when `/model-plan` (or the `plan` role) names a different
+        // model, so simple turns pay nothing.
+        let planning_note = if events
+            .iter()
+            .rev()
+            .find(|event| event.kind == EventKind::UserMessage)
+            .and_then(|event| {
+                serde_json::from_value::<UserMessagePayload>(event.payload.clone()).ok()
+            })
+            .map(|payload| payload.text)
+            .is_some_and(|text| needs_planning_pass(mode, &text))
+        {
+            match self.planning_model(&session, &model) {
+                Some(planner) => {
+                    let note = self.plan_turn(&session, &planner, &messages, cancel).await;
+                    if let Some(note) = &note {
+                        self.emit_value(
+                            "turn.planned",
+                            json!({
+                                "session_id": session_id,
+                                "model": planner,
+                                "chars": note.len(),
+                            }),
+                        );
+                    }
+                    note
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+        append_planning_note(&mut messages, planning_note.as_deref());
         self.emit_context(session_id, &ledger);
         // Deferred tools discovered by `tool_search` join this list for the
         // rest of the turn, so later rounds see their schemas.
         let mut tools = allowed_tools.to_vec();
         let route = config.route(&model);
+        // Learned from this route's real traffic; probes by growing only when
+        // an actual task needs more context.
+        let limit_key = crate::context_limits::key(&route.endpoint, &route.model);
         let (max_retries, retry_base, retry_max) = (
             config.provider_runtime.retry_attempts,
             Duration::from_millis(config.provider_runtime.retry_base_ms.max(1)),
@@ -7718,6 +8012,10 @@ impl Daemon {
         // Read-only pressure. It never stops the turn: the model finishes when
         // it returns no tool calls, and the user can cancel at any time.
         let mut inspections = InspectionGuard::default();
+        // Refuse shell reads whose line range an earlier read in this turn
+        // already covered, until a write changes the file. Read-only sessions
+        // keep the ledger disabled: they cannot act on the hint anyway.
+        let read_ledger = Arc::new(Mutex::new(ReadLedger::new(can_edit)));
         // Notices for the next request. Each is pushed once for the condition
         // it reports and drained before that request, so they do not pile up.
         let mut notices: Vec<String> = Vec::new();
@@ -7812,6 +8110,7 @@ impl Daemon {
                     auto_compactions += 1;
                 }
                 messages = ledger.messages();
+                append_planning_note(&mut messages, planning_note.as_deref());
                 self.emit_context(session_id, &ledger);
             }
 
@@ -7820,7 +8119,13 @@ impl Daemon {
             // and no inspection budget that ends the turn. A pressure notice is
             // emitted once per escalation, so it does not pile up every round.
             for notice in notices.drain(..) {
-                messages.push(ChatMessage::system(notice));
+                // Notices are transient: they are re-created every round and
+                // must not enter the head system message. Providers such as
+                // Anthropic hoist system messages to the top, which would
+                // rewrite the cached prefix whenever a notice appears.
+                let mut message = ChatMessage::user(notice);
+                message.transient = true;
+                messages.push(message);
             }
             if session.origin == SessionOrigin::Agent {
                 let schemas = tools::turn_definitions_for(
@@ -7936,6 +8241,16 @@ impl Daemon {
 
                 if let Ok(completion) = &outcome {
                     self.observe_prompt_usage(&model, estimated_prompt, completion.usage.as_ref());
+                    let info = ledger.info();
+                    if let Some(budget) = self.context_limits.observe_success(
+                        &limit_key,
+                        info.untrimmed_tokens as u64,
+                        info.budget_tokens,
+                    ) {
+                        eprintln!(
+                            "eixd: turn {turn_id} context budget raised to {budget} tokens after real demand"
+                        );
+                    }
                 }
 
                 let (reason, delay, kind, recovering) = match outcome {
@@ -7978,6 +8293,17 @@ impl Daemon {
                             && context_recoveries < 2 =>
                     {
                         context_recoveries += 1;
+                        let reserve = Self::context_reserve(&config);
+                        if let Some(budget) = self.context_limits.observe_failure(
+                            &limit_key,
+                            estimated_prompt as u64,
+                            err.context_limit_hint(),
+                            reserve,
+                        ) {
+                            eprintln!(
+                                "eixd: turn {turn_id} context-length error; learned budget {budget} tokens"
+                            );
+                        }
                         self.refresh_turn_events(session_id, &mut events, &mut last_seq)
                             .await?;
                         let ledger = self
@@ -8007,6 +8333,7 @@ impl Daemon {
                             return Err(anyhow::anyhow!("{err}"));
                         }
                         messages = ledger.messages();
+                        append_planning_note(&mut messages, planning_note.as_deref());
                         self.emit_context(session_id, &ledger);
                         if !streamed.is_empty() || !streamed_reasoning.is_empty() {
                             self.emit_value(
@@ -8310,6 +8637,7 @@ impl Daemon {
                 cancel,
                 &mut batch_prefetched,
                 context,
+                &read_ledger,
             )
             .await?;
             tool_calls_run += completion.tool_calls.len();
@@ -8379,6 +8707,7 @@ impl Daemon {
         cancel: &Arc<AtomicBool>,
         prefetched: &mut PrefetchBatch,
         context: ContextStatus,
+        read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<()> {
         let session = self.require_session(session_id)?;
         let agent_calls: Vec<ToolCall> = calls
@@ -8428,6 +8757,11 @@ impl Daemon {
                 index += 1;
                 continue;
             }
+            // A write makes earlier reads stale, so the next read of the same
+            // range must run again.
+            if call_produces_change(call, &session.cwd) {
+                read_ledger.lock().await.reset();
+            }
 
             let Some(kind) = self.parallel_call_kind(&session, call).await else {
                 let prefetched = prefetched.take(&call.id);
@@ -8441,6 +8775,7 @@ impl Daemon {
                         cancel.as_ref(),
                         prefetched,
                         context,
+                        read_ledger,
                     )
                     .await
                 {
@@ -8486,6 +8821,7 @@ impl Daemon {
                                 cancel.as_ref(),
                                 prefetched,
                                 context,
+                                read_ledger,
                             )
                             .await
                         {
@@ -8500,6 +8836,7 @@ impl Daemon {
                             let daemon = Arc::clone(self);
                             let limit = Arc::clone(&limit);
                             let cancel = Arc::clone(cancel);
+                            let read_ledger = Arc::clone(read_ledger);
                             async move {
                                 let _permit = limit.acquire_owned().await.expect("semaphore open");
                                 daemon
@@ -8510,6 +8847,7 @@ impl Daemon {
                                         &decision,
                                         cancel.as_ref(),
                                         prefetched,
+                                        &read_ledger,
                                     )
                                     .await
                             }
@@ -8649,6 +8987,21 @@ impl Daemon {
     /// are the same as the sequential path. The permission decision was made
     /// before the call joined the segment and is recorded here, so the
     /// parallel path cannot bypass the approval pipeline.
+    /// Refuse a repeated shell read of a range already returned in this turn.
+    /// Only `exec_command` can be a tracked read; everything else passes.
+    async fn duplicate_read(
+        &self,
+        session_id: &str,
+        call: &ToolCall,
+        read_ledger: &Arc<Mutex<ReadLedger>>,
+    ) -> Result<Option<String>> {
+        if call.function.name != "exec_command" {
+            return Ok(None);
+        }
+        let session = self.require_session(session_id)?;
+        Ok(read_ledger.lock().await.observe(call, &session.cwd))
+    }
+
     async fn run_readonly_call(
         &self,
         session_id: &str,
@@ -8657,6 +9010,7 @@ impl Daemon {
         decision: &PermissionDecision,
         cancel: &AtomicBool,
         prefetched: Option<tokio::task::JoinHandle<Option<tools::ToolOutcome>>>,
+        read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<ChatMessage> {
         let tool = call.function.name.as_str();
         // A read-only call may be rejected by policy or cancelled before it
@@ -8684,6 +9038,22 @@ impl Daemon {
         if cancel.load(Ordering::SeqCst) {
             let output = "cancelled".to_string();
             self.record_tool_result(session_id, call, false, false, &output, 0)?;
+            return Ok(ChatMessage::tool(call.id.clone(), output));
+        }
+        if let Some(output) = self.duplicate_read(session_id, call, read_ledger).await? {
+            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.emit_value(
+                "tool.completed",
+                json!({
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "call_id": call.id,
+                    "tool": call.function.name,
+                    "ok": false,
+                    "denied": true,
+                    "duration_ms": 0,
+                }),
+            );
             return Ok(ChatMessage::tool(call.id.clone(), output));
         }
         if !tools::is_known(tool) {
@@ -9122,6 +9492,7 @@ impl Daemon {
         cancel: &AtomicBool,
         prefetched: Option<tokio::task::JoinHandle<Option<tools::ToolOutcome>>>,
         context: ContextStatus,
+        read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<()> {
         let tool = call.function.name.as_str();
         // Keep ownership of any prefetched task for the whole call: every
@@ -9148,6 +9519,24 @@ impl Daemon {
             }),
         )?;
         self.emit_event(&event);
+
+        if let Some(output) = self.duplicate_read(session_id, call, read_ledger).await? {
+            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.emit_value(
+                "tool.completed",
+                json!({
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "call_id": call.id,
+                    "tool": tool,
+                    "ok": false,
+                    "denied": true,
+                    "duration_ms": 0,
+                }),
+            );
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
 
         let mcp_known = tool.starts_with(crate::mcp::PREFIX) && self.mcp.lock().await.knows(tool);
         let plugin_known =
@@ -10260,18 +10649,11 @@ impl Daemon {
             .goal(&session.id)?
             .filter(|goal| !goal.done)
             .map(|goal| goal_context(&goal.text));
-        let memory = if mode.is_chat() {
-            None
-        } else {
-            self.memory.read(&session.cwd).await
-        };
+        let memory = self.context_memory(mode, &session, static_context).await;
         let model = self.model_for_session(&session);
         let route = config.route(&model);
         let context_tokens = self.context_window_for(&model, route.context_tokens).await;
-        let budget = config.context.effective_budget_tokens(
-            context_tokens,
-            config.provider_runtime.max_output_tokens as usize,
-        );
+        let budget = self.context_budget(&config, &route, context_tokens);
         let resources = if mode.is_chat() {
             Arc::new(PromptResources::empty())
         } else {
@@ -10322,7 +10704,9 @@ impl Daemon {
     /// Returns `false` when the batch needs the slower full rebuild (a
     /// compaction or a tool result that belongs to an earlier assistant
     /// message). The fixed sectors, calibration and trim are always refreshed,
-    /// so todo/memory updates take effect even when no event was appended.
+    /// so todo updates take effect even when no event was appended. Memory is
+    /// the exception: the turn keeps the snapshot taken at its start so a
+    /// mid-turn `memory` write cannot rewrite the cached system prefix.
     #[allow(clippy::too_many_arguments)]
     async fn extend_ledger(
         &self,
@@ -10349,18 +10733,11 @@ impl Daemon {
             .goal(&session.id)?
             .filter(|goal| !goal.done)
             .map(|goal| goal_context(&goal.text));
-        let memory = if mode.is_chat() {
-            None
-        } else {
-            self.memory.read(&session.cwd).await
-        };
+        let memory = self.context_memory(mode, &session, static_context).await;
         let model = self.model_for_session(&session);
         let route = config.route(&model);
         let context_tokens = self.context_window_for(&model, route.context_tokens).await;
-        let budget = config.context.effective_budget_tokens(
-            context_tokens,
-            config.provider_runtime.max_output_tokens as usize,
-        );
+        let budget = self.context_budget(&config, &route, context_tokens);
         let resources = if mode.is_chat() {
             Arc::new(PromptResources::empty())
         } else {
@@ -11830,7 +12207,9 @@ impl Daemon {
     }
 
     /// Consult the model classifier for an unruled default `ask` in `auto`
-    /// mode. Only a sufficiently confident `allow` changes the decision.
+    /// mode. Static screening runs first: statically low-risk asks go to the
+    /// user unchanged, and only analyzer-flagged risk pays for a model call.
+    /// Only a sufficiently confident `allow` changes the decision.
     async fn classify_auto(
         &self,
         session: &Session,
@@ -11849,7 +12228,8 @@ impl Daemon {
             return None;
         }
 
-        if !crate::classifier::eligible(tool, &decision.risk, crate::classifier::MAX_RISK)
+        if crate::classifier::screen(tool, &decision.risk, crate::classifier::MAX_RISK)
+            != crate::classifier::Screening::Risky
             || !crate::classifier::arguments_fit(args, crate::classifier::MAX_CONTEXT_CHARS)
         {
             return None;
@@ -13213,6 +13593,168 @@ async fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> bool {
     }
 }
 
+/// Line ranges of files already returned in the current turn. Re-reading a
+/// range that an earlier read fully covered cannot reveal new bytes until a
+/// write, and long inspection loops use repeated reads as a substitute for
+/// acting. Only commands the permission layer proved read-only are tracked, so
+/// a parse mistake can never hide a write. Partial overlaps are allowed: the
+/// model may widen a view it already has.
+#[derive(Default)]
+struct ReadLedger {
+    enabled: bool,
+    files: HashMap<PathBuf, Vec<(u64, u64)>>,
+}
+
+impl ReadLedger {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, call: &ToolCall, cwd: &Path) -> Option<String> {
+        if !self.enabled || call.function.name != "exec_command" {
+            return None;
+        }
+        let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
+        if !command_is_parallel_readonly(&args, cwd) {
+            return None;
+        }
+        let command = args
+            .get("cmd")
+            .or_else(|| args.get("command"))
+            .and_then(Value::as_str)?;
+        let read = parse_file_read(command, cwd)?;
+        let ranges = self.files.entry(read.path.clone()).or_default();
+        if ranges
+            .iter()
+            .any(|(start, end)| *start <= read.start && read.end <= *end)
+        {
+            return Some(format!(
+                "already read {} lines {}-{} in this turn and the file has not changed since; \
+                 reuse that result. Patch the change, read only the part you have not seen, or \
+                 state the exact blocker. Do not repeat a covered range.",
+                read.path.display(),
+                read.start,
+                read.end
+            ));
+        }
+        insert_range(ranges, read.start, read.end);
+        None
+    }
+
+    fn reset(&mut self) {
+        self.files.clear();
+    }
+}
+
+const SED_MARKER: &str = "sed -n";
+
+/// One `sed -n 'a,bp'` view of a file, resolved to an absolute path.
+struct FileRead {
+    path: PathBuf,
+    start: u64,
+    end: u64,
+}
+
+fn parse_file_read(command: &str, cwd: &Path) -> Option<FileRead> {
+    let (base, command) = strip_cd(command, cwd);
+    let (start, end, sed_at, after_quote) = line_range(command)?;
+    if start == 0 || end < start {
+        return None;
+    }
+    let raw = match command[..sed_at].rfind('|') {
+        // `nl -ba file | sed -n 'a,bp'`: the viewed file is the last word of
+        // the left-hand command.
+        Some(pipe) => last_shell_word(&command[..pipe]),
+        // `sed -n 'a,bp' file`: the operand follows the quoted range.
+        None => first_shell_word(&command[after_quote..]),
+    }?;
+    let path = Path::new(raw);
+    let path = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    // Only guard files that resolve; a path the daemon cannot see has nothing
+    // to compare against.
+    let path = fs::canonicalize(path).ok()?;
+    Some(FileRead { path, start, end })
+}
+
+fn strip_cd<'a>(command: &'a str, cwd: &Path) -> (PathBuf, &'a str) {
+    let command = command.trim();
+    if let Some(rest) = command.strip_prefix("cd ") {
+        if let Some((dir, tail)) = rest.split_once("&&") {
+            let dir = dir.trim().trim_matches(|ch| ch == '\'' || ch == '"');
+            let dir = Path::new(dir);
+            let base = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                cwd.join(dir)
+            };
+            return (base, tail.trim());
+        }
+    }
+    (cwd.to_path_buf(), command)
+}
+
+/// Parse the first `sed -n 'A,Bp'`, returning the range plus the offsets needed
+/// to find the viewed file. Returns `None` for address expressions such as
+/// `$`, `;`, or a missing end so only simple numeric ranges are tracked.
+fn line_range(command: &str) -> Option<(u64, u64, usize, usize)> {
+    let at = command.find(SED_MARKER)?;
+    let rest = &command[at + SED_MARKER.len()..];
+    let quote_at = rest.find(['\'', '"'])?;
+    let quote = rest.as_bytes()[quote_at];
+    let body_start = quote_at + 1;
+    let body_len = rest[body_start..].find(quote as char)?;
+    let body = &rest[body_start..body_start + body_len];
+    let (first, last) = body.strip_suffix('p')?.split_once(',')?;
+    if first.contains([';', '$', ' ', '/']) || last.contains([';', '$', ' ', '/']) {
+        return None;
+    }
+    let end_at = at + SED_MARKER.len() + body_start + body_len + 1;
+    Some((first.parse().ok()?, last.parse().ok()?, at, end_at))
+}
+
+fn first_shell_word(text: &str) -> Option<&str> {
+    text.split_whitespace().find_map(shell_word)
+}
+
+fn last_shell_word(text: &str) -> Option<&str> {
+    text.split_whitespace().rev().find_map(shell_word)
+}
+
+fn shell_word(token: &str) -> Option<&str> {
+    let token = token.trim_matches(|ch| ch == '\'' || ch == '"');
+    if token.is_empty()
+        || token.starts_with('-')
+        || token.starts_with('&')
+        || token.contains(['|', '>', '<', ';', '$', '`'])
+    {
+        return None;
+    }
+    Some(token)
+}
+
+fn insert_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
+    ranges.push((start, end));
+    ranges.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, end) in ranges.iter() {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                last.1 = last.1.max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    *ranges = merged;
+}
+
 /// Pressure ramps up with consecutive read-only calls and with time spent
 /// without an edit. It never ends the turn: the model finishes when it returns
 /// no tool calls, and the user can cancel at any time.
@@ -14250,6 +14792,118 @@ fn resolve_model(
         .unwrap_or_else(|| default_model.to_string())
 }
 
+/// Model for an automatic planning pass, if one is configured and distinct
+/// from the executor. The session's `/model-plan` pin wins, then the `plan`
+/// role. Returning `None` when they match keeps a planner from paying for a
+/// second request that the executor would have made identical.
+fn escalation_model(
+    session_plan: Option<&str>,
+    plan_role: Option<&str>,
+    execute_model: &str,
+) -> Option<String> {
+    let clean = |model: Option<&str>| {
+        model
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_string)
+    };
+    let planner = clean(session_plan).or_else(|| clean(plan_role))?;
+    (planner != execute_model).then_some(planner)
+}
+
+/// True when a prompt looks complex enough to justify a planning pass.
+///
+/// This runs on every turn, so it is deliberately local and conservative: a
+/// false positive costs an extra model round-trip before the real one. Short
+/// directives never qualify, even when they contain a hard-sounding word,
+/// because the size thresholds below must also hold.
+fn needs_planning_pass(mode: SessionMode, text: &str) -> bool {
+    if mode.is_chat() {
+        return false;
+    }
+    let text = text.trim();
+    let chars = text.chars().count();
+    if chars < 80 {
+        return false;
+    }
+    let lower = text.to_lowercase();
+    const SIGNALS: &[&str] = &[
+        "refactor",
+        "architecture",
+        "migrate",
+        "migration",
+        "debug",
+        "root cause",
+        "race condition",
+        "deadlock",
+        "concurren",
+        "performance",
+        "optimi",
+        "implement",
+        "multi-file",
+        "end-to-end",
+        "trade-off",
+        "tradeoff",
+        "breaking change",
+        "架构",
+        "重构",
+        "设计",
+        "迁移",
+        "调试",
+        "排查",
+        "根因",
+        "并发",
+        "死锁",
+        "性能",
+        "优化",
+        "实现",
+        "多文件",
+        "方案",
+        "权衡",
+        "规划",
+        "分析",
+    ];
+    let signal = SIGNALS.iter().any(|needle| lower.contains(needle));
+    let long = chars >= 400;
+    let multiline =
+        chars >= 150 && text.lines().filter(|line| !line.trim().is_empty()).count() >= 5;
+    let enumerated = chars >= 100
+        && text
+            .lines()
+            .filter(|line| {
+                let line = line.trim_start();
+                line.starts_with("- ")
+                    || line.starts_with("* ")
+                    || line.chars().next().is_some_and(|c| c.is_ascii_digit())
+                        && (line.contains(". ") || line.contains(") "))
+            })
+            .count()
+            >= 3;
+    long || multiline || enumerated || (signal && chars >= 120)
+}
+
+/// Add a planning pass result to the executor transcript. It is re-applied
+/// after every ledger rebuild because the ledger recreates messages from
+/// events, and the private planning pass is not recorded there.
+fn append_planning_note(messages: &mut Vec<ChatMessage>, plan: Option<&str>) {
+    let Some(plan) = plan else {
+        return;
+    };
+    let mut message = ChatMessage::user(format!(
+        "A read-only planning pass produced this plan. Use it to guide the work, but verify \
+         anything it assumed before acting on it:\n\n{plan}"
+    ));
+    message.transient = true;
+    messages.push(message);
+}
+
+/// Clean a planner response before it enters the executor transcript. The cap
+/// keeps a runaway plan from becoming expensive context on every round.
+fn planned_note(text: &str) -> Option<String> {
+    let text = text.trim();
+    (!text.is_empty()).then(|| truncate_ui(&redact(text), MAX_PLANNER_NOTE_CHARS))
+}
+
 /// Keep a session in the same subdirectory when its auto-worktree is created.
 /// Starting in `repo/go` must not silently move the agent to the repository
 /// root, otherwise it loses the language/tooling context the user already had.
@@ -14775,7 +15429,7 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's te
 - Don't infer authorization beyond the request; ask when a wrong assumption changes the outcome or the action is destructive.
 
 ## How to work
-- Read what the edit needs; don't survey the repo or re-read what context shows. Inspection is not progress: after roughly 8 read-only calls without an edit, patch or state the exact blocker. The longer you inspect without editing, the harder the runtime pushes you to act; never answer a request for work with inspection alone. Be ambitious on new work, surgical in existing code; keep changes minimal and local in style, fix root causes, match comment density, and skip placeholders, license headers, and one-letter names.
+- Read what the edit needs; don't survey the repo or re-read what context shows. Group 3-6 independent reads per round. Inspection is not progress: after roughly 8 read-only calls without an edit, patch or state the exact blocker. The longer you inspect without editing, the harder the runtime pushes you to act; never answer a request for work with inspection alone. Be ambitious on new work, surgical in existing code; keep changes minimal and local in style, fix root causes, match comment density, and skip placeholders, license headers, and one-letter names.
 - If the same call or tool batch returns the same result twice, don't send it a third time: state a one-line visible plan, change the tool or arguments, or report the exact blocker.
 - Use `update_plan` for multi-phase or ambiguous work; skip straightforward and single-step tasks, keep one step in progress, don't repeat the plan.
 - After `apply_patch`, don't re-read, `git diff`/`git status`, or rebuild a harness; run the workspace tests once. No temp tests, scratch files/crates, `/tmp` probes, or `include!` harnesses; don't delete generated files.
@@ -14817,7 +15471,7 @@ const CONCISE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's
 - Treat requirements as acceptance criteria; run checks that can fail, narrow then broader; never weaken tests.
 - Preserve user work: never revert or discard changes you didn't make, rewrite history, or run destructive git; don't commit or create branches unless asked. Stop and ask if files you edit change unexpectedly.
 - Instruction files apply to their tree; deeper files override outer ones; user instructions win. Root-to-cwd files are loaded; check AGENTS.md in other directories you touch.
-- Be ambitious on new work, surgical in existing code; keep changes minimal and local in style, fix root causes, match comment density, and skip placeholders, license headers, and one-letter names. Inspection is not progress: after ~8 read-only calls without an edit, patch or report the exact blocker.
+- Be ambitious on new work, surgical in existing code; keep changes minimal and local in style, fix root causes, match comment density, and skip placeholders, license headers, and one-letter names. Inspection is not progress: after ~8 read-only calls without an edit, patch or report the exact blocker. Batch independent reads (3-6 per round); don't re-read a range you already received.
 - After `apply_patch`, don't re-read, `git diff`/`git status`, or rebuild a harness; run the workspace tests once. No temp tests, scratch files/crates, `/tmp` probes, or `include!` harnesses; don't delete generated files.
 - A green test run ends the task only once your logic matches the stated contract: no second run, warning-only rebuilds, `cargo clean`, `touch`-forced rebuilds, or git.
 - After `exec_command` returns a session id, wait with `write_stdin` (empty `chars`); never rerun the same command while it is still running.
@@ -14851,7 +15505,7 @@ fn tool_note(tools: &[ToolDefinition]) -> String {
     let has = |name: &str| tools.iter().any(|tool| tool.function.name == name);
     let mut lines: Vec<&str> = Vec::new();
     if has("exec_command") {
-        lines.push("- Shell: `exec_command`; batch independent commands. Search with `rg -n` / `rg --files`; read with `nl -ba f | sed -n 'a,bp'`, `cat`, `awk`; list with `fd` / `ls`; use `git log` / `git blame` for history. Don't use Python just to print a file.");
+        lines.push("- Shell: `exec_command`; batch independent commands. Search with `rg -n` / `rg --files`; read with `nl -ba f | sed -n 'a,bp'`, `cat`, `awk`; list with `fd` / `ls`; use `git log` / `git blame` for history. Don't use Python just to print a file. Batch independent reads in one call and don't re-read ranges you already received.");
         lines.push("- Workspace facts are already in context; don't repeat `ls` / `git status` unless stale.");
     }
     if has("apply_patch") {
@@ -15051,6 +15705,15 @@ fn network_allowed(config: &Config) -> bool {
 /// compaction guard already stops repeats without new conversation, so this
 /// cap only exists to break a pathological loop.
 const MAX_AUTO_COMPACTIONS_PER_TURN: u32 = 8;
+
+/// Tool rounds in an automatic planning pass. The pass is a prelude, not a
+/// second turn; a planner that keeps exploring is cut off and asked for its
+/// plan instead.
+const MAX_PLANNER_TOOL_ROUNDS: usize = 3;
+
+/// Cap on the plan injected into the executor transcript. Plans are guidance,
+/// not history, and this text is re-sent on every tool round.
+const MAX_PLANNER_NOTE_CHARS: usize = 6_000;
 
 /// Warn only after the compaction trigger. Auto-compaction fires when the
 /// untrimmed request reaches the budget (window minus the reserve); a note
@@ -15617,6 +16280,59 @@ mod tests {
             ),
             "cfg-exec"
         );
+    }
+
+    #[test]
+    fn escalation_uses_the_plan_pin_and_skips_the_executor() {
+        assert_eq!(
+            escalation_model(Some("planner"), Some("cfg-plan"), "worker"),
+            Some("planner".to_string())
+        );
+        assert_eq!(
+            escalation_model(None, Some("cfg-plan"), "worker"),
+            Some("cfg-plan".to_string())
+        );
+        // Whitespace counts as unset.
+        assert_eq!(
+            escalation_model(Some("  "), Some("cfg-plan"), "worker"),
+            Some("cfg-plan".to_string())
+        );
+        // No planning model configured, or the same model would only add a
+        // duplicate request and latency.
+        assert_eq!(escalation_model(None, None, "worker"), None);
+        assert_eq!(
+            escalation_model(Some("worker"), Some("worker"), "worker"),
+            None
+        );
+    }
+
+    #[test]
+    fn planning_pass_only_triggers_on_complex_prompts() {
+        assert!(!needs_planning_pass(SessionMode::Build, "continue"));
+        assert!(!needs_planning_pass(
+            SessionMode::Build,
+            "fix the typo in README"
+        ));
+        // A hard-sounding word alone is not enough when the prompt is short.
+        assert!(!needs_planning_pass(
+            SessionMode::Build,
+            "refactor this function"
+        ));
+        // Long, multi-line, or explicitly enumerated work qualifies.
+        let long = "Investigate why the daemon drops cache prefixes between \
+                    turns and refactor the request assembly so the stable head \
+                    survives. Check the ledger rebuild path, the transient tail, \
+                    and provider adapters, then add tests."
+            .repeat(3);
+        assert!(needs_planning_pass(SessionMode::Build, &long));
+        let enumerated = "Please do the following:\n\
+                          1. Read the ledger builder.\n\
+                          2. Find where the tail is rebuilt.\n\
+                          3. Change it so the prefix stays stable.\n\
+                          4. Add regression tests.";
+        assert!(needs_planning_pass(SessionMode::Build, enumerated));
+        // Chat sessions have no file/shell tools, so a pass would not help.
+        assert!(!needs_planning_pass(SessionMode::Chat, &long));
     }
 
     #[test]
@@ -16852,5 +17568,50 @@ mod tests {
             ),
             TurnFilePlan::Skip(_)
         ));
+    }
+
+    #[test]
+    fn read_ledger_blocks_only_a_fully_covered_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "eix-read-ledger-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("notes.txt");
+        let body: String = (1..=40).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(&file, body).expect("write");
+
+        let mut ledger = ReadLedger::new(true);
+        let read = |range: &str| {
+            tool_call(
+                "exec_command",
+                &json!({ "cmd": format!("sed -n '{range}' notes.txt") }).to_string(),
+            )
+        };
+
+        assert!(ledger.observe(&read("1,20p"), &dir).is_none());
+        // The same range is already in context.
+        assert!(ledger.observe(&read("1,20p"), &dir).is_some());
+        // A subset is covered; a wider or disjoint range is allowed.
+        assert!(ledger.observe(&read("5,10p"), &dir).is_some());
+        assert!(ledger.observe(&read("15,25p"), &dir).is_none());
+        assert!(ledger.observe(&read("21,30p"), &dir).is_none());
+        // A write clears what earlier reads knew.
+        ledger.reset();
+        assert!(ledger.observe(&read("1,20p"), &dir).is_none());
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn line_range_ignores_non_numeric_sed_addresses() {
+        let simple = |command: &str| line_range(command).map(|(start, end, _, _)| (start, end));
+        assert_eq!(simple("sed -n '1,20p' file"), Some((1, 20)));
+        assert_eq!(simple("sed -n '$p' file"), None);
+        assert_eq!(simple("sed -n '1,20p;30,40p' file"), None);
+        assert_eq!(simple("sed -n '/start/,/end/p' file"), None);
+        assert_eq!(simple("rg foo file"), None);
     }
 }

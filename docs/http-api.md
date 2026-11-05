@@ -31,21 +31,21 @@ The equivalent environment variables are `EIX_TCP` and `EIX_TCP_TOKEN`.
 
 ## 2. Endpoints
 
-| Method | Path | Auth | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/health` | no | Returns `{{"ok":true,"version":"…"}}`; use it for liveness checks |
-| `GET` | `/openapi.json` | no | OpenAPI document, ready for code generators |
-| `POST` | `/pair` | no (exchanges a one-time code for a token) | Pairing |
-| `GET` | `/stats` | yes | Aggregate statistics |
-| `GET` | `/events` | yes | SSE event stream |
-| `POST` | `/rpc` | yes | Every JSON-RPC call |
-| `POST` | `/asr/<utterance>/pcm` | yes | Speech chunk upload, see [Voice input](./voice.md) |
-| `GET` | `/share/<share>` | no | Share login and chat page |
-| `POST` | `/share/<share>/login` | no (password) | Exchange the share password for a cookie |
-| `GET` | `/share/<share>/api/session` | share cookie | Session name, status and mode |
-| `GET` | `/share/<share>/api/messages` | share cookie | Projected user/assistant history and image URLs |
-| `POST` | `/share/<share>/api/prompt` | share cookie | Submit a guest prompt |
-| `GET` | `/share/<share>/api/image/<blob>` | share cookie | Image attached to a shared message |
+| Method | Path                              | Auth                                       | Purpose                                                           |
+| ---    | ---                               | ---                                        | ---                                                               |
+| `GET`  | `/health`                         | no                                         | Returns `{{"ok":true,"version":"…"}}`; use it for liveness checks |
+| `GET`  | `/openapi.json`                   | no                                         | OpenAPI document, ready for code generators                       |
+| `POST` | `/pair`                           | no (exchanges a one-time code for a token) | Pairing                                                           |
+| `GET`  | `/stats`                          | yes                                        | Aggregate statistics                                              |
+| `GET`  | `/events`                         | yes                                        | SSE event stream                                                  |
+| `POST` | `/rpc`                            | yes                                        | Every JSON-RPC call                                               |
+| `POST` | `/asr/<utterance>/pcm`            | yes                                        | Speech chunk upload, see [Voice input](./voice.md)                |
+| `GET`  | `/share/<share>`                  | no                                         | Share login and chat page                                         |
+| `POST` | `/share/<share>/login`            | no (password)                              | Exchange the share password for a cookie                          |
+| `GET`  | `/share/<share>/api/session`      | share cookie                               | Session name, status and mode                                     |
+| `GET`  | `/share/<share>/api/messages`     | share cookie                               | Projected user/assistant history and image URLs                   |
+| `POST` | `/share/<share>/api/prompt`       | share cookie                               | Submit a guest prompt                                             |
+| `GET`  | `/share/<share>/api/image/<blob>` | share cookie                               | Image attached to a shared message                                |
 
 Two headers authenticate a request: `Authorization: Bearer <token>` or `X-Eix-Token`.
 
@@ -96,24 +96,24 @@ For callers that prefer resources and status codes over JSON-RPC, `/api/v1` expo
 methods with standard HTTP semantics. Both surfaces call the same daemon dispatch, so they cannot
 drift; `/rpc` remains the escape hatch for anything not listed here.
 
-| Method | Path | Status | Purpose |
-| --- | --- | --- | --- |
-| `GET` | `/api/v1/health` | 200 | Liveness (no auth) |
-| `GET` | `/api/v1/sessions` | 200 | `{items, next_cursor}`; `?include_archived=1`, `?limit=1-200`, `?cursor=` |
-| `POST` | `/api/v1/sessions` | 201 | Create; `Location` points at the new session |
-| `GET` | `/api/v1/sessions/{id}` | 200 | One session |
-| `PATCH` | `/api/v1/sessions/{id}` | 200 | `{"name"}` or `{"mode"}` |
-| `DELETE` | `/api/v1/sessions/{id}` | 204 | Delete (409 while running) |
-| `GET` | `/api/v1/sessions/{id}/events` | 200 | Persisted events; `after_seq`, `before_seq`, `limit` |
-| `POST` | `/api/v1/sessions/{id}/prompts` | 202 | `{"text","images"}`; returns `turn_id` |
-| `DELETE` | `/api/v1/sessions/{id}/prompts` | 200 | Cancel the turn and drop the queue |
-| `POST` | `/api/v1/sessions/{id}/wait` | 200 | Block until settled; same body as `session.wait` |
-| `GET` | `/api/v1/sessions/{id}/approvals` | 200 | Pending approvals |
-| `POST` | `/api/v1/sessions/{id}/approvals/{approval_id}` | 200 | `{"decision","reason","scope"}` |
-| `GET` | `/api/v1/stats` | 200 | Aggregate statistics |
-| `GET` | `/api/v1/models` | 200 | Model catalog |
-| `GET` | `/api/v1/methods` | 200 | Every RPC method, its scope and its REST route; `?prefix=session.` filters |
-| `GET` | `/api/v1/methods/{method}` | 200 | Params/result schema, a callable RPC example and a `curl` for the REST route |
+| Method   | Path                                            | Status | Purpose                                                                      |
+| ---      | ---                                             | ---    | ---                                                                          |
+| `GET`    | `/api/v1/health`                                | 200    | Liveness (no auth)                                                           |
+| `GET`    | `/api/v1/sessions`                              | 200    | `{items, next_cursor}`; `?include_archived=1`, `?limit=1-200`, `?cursor=`    |
+| `POST`   | `/api/v1/sessions`                              | 201    | Create; `Location` points at the new session                                 |
+| `GET`    | `/api/v1/sessions/{id}`                         | 200    | One session                                                                  |
+| `PATCH`  | `/api/v1/sessions/{id}`                         | 200    | `{"name"}` or `{"mode"}`                                                     |
+| `DELETE` | `/api/v1/sessions/{id}`                         | 204    | Delete (409 while running)                                                   |
+| `GET`    | `/api/v1/sessions/{id}/events`                  | 200    | Persisted events; `after_seq`, `before_seq`, `limit`                         |
+| `POST`   | `/api/v1/sessions/{id}/prompts`                 | 202    | `{"text","images"}`; returns `turn_id`                                       |
+| `DELETE` | `/api/v1/sessions/{id}/prompts`                 | 200    | Cancel the turn and drop the queue                                           |
+| `POST`   | `/api/v1/sessions/{id}/wait`                    | 200    | Block until settled; same body as `session.wait`                             |
+| `GET`    | `/api/v1/sessions/{id}/approvals`               | 200    | Pending approvals                                                            |
+| `POST`   | `/api/v1/sessions/{id}/approvals/{approval_id}` | 200    | `{"decision","reason","scope"}`                                              |
+| `GET`    | `/api/v1/stats`                                 | 200    | Aggregate statistics                                                         |
+| `GET`    | `/api/v1/models`                                | 200    | Model catalog                                                                |
+| `GET`    | `/api/v1/methods`                               | 200    | Every RPC method, its scope and its REST route; `?prefix=session.` filters   |
+| `GET`    | `/api/v1/methods/{method}`                      | 200    | Params/result schema, a callable RPC example and a `curl` for the REST route |
 
 Failures are RFC 9457 `application/problem+json` bodies: `type`, `title`, `status`, `detail`, plus
 `code` (the stable RPC error code). Statuses are `400` (invalid params/JSON), `401`, `403`, `404`
@@ -228,22 +228,24 @@ prompts because a browser guest is not the local owner.
 Revoking a share invalidates existing cookies immediately. Restarting the daemon clears browser
 login sessions (guests log in again) while the share password stays valid until revoked.
 
-## 6. Rust SDK
+## 6. Client SDKs
+
+### Rust
 
 `crates/eix-sdk` is a thin wrapper over this HTTP surface. After `Client::new(base, token)`:
 
-| Method | Purpose |
-| --- | --- |
-| `health()` | Liveness |
-| `stats()` | Statistics |
-| `sessions(include_archived)` | Session list |
-| `create_session(&params)` | Create a session |
-| `submit(&params)` | Submit one user turn |
-| `cancel(session_id)` | Cancel the current turn |
-| `approve(&params)` | Answer an approval request |
-| `request(method, params)` | Any method, returning `Value` |
-| `request_typed::<P, T>(…)` | The same call, typed |
-| `events(&[session_id])` | Returns an `EventStream` |
+| Method                       | Purpose                       |
+| ---                          | ---                           |
+| `health()`                   | Liveness                      |
+| `stats()`                    | Statistics                    |
+| `sessions(include_archived)` | Session list                  |
+| `create_session(&params)`    | Create a session              |
+| `submit(&params)`            | Submit one user turn          |
+| `cancel(session_id)`         | Cancel the current turn       |
+| `approve(&params)`           | Answer an approval request    |
+| `request(method, params)`    | Any method, returning `Value` |
+| `request_typed::<P, T>(…)`   | The same call, typed          |
+| `events(&[session_id])`      | Returns an `EventStream`      |
 
 `Client` is cheap to clone and shares a request counter and connection pool internally.
 `EventStream` is an async stream that yields parsed events frame by frame; it buffers raw bytes
@@ -252,6 +254,32 @@ until a frame boundary is complete, so a UTF-8 character split across segments i
 Errors fall into three cases: `Unauthorized` (401), `Status { status, body }` (any other non-2xx),
 and `Rpc { code, message }` (protocol-level failure). An incomplete frame yields
 `IncompleteEvent`, which usually means the connection closed mid-frame.
+
+### Go
+
+`clients/go` is a dependency-free module (`github.com/zetatez/eix/clients/go`) that uses the
+standard library for HTTP and SSE. After `eix.New(base, token)`:
+
+| Method                                | Purpose                                                 |
+| ---                                   | ---                                                     |
+| `Health(ctx)` / `OpenAPI(ctx)`        | Liveness and the OpenAPI document (no token)            |
+| `Stats(ctx)`                          | Statistics                                              |
+| `Pair(ctx, code, name)`               | Redeem a one-time pairing code                          |
+| `Sessions(ctx, includeArchived)`      | Session list                                            |
+| `CreateSession(ctx, params)`          | Create a session                                        |
+| `Prompt(ctx, id, text, images)`       | Submit one user turn                                    |
+| `Wait(ctx, id, opts)`                 | Block until the session settles                         |
+| `SetMode` / `SetInterrupt` / `SetAsk` | Session policy                                          |
+| `Approve` / `Always` / `Deny`         | Answer an approval request                              |
+| `Events(ctx, ids...)`                 | SSE reader; `Next()` returns one notification at a time |
+| `PromptStream(ctx, id, text, images)` | Events for one prompt, ending at `turn.completed`       |
+| `RPC(ctx, method, params, out)`       | Any method, typed or raw                                |
+
+`SetInterrupt` changes when an existing card may pull the user's focus;
+`SetAsk` controls whether the agent may stop and ask at all. Both are stored on
+the session.
+
+### TypeScript
 
 For the TypeScript client, see `clients/ts/README.md`.
 

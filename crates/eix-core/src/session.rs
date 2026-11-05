@@ -290,9 +290,11 @@ pub enum SessionMode {
     /// Workspace-write with static risk analysis. Risky calls ask by default.
     #[default]
     Build,
-    /// Workspace-write. Unruled default `ask` results go through the
-    /// intent-aware classifier; only a confident, in-scope `allow` runs without
-    /// prompting. It does not grant Full-level external path writes.
+    /// Workspace-write. Unruled default `ask` results are screened statically
+    /// first: statically low-risk asks go to the user, and only analyzer-flagged
+    /// risk reaches the intent-aware classifier; only a confident, in-scope
+    /// `allow` runs without prompting. It does not grant Full-level external
+    /// path writes.
     Auto,
     /// Full behavior: unruled asks are allowed, external writes are
     /// permitted (except secret-path and catastrophic hard denies), and build
@@ -346,7 +348,8 @@ impl SessionMode {
         matches!(self, Self::Full)
     }
 
-    /// True when unruled default `ask` calls should be sent to the classifier.
+    /// True when unruled default `ask` calls may be sent to the classifier
+    /// after the static screen flags them as risky.
     pub fn uses_classifier(self) -> bool {
         matches!(self, Self::Auto)
     }

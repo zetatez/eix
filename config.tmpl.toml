@@ -96,8 +96,8 @@ api_key = ""
 timeout_secs = 300
 retry_attempts = 8
 retry_base_ms = 250
-retry_max_secs = 60
-retry_window_secs = 600          # keep auto-recovering transient failures for 10 min
+retry_max_secs = 20
+retry_window_secs = 180          # keep auto-recovering transient failures for 3 min
 max_output_tokens = 8192             # required by Anthropic / Gemini
 # context_tokens = 128000
 # system_prompt = "You are eix..."
@@ -125,8 +125,10 @@ max_output_tokens = 8192             # required by Anthropic / Gemini
 # context_tokens = 200000
 
 # Per-role defaults: execute | plan.
-# `execute` is shared by normal turns and exploration sub-agents. `plan` only
-# affects Plan mode and falls back to the session's /model pin, then `execute`.
+# `execute` is shared by normal turns and exploration sub-agents. `plan`
+# affects Plan mode, and when it differs from `execute` it also runs a
+# read-only planning pass on complex prompts before the executor takes over.
+# Both fall back to the session's /model pin, then `execute`.
 # [model_roles]
 # plan = "openrouter/gpt-5"
 # execute = "ollama/qwen2.5-coder:7b"

@@ -34,11 +34,11 @@ Or run `make install` to build incrementally and install `eix`/`eixd` to `~/.loc
 
 The build produces three binaries:
 
-| Binary | Purpose |
-| --- | --- |
-| `eix` | TUI plus CLI, the only entry point you need day to day |
-| `eixd` | The daemon, started automatically on first connect in its own process group |
-| `eix-asr` | Optional speech helper; without it there is no local transcription |
+| Binary    | Purpose                                                                     |
+| ---       | ---                                                                         |
+| `eix`     | TUI plus CLI, the only entry point you need day to day                      |
+| `eixd`    | The daemon, started automatically on first connect in its own process group |
+| `eix-asr` | Optional speech helper; without it there is no local transcription          |
 
 ## 2. Configuring a provider
 
@@ -63,7 +63,10 @@ Common variations:
 - **Local models**: `base_url = "http://localhost:11434/v1"` with a local `model`.
 - **Native protocols**: `kind = "anthropic"` / `"gemini"` / `"deepseek"`; the default is `openai`.
 - **OAuth**: `eix auth login anthropic`; the token is stored daemon-side, never in the config.
-- **Separate planning and execution models**: set `plan` and `execute` under `[model_roles]`.
+- **Separate planning and execution models**: set `plan` and `execute` under `[model_roles]`. When
+  they differ, complex prompts get one automatic read-only planning pass on the `plan` model before
+  the `execute` model takes over; simple prompts skip it. A session's `/model-plan` pin overrides
+  the role for both Plan mode and this pass.
 
 To manage credentials without hand-editing config:
 
@@ -152,7 +155,7 @@ references one still resolves.
 | ---                                                        | ---                                                                   |
 | `/help`  `/abort`  `/exit`  `/q`                           | Help / abort the turn / quit (`/quit` still works)                    |
 | `/new`  `/log`                                             | New session / reprint the transcript                                  |
-| `/model`  `/model-plan`                                    | Pin this session's execution / planning model                         |
+| `/model`  `/model-plan`                                    | Pin this session's execution / planning model (also used for auto-planning) |
 | `/rewind`  `/undo`  `/redo`                                | Checkpoint rollback for files and conversation                        |
 | `/context`  `/stats`  `/effort`                            | Context usage / toggle the charts sidebar / reasoning level           |
 | `/interrupt`                                               | When approval and question cards may interrupt you                    |
@@ -181,20 +184,20 @@ opens the cross-session approval inbox. Without the TUI, use the CLI:
 the session (`session.interrupt` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP), so every
 client attached to it agrees. It never changes whether the daemon asks.
 
-| Value | Behavior |
-| --- | --- |
-| `always` | A card from any pane takes the keyboard and scrolls its pane to itself. |
-| `focused` | Only the pane you are reading interrupts; a background pane's card waits silently (the default). |
-| `never` | Nothing moves. Cards queue in their panes, `⚠n` in the status bar counts them, and `/approvals` answers them without visiting each pane. |
+ | Value     | Behavior                                                                                                                                 |
+ | ---       | ---                                                                                                                                      |
+ | `always`  | A card from any pane takes the keyboard and scrolls its pane to itself.                                                                  |
+ | `focused` | Only the pane you are reading interrupts; a background pane's card waits silently (the default).                                         |
+ | `never`   | Nothing moves. Cards queue in their panes, `⚠n` in the status bar counts them, and `/approvals` answers them without visiting each pane. |
 
 `/ask` is the separate, stronger control: it decides whether the agent may stop and ask at all.
 It is stored on the session (`session.ask` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP).
 
-| Value | Behavior |
-| --- | --- |
-| `always` | Every card the permission rules ask for is raised, and the agent may ask clarifying questions (the default). |
-| `risky` | Low and medium risk calls run without a card; high and critical risk calls still ask, and clarifying questions stay available. |
-| `never` | No approval cards and no `request_user_input`. The agent picks the best feasible option, states the assumption, verifies the result itself and fixes it if verification fails. |
+ | Value    | Behavior                                                                                                                                                                       |
+ | ---      | ---                                                                                                                                                                            |
+ | `always` | Every card the permission rules ask for is raised, and the agent may ask clarifying questions (the default).                                                                   |
+ | `risky`  | Low and medium risk calls run without a card; high and critical risk calls still ask, and clarifying questions stay available.                                                 |
+ | `never`  | No approval cards and no `request_user_input`. The agent picks the best feasible option, states the assumption, verifies the result itself and fixes it if verification fails. |
 
 `never` is for unattended runs: the turn keeps going instead of blocking on a card nobody will
 answer. Explicit deny rules, secret paths and catastrophic commands still stop the turn, and
@@ -331,10 +334,10 @@ Model placement, download verification, `args` semantics, and troubleshooting ar
 ### File precedence
 
 1. `--config PATH` or `EIX_CONFIG`: **highest priority, and the project layer is no longer merged**
-  (reproducible config).
+(reproducible config).
 2. `~/.config/eix/config.toml`: global.
 3. `.eix/config.toml` in each ancestor directory: the nearer to the current directory, the
-   higher the priority.
+higher the priority.
 
 Tables merge and arrays replace. The project layer is treated as untrusted: `{env:}` / `{file:}`
 expansion does not apply, and executable-policy tables (`plugins`, `integration`, `worktree`, and
@@ -342,22 +345,22 @@ expansion does not apply, and executable-policy tables (`plugins`, `integration`
 
 ### Main sections
 
-| Section | Contents |
-| --- | --- |
-| `[providers.*]` / `[provider_runtime]` | Model endpoints, credentials, timeouts, retries |
-| `[models]` / `[model_roles]` | Model catalog; which model `plan` / `execute` use |
-| `[tools]` | Sandbox, network allowlist, snapshots, parallel sub-agent count, allow/ask/deny rules |
-| `[context]` | Token budget, compaction threshold, `AGENTS.md` and other instruction files |
-| `[integration]` / `[worktree]` | Integration queue and worktree policy |
-| `[keys]` / `[theme]` | Key bindings and colors |
-| `[git_changes]` | Git changes window edge (`left`/`right`), optional share of the frame (`percent`, defaults to 25) and fixed width (`width`, wins over `percent`) |
-| `[notifications]` | Bell or external command when attention is needed |
-| `[voice]` / `[voice.*]` | Voice toggle, capture thresholds, engine, models |
-| `[mcp.servers.*]` / `[plugins.*]` | MCP servers; out-of-process plugins |
-| `[images]` / `[math]` / `[formatter]` | Image and formula rendering, formatting |
-| `[lsp]` | Language servers and diagnostics, see [LSP and language servers](./lsp.md) |
-| `[server]` | HTTP / TCP listeners and token |
-| `[compations]` | Compatibility layer for other harnesses' global and project resources |
+| Section                                | Contents                                                                                                                                         |
+| ---                                    | ---                                                                                                                                              |
+| `[providers.*]` / `[provider_runtime]` | Model endpoints, credentials, timeouts, retries                                                                                                  |
+| `[models]` / `[model_roles]`           | Model catalog; which model `plan` / `execute` use                                                                                                |
+| `[tools]`                              | Sandbox, network allowlist, snapshots, parallel sub-agent count, allow/ask/deny rules                                                            |
+| `[context]`                            | Token budget, compaction threshold, `AGENTS.md` and other instruction files                                                                      |
+| `[integration]` / `[worktree]`         | Integration queue and worktree policy                                                                                                            |
+| `[keys]` / `[theme]`                   | Key bindings and colors                                                                                                                          |
+| `[git_changes]`                        | Git changes window edge (`left`/`right`), optional share of the frame (`percent`, defaults to 25) and fixed width (`width`, wins over `percent`) |
+| `[notifications]`                      | Bell or external command when attention is needed                                                                                                |
+| `[voice]` / `[voice.*]`                | Voice toggle, capture thresholds, engine, models                                                                                                 |
+| `[mcp.servers.*]` / `[plugins.*]`      | MCP servers; out-of-process plugins                                                                                                              |
+| `[images]` / `[math]` / `[formatter]`  | Image and formula rendering, formatting                                                                                                          |
+| `[lsp]`                                | Language servers and diagnostics, see [LSP and language servers](./lsp.md)                                                                       |
+| `[server]`                             | HTTP / TCP listeners and token                                                                                                                   |
+| `[compations]`                         | Compatibility layer for other harnesses' global and project resources                                                                            |
 
 `~` is **not expanded** in paths; write an absolute or relative path instead.
 
@@ -367,8 +370,7 @@ ask/allow/sandbox**. Project-level rules may only tighten (a permissive rule is 
 
 ## 9. Extending
 
-- **Skills**: directories holding `SKILL.md`, loaded by name, discoverable on demand through
- `tool_search`.
+- **Skills**: directories holding `SKILL.md`, loaded by name, discoverable on demand through `tool_search`.
 - **Commands**: store frequently used prompts as slash commands.
 - **Agents**: custom prompts and tool sets for main agents and sub-agents.
 - **MCP**: `[mcp.servers.*]`; remote servers support OAuth through `eix mcp auth` / `eix mcp logout`.
@@ -389,14 +391,14 @@ in [plugins.md](./plugins.md) and [plugin-dylib.md](./plugin-dylib.md).
 
 ## 10. Security model
 
-| Layer | Mechanism |
-| --- | --- |
-| Mode | `chat` has no file or shell access; `plan` is read-only; `build` is the default; then `auto`; `full` is the loosest |
-| Sandbox | `bwrap` restricts filesystem and network; `[tools] sandbox = "required"` enforces it |
-| Risk assessment | Judged per call; low and medium-risk workspace patches apply directly |
-| Approval | Per-hunk for high-risk patches; a snapshot precedes `exec_command` |
-| Audit | Every tool decision is recorded |
-| Rollback | `rewind` rolls back both conversation and files |
+| Layer           | Mechanism                                                                                                                                                                     |
+| ---             | ---                                                                                                                                                                           |
+| Mode            | `chat` has no file or shell access; `plan` is read-only; `build` is the default; `auto` adds a static risk screen plus a model review for flagged asks; `full` is the loosest |
+| Sandbox         | `bwrap` restricts filesystem and network; `[tools] sandbox = "required"` enforces it                                                                                          |
+| Risk assessment | Judged per call; low and medium-risk workspace patches apply directly                                                                                                         |
+| Approval        | Per-hunk for high-risk patches; a snapshot precedes `exec_command`                                                                                                            |
+| Audit           | Every tool decision is recorded                                                                                                                                               |
+| Rollback        | `rewind` rolls back both conversation and files                                                                                                                               |
 
 ## 11. Development and troubleshooting
 

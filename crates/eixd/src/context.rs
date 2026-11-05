@@ -50,6 +50,13 @@ pub struct StaticContext {
     instructions: Vec<(String, String)>,
     workspace: Option<String>,
     image_tokens: usize,
+    /// Cross-session memory captured when the turn starts. Memory writes
+    /// during the turn change where memory sits in the cached system prefix, so
+    /// the turn reuses this snapshot and picks up new notes on the next turn.
+    memory: Option<String>,
+    /// Distinguishes an empty memory file from a context that has not captured
+    /// memory yet (for example the one-shot ledger paths).
+    memory_captured: bool,
 }
 
 /// Synthesized sections that are not derived from the event log.
@@ -81,6 +88,8 @@ impl StaticContext {
             instructions: Vec::new(),
             workspace: None,
             image_tokens: config.context.image_tokens,
+            memory: None,
+            memory_captured: false,
         }
     }
 
@@ -95,7 +104,33 @@ impl StaticContext {
             instructions,
             workspace,
             image_tokens: config.context.image_tokens,
+            memory: None,
+            memory_captured: false,
         }
+    }
+
+    /// Freeze the workspace summary for this context. The daemon captures it
+    /// once per session so creating a top-level file does not rewrite the
+    /// cached system prefix on the next turn.
+    pub fn with_workspace(mut self, workspace: Option<String>) -> Self {
+        self.workspace = workspace;
+        self
+    }
+
+    /// Freeze cross-session memory for the turn. A memory write mid-turn then
+    /// leaves the cached system prefix untouched.
+    pub fn with_memory(mut self, memory: Option<String>) -> Self {
+        self.memory = memory;
+        self.memory_captured = true;
+        self
+    }
+
+    pub fn has_memory_snapshot(&self) -> bool {
+        self.memory_captured
+    }
+
+    pub fn memory_snapshot(&self) -> Option<&str> {
+        self.memory.as_deref()
     }
 
     fn image_tokens(&self) -> usize {
@@ -905,6 +940,11 @@ fn volatile(id: &str, sector: Sector, kind: &str, text: String, policy: &Policy)
         false,
         IMAGE_TOKEN_ESTIMATE,
     );
+    // The movable tail is re-rendered after history on every round; providers
+    // that cache explicit prefixes must not place their breakpoint on it.
+    for message in &mut entry.messages {
+        message.transient = true;
+    }
     entry.info.pinned = policy.pinned.contains(id);
     entry.info.dropped = policy.dropped.contains(id);
     entry
@@ -1927,7 +1967,7 @@ fn cap_system(text: String, budget_tokens: usize) -> String {
     out
 }
 
-async fn workspace_summary(cwd: &Path) -> Option<String> {
+pub(crate) async fn workspace_summary(cwd: &Path) -> Option<String> {
     let mut read = tokio::fs::read_dir(cwd).await.ok()?;
     let mut names = Vec::new();
     while let Ok(Some(entry)) = read.next_entry().await {
@@ -2308,6 +2348,23 @@ mod tests {
         assert!(messages[4].content.contains("<tasks>"));
         assert_eq!(messages[5].role, Role::User);
         assert!(messages[5].content.contains("<environment>"));
+        // Providers with explicit cache breakpoints must not end the cached
+        // prefix on the movable tail.
+        assert!(!messages[3].transient);
+        assert!(messages[4].transient);
+        assert!(messages[5].transient);
+    }
+
+    #[test]
+    fn static_context_freezes_workspace_and_memory() {
+        let context = StaticContext::default()
+            .with_workspace(Some("top-level: src/\n".into()))
+            .with_memory(None);
+        assert_eq!(context.workspace.as_deref(), Some("top-level: src/\n"));
+        assert!(context.has_memory_snapshot());
+        assert_eq!(context.memory_snapshot(), None);
+        // A context that never captured memory must keep reading it live.
+        assert!(!StaticContext::default().has_memory_snapshot());
     }
 
     #[test]

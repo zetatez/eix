@@ -59,14 +59,14 @@ the target is the only hard requirement**. Prebuilt Linux binaries require
 records weak libc symbols such as `pidfd_spawnp` as hard `GLIBC_2.39` version
 requirements.
 
-| Platform | glibc | Install |
-| --- | --- | --- |
-| Ubuntu 22.04 LTS and newer | 2.35+ | `.deb` or `.tar.gz` |
-| Debian 12 (bookworm) and newer | 2.36+ | `.tar.gz` |
-| Fedora 39 and newer | 2.38+ | `.rpm` or `.tar.gz` |
-| Gentoo (glibc) | rolling | source, or `packaging/gentoo/eix-9999.ebuild` |
-| Arch / Manjaro / EndeavourOS | rolling | `PKGBUILD` (`make package-arch`) |
-| macOS 11+ (Intel, Apple Silicon) | — | Homebrew formula or `.tar.gz` |
+| Platform                         | glibc   | Install                                       |
+| ---                              | ---     | ---                                           |
+| Ubuntu 22.04 LTS and newer       | 2.35+   | `.deb` or `.tar.gz`                           |
+| Debian 12 (bookworm) and newer   | 2.36+   | `.tar.gz`                                     |
+| Fedora 39 and newer              | 2.38+   | `.rpm` or `.tar.gz`                           |
+| Gentoo (glibc)                   | rolling | source, or `packaging/gentoo/eix-9999.ebuild` |
+| Arch / Manjaro / EndeavourOS     | rolling | `PKGBUILD` (`make package-arch`)              |
+| macOS 11+ (Intel, Apple Silicon) | —       | Homebrew formula or `.tar.gz`                 |
 
 Older glibc distributions (RHEL 8, Debian 11, Ubuntu 20.04) and musl
 distributions (Alpine, Void-musl) are not supported; build from source in a
@@ -143,7 +143,7 @@ one. The socket defaults to `$XDG_RUNTIME_DIR/eix.sock`; data lives under the pl
 | ---     | ---                                                                                                |
 | `plan`  | Hard read-only; read-only shell checks only                                                        |
 | `build` | Default; workspace-write, with risk/rules deciding direct execution, sandbox, or ask               |
-| `auto`  | Workspace-write; unmatched `ask` decisions go to an intent classifier                              |
+| `auto`  | Workspace-write; statically risky `ask` decisions go to an intent classifier                       |
 | `full`  | Removes workspace path limits and allows default asks; hard denials and explicit rules still apply |
 
 **Approvals:** low/medium-risk workspace patches apply directly in `build` mode (snapshots are
@@ -166,26 +166,26 @@ compaction. Skills, commands, and agents load on demand; MCP and plugin tools ar
 eix [--session ID]
 ```
 
-| Key                               | Action                                                       |
-| ---                               | ---                                                          |
-| `F1`                              | Searchable help                                              |
-| `Ctrl-t`                          | Cycle reasoning effort                                       |
-| `Ctrl-m`                          | Toggle dictation: press to start, press again to stop        |
-| `Space m` (hold)                  | Dictate while held; release stops and transcribes            |
-| `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                 |
-| `Ctrl-p`                          | Command palette                                              |
-| `Space o` / `Space h`             | Session picker / input timeline                              |
-| `Space f` / `Space s`             | File picker / content search                                 |
-| `Space w`                         | Toggle the stats sidebar                                     |
-| `Space n` / `Space W`             | New session / move into a new worktree                       |
-| `Space a` / `Space b`             | Approval inbox / background processes                        |
-| `Space v` / `Space t` / `Space r` | Horizontal / tabby / Fibonacci layout                        |
-| `Space l` / `Space x`             | Cycle layouts / abort the turn                               |
+| Key                               | Action                                                                                                    |
+| ---                               | ---                                                                                                       |
+| `F1`                              | Searchable help                                                                                           |
+| `Ctrl-t`                          | Cycle reasoning effort                                                                                    |
+| `Ctrl-m`                          | Toggle dictation: press to start, press again to stop                                                     |
+| `Space m` (hold)                  | Dictate while held; release stops and transcribes                                                         |
+| `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                                                              |
+| `Ctrl-p`                          | Command palette                                                                                           |
+| `Space o` / `Space h`             | Session picker / input timeline                                                                           |
+| `Space f` / `Space s`             | File picker / content search                                                                              |
+| `Space w`                         | Toggle the stats sidebar                                                                                  |
+| `Space n` / `Space W`             | New session / move into a new worktree                                                                    |
+| `Space a` / `Space b`             | Approval inbox / background processes                                                                     |
+| `Space v` / `Space t` / `Space r` | Horizontal / tabby / Fibonacci layout                                                                     |
+| `Space l` / `Space x`             | Cycle layouts / abort the turn                                                                            |
 | `Space g`                         | Open the git window (files/branches/commits/stash); `Esc` closes it, since no leader chord reaches inside |
-| `Tab` / `Shift-Tab`               | Cycle execution mode forward / backward                      |
-| `Ctrl-1…9`                        | Focus the Nth open session (kitty keyboard protocol)         |
-| `Enter` / `Esc Esc Esc`           | Send or queue the prompt / abort or return to transcript    |
-| `q` / `Z` / `Ctrl-c` / `Ctrl-d`   | Close pane / quit from normal mode / quit from any mode      |
+| `Tab` / `Shift-Tab`               | Cycle execution mode forward / backward                                                                   |
+| `Ctrl-1…9`                        | Focus the Nth open session (kitty keyboard protocol)                                                      |
+| `Enter` / `Esc Esc Esc`           | Send or queue the prompt / abort or return to transcript                                                  |
+| `q` / `Z` / `Ctrl-c` / `Ctrl-d`   | Close pane / quit from normal mode / quit from any mode                                                   |
 
 Global, normal, and leader bindings are configurable in `[keys]`; overlay-internal navigation is
 fixed. Values may be comma-separated (`quit = "Ctrl-c, Ctrl-d, Z"`), and leader chords use
@@ -236,7 +236,8 @@ eix --tcp 127.0.0.1:7777 --token "$EIX_TOKEN" tui
 The API exposes `/health`, `/openapi.json`, `/stats`, `POST /rpc`, and SSE `/events`. Pair a new
 client with `eix pair --name laptop`, then `POST /pair` to exchange the one-time code for a token.
 Rust projects can use [`eix-sdk`](./crates/eix-sdk); TypeScript projects can use
-[`clients/ts`](./clients/ts). See [DESIGN.md](./DESIGN.md) for authentication and event filtering.
+[`clients/ts`](./clients/ts); Go projects can use [`clients/go`](./clients/go). See
+[DESIGN.md](./DESIGN.md) for authentication and event filtering.
 
 ### Editors
 
@@ -276,11 +277,11 @@ install -m 0755 target/release/eix-asr ~/.local/bin/
 Without it, `/voice` reports `no eix-asr helper found`. The daemon searches `PATH`, its own
 directory, then `~/.local/bin`, so any of those locations works.
 
-| Engine    | Requires                                              | Notes                                                                                                     |
-| ---       | ---                                                   | ---                                                                                                       |
+| Engine    | Requires                                               | Notes                                                                                                         |
+| ---       | ---                                                    | ---                                                                                                           |
 | `sherpa`  | `sherpa-onnx-offline`, `model.int8.onnx`, `tokens.txt` | Recommended. SenseVoice is multilingual by design and far stronger on Chinese than a dictation-sized whisper. |
-| `whisper` | `whisper-cli`, a `ggml-*.bin`                          | Fallback; the largest installed model is used. Weaker on Chinese.                                          |
-| `fake`    | nothing                                                | Prints `[voice] <N> ms`, for tests and for checking the pipe without a model.                              |
+| `whisper` | `whisper-cli`, a `ggml-*.bin`                          | Fallback; the largest installed model is used. Weaker on Chinese.                                             |
+| `fake`    | nothing                                                | Prints `[voice] <N> ms`, for tests and for checking the pipe without a model.                                 |
 
 With both installed SenseVoice wins. Install it first, plus a CPU build of `sherpa-onnx-offline` from
 [sherpa-onnx releases](https://github.com/k2-fsa/sherpa-onnx/releases) or a distro package, then the
@@ -315,22 +316,21 @@ over both. Until both SenseVoice files are present the daemon stays on whisper. 
 outside eix before relying on it, with any 16 kHz mono WAV or raw PCM16 file:
 
 ```sh
-eix-asr --wav sample.wav --engine whisper \
-  --model ~/.local/share/eix/models/ggml-base.bin
+eix-asr --wav sample.wav --engine whisper --model ~/.local/share/eix/models/ggml-base.bin
 # {"type":"final","text":"…","words":[],"engine":"whisper"}
 ```
 
 Every guess can be overridden in `~/.config/eix/config.toml`:
 
-| Key                     | Default  | Meaning                                                                              |
-| ---                     | ---      | ---                                                                                  |
-| `[voice] enabled`       | `true`   | Keep voice available; `false` makes `/voice` report that it is disabled.             |
-| `[voice] language`      | `""`     | Force an engine language (`zh`, `en`); empty lets the engine detect it.              |
-| `[voice] backend`       | `"local"`| `local`, `cloud`, or `fake`.                                                         |
-| `[voice.local] engine`  | `""`     | `sherpa`, `whisper`, or `fake`; empty picks from what is installed.                  |
-| `[voice.local] model_dir` | unset  | Absolute path to a `model.int8.onnx` or `ggml-*.bin`. `~` is not expanded.           |
-| `[voice.local] command` | unset    | Path to `eix-asr`; unset searches `PATH`, the `eixd` directory, then `~/.local/bin`.  |
-| `[voice.local] args`    | `[]`     | Explicit helper arguments; `--model` and `--language` are still appended when missing. |
+| Key                       | Default   | Meaning                                                                                |
+| ---                       | ---       | ---                                                                                    |
+| `[voice] enabled`         | `true`    | Keep voice available; `false` makes `/voice` report that it is disabled.               |
+| `[voice] language`        | `""`      | Force an engine language (`zh`, `en`); empty lets the engine detect it.                |
+| `[voice] backend`         | `"local"` | `local`, `cloud`, or `fake`.                                                           |
+| `[voice.local] engine`    | `""`      | `sherpa`, `whisper`, or `fake`; empty picks from what is installed.                    |
+| `[voice.local] model_dir` | unset     | Absolute path to a `model.int8.onnx` or `ggml-*.bin`. `~` is not expanded.             |
+| `[voice.local] command`   | unset     | Path to `eix-asr`; unset searches `PATH`, the `eixd` directory, then `~/.local/bin`.   |
+| `[voice.local] args`      | `[]`      | Explicit helper arguments; `--model` and `--language` are still appended when missing. |
 
 `[voice.refine]` is on by default: each finished transcript, never the audio, goes through the chat
 model to restore punctuation and fix misheard identifiers; `enabled = false` keeps the raw text.

@@ -1247,7 +1247,7 @@ fn mode_state(mode: SessionMode) -> Value {
             {
                 "id": "auto",
                 "name": "Auto",
-                "description": "Let the classifier approve low-risk calls"
+                "description": "Static screen first; risky asks go to the classifier"
             },
             {
                 "id": "full",

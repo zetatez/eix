@@ -225,6 +225,27 @@ pub fn definitions() -> Vec<ToolDefinition> {
     DEFINITIONS.get_or_init(build_definitions).clone()
 }
 
+/// Tools a read-only planning pass may call. Keeping this list small cuts the
+/// planner's schema cost; the executor still sees the full turn tool list.
+/// `exec_command` is gated by the permission pipeline in Plan mode, so the
+/// planner can inspect the workspace but cannot edit it.
+pub fn planning_definitions() -> Vec<ToolDefinition> {
+    static PLANNING: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    PLANNING
+        .get_or_init(|| {
+            definitions()
+                .into_iter()
+                .filter(|tool| {
+                    matches!(
+                        tool.function.name.as_str(),
+                        "exec_command" | "use_skill" | "web_fetch" | "web_search"
+                    )
+                })
+                .collect()
+        })
+        .clone()
+}
+
 /// Optional tools that stay out of the base turn and are discovered through
 /// `tool_search`. They cover capabilities that may not exist in a session
 /// (network, images, a language server), so paying for them on every request

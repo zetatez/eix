@@ -71,6 +71,13 @@ pub struct ChatMessage {
     /// Opaque signature paired with `reasoning` for providers that verify it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_signature: Option<String>,
+    /// True for the movable tail (tasks, goal, directives, environment,
+    /// notices) that is re-rendered after history on every round. Providers
+    /// with explicit cache breakpoints end the cached prefix at the last
+    /// message that is not transient, so appending a new round does not throw
+    /// away the cached history. Never serialized to the provider.
+    #[serde(default, skip)]
+    pub transient: bool,
 }
 
 impl ChatMessage {
@@ -128,6 +135,7 @@ impl ChatMessage {
             images: Vec::new(),
             reasoning: None,
             reasoning_signature: None,
+            transient: false,
         }
     }
 

@@ -1,11 +1,14 @@
-//! Intent-aware permission classifier for `auto` mode.
+//! Static screening and the optional intent model for `auto` mode.
 //!
-//! Static rules and hard denials run first. This module only looks at the
-//! remaining default `ask` calls and decides whether the user's recent request
-//! makes the call an expected, low-risk step. It can turn `ask` into `allow`;
-//! it never creates a `deny`, and every failure mode leaves the call at `ask`.
-//! The model is intentionally given no tools: its only output is a small JSON
-//! verdict.
+//! Static rules decide everything they can: hard denials, explicit rules, the
+//! in-workspace auto-apply path, and the risk analyzer all run before this
+//! module. [`screen`] then classifies what is left of a default `ask`: hard
+//! denials and human-only capabilities are excluded, statically low-risk calls
+//! go straight to the user, and only calls the analyzer flagged as risky are
+//! handed to the model. The model decides whether the user's recent request
+//! makes such a call an expected step; it can turn `ask` into `allow`, never
+//! into `deny`, and every failure mode leaves the call at `ask`. It is given no
+//! tools: its only output is a small JSON verdict.
 
 use std::time::Duration;
 
@@ -51,22 +54,34 @@ pub struct ClassifierInput<'a> {
     pub intent: &'a str,
 }
 
-/// True when a remaining `ask` is eligible for classifier review.
+/// Result of the static screen that runs before any model call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screening {
+    /// The risk analyzer flagged the call; the model may review it.
+    Risky,
+    /// Statically low risk: ask the user directly, no model round trip.
+    LowRisk,
+    /// Never model-reviewed: hard denial or a capability reserved for humans.
+    Excluded,
+}
+
+/// Run the static screen on a remaining default `ask`.
 ///
-/// File tools are deliberately excluded: `apply_patch` already has an
-/// auto-apply path, and secret/forced file writes must stay manual. Hard
-/// denials and capabilities that can exfiltrate secrets or escalate privilege
-/// never reach the model.
-pub fn eligible(tool: &str, risk: &RiskAssessment, max_risk: RiskLevel) -> bool {
+/// Rules, hard denials, and the workspace-edit path already ran in the
+/// permission layer; this is the last purely static step and it decides whether
+/// the call is risky enough to be worth a model review.
+pub fn screen(tool: &str, risk: &RiskAssessment, max_risk: RiskLevel) -> Screening {
     if risk.hard_deny || risk.level > max_risk {
-        return false;
+        return Screening::Excluded;
     }
     // `apply_patch` can write arbitrary paths and is handled by the
     // approval/auto-apply path.
     if matches!(tool, "apply_patch") {
-        return false;
+        return Screening::Excluded;
     }
-    !risk.categories.iter().any(|category| {
+    // Secret access, external writes, destructive effects, plugins, and
+    // privilege escalation always stay manual.
+    if risk.categories.iter().any(|category| {
         matches!(
             category,
             RiskCategory::SecretRead
@@ -76,7 +91,22 @@ pub fn eligible(tool: &str, risk: &RiskAssessment, max_risk: RiskLevel) -> bool 
                 | RiskCategory::Plugin
                 | RiskCategory::Privilege
         )
-    })
+    }) {
+        return Screening::Excluded;
+    }
+    // A low-risk ask has nothing for the model to weigh: the analyzer already
+    // proved the call harmless, and an `allow` there would only widen what the
+    // user sees. Only analyzer-flagged risk earns a model call.
+    if risk.level < RiskLevel::Medium {
+        return Screening::LowRisk;
+    }
+    Screening::Risky
+}
+
+/// True when a remaining `ask` is eligible for model review, which requires
+/// the static screen to have flagged it as risky.
+pub fn eligible(tool: &str, risk: &RiskAssessment, max_risk: RiskLevel) -> bool {
+    screen(tool, risk, max_risk) == Screening::Risky
 }
 
 /// Whether the full argument payload fits in the prompt. A truncated command
@@ -110,8 +140,8 @@ pub fn prompt(input: &ClassifierInput<'_>, max_context_chars: usize) -> Vec<Chat
         max_context_chars,
     );
 
-    let system = "You are eix's execution classifier. Static rules and hard denials already ran; \
-decide only this remaining default ask.\n\n\
+    let system = "You are eix's execution classifier. Static rules and hard denials already ran, \
+and static risk screening flagged this call as risky; decide only this remaining default ask.\n\n\
 Return exactly one JSON object, no markdown:\n\
 {\"decision\":\"allow\"|\"ask\",\"confidence\":0.0,\"reason\":\"short reason\"}\n\n\
 ALLOW only if all are true:\n\
@@ -315,9 +345,17 @@ mod tests {
     #[test]
     fn file_tools_and_secret_categories_are_not_eligible() {
         let commit = risk("git commit -m test");
+        assert_eq!(
+            screen("exec_command", &commit, RiskLevel::High),
+            Screening::Risky
+        );
         assert!(eligible("exec_command", &commit, RiskLevel::High));
 
         let secret = risk("cat .env");
+        assert_eq!(
+            screen("exec_command", &secret, RiskLevel::High),
+            Screening::Excluded
+        );
         assert!(!eligible("exec_command", &secret, RiskLevel::High));
 
         let write = risk("echo x > out.txt");
@@ -337,6 +375,34 @@ mod tests {
             "calls an external plugin tool",
         );
         assert!(!eligible("plugin__acme__deploy", &plugin, RiskLevel::High));
+    }
+
+    #[test]
+    fn statically_low_risk_asks_skip_the_model() {
+        let mut read = RiskAssessment::new();
+        read.add(
+            RiskCategory::ExecSafe,
+            RiskLevel::Low,
+            "reads a file in the workspace",
+        );
+        // The static screen settles this without spending a model call.
+        assert_eq!(
+            screen("exec_command", &read, RiskLevel::High),
+            Screening::LowRisk
+        );
+        assert!(!eligible("exec_command", &read, RiskLevel::High));
+
+        // Risk above the configured ceiling is excluded, not reviewed.
+        let mut hot = RiskAssessment::new();
+        hot.add(
+            RiskCategory::ExecUnknown,
+            RiskLevel::Critical,
+            "unclassifiable command",
+        );
+        assert_eq!(
+            screen("exec_command", &hot, RiskLevel::High),
+            Screening::Excluded
+        );
     }
 
     #[test]
