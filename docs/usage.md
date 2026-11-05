@@ -90,14 +90,17 @@ by several panes (or several clients) at once.
 
 **Execution mode**: `chat` / `plan` / `build` / `auto` / `full`, deciding what tools may do and when
 approval is needed. `build` is the default. `chat` answers from general knowledge and the web without
-reading or writing the workspace. `full` lifts workspace path restrictions and allows "always allow"
-questions, but **hard denials and explicit rules still apply**. Switch with `Tab` / `Shift-Tab` in
-the TUI, or `eix mode build`.
+reading or writing the workspace. `auto` keeps the `build` capabilities and adds a static risk
+screen: only asks the analyzer flags as risky go to the intent model for review, so statically
+low-risk asks still reach you and secrets, destructive effects, plugins and privilege escalation
+never do. `full` lifts workspace path restrictions and allows "always allow" questions, but **hard
+denials and explicit rules still apply**. Switch with `Tab` / `Shift-Tab` in the TUI, or
+`eix mode build`.
 
 **Context**: `AGENTS.md`, the workspace summary, the per-sector token budget, automatic compaction, and
 cross-session memory are all assembled daemon-side. `/context` shows usage, `/stats` (or `/status`, and
-`Space s` from normal mode) toggles a sidebar on the right fifth of the screen that plots pressure, cache
-reuse, tool latency and patch size, and `/effort` changes the reasoning level.
+`Space w` from normal mode) toggles a sidebar on the right fifth of the screen that plots
+pressure, cache reuse, tool latency and patch size, and `/effort` changes the reasoning level.
 
 The `/stats` sidebar never takes the keyboard: panes keep focus, the prompt keeps typing, and running `/stats`
 again hides it. It follows the focused pane, so switching sessions shows that session's numbers, and it
@@ -121,7 +124,7 @@ eix [--session ID]
 | `Ctrl-r` | Cycle interrupt policy (`focused` → `never` → `always`) |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
 | `Space o` / `Space h` | Session picker / input timeline |
-| `Space f` / `Space e` / `Space s` | File picker / content search / stats sidebar |
+| `Space f` / `Space s` / `Space w` | File picker / content search / stats sidebar |
 | `Space n` / `Space W` | New session / move into a new worktree |
 | `Space a` / `Space b` | Approval inbox / background processes |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabbed / Fibonacci layout |

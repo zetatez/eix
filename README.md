@@ -175,7 +175,8 @@ eix [--session ID]
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                 |
 | `Ctrl-p`                          | Command palette                                              |
 | `Space o` / `Space h`             | Session picker / input timeline                              |
-| `Space f` / `Space e` / `Space s` | File picker / content search / stats sidebar                |
+| `Space f` / `Space s`             | File picker / content search                                 |
+| `Space w`                         | Toggle the stats sidebar                                     |
 | `Space n` / `Space W`             | New session / move into a new worktree                       |
 | `Space a` / `Space b`             | Approval inbox / background processes                        |
 | `Space v` / `Space t` / `Space r` | Horizontal / tabby / Fibonacci layout                        |

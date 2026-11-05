@@ -4107,11 +4107,11 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "prompt & transcript: workspace file picker (inserts @path)",
             },
             HelpEntry {
-                key: "Space e",
+                key: "Space s",
                 description: "prompt & transcript: search file contents and insert @path:line",
             },
             HelpEntry {
-                key: "Space s",
+                key: "Space w",
                 description: "toggle the /stats sidebar beside the panes",
             },
             HelpEntry {

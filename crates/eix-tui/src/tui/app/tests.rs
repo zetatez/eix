@@ -7543,26 +7543,35 @@ fn transcript_pane_requires_leader_for_pane_actions_except_q() {
     assert_eq!(app.input.mode(), Mode::Insert);
     app.focus = Focus::Transcript;
 
-    // leader+e opens the content picker instead of switching sessions.
+    // leader+s opens the content picker instead of switching sessions.
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
     assert!(matches!(
         app.picker.as_ref().map(|picker| picker.kind),
         Some(PickerKind::Grep)
     ));
     app.picker = None;
 
-    // leader+s opens the stats sidebar instead, without taking the keyboard.
+    // leader+w opens the stats sidebar, without taking the keyboard.
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), &tx);
     assert!(
         app.stats_sidebar_open(),
-        "leader s opens the stats sidebar: {}",
+        "leader w opens the stats sidebar: {}",
         app.status
     );
     assert!(
         matches!(app.focus, Focus::Transcript),
         "the sidebar is passive"
+    );
+
+    // A second leader+w hides it again.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE), &tx);
+    assert!(
+        !app.stats_sidebar_open(),
+        "leader w toggles the stats sidebar: {}",
+        app.status
     );
 
     // The leader retains the action.
@@ -12849,7 +12858,7 @@ fn status_is_an_alias_for_stats() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
 
-    // `leader s` and `/stats` are the same toggle; `/status` stays accepted so
+    // `leader w` and `/stats` are the same toggle; `/status` stays accepted so
     // the sidebar can be reached by either spelling. The menu only lists the
     // canonical name, so the alias never widens the picker.
     assert_eq!(command_alias("status"), Some("stats"));

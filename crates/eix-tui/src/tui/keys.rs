@@ -493,9 +493,9 @@ fn default_bindings() -> Vec<Binding> {
         // from normal mode; `[keys] voice = "Ctrl-o"` restores a global key.
         (KeyAction::Voice, "m"),
         (KeyAction::Files, "f"),
-        // `e` for the content search, so `s` can open the stats sidebar.
-        (KeyAction::Grep, "e"),
-        (KeyAction::Stats, "s"),
+        (KeyAction::Grep, "s"),
+        // `w` for the stats sidebar, next to the worktree chord.
+        (KeyAction::Stats, "w"),
         (KeyAction::Timeline, "h"),
         (KeyAction::Processes, "b"),
         (KeyAction::Inbox, "a"),
@@ -794,8 +794,8 @@ mod tests {
             binds.leader_action(key(KeyCode::Char('W'), KeyModifiers::NONE)),
             Some(KeyAction::NewWorktree)
         );
-        // `Space g` opens the git window, `Space e` the content search and
-        // `Space s` the stats sidebar.
+        // `Space g` opens the git window, `Space s` the content search and
+        // `Space w` the stats sidebar.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('g'), KeyModifiers::NONE)),
             Some(KeyAction::GitChanges)
@@ -805,14 +805,19 @@ mod tests {
             Some(KeyAction::Sessions)
         );
         assert_eq!(
-            binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            binds.leader_action(key(KeyCode::Char('s'), KeyModifiers::NONE)),
             Some(KeyAction::Grep),
-            "content search moved to `leader e`"
+            "`leader s` opens the content search"
         );
         assert_eq!(
-            binds.leader_action(key(KeyCode::Char('s'), KeyModifiers::NONE)),
+            binds.leader_action(key(KeyCode::Char('w'), KeyModifiers::NONE)),
             Some(KeyAction::Stats),
-            "`leader s` opens the stats sidebar"
+            "`leader w` opens the stats sidebar"
+        );
+        assert_eq!(
+            binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            None,
+            "`leader e` stays unbound"
         );
         // Subagents has no leader binding; use /subagents instead.
         assert_eq!(
