@@ -792,6 +792,75 @@ async fn daemon_honours_rate_limit_retry_after() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn daemon_retries_a_gateway_502_with_no_enabled_channel() -> anyhow::Result<()> {
+    let dir = temp_dir("retry-upstream-channel");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(upstream_channel_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 3;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "upstream", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut text = String::new();
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta" => text.push_str(notification.params["delta"].as_str().unwrap()),
+            "turn.retrying" => {
+                // A gateway with no healthy channel is a routing problem, not a
+                // bad request, so it draws a backoff instead of ending the turn.
+                assert_eq!(notification.params["kind"], "transient");
+                retries += 1;
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break notification.params.clone();
+            }
+            _ => {}
+        }
+    };
+
+    assert_eq!(retries, 1, "the 502 must be retried once");
+    assert_eq!(text, "recovered");
+    assert!(completed["error"].is_null());
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> {
     let dir = temp_dir("retry-partial");
     std::fs::create_dir_all(&dir)?;
@@ -871,7 +940,7 @@ async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn daemon_does_not_retry_an_exhausted_quota() -> anyhow::Result<()> {
+async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it() -> anyhow::Result<()> {
     let dir = temp_dir("quota");
     std::fs::create_dir_all(&dir)?;
 
@@ -906,6 +975,7 @@ async fn daemon_does_not_retry_an_exhausted_quota() -> anyhow::Result<()> {
         )
         .await?;
 
+    let mut retries = 0;
     let completed = loop {
         let notification = client.next_notification().await?;
         if notification.method == "turn.completed"
@@ -914,12 +984,83 @@ async fn daemon_does_not_retry_an_exhausted_quota() -> anyhow::Result<()> {
         {
             break notification.params.clone();
         }
-        assert_ne!(notification.method, "turn.retrying");
+        if notification.method == "turn.retrying" {
+            // A depleted quota draws exactly one slow probe: a rotated key with
+            // credits or a topped-up plan recovers here, and a genuinely empty
+            // account is surfaced right after instead of being hammered.
+            assert_eq!(notification.params["kind"], "quota");
+            retries += 1;
+        }
     };
 
     let error = completed["error"].as_str().unwrap_or_default();
     assert!(error.contains("quota"), "{error}");
-    assert_eq!(bodies.lock().await.len(), 1);
+    assert_eq!(retries, 1, "the quota probe was not attempted");
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_retries_a_rejected_key_once_then_surfaces_it() -> anyhow::Result<()> {
+    let dir = temp_dir("auth");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(bad_key_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 5;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "auth", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break notification.params.clone();
+        }
+        if notification.method == "turn.retrying" {
+            // The same key stays rejected, so exactly one retry covers the
+            // gateway-rotated-key case and the error is surfaced after it.
+            assert_eq!(notification.params["kind"], "auth");
+            retries += 1;
+        }
+    };
+
+    let error = completed["error"].as_str().unwrap_or_default();
+    assert!(error.contains("API key"), "{error}");
+    assert_eq!(retries, 1, "a rejected key must be retried exactly once");
+    assert_eq!(bodies.lock().await.len(), 2);
 
     daemon.abort();
     mock.abort();
@@ -7213,6 +7354,68 @@ async fn flaky_provider(listener: TcpListener, failures: usize, bodies: Arc<Mute
                 "data: [DONE]\n\n",
             );
             write_sse(&mut socket, events).await;
+        });
+    }
+}
+
+/// First request answers the exact 502 an upstream gateway returns when its
+/// channel pool has no usable key; every later request succeeds.
+async fn upstream_channel_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    let first = Arc::new(Mutex::new(true));
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        let first = Arc::clone(&first);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body);
+            let first = {
+                let mut first = first.lock().await;
+                let value = *first;
+                *first = false;
+                value
+            };
+            if first {
+                write_http_error(
+                    &mut socket,
+                    "502 Bad Gateway",
+                    r#"{"error":{"message":"channel opencode: channel has no enabled key","type":"upstream_error"}}"#,
+                )
+                .await;
+                return;
+            }
+            let events = concat!(
+                "data: {\"model\":\"mock-retry\",\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            write_sse(&mut socket, events).await;
+        });
+    }
+}
+
+/// Always answers 401 with a rejected-key body, so a test can prove the retry is
+/// bounded instead of looping on an error that can never clear.
+async fn bad_key_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body);
+            write_http_error(
+                &mut socket,
+                "401 Unauthorized",
+                r#"{"error":{"message":"Incorrect API key provided","type":"invalid_request_error"}}"#,
+            )
+            .await;
         });
     }
 }

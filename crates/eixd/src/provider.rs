@@ -41,18 +41,47 @@ pub enum RetryClass {
     /// The provider asked us to slow down; retry, preferably after
     /// `Retry-After`.
     RateLimited,
-    /// The plan/credits are exhausted. Retrying immediately cannot help.
+    /// The plan/credits are exhausted. One slow retry covers a top-up or a
+    /// rotated key; hammering the same account cannot help.
     Quota,
+    /// The key was rejected. The same key stays rejected, but a gateway may
+    /// have rotated to another one, so this gets a single retry.
+    Auth,
     /// The prompt is larger than the model's context window. The caller must
     /// compact or trim before retrying; a plain backoff would repeat the error.
     ContextLength,
-    /// Configuration, authentication, or request errors that need the user.
+    /// Malformed request, unknown model, or daemon configuration. Re-sending
+    /// the same request cannot change the answer, so the error surfaces at once.
     Fatal,
 }
 
 impl RetryClass {
+    /// Number of variants; the per-turn counters are a fixed array so the hot
+    /// loop never allocates.
+    pub const COUNT: usize = 6;
+
+    /// Index into the per-turn retry counters.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Transient => 0,
+            Self::RateLimited => 1,
+            Self::Quota => 2,
+            Self::Auth => 3,
+            Self::ContextLength => 4,
+            Self::Fatal => 5,
+        }
+    }
+
+    /// Whether waiting on the identical request can plausibly succeed.
     pub fn is_retryable(self) -> bool {
         matches!(self, Self::Transient | Self::RateLimited)
+    }
+
+    /// Whether an exhausted class budget may fall back to the turn-wide
+    /// recovery window. A longer outage is worth outlasting; an empty quota or
+    /// a rejected key is not.
+    pub fn recovers(self) -> bool {
+        self.is_retryable()
     }
 
     /// Stable label used in retry notifications and logs.
@@ -61,6 +90,7 @@ impl RetryClass {
             Self::Transient => "transient",
             Self::RateLimited => "rate_limited",
             Self::Quota => "quota",
+            Self::Auth => "auth",
             Self::ContextLength => "context_length",
             Self::Fatal => "fatal",
         }
@@ -71,9 +101,88 @@ impl RetryClass {
     pub fn backoff_floor(self) -> Duration {
         match self {
             Self::RateLimited => Duration::from_millis(500),
+            Self::Quota => Duration::from_secs(3),
+            Self::Auth => Duration::from_secs(2),
             _ => Duration::ZERO,
         }
     }
+
+    /// Retry budget for this class, scaled from the configured transient
+    /// budget. Every class gets one, so no failure is retried by accident and
+    /// none is dropped without a decision.
+    pub fn budget(
+        self,
+        attempts: u32,
+        base: Duration,
+        max: Duration,
+        window: Duration,
+    ) -> RetryBudget {
+        let base = base.max(self.backoff_floor());
+        match self {
+            Self::Transient => RetryBudget {
+                attempts: attempts.saturating_add(EXTRA_TRANSIENT_ATTEMPTS),
+                base,
+                max,
+                window,
+            },
+            // The same budget, but the floor above keeps a `Retry-After`-less
+            // throttle from being retried every 250ms.
+            Self::RateLimited => RetryBudget {
+                attempts,
+                base,
+                max,
+                window,
+            },
+            // One slow probe: a rotated key with credits or a plan topped up
+            // between attempts recovers here; an empty account does not, and
+            // probing it repeatedly only delays the error by minutes.
+            Self::Quota => RetryBudget {
+                attempts: attempts.min(1),
+                base,
+                max: max.max(base),
+                window: Duration::ZERO,
+            },
+            // One retry covers a gateway that rotated keys, then the error is
+            // surfaced so a real misconfiguration is not hidden behind loops.
+            Self::Auth => RetryBudget {
+                attempts: attempts.min(1),
+                base,
+                max: max.max(base),
+                window: Duration::ZERO,
+            },
+            // Recovered by compacting, not by waiting: two attempts, no delay.
+            Self::ContextLength => RetryBudget {
+                attempts: 2,
+                base: Duration::ZERO,
+                max: Duration::ZERO,
+                window: Duration::ZERO,
+            },
+            Self::Fatal => RetryBudget {
+                attempts: 0,
+                base,
+                max,
+                window: Duration::ZERO,
+            },
+        }
+    }
+}
+
+/// Extra attempts reserved for connection-level failures, on top of the
+/// configured budget. A flaky network must not spend the retries that the mode
+/// needs for a provider that is genuinely throttling or overloaded.
+pub const EXTRA_TRANSIENT_ATTEMPTS: u32 = 3;
+
+/// How many times, how fast and for how long one failure class may be retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryBudget {
+    /// Retries allowed after the first failure.
+    pub attempts: u32,
+    /// Delay before the first retry; doubled for each later one.
+    pub base: Duration,
+    /// Ceiling for a single delay.
+    pub max: Duration,
+    /// Keep retrying past `attempts` until this much time has passed.
+    pub window: Duration,
 }
 
 impl ProviderError {
@@ -91,11 +200,26 @@ impl ProviderError {
                 if *status == 413 || looks_like_context_length(&body) {
                     return RetryClass::ContextLength;
                 }
+                // A rejected key is worth exactly one retry: the same key stays
+                // rejected, but a gateway that fronts several keys may rotate
+                // to a working one. Checked before the generic 4xx branch so the
+                // reason is reported as `auth` rather than `fatal`.
+                if matches!(*status, 401 | 403) || looks_like_bad_key(&body) {
+                    return RetryClass::Auth;
+                }
+                // A gateway that reports a problem with its own upstream — no
+                // healthy channel, no key on the selected channel, an overload
+                // marker — is not telling us our request is wrong. Those
+                // rotate to another channel on the next attempt, so they stay
+                // retryable even though the status is a 5xx wrapper.
+                if (500..=599).contains(status) && looks_like_upstream_gateway(&body) {
+                    return RetryClass::Transient;
+                }
                 // Gateways often wrap an upstream 4xx in a 502. Those requests
                 // are deterministic (bad schema, missing key, unknown model),
                 // so backing off just burns the retry budget.
                 if looks_like_deterministic_client_error(&body)
-                    || matches!(*status, 400 | 401 | 403 | 404 | 422)
+                    || matches!(*status, 400 | 404 | 422)
                 {
                     return RetryClass::Fatal;
                 }
@@ -2193,15 +2317,54 @@ fn looks_like_deterministic_client_error(body: &str) -> bool {
         "incorrect api key",
         "unauthorized",
         "forbidden",
-        "no available channel",
-        "channel has no enabled key",
-        "no enabled key",
         "model not found",
         "unsupported model",
         "unsupported parameter",
         "missing required",
         "malformed request",
         "bad request",
+    ]
+    .iter()
+    .any(|needle| body.contains(needle))
+}
+
+/// A 5xx whose cause sits in the gateway's channel pool rather than in our
+/// request. The next attempt is routed to a healthy channel, so these are
+/// worth the backoff. Kept separate from
+/// [`looks_like_deterministic_client_error`] so a real "invalid api key" or an
+/// unknown model wrapped in a 502 still fails fast.
+fn looks_like_upstream_gateway(body: &str) -> bool {
+    [
+        "upstream_error",
+        "upstream error",
+        "no available channel",
+        "channel has no enabled key",
+        "no enabled key",
+        "no available key",
+        "channel error",
+        "gateway timeout",
+    ]
+    .iter()
+    .any(|needle| body.contains(needle))
+}
+
+/// The provider rejected our credentials. One retry is still worth it because a
+/// gateway can round-robin to another key; a second failure is reported.
+fn looks_like_bad_key(body: &str) -> bool {
+    [
+        "invalid api key",
+        "incorrect api key",
+        "api key is invalid",
+        "invalid_api_key",
+        "invalid x-api-key",
+        "authentication_error",
+        "authentication failed",
+        "not authorized",
+        "invalid token",
+        "token expired",
+        "expired api key",
+        "key revoked",
+        "unauthorized",
     ]
     .iter()
     .any(|needle| body.contains(needle))
@@ -2579,7 +2742,8 @@ mod tests {
 
     #[test]
     fn does_not_retry_quota_or_auth_failures() {
-        for status in [400, 401, 403, 404, 422] {
+        // Malformed requests and unknown models can never succeed by waiting.
+        for status in [400, 404, 422] {
             let err = ProviderError::Api {
                 status,
                 body: "bad request".into(),
@@ -2594,6 +2758,68 @@ mod tests {
         };
         assert_eq!(quota.retry_class(), RetryClass::Quota);
         assert_eq!(quota.retry_after(), Some(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_rejected_key_gets_one_retry_not_a_loop() {
+        for (status, body) in [
+            (401, r#"{"error":{"message":"Incorrect API key provided"}}"#),
+            (403, "forbidden"),
+            (
+                502,
+                r#"{"error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            ),
+        ] {
+            let err = ProviderError::Api {
+                status,
+                body: body.into(),
+                retry_after_secs: None,
+            };
+            assert_eq!(err.retry_class(), RetryClass::Auth, "{body}");
+            // The same key stays rejected; one retry only covers a gateway
+            // that rotated to a healthy one.
+            let budget = err.retry_class().budget(
+                8,
+                Duration::from_millis(250),
+                Duration::from_secs(20),
+                Duration::from_secs(180),
+            );
+            assert_eq!(budget.attempts, 1, "{body}");
+            assert_eq!(budget.window, Duration::ZERO, "{body}");
+        }
+    }
+
+    #[test]
+    fn every_class_declares_a_retry_budget() {
+        let base = Duration::from_millis(250);
+        let max = Duration::from_secs(20);
+        let window = Duration::from_secs(180);
+        // Transient keeps the configured budget plus the network reserve.
+        let transient = RetryClass::Transient.budget(8, base, max, window);
+        assert_eq!(transient.attempts, 8 + EXTRA_TRANSIENT_ATTEMPTS);
+        assert_eq!(transient.window, window);
+
+        // A depleted quota gets one slow probe and no endless recovery.
+        let quota = RetryClass::Quota.budget(8, base, max, window);
+        assert_eq!(quota.attempts, 1);
+        assert_eq!(quota.window, Duration::ZERO);
+        assert!(quota.base >= Duration::from_secs(3));
+
+        // A context-length error is fixed by compacting, not by waiting.
+        let context = RetryClass::ContextLength.budget(8, base, max, window);
+        assert_eq!(context.attempts, 2);
+        assert_eq!(context.base, Duration::ZERO);
+
+        // A malformed request is surfaced at once.
+        let fatal = RetryClass::Fatal.budget(8, base, max, window);
+        assert_eq!(fatal.attempts, 0);
+
+        // Only classes where waiting can help may enter the recovery window.
+        assert!(RetryClass::Transient.recovers());
+        assert!(RetryClass::RateLimited.recovers());
+        assert!(!RetryClass::Quota.recovers());
+        assert!(!RetryClass::Auth.recovers());
+        assert!(!RetryClass::Fatal.recovers());
     }
 
     #[test]
@@ -2614,11 +2840,33 @@ mod tests {
     }
 
     #[test]
+    fn retries_gateway_channel_failures_wrapped_in_5xx() {
+        // An upstream gateway with no healthy channel answers 502 for a request
+        // that is perfectly valid. The next attempt rotates to another channel,
+        // so these must back off and retry instead of ending the turn.
+        for body in [
+            r#"{"error":{"message":"channel opencode: channel has no enabled key","type":"upstream_error"}}"#,
+            r#"channel opencode: channel has no enabled key"#,
+            r#"no available channel for this model"#,
+            r#"upstream_error: all channels are temporarily saturated"#,
+        ] {
+            let err = ProviderError::Api {
+                status: 502,
+                body: body.into(),
+                retry_after_secs: None,
+            };
+            assert_eq!(err.retry_class(), RetryClass::Transient, "{body}");
+            assert!(err.retry_class().is_retryable(), "{body}");
+        }
+    }
+
+    #[test]
     fn does_not_retry_deterministic_errors_wrapped_in_5xx() {
         for body in [
-            r#"channel opencode: channel has no enabled key"#,
+            // A real 400 wrapped by a gateway: the request itself is wrong, so
+            // backing off only burns the budget.
             r#"upstream status 400: {"error":{"type":"invalid_request_error","message":"The reasoning_content in the thinking mode must be passed back"}}"#,
-            r#"no available channel for this model"#,
+            r#"upstream status 404: model not found"#,
         ] {
             let err = ProviderError::Api {
                 status: 502,
@@ -2627,6 +2875,15 @@ mod tests {
             };
             assert_eq!(err.retry_class(), RetryClass::Fatal, "{body}");
         }
+        // A rejected key is not a malformed request: a gateway that fronts
+        // several keys may rotate to a working one, so it earns one retry
+        // rather than a hard stop.
+        let bad_key = ProviderError::Api {
+            status: 502,
+            body: r#"{"error":{"message":"invalid api key"}}"#.into(),
+            retry_after_secs: None,
+        };
+        assert_eq!(bad_key.retry_class(), RetryClass::Auth);
     }
 
     #[test]

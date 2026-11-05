@@ -122,6 +122,25 @@ Groq, xAI, Ollama, and anything else exposing `/v1`.
 | `prompt_profile`    | `default` | `default` or `concise`                                        |
 | `persistent_mode`   | unset     | Schedules and heartbeats only                                 |
 
+Every provider failure is classified, and each class has its own retry budget, so no failure ends
+the turn by accident and none is retried without a bound. `retry_attempts`, `retry_base_ms`,
+`retry_max_secs` and `retry_window_secs` scale the table below.
+
+| Class | Retries | First delay | Long-outage window | Examples |
+| --- | --- | --- | --- | --- |
+| `transient` | `retry_attempts` + 3 | `retry_base_ms` | `retry_window_secs` | dropped connection, timeout, 5xx, truncated stream, gateway with no healthy channel |
+| `rate_limited` | `retry_attempts` | at least 500 ms, or `Retry-After` | `retry_window_secs` | 429, provider overload markers inside a 200 stream |
+| `quota` | 1 | at least 3 s | none | 402, `insufficient_quota`, out of credits |
+| `auth` | 1 | at least 2 s | none | 401/403, `invalid api key`, `authentication_error` |
+| `context_length` | 2 | none (compacts first) | none | 413, `maximum context length`, prompt too long |
+| `fatal` | 0 | - | none | malformed request, unknown model, daemon config error |
+
+`transient` and `rate_limited` may keep retrying past their attempt budget inside
+`retry_window_secs`, up to 64 attempts. `quota` and `auth` stop at their single probe: the same key
+or account cannot start working just because time passed, so the error is surfaced instead of being
+hidden behind a loop. A rejected key still gets one retry because a gateway that fronts several keys
+may rotate to a healthy one.
+
 ## 5. Models and roles
 
 `[[models]]` adds entries to the `/model` picker. The default provider's model is always present

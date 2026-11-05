@@ -117,11 +117,6 @@ const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// that passed the read-only risk check.
 const PARALLEL_TOOL_CONCURRENCY: usize = 16;
 
-/// Extra attempts reserved for connection-level failures, on top of the
-/// configured retry budget. Keeps a flaky network from spending the retries a
-/// rate-limited or overloaded provider needs.
-const TRANSIENT_EXTRA_RETRIES: u32 = 3;
-
 /// Retry budget for transient failures of idempotent tools. Mutating and
 /// interactive tools are never retried automatically.
 const TOOL_RETRY_ATTEMPTS: u32 = 2;
@@ -8150,14 +8145,13 @@ impl Daemon {
 
             let provider = self.provider.load_full();
             let mut attempt = 0u32;
-            // Connection-level failures and provider-throttling failures draw
-            // on separate budgets: a flaky network must not spend the retries
-            // that a 429 or a 5xx will need a minute later.
-            let mut budgeted_retries = 0u32;
-            let mut transient_retries = 0u32;
-            // Once the normal budget is spent, transient/rate-limited errors
-            // may keep retrying until this deadline.
-            let mut recover_until: Option<Instant> = None;
+            // Every failure class draws on its own budget, so a flaky network
+            // cannot spend the retries that a rate limit or a depleted quota
+            // needs a minute later. `RetryClass::budget` owns the per-class
+            // policy: how many attempts, how fast, and whether a long outage is
+            // worth outlasting.
+            let mut retries = [0u32; RetryClass::COUNT];
+            let mut recover_until: [Option<Instant>; RetryClass::COUNT] = [None; RetryClass::COUNT];
             // Prefetched read-only results for the attempt that succeeds. A
             // retried attempt throws its own map away, so stale results never
             // reach the batch.
@@ -8263,25 +8257,36 @@ impl Daemon {
                     }
                 }
 
-                let (reason, delay, kind, recovering) = match outcome {
+                let (reason, delay, kind, recovering, total_attempts) = match outcome {
                     Ok(completion)
                         if completion.tool_calls.is_empty()
                             && completion.text.trim().is_empty()
                             && completion.reasoning.trim().is_empty()
                             && completion.images.is_empty()
-                            && attempt < max_retries =>
+                            && retries[RetryClass::Transient.index()]
+                                < RetryClass::Transient
+                                    .budget(max_retries, retry_base, retry_max, retry_window)
+                                    .attempts =>
                     {
+                        let budget = RetryClass::Transient.budget(
+                            max_retries,
+                            retry_base,
+                            retry_max,
+                            retry_window,
+                        );
+                        retries[RetryClass::Transient.index()] += 1;
                         (
                             "model returned an empty response".to_string(),
                             retry_delay_for_class(
-                                retry_base,
-                                retry_max,
-                                attempt + 1,
+                                budget.base,
+                                budget.max,
+                                retries[RetryClass::Transient.index()],
                                 None,
                                 RetryClass::Transient,
                             ),
                             "empty_response",
                             false,
+                            budget.attempts.saturating_add(1),
                         )
                     }
                     Ok(completion) => {
@@ -8363,15 +8368,19 @@ impl Daemon {
                     }
                     Err(err) => {
                         let class = err.retry_class();
-                        let normal_budget = budgeted_retries < max_retries
-                            || (class == RetryClass::Transient
-                                && transient_retries < TRANSIENT_EXTRA_RETRIES);
+                        let budget = class.budget(max_retries, retry_base, retry_max, retry_window);
+                        let slot = class.index();
                         let now = Instant::now();
-                        let recovery = max_retries > 0
-                            && !retry_window.is_zero()
+                        // Past its own attempt budget a class may still draw on
+                        // the turn-wide recovery window, but only if waiting can
+                        // plausibly help (`RetryClass::recovers`): an empty
+                        // quota or a rejected key would only burn wall clock.
+                        let recovery = class.recovers()
+                            && budget.window > Duration::ZERO
                             && attempt.saturating_add(1) < RECOVERY_MAX_ATTEMPTS
-                            && recover_until.is_none_or(|deadline| now < deadline);
-                        let retry = class.is_retryable() && (normal_budget || recovery);
+                            && recover_until[slot].is_none_or(|deadline| now < deadline);
+                        let normal_budget = retries[slot] < budget.attempts;
+                        let retry = normal_budget || recovery;
                         if !retry {
                             if attempt > 0 {
                                 return Err(anyhow::anyhow!(
@@ -8382,22 +8391,24 @@ impl Daemon {
                             return Err(anyhow::anyhow!("{err}"));
                         }
                         if normal_budget {
-                            if budgeted_retries < max_retries {
-                                budgeted_retries += 1;
-                            } else {
-                                transient_retries += 1;
-                            }
+                            retries[slot] += 1;
                         } else {
-                            recover_until.get_or_insert(now + retry_window);
+                            recover_until[slot].get_or_insert(now + budget.window);
                         }
                         let delay = retry_delay_for_class(
-                            retry_base,
-                            retry_max,
+                            budget.base,
+                            budget.max,
                             attempt + 1,
                             err.retry_after(),
                             class,
                         );
-                        (err.to_string(), delay, class.label(), !normal_budget)
+                        (
+                            err.to_string(),
+                            delay,
+                            class.label(),
+                            !normal_budget,
+                            budget.attempts.saturating_add(1),
+                        )
                     }
                 };
 
@@ -8436,9 +8447,7 @@ impl Daemon {
                         "max_attempts": if recovering {
                             0
                         } else {
-                            max_retries
-                                .saturating_add(1)
-                                .saturating_add(TRANSIENT_EXTRA_RETRIES)
+                            total_attempts
                         },
                         "delay_ms": delay.as_millis() as u64,
                         "kind": kind,
