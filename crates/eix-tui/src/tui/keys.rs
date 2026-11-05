@@ -446,12 +446,14 @@ fn default_bindings() -> Vec<Binding> {
         }
     }
 
-    // `Ctrl-e` cycles how eagerly cards may interrupt. It stays out of insert
-    // mode, where the editor uses it for end-of-line.
+    // `Ctrl-r` cycles how eagerly cards may interrupt. It stays out of insert
+    // mode, where the editor keeps its own chords; in the prompt's normal mode
+    // this binding wins over the editor's redo, so `[keys] cycle_interrupt`
+    // can move it back.
     push_direct(
         &mut bindings,
         KeyAction::CycleInterrupt,
-        "C-e",
+        "C-r",
         KeyScope::Normal,
     );
     push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Normal);
@@ -760,14 +762,19 @@ mod tests {
             binds.normal_action(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
             Some(KeyAction::Palette)
         );
-        // `Ctrl-e` cycles the interrupt policy outside insert mode; inside the
-        // prompt it must stay available to the editor for end-of-line.
+        // `Ctrl-r` cycles the interrupt policy outside insert mode; inside the
+        // prompt's normal mode it wins over the editor's redo, and it never
+        // takes the key from insert mode.
         assert_eq!(
-            binds.normal_action(key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            binds.normal_action(key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
             Some(KeyAction::CycleInterrupt)
         );
         assert_eq!(
-            binds.global_action(key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
+            binds.global_action(key(KeyCode::Char('r'), KeyModifiers::CONTROL)),
+            None
+        );
+        assert_eq!(
+            binds.normal_action(key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
             None
         );
         assert_eq!(

@@ -4165,7 +4165,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "cycle reasoning (default medium): low / medium / high",
             },
             HelpEntry {
-                key: "Ctrl-E",
+                key: "Ctrl-R",
                 description: "cycle interrupt policy (default focused): focused / never / always",
             },
             HelpEntry {

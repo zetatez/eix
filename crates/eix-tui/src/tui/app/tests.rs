@@ -13063,7 +13063,7 @@ fn interrupt_opens_a_picker_with_the_current_choice_selected() {
 }
 
 #[test]
-fn ctrl_e_cycles_the_interrupt_policy_from_normal_mode() {
+fn ctrl_r_cycles_the_interrupt_policy_from_normal_mode() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
     app.focus = Focus::Transcript;
@@ -13075,7 +13075,7 @@ fn ctrl_e_cycles_the_interrupt_policy_from_normal_mode() {
         InterruptPolicy::Focused,
     ] {
         app.handle_key(
-            KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
             &tx,
         );
         assert_eq!(app.views[0].session.interrupt, expected);
