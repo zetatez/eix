@@ -18,6 +18,8 @@ pub enum KeyAction {
     Palette,
     Files,
     Grep,
+    /// Toggle the `/stats` sidebar beside the panes.
+    Stats,
     Models,
     Git,
     Processes,
@@ -77,6 +79,7 @@ impl KeyAction {
             "palette" | "commands" => Self::Palette,
             "files" | "fzf" => Self::Files,
             "grep" => Self::Grep,
+            "stats" | "status" => Self::Stats,
             "model" | "models" => Self::Models,
             "git" | "worktrees" | "branches" => Self::Git,
             "processes" | "ps" => Self::Processes,
@@ -477,7 +480,9 @@ fn default_bindings() -> Vec<Binding> {
         // from normal mode; `[keys] voice = "Ctrl-o"` restores a global key.
         (KeyAction::Voice, "m"),
         (KeyAction::Files, "f"),
-        (KeyAction::Grep, "s"),
+        // `e` for the content search, so `s` can open the stats sidebar.
+        (KeyAction::Grep, "e"),
+        (KeyAction::Stats, "s"),
         (KeyAction::Timeline, "h"),
         (KeyAction::Processes, "b"),
         (KeyAction::Inbox, "a"),
@@ -761,7 +766,8 @@ mod tests {
             binds.leader_action(key(KeyCode::Char('W'), KeyModifiers::NONE)),
             Some(KeyAction::NewWorktree)
         );
-        // `Space g` opens the git window; `Space e` binds nothing.
+        // `Space g` opens the git window, `Space e` the content search and
+        // `Space s` the stats sidebar.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('g'), KeyModifiers::NONE)),
             Some(KeyAction::GitChanges)
@@ -771,8 +777,14 @@ mod tests {
             Some(KeyAction::Sessions)
         );
         assert_eq!(
+            binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
+            Some(KeyAction::Grep),
+            "content search moved to `leader e`"
+        );
+        assert_eq!(
             binds.leader_action(key(KeyCode::Char('s'), KeyModifiers::NONE)),
-            Some(KeyAction::Grep)
+            Some(KeyAction::Stats),
+            "`leader s` opens the stats sidebar"
         );
         // Subagents has no leader binding; use /subagents instead.
         assert_eq!(
@@ -790,10 +802,6 @@ mod tests {
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('h'), KeyModifiers::NONE)),
             Some(KeyAction::Timeline)
-        );
-        assert_eq!(
-            binds.leader_action(key(KeyCode::Char('e'), KeyModifiers::NONE)),
-            None
         );
         // The git picker has no chord of its own: `/git` opens it, and
         // `Space g` belongs to the git window.

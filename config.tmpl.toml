@@ -523,7 +523,9 @@ voice = "leader m"
 # One press starts dictation, the next stops it, the same gesture as `/voice`.
 voice_toggle = "Ctrl-m"
 files = "leader f"
-grep = "leader s"
+# `leader e` searches file contents; `leader s` toggles the `/stats` sidebar.
+grep = "leader e"
+stats = "leader s"
 # The worktree/branch picker has no default chord: `/git` opens it. Binding
 # `git` to a leader chord takes that key from whatever else uses it (the git
 # window below defaults to `leader g`).

@@ -2270,6 +2270,8 @@ impl App {
             KeyAction::Palette => self.run_action("commands", tx),
             KeyAction::Files => self.run_action("fzf", tx),
             KeyAction::Grep => self.run_action("grep", tx),
+            // `Space s` opens the same sidebar `/stats` toggles.
+            KeyAction::Stats => self.toggle_stats(tx),
             KeyAction::Models => self.run_action("model", tx),
             KeyAction::Git => self.run_action("git", tx),
             KeyAction::Processes => self.run_action("processes", tx),

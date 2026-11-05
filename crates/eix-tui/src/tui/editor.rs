@@ -2478,7 +2478,8 @@ pub(super) fn leader_action(ch: char) -> Option<&'static str> {
     Some(match ch {
         'o' => "sessions",
         'f' => "fzf",
-        's' => "grep",
+        'e' => "grep",
+        's' => "stats",
         'g' => "git_changes",
         'h' => "timeline",
         'c' => "colorscheme",
@@ -3143,11 +3144,11 @@ mod tests {
     }
 
     #[test]
-    fn leader_s_opens_grep_picker() {
+    fn leader_e_opens_grep_picker() {
         let mut editor = editor_with("");
         let _ = key(&mut editor, KeyCode::Char(' '));
         assert_eq!(
-            key(&mut editor, KeyCode::Char('s')),
+            key(&mut editor, KeyCode::Char('e')),
             Outcome::Action("grep")
         );
     }

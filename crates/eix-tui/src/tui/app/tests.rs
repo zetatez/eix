@@ -7543,14 +7543,27 @@ fn transcript_pane_requires_leader_for_pane_actions_except_q() {
     assert_eq!(app.input.mode(), Mode::Insert);
     app.focus = Focus::Transcript;
 
-    // leader+s opens the content picker instead of switching sessions.
+    // leader+e opens the content picker instead of switching sessions.
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::NONE), &tx);
     assert!(matches!(
         app.picker.as_ref().map(|picker| picker.kind),
         Some(PickerKind::Grep)
     ));
     app.picker = None;
+
+    // leader+s opens the stats sidebar instead, without taking the keyboard.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+    assert!(
+        app.stats_sidebar_open(),
+        "leader s opens the stats sidebar: {}",
+        app.status
+    );
+    assert!(
+        matches!(app.focus, Focus::Transcript),
+        "the sidebar is passive"
+    );
 
     // The leader retains the action.
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
