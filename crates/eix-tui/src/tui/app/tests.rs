@@ -1921,6 +1921,103 @@ fn turn_completed(
 }
 
 #[test]
+fn the_status_bar_traces_the_running_turn_and_its_tokens() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "meter", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+
+    // 200 tokens (a warm-up step), then 1000 (a tool-heavy step).
+    for (seq, prompt, completion) in [(2, 150, 50), (3, 700, 300)] {
+        app.views[0].events.push(SessionEvent::new(
+            "s1",
+            seq,
+            EventKind::UserMessage,
+            serde_json::json!({ "text": "" }),
+        ));
+        app.views[0].events.push(SessionEvent::new(
+            "s1",
+            seq + 1,
+            EventKind::AssistantMessage,
+            serde_json::json!({
+                "text": "",
+                "model": "test",
+                "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+            }),
+        ));
+    }
+    app.tick(&tx);
+    let meter = app.status_meter.as_ref().expect("usage produces a meter");
+    assert_eq!(meter.tokens, 1_000, "only the trailing turn is counted");
+    assert!(
+        meter
+            .spark
+            .chars()
+            .all(|c| ('\u{2801}'..='\u{28ff}').contains(&c)),
+        "the trace is braille: {:?}",
+        meter.spark
+    );
+
+    let drawn = render_text(&mut app, 100, 20);
+    let bar = status_bar_row(&drawn);
+    assert!(bar.contains("1.0k tok"), "{bar}");
+}
+
+#[test]
+fn the_status_bar_reports_what_the_last_turn_cost() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "cost", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+    app.views[0].events.push(SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({ "text": "hi" }),
+    ));
+    app.views[0].events.push(SessionEvent::new(
+        "s1",
+        2,
+        EventKind::AssistantMessage,
+        serde_json::json!({
+            "text": "hello",
+            "model": "test",
+            "usage": {"prompt_tokens": 600, "completion_tokens": 400},
+        }),
+    ));
+    app.notification(
+        eix_core::Notification::new(
+            "turn.completed",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "turn-s1",
+                "cancelled": false,
+                "error": null,
+                "cost": 0.0125,
+            }),
+        ),
+        &tx,
+    );
+
+    let drawn = render_text(&mut app, 100, 20);
+    let bar = status_bar_row(&drawn);
+    assert!(bar.contains("1.0k tok"), "{bar}");
+    assert!(bar.contains("$0.0125"), "{bar}");
+
+    // A turn that reports no price leaves the last one visible rather than
+    // blanking the column and looking like a reset.
+    app.notification(turn_completed("s1", None, false), &tx);
+    let bar = status_bar_row(&render_text(&mut app, 100, 20)).to_string();
+    assert!(bar.contains("$0.0125"), "{bar}");
+}
+
+#[test]
 fn a_finished_background_turn_marks_its_session_unread() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = app_with_panes(&["a", "b"]);

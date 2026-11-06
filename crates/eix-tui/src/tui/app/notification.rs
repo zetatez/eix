@@ -852,6 +852,12 @@ impl App {
             }
             "turn.completed" => {
                 if let Ok(done) = serde_json::from_value::<TurnCompleted>(notification.params) {
+                    // Keep the price of the turn beside its token trace in the
+                    // status bar; a cancelled or failed turn reports none, and
+                    // the old figure then stands for the last turn that ran.
+                    if let Some(cost) = done.cost {
+                        self.turn_costs.insert(done.session_id.clone(), cost);
+                    }
                     // A blocking approval belongs to the finished turn; a staged
                     // patch survives until the user decides.
                     if self

@@ -2472,6 +2472,14 @@ pub struct App {
     models: Vec<ModelInfo>,
     /// Latest `mcp.list` rows, used by the MCP picker's Space toggle.
     mcp_servers: Vec<eix_core::McpServerInfo>,
+    /// Status-bar usage meter for the focused pane.
+    status_meter: Option<insights::Meter>,
+    /// `(session id, events_rev)` the meter was built from. Reading the
+    /// transcript costs a walk plus a JSON parse per step, so it only runs when
+    /// the focused pane actually changed.
+    status_meter_key: Option<(String, u64)>,
+    /// Cost the daemon reported for each session's last finished turn.
+    turn_costs: HashMap<String, f64>,
     sessions: Vec<Session>,
     selected: usize,
     /// Open panes in a stable order. Focus moves to the previous/next pane or

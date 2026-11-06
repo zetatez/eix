@@ -5,6 +5,10 @@ use super::*;
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
+        // The status-bar meter is a projection of the transcript, so it is
+        // refreshed here rather than on a timer: a frame that redraws after new
+        // usage lands cannot show the previous step's totals.
+        self.sync_status_meter();
         if area.height < 4 || area.width < 20 {
             let notice = Paragraph::new("terminal too small for eix")
                 .alignment(Alignment::Center)
