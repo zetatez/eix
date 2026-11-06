@@ -142,6 +142,14 @@ and it needs no subprocess. `[keys]` rebinds global, normal, and leader bindings
 overlays is fixed). A binding may list several comma-separated keys, and a leader chord is written
 as `new_session = "leader n"`.
 
+`/editor` opens a picker for the prompt key map, with `plain` for people who do not want Vim modes:
+every printable key types, arrows/Home/End move the caret, and Backspace/Delete/Ctrl-W/Ctrl-U/
+Ctrl-K edit like a shell prompt. Esc leaves the prompt instead of switching modes, Enter sends and
+Shift/Alt-Enter adds a line, and the status badge shows `T` (typing) rather than a mode letter.
+`vim` restores the modal editor. The picker preselects the flavour in use, and
+`/editor vim` / `/editor plain` set it directly; either way the choice is remembered in
+`prefs.json` across restarts.
+
 A pasted screenshot is attached to the next prompt instead of its path being typed. The strip under
 the draft names the attachment and previews it on terminals with a graphics protocol. Press
 `Backspace` with the cursor at the start of the draft to drop the image the strip shows, or use

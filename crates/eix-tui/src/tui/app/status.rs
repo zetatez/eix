@@ -365,8 +365,12 @@ impl App {
             Mode::Normal
         };
         let cmdline = self.cmdline.is_some();
+        // Plain editing has no modes, so an "I" badge would claim a state the
+        // user cannot leave; show the typing state instead.
         let mode_label = if cmdline {
             "C"
+        } else if active && self.input.is_plain() {
+            "T"
         } else {
             input_mode.short_label()
         };

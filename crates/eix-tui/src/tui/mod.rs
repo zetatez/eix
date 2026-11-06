@@ -116,6 +116,9 @@ pub async fn run(
         loaded.git_changes.percent,
     );
     app.set_git_changes_enabled(saved_prefs.git_changes);
+    // A user who picked plain editing keeps it across restarts, and the prompt
+    // starts in that key map before the first frame is drawn.
+    app.set_plain_editor(saved_prefs.plain_editor());
     app.set_layout_order(&loaded.layout.enabled);
     let cli_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
@@ -304,6 +307,11 @@ pub async fn run(
         &prefs::Prefs {
             theme: Some(app.theme_pref()),
             git_changes: app.git_changes_pref(),
+            editor: Some(if app.plain_editor_pref() {
+                prefs::EDITOR_PLAIN.to_string()
+            } else {
+                prefs::EDITOR_VIM.to_string()
+            }),
         },
     );
 

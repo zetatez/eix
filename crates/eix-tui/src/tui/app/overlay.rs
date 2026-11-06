@@ -955,6 +955,14 @@ impl App {
                     }
                 }
             }
+            PickerKind::Editor => {
+                if let Some(value) = value {
+                    self.picker = None;
+                    if let Some(flavour) = crate::tui::prefs::parse_editor(&value) {
+                        self.set_editor_flavour(flavour);
+                    }
+                }
+            }
             PickerKind::Agents => {
                 if let Some(value) = value {
                     self.picker = None;
@@ -1263,6 +1271,22 @@ impl App {
                 .position(|item| item.value == current.as_str())
                 .unwrap_or(0);
             self.status = format!("ask: {}", current.as_str());
+        } else if kind == PickerKind::Editor {
+            let current = self.input.is_plain();
+            picker.set_items(editor_picker_items(current));
+            picker.selected = picker
+                .items
+                .iter()
+                .position(|item| {
+                    item.value
+                        == if current {
+                            crate::tui::prefs::EDITOR_PLAIN
+                        } else {
+                            crate::tui::prefs::EDITOR_VIM
+                        }
+                })
+                .unwrap_or(0);
+            self.status = format!("editor: {}", if current { "plain" } else { "vim" });
         } else if kind == PickerKind::Timeline {
             let Some(view) = self.focused_view() else {
                 self.status = "attach a session first".into();

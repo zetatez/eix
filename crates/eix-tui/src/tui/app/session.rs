@@ -72,6 +72,35 @@ impl App {
         self.status = format!("jumped to e{seq}");
     }
 
+    /// `/editor` switches the prompt between the Vim modal editor and plain
+    /// editing. The choice is remembered in `prefs.json`, so a user who does not
+    /// want modes never has to revisit it.
+    pub(super) fn command_editor(&mut self, args: &str, tx: &UnboundedSender<Command>) {
+        let args = args.trim();
+        if args.is_empty() {
+            self.open_picker(PickerKind::Editor, tx);
+            return;
+        }
+        let Some(flavour) = crate::tui::prefs::parse_editor(args) else {
+            self.error = Some(format!("usage: /editor [vim|plain] (got {args:?})"));
+            return;
+        };
+        self.set_editor_flavour(flavour);
+    }
+
+    /// Apply an editor flavour chosen from `/editor`, the picker, or a direct
+    /// command. The prompt keeps its draft and cursor across the switch.
+    pub(super) fn set_editor_flavour(&mut self, flavour: &'static str) {
+        let plain = flavour == crate::tui::prefs::EDITOR_PLAIN;
+        self.input.set_plain(plain);
+        self.focus = Focus::Input;
+        self.status = if plain {
+            "editor: plain — Enter sends, Shift/Alt-Enter adds a line".into()
+        } else {
+            "editor: vim — Esc leaves insert mode".into()
+        };
+    }
+
     /// Advance the focused session through
     /// `Chat → Plan → Build → Auto → Full`. `delta` is +1 for Tab and -1 for
     /// Shift-Tab, so the reverse walk is

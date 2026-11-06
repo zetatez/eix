@@ -757,6 +757,10 @@ impl App {
                 }
                 true
             }
+            "editor" => {
+                self.command_editor(args, tx);
+                true
+            }
             "timeline" => {
                 self.open_picker(PickerKind::Timeline, tx);
                 true

@@ -398,6 +398,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
         ),
         builtin("colorscheme", "", "choose a colorscheme with live preview"),
         builtin(
+            "editor",
+            "[vim|plain]",
+            "switch the prompt editor: Vim modal, or plain with arrow keys and Ctrl chords",
+        ),
+        builtin(
             "perm",
             "[chat|plan|build|auto|full]",
             "choose the session permission mode in a search picker",
@@ -1523,6 +1528,8 @@ enum PickerKind {
     Interrupt,
     /// Choose how much the agent may stop and ask at all.
     Ask,
+    /// Choose the prompt key map: Vim modal or plain typing.
+    Editor,
     /// Browse the workspace diff, one row per changed file.
     Diff,
 }
@@ -1575,6 +1582,7 @@ impl PickerKind {
             | Self::Effort
             | Self::Interrupt
             | Self::Ask
+            | Self::Editor
             | Self::Diff => None,
         }
     }
@@ -1623,6 +1631,7 @@ impl PickerKind {
             Self::Effort => "effort — reasoning level",
             Self::Interrupt => "interrupt — when cards may pull you away",
             Self::Ask => "ask — when the agent may stop and ask",
+            Self::Editor => "editor — prompt key map",
             Self::Diff => "diff — changed files",
         }
     }
@@ -1662,6 +1671,7 @@ impl PickerKind {
             Self::Effort => "Enter apply · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Interrupt => "Enter apply · ↑/↓ select · Esc close",
             Self::Ask => "Enter apply · ↑/↓ select · Esc close",
+            Self::Editor => "Enter apply · ↑/↓ select · Esc close",
             Self::Diff => "type to search · Enter open · preview on the right · Esc close",
         }
     }
@@ -2902,6 +2912,42 @@ fn effort_picker_items() -> Vec<PickerItem> {
     .collect()
 }
 
+/// Rows for `/editor`. Plain editing is for people who do not want modes at
+/// all, so each preview states exactly which keys change.
+fn editor_picker_items(current: bool) -> Vec<PickerItem> {
+    [
+        (
+            crate::tui::prefs::EDITOR_VIM,
+            "Vim modal: Esc for normal mode, i to type",
+            "Motion and operators work on the draft: hjkl, gg/G, dw/dd, ciw, visual \
+             selection and `.` to repeat. A single Esc leaves insert mode and three \
+             Esc presses within the window abort the running turn.",
+        ),
+        (
+            crate::tui::prefs::EDITOR_PLAIN,
+            "Plain typing: arrows and Ctrl chords, no modes",
+            "Every printable key types, so d/w/x are just letters. Arrows, Home and \
+             End move the caret; Backspace, Delete, Ctrl-W, Ctrl-U and Ctrl-K edit like \
+             a shell prompt. Esc hands the keyboard back to the transcript on the first \
+             press, and Enter still sends.",
+        ),
+    ]
+    .into_iter()
+    .map(|(flavour, detail, preview)| {
+        let plain = flavour == crate::tui::prefs::EDITOR_PLAIN;
+        let label = if plain == current {
+            format!("{flavour}  (current)")
+        } else {
+            flavour.to_string()
+        };
+        PickerItem::new(flavour)
+            .with_label(label)
+            .with_detail(detail)
+            .with_preview(format!("{flavour}\n\n{preview}"))
+    })
+    .collect()
+}
+
 /// Rows for `/interrupt`. Each preview spells out what the choice does, since
 /// the status bar no longer carries a policy badge.
 fn interrupt_picker_items(current: InterruptPolicy) -> Vec<PickerItem> {
@@ -3367,7 +3413,7 @@ fn command_category(name: &str) -> CommandCategory {
         | "todos" | "voice" => CommandCategory::Tools,
         "code-review" | "security-review" | "simplify" | "verify" => CommandCategory::Review,
         "effort" | "colorscheme" | "config" | "doctor" | "math" | "model" | "model-plan"
-        | "reload" | "share" | "interrupt" => CommandCategory::Settings,
+        | "reload" | "share" | "interrupt" | "editor" => CommandCategory::Settings,
         _ => CommandCategory::Custom,
     }
 }
@@ -4001,6 +4047,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "browse colorschemes with live preview; Enter applies, Esc restores",
             },
             HelpEntry {
+                key: "/editor [vim|plain]",
+                description: "prompt key map: Vim modal, or plain typing with arrows and Ctrl chords",
+            },
+            HelpEntry {
                 key: "/math",
                 description: "show or change display-math image rendering",
             },
@@ -4167,6 +4217,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "Ctrl-/",
                 description: "open the searchable model picker (Ctrl-_ / Ctrl-7 also work)",
+            },
+            HelpEntry {
+                key: "/editor plain",
+                description: "drop the modal key map: every key types, arrows and Ctrl chords edit, Esc leaves the prompt",
             },
         ],
     },

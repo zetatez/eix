@@ -213,6 +213,11 @@ pub struct Editor {
     row: usize,
     col: usize,
     mode: Mode,
+    /// Plain editing: no modal states. Every printable key types, arrows and
+    /// the usual Ctrl chords move or delete, and Esc belongs to the host
+    /// instead of switching modes. Stored on the editor so every host call site
+    /// that already asks `mode()` keeps working unchanged.
+    plain: bool,
     /// First visible rendered row. Kept across redraws so moving the cursor
     /// inside the viewport does not scroll the draft under it.
     scroll: Cell<usize>,
@@ -261,6 +266,7 @@ impl Editor {
             row: 0,
             col: 0,
             mode: Mode::Insert,
+            plain: false,
             scroll: Cell::new(0),
             preferred: None,
             count: None,
@@ -287,6 +293,20 @@ impl Editor {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Plain editing is always insert: there is no normal mode to return to.
+    pub fn is_plain(&self) -> bool {
+        self.plain
+    }
+
+    /// Switch between the Vim modal editor and plain editing. Plain mode leaves
+    /// the buffer and cursor where they are, so toggling never loses a draft.
+    pub fn set_plain(&mut self, plain: bool) {
+        self.plain = plain;
+        if plain {
+            self.mode = Mode::Insert;
+        }
     }
 
     /// True when the unnamed register holds text for `p`/`P`.
@@ -357,12 +377,17 @@ impl Editor {
     }
 
     pub fn clear(&mut self) {
+        let plain = self.plain;
         *self = Self::new();
+        self.plain = plain;
+        self.mode = Mode::Insert;
     }
 
     /// Replace the buffer (draft load, failed submit) and edit at the end.
     pub fn set_text(&mut self, text: &str) {
+        let plain = self.plain;
         *self = Self::new();
+        self.plain = plain;
         self.lines = text.split('\n').map(str::to_string).collect();
         if self.lines.is_empty() {
             self.lines.push(String::new());
@@ -381,6 +406,13 @@ impl Editor {
     /// Leave insert/visual mode without touching the text. Used after the host
     /// replaces the buffer (history recall) and wants to stay in normal mode.
     pub fn enter_normal(&mut self) {
+        if self.plain {
+            // Plain editing has no normal mode: keep typing available so a host
+            // call after history recall cannot strand the user in a mode whose
+            // keys are unbound.
+            self.mode = Mode::Insert;
+            return;
+        }
         self.mode = Mode::Normal;
         self.clamp_normal();
     }
@@ -455,6 +487,11 @@ impl Editor {
     }
 
     pub fn handle_key(&mut self, key: KeyEvent) -> Outcome {
+        if self.plain {
+            // No modes to record: `.` cannot replay across a plain edit and the
+            // per-key text snapshot would only cost allocations.
+            return self.handle_key_inner(key);
+        }
         if self.replaying {
             return self.handle_key_inner(key);
         }
@@ -534,6 +571,11 @@ impl Editor {
     fn handle_key_inner(&mut self, key: KeyEvent) -> Outcome {
         self.yanked = None;
         if key.code == KeyCode::Esc {
+            // Plain editing has no mode to leave, so Esc stays with the host:
+            // it steps out to the transcript or aborts a running turn there.
+            if self.plain {
+                return Outcome::Ignored;
+            }
             self.finish_block_insert();
             self.cancel();
             return Outcome::Ignored;
@@ -2273,6 +2315,10 @@ impl Editor {
         self.reset_pending();
         self.anchor = None;
         self.block_insert = None;
+        if self.plain {
+            self.mode = Mode::Insert;
+            return;
+        }
         if matches!(
             self.mode,
             Mode::Insert | Mode::Visual | Mode::VisualLine | Mode::VisualBlock
@@ -2541,6 +2587,96 @@ mod tests {
         assert_eq!(editor.text(), "hello");
         assert_eq!(editor.mode(), Mode::Insert);
         assert_eq!(key(&mut editor, KeyCode::Enter), Outcome::Submit);
+    }
+
+    #[test]
+    fn plain_mode_types_any_letter_without_a_mode_switch() {
+        let mut editor = Editor::new();
+        editor.set_plain(true);
+        // Letters that are Vim commands in normal mode must be typed verbatim.
+        for ch in "dw gx0i".chars() {
+            key(&mut editor, KeyCode::Char(ch));
+        }
+        assert_eq!(editor.text(), "dw gx0i");
+        assert_eq!(editor.mode(), Mode::Insert);
+        assert_eq!(key(&mut editor, KeyCode::Enter), Outcome::Submit);
+    }
+
+    #[test]
+    fn plain_mode_keeps_esc_for_the_host() {
+        let mut editor = Editor::new();
+        editor.set_plain(true);
+        press(&mut editor, "hi");
+        // No normal mode to fall into: the host uses Esc to leave the prompt.
+        assert_eq!(key(&mut editor, KeyCode::Esc), Outcome::Ignored);
+        assert_eq!(editor.mode(), Mode::Insert);
+        assert_eq!(editor.text(), "hi");
+        // Typing continues immediately afterwards.
+        press(&mut editor, "!");
+        assert_eq!(editor.text(), "hi!");
+    }
+
+    #[test]
+    fn plain_mode_keeps_arrow_keys_and_ctrl_chords() {
+        let mut editor = Editor::new();
+        editor.set_plain(true);
+        press(&mut editor, "alpha beta");
+        // Ctrl-W drops the word before the cursor, like a shell prompt, and
+        // leaves the separating space behind.
+        ctrl(&mut editor, 'w');
+        assert_eq!(editor.text(), "alpha ");
+        // Arrows move the caret and Backspace deletes behind it: one step left
+        // puts the caret after `a`, so Backspace removes that `a`.
+        key(&mut editor, KeyCode::Left);
+        key(&mut editor, KeyCode::Backspace);
+        assert_eq!(editor.text(), "alph ");
+        // Home and End are ordinary motions in plain mode too.
+        key(&mut editor, KeyCode::Home);
+        press(&mut editor, ">");
+        assert_eq!(editor.text(), ">alph ");
+        key(&mut editor, KeyCode::End);
+        press(&mut editor, "!");
+        assert_eq!(editor.text(), ">alph !");
+    }
+
+    #[test]
+    fn switching_to_plain_and_back_keeps_the_draft_and_cursor() {
+        let mut editor = Editor::new();
+        editor.set_text("draft §text");
+        editor.set_plain(true);
+        assert!(editor.is_plain());
+        assert_eq!(editor.text(), "draft §text");
+
+        editor.set_plain(false);
+        assert!(!editor.is_plain());
+        assert_eq!(
+            editor.text(),
+            "draft §text",
+            "the draft survives the switch"
+        );
+    }
+
+    #[test]
+    fn host_calls_cannot_strand_plain_mode_in_normal() {
+        let mut editor = Editor::new();
+        editor.set_plain(true);
+        // History recall and focus both call `enter_normal`; plain editing must
+        // stay typable after it instead of leaving a mode whose keys are Vim.
+        editor.enter_normal();
+        assert_eq!(editor.mode(), Mode::Insert);
+        press(&mut editor, "x");
+        assert_eq!(editor.text(), "x");
+    }
+
+    #[test]
+    fn plain_mode_survives_buffer_reset() {
+        let mut editor = Editor::new();
+        editor.set_plain(true);
+        editor.clear();
+        assert!(editor.is_plain(), "clear keeps the chosen editor");
+        editor.set_text("again");
+        assert!(editor.is_plain(), "set_text keeps the chosen editor");
+        assert_eq!(editor.mode(), Mode::Insert);
     }
 
     #[test]

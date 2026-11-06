@@ -12977,6 +12977,111 @@ fn effort_sets_the_model_variant() {
 }
 
 #[test]
+fn editor_switches_between_vim_and_plain_editing() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(!app.input.is_plain(), "the Vim editor is the default");
+
+    // Plain editing: a letter that is a Vim command types verbatim, and Esc no
+    // longer switches modes.
+    assert!(app.handle_command_text("/editor plain", &tx, true));
+    assert!(app.error.is_none(), "{:?}", app.error);
+    assert!(app.input.is_plain());
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE));
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Char('w'), KeyModifiers::NONE));
+    assert_eq!(app.input.text(), "dw");
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(app.input.mode(), Mode::Insert, "plain mode keeps typing");
+
+    // The badge says `T` (typing) instead of a Vim mode letter.
+    let line = line_text(&app.status_bar_left());
+    assert!(line.starts_with(" T "), "plain badge: {line:?}");
+
+    // Switching back restores the modal editor. A slash command clears the
+    // prompt before it dispatches, so what matters here is that the prompt is
+    // immediately usable again; the draft itself is preserved by
+    // `Editor::set_plain`, which the editor tests cover directly.
+    assert!(app.handle_command_text("/editor vim", &tx, true));
+    assert!(!app.input.is_plain());
+    // Vim editing is back: Esc leaves insert mode again.
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+    assert_eq!(
+        app.input.mode(),
+        Mode::Normal,
+        "vim modal editing is restored"
+    );
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
+    app.input
+        .handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    assert_eq!(app.input.text(), "x", "i returns to insert mode and types");
+
+    // A typo is a usage error, not a silent fallback.
+    assert!(app.handle_command_text("/editor emacs-ultra", &tx, true));
+    assert!(app.error.is_some());
+    assert!(!app.input.is_plain(), "unchanged after a rejected name");
+}
+
+#[test]
+fn plain_editing_leaves_the_prompt_on_a_single_esc() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/editor plain", &tx, true));
+    app.focus_input();
+    assert_eq!(app.focus, Focus::Input);
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    // No mode to leave and no triple-tap to learn: one Esc hands the keyboard
+    // back to the transcript, and the draft stays intact.
+    assert_eq!(
+        app.focus,
+        Focus::Transcript,
+        "a single Esc leaves the prompt"
+    );
+    assert!(app.input.is_plain(), "the editor choice is untouched");
+    assert!(!app.should_quit);
+}
+
+#[test]
+fn editor_opens_a_picker_with_the_current_flavour_selected() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+
+    // No argument opens the picker instead of printing a status line.
+    assert!(app.handle_command_text("/editor", &tx, true));
+    let picker = app.picker.as_ref().expect("editor picker");
+    assert_eq!(picker.kind, PickerKind::Editor);
+    assert_eq!(
+        picker
+            .items
+            .iter()
+            .map(|item| item.value.as_str())
+            .collect::<Vec<_>>(),
+        vec!["vim", "plain"]
+    );
+    assert_eq!(picker.selected, 0, "vim is the default");
+    assert!(app.input.is_plain() == false, "opening changes nothing");
+
+    // Enter on the plain row switches the prompt and closes the overlay.
+    app.picker.as_mut().unwrap().selected = 1;
+    app.picker_enter(PickerKind::Editor, &tx);
+    assert!(app.picker.is_none());
+    assert!(app.input.is_plain(), "the picker applied the choice");
+
+    // Reopening preselects the flavour now in use.
+    assert!(app.handle_command_text("/editor", &tx, true));
+    let picker = app.picker.as_ref().expect("editor picker");
+    assert_eq!(picker.selected, 1, "plain is current");
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.picker.is_none(), "Esc closes the picker");
+    assert!(app.input.is_plain(), "closing keeps the applied flavour");
+}
+
+#[test]
 fn effort_opens_a_picker_with_the_current_level_selected() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();

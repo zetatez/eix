@@ -2127,6 +2127,16 @@ impl App {
                 self.status = "search cleared".into();
                 return;
             }
+            // Plain editing has no mode to leave, so a single Esc does what a
+            // non-modal user expects: it hands the keyboard back to the
+            // transcript. The turn keeps running; aborting stays the triple-Esc
+            // gesture, which the transcript handler still offers.
+            if self.input.is_plain() && self.focus == Focus::Input {
+                self.reset_esc();
+                self.command_dismissed = true;
+                self.focus = Focus::Transcript;
+                return;
+            }
             let editing = self.input.mode() != Mode::Normal;
             let _ = self.input.handle_key(key);
             if editing {

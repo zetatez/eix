@@ -21,6 +21,22 @@ pub const INHERIT_THEME: &str = eix_core::THEME_INHERIT;
 /// it, and the stored choice must keep meaning "inherit".
 const LEGACY_DEFAULT_THEME: &str = "@default";
 
+/// Prompt editor flavours. `vim` is the modal editor; `plain` types directly
+/// with the arrow keys and the usual Ctrl chords, for people who do not want
+/// modes at all.
+pub const EDITOR_VIM: &str = "vim";
+pub const EDITOR_PLAIN: &str = "plain";
+
+/// Parse a stored or typed editor flavour. `None` is an unknown name, so a typo
+/// cannot silently switch the prompt to a different editor.
+pub fn parse_editor(value: &str) -> Option<&'static str> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "vim" | "modal" => Some(EDITOR_VIM),
+        "plain" | "normal" | "standard" | "emacs" => Some(EDITOR_PLAIN),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Prefs {
     /// Colorscheme preset picked in the TUI. `None` means the user never
@@ -30,6 +46,9 @@ pub struct Prefs {
     /// The git changes window stays how the user last left it.
     #[serde(default, alias = "sidebar")]
     pub git_changes: bool,
+    /// Prompt editor picked with `/editor`. `None` keeps the Vim default.
+    #[serde(default)]
+    pub editor: Option<String>,
 }
 
 impl Prefs {
@@ -40,6 +59,16 @@ impl Prefs {
             let inherited = theme == INHERIT_THEME || theme == LEGACY_DEFAULT_THEME;
             (!inherited).then(|| theme.to_string())
         })
+    }
+
+    /// Whether the prompt should use plain editing. Anything unset or unknown
+    /// keeps the modal editor, so an old or corrupt value cannot change the
+    /// prompt's key map behind the user's back.
+    pub fn plain_editor(&self) -> bool {
+        self.editor
+            .as_deref()
+            .and_then(parse_editor)
+            .is_some_and(|flavour| flavour == EDITOR_PLAIN)
     }
 }
 
@@ -96,6 +125,7 @@ mod tests {
             &Prefs {
                 theme: Some("dark-github".into()),
                 git_changes: true,
+                editor: None,
             },
         )
         .unwrap();
@@ -111,6 +141,7 @@ mod tests {
             &Prefs {
                 theme: Some(INHERIT_THEME.into()),
                 git_changes: false,
+                editor: None,
             },
         )
         .unwrap();
@@ -128,6 +159,7 @@ mod tests {
             &Prefs {
                 theme: Some(LEGACY_DEFAULT_THEME.into()),
                 git_changes: false,
+                editor: None,
             },
         )
         .unwrap();
@@ -148,6 +180,44 @@ mod tests {
         let data = temp_dir();
         std::fs::write(state_path(&data), br#"{"theme":"inherit","sidebar":true}"#).unwrap();
         assert!(load(&data).git_changes, "old prefs keep the window open");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn remembers_the_plain_editor_and_ignores_unknown_flavours() {
+        let data = temp_dir();
+        assert!(!load(&data).plain_editor(), "the Vim editor is the default");
+
+        save(
+            &data,
+            &Prefs {
+                editor: Some(EDITOR_PLAIN.into()),
+                ..Prefs::default()
+            },
+        )
+        .unwrap();
+        assert!(load(&data).plain_editor(), "plain survives a restart");
+
+        save(
+            &data,
+            &Prefs {
+                editor: Some("emacs".into()),
+                ..Prefs::default()
+            },
+        )
+        .unwrap();
+        assert!(load(&data).plain_editor(), "aliases resolve to plain");
+
+        // A hand-edited or corrupt value must not change the key map.
+        save(
+            &data,
+            &Prefs {
+                editor: Some("vi-ultra".into()),
+                ..Prefs::default()
+            },
+        )
+        .unwrap();
+        assert!(!load(&data).plain_editor(), "unknown flavours fall back");
         std::fs::remove_dir_all(&data).ok();
     }
 }

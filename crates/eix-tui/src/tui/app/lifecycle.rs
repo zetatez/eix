@@ -9,6 +9,17 @@ impl App {
         self.pasted_dir = data_dir.join("spill").join("pasted");
     }
 
+    /// Whether the prompt uses plain editing instead of the Vim modal editor.
+    pub(crate) fn plain_editor_pref(&self) -> bool {
+        self.input.is_plain()
+    }
+
+    /// Apply the saved `/editor` choice. Called once at startup, before the
+    /// first frame, so the prompt never flashes the wrong key map.
+    pub(crate) fn set_plain_editor(&mut self, plain: bool) {
+        self.input.set_plain(plain);
+    }
+
     pub fn new(initial_session: Option<String>) -> Self {
         let compat = eix_core::CompatConfig::default();
         // Opening the prompt is not an edit: start in normal mode and let the
