@@ -1045,6 +1045,8 @@ pub(super) struct GitChanges {
     reword_target: Option<String>,
     /// Ref the next typed name acts on: the branch for `u`, the tag for `P`.
     pending_target: Option<String>,
+    /// Which stashing form the open dialog will run, set by `S`.
+    stash_kind: Option<StashKind>,
     /// lazygit's tree/flat toggle: flat lists the files with no directories.
     flat_list: bool,
     /// Half-screen mode: the window owns the top half of the body and the
@@ -1168,6 +1170,7 @@ impl Default for GitChanges {
             menu: None,
             reword_target: None,
             pending_target: None,
+            stash_kind: None,
             flat_list: false,
             half: false,
             hscroll: 0,
@@ -1420,6 +1423,60 @@ enum GitChangesMenuAction {
     FixupMessage { keep: bool },
     /// Collect a name in the dialog before acting.
     Input(GitChangesInputKind),
+    /// Ask for a stash message, then run the stashing form this picks.
+    Stash(StashKind),
+}
+
+/// The stashing forms lazygit's `S` menu offers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StashKind {
+    /// Everything, worktree and index alike.
+    All,
+    /// Everything, but leave the index staged.
+    KeepIndex,
+    /// Everything including untracked files.
+    IncludeUntracked,
+    /// Only what is staged.
+    Staged,
+    /// Only what is not staged, keeping the index as it is.
+    Unstaged,
+}
+
+impl StashKind {
+    /// What the dialog's title line says it will do.
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "stash all changes",
+            Self::KeepIndex => "stash all changes, keep the index staged",
+            Self::IncludeUntracked => "stash all changes, untracked files included",
+            Self::Staged => "stash the staged changes",
+            Self::Unstaged => "stash the unstaged changes",
+        }
+    }
+
+    /// The `git stash push` form this stands for. `--keep-index` stashes
+    /// everything and then restores the index into the worktree, which is what
+    /// "unstaged only" means to git; with nothing staged there is nothing to
+    /// keep, so it falls back to the plain form the way lazygit does.
+    fn args(self, message: &str, anything_staged: bool) -> Vec<String> {
+        let mut args = vec!["stash".to_string(), "push".to_string()];
+        match self {
+            Self::All => {}
+            Self::KeepIndex => args.push("--keep-index".into()),
+            Self::IncludeUntracked => args.push("--include-untracked".into()),
+            Self::Staged => args.push("--staged".into()),
+            Self::Unstaged => {
+                if anything_staged {
+                    args.push("--keep-index".into());
+                }
+            }
+        }
+        if !message.is_empty() {
+            args.push("-m".into());
+            args.push(message.to_string());
+        }
+        args
+    }
 }
 
 struct GitChangesOp {
@@ -3251,7 +3308,8 @@ impl App {
         text.push_str("  -          back to the previous branch (branches)\n");
         text.push_str("  y          copy the path (files)\n");
         text.push_str("  e          open the file in $EDITOR (files)\n");
-        text.push_str("  S          stash with a message (files)\n");
+        text.push_str("  S          stash options (files): all / keep index / untracked /\n");
+        text.push_str("             staged / unstaged · s above is plain stash-all\n");
         text.push_str("  p          pull --ff-only (outside the commit list)\n");
         text.push_str("  g          pop a stash (stash panel)\n");
         text.push_str("  P          push, after confirming · a rejected push offers\n");
@@ -3683,18 +3741,54 @@ impl App {
         self.status = format!("rename {} · Enter renames it · Esc cancels", row.name);
     }
 
-    fn start_stash_input(&mut self) {
+    /// Ask for the stash message, remembering which form `S` picked.
+    fn start_stash_input(&mut self, kind: StashKind) {
         if self.git_changes.op.is_some() {
             self.status = "git is still running".into();
             return;
         }
+        self.git_changes.stash_kind = Some(kind);
         self.git_changes.input = Some(GitChangesInput {
             body: None,
             focus: InputFocus::Summary,
             kind: GitChangesInputKind::Stash,
             input: CmdLine::new('>'),
         });
-        self.status = "stash message (optional) · Enter stashes · Esc cancels".into();
+        self.status = format!("{} · message optional · Enter stashes", kind.label());
+    }
+
+    /// `S`: lazygit's stash menu. `s` is the plain "stash everything" shortcut,
+    /// so `S` is where the four other forms live.
+    fn stash_menu(&mut self) {
+        let staged = self
+            .git_changes
+            .changes
+            .iter()
+            .any(|change| change.stage == Stage::Staged);
+        let any = !self.git_changes.changes.is_empty();
+        if !any {
+            self.status = "nothing to stash".into();
+            return;
+        }
+        let item = |key: char, kind: StashKind| {
+            (
+                key,
+                kind.label().to_string(),
+                GitChangesMenuAction::Stash(kind),
+            )
+        };
+        let mut items = vec![
+            item('a', StashKind::All),
+            item('i', StashKind::KeepIndex),
+            item('U', StashKind::IncludeUntracked),
+        ];
+        // lazygit greys these two out instead of hiding them; a status line is
+        // the closest this menu has to a disabled entry.
+        if staged {
+            items.push(item('s', StashKind::Staged));
+        }
+        items.push(item('u', StashKind::Unstaged));
+        self.open_git_changes_menu("stash options".into(), items);
     }
 
     /// `T`: tag the branch or commit under the cursor. The target is resolved
@@ -4070,12 +4164,13 @@ impl App {
                 vec!["worktree".into(), "add".into(), message]
             }
             GitChangesInputKind::Stash => {
-                let mut args = vec!["stash".into(), "push".into(), "-u".into()];
-                if !message.is_empty() {
-                    args.push("-m".into());
-                    args.push(message);
-                }
-                args
+                let kind = self.git_changes.stash_kind.take().unwrap_or(StashKind::All);
+                let anything_staged = self
+                    .git_changes
+                    .changes
+                    .iter()
+                    .any(|change| change.stage == Stage::Staged);
+                kind.args(&message, anything_staged)
             }
             GitChangesInputKind::NewTag => {
                 let target = self.git_changes.tag_target.take().unwrap_or_default();
@@ -4833,6 +4928,7 @@ impl App {
             }
             GitChangesMenuAction::FixupMessage { keep } => self.set_fixup_message(keep),
             GitChangesMenuAction::Input(kind) => self.start_dialog(kind),
+            GitChangesMenuAction::Stash(kind) => self.start_stash_input(kind),
         }
     }
 
@@ -5603,7 +5699,7 @@ impl App {
             // every change into the index, `A` amends the last commit and `C`
             // opens the commit editor. Staging is `Space`, as in lazygit.
             KeyCode::Char('s') if !ctrl && self.git_changes.panel == Panel::Files => {
-                self.start_stash_input()
+                self.start_stash_input(StashKind::All)
             }
             KeyCode::Char('a') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.toggle_stage_all()
@@ -5789,7 +5885,7 @@ impl App {
             }
             // lazygit's stash options sit on `S` in the working tree.
             KeyCode::Char('S') if !ctrl && self.git_changes.panel == Panel::Files => {
-                self.start_stash_input()
+                self.stash_menu()
             }
             // `p` pulls outside the commit list; there it picks a commit.
             KeyCode::Char('p') if !ctrl && self.git_changes.panel != Panel::Commits => {
@@ -8802,6 +8898,45 @@ mod tests {
         assert_eq!(confirm.args, vec!["checkout", "--", "a.txt"]);
     }
 
+    /// `S` is lazygit's stash menu: five forms, and `s` stays the plain
+    /// stash-all shortcut. The staged form only appears when something is
+    /// staged, since git refuses to stash an empty index.
+    #[test]
+    fn s_opens_the_stash_menu_and_each_entry_asks_for_a_message() {
+        let mut app = app_with(vec![
+            change("a.txt", Stage::Unstaged, 'M'),
+            change("b.txt", Stage::Staged, 'M'),
+        ]);
+        app.focus_git_changes();
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE), &tx);
+        let menu = app.git_changes.menu.as_ref().expect("S opens a menu");
+        assert_eq!(menu.title, "stash options");
+        let keys: Vec<char> = menu.items.iter().map(|item| item.key).collect();
+        assert_eq!(keys, vec!['a', 'i', 'U', 's', 'u'], "lazygit's five forms");
+
+        // Picking one opens the message dialog, remembering the form so the
+        // dialog's Enter runs that form and not a fixed one.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+        let input = app.git_changes.input.as_ref().expect("a message dialog");
+        assert_eq!(input.kind, GitChangesInputKind::Stash);
+        assert_eq!(app.git_changes.stash_kind, Some(StashKind::KeepIndex));
+        assert!(app.status.contains("keep the index"), "{}", app.status);
+    }
+
+    /// Without a staged change git would refuse the staged form, so the menu
+    /// leaves it out instead of offering an entry that always fails.
+    #[test]
+    fn the_stash_menu_hides_the_staged_form_when_nothing_is_staged() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.focus_git_changes();
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE), &tx);
+        let menu = app.git_changes.menu.as_ref().expect("S opens a menu");
+        let keys: Vec<char> = menu.items.iter().map(|item| item.key).collect();
+        assert_eq!(keys, vec!['a', 'i', 'U', 'u'], "no staged entry");
+    }
+
     /// The dialog says `Enter confirms`, so `Enter` has to start the write the
     /// same way `y` does. Asserting the op started proves the key reached the
     /// confirmation instead of being swallowed earlier in `handle_key`.
@@ -9865,7 +10000,7 @@ mod tests {
         app.git_changes.confirm = None;
         app.start_branch_input();
         assert!(app.git_changes.input.is_none(), "no dialog during a write");
-        app.start_stash_input();
+        app.start_stash_input(StashKind::All);
         assert!(app.git_changes.input.is_none());
     }
 
