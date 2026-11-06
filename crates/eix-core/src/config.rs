@@ -1025,7 +1025,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 29] = [
+pub const THEME_PRESETS: [ThemePreset; 31] = [
     ThemePreset {
         name: "light-ayu",
         description: "Ayu Light (readability adapted)",
@@ -1059,6 +1059,40 @@ pub const THEME_PRESETS: [ThemePreset; 29] = [
         stripe: None,
     },
     ThemePreset {
+        name: "light-beach",
+        description: "Beach (sunlit surf, wet sand)",
+        // An overexposed shoreline: foam white instead of paper, the sea in
+        // the ink, wet sand for literals and coral for errors. The stripe is
+        // the shallow water between the waves rather than ruled paper.
+        background: Some("#f2fafc"),
+        normal: Some("#35626f"),
+        comment: Some("#4b7683"),
+        string: Some("#8e5f2a"),
+        function: Some("#0f6b86"),
+        error: Some("#b04c3f"),
+        diff_add: Some("#1a7259"),
+        diff_delete: Some("#b04c3f"),
+        panel: Some("#ffffff"),
+        stripe: Some("#e2f1f7"),
+    },
+    ThemePreset {
+        name: "dark-beach",
+        description: "Beach (night sea, luminous foam)",
+        // The same shore after dark: a deep water page with foam-bright
+        // accents, kept just short of pure white so the surf glows without
+        // burning into the terminal.
+        background: Some("#04161c"),
+        normal: Some("#cde9ee"),
+        comment: Some("#8faeb7"),
+        string: Some("#e6c89b"),
+        function: Some("#74d8f2"),
+        error: Some("#ff9d8a"),
+        diff_add: Some("#8aeccb"),
+        diff_delete: Some("#ff9d8a"),
+        panel: Some("#0a2630"),
+        stripe: Some("#0a2029"),
+    },
+    ThemePreset {
         name: "light-catppuccin",
         description: "Catppuccin Latte",
         background: Some("#eff1f5"),
@@ -1077,9 +1111,11 @@ pub const THEME_PRESETS: [ThemePreset; 29] = [
         description: "Cornell Notes (cold white paper, soft ink)",
         // A cold white page with white cue panels, the way a Cornell sheet
         // reads under daylight: the two whites separate the columns without a
-        // hard border. Text is grey ink rather than black, so the page stays
-        // soft while every slot keeps at least 4.5:1 contrast.
-        background: Some("#f6f8fa"),
+        // hard border. The page and its rules are neutral rather than blue:
+        // a tinted page reads as a screen wash, not as paper. Text is grey ink
+        // rather than black, so the page stays soft while every slot keeps at
+        // least 4.5:1 contrast.
+        background: Some("#f8f8f8"),
         normal: Some("#4a545e"),
         comment: Some("#646f7a"),
         string: Some("#4f6b58"),
@@ -1089,7 +1125,7 @@ pub const THEME_PRESETS: [ThemePreset; 29] = [
         diff_delete: Some("#99504d"),
         panel: Some("#ffffff"),
         // One step below the page, the way a ruled page reads at arm's length.
-        stripe: Some("#e9eef3"),
+        stripe: Some("#ededed"),
     },
     ThemePreset {
         name: "dark-cornell",
@@ -5232,6 +5268,8 @@ persistent_mode = true
             "dark-zenwritten",
             "light-cornell",
             "dark-cornell",
+            "light-beach",
+            "dark-beach",
         ] {
             let preset = theme_preset(name).expect("new preset resolves");
             let mut config = Config::default();

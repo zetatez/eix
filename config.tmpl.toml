@@ -451,8 +451,9 @@ enabled = true
 # extensions = ["md"]
 
 # --- Theme ------------------------------------------------------------------
-# Presets: light-ayu, dark-ayu, light-catppuccin, light-cornell, dark-cornell,
-# light-delek, dark-desert, dark-dracula, light-eink, light-eix, dark-eix,
+# Presets: light-ayu, dark-ayu, light-beach, dark-beach, light-catppuccin,
+# light-cornell, dark-cornell, light-delek, dark-desert, dark-dracula,
+# light-eink, light-eix, dark-eix,
 # light-everforest, dark-everforest, light-github, dark-github, dark-gruvbox,
 # dark-kanagawa, light-modus, dark-modus, dark-monokai, light-one, dark-one,
 # light-papercolor, dark-ron, light-rose-pine, light-sixteen, dark-solarized,
