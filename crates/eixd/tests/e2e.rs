@@ -1396,19 +1396,24 @@ async fn daemon_reminds_a_model_that_keeps_rereading_the_same_file() -> anyhow::
     );
     let bodies = bodies.lock().await;
     assert_eq!(bodies.len(), ROUNDS + 1);
-    // The third read of the same file trips the guard, and the reminder stays
-    // in the next requests while the model keeps re-reading.
+    // Read-only pressure starts at `PRESSURE_CALLS_1` read-only calls, so the
+    // fourth read is still silent: inspection only becomes suspicious once the
+    // turn keeps reading without editing. "read-only calls over" is the wording
+    // of the notice itself; the base system prompt only ever says "read-only
+    // calls without an edit".
     assert!(
-        bodies[3].contains("Action check"),
-        "third read did not warn: {}",
-        bodies[3]
+        !bodies[3].contains("read-only calls over"),
+        "warned before the threshold: {}",
+        bodies[3],
     );
-    assert!(bodies[3].contains("notes.txt"), "{}", bodies[3]);
+    // The sixth read trips level 1, and the notice rides the request that
+    // follows it.
     assert!(
-        bodies[ROUNDS - 1].contains("Action check"),
-        "reminder did not persist: {}",
-        bodies[ROUNDS - 1]
+        bodies[ROUNDS].contains("read-only calls over"),
+        "sixth read did not warn: {}",
+        bodies[ROUNDS],
     );
+    assert!(bodies[ROUNDS].contains("notes.txt"), "{}", bodies[ROUNDS]);
 
     daemon.abort();
     mock.abort();
@@ -5859,7 +5864,9 @@ async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
             .result
             .expect("session list"),
     )?;
-    assert_eq!(sessions.sessions.len(), 1);
+    // Every rejected create left no session behind: `full` mode and an
+    // absolute cwd are both refused for a shared token.
+    assert!(sessions.sessions.is_empty());
 
     // An authenticated TCP client gets the same event broadcast as a local
     // Unix client.
@@ -5889,7 +5896,7 @@ async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn tcp_client_can_create_a_worktree_outside_the_load_cwd() -> anyhow::Result<()> {
+async fn remote_worktree_cannot_escape_the_workspace() -> anyhow::Result<()> {
     let root = temp_dir("remote-worktree");
     let repo = root.join("repo");
     let workspace = repo.join("workspace");
@@ -5914,26 +5921,25 @@ async fn tcp_client_can_create_a_worktree_outside_the_load_cwd() -> anyhow::Resu
     raw.send("auth", json!({"token": "worktree-secret"}))
         .await?
         .expect("response");
-    // The workspace is a subdirectory of the repository, so the worktree is
-    // created at the repository root, outside `load_cwd`. TCP has the same
-    // capabilities as the Unix socket, so this must succeed.
-    let created = raw
+    // The workspace is a subdirectory of the repository, so a worktree would
+    // be created outside the directory remote clients may use.
+    let denied = raw
         .send(
             "session.create",
             json!({"name": "escape", "cwd": workspace, "worktree": true}),
         )
         .await?
         .expect("response");
-    let session: eix_core::SessionResult = serde_json::from_value(
-        created
-            .error
-            .map_or_else(|| created.result.expect("session"), |err| panic!("{err:?}")),
+    assert_eq!(denied.error.expect("forbidden error").code, "forbidden");
+
+    let sessions: eix_core::SessionList = serde_json::from_value(
+        raw.send("session.list", Value::Null)
+            .await?
+            .expect("response")
+            .result
+            .expect("session list"),
     )?;
-    let worktree = session.session.worktree.expect("worktree path");
-    assert!(
-        worktree.starts_with(&repo),
-        "{worktree:?} is not in the repo"
-    );
+    assert!(sessions.sessions.is_empty());
 
     daemon.abort();
     let _ = tokio::fs::remove_dir_all(&root).await;
@@ -9531,14 +9537,14 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
             .await?;
         assert_eq!(response.status(), 200);
         let response: Value = response.json().await?;
-        assert_ne!(
+        assert_eq!(
             response["error"]["code"], "forbidden",
-            "{method} is still transport-restricted: {response}"
+            "{method} was not refused for a remote client: {response}"
         );
     }
 
-    // The HTTP transport has the same capabilities as the Unix socket, so a
-    // full-mode session can be imported, forked, rewound and prompted remotely.
+    // A local full-mode session stays with the owner: importing, forking,
+    // rewinding or prompting it is forbidden for a shared token.
     let local_session: SessionResult = local
         .request(
             "session.create",
@@ -9598,9 +9604,9 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
             .await?;
         assert_eq!(response.status(), 200);
         let response: Value = response.json().await?;
-        assert_ne!(
+        assert_eq!(
             response["error"]["code"], "forbidden",
-            "{method} is still transport-restricted: {response}"
+            "{method} was not refused for a remote client: {response}"
         );
     }
 
@@ -9637,9 +9643,9 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
             .await?;
         assert_eq!(response.status(), 200);
         let response: Value = response.json().await?;
-        assert_ne!(
+        assert_eq!(
             response["error"]["code"], "forbidden",
-            "{method} is still workspace-restricted: {response}"
+            "{method} was not refused for a remote client: {response}"
         );
     }
 
@@ -10013,9 +10019,8 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
     let hello: Value = hello.json().await?;
     assert_eq!(hello["result"]["protocol"], PROTOCOL_VERSION);
 
-    // The HTTP surface has the same capability set as the Unix socket, so a
-    // paired client can mint another pairing code (no client exists until that
-    // code is exchanged).
+    // Pairing stays with the owner: a paired client cannot mint another code,
+    // even at `full` scope, because that would let it grow its own credentials.
     let minted = http
         .post(format!("{base}/rpc"))
         .bearer_auth(&paired)
@@ -10023,12 +10028,9 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
         .send()
         .await?;
     let minted: Value = minted.json().await?;
-    assert!(
-        minted
-            .pointer("/result/code")
-            .and_then(Value::as_str)
-            .is_some_and(|code| !code.is_empty()),
-        "pair.create was refused: {minted}"
+    assert_eq!(
+        minted["error"]["code"], "forbidden",
+        "pair.create was not refused: {minted}"
     );
 
     let listed: Value = local.request("pair.list", json!({})).await?;

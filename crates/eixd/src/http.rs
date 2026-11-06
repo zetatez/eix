@@ -31,7 +31,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-use crate::server::Daemon;
+use crate::server::{Daemon, Origin};
 use crate::store::TokenScope;
 
 const MAX_HEAD: usize = 64 * 1024;
@@ -353,7 +353,9 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     match parse_payload(value) {
         Err(message) => write_json(&mut writer, 400, &json!({ "error": message })).await,
         Ok(Payload::Single(request)) => {
-            let response = daemon.handle_remote_scoped(&request, scope).await;
+            let response = daemon
+                .handle_remote_scoped(&request, scope, Origin::Remote)
+                .await;
             write_json(&mut writer, 200, &response).await
         }
         Ok(Payload::Batch(requests)) => {
@@ -361,7 +363,11 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             // `prompt.submit` for the new id behaves like two round trips.
             let mut responses = Vec::with_capacity(requests.len());
             for request in requests {
-                responses.push(daemon.handle_remote_scoped(&request, scope).await);
+                responses.push(
+                    daemon
+                        .handle_remote_scoped(&request, scope, Origin::Remote)
+                        .await,
+                );
             }
             write_json(&mut writer, 200, &responses).await
         }
@@ -481,7 +487,7 @@ async fn rest_call(
     scope: TokenScope,
 ) -> std::result::Result<Value, RestError> {
     let response = daemon
-        .handle_remote_scoped(&Request::new(0, method, params), scope)
+        .handle_remote_scoped(&Request::new(0, method, params), scope, Origin::Remote)
         .await;
     if let Some(error) = response.error {
         return Err(RestError::new(

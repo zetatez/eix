@@ -1732,7 +1732,11 @@ impl Daemon {
     /// `session.worktree.create`: attach a worktree to an existing session.
     /// The TUI also checks this before sending, but keep the daemon side
     /// authoritative so another client cannot create a second worktree.
-    async fn create_worktree(&self, params: WorktreeCreateParams) -> Result<Session> {
+    async fn create_worktree(
+        &self,
+        params: WorktreeCreateParams,
+        origin: Origin,
+    ) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
         if session.is_agent() {
             return Err(rpc(
@@ -1785,6 +1789,11 @@ impl Daemon {
                     format!("{} is not inside a git work tree", session.cwd.display()),
                 ));
             };
+            // A worktree is created at the repository root, which may sit
+            // outside the workspace a shared token is confined to.
+            if origin == Origin::Remote {
+                self.validate_remote_cwd(&repo)?;
+            }
             // A manual worktree follows the branch checked out now. Only
             // auto-created worktrees use the branch recorded at session
             // creation, so switching branches before `/new-worktree` is
@@ -3151,6 +3160,26 @@ enum Transport {
     Tcp,
 }
 
+/// Where an RPC came from. A Unix socket is protected by filesystem
+/// permissions and runs with the daemon user's own trust; TCP and HTTP clients
+/// hold a shared or paired token, so a few capabilities stay local to the owner:
+/// running a formatted shell command, minting pairing codes and publishing a
+/// session to the web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Local,
+    Remote,
+}
+
+impl Transport {
+    fn origin(self) -> Origin {
+        match self {
+            Self::Unix => Origin::Local,
+            Self::Tcp => Origin::Remote,
+        }
+    }
+}
+
 impl Daemon {
     async fn serve<S>(self: Arc<Self>, stream: S, transport: Transport, token: Option<String>)
     where
@@ -3306,7 +3335,9 @@ impl Daemon {
                 }
                 continue;
             }
-            let response = self.handle_remote_scoped(&request, authorized_scope).await;
+            let response = self
+                .handle_remote_scoped(&request, authorized_scope, transport.origin())
+                .await;
             if tx.send(ServerMessage::Response(response)).await.is_err() {
                 break;
             }
@@ -3791,13 +3822,73 @@ impl Daemon {
         }
     }
 
+    /// Workspace a remote client may touch: the daemon's own load directory,
+    /// which must be a real directory below the home directory. A daemon
+    /// started at `/` or at `$HOME` would hand a shared token the whole
+    /// filesystem or the whole account, so remote calls are refused instead.
+    fn remote_workspace_root(&self) -> Result<PathBuf> {
+        let configured = self.config.load().load_cwd.clone();
+        let raw = if configured.as_os_str().is_empty() {
+            std::env::current_dir().context("cannot determine daemon working directory")?
+        } else {
+            configured
+        };
+        let root = raw.canonicalize().map_err(|err| {
+            rpc(
+                "invalid_params",
+                format!("cannot resolve daemon workspace {}: {err}", raw.display()),
+            )
+        })?;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .and_then(|home| home.canonicalize().ok());
+        if root.parent().is_none() || home.as_deref() == Some(root.as_path()) {
+            return Err(rpc(
+                "forbidden",
+                "remote sessions require a daemon workspace below the home directory",
+            ));
+        }
+        Ok(root)
+    }
+
+    /// Resolve a remote path and hold it inside [`remote_workspace_root`]. This
+    /// is the workspace fence for shared tokens: a token cannot walk out with
+    /// `..`, an absolute path, or a symlink.
+    fn validate_remote_cwd(&self, path: &Path) -> Result<PathBuf> {
+        let cwd = path.canonicalize().map_err(|err| {
+            rpc(
+                "invalid_params",
+                format!("cannot open {}: {err}", path.display()),
+            )
+        })?;
+        if !cwd.is_dir() {
+            return Err(rpc(
+                "invalid_params",
+                format!("{} is not a directory", cwd.display()),
+            ));
+        }
+        let root = self.remote_workspace_root()?;
+        if !cwd.starts_with(&root) {
+            return Err(rpc(
+                "forbidden",
+                format!(
+                    "remote sessions must stay under the daemon workspace {}",
+                    root.display()
+                ),
+            ));
+        }
+        Ok(cwd)
+    }
+
     /// Remote call carrying the capability of the credential that authorized
     /// it. `TokenScope::Read` cannot mutate, `Submit` cannot approve or run
     /// work outside the sandbox, `Approve` cannot change daemon credentials.
+    /// `origin` keeps the few owner-only actions on the Unix socket.
     pub(crate) async fn handle_remote_scoped(
         self: &Arc<Self>,
         request: &Request,
         scope: TokenScope,
+        origin: Origin,
     ) -> Response {
         let needed = required_scope(&request.method);
         if !scope.allows(needed) {
@@ -3812,11 +3903,11 @@ impl Daemon {
                 ),
             );
         }
-        self.handle_from(request).await
+        self.handle_from(request, origin).await
     }
 
-    async fn handle_from(self: &Arc<Self>, request: &Request) -> Response {
-        match self.dispatch(request).await {
+    async fn handle_from(self: &Arc<Self>, request: &Request, origin: Origin) -> Response {
+        match self.dispatch(request, origin).await {
             Ok(result) => Response::ok(request.id, result),
             Err(err) => match err.downcast_ref::<RpcError>() {
                 Some(rpc) => Response::err(request.id, rpc.code.clone(), rpc.message.clone()),
@@ -3825,7 +3916,119 @@ impl Daemon {
         }
     }
 
-    async fn dispatch(self: &Arc<Self>, request: &Request) -> Result<Value> {
+    async fn dispatch(self: &Arc<Self>, request: &Request, origin: Origin) -> Result<Value> {
+        if origin == Origin::Remote {
+            match request.method.as_str() {
+                // A formatted shell command runs with the daemon user's own
+                // environment; a shared token must not reach it.
+                "shell.run" => {
+                    return Err(rpc(
+                        "forbidden",
+                        "shell.run is only available over the local Unix socket",
+                    ))
+                }
+                // Both mint or revoke credentials, or publish the session to
+                // the open web: owner-only by design (see docs/http-api.md).
+                "pair.create" | "pair.list" | "pair.revoke" => {
+                    return Err(rpc(
+                        "forbidden",
+                        "pairing is only available over the local Unix socket",
+                    ))
+                }
+                "share.create" | "share.list" | "share.stop" => {
+                    return Err(rpc(
+                        "forbidden",
+                        "sharing is only available over the local Unix socket",
+                    ))
+                }
+                // `full` mode is the owner's blanket opt-in: it permits
+                // external writes and unsandboxed commands. `create_session`
+                // and `set_cwd` also fence the workspace for remote callers.
+                "session.mode" => {
+                    let params: ModeParams = parse_params(request.params.clone())?;
+                    if params.mode == SessionMode::Full {
+                        return Err(rpc("forbidden", "remote clients cannot enable full mode"));
+                    }
+                }
+                "prompt.submit" => {
+                    let params: SubmitParams = parse_params(request.params.clone())?;
+                    let session = self.require_session(&params.session_id)?;
+                    self.validate_remote_cwd(&session.cwd)?;
+                    if self.session_mode(&session) == SessionMode::Full {
+                        return Err(rpc(
+                            "forbidden",
+                            "remote clients cannot run turns in full-mode sessions",
+                        ));
+                    }
+                }
+                // Integration can run tests and start an internal agent turn,
+                // so it follows the same workspace and mode restrictions.
+                "session.ready" | "integration.continue" => {
+                    let params: SessionRef = parse_params(request.params.clone())?;
+                    let session = self.require_session(&params.session_id)?;
+                    self.validate_remote_cwd(&session.cwd)?;
+                    if session.mode == SessionMode::Full
+                        || self.session_mode(&session) == SessionMode::Full
+                    {
+                        return Err(rpc(
+                            "forbidden",
+                            "remote clients cannot prepare full-mode sessions",
+                        ));
+                    }
+                }
+                "session.worktree.remove" => {
+                    let params: WorktreeRemoveParams = parse_params(request.params.clone())?;
+                    let session = self.require_session(&params.session_id)?;
+                    self.validate_remote_cwd(&session.cwd)?;
+                }
+                "session.fork" => {
+                    let params: ForkParams = parse_params(request.params.clone())?;
+                    let source = self.require_session(&params.session_id)?;
+                    self.validate_remote_cwd(&source.cwd)?;
+                    // A fork copies the persisted mode, so a temporary
+                    // override must not make a full-mode session look safe.
+                    if source.mode == SessionMode::Full
+                        || self.session_mode(&source) == SessionMode::Full
+                    {
+                        return Err(rpc(
+                            "forbidden",
+                            "remote clients cannot fork full-mode sessions",
+                        ));
+                    }
+                }
+                "session.rewind" => {
+                    let params: RewindParams = parse_params(request.params.clone())?;
+                    let session = self.require_session(&params.session_id)?;
+                    self.validate_remote_cwd(&session.cwd)?;
+                    // Rewind forks the persisted mode as well.
+                    if session.mode == SessionMode::Full
+                        || self.session_mode(&session) == SessionMode::Full
+                    {
+                        return Err(rpc(
+                            "forbidden",
+                            "remote clients cannot rewind full-mode sessions",
+                        ));
+                    }
+                }
+                "session.import" => {
+                    // The document carries its own mode and working directory;
+                    // a remote caller must not smuggle in either.
+                    let params: SessionImportParams = parse_params(request.params.clone())?;
+                    if let Some(cwd) = params.cwd.as_deref() {
+                        self.validate_remote_cwd(cwd)?;
+                    }
+                    let document: SessionExport = serde_json::from_str(&params.json)
+                        .map_err(|err| rpc("invalid_export", format!("invalid export: {err}")))?;
+                    if document.session.mode == SessionMode::Full {
+                        return Err(rpc(
+                            "forbidden",
+                            "remote clients cannot import full-mode sessions",
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
         match request.method.as_str() {
             "hello" => Ok(serde_json::to_value(HelloResult {
                 protocol: PROTOCOL_VERSION,
@@ -4151,7 +4354,7 @@ impl Daemon {
             "session.create" => {
                 let params: CreateSessionParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
-                    session: self.create_session(params).await?,
+                    session: self.create_session(params, origin).await?,
                 })?)
             }
             "model.list" => {
@@ -4793,11 +4996,15 @@ impl Daemon {
             "session.worktree.create" => {
                 let params: WorktreeCreateParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
-                    session: self.create_worktree(params).await?,
+                    session: self.create_worktree(params, origin).await?,
                 })?)
             }
             "session.worktree.remove" => {
                 let params: WorktreeRemoveParams = parse_params(request.params.clone())?;
+                if origin == Origin::Remote {
+                    let session = self.require_session(&params.session_id)?;
+                    self.validate_remote_cwd(&session.cwd)?;
+                }
                 Ok(serde_json::to_value(self.remove_worktree(params).await?)?)
             }
             "session.ready" => {
@@ -5188,7 +5395,7 @@ impl Daemon {
             "session.cd" => {
                 let params: SessionCdParams = parse_params(request.params.clone())?;
                 Ok(serde_json::to_value(SessionResult {
-                    session: self.set_cwd(params)?,
+                    session: self.set_cwd(params, origin)?,
                 })?)
             }
             "session.btw" => {
@@ -5693,9 +5900,16 @@ impl Daemon {
         Ok(InputResult { accepted: true })
     }
 
-    async fn create_session(&self, params: CreateSessionParams) -> Result<Session> {
+    async fn create_session(&self, params: CreateSessionParams, origin: Origin) -> Result<Session> {
+        // A shared token may only start sessions inside the daemon's workspace,
+        // and never in `full` mode: that is the owner's blanket opt-in.
+        if origin == Origin::Remote && params.mode == Some(SessionMode::Full) {
+            return Err(rpc("forbidden", "remote clients cannot enable full mode"));
+        }
         let cwd = match params.cwd {
+            Some(cwd) if origin == Origin::Remote => self.validate_remote_cwd(&cwd)?,
             Some(cwd) => cwd,
+            None if origin == Origin::Remote => self.remote_workspace_root()?,
             None => std::env::current_dir().context("cannot determine current directory")?,
         };
         let requested_name = params
@@ -5731,6 +5945,11 @@ impl Daemon {
                 .await
                 .or_else(|| Some(session.cwd.clone()))
                 .unwrap_or_else(|| session.cwd.clone());
+            // A worktree is created at the repository root, which may sit
+            // outside the workspace a shared token is fenced to.
+            if origin == Origin::Remote {
+                self.validate_remote_cwd(&repo)?;
+            }
             let base = self.base_for_session(&session.cwd, &repo).await?;
             let created =
                 crate::worktree::create_from_base(&session.cwd, &session.name, Some(&base)).await?;
@@ -5897,7 +6116,7 @@ impl Daemon {
 
     /// Apply `session.cd`. The new directory becomes the workspace for later
     /// turns; tools and the ledger read it from the session row.
-    fn set_cwd(&self, params: SessionCdParams) -> Result<Session> {
+    fn set_cwd(&self, params: SessionCdParams, origin: Origin) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
         if session.status.is_busy() {
             return Err(rpc(
@@ -5934,6 +6153,20 @@ impl Daemon {
                 "invalid_params",
                 format!("{} is not a directory", cwd.display()),
             ));
+        }
+        // A shared token may move a session around, but not out of the
+        // daemon's workspace.
+        if origin == Origin::Remote {
+            let root = self.remote_workspace_root()?;
+            if !cwd.starts_with(&root) {
+                return Err(rpc(
+                    "forbidden",
+                    format!(
+                        "remote sessions must stay under the daemon workspace {}",
+                        root.display()
+                    ),
+                ));
+            }
         }
         // Keep the worktree marker only while the session stays inside it.
         let worktree = session

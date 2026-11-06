@@ -1408,6 +1408,10 @@ struct GitChangesMenuItem {
     key: char,
     label: String,
     action: GitChangesMenuAction,
+    /// Why the entry cannot run. lazygit greys the row and reports this on
+    /// Enter instead of hiding the entry, so the menu still says the action
+    /// exists and what would have to change first.
+    disabled: Option<String>,
 }
 
 enum GitChangesMenuAction {
@@ -2029,13 +2033,16 @@ impl App {
             let Some(item) = menu.items.get(index) else {
                 break;
             };
-            let style = if index == menu.selected {
-                Style::default()
-                    .bg(git_changes_selection(theme, true))
-                    .fg(composer_text(theme))
+            // lazygit greys an unavailable entry instead of hiding it: the
+            // menu still tells the user the action exists.
+            let mut style = if item.disabled.is_some() {
+                Style::default().fg(composer_muted(theme))
             } else {
                 Style::default().fg(composer_text(theme))
             };
+            if index == menu.selected {
+                style = style.bg(git_changes_selection(theme, true));
+            }
             let text = truncate(
                 &format!(" {} {}", item.key, item.label),
                 inner.width as usize,
@@ -3765,30 +3772,29 @@ impl App {
             .changes
             .iter()
             .any(|change| change.stage == Stage::Staged);
-        let any = !self.git_changes.changes.is_empty();
-        if !any {
+        if self.git_changes.changes.is_empty() {
             self.status = "nothing to stash".into();
             return;
         }
-        let item = |key: char, kind: StashKind| {
-            (
-                key,
-                kind.label().to_string(),
-                GitChangesMenuAction::Stash(kind),
-            )
+        let item = |key: char, kind: StashKind, disabled: Option<&str>| GitChangesMenuItem {
+            key,
+            label: kind.label().to_string(),
+            action: GitChangesMenuAction::Stash(kind),
+            disabled: disabled.map(str::to_string),
         };
-        let mut items = vec![
-            item('a', StashKind::All),
-            item('i', StashKind::KeepIndex),
-            item('U', StashKind::IncludeUntracked),
-        ];
-        // lazygit greys these two out instead of hiding them; a status line is
-        // the closest this menu has to a disabled entry.
-        if staged {
-            items.push(item('s', StashKind::Staged));
-        }
-        items.push(item('u', StashKind::Unstaged));
-        self.open_git_changes_menu("stash options".into(), items);
+        // lazygit greys the staged form out when the index is empty, because git
+        // refuses to stash nothing; the entry stays so the menu still lists it.
+        let staged_reason = (!staged).then_some("nothing staged: stage a change first");
+        self.open_git_changes_menu_with(
+            "stash options".into(),
+            vec![
+                item('a', StashKind::All, None),
+                item('i', StashKind::KeepIndex, None),
+                item('U', StashKind::IncludeUntracked, None),
+                item('s', StashKind::Staged, staged_reason),
+                item('u', StashKind::Unstaged, staged_reason),
+            ],
+        );
     }
 
     /// `T`: tag the branch or commit under the cursor. The target is resolved
@@ -4851,12 +4857,24 @@ impl App {
         title: String,
         items: Vec<(char, String, GitChangesMenuAction)>,
     ) {
+        // The tuple form is the common case: no entry of it is disabled.
+        let items = items
+            .into_iter()
+            .map(|(key, label, action)| GitChangesMenuItem {
+                key,
+                label,
+                action,
+                disabled: None,
+            })
+            .collect();
+        self.open_git_changes_menu_with(title, items);
+    }
+
+    /// Same as [`App::open_git_changes_menu`] for a menu that greys entries out.
+    fn open_git_changes_menu_with(&mut self, title: String, items: Vec<GitChangesMenuItem>) {
         self.git_changes.menu = Some(GitChangesMenu {
             title,
-            items: items
-                .into_iter()
-                .map(|(key, label, action)| GitChangesMenuItem { key, label, action })
-                .collect(),
+            items,
             selected: 0,
             offset: 0,
         });
@@ -4893,6 +4911,18 @@ impl App {
             _ => {}
         }
         if let Some(index) = pick {
+            // A greyed entry reports why it cannot run and leaves the menu up,
+            // the way lazygit toasts the disabled reason.
+            if let Some(reason) = self
+                .git_changes
+                .menu
+                .as_ref()
+                .and_then(|menu| menu.items.get(index))
+                .and_then(|item| item.disabled.clone())
+            {
+                self.status = reason;
+                return true;
+            }
             let Some(mut menu) = self.git_changes.menu.take() else {
                 return true;
             };
@@ -8924,17 +8954,39 @@ mod tests {
         assert!(app.status.contains("keep the index"), "{}", app.status);
     }
 
-    /// Without a staged change git would refuse the staged form, so the menu
-    /// leaves it out instead of offering an entry that always fails.
+    /// Without a staged change git would refuse the staged form, so that entry
+    /// is greyed with a reason rather than hidden: the menu still lists every
+    /// form, the way lazygit disables instead of dropping entries.
     #[test]
-    fn the_stash_menu_hides_the_staged_form_when_nothing_is_staged() {
+    fn the_stash_menu_greys_the_staged_forms_when_nothing_is_staged() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.focus_git_changes();
         let tx = tx();
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE), &tx);
         let menu = app.git_changes.menu.as_ref().expect("S opens a menu");
         let keys: Vec<char> = menu.items.iter().map(|item| item.key).collect();
-        assert_eq!(keys, vec!['a', 'i', 'U', 'u'], "no staged entry");
+        assert_eq!(
+            keys,
+            vec!['a', 'i', 'U', 's', 'u'],
+            "all five forms present"
+        );
+        assert!(menu.items[0].disabled.is_none(), "stash-all still works");
+        assert!(
+            menu.items[3].disabled.is_some() && menu.items[4].disabled.is_some(),
+            "the two index-dependent forms are greyed"
+        );
+
+        // Picking a greyed one reports the reason and keeps the menu open.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        assert!(app.status.contains("nothing staged"), "{}", app.status);
+        assert!(
+            app.git_changes.menu.is_some(),
+            "a disabled pick leaves the menu up"
+        );
+        assert!(
+            app.git_changes.input.is_none(),
+            "no dialog opened for a disabled entry"
+        );
     }
 
     /// The dialog says `Enter confirms`, so `Enter` has to start the write the
