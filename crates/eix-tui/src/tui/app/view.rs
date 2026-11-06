@@ -137,6 +137,10 @@ impl App {
         // Typing a branch or worktree name happens in a dialog over the panel,
         // so the three bands never reflow while the answer is typed.
         self.draw_git_changes_input_popup(frame, area);
+        // Answers and filters are dialogs too, for the same reason: the bands
+        // keep their rows instead of giving one up to a prompt line.
+        self.draw_git_changes_confirm_popup(frame, area);
+        self.draw_git_changes_filter_popup(frame, area);
         self.draw_git_changes_menu(frame, area);
 
         let now = Instant::now();

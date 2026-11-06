@@ -1792,11 +1792,13 @@ impl App {
         if inner.width == 0 || inner.height == 0 {
             return;
         }
-        let subject = format!("{}{}", input.input.prompt, input.input.text);
+        // A dialog is already a dialog: the text stands on its own, with no
+        // prompt glyph in front of it.
+        let subject = input.input.text.clone();
         let body = input
             .body
             .as_ref()
-            .map(|line| format!("{}{}", line.prompt, line.text))
+            .map(|line| line.text.clone())
             .unwrap_or_default();
         let style = Style::default().fg(composer_text(theme));
         frame.render_widget(
@@ -1825,6 +1827,94 @@ impl App {
 
     /// Draw the cursor's change into the pane area, with the same syntax
     /// highlighting the `Enter` overlay uses.
+    /// The `y/n` question a write asks, as a dialog over the window. It used to
+    /// be a line at the bottom of the panel, which read as another row of the
+    /// list rather than a question waiting for an answer.
+    pub(super) fn draw_git_changes_confirm_popup(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(confirm) = self.git_changes.confirm.as_ref() else {
+            return;
+        };
+        let theme = self.theme;
+        let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
+        if width < 8 || area.height < 3 {
+            return;
+        }
+        let rect = centered(area, width, 3);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(composer_warn(theme)))
+            .style(Style::default().bg(dialog_background(theme)))
+            .title(Span::styled(
+                " confirm ",
+                Style::default().fg(composer_warn(theme)),
+            ))
+            .title_bottom(Span::styled(
+                " Enter confirms · Esc cancels ",
+                Style::default().fg(composer_muted(theme)),
+            ));
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        frame.render_widget(
+            Paragraph::new(truncate(&confirm.summary, inner.width as usize)).style(
+                Style::default()
+                    .fg(composer_text(theme))
+                    .bg(dialog_background(theme)),
+            ),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+    }
+
+    /// The `/` filter, typed in a dialog so the files tree keeps its height and
+    /// the typed text is not mistaken for a path in the list.
+    pub(super) fn draw_git_changes_filter_popup(&mut self, frame: &mut Frame, area: Rect) {
+        if !self.git_changes.filtering {
+            return;
+        }
+        let theme = self.theme;
+        let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
+        if width < 8 || area.height < 3 {
+            return;
+        }
+        let rect = centered(area, width, 3);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(composer_focus(theme)))
+            .style(Style::default().bg(dialog_background(theme)))
+            .title(Span::styled(
+                " filter ",
+                Style::default().fg(composer_accent(theme)),
+            ))
+            .title_bottom(Span::styled(
+                " Enter keeps it · Esc clears it ",
+                Style::default().fg(composer_muted(theme)),
+            ));
+        let inner = block.inner(rect);
+        frame.render_widget(Clear, rect);
+        frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            return;
+        }
+        // No prompt glyph in front of the text: the dialog title says what is
+        // being typed.
+        let text = self.git_changes.query.clone();
+        frame.render_widget(
+            Paragraph::new(truncate(&text, inner.width as usize)).style(
+                Style::default()
+                    .fg(composer_text(theme))
+                    .bg(dialog_background(theme)),
+            ),
+            Rect::new(inner.x, inner.y, inner.width, 1),
+        );
+        let cursor = UnicodeWidthStr::width(text.as_str()) as u16;
+        frame.set_cursor_position((inner.x + cursor.min(inner.width.saturating_sub(1)), inner.y));
+    }
+
     /// lazygit's action menus, drawn over the window the way its own pop up.
     pub(super) fn draw_git_changes_menu(&mut self, frame: &mut Frame, area: Rect) {
         let Some(menu) = self.git_changes.menu.as_ref() else {
@@ -5871,24 +5961,11 @@ impl App {
 
         let width = inner.width as usize;
         let mut lines: Vec<Line> = Vec::with_capacity(inner.height as usize);
-        // The confirm/filter line owns the last row, whatever the mode is, so
-        // the three bands keep both their height and their position. The
-        // branch/worktree/commit editor is a dialog instead (see
-        // `draw_git_changes_input_popup`), so typing a name never resizes a band.
-        let prompt = if let Some(confirm) = self.git_changes.confirm.as_ref() {
-            Some((
-                format!("{} · Enter confirms · Esc cancels", confirm.summary),
-                composer_warn(theme),
-            ))
-        } else if self.git_changes.filtering {
-            Some((
-                format!("/{}", self.git_changes.query),
-                composer_accent(theme),
-            ))
-        } else {
-            None
-        };
-        let available = (inner.height as usize).saturating_sub(1);
+        // Every interaction is a dialog over the window (see
+        // `draw_git_changes_confirm_popup`, `draw_git_changes_filter_popup` and
+        // `draw_git_changes_input_popup`), so the bands keep their full height
+        // no matter what is being answered or typed.
+        let available = inner.height as usize;
         // One rule between each pair of bands, the way lazygit boxes its side
         // panels apart. On a body too short to hold a rule and four usable
         // bands the rules go, so a small terminal still shows every panel.
@@ -5919,15 +5996,6 @@ impl App {
             Paragraph::new(lines),
             Rect::new(inner.x, inner.y, inner.width, available as u16),
         );
-        if let Some((text, style)) = prompt {
-            frame.render_widget(
-                Paragraph::new(Line::from(Span::styled(
-                    truncate(&text, width),
-                    Style::default().fg(style),
-                ))),
-                Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
-            );
-        }
     }
 
     /// One row of a band's panel, cursor row already highlighted. Only the rows
@@ -7265,6 +7333,19 @@ mod tests {
         tx
     }
 
+    /// Everything a test terminal has drawn, one line per row.
+    fn screen_of(terminal: &ratatui::Terminal<ratatui::backend::TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        let mut screen = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                screen.push_str(buffer[(x, y)].symbol());
+            }
+            screen.push('\n');
+        }
+        screen
+    }
+
     #[test]
     fn ctrl_g_closes_the_window_it_opened() {
         let mut app = app_with(Vec::new());
@@ -8396,20 +8477,22 @@ mod tests {
     }
 
     #[test]
-    fn the_prompt_line_never_moves_the_bands() {
+    fn confirm_and_filter_are_dialogs_that_never_move_the_bands() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        // `draw` only lays the window out when it is on screen, so the test has
+        // to turn it on: otherwise the bands are never drawn and the assertion
+        // below would hold no matter what the prompt did.
+        app.git_changes.enabled = true;
+        app.git_changes.fullscreen = true;
         app.focus_git_changes();
         let backend = ratatui::backend::TestBackend::new(60, 20);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
-        let area = Rect::new(0, 0, 40, 20);
-        terminal
-            .draw(|frame| app.draw_git_changes(frame, area))
-            .unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
         let plain = app.git_changes.section_areas;
         assert!(plain[0].height > plain[1].height, "files get the most room");
 
-        // The confirm prompt, the editor and the filter take the last row
-        // instead of pushing the bands down.
+        // The question is a dialog over the window, not a row of the panel, so
+        // the bands keep every row they had.
         app.git_changes.confirm = Some(GitChangesConfirm {
             summary: "discard a.txt".into(),
             args: Vec::new(),
@@ -8420,14 +8503,42 @@ mod tests {
             app.git_changes.section_areas, plain,
             "confirm keeps the bands"
         );
+        let screen = screen_of(&terminal);
+        let lines: Vec<&str> = screen.lines().collect();
+        let title = lines
+            .iter()
+            .position(|line| line.contains("╭ confirm"))
+            .unwrap_or_else(|| panic!("a titled dialog: {screen}"));
+        assert!(
+            screen.contains("Enter confirms"),
+            "the dialog carries its own hint: {screen}"
+        );
+        assert!(
+            lines[title + 1].contains("discard a.txt"),
+            "the question sits in the dialog body: {screen}"
+        );
 
         app.git_changes.confirm = None;
         app.git_changes.filtering = true;
+        app.git_changes.query = "src".into();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert_eq!(
             app.git_changes.section_areas, plain,
             "filter keeps the bands"
         );
+        let screen = screen_of(&terminal);
+        let lines: Vec<&str> = screen.lines().collect();
+        let title = lines
+            .iter()
+            .position(|line| line.contains("╭ filter"))
+            .unwrap_or_else(|| panic!("a titled dialog: {screen}"));
+        // The dialog's title says what is being typed, so the input row itself
+        // carries the text alone: no prompt glyph in front of it.
+        let body = lines[title + 1];
+        let index = body
+            .find("src")
+            .unwrap_or_else(|| panic!("the typed text is in the dialog: {body:?}"));
+        assert!(!body[..index].ends_with('/'), "no prompt glyph: {body:?}");
     }
 
     #[test]
