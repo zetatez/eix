@@ -1059,40 +1059,6 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         stripe: None,
     },
     ThemePreset {
-        name: "light-beach",
-        description: "Beach (sunlit surf, wet sand)",
-        // An overexposed shoreline: foam white instead of paper, the sea in
-        // the ink, wet sand for literals and coral for errors. The stripe is
-        // the shallow water between the waves rather than ruled paper.
-        background: Some("#f2fafc"),
-        normal: Some("#35626f"),
-        comment: Some("#4b7683"),
-        string: Some("#8e5f2a"),
-        function: Some("#0f6b86"),
-        error: Some("#b04c3f"),
-        diff_add: Some("#1a7259"),
-        diff_delete: Some("#b04c3f"),
-        panel: Some("#ffffff"),
-        stripe: Some("#e2f1f7"),
-    },
-    ThemePreset {
-        name: "dark-beach",
-        description: "Beach (night sea, luminous foam)",
-        // The same shore after dark: a deep water page with foam-bright
-        // accents, kept just short of pure white so the surf glows without
-        // burning into the terminal.
-        background: Some("#04161c"),
-        normal: Some("#cde9ee"),
-        comment: Some("#8faeb7"),
-        string: Some("#e6c89b"),
-        function: Some("#74d8f2"),
-        error: Some("#ff9d8a"),
-        diff_add: Some("#8aeccb"),
-        diff_delete: Some("#ff9d8a"),
-        panel: Some("#0a2630"),
-        stripe: Some("#0a2029"),
-    },
-    ThemePreset {
         name: "light-catppuccin",
         description: "Catppuccin Latte",
         background: Some("#eff1f5"),
@@ -1367,6 +1333,42 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         diff_add: Some("#a6e22e"),
         diff_delete: Some("#f92672"),
         panel: Some("#3e3d32"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-ocean",
+        description: "Ocean (sunlit swell, sea foam)",
+        // Sun on open water: the page is sea foam, the body text is the deep
+        // water below it, and strings and functions are the two blues a wave
+        // shows as it turns over. Errors keep a coral edge. Flat by design:
+        // the swell belongs in the colors, not in ruled rows.
+        background: Some("#eef8fb"),
+        normal: Some("#16414f"),
+        comment: Some("#3f6b79"),
+        string: Some("#0b6b84"),
+        function: Some("#1b5a8c"),
+        error: Some("#a8483a"),
+        diff_add: Some("#11705a"),
+        diff_delete: Some("#a8483a"),
+        panel: Some("#ffffff"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-ocean",
+        description: "Ocean (night swell, luminous foam)",
+        // The same water after dark: the page drops to the deep, the body
+        // text becomes breaking foam, and strings and functions carry the lit
+        // face of the wave. Foam stays just short of pure white so it glows
+        // without burning into the terminal. Flat like its sibling.
+        background: Some("#04161d"),
+        normal: Some("#cfeff5"),
+        comment: Some("#8cb4bd"),
+        string: Some("#7ee6f0"),
+        function: Some("#5ac8f5"),
+        error: Some("#ff9e8a"),
+        diff_add: Some("#7ff0c8"),
+        diff_delete: Some("#ff9e8a"),
+        panel: Some("#0b2831"),
         stripe: None,
     },
     ThemePreset {
@@ -5268,8 +5270,8 @@ persistent_mode = true
             "dark-zenwritten",
             "light-cornell",
             "dark-cornell",
-            "light-beach",
-            "dark-beach",
+            "light-ocean",
+            "dark-ocean",
         ] {
             let preset = theme_preset(name).expect("new preset resolves");
             let mut config = Config::default();
