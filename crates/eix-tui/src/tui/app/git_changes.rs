@@ -1429,6 +1429,22 @@ enum GitChangesMenuAction {
     Input(GitChangesInputKind),
     /// Ask for a stash message, then run the stashing form this picks.
     Stash(StashKind),
+    /// Resolve the conflicted file under the cursor.
+    MergeConflict(MergeResolution),
+}
+
+/// lazygit's merge-conflict menu: three ways to settle one file, or hand it to
+/// `git mergetool`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MergeResolution {
+    /// Keep this branch's side (`git checkout --ours`).
+    Ours,
+    /// Keep the incoming side (`git checkout --theirs`).
+    Theirs,
+    /// Keep both, in file order (`git merge-file --union`).
+    Union,
+    /// Open `git mergetool` in the terminal.
+    Tool,
 }
 
 /// The stashing forms lazygit's `S` menu offers.
@@ -3798,6 +3814,111 @@ impl App {
         );
     }
 
+    /// `M` in the working tree: lazygit's merge-conflict menu. Only a path git
+    /// reports as conflicted has anything to settle.
+    fn conflict_menu(&mut self) {
+        let Some((path, _)) = self.selected_path() else {
+            self.status = "pick a conflicted file".into();
+            return;
+        };
+        let conflicted = self
+            .git_changes
+            .changes
+            .iter()
+            .any(|change| change.path == path && change.code == 'U');
+        if !conflicted {
+            self.status = format!("{path} has no conflict to resolve");
+            return;
+        }
+        let item = |key: char, label: &str, resolution: MergeResolution| GitChangesMenuItem {
+            key,
+            label: label.to_string(),
+            action: GitChangesMenuAction::MergeConflict(resolution),
+            disabled: None,
+        };
+        self.open_git_changes_menu_with(
+            format!("resolve {path}"),
+            vec![
+                item(
+                    'c',
+                    "keep this branch · checkout --ours",
+                    MergeResolution::Ours,
+                ),
+                item(
+                    'i',
+                    "take the incoming side · checkout --theirs",
+                    MergeResolution::Theirs,
+                ),
+                item(
+                    'b',
+                    "keep both, in file order · merge-file --union",
+                    MergeResolution::Union,
+                ),
+                item(
+                    'm',
+                    "open git mergetool in the terminal",
+                    MergeResolution::Tool,
+                ),
+            ],
+        );
+    }
+
+    /// Settle the conflicted file under the cursor, then stage it: git counts a
+    /// conflict as resolved only once the repaired file is in the index.
+    fn resolve_selected_conflict(&mut self, resolution: MergeResolution) {
+        if self.git_changes.op.is_some() {
+            self.status = "git is still running".into();
+            return;
+        }
+        let Some((path, _)) = self.selected_path() else {
+            self.status = "pick a conflicted file".into();
+            return;
+        };
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        match resolution {
+            MergeResolution::Ours | MergeResolution::Theirs => {
+                let side = if resolution == MergeResolution::Ours {
+                    "--ours"
+                } else {
+                    "--theirs"
+                };
+                // The checkout picks the side; the queued add marks it resolved.
+                self.git_changes.queued_ops = vec![vec!["add".into(), "--".into(), path.clone()]];
+                self.run_git_changes_op(
+                    cwd,
+                    vec!["checkout".into(), side.into(), "--".into(), path],
+                );
+            }
+            MergeResolution::Union => match union_merge(&cwd, &path) {
+                Ok(bytes) => {
+                    if let Err(err) = std::fs::write(cwd.join(&path), bytes) {
+                        self.status = format!("cannot write {path}: {err}");
+                        return;
+                    }
+                    self.git_changes.queued_ops.clear();
+                    self.run_git_changes_op(cwd, vec!["add".into(), "--".into(), path]);
+                }
+                Err(err) => self.status = format!("cannot merge {path}: {err}"),
+            },
+            MergeResolution::Tool => {
+                let mut command = std::process::Command::new("git");
+                command
+                    .args(["mergetool", "--"])
+                    .arg(&path)
+                    .current_dir(&cwd);
+                let outcome = super::run_with_terminal(&mut command);
+                self.force_clear = true;
+                self.git_changes_scanned_at = None;
+                self.status = match outcome {
+                    Ok(()) => format!("mergetool closed · stage {path} once it reads right"),
+                    Err(err) => format!("mergetool: {err:#}"),
+                };
+            }
+        }
+    }
+
     /// `T`: tag the branch or commit under the cursor. The target is resolved
     /// when the dialog opens, so only the name has to be typed.
     fn start_tag_input(&mut self) {
@@ -4960,6 +5081,9 @@ impl App {
             GitChangesMenuAction::FixupMessage { keep } => self.set_fixup_message(keep),
             GitChangesMenuAction::Input(kind) => self.start_dialog(kind),
             GitChangesMenuAction::Stash(kind) => self.start_stash_input(kind),
+            GitChangesMenuAction::MergeConflict(resolution) => {
+                self.resolve_selected_conflict(resolution)
+            }
         }
     }
 
@@ -5826,6 +5950,10 @@ impl App {
             // `m` merges the branch under the cursor into the checked-out one.
             KeyCode::Char('M') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.merge_selected_branch()
+            }
+            // lazygit's `M` in the working tree settles a conflicted file.
+            KeyCode::Char('M') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.conflict_menu()
             }
             KeyCode::Char('R') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.start_rename_branch()
@@ -7234,6 +7362,51 @@ fn join_commit_message(summary: &str, body: &str) -> Option<String> {
     } else {
         format!("{summary}\n\n{body}")
     })
+}
+
+/// Merge the three stages of a conflicted file, keeping both sides in file order
+/// (`git merge-file --union`), and return the merged bytes.
+///
+/// The stages go through temp files rather than `--object-id`, which only exists
+/// from git 2.43; every git that can produce a conflict can write these files.
+fn union_merge(cwd: &Path, path: &str) -> Result<Vec<u8>, String> {
+    let mut stages = Vec::new();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    for stage in [2u8, 1, 3] {
+        let output = std::process::Command::new("git")
+            .args(["cat-file", "blob", &format!(":{stage}:{path}")])
+            .current_dir(cwd)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|err| err.to_string())?;
+        if !output.status.success() {
+            return Err(format!("stage {stage} of {path} is missing"));
+        }
+        let file =
+            std::env::temp_dir().join(format!("eix-merge-{}-{stamp}-{stage}", std::process::id()));
+        std::fs::write(&file, &output.stdout).map_err(|err| err.to_string())?;
+        stages.push(file);
+    }
+    let merged = std::process::Command::new("git")
+        .args(["merge-file", "--union", "--stdout"])
+        .args(&stages)
+        .current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .output();
+    for file in &stages {
+        let _ = std::fs::remove_file(file);
+    }
+    let merged = merged.map_err(|err| err.to_string())?;
+    // `merge-file` reports the conflict count as its exit code; `--union`
+    // settles every conflict, so anything above 1 is a real failure.
+    if merged.status.code().unwrap_or(1) > 1 {
+        return Err(String::from_utf8_lossy(&merged.stderr).trim().to_string());
+    }
+    Ok(merged.stdout)
 }
 
 fn git_capture(cwd: &Path, args: &[&str]) -> Option<String> {
