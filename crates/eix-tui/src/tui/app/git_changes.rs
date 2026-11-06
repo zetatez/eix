@@ -3783,7 +3783,8 @@ impl App {
             disabled: disabled.map(str::to_string),
         };
         // lazygit greys the staged form out when the index is empty, because git
-        // refuses to stash nothing; the entry stays so the menu still lists it.
+        // refuses to stash nothing. The unstaged form stays enabled: with nothing
+        // staged it is just an ordinary stash.
         let staged_reason = (!staged).then_some("nothing staged: stage a change first");
         self.open_git_changes_menu_with(
             "stash options".into(),
@@ -3792,7 +3793,7 @@ impl App {
                 item('i', StashKind::KeepIndex, None),
                 item('U', StashKind::IncludeUntracked, None),
                 item('s', StashKind::Staged, staged_reason),
-                item('u', StashKind::Unstaged, staged_reason),
+                item('u', StashKind::Unstaged, None),
             ],
         );
     }
@@ -8958,7 +8959,7 @@ mod tests {
     /// is greyed with a reason rather than hidden: the menu still lists every
     /// form, the way lazygit disables instead of dropping entries.
     #[test]
-    fn the_stash_menu_greys_the_staged_forms_when_nothing_is_staged() {
+    fn the_stash_menu_greys_the_staged_form_when_nothing_is_staged() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.focus_git_changes();
         let tx = tx();
@@ -8972,8 +8973,12 @@ mod tests {
         );
         assert!(menu.items[0].disabled.is_none(), "stash-all still works");
         assert!(
-            menu.items[3].disabled.is_some() && menu.items[4].disabled.is_some(),
-            "the two index-dependent forms are greyed"
+            menu.items[3].disabled.is_some(),
+            "the staged form is greyed: git will not stash an empty index"
+        );
+        assert!(
+            menu.items[4].disabled.is_none(),
+            "the unstaged form degrades to a plain stash, so it stays usable"
         );
 
         // Picking a greyed one reports the reason and keeps the menu open.
