@@ -1069,7 +1069,11 @@ async fn daemon_retries_a_rejected_key_once_then_surfaces_it() -> anyhow::Result
 }
 
 /// Answers every request with the same tool call, for a model stuck in a loop.
-async fn repeating_tool_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+async fn repeating_tool_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+    rounds: usize,
+) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
@@ -1079,26 +1083,42 @@ async fn repeating_tool_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<St
             let Some(body) = read_http_body(&mut socket).await else {
                 return;
             };
-            bodies.lock().await.push(body);
+            let round = {
+                let mut bodies = bodies.lock().await;
+                bodies.push(body);
+                bodies.len() - 1
+            };
             // Identical arguments and a fresh call id every round, which is
-            // what a model that ignores the previous result produces.
-            let chunk = json!({
-                "model": "mock-tools",
-                "choices": [{
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": format!("call_{}", bodies.lock().await.len()),
-                            "type": "function",
-                            "function": {
-                                "name": "exec_command",
-                                "arguments": "{\"cmd\":\"cat notes.txt\"}",
-                            },
-                        }]
-                    },
-                    "finish_reason": "tool_calls",
-                }],
-            });
+            // what a model that ignores the previous result produces. Once the
+            // pressure guard has had its say, the model answers so the turn can
+            // end: there is deliberately no hard stop on the daemon side.
+            let chunk = if round < rounds {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call_{round}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "exec_command",
+                                    "arguments": "{\"cmd\":\"cat notes.txt\"}",
+                                },
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+            } else {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {"content": "finished"},
+                        "finish_reason": "stop",
+                    }],
+                })
+            };
             write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
         });
     }
@@ -1281,18 +1301,26 @@ async fn daemon_has_no_fixed_tool_round_cap() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A model that keeps sending the same tool call must be stopped by the
-/// doomloop guard, not allowed to spend the whole round budget on one request.
+/// A model that keeps sending the same tool call is pushed by the read-only
+/// pressure notices, and the turn still ends when the model answers: there is
+/// deliberately no hard stop on the daemon side.
 #[tokio::test]
 async fn daemon_stops_a_repeating_tool_batch() -> anyhow::Result<()> {
     let dir = temp_dir("doomloop");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("notes.txt"), "unchanged\n")?;
 
+    // `PRESSURE_CALLS_1` (6) trips the first notice and `PRESSURE_CALLS_2`
+    // (12) the second, so twelve identical reads cover both steps.
+    const ROUNDS: usize = 12;
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let mock = tokio::spawn(repeating_tool_provider(listener, Arc::clone(&bodies)));
+    let mock = tokio::spawn(repeating_tool_provider(
+        listener,
+        Arc::clone(&bodies),
+        ROUNDS,
+    ));
 
     let mut config = Config::default();
     config.default_provider_mut().base_url = format!("http://{addr}/v1");
@@ -1328,10 +1356,32 @@ async fn daemon_stops_a_repeating_tool_batch() -> anyhow::Result<()> {
         }
     };
 
-    let error = completed["error"].as_str().unwrap_or_default();
-    assert!(error.contains("identical"), "unexpected error: {error}");
-    // Five identical batches: the guard fired long before the 40-round budget.
-    assert_eq!(bodies.lock().await.len(), 5);
+    assert!(
+        completed["error"].is_null(),
+        "repeating reads must not end the turn with an error: {}",
+        completed["error"]
+    );
+    let bodies = bodies.lock().await;
+    // One request per tool round plus the final answer request.
+    assert_eq!(bodies.len(), ROUNDS + 1);
+    // The notice rides the request after the read that earned it. Identical
+    // calls escalate on the repeat signal before the call count: three in a row
+    // already trips level 1, so it lands in the fourth request.
+    assert!(
+        bodies[3].contains("read-only calls over"),
+        "third identical read did not warn: {}",
+        bodies[3]
+    );
+    assert!(
+        bodies[3].contains("Doom loop"),
+        "identical calls should say so: {}",
+        bodies[3]
+    );
+    assert!(
+        bodies[6].contains("Inspection pressure"),
+        "six identical reads did not escalate: {}",
+        bodies[6]
+    );
 
     daemon.abort();
     mock.abort();

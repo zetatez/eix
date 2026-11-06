@@ -180,8 +180,12 @@ curl -s $B/sessions/$id/wait -H "$H" -H 'content-type: application/json' \
   -d "{\"turn_id\":\"$turn\",\"timeout_secs\":900}"
 ```
 
-The HTTP and TCP transports are not restricted relative to the Unix socket: the bearer token is the
-only gate, so keep `[server] http` bound to a trusted interface.
+HTTP and TCP hold the same RPC surface as the Unix socket except for what stays with the owner:
+`shell.run`, `pair.create` / `pair.list` / `pair.revoke` and `share.create` / `share.list` /
+`share.stop` are refused with `forbidden`, a session may not be created or `cd`-ed outside the
+daemon's workspace, and a `full`-mode session cannot be created, imported, forked, rewound or
+prompted over them. Keep `[server] http` bound to a trusted interface anyway: within that surface
+the bearer token is the only gate.
 
 ## 4. Subscribing to events
 
