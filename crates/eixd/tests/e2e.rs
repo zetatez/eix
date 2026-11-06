@@ -3098,6 +3098,118 @@ async fn auto_applied_write_records_its_diff() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn full_mode_patches_a_file_outside_the_workspace() -> anyhow::Result<()> {
+    let dir = temp_dir("full-external-workspace");
+    std::fs::create_dir_all(&dir)?;
+    let outside = temp_dir("full-external-target");
+    std::fs::create_dir_all(&outside)?;
+    let target = outside.join("far.txt");
+    std::fs::write(&target, "before")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(external_patch_provider(
+        listener,
+        target.to_string_lossy().to_string(),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "full-external", "cwd": dir, "mode": "full"}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "edit the file outside the workspace"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            // Full is the user's opt-in to any directory: neither the write
+            // lock nor the patch parser may refuse the target, and the turn
+            // must not surface a workspace-escape error.
+            assert!(
+                notification.params["error"].is_null(),
+                "{}",
+                notification.params["error"]
+            );
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&target)?, "after");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    let _ = tokio::fs::remove_dir_all(&outside).await;
+    Ok(())
+}
+
+/// Applies a fixed patch to a path outside the session workspace.
+async fn external_patch_provider(listener: TcpListener, target: String) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let target = target.clone();
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let has_tool_result = value["messages"]
+                .as_array()
+                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
+                .unwrap_or(false);
+            let events = if has_tool_result {
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else {
+                let patch = format!(
+                    "*** Begin Patch\n*** Update File: {target}\n@@\n-before\n+after\n*** End Patch\n"
+                );
+                let arguments = json!({"patchText": patch}).to_string();
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": arguments},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+#[tokio::test]
 async fn plan_mode_refuses_writes_and_mode_is_logged() -> anyhow::Result<()> {
     let dir = temp_dir("read-only");
     std::fs::create_dir_all(&dir)?;

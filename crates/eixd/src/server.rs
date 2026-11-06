@@ -5735,6 +5735,20 @@ impl Daemon {
             .unwrap_or(session.mode)
     }
 
+    /// The config the tool layer resolves paths against. `execute_in` already
+    /// widens full sessions to the whole filesystem, so every daemon-side parse
+    /// that runs before or after it must widen the same way: otherwise the
+    /// permission gate allows an external write and the path parser rejects it
+    /// first.
+    fn tool_config(&self, session: &Session) -> Config {
+        let config = self.config.load_full();
+        if self.session_mode(session).allows_unsandboxed_exec() {
+            tools::with_full_path_access(&config)
+        } else {
+            (*config).clone()
+        }
+    }
+
     /// In-memory "Always allow" rules that apply to this session. A sub-agent
     /// also sees its parent's rules, so a rule granted while a child asked
     /// covers the rest of the session family instead of re-prompting once per
@@ -9902,7 +9916,7 @@ impl Daemon {
             "lsp_definition" | "lsp_references" | "lsp_hover" | "lsp_document_symbols"
         ) {
             let result = async {
-                let config = self.config.load_full();
+                let config = self.tool_config(&session);
                 let raw = args
                     .get("path")
                     .and_then(Value::as_str)
@@ -9931,7 +9945,7 @@ impl Daemon {
         }
         // Language-server diagnostics are read-only and bypass approvals.
         if tool == "lsp_diagnostics" {
-            let config = self.config.load();
+            let config = self.tool_config(&session);
             let raw = args.get("path").and_then(Value::as_str).unwrap_or_default();
             let output = match tools::resolve_path_in(&session.cwd, raw, &config) {
                 Ok(path) if LspSet::handles(&config, &path) => {
@@ -9977,7 +9991,7 @@ impl Daemon {
         // Parent calls participate too, so parent/child patches cannot race.
         let mut write_permit = if tool == "apply_patch" {
             let paths = if tool == "apply_patch" {
-                tools::patch_lock_paths(&args, &session.cwd, &self.config.load())?
+                tools::patch_lock_paths(&args, &session.cwd, &self.tool_config(&session))?
             } else {
                 Vec::new()
             };
@@ -10048,7 +10062,7 @@ impl Daemon {
                 .or_else(|| args.get("patch"))
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            tools::patch_ops(patch_text, &session.cwd, &self.config.load())
+            tools::patch_ops(patch_text, &session.cwd, &self.tool_config(&session))
                 .await
                 .unwrap_or_default()
         } else {
@@ -10188,7 +10202,7 @@ impl Daemon {
         }
         if ok && tool == "apply_patch" {
             let session = self.require_session(session_id)?;
-            let config = self.config.load();
+            let config = self.tool_config(&session);
             let paths = written_paths(tool, &args, &session.cwd, &config);
             output.push_str(&self.lsp_notes(&config, &session.cwd, &paths).await);
         }
@@ -11849,7 +11863,7 @@ impl Daemon {
     /// balloon the transcript.
     async fn view_image(&self, session: &Session, args: &Value) -> (bool, String, Vec<ImagePart>) {
         const MAX_IMAGE_BYTES: u64 = 10 * 1024 * 1024;
-        let config = self.config.load();
+        let config = self.tool_config(session);
         let raw = args.get("path").and_then(Value::as_str).unwrap_or_default();
         let path = match tools::resolve_path_in(&session.cwd, raw, &config) {
             Ok(path) => path,
@@ -12995,7 +13009,7 @@ impl Daemon {
                     .or_else(|| args.get("patch"))
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                match tools::patch_ops(patch_text, &cwd, &config).await {
+                match tools::patch_ops(patch_text, &cwd, &self.tool_config(&session)).await {
                     Ok(ops) => {
                         let ops = tools::format_patch_ops(ops, &cwd, &config).await;
                         let diff = tools::patch_diff(&ops, &config);
