@@ -1074,38 +1074,39 @@ pub const THEME_PRESETS: [ThemePreset; 29] = [
     },
     ThemePreset {
         name: "light-cornell",
-        description: "Cornell Notes (cream paper, red margin)",
-        // Paper white with the two lines a Cornell page is built from: the red
-        // margin that separates cues from notes, and the blue rule under the
-        // title. Text is ink, never a syntax hue, so a long transcript reads
-        // like a written page.
-        background: Some("#fbf7e8"),
-        normal: Some("#2f2b23"),
-        comment: Some("#6f6653"),
-        string: Some("#8a5a1f"),
-        function: Some("#2f5f8f"),
-        error: Some("#b23a34"),
-        diff_add: Some("#3a7148"),
-        diff_delete: Some("#b23a34"),
-        panel: Some("#f4efdd"),
-        // One shade off the paper, the way a ruled page reads at arm's length.
-        stripe: Some("#f4eeda"),
+        description: "Cornell Notes (cold white paper, soft ink)",
+        // A cold white page with white cue panels, the way a Cornell sheet
+        // reads under daylight: the two whites separate the columns without a
+        // hard border. Text is grey ink rather than black, so the page stays
+        // soft while every slot keeps at least 4.5:1 contrast.
+        background: Some("#f6f8fa"),
+        normal: Some("#4a545e"),
+        comment: Some("#646f7a"),
+        string: Some("#4f6b58"),
+        function: Some("#44648a"),
+        error: Some("#99504d"),
+        diff_add: Some("#4f6e59"),
+        diff_delete: Some("#99504d"),
+        panel: Some("#ffffff"),
+        // One step below the page, the way a ruled page reads at arm's length.
+        stripe: Some("#e9eef3"),
     },
     ThemePreset {
         name: "dark-cornell",
-        description: "Cornell Notes (slate board, chalk)",
-        // The same page after dark: warm slate instead of cream, chalk instead
-        // of ink, and the margin red lifted so it still reads at 5.5:1.
-        background: Some("#1c1a17"),
-        normal: Some("#e8e0cc"),
-        comment: Some("#a89c82"),
-        string: Some("#d9a05b"),
-        function: Some("#8fb8de"),
-        error: Some("#e0705f"),
-        diff_add: Some("#8fbf7f"),
-        diff_delete: Some("#e07a68"),
-        panel: Some("#24211c"),
-        stripe: Some("#221f1a"),
+        description: "Cornell Notes (black board, light grey chalk)",
+        // The same page at night: a black board with light grey chalk rather
+        // than pure white, and panels one shade up from the board. The accents
+        // keep only a trace of hue so the page reads as monochrome.
+        background: Some("#000000"),
+        normal: Some("#9a9a9a"),
+        comment: Some("#868686"),
+        string: Some("#94a094"),
+        function: Some("#9fabb8"),
+        error: Some("#b89a97"),
+        diff_add: Some("#95a695"),
+        diff_delete: Some("#b89a97"),
+        panel: Some("#141414"),
+        stripe: Some("#0b0b0b"),
     },
     ThemePreset {
         name: "light-delek",
@@ -5251,6 +5252,14 @@ persistent_mode = true
                 let contrast =
                     (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
                 assert!(contrast >= 4.5, "{name} {slot} contrast is {contrast:.2}:1");
+                // Cornell is meant to read as paper: soft ink on a page, not
+                // pure black on pure white.
+                if name.ends_with("-cornell") {
+                    assert!(
+                        contrast <= 10.0,
+                        "{name} {slot} contrast is too harsh: {contrast:.2}:1"
+                    );
+                }
             }
         }
     }
