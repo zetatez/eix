@@ -7346,6 +7346,30 @@ mod tests {
         screen
     }
 
+    /// The row `offset` below the titled border of the dialog `title`. The git
+    /// window is still drawn to its left, so the row is the dialog's line plus
+    /// whatever the window behind it shows.
+    fn dialog_row<'a>(screen: &'a str, title: &str, offset: usize) -> &'a str {
+        let lines: Vec<&str> = screen.lines().collect();
+        let index = lines
+            .iter()
+            .position(|line| line.contains(title))
+            .unwrap_or_else(|| panic!("a dialog titled {title}: {screen}"));
+        lines[index + offset]
+    }
+
+    /// Assert that `text` is drawn flush against the dialog's inner border,
+    /// where a prompt glyph would otherwise sit in front of it.
+    fn assert_no_glyph_before(row: &str, text: &str) {
+        let index = row
+            .find(text)
+            .unwrap_or_else(|| panic!("{text:?} is drawn in the dialog: {row:?}"));
+        assert!(
+            row[..index].ends_with('│'),
+            "{text:?} starts at the dialog's edge, with no glyph before it: {row:?}"
+        );
+    }
+
     #[test]
     fn ctrl_g_closes_the_window_it_opened() {
         let mut app = app_with(Vec::new());
@@ -8539,6 +8563,73 @@ mod tests {
             .find("src")
             .unwrap_or_else(|| panic!("the typed text is in the dialog: {body:?}"));
         assert!(!body[..index].ends_with('/'), "no prompt glyph: {body:?}");
+    }
+
+    /// Every dialog collects its text in the body, with the title and the hint
+    /// saying what is being typed: no prompt glyph in front of the answer.
+    #[test]
+    fn git_input_dialogs_type_without_a_prompt_glyph() {
+        let cases: [(GitChangesInputKind, &str, &str); 12] = [
+            (GitChangesInputKind::Commit, "╭ commit", "a subject"),
+            (GitChangesInputKind::Amend, "╭ amend", "a subject"),
+            (GitChangesInputKind::NewBranch, "╭ new branch", "feat/x"),
+            (
+                GitChangesInputKind::RenameBranch,
+                "╭ rename branch",
+                "feat/y",
+            ),
+            (GitChangesInputKind::NewWorktree, "╭ new worktree", "../wt"),
+            (GitChangesInputKind::Stash, "╭ stash", "a message"),
+            (GitChangesInputKind::NewTag, "╭ new tag", "v1.0.0"),
+            (GitChangesInputKind::Reword, "╭ reword", "a subject"),
+            (
+                GitChangesInputKind::CheckoutByName,
+                "╭ checkout by name",
+                "main",
+            ),
+            (
+                GitChangesInputKind::SetUpstream,
+                "╭ set upstream",
+                "origin/main",
+            ),
+            (GitChangesInputKind::PushTag, "╭ push tag", "origin"),
+            (
+                GitChangesInputKind::MoveToNewBranch,
+                "╭ move to a new branch",
+                "feat/z",
+            ),
+        ];
+        let mut app = app_with(vec![change("a.txt", Stage::Staged, 'A')]);
+        app.git_changes.enabled = true;
+        app.git_changes.fullscreen = true;
+        app.focus_git_changes();
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        for (kind, title, text) in cases {
+            // The dialogs are built with the prompt glyph the panel used to
+            // draw; rendering is what drops it, so the test sets the same state.
+            let mut input = CmdLine::new('>');
+            input.insert_str(text);
+            app.git_changes.input = Some(GitChangesInput::new(kind, input));
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+            let screen = screen_of(&terminal);
+            assert_no_glyph_before(dialog_row(&screen, title, 1), text);
+        }
+        // A commit message has a second line; it drops the glyph too.
+        let mut commit = GitChangesInput::new(GitChangesInputKind::Commit, {
+            let mut line = CmdLine::new('>');
+            line.insert_str("subject");
+            line
+        });
+        commit
+            .body
+            .as_mut()
+            .expect("a commit message has a body line")
+            .insert_str("a description");
+        app.git_changes.input = Some(commit);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_of(&terminal);
+        assert_no_glyph_before(dialog_row(&screen, "╭ commit", 3), "a description");
     }
 
     #[test]
