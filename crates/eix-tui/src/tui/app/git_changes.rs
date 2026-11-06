@@ -433,7 +433,7 @@ impl Panel {
     fn hint(self) -> &'static str {
         match self {
             Self::Files => {
-                "Space stage · u unstage · x/d discard · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
+                "Space stage · u unstage · x discard · d menu · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
             }
             Self::Worktrees => "n new · d remove",
             Self::Submodules => "Enter previews the submodule",
@@ -3180,10 +3180,11 @@ impl App {
         text.push_str("             commit or tag · apply a stash\n");
         text.push_str("  s          stash everything (files)\n");
         text.push_str("  u          unstage\n");
-        text.push_str("  x          discard menu: the selection, or its unstaged half\n");
-        text.push_str("  d          discard · drop a commit · delete a branch/tag\n");
+        text.push_str("  x          discard the selection, after confirming\n");
+        text.push_str("  d          discard menu (files) · drop a commit · delete a\n");
+        text.push_str("             branch/tag/stash row under the cursor\n");
         text.push_str("  a          stage everything, or unstage it all again\n");
-        text.push_str("  D          discard every unstaged change\n");
+        text.push_str("  D          reset menu: nuke / discard halves / reset levels\n");
         text.push_str("  v          range select (files)\n");
         text.push_str("  c          commit (files) · copy a ref name\n");
         text.push_str("  C          commit with the editor (files) · copy a commit\n");
@@ -3509,27 +3510,77 @@ impl App {
         self.run_git_changes_op(cwd, args);
     }
 
-    /// `D`: throw away every unstaged and untracked change, after asking.
-    fn discard_all(&mut self) {
-        if self
-            .git_changes
-            .changes
-            .iter()
-            .any(|change| change.stage == Stage::Staged)
-        {
-            self.status = "unstage the index first (u), then discard everything".into();
-            return;
-        }
+    /// `D`: lazygit's reset menu. Every entry acts on the whole working tree
+    /// rather than the row under the cursor, so the panel never has to guess
+    /// which change a reset meant.
+    fn reset_menu(&mut self) {
         if self.git_changes.changes.is_empty() {
-            self.status = "nothing to discard".into();
+            self.status = "nothing to reset".into();
             return;
         }
-        self.clear_range_select();
-        self.git_changes.confirm = Some(GitChangesConfirm {
-            summary: "discard every unstaged and untracked change? this cannot be undone".into(),
-            args: vec!["checkout".into(), "--".into(), ".".into()],
-            then: vec![vec!["clean".into(), "-fd".into()]],
-        });
+        let run = |args: &[&str], then: Vec<Vec<String>>| GitChangesMenuAction::Run {
+            summary: None,
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+            then,
+        };
+        let asked =
+            |summary: &str, args: &[&str], then: Vec<Vec<String>>| GitChangesMenuAction::Run {
+                summary: Some(summary.to_string()),
+                args: args.iter().map(|arg| arg.to_string()).collect(),
+                then,
+            };
+        self.open_git_changes_menu(
+            "reset".into(),
+            vec![
+                (
+                    'x',
+                    "nuke working tree · reset --hard HEAD && clean -fd".into(),
+                    asked(
+                        "nuke the working tree? staged, unstaged and untracked changes are lost",
+                        &["reset", "--hard", "HEAD"],
+                        vec![vec!["clean".into(), "-fd".into()]],
+                    ),
+                ),
+                (
+                    'u',
+                    "discard unstaged changes · checkout -- .".into(),
+                    run(&["checkout", "--", "."], Vec::new()),
+                ),
+                (
+                    'c',
+                    "discard untracked files · clean -fd".into(),
+                    run(&["clean", "-fd"], Vec::new()),
+                ),
+                (
+                    'S',
+                    "discard staged changes · stash the index, then drop it".into(),
+                    asked(
+                        "discard the staged changes? they are stashed and the stash is dropped",
+                        &["stash", "push", "--staged"],
+                        vec![vec!["stash".into(), "drop".into()]],
+                    ),
+                ),
+                (
+                    's',
+                    "soft reset · reset --soft HEAD".into(),
+                    run(&["reset", "--soft", "HEAD"], Vec::new()),
+                ),
+                (
+                    'm',
+                    "mixed reset · reset --mixed HEAD".into(),
+                    run(&["reset", "--mixed", "HEAD"], Vec::new()),
+                ),
+                (
+                    'h',
+                    "hard reset · reset --hard HEAD".into(),
+                    asked(
+                        "hard reset? unstaged changes are lost",
+                        &["reset", "--hard", "HEAD"],
+                        Vec::new(),
+                    ),
+                ),
+            ],
+        );
     }
 
     fn start_commit_input(&mut self, amend: bool) {
@@ -5540,9 +5591,15 @@ impl App {
             KeyCode::Char('u') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.unstage_selected()
             }
-            // lazygit's discard menu: `x` discards the selection, asking first.
-            KeyCode::Char('x') if !ctrl && self.git_changes.panel == Panel::Files => self
-                .open_git_changes_menu(
+            // lazygit's `x` is `confirmDiscard`: it discards the selection
+            // straight away, behind the confirmation dialog.
+            KeyCode::Char('x') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.discard_selected(false)
+            }
+            KeyCode::Char('d') if !ctrl => match self.git_changes.panel {
+                // `d` opens the discard menu, which offers the two choices by
+                // their lazygit keys: `x` everything, `u` only the worktree half.
+                Panel::Files => self.open_git_changes_menu(
                     "discard changes".into(),
                     vec![
                         (
@@ -5561,8 +5618,6 @@ impl App {
                         ),
                     ],
                 ),
-            KeyCode::Char('d') if !ctrl => match self.git_changes.panel {
-                Panel::Files => self.discard_selected(false),
                 Panel::Branches => self.delete_selected_branch(),
                 Panel::Worktrees => self.delete_selected_worktree(),
                 Panel::Stash => self.drop_selected_stash(),
@@ -5692,7 +5747,7 @@ impl App {
                 self.checkout_previous_branch()
             }
             KeyCode::Char('D') if !ctrl && self.git_changes.panel == Panel::Files => {
-                self.discard_all()
+                self.reset_menu()
             }
             // lazygit's `` ` ``: one flat list of paths instead of a tree.
             KeyCode::Char('`') if !ctrl && self.git_changes.panel == Panel::Files => {
@@ -8689,12 +8744,56 @@ mod tests {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.focus_git_changes();
         let tx = tx();
-        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx);
+        // `x` is lazygit's confirmDiscard: it asks, then acts on the selection.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
         let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
         assert_eq!(confirm.args, vec!["checkout", "--", "a.txt"]);
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
         assert!(app.git_changes.confirm.is_none(), "n cancels");
         assert!(app.git_changes.op.is_none(), "nothing ran");
+    }
+
+    /// `d` is the menu, and its `x` entry is the same discard `x` performs.
+    #[test]
+    fn d_opens_the_discard_menu_that_x_selects_from() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.focus_git_changes();
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE), &tx);
+        let menu = app.git_changes.menu.as_ref().expect("d opens a menu");
+        assert_eq!(menu.title, "discard changes");
+        let keys: Vec<char> = menu.items.iter().map(|item| item.key).collect();
+        assert_eq!(keys, vec!['x', 'u'], "lazygit's two entries");
+        assert!(
+            app.git_changes.confirm.is_none(),
+            "the menu asks before the dialog does"
+        );
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+        let confirm = app.git_changes.confirm.as_ref().expect("a prompt");
+        assert_eq!(confirm.args, vec!["checkout", "--", "a.txt"]);
+    }
+
+    /// The dialog says `Enter confirms`, so `Enter` has to start the write the
+    /// same way `y` does. Asserting the op started proves the key reached the
+    /// confirmation instead of being swallowed earlier in `handle_key`.
+    #[test]
+    fn enter_confirms_the_dialog_like_y() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.git_changes.cwd = Some(std::path::PathBuf::from("/tmp/eix-enter-confirm"));
+        app.focus_git_changes();
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.confirm.is_some(), "x asks first");
+
+        // Routed the way the event loop routes it, not straight into the git
+        // window's handler: that is where a key can go missing.
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        assert!(
+            app.git_changes.op.is_some(),
+            "Enter confirmed and started the write: {}",
+            app.status
+        );
     }
 
     #[test]
@@ -9774,7 +9873,7 @@ mod tests {
     }
 
     #[test]
-    fn capital_a_stages_everything_and_discards_ask_first() {
+    fn capital_a_stages_everything_and_capital_d_opens_the_reset_menu() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.git_changes.cwd = Some(std::path::PathBuf::from("/tmp/eix-stage-all"));
         app.focus_git_changes();
@@ -9784,9 +9883,16 @@ mod tests {
 
         app.git_changes.op = None;
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE), &tx);
-        let confirm = app.git_changes.confirm.as_ref().expect("D asks first");
-        assert_eq!(confirm.args, vec!["checkout", "--", "."]);
-        assert_eq!(confirm.then, vec![vec!["clean", "-fd"]]);
+        // lazygit's `D` is the reset menu, not a single discard: the working
+        // tree reset, the two halves on their own, and the three reset levels.
+        let menu = app.git_changes.menu.as_ref().expect("D opens a menu");
+        assert_eq!(menu.title, "reset");
+        let keys: Vec<char> = menu.items.iter().map(|item| item.key).collect();
+        assert_eq!(keys, vec!['x', 'u', 'c', 'S', 's', 'm', 'h']);
+
+        // `u` is the plain "discard unstaged" the old `D` performed.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "checkout -- . started");
     }
 
     #[test]
