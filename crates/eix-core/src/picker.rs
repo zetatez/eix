@@ -31,6 +31,8 @@ pub const KIND_GREP: &str = "grep";
 pub const KIND_IMAGES: &str = "images";
 /// Preview provider name for a session's recent conversation.
 pub const KIND_SESSION_PREVIEW: &str = "sessions";
+/// Preview provider name for the files a `/rewind` checkpoint would put back.
+pub const KIND_REWIND_PREVIEW: &str = "rewind";
 
 /// Every provider the daemon answers for `picker.query`.
 pub const DATA_KINDS: [&str; 6] = [

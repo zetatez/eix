@@ -480,9 +480,11 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   - 动作：files → 在 prompt 光标处插入 `@path`；grep → 插入 `@path:line`；git → 插入 worktree 路径或分支名；sessions → 切换/新 pane；
     commands → 执行（session / files / grep / git /
     processes / approvals / new / fork / abort / help / q）。
-- 仍待做：diff hunks provider、
-  多选（多文件插入、多 session 开 pane、多 hunk 审批）、frecency 排序与 `#` 匹配度模式、外挂
+- 仍待做：多选（多文件插入、多 session 开 pane）、frecency 排序与 `#` 匹配度模式、外挂
   `agent pick`/`fzf`、file 语法高亮预览。
+- 已补（2026-11-06）：`/diff` 的 hunk 行——每个文件行后跟它的每个 hunk 行，`Space` 勾选、
+  `Enter` 把选中的 hunk 一并 `git apply --cached`（`/diff staged` 则反向着取消暂存）。
+  同一个 picker 里勾选方向不能混用；勾选行消失时拒绝执行而不是悄悄少暂存。
 - 已补（2026-10-19）：`/model` 打开客户端生成的模型 picker（含 `id#variant` 行），
   `/agents` 打开 primary agent picker；两者都复用同一个 overlay，数据来自
   `model.list` / `agent.list`，选中后发 `session.model` / `session.agent`；`/model-plan`

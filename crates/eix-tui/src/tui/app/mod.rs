@@ -1395,6 +1395,7 @@ impl SessionView {
                                 selected: vec![true; payload.hunks.len()],
                                 hunks: payload.hunks,
                                 cursor: 0,
+                                diagnostics: payload.diagnostics,
                             });
                         }
                     }
@@ -1415,6 +1416,9 @@ impl SessionView {
                                 selected: vec![true; payload.hunks.len()],
                                 hunks: payload.hunks,
                                 cursor: 0,
+                                // A staged patch is checked when it is
+                                // proposed, not when it is decided.
+                                diagnostics: Vec::new(),
                             });
                         }
                     }
@@ -1592,6 +1596,7 @@ impl PickerKind {
         match self {
             Self::Files => Some(eix_core::KIND_FILES),
             Self::Sessions => Some(eix_core::KIND_SESSION_PREVIEW),
+            Self::Rewind => Some(eix_core::KIND_REWIND_PREVIEW),
             _ => None,
         }
     }
@@ -1672,7 +1677,9 @@ impl PickerKind {
             Self::Interrupt => "Enter apply · ↑/↓ select · Esc close",
             Self::Ask => "Enter apply · ↑/↓ select · Esc close",
             Self::Editor => "Enter apply · ↑/↓ select · Esc close",
-            Self::Diff => "type to search · Enter open · preview on the right · Esc close",
+            Self::Diff => {
+                "type to search · Space picks a hunk · Enter stages the picks (or opens the file) · Esc close"
+            }
         }
     }
 }
@@ -1753,6 +1760,9 @@ struct Picker {
     preview: PickerPreview,
     /// Request queued by the last draw; the event loop sends it after drawing.
     preview_request: Option<(String, Option<String>, String)>,
+    /// Row values picked with `Space`. Only the diff picker uses it, where a
+    /// row is one hunk and picking several stages them in one `git apply`.
+    marks: Vec<String>,
 }
 
 impl Picker {
@@ -1770,6 +1780,7 @@ impl Picker {
             loading: false,
             preview: PickerPreview::default(),
             preview_request: None,
+            marks: Vec::new(),
         }
     }
 
@@ -1825,6 +1836,9 @@ struct PendingApproval {
     selected: Vec<bool>,
     /// Highlighted row in the action list.
     cursor: usize,
+    /// Errors the pending write would introduce, from the language server.
+    /// Empty when no server handled the file or the patch added no error.
+    diagnostics: Vec<eix_core::LspDiagnosticInfo>,
 }
 
 /// A row in the approval card's action list. The first action is the
@@ -2472,14 +2486,6 @@ pub struct App {
     models: Vec<ModelInfo>,
     /// Latest `mcp.list` rows, used by the MCP picker's Space toggle.
     mcp_servers: Vec<eix_core::McpServerInfo>,
-    /// Status-bar usage meter for the focused pane.
-    status_meter: Option<insights::Meter>,
-    /// `(session id, events_rev)` the meter was built from. Reading the
-    /// transcript costs a walk plus a JSON parse per step, so it only runs when
-    /// the focused pane actually changed.
-    status_meter_key: Option<(String, u64)>,
-    /// Cost the daemon reported for each session's last finished turn.
-    turn_costs: HashMap<String, f64>,
     sessions: Vec<Session>,
     selected: usize,
     /// Open panes in a stable order. Focus moves to the previous/next pane or
@@ -3201,19 +3207,63 @@ fn agent_picker_items(agents: &[eix_core::AgentSpec]) -> Vec<PickerItem> {
         .collect()
 }
 
-/// Rows for `/diff`: one per file, with that file's unified diff as preview.
-fn diff_picker_items(diff: &str, notes: &[String]) -> Vec<PickerItem> {
+/// Value prefix of a hunk row in the diff picker: the row stages its hunk.
+const DIFF_HUNK_PREFIX: &str = "<hunk>";
+/// Same, for a row that would unstage: `/diff staged` reads the index.
+const DIFF_HUNK_STAGED_PREFIX: &str = "<hunk-staged>";
+/// Separates the file path from the hunk number inside a hunk row's value. A
+/// control character, so no real path can collide with it.
+const DIFF_HUNK_SEPARATOR: char = '\u{1}';
+
+/// `(path, staged)` for a diff picker hunk row, `None` for any other row.
+fn diff_hunk_row(value: &str) -> Option<(&str, bool)> {
+    let (rest, staged) = match value.strip_prefix(DIFF_HUNK_STAGED_PREFIX) {
+        Some(rest) => (rest, true),
+        None => (value.strip_prefix(DIFF_HUNK_PREFIX)?, false),
+    };
+    let (path, _) = rest.rsplit_once(DIFF_HUNK_SEPARATOR)?;
+    Some((path, staged))
+}
+
+/// One `git apply` patch from the picked hunk rows: the direction (true means
+/// unstage) and the concatenated patch. `None` when nothing was picked, a pick
+/// no longer exists, or the picks mix both directions — `git apply` takes one
+/// direction per invocation.
+fn picked_hunk_patch(items: &[PickerItem], marks: &[String]) -> Option<(bool, String)> {
+    let mut direction: Option<bool> = None;
+    let mut patch = String::new();
+    for mark in marks {
+        let (_, staged) = diff_hunk_row(mark)?;
+        match direction {
+            Some(existing) if existing != staged => return None,
+            Some(_) => {}
+            None => direction = Some(staged),
+        }
+        let item = items.iter().find(|item| &item.value == mark)?;
+        patch.push_str(item.preview.as_deref()?);
+        if !patch.ends_with('\n') {
+            patch.push('\n');
+        }
+    }
+    direction
+        .filter(|_| !patch.is_empty())
+        .map(|staged| (staged, patch))
+}
+
+/// Rows for `/diff`: one per file with that file's unified diff as preview,
+/// followed by one row per hunk so a single change can be staged on its own.
+fn diff_picker_items(diff: &str, notes: &[String], staged: bool) -> Vec<PickerItem> {
     let mut items = Vec::new();
     let mut section: Vec<&str> = Vec::new();
     for line in diff.lines() {
         if line.starts_with("diff --git ") && !section.is_empty() {
-            push_diff_item(&mut items, &section);
+            push_diff_item(&mut items, &section, staged);
             section.clear();
         }
         section.push(line);
     }
     if !section.is_empty() {
-        push_diff_item(&mut items, &section);
+        push_diff_item(&mut items, &section, staged);
     }
     if !notes.is_empty() {
         items.push(
@@ -3234,7 +3284,7 @@ fn diff_picker_items(diff: &str, notes: &[String]) -> Vec<PickerItem> {
     items
 }
 
-fn push_diff_item(items: &mut Vec<PickerItem>, section: &[&str]) {
+fn push_diff_item(items: &mut Vec<PickerItem>, section: &[&str], staged: bool) {
     let header = section.first().copied().unwrap_or_default();
     let path = diff_section_path(section, header);
     let added = section
@@ -3253,10 +3303,56 @@ fn push_diff_item(items: &mut Vec<PickerItem>, section: &[&str]) {
     };
     items.push(
         PickerItem::new(path.clone())
-            .with_label(path)
+            .with_label(path.clone())
             .with_detail(detail)
             .with_preview(section.join("\n")),
     );
+    items.extend(diff_hunk_rows(section, &path, staged));
+}
+
+/// Split one file's section into hunk rows, each carrying a patch `git apply`
+/// accepts on its own: the file header plus exactly one `@@` block.
+fn diff_hunk_rows(section: &[&str], path: &str, staged: bool) -> Vec<PickerItem> {
+    let Some(first) = section.iter().position(|line| line.starts_with("@@")) else {
+        // A binary section, or a pure rename: nothing to stage by hunk.
+        return Vec::new();
+    };
+    let header = &section[..first];
+    let starts: Vec<usize> = section
+        .iter()
+        .enumerate()
+        .skip(first)
+        .filter(|(_, line)| line.starts_with("@@"))
+        .map(|(index, _)| index)
+        .collect();
+    let prefix = if staged {
+        DIFF_HUNK_STAGED_PREFIX
+    } else {
+        DIFF_HUNK_PREFIX
+    };
+    starts
+        .iter()
+        .enumerate()
+        .map(|(number, &start)| {
+            let end = starts.get(number + 1).copied().unwrap_or(section.len());
+            let body = &section[start..end];
+            let added = body.iter().filter(|line| line.starts_with('+')).count();
+            let removed = body.iter().filter(|line| line.starts_with('-')).count();
+            let mut patch = String::new();
+            for line in header.iter().chain(body.iter()) {
+                patch.push_str(line);
+                patch.push('\n');
+            }
+            PickerItem::new(format!("{prefix}{path}{DIFF_HUNK_SEPARATOR}{}", number + 1))
+                .with_label(format!(
+                    "    hunk {}  {}",
+                    number + 1,
+                    body.first().copied().unwrap_or_default()
+                ))
+                .with_detail(format!("+{added} -{removed}"))
+                .with_preview(patch)
+        })
+        .collect()
 }
 
 fn diff_section_path(section: &[&str], header: &str) -> String {
@@ -3586,6 +3682,9 @@ struct ApprovalParams {
     scopes: Vec<String>,
     #[serde(default = "default_allow_always")]
     allow_always: bool,
+    /// Errors the pending write would introduce, from the language server.
+    #[serde(default)]
+    diagnostics: Vec<eix_core::LspDiagnosticInfo>,
 }
 
 #[derive(Deserialize)]
@@ -5079,6 +5178,15 @@ impl App {
                 .min(actions.len().saturating_sub(action_rows))
         };
         let diff_budget = capacity.saturating_sub(summary_rows + action_rows + hint_rows);
+        // An error the patch would introduce is the reason to stop reading the
+        // diff, so it claims rows before the diff does instead of scrolling
+        // away with it.
+        let diagnostic_rows = if approval.diagnostics.is_empty() {
+            0
+        } else {
+            (approval.diagnostics.len() + 1).min(diff_budget)
+        };
+        let diff_budget = diff_budget.saturating_sub(diagnostic_rows);
         let diff_reserve = usize::from(diff_len > 0 && diff_budget > 0);
         // File changes use the whole review budget: the card is the primary
         // vimdiff-style view for apply_patch. Other tools keep the
@@ -5093,7 +5201,12 @@ impl App {
         let truncated = diff_len > shown && diff_budget > 0;
         // Leave the pane's title row visible and never underflow `y` on a pane
         // that starts at the top of the screen.
-        let content_rows = summary_rows + action_rows + shown + usize::from(truncated) + hint_rows;
+        let content_rows = summary_rows
+            + action_rows
+            + shown
+            + usize::from(truncated)
+            + diagnostic_rows
+            + hint_rows;
         let height = (content_rows + 2).min(max_height).max(3) as u16;
         let rect = Rect {
             x: area.x + 1,
@@ -5166,6 +5279,38 @@ impl App {
                 "… diff truncated",
                 Style::default().fg(composer_muted(theme)),
             )));
+        }
+        // Errors the patch would introduce. Shown as the language server reads
+        // the post-patch buffer, so the count is what the write would add, not
+        // what the file already had.
+        if diagnostic_rows > 0 {
+            let count = approval.diagnostics.len();
+            lines.push(Line::from(Span::styled(
+                truncate(
+                    &format!(
+                        "✖ this patch introduces {count} error{}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    inner,
+                ),
+                Style::default()
+                    .fg(composer_danger(theme))
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for diagnostic in approval.diagnostics.iter().take(diagnostic_rows - 1) {
+                let path = diagnostic
+                    .path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("?");
+                lines.push(Line::from(Span::styled(
+                    truncate(
+                        &format!("  {path}:{}: {}", diagnostic.line + 1, diagnostic.message),
+                        inner,
+                    ),
+                    Style::default().fg(composer_danger(theme)),
+                )));
+            }
         }
         let selected_bg = composer_warn(theme);
         let selected_style = Style::default()

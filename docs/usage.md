@@ -187,6 +187,20 @@ The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
 High-risk patches open a **per-hunk** diff, and both approve and deny accept a reason. `Space a`
 opens the cross-session approval inbox. Without the TUI, use the CLI:
 
+When a language server handles the file, the card also lists the errors the patch would *introduce*,
+read from the post-patch buffer before anything is written: the server is handed the new text, asked
+for diagnostics, and then put back on the bytes on disk. Only errors are counted, and only ones the
+file did not already have (matched by message, so an edit that shifts later lines does not make every
+error look new). The line is advice, not a veto: Approve stays the first action. No server, no new
+error, or a check that takes longer than four seconds simply leaves the line out.
+
+`/diff` opens the working-tree diff as a picker, one row per file followed by one row per hunk.
+`Space` picks hunks (a check mark stays on the row across scrolling and filtering), and `Enter`
+stages every picked hunk in one `git apply --cached`; `Enter` on a hunk with nothing picked stages
+just that hunk. `/diff staged` reads the index instead, so the same rows unstage. Picks cannot mix
+directions in one apply, and a pick whose row disappeared (the diff changed underneath) is refused
+rather than silently applying a partial selection.
+
 `/interrupt` decides how eagerly a card waiting on you may pull you away. The policy is stored on
 the session (`session.interrupt` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP), so every
 client attached to it agrees. It never changes whether the daemon asks.

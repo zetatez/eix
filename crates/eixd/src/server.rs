@@ -1406,6 +1406,8 @@ struct ApprovalCard {
     scopes: Vec<String>,
     allow_always: bool,
     created_ms: i64,
+    /// Errors the pending write would introduce, from the language server.
+    diagnostics: Vec<eix_core::LspDiagnosticInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -4973,6 +4975,49 @@ impl Daemon {
                             .events_before_async(&params.value, u64::MAX, fetch)
                             .await?;
                         crate::picker::session_preview(&params.value, &events, Some(wanted))
+                    }
+                    eix_core::KIND_REWIND_PREVIEW => {
+                        // `value` is the checkpoint's user-message sequence, so
+                        // the preview can replay exactly what a rewind there
+                        // would put back: the snapshots captured at or after it.
+                        let session_id = params.session_id.as_deref().ok_or_else(|| {
+                            rpc("invalid_params", "session_id is required for rewind")
+                        })?;
+                        let session = self.require_session(session_id)?;
+                        let at_seq = params.value.parse::<u64>().map_err(|_| {
+                            rpc(
+                                "invalid_params",
+                                format!("checkpoint {:?} is not a sequence", params.value),
+                            )
+                        })?;
+                        let mut files: Vec<(std::path::PathBuf, bool)> = Vec::new();
+                        for event in self
+                            .store
+                            .events_after_kind_async(
+                                &session.id,
+                                at_seq.saturating_sub(1),
+                                EventKind::Snapshot,
+                            )
+                            .await?
+                        {
+                            let Ok(snapshot) =
+                                serde_json::from_value::<SnapshotPayload>(event.payload)
+                            else {
+                                continue;
+                            };
+                            if !snapshot.ok || snapshot.snapshot_id.is_empty() {
+                                continue;
+                            }
+                            for file in self
+                                .snapshots
+                                .files(&session.id, &snapshot.snapshot_id)
+                                .await
+                                .unwrap_or_default()
+                            {
+                                files.push((file.path, file.existed));
+                            }
+                        }
+                        crate::picker::rewind_preview(&params.value, &files)
                     }
                     other => {
                         return Err(rpc(
@@ -13021,6 +13066,60 @@ impl Daemon {
             }
             _ => None,
         };
+        // A patch that would introduce a compile error is worth seeing before
+        // it is approved, not after. The language server is handed the
+        // post-patch buffer, so the check costs round trips and no write; the
+        // document is put back on the real bytes afterwards. The whole check is
+        // time-boxed, and it never installs a missing server: a slow download
+        // must not turn "may I apply this patch?" into a wait.
+        let mut diagnostics: Vec<eix_core::LspDiagnosticInfo> = Vec::new();
+        if let Some(ops) = patch_ops.as_ref() {
+            let candidates: Vec<&tools::PatchOp> = ops
+                .iter()
+                .filter(|op| !op.delete && crate::lsp::LspSet::handles(&config, &op.path))
+                .take(3)
+                .collect();
+            if !candidates.is_empty() {
+                let mut lsp = self.lsp.lock().await;
+                let check = async {
+                    let mut found = Vec::new();
+                    for op in candidates {
+                        let Ok(before) = lsp.diagnostics_with(&config, &cwd, &op.path, false).await
+                        else {
+                            continue;
+                        };
+                        let Ok(after) = lsp
+                            .diagnostics_for_text_with(
+                                &config,
+                                &cwd,
+                                &op.path,
+                                op.new.clone(),
+                                false,
+                            )
+                            .await
+                        else {
+                            continue;
+                        };
+                        // Leave the server reading what is actually on disk.
+                        let _ = lsp.diagnostics_with(&config, &cwd, &op.path, false).await;
+                        for diagnostic in crate::lsp::new_errors(&before, &after) {
+                            found.push(eix_core::LspDiagnosticInfo {
+                                path: op.path.clone(),
+                                line: diagnostic.line,
+                                character: diagnostic.character,
+                                severity: diagnostic.severity.to_string(),
+                                message: diagnostic.message,
+                            });
+                        }
+                    }
+                    found
+                };
+                diagnostics = tokio::time::timeout(std::time::Duration::from_secs(4), check)
+                    .await
+                    .unwrap_or_default();
+                diagnostics.truncate(3);
+            }
+        }
         let hunks: Vec<eix_core::HunkInfo> = Vec::new();
         let (responder, receiver) = oneshot::channel();
         // Full is the user's blanket opt-in: escalating a command (or matching
@@ -13088,6 +13187,7 @@ impl Daemon {
                     scopes,
                     allow_always,
                     created_ms: now_ms(),
+                    diagnostics,
                 },
                 agent,
                 responder,
@@ -13218,6 +13318,7 @@ impl Daemon {
                 scopes: payload.scopes.clone(),
                 agent_id: agent.map(|agent| agent.session_id.clone()),
                 agent_name: agent.map(|agent| agent.name.clone()),
+                diagnostics: payload.diagnostics.clone(),
             }),
         )?;
         self.emit_event(&event);

@@ -365,6 +365,11 @@ pub struct ApprovalRequiredPayload {
     /// Display name of that child, for example `parent/scout-1`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_name: Option<String>,
+    /// Errors the pending patch would introduce, as the language server reads
+    /// the post-patch buffer. Empty when no server handles the file, when the
+    /// patch adds no new error, or when diagnostics are disabled.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<crate::LspDiagnosticInfo>,
 }
 
 /// A forwarded approval was answered, denied or cancelled. Replay uses this to

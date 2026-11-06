@@ -1064,7 +1064,21 @@ impl App {
                             }
                             _ => item.label.clone(),
                         };
-                        let mut spans = vec![Span::styled(label, label_style)];
+                        let mut spans = Vec::new();
+                        // A picked hunk in the diff picker is what Enter will
+                        // stage, so the mark has to survive scrolling and
+                        // filtering: it belongs to the row, not the cursor.
+                        if kind == PickerKind::Diff
+                            && picker.marks.iter().any(|mark| *mark == item.value)
+                        {
+                            spans.push(Span::styled(
+                                "✓ ",
+                                Style::default()
+                                    .fg(composer_success(self.theme))
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        spans.push(Span::styled(label, label_style));
                         if let Some(detail) = &item.detail {
                             if kind != PickerKind::Timeline && !detail.is_empty() {
                                 spans.push(Span::styled(
@@ -1094,6 +1108,9 @@ impl App {
         let value = match picker.kind {
             PickerKind::Sessions => self.sessions.get(index).map(|session| session.id.clone()),
             PickerKind::Files => picker.items.get(index).map(|item| item.value.clone()),
+            // The row value is the checkpoint's user-message sequence, which is
+            // exactly what the daemon needs to replay the snapshots after it.
+            PickerKind::Rewind => picker.items.get(index).map(|item| item.value.clone()),
             _ => None,
         };
         let Some(value) = value else {
@@ -1102,7 +1119,7 @@ impl App {
         if picker.preview.key.as_deref() == Some(value.as_str()) {
             return;
         }
-        let session_id = if picker.kind == PickerKind::Files {
+        let session_id = if matches!(picker.kind, PickerKind::Files | PickerKind::Rewind) {
             let Some(session_id) = self.focused_session_id() else {
                 return;
             };
@@ -1417,6 +1434,27 @@ impl App {
                 }
                 if picker.preview.loading {
                     return vec!["loading file…".into()];
+                }
+                let Some(item) = picker.items.get(index) else {
+                    return Vec::new();
+                };
+                item.preview
+                    .as_ref()
+                    .map(|preview| preview_head(preview, height))
+                    .unwrap_or_else(|| vec![item.label.clone()])
+            }
+            // What a rewind would put back, from the daemon's snapshots. Until
+            // that reply lands the row's own preview (the message being
+            // rewound to) stands in, so the pane is never blank.
+            PickerKind::Rewind => {
+                if let Some(text) = &picker.preview.text {
+                    return preview_head(text, height);
+                }
+                if let Some(error) = &picker.preview.error {
+                    return vec![format!("snapshot preview: {error}")];
+                }
+                if picker.preview.loading {
+                    return vec!["reading snapshots…".into()];
                 }
                 let Some(item) = picker.items.get(index) else {
                     return Vec::new();

@@ -33,9 +33,6 @@ impl App {
             subagent_concurrency: eix_core::DEFAULT_MAX_PARALLEL_SUBAGENTS,
             models: Vec::new(),
             mcp_servers: Vec::new(),
-            status_meter: None,
-            status_meter_key: None,
-            turn_costs: HashMap::new(),
             sessions: Vec::new(),
             selected: 0,
             views: Vec::new(),
@@ -417,7 +414,6 @@ impl App {
         self.refresh_git_branch();
         self.refresh_git_changes();
         self.sync_stats(tx);
-        self.sync_status_meter();
         self.sync_draft(tx);
         self.flush_picker_query(tx);
         self.flush_queues(tx);

@@ -1394,6 +1394,10 @@ struct GitChangesMenu {
     title: String,
     items: Vec<GitChangesMenuItem>,
     selected: usize,
+    /// First item drawn. A window shorter than the menu scrolls instead of
+    /// dropping the popup: the keys are already owned by the menu, so a menu
+    /// that is on screen is the only way to see what they will pick.
+    offset: usize,
 }
 
 struct GitChangesMenuItem {
@@ -1575,6 +1579,14 @@ impl App {
     /// `q`) brings the sessions back, so nothing has to be unwound.
     pub(super) fn git_changes_preview_active(&self) -> bool {
         self.git_changes.enabled && self.focus == Focus::GitChanges
+    }
+
+    /// True while a git write is in flight. Exposed so callers (and tests) can
+    /// tell "the command was issued" from "it finished" without reaching into
+    /// the private op channel.
+    #[cfg(test)]
+    pub(super) fn git_changes_busy(&self) -> bool {
+        self.git_changes.op.is_some()
     }
 
     /// Rebuild the pane preview when the cursor moved to another row, or the
@@ -1917,15 +1929,27 @@ impl App {
 
     /// lazygit's action menus, drawn over the window the way its own pop up.
     pub(super) fn draw_git_changes_menu(&mut self, frame: &mut Frame, area: Rect) {
-        let Some(menu) = self.git_changes.menu.as_ref() else {
-            return;
-        };
         let theme = self.theme;
         let width = area.width.saturating_sub(8).clamp(24, 72).min(area.width);
-        let height = menu.items.len() as u16 + 2;
-        if width < 8 || area.height < height {
+        if width < 8 || area.height < 3 {
             return;
         }
+        // The window decides how tall the popup may be. A menu taller than the
+        // window scrolls instead of vanishing: the keys already belong to it, so
+        // a menu that is off screen would swallow input with nothing to see.
+        let room = area.height.saturating_sub(2) as usize;
+        let Some(menu) = self.git_changes.menu.as_mut() else {
+            return;
+        };
+        let rows = room.min(menu.items.len()).max(1);
+        if menu.selected < menu.offset {
+            menu.offset = menu.selected;
+        }
+        if menu.selected >= menu.offset + rows {
+            menu.offset = menu.selected + 1 - rows;
+        }
+        let offset = menu.offset;
+        let height = menu.items.len().min(rows) as u16 + 2;
         let rect = centered(area, width, height);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -1943,8 +1967,11 @@ impl App {
         let inner = block.inner(rect);
         frame.render_widget(Clear, rect);
         frame.render_widget(block, rect);
-        let rows = inner.height as usize;
-        for (index, item) in menu.items.iter().enumerate().take(rows) {
+        let drawn = inner.height as usize;
+        for (row, index) in (offset..).take(drawn).enumerate() {
+            let Some(item) = menu.items.get(index) else {
+                break;
+            };
             let style = if index == menu.selected {
                 Style::default()
                     .bg(git_changes_selection(theme, true))
@@ -1958,7 +1985,7 @@ impl App {
             );
             frame.render_widget(
                 Paragraph::new(text).style(style),
-                Rect::new(inner.x, inner.y + index as u16, inner.width, 1),
+                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
             );
         }
     }
@@ -2334,7 +2361,7 @@ impl App {
         }
     }
 
-    fn git_changes_cwd(&self) -> Option<std::path::PathBuf> {
+    pub(super) fn git_changes_cwd(&self) -> Option<std::path::PathBuf> {
         self.focused_view()
             .map(|view| view.session.cwd.clone())
             .or_else(|| {
@@ -4284,7 +4311,7 @@ impl App {
 
     /// Same as [`App::run_git_changes_op`], with a patch on stdin: `git apply`
     /// reads the hunk to stage from there instead of a file on disk.
-    fn run_git_changes_op_with_stdin(
+    pub(super) fn run_git_changes_op_with_stdin(
         &mut self,
         cwd: std::path::PathBuf,
         args: Vec<String>,
@@ -4736,6 +4763,7 @@ impl App {
                 .map(|(key, label, action)| GitChangesMenuItem { key, label, action })
                 .collect(),
             selected: 0,
+            offset: 0,
         });
         self.status = "j/k move · Enter picks · Esc closes".into();
     }
@@ -8793,6 +8821,49 @@ mod tests {
             app.git_changes.op.is_some(),
             "Enter confirmed and started the write: {}",
             app.status
+        );
+    }
+
+    /// A menu taller than the window scrolls instead of disappearing. It owns
+    /// the keys either way, so a popup that drew nothing would swallow input
+    /// with nothing on screen to explain it.
+    #[test]
+    fn a_menu_taller_than_the_window_scrolls_instead_of_vanishing() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.git_changes.enabled = true;
+        app.git_changes.fullscreen = true;
+        app.focus_git_changes();
+        // `D` opens the seven-entry reset menu; eight rows cannot hold it.
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('D'), KeyModifiers::NONE), &tx);
+        assert_eq!(
+            app.git_changes.menu.as_ref().map(|menu| menu.items.len()),
+            Some(7)
+        );
+
+        let backend = ratatui::backend::TestBackend::new(80, 8);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_of(&terminal);
+        assert!(screen.contains("nuke working tree"), "first row: {screen}");
+        assert!(
+            !screen.contains("hard reset"),
+            "later rows wait below the fold: {screen}"
+        );
+
+        // Walking down scrolls the window rather than moving the cursor off it.
+        for _ in 0..6 {
+            app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+            terminal.draw(|frame| app.draw(frame)).unwrap();
+        }
+        let screen = screen_of(&terminal);
+        assert!(
+            screen.contains("hard reset"),
+            "scrolled to the end: {screen}"
+        );
+        assert!(
+            !screen.contains("nuke working tree"),
+            "the first row has scrolled away: {screen}"
         );
     }
 

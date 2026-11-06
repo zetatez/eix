@@ -27,16 +27,6 @@ pub(super) const DEFAULT_WIDTH: usize = 74;
 /// the least interesting part.
 const TOP_TOOLS: usize = 6;
 const TOP_FILES: usize = 8;
-/// Steps the status-bar meter traces. Sixteen steps is a full screen of tool
-/// calls; older ones have already been answered by the totals beside the trace.
-const METER_STEPS: usize = 16;
-/// Cells the meter spends on the trace. Two braille dots share one cell, so
-/// eight cells carry the sixteen steps at one dot per step.
-const METER_WIDTH: usize = 8;
-/// Events the meter reads back before giving up on finding the turn's start.
-/// A turn with more tool traffic than this has its trace truncated rather than
-/// making every status-bar draw walk a transcript that never ends.
-const METER_SCAN_LIMIT: usize = 512;
 
 /// `/stats` is a sidebar, so its width is a share of the frame rather than a
 /// dialog size: a fifth of the terminal, floored so a narrow terminal still has
@@ -107,65 +97,6 @@ pub(super) struct StepUsage {
     pub prompt: u64,
     pub cached: u64,
     pub total: u64,
-}
-
-/// What the status bar reports while (or after) a turn runs.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub(super) struct Meter {
-    /// One-row braille trace of the trailing turn, oldest step first.
-    pub spark: String,
-    /// Tokens billed across those steps.
-    pub tokens: u64,
-}
-
-/// Usage for the status bar, read from the end of the log backwards.
-///
-/// The trace covers one turn: reading stops at the user message that started
-/// it, so the meter always describes the turn that is running (or the one that
-/// ran last) instead of shrinking into the noise of the whole session. Steps
-/// that reported no tokens are skipped rather than drawn as troughs.
-pub(super) fn meter(events: &[SessionEvent]) -> Option<Meter> {
-    let mut steps: Vec<f64> = Vec::new();
-    let mut tokens = 0u64;
-    for event in events.iter().rev().take(METER_SCAN_LIMIT) {
-        match event.kind {
-            EventKind::UserMessage => break,
-            EventKind::AssistantMessage => {
-                let Some(usage) = event.payload.get("usage").and_then(|usage| {
-                    serde_json::from_value::<eix_core::Usage>(usage.clone()).ok()
-                }) else {
-                    continue;
-                };
-                let total = if usage.total_tokens > 0 {
-                    usage.total_tokens
-                } else {
-                    usage.prompt_tokens.saturating_add(usage.completion_tokens)
-                };
-                if total == 0 {
-                    continue;
-                }
-                tokens = tokens.saturating_add(total);
-                steps.push(total as f64);
-                if steps.len() == METER_STEPS {
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    if steps.is_empty() {
-        return None;
-    }
-    steps.reverse();
-    let max = steps.iter().copied().fold(0.0, f64::max);
-    // One dot column per step: braille packs two columns into a cell, so the
-    // chart is asked for half as many cells as there are steps.
-    let width = steps.len().div_ceil(2).clamp(1, METER_WIDTH);
-    let spark = braille_chart(&steps, max, width, 1)
-        .pop()
-        .map(|row| row.trim_end().to_string())
-        .unwrap_or_default();
-    Some(Meter { spark, tokens })
 }
 
 #[derive(Debug, Clone)]
@@ -965,7 +896,7 @@ fn braille_chart(values: &[f64], max: f64, width: usize, height: usize) -> Vec<S
 
 /// Compact token counts: `912`, `4.2k`, `1.3M`. Small numbers stay exact
 /// because a budget report is read closely.
-pub(super) fn human(tokens: usize) -> String {
+fn human(tokens: usize) -> String {
     match tokens {
         0..=999 => tokens.to_string(),
         1_000..=999_999 => format!("{:.1}k", tokens as f64 / 1_000.0),

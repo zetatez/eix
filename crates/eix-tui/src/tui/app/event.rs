@@ -1277,7 +1277,8 @@ impl App {
                     return;
                 }
                 if let Some(picker) = &mut self.picker {
-                    picker.set_items(diff_picker_items(&result.diff, &result.notes));
+                    picker.set_items(diff_picker_items(&result.diff, &result.notes, staged));
+                    picker.marks.clear();
                     picker.loading = false;
                 }
                 let mut status = if staged {

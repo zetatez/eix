@@ -84,6 +84,25 @@ impl Diagnostic {
     }
 }
 
+/// Errors `after` has that `before` did not, matched on message rather than
+/// position: an edit shifts every later line, so the same error would look new
+/// on a line-by-line comparison. Counts are compared, so two identical messages
+/// stay distinguishable from one.
+pub fn new_errors(before: &[Diagnostic], after: &[Diagnostic]) -> Vec<Diagnostic> {
+    let mut budget: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for diagnostic in before.iter().filter(|item| item.severity == "error") {
+        *budget.entry(diagnostic.message.as_str()).or_default() += 1;
+    }
+    let mut fresh = Vec::new();
+    for diagnostic in after.iter().filter(|item| item.severity == "error") {
+        match budget.get_mut(diagnostic.message.as_str()) {
+            Some(left) if *left > 0 => *left -= 1,
+            _ => fresh.push(diagnostic.clone()),
+        }
+    }
+    fresh
+}
+
 struct Client {
     _child: Child,
     stdin: ChildStdin,
@@ -239,10 +258,22 @@ impl Client {
     }
 
     async fn open_document(&mut self, path: &Path, language_id: &str) -> Result<String> {
-        let uri = path_to_uri(path);
         let text = tokio::fs::read_to_string(path)
             .await
             .with_context(|| format!("cannot read {} for LSP", path.display()))?;
+        self.sync_document(path, language_id, text).await
+    }
+
+    /// Push `text` as the document's current contents. The server sees the
+    /// buffer, not the file, which is what lets an approval card check a patch
+    /// before anything is written.
+    async fn sync_document(
+        &mut self,
+        path: &Path,
+        language_id: &str,
+        text: String,
+    ) -> Result<String> {
+        let uri = path_to_uri(path);
         if let Some(version) = self.versions.get_mut(&uri) {
             *version += 1;
             let version = *version;
@@ -288,6 +319,19 @@ impl Client {
 
     async fn diagnostics(&mut self, path: &Path, language_id: &str) -> Result<Vec<Diagnostic>> {
         let uri = self.open_document(path, language_id).await?;
+        let deadline = Instant::now() + self.timeout.min(Duration::from_secs(2));
+        self.collect(deadline, Duration::from_millis(500)).await?;
+        Ok(self.diagnostics.remove(&uri).unwrap_or_default())
+    }
+
+    /// Diagnostics for `text` as if it were already on disk.
+    async fn diagnostics_for_text(
+        &mut self,
+        path: &Path,
+        language_id: &str,
+        text: String,
+    ) -> Result<Vec<Diagnostic>> {
+        let uri = self.sync_document(path, language_id, text).await?;
         let deadline = Instant::now() + self.timeout.min(Duration::from_secs(2));
         self.collect(deadline, Duration::from_millis(500)).await?;
         Ok(self.diagnostics.remove(&uri).unwrap_or_default())
@@ -363,17 +407,67 @@ impl LspSet {
         cwd: &Path,
         path: &Path,
     ) -> Result<Vec<Diagnostic>> {
+        self.diagnostics_with(config, cwd, path, config.lsp.auto_install)
+            .await
+    }
+
+    /// Like [`diagnostics`](Self::diagnostics), with the install decision made
+    /// by the caller. A pre-write check passes `false`: an approval card must
+    /// not turn into a background download because the file is new to eix.
+    pub async fn diagnostics_with(
+        &mut self,
+        config: &Config,
+        cwd: &Path,
+        path: &Path,
+        auto_install: bool,
+    ) -> Result<Vec<Diagnostic>> {
         let Some((name, server)) = server_for(config, path) else {
             return Ok(Vec::new());
         };
         let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let key = (name.to_string(), root.clone());
-        self.ensure_client(name, server, &root, config.lsp.auto_install)
+        self.ensure_client(name, server, &root, auto_install)
             .await?;
         let client = self.clients.get_mut(&key).expect("inserted above");
         let language_id = language_id(server, path);
         let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
         client.diagnostics(&path, &language_id).await
+    }
+
+    /// Diagnostics for `text` as if it were already on disk, for a write that
+    /// has not happened yet.
+    pub async fn diagnostics_for_text(
+        &mut self,
+        config: &Config,
+        cwd: &Path,
+        path: &Path,
+        text: String,
+    ) -> Result<Vec<Diagnostic>> {
+        self.diagnostics_for_text_with(config, cwd, path, text, config.lsp.auto_install)
+            .await
+    }
+
+    /// Like [`diagnostics_for_text`](Self::diagnostics_for_text), with the
+    /// install decision made by the caller.
+    pub async fn diagnostics_for_text_with(
+        &mut self,
+        config: &Config,
+        cwd: &Path,
+        path: &Path,
+        text: String,
+        auto_install: bool,
+    ) -> Result<Vec<Diagnostic>> {
+        let Some((name, server)) = server_for(config, path) else {
+            return Ok(Vec::new());
+        };
+        let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+        let key = (name.to_string(), root.clone());
+        self.ensure_client(name, server, &root, auto_install)
+            .await?;
+        let client = self.clients.get_mut(&key).expect("inserted above");
+        let language_id = language_id(server, path);
+        let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        client.diagnostics_for_text(&path, &language_id, text).await
     }
 
     /// Read-only navigation queries. Coordinates are one-based UTF-16 units.
@@ -914,6 +1008,49 @@ mod tests {
             path_to_uri(Path::new("/tmp/a b#c.rs")),
             "file:///tmp/a%20b%23c.rs"
         );
+    }
+
+    fn diagnostic(line: u32, severity: &'static str, message: &str) -> Diagnostic {
+        Diagnostic {
+            line,
+            character: 0,
+            severity,
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn only_errors_the_patch_adds_are_reported() {
+        let before = vec![
+            diagnostic(0, "error", "mismatched types"),
+            diagnostic(4, "warning", "unused variable"),
+        ];
+        // The edit moves the old error down and adds one of its own. Matching on
+        // message rather than position is what keeps the shifted error quiet.
+        let after = vec![
+            diagnostic(9, "error", "mismatched types"),
+            diagnostic(2, "error", "cannot find value `x`"),
+            diagnostic(6, "warning", "unused variable"),
+        ];
+        let fresh = new_errors(&before, &after);
+        assert_eq!(fresh.len(), 1, "{fresh:?}");
+        assert_eq!(fresh[0].message, "cannot find value `x`");
+        assert_eq!(fresh[0].line, 2);
+    }
+
+    #[test]
+    fn a_second_copy_of_an_existing_error_is_new() {
+        let before = vec![diagnostic(1, "error", "mismatched types")];
+        let after = vec![
+            diagnostic(1, "error", "mismatched types"),
+            diagnostic(7, "error", "mismatched types"),
+        ];
+        assert_eq!(new_errors(&before, &after).len(), 1);
+        // Warnings never count: a patch that adds an unused import is not a
+        // reason to block the card.
+        let before = Vec::new();
+        let after = vec![diagnostic(3, "warning", "unused import")];
+        assert!(new_errors(&before, &after).is_empty());
     }
 
     #[tokio::test]

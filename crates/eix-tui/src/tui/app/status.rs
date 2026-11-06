@@ -3,25 +3,6 @@
 use super::*;
 
 impl App {
-    /// Rebuild the usage meter when the focused pane's transcript changed.
-    ///
-    /// The meter is a status-bar reading of the trailing turn, so it follows
-    /// the pane the user is looking at, not the session that happens to be
-    /// streaming. `events_rev` makes an unchanged frame free.
-    pub(super) fn sync_status_meter(&mut self) {
-        let Some(view) = self.views.get(self.focused) else {
-            self.status_meter = None;
-            self.status_meter_key = None;
-            return;
-        };
-        let key = (view.session.id.clone(), view.events_rev);
-        if self.status_meter_key.as_ref() == Some(&key) {
-            return;
-        }
-        self.status_meter = insights::meter(&view.events);
-        self.status_meter_key = Some(key);
-    }
-
     /// Turn a changed app status into a notification only when it reports a
     /// failure that is not already visible in a dialog or overlay. Most call
     /// sites assign `status` directly, so observing it at draw time keeps the
@@ -556,35 +537,6 @@ impl App {
                 format!("mic {}", "▮".repeat(bars)),
                 Style::default().fg(warn).bg(panel),
             ));
-        }
-        // The turn meter sits next to the other live readings: a braille trace
-        // of each step's tokens, then the turn's total and what it cost. When
-        // the trace is empty the totals alone still answer "how long, how
-        // much" without opening `/stats`.
-        if let Some(meter) = &self.status_meter {
-            if !spans.is_empty() {
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
-            }
-            if !meter.spark.is_empty() {
-                spans.push(Span::styled(
-                    meter.spark.clone(),
-                    Style::default().fg(warn).bg(panel),
-                ));
-                spans.push(Span::styled(" ", Style::default().bg(panel)));
-            }
-            spans.push(Span::styled(
-                format!("{} tok", insights::human(meter.tokens as usize)),
-                Style::default().fg(muted).bg(panel),
-            ));
-            if let Some(cost) = self
-                .focused_session_id()
-                .and_then(|id| self.turn_costs.get(&id).copied().filter(|cost| *cost > 0.0))
-            {
-                spans.push(Span::styled(
-                    format!(" ${cost:.4}"),
-                    Style::default().fg(muted).bg(panel),
-                ));
-            }
         }
         if spans.is_empty() {
             None

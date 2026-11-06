@@ -4,13 +4,15 @@
 //! answers `picker.query` and the lazy `picker.preview` reads. Frontends still
 //! own fuzzy filtering and the final action.
 
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use anyhow::{bail, Context};
 use eix_core::{
     Config, Event, EventKind, PickerItem, PickerPreviewResult, PickerResult, KIND_BRANCHES,
-    KIND_FILES, KIND_GIT, KIND_GREP, KIND_IMAGES, KIND_SESSION_PREVIEW, KIND_WORKTREES,
+    KIND_FILES, KIND_GIT, KIND_GREP, KIND_IMAGES, KIND_REWIND_PREVIEW, KIND_SESSION_PREVIEW,
+    KIND_WORKTREES,
 };
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -433,6 +435,53 @@ pub fn session_preview(value: &str, events: &[Event], limit: Option<usize>) -> P
         } else {
             lines.join("\n")
         },
+    }
+}
+
+/// Render what a rewind to checkpoint `value` would do to the workspace.
+///
+/// `files` is every path the snapshots in the discarded range captured, with
+/// whether it existed before that turn, oldest snapshot first. A path captured
+/// twice keeps its oldest entry, because the rollback replays the snapshots
+/// newest first and the oldest write is therefore the one that survives. Saying
+/// "removed" up front is what makes the picker useful: a checkpoint that
+/// deletes a file created in the discarded range reads differently from one
+/// that only rewrites a single file.
+pub fn rewind_preview(value: &str, files: &[(PathBuf, bool)]) -> PickerPreviewResult {
+    let mut seen: BTreeMap<&Path, bool> = BTreeMap::new();
+    for (path, existed) in files {
+        seen.entry(path.as_path()).or_insert(*existed);
+    }
+    let restored = seen.values().filter(|existed| **existed).count();
+    let removed = seen.len() - restored;
+
+    let mut lines = vec![
+        format!("rewind to e{value}"),
+        String::new(),
+        format!("{restored} file(s) put back · {removed} file(s) removed",),
+        String::new(),
+    ];
+    if seen.is_empty() {
+        lines.push("No tool call in this range captured a snapshot, so the".to_string());
+        lines.push("workspace is not rolled back.".to_string());
+    } else {
+        for (path, existed) in &seen {
+            let (mark, note) = if *existed {
+                ("R", "")
+            } else {
+                ("-", "  (did not exist before the turn)")
+            };
+            lines.push(format!("  {mark}  {}{note}", path.display()));
+        }
+        if lines.len() > PREVIEW_LINES {
+            lines.truncate(PREVIEW_LINES);
+            lines.push("  …".to_string());
+        }
+    }
+    PickerPreviewResult {
+        kind: KIND_REWIND_PREVIEW.to_string(),
+        value: value.to_string(),
+        text: lines.join("\n"),
     }
 }
 

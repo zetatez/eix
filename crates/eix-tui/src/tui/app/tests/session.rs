@@ -1,0 +1,1204 @@
+//! Sessions, attachments, status line and notifications.
+
+#![allow(clippy::needless_raw_string_hashes)]
+
+use super::super::*;
+use super::*;
+
+#[test]
+fn startup_attaches_the_session_for_the_launch_directory() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let mut app = App::new(None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let other = Session::new("other", "other", "/tmp/eix-other-workspace");
+    let here = Session::new("here", "here", cwd);
+    app.handle_event(Event::Sessions(vec![other, here]), &tx);
+
+    assert_eq!(app.selected, 1);
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "here"));
+}
+
+#[test]
+fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
+    let mut app = App::new(None);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::new("s1", "one", "/tmp/eix-workspace");
+    app.sessions = vec![session.clone()];
+    let goal = eix_core::Goal {
+        text: "ship the release".into(),
+        done: false,
+        created_at: 1,
+        updated_at: 2,
+    };
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: Some(goal.clone()),
+        },
+        &tx,
+    );
+    let text: String = app
+        .status_bar_workspace()
+        .expect("status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(text.contains("◎ ship the release"), "{text}");
+
+    // A completed goal keeps no marker: it is no longer why the turn runs.
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: Some(eix_core::Goal {
+                done: true,
+                ..goal.clone()
+            }),
+        },
+        &tx,
+    );
+    let text: String = app
+        .status_bar_workspace()
+        .expect("status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(!text.contains("◎"), "{text}");
+
+    // Reattaching restores the daemon's goal: `Event::Goal` only fires on a
+    // change, so a reconnect would otherwise lose the marker.
+    app.pending_attach = Some(PendingAttach {
+        session_id: "s1".into(),
+        slot: AttachSlot::New,
+    });
+    app.handle_event(
+        Event::Attached(AttachResult {
+            session,
+            events: Vec::new(),
+            has_more: false,
+            queued: Vec::new(),
+            goal: Some(goal),
+        }),
+        &tx,
+    );
+    let text: String = app
+        .status_bar_workspace()
+        .expect("status line")
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(text.contains("◎ ship the release"), "{text}");
+
+    // A bare `/goal` reports the current goal, so an empty answer means "none
+    // set" the first time and "just cleared" only after one was shown.
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: None,
+        },
+        &tx,
+    );
+    assert_eq!(app.status, "goal cleared");
+    app.handle_event(
+        Event::Goal {
+            session_id: "s1".into(),
+            goal: None,
+        },
+        &tx,
+    );
+    assert_eq!(app.status, "no goal set");
+}
+
+#[test]
+fn startup_falls_back_to_the_latest_workspace_session_for_stale_restore_ids() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let mut app = App::new(None);
+    app.restore_workspace(ActiveWorkspace {
+        sessions: vec!["deleted".into()],
+        focused: Some("deleted".into()),
+        layout: WorkspaceLayout::Tabby,
+    });
+    assert_eq!(app.layout, PaneLayout::Tabby);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sessions = vec![
+        Session::new("newest", "newest", cwd.clone()),
+        Session::new("older", "older", cwd),
+    ];
+    app.handle_event(Event::Sessions(sessions), &tx);
+
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "newest"));
+    assert!(!matches!(rx.try_recv(), Ok(Command::Create { .. })));
+}
+
+#[test]
+fn explicit_session_ignores_saved_restore_state() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let mut app = App::new(Some("explicit".into()));
+    app.restore_workspace(ActiveWorkspace {
+        sessions: vec!["saved".into()],
+        focused: Some("saved".into()),
+        layout: WorkspaceLayout::Horizontal,
+    });
+    assert_eq!(app.layout, PaneLayout::Fibonacci);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let sessions = vec![
+        Session::new("explicit", "explicit", cwd.clone()),
+        Session::new("saved", "saved", cwd),
+    ];
+    app.handle_event(Event::Sessions(sessions), &tx);
+
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "explicit"));
+    assert!(app.restore_queue.is_empty());
+    assert!(app.restore_focused.is_none());
+}
+
+#[test]
+fn startup_creates_a_session_when_the_launch_directory_has_none() {
+    let mut app = App::new(None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.handle_event(
+        Event::Sessions(vec![Session::new(
+            "other",
+            "other",
+            "/tmp/eix-other-workspace",
+        )]),
+        &tx,
+    );
+
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Create {
+            worktree: None,
+            cwd: None,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn sending_and_status_changes_keep_the_session_order() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.focused = 0;
+
+    let submitted = SubmitResult {
+        session: app.views[2].session.clone(),
+        turn_id: "turn-c".into(),
+        queued: false,
+    };
+    app.submitted(submitted);
+    assert_eq!(view_order(&app), vec!["a", "b", "c"]);
+    assert_eq!(app.focused, 0);
+    assert_eq!(app.focused_session_id().as_deref(), Some("a"));
+
+    let mut idle = app.views[2].session.clone();
+    idle.status = SessionStatus::Idle;
+    app.notification(
+        eix_core::Notification::new("session.updated", serde_json::to_value(idle).unwrap()),
+        &tx,
+    );
+    assert_eq!(view_order(&app), vec!["a", "b", "c"]);
+    assert_eq!(app.focused, 0);
+}
+
+#[test]
+fn every_tab_shows_its_session_status_icon() {
+    let mut app = app_with_panes(&["a", "b", "c"]);
+    app.layout = PaneLayout::Tabby;
+    app.focused = 0;
+    app.views[1].session.status = SessionStatus::Running;
+    app.views[2].session.status = SessionStatus::Error;
+
+    let rendered = render_text(&mut app, 80, 20);
+    let tab_row = rendered
+        .lines()
+        .find(|line| line.contains("session c"))
+        .expect("tab strip");
+    assert!(tab_row.contains("□ 1 session a"), "{rendered}");
+    // A background session's spinner keeps turning in its tab even though
+    // another pane owns the transcript.
+    let spinner = app.status_icon(SessionStatus::Running);
+    assert!(
+        tab_row.contains(&format!("{spinner} 2 session b")),
+        "{rendered}"
+    );
+    assert!(tab_row.contains("✗ 3 session c"), "{rendered}");
+}
+
+#[test]
+fn a_finished_background_turn_marks_its_session_unread() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b"]);
+    app.focused = 0;
+
+    app.notification(turn_completed("b", None, false), &tx);
+
+    assert!(app.views[1].unread, "background pane should stay marked");
+    assert!(!app.views[0].unread, "the focused pane was already seen");
+}
+
+#[test]
+fn clear_resets_the_session_in_place() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let session = Session::new("s1", "ctx", "/tmp");
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({ "text": "old question" }),
+    )];
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(session, events));
+    app.focused = 0;
+    app.views[0].history_has_more = true;
+    app.views[0].scroll = 4;
+    app.views[0].follow = false;
+    render_text(&mut app, 60, 12);
+    assert!(app.views[0].history_cache.is_some());
+
+    app.handle_event(
+        Event::Reset {
+            session_id: "s1".into(),
+        },
+        &tx,
+    );
+
+    let view = &app.views[0];
+    assert!(view.events.is_empty());
+    assert!(view.history_cache.is_none());
+    assert!(!view.history_has_more);
+    assert!(view.tail.lines.is_empty());
+    assert_eq!(view.scroll, 0);
+    assert!(view.follow);
+    assert!(view.text_lines.is_empty());
+    assert_eq!(app.status, "session cleared · history and memory removed");
+}
+
+#[test]
+fn retry_notification_clears_the_partial_stream() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "chat", "/tmp"),
+        Vec::new(),
+    ));
+    app.views[0].stream = Some(StreamState {
+        turn_id: "t1".into(),
+        text: "partial".into(),
+        reasoning: "part".into(),
+    });
+
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "turn.retrying",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "attempt": 2,
+                "max_attempts": 6,
+                "delay_ms": 500,
+                "kind": "rate_limited",
+                "reason": "provider returned HTTP 429: rate limited",
+            }),
+        )),
+        &tx,
+    );
+
+    assert!(app.views[0].stream.is_none());
+    assert!(
+        app.status.contains("rate limited · retrying 2/6"),
+        "{}",
+        app.status
+    );
+    assert!(app.status.contains("0.5s"), "{}", app.status);
+}
+
+#[test]
+fn an_interrupted_turn_resumes_after_attach() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.status = SessionStatus::Paused;
+    app.sessions = vec![session.clone()];
+    app.pending_attach = Some(PendingAttach {
+        session_id: "s1".into(),
+        slot: AttachSlot::New,
+    });
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::UserMessage,
+            serde_json::json!({"text": "do the thing"}),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::Error,
+            serde_json::json!({
+                "message": "daemon restarted while this turn was running",
+                "interrupted": true,
+            }),
+        ),
+    ];
+    app.handle_event(
+        Event::Attached(AttachResult {
+            session,
+            events,
+            has_more: false,
+            queued: Vec::new(),
+            goal: None,
+        }),
+        &tx,
+    );
+    // The resume prompt is sent on the next tick, not while attaching.
+    assert!(find_command(&mut rx, |command| matches!(command, Command::Submit { .. })).is_none());
+
+    app.tick(&tx);
+    let Some(Command::Submit {
+        session_id, text, ..
+    }) = find_command(&mut rx, |command| matches!(command, Command::Submit { .. }))
+    else {
+        panic!("interrupted turn did not resume");
+    };
+    assert_eq!(session_id, "s1");
+    assert!(text.contains("Continue from where you left off"), "{text}");
+
+    // One resume per run: a second tick must not submit again.
+    app.tick(&tx);
+    assert!(find_command(&mut rx, |command| matches!(command, Command::Submit { .. })).is_none());
+}
+
+#[test]
+fn startup_resumes_every_paused_session() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut paused = Session::new("paused", "paused", "/tmp/eix-paused-workspace");
+    paused.status = SessionStatus::Paused;
+    let mut child = Session::new("child", "child", "/tmp/eix-paused-workspace");
+    child.status = SessionStatus::Paused;
+    child.origin = eix_core::SessionOrigin::Agent;
+    let idle = Session::new("idle", "idle", "/tmp/eix-paused-workspace");
+
+    app.handle_event(Event::Sessions(vec![paused, child, idle]), &tx);
+    app.tick(&tx);
+    let Some(Command::Submit {
+        session_id, text, ..
+    }) = find_command(&mut rx, |command| matches!(command, Command::Submit { .. }))
+    else {
+        panic!("paused session was not resumed");
+    };
+    assert_eq!(session_id, "paused");
+    assert!(text.contains("Continue from where you left off"), "{text}");
+    // Only the one paused user session is resumed.
+    app.tick(&tx);
+    assert!(find_command(&mut rx, |command| matches!(command, Command::Submit { .. })).is_none());
+}
+
+#[test]
+fn attachments_take_rows_from_the_prompt_instead_of_growing_it() {
+    assert_eq!(attachment_rows(&[]), 0);
+    assert!(attachment_rows(&["/tmp/paste-1.png".to_string()]) >= 1);
+
+    // A full draft plus a strip still stops at the same twelve-row cap, so the
+    // attachment never eats the transcript.
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 0), 12);
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 1), 12);
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 3), 12);
+    // The draft keeps its three rows even when the strip is tall.
+    assert_eq!(prompt_input_height_for_rows(40, 1_000, 7), 12);
+}
+
+#[test]
+fn attachment_label_names_the_file_and_stays_inside_the_strip() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-strip-label-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("paste-1790.png");
+    std::fs::write(&file, vec![0u8; 2_048]).unwrap();
+    let path = file.to_string_lossy().into_owned();
+
+    assert_eq!(attachment_label(&[], 40), "");
+    let label = attachment_label(std::slice::from_ref(&path), 40);
+    assert!(label.contains("[image]"), "{label}");
+    assert!(label.contains("paste-1790.png"), "{label}");
+    assert!(label.contains("2.0 KiB"), "{label}");
+    // Several images are numbered so the strip says which one it previews.
+    let many = attachment_label(&[path.clone(), path.clone()], 40);
+    assert!(many.contains("[image 1/2]"), "{many}");
+    // A long name is cut instead of running into the border.
+    let narrow = attachment_label(std::slice::from_ref(&path), 12);
+    assert!(narrow.chars().count() <= 12, "{narrow}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn triple_escape_after_insert_aborts_a_busy_session() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.status = SessionStatus::Running;
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+
+    // One Esc leaves insert mode; the next three within the window abort.
+    app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert_eq!(app.input.mode(), Mode::Normal);
+    for _ in 0..3 {
+        app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    }
+    match rx.try_recv().expect("abort command") {
+        Command::Abort(session_id) => assert_eq!(session_id, "s1"),
+        _ => panic!("expected an abort command"),
+    }
+}
+
+#[test]
+fn status_bar_keeps_every_session_mode_aligned() {
+    fn left(app: &App) -> String {
+        app.status_bar_left()
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    let mut app = App::new(None);
+    app.connected = true;
+    app.views.push(SessionView::new(
+        Session::new("s1", "one", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+    app.views[0].session.model = Some("llmgate/deepseek/deepseek-v4.1-flash#high".into());
+    app.models.push(ModelInfo {
+        id: "llmgate/deepseek/deepseek-v4.1-flash".into(),
+        api_model: Some("deepseek/deepseek-v4.1-flash".into()),
+        name: "deepseek/deepseek-v4.1-flash".into(),
+        provider: "llmgate".into(),
+        default: false,
+        variants: vec!["high".into()],
+        input_cost: None,
+        output_cost: None,
+        context_tokens: None,
+    });
+
+    app.views[0].session.mode = SessionMode::Build;
+    let reference = left(&app);
+    assert_eq!(
+        reference,
+        " N · Build · □ · deepseek-v4.1-flash · llmgate · high"
+    );
+    let first_dot = reference.find('·').expect("separator");
+
+    // Every label is padded to Build's width, so neither the total line
+    // length nor the first separator moves when the mode changes.
+    for mode in [SessionMode::Plan, SessionMode::Auto, SessionMode::Full] {
+        app.views[0].session.mode = mode;
+        let line = left(&app);
+        assert_eq!(line.len(), reference.len(), "{mode:?}: {line}");
+        assert_eq!(line.find('·'), Some(first_dot), "{mode:?}: {line}");
+        assert_eq!(
+            app.status_bar_left().spans[2].content.chars().count(),
+            SESSION_MODE_WIDTH,
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+fn status_bar_keeps_the_interrupt_policy_out_of_the_badge_row() {
+    let mut app = App::new(None);
+    app.connected = true;
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.model = Some("llmgate/deepseek/deepseek-v4.1-flash#high".into());
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+
+    // `/interrupt` is opt-in: the status bar ends at the reasoning effort and
+    // never gains a policy badge, whatever the session is set to.
+    for policy in [
+        InterruptPolicy::Focused,
+        InterruptPolicy::Never,
+        InterruptPolicy::Always,
+    ] {
+        app.views[0].session.interrupt = policy;
+        let line = line_text(&app.status_bar_left());
+        assert!(line.ends_with("high"), "{policy:?}: {line}");
+        assert!(!line.contains("focused"), "{policy:?}: {line}");
+        assert!(!line.contains("always"), "{policy:?}: {line}");
+        assert!(!line.contains("never"), "{policy:?}: {line}");
+    }
+}
+
+#[test]
+fn a_finished_background_session_shows_an_orange_icon_until_viewed() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["a", "b"]);
+    app.layout = PaneLayout::Tabby;
+    app.focused = 0;
+    app.notification(turn_completed("b", None, false), &tx);
+    assert!(app.views[1].unread);
+
+    let backend = ratatui::backend::TestBackend::new(80, 20);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let icons: Vec<_> = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .filter(|cell| cell.symbol() == "□")
+        .map(|cell| cell.fg)
+        .collect();
+    let unseen = status_icon_color(SessionStatus::Idle, true, app.theme);
+    let seen = status_icon_color(SessionStatus::Idle, false, app.theme);
+    assert_ne!(unseen, seen, "the two states need distinct colours");
+    assert!(
+        icons.contains(&unseen),
+        "the unseen finished session keeps the orange icon"
+    );
+    assert!(icons.contains(&seen), "the focused session's icon is green");
+
+    // Looking at the pane marks the turn as seen, so the orange goes away.
+    app.focus_pane(1);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert!(
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .filter(|cell| cell.symbol() == "□")
+            .all(|cell| cell.fg == composer_success(app.theme)),
+        "viewing the finished session turns its icon green"
+    );
+}
+
+#[test]
+fn mode_feedback_stays_out_of_toasts() {
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "one", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+
+    app.status = "mode: full".into();
+    let text = render_text(&mut app, 80, 20);
+    let bar = status_bar_row(&text);
+    assert!(!bar.contains("mode: full"), "{bar}");
+    assert!(
+        !text
+            .lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("mode: full")),
+        "{text}"
+    );
+    assert!(app.status_bar_middle().is_none());
+    assert!(app.toasts.is_empty());
+
+    app.integrations.insert(
+        "s1".into(),
+        IntegrationState {
+            session_id: "s1".into(),
+            status: IntegrationStatus::Merged,
+            ..IntegrationState::default()
+        },
+    );
+    app.status = "integration · merged".into();
+    let text = render_text(&mut app, 80, 20);
+    assert!(!text.contains("integration · merged"), "{text}");
+    assert!(app.status_bar_middle().is_none());
+    assert!(app.toasts.is_empty());
+}
+
+#[test]
+fn config_reload_finishes_with_a_top_right_toast() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+
+    app.handle_event(
+        Event::ConfigReloaded {
+            paths: vec!["/tmp/global.yaml".into(), "/tmp/project.yaml".into()],
+            max_parallel_subagents: 8,
+        },
+        &tx,
+    );
+
+    assert_eq!(app.status, "config reloaded (2 layer(s))");
+    assert_eq!(app.subagent_concurrency, 8);
+    let toast = app.toasts.last().expect("reload toast");
+    assert_eq!(toast.text, "config reloaded (2 layer(s))");
+    assert_eq!(toast.tone, ToastTone::Success);
+
+    let text = render_text(&mut app, 80, 20);
+    assert!(
+        text.lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("config reloaded (2 layer(s))")),
+        "{text}"
+    );
+}
+
+#[test]
+fn switching_a_manual_mode_to_build_restores_write_access() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.mode = SessionMode::Plan;
+    session.agent = Some("reviewer".into());
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+
+    app.toggle_mode(&tx);
+
+    assert_eq!(app.views[0].session.mode, SessionMode::Build);
+    // The custom agent stays selected; mode is independent of the agent.
+    assert_eq!(app.views[0].session.agent.as_deref(), Some("reviewer"));
+    match rx.try_recv().expect("set build mode") {
+        Command::SetMode { mode, .. } => assert_eq!(mode, SessionMode::Build),
+        _ => panic!("unexpected command"),
+    }
+}
+
+#[test]
+fn tab_and_shift_tab_cycle_modes_but_never_switch_sessions() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1", "s2"]);
+    app.focus = Focus::Transcript;
+
+    app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert_eq!(app.views[0].session.mode, SessionMode::Auto);
+    match rx.try_recv().expect("set auto mode") {
+        Command::SetMode {
+            session_id, mode, ..
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(mode, SessionMode::Auto);
+        }
+        _ => panic!("unexpected command"),
+    }
+
+    app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &tx);
+    assert_eq!(app.focused, 0, "Shift-Tab never switches sessions");
+    assert_eq!(app.views[0].session.mode, SessionMode::Build);
+    match rx.try_recv().expect("set build mode") {
+        Command::SetMode {
+            session_id, mode, ..
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(mode, SessionMode::Build);
+        }
+        _ => panic!("unexpected command"),
+    }
+}
+
+#[test]
+fn cleanup_deletes_a_created_session_that_was_never_used() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.handle_event(Event::Created(Session::new("s1", "one", "/tmp")), &tx);
+    while rx.try_recv().is_ok() {}
+
+    app.cleanup_empty_sessions(&tx);
+    match rx.try_recv().expect("delete command") {
+        Command::DeleteSessionIfEmpty { session_id } => assert_eq!(session_id, "s1"),
+        _ => panic!("expected a conditional delete"),
+    }
+}
+
+#[test]
+fn a_new_session_with_typed_text_stays_in_the_workspace() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.handle_event(Event::Created(Session::new("s1", "one", "/tmp")), &tx);
+    app.input_session = Some("s1".into());
+    app.input.set_text("unsent draft");
+
+    app.cleanup_empty_sessions(&tx);
+    let active = app.workspace_state();
+    assert_eq!(active.sessions, vec!["s1".to_string()]);
+    assert_eq!(active.focused.as_deref(), Some("s1"));
+}
+
+#[test]
+fn double_clicking_a_cancelled_prompt_restores_it_to_the_input() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("dropped");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    app.abort(&tx);
+    while rx.try_recv().is_ok() {}
+
+    let _ = render_text(&mut app, 80, 24);
+    app.views[0].ensure_text_lines();
+    let line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|line| line.contains("cancelled"))
+        .expect("cancelled prompt row");
+    assert_eq!(app.views[0].queued_at(line), Some(0));
+    let rect = app.pane_areas[0];
+    let borders = pane_borders(&app.pane_areas, 0);
+    let row =
+        rect.y + u16::from(borders.contains(Borders::TOP)) + (line - app.views[0].scroll) as u16;
+    let column = rect.x + u16::from(borders.contains(Borders::LEFT)) + 2;
+    let click = |kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+
+    assert_eq!(app.input.text(), "dropped");
+    assert!(
+        app.queues.get("s1").is_none(),
+        "the cancelled row is removed after recall"
+    );
+    assert!(matches!(app.focus, Focus::Input));
+    let mut saved = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::DraftSet { session_id, text } = command {
+            assert_eq!(session_id, "s1");
+            saved = Some(text);
+        }
+    }
+    assert_eq!(saved.as_deref(), Some("dropped"));
+}
+
+#[test]
+fn double_clicking_a_queued_prompt_restores_it_to_the_input() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.input.set_text("draft to queue");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(app.queue_len("s1"), 1);
+    while rx.try_recv().is_ok() {}
+
+    let _ = render_text(&mut app, 80, 24);
+    app.views[0].ensure_text_lines();
+    let line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|line| line.contains("queued"))
+        .expect("queued prompt row");
+    assert_eq!(app.views[0].queued_at(line), Some(0));
+    let rect = app.pane_areas[0];
+    let borders = pane_borders(&app.pane_areas, 0);
+    let row =
+        rect.y + u16::from(borders.contains(Borders::TOP)) + (line - app.views[0].scroll) as u16;
+    let column = rect.x + u16::from(borders.contains(Borders::LEFT)) + 2;
+    let click = |kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+    assert_eq!(app.queue_len("s1"), 1, "one click keeps the prompt queued");
+    app.handle_mouse(click(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(click(MouseEventKind::Up(MouseButton::Left)), &tx);
+
+    assert_eq!(
+        app.queue_len("s1"),
+        0,
+        "the double click cancels the prompt"
+    );
+    assert_eq!(app.input.text(), "draft to queue");
+    assert!(matches!(app.focus, Focus::Input));
+    let mut saved = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::DraftSet { session_id, text } = command {
+            assert_eq!(session_id, "s1");
+            saved = Some(text);
+        }
+    }
+    assert_eq!(saved.as_deref(), Some("draft to queue"));
+}
+
+#[test]
+fn tab_and_shift_tab_cycle_every_session_mode() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Transcript;
+
+    // The default is Build; Tab walks forward through the full ring.
+    assert_eq!(app.views[0].session.mode, SessionMode::Build);
+    for expected in [
+        SessionMode::Auto,
+        SessionMode::Full,
+        SessionMode::Chat,
+        SessionMode::Plan,
+        SessionMode::Build,
+    ] {
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+        assert_eq!(app.views[0].session.mode, expected);
+        match rx.try_recv().expect("set mode") {
+            Command::SetMode { mode, .. } => assert_eq!(mode, expected),
+            _ => panic!("unexpected command"),
+        }
+    }
+
+    // Shift-Tab mirrors the ring: Build → Plan → Chat → Full → Auto → Build.
+    // Terminals encode it as either BackTab or Shift+Tab; both must work.
+    for (step, expected) in [
+        SessionMode::Plan,
+        SessionMode::Chat,
+        SessionMode::Full,
+        SessionMode::Auto,
+        SessionMode::Build,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let key = if step % 2 == 0 {
+            KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)
+        } else {
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)
+        };
+        app.handle_key(key, &tx);
+        assert_eq!(app.views[0].session.mode, expected);
+        match rx.try_recv().expect("set mode") {
+            Command::SetMode { mode, .. } => assert_eq!(mode, expected),
+            _ => panic!("unexpected command"),
+        }
+    }
+}
+
+#[test]
+fn status_bar_keeps_workspace_metadata_when_narrow() {
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "one", "/tmp");
+    session.model = Some("provider/a-very-long-model-name#high".into());
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+    app.connected = true;
+    app.git_cwd = Some(std::path::PathBuf::from("/tmp"));
+    app.git_branch = Some("main".into());
+
+    let rendered = render_text(&mut app, 40, 20);
+    let bar = status_bar_row(&rendered);
+    assert!(bar.contains("/tmp · main"), "{bar}");
+    assert!(bar.contains("Build ·"), "{bar}");
+    assert!(UnicodeWidthStr::width(bar) <= 40, "{bar}");
+}
+
+#[test]
+fn status_feedback_uses_top_right_toasts() {
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "status test", "/tmp");
+    session.model = Some("openai/gpt-5".into());
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.connected = true;
+
+    // Lifecycle chatter, progress, popup contents and successful command
+    // feedback are already visible elsewhere; none of them become toasts.
+    for hidden in [
+        "attached",
+        "connected to eixd 0.1.0",
+        "idle",
+        "running",
+        "sending…",
+        "sending queued prompt…",
+        "retrying 2/5",
+        "model: loading provider catalogs…",
+        "approvals · Enter opens · y/n answer · Esc closes",
+        "mode: full",
+        "pane closed",
+        "no tasks",
+        "no MCP servers configured (see [mcp.servers])",
+        "no branch matched",
+        "3 model(s)",
+        "inserted skill foo",
+        "colorscheme preview · Enter apply · Esc cancel",
+        "no images attached",
+    ] {
+        app.status = hidden.into();
+        let text = render_text(&mut app, 80, 20);
+        let bar = status_bar_row(&text);
+        assert!(!bar.contains(hidden), "{hidden}: {bar}");
+        assert!(
+            !text
+                .lines()
+                .nth(1)
+                .is_some_and(|line| line.contains(hidden)),
+            "{hidden}: {text}"
+        );
+        assert!(app.toasts.is_empty(), "{hidden}");
+    }
+    assert!(!status_bar_row(&render_text(&mut app, 80, 20)).contains("status test"));
+
+    app.status = "retrying 2/5".into();
+    let text = render_text(&mut app, 80, 20);
+    let bar = status_bar_row(&text);
+    assert!(bar.contains("Build ·"), "{bar}");
+    assert!(!bar.contains("retrying 2/5"), "{bar}");
+    assert!(bar.contains("gpt-5"), "{bar}");
+
+    // The primary group is ordered Vim mode → agent mode → model →
+    // provider → reasoning, and cwd stays pinned to the right edge.
+    assert!(bar.trim_start().starts_with("N · Build ·"), "{bar}");
+    let vim_mode = bar.find('N').unwrap();
+    let build = bar.find("Build").unwrap();
+    let model = bar.find("gpt-5").unwrap();
+    let provider = bar.find("openai").unwrap();
+    let reasoning = bar.find("medium").unwrap();
+    assert!(
+        vim_mode < build && build < model && model < provider && provider < reasoning,
+        "{bar}"
+    );
+    assert!(bar.trim_end().ends_with("/tmp"), "{bar}");
+    assert!(app.status_bar_middle().is_none());
+
+    // A failure with no other visible surface is worth one warning toast.
+    app.status = "cannot close the last pane".into();
+    let text = render_text(&mut app, 80, 20);
+    assert!(
+        text.lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("cannot close the last pane")),
+        "{text}"
+    );
+    assert!(
+        !status_bar_row(&text).contains("cannot close the last pane"),
+        "{text}"
+    );
+    assert_eq!(
+        app.toasts.last().map(|toast| toast.tone),
+        Some(ToastTone::Warning)
+    );
+
+    // The mode badge follows the active context, not the editor buffer.
+    app.focus = Focus::Transcript;
+    let text = render_text(&mut app, 80, 20);
+    let bar = status_bar_row(&text);
+    assert!(bar.trim_start().starts_with("N · Build ·"), "{text}");
+}
+
+#[test]
+fn warning_status_filter_is_narrow() {
+    for status in [
+        "cannot close the last pane",
+        "no session",
+        "no session to search",
+        "no previous search",
+        "no matches",
+        "no earlier prompts in this session",
+        "no pending approvals",
+        "no queued prompts",
+        "no queued prompt at that index",
+        "no diff to review",
+        "no hunks selected; press a to select all",
+        "this approval has no file to open",
+        "no integration state yet",
+        "reasoning: no model",
+        "that session is no longer listed",
+        "session 3 is not open",
+        "process is not running",
+        "approval was stale; the daemon is still waiting",
+        "editor: permission denied",
+        "usage: :r!<shell command>",
+        "dropped 3 notifications",
+        "wait for the running turn before sending images",
+        "patch conflict: go/main.go",
+        "queue index out of range",
+    ] {
+        assert!(status_needs_warning(status), "{status}");
+    }
+
+    for status in [
+        "sending…",
+        "upstream error · retrying 2/5 in 1.5s: 500",
+        "rate limited · retrying 1/5 in 4.0s",
+        "model: loading provider catalogs…",
+        "approvals · Enter opens · y/n answer · Esc closes",
+        "mode → Build",
+        "pane closed",
+        "session created",
+        "draft saved",
+        "no tasks",
+        "no MCP servers configured (see [mcp.servers])",
+        "no branch matched",
+        "no images attached",
+        "no changes",
+        "3 model(s)",
+        "inserted skill foo",
+        "colorscheme preview · Enter apply · Esc cancel",
+        "patch applied: go/main.go",
+        "process abcd1234 exited (0)",
+        "sub-agent finished",
+        "session is already open",
+    ] {
+        assert!(!status_needs_warning(status), "{status}");
+    }
+}
+
+#[test]
+fn attention_alerts_render_top_right_without_moving_the_statusline() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut session = Session::new("s1", "status test", "/tmp");
+    session.model = Some("openai/gpt-5".into());
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.views.push(SessionView::new(
+        Session::new("s2", "worker", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.connected = true;
+    app.status = "retrying 2/5".into();
+
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.attention",
+            serde_json::json!({"session_id": "s2", "status": "awaiting_approval"}),
+        )),
+        &tx,
+    );
+
+    let text = render_text(&mut app, 80, 20);
+    assert!(
+        text.lines()
+            .nth(1)
+            .is_some_and(|line| line.contains("worker · awaiting_approval in pane 2")),
+        "{text}"
+    );
+    let bar = status_bar_row(&text);
+    assert!(!bar.contains("worker · awaiting_approval"), "{bar}");
+    assert!(!bar.contains("retrying 2/5"), "{bar}");
+    assert!(bar.contains("gpt-5"), "{bar}");
+    assert_eq!(
+        app.toasts.last().map(|toast| toast.tone),
+        Some(ToastTone::Warning)
+    );
+
+    // Expiry removes the notice without replaying the alert or moving the
+    // persistent statusline metadata.
+    app.toasts.last_mut().expect("attention toast").expires_at =
+        Instant::now() - Duration::from_millis(1);
+    let text = render_text(&mut app, 80, 20);
+    assert!(!text.contains("worker · awaiting_approval"), "{text}");
+    let bar = status_bar_row(&text);
+    assert!(bar.contains("gpt-5"), "{bar}");
+}
+
+#[test]
+fn rewind_rejects_unknown_checkpoints_and_scopes() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/rewind 99", &tx, true));
+    assert!(app.error.is_some());
+    assert!(!drain_commands(&mut rx)
+        .iter()
+        .any(|command| matches!(command, Command::Rewind { .. })));
+
+    app.error = None;
+    assert!(app.handle_command_text("/rewind 1 sideways", &tx, true));
+    assert!(app.error.is_some());
+    assert!(!drain_commands(&mut rx)
+        .iter()
+        .any(|command| matches!(command, Command::Rewind { .. })));
+}
+
+#[test]
+fn delete_removes_the_session_without_a_second_confirmation() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/delete", &tx, true));
+
+    let sent = drain_commands(&mut rx);
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        Command::DeleteSession { session_id } if session_id == "s1"
+    )));
+    assert_eq!(app.status, "deleting…");
+}
+
+#[test]
+fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    render_text(&mut app, 80, 30);
+    app.views[0].ensure_text_lines();
+    let request_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("third request"))
+        .expect("rendered request");
+
+    // Fork opens the new pane without touching the original conversation.
+    click_transcript_line(&mut app, request_line, &tx);
+    app.picker.as_mut().unwrap().selected = 0;
+    app.picker_enter(PickerKind::MessageActions, &tx);
+    let sent = drain_commands(&mut rx);
+    assert!(
+        sent.iter().any(|command| matches!(
+            command,
+            Command::Fork {
+                session_id,
+                at_seq: Some(5),
+                name: None,
+                branch: false,
+            } if session_id == "s1"
+        )),
+        "unexpected commands: {}",
+        sent.len()
+    );
+
+    // Rewind hides the message and everything after it, and restores files.
+    click_transcript_line(&mut app, request_line, &tx);
+    app.picker.as_mut().unwrap().selected = 2;
+    app.picker_enter(PickerKind::MessageActions, &tx);
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::Rewind {
+            session_id,
+            at_seq: 5,
+            scope: eix_core::RewindScope::Both,
+        } if session_id == "s1"
+    )));
+}
+
+#[test]
+fn fork_with_a_name_still_forks_everything() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    assert!(app.handle_command_text("/fork feature", &tx, true));
+    assert!(app.picker.is_none());
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::Fork {
+            at_seq: None,
+            name: Some(name),
+            ..
+        } if name == "feature"
+    )));
+}

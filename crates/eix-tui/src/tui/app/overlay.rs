@@ -58,6 +58,62 @@ impl App {
         });
     }
 
+    /// Space in the diff picker: add or remove the row under the cursor. Only
+    /// hunk rows take marks, because only they carry a patch that `git apply`
+    /// can take on its own; a file row is a whole file the user did not ask to
+    /// stage wholesale.
+    pub(super) fn toggle_diff_pick(&mut self) {
+        let filtered = self.picker_filtered();
+        let Some(selected) = self.picker.as_ref().map(|picker| picker.selected) else {
+            return;
+        };
+        let Some(&index) = filtered.get(selected) else {
+            return;
+        };
+        let Some(value) = self
+            .picker
+            .as_ref()
+            .and_then(|picker| picker.items.get(index))
+            .map(|item| item.value.clone())
+        else {
+            return;
+        };
+        if diff_hunk_row(&value).is_none() {
+            self.status = "diff: Space picks a hunk row, not a whole file".into();
+            return;
+        }
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        match picker.marks.iter().position(|mark| *mark == value) {
+            Some(position) => {
+                picker.marks.remove(position);
+            }
+            None => picker.marks.push(value),
+        }
+        let count = picker.marks.len();
+        self.status = if count == 0 {
+            "diff: no hunk picked".into()
+        } else {
+            format!("diff: {count} hunk(s) picked · Enter applies · Esc closes")
+        };
+    }
+
+    /// Apply the patch assembled from picked hunks. `unstage` reverses it, so
+    /// the same rows take a change back out of the index.
+    pub(super) fn apply_hunk_patch(&mut self, patch: String, unstage: bool) {
+        let Some(cwd) = self.git_changes_cwd() else {
+            self.status = "diff: no workspace to apply the patch in".into();
+            return;
+        };
+        let mut args = vec!["apply".to_string(), "--cached".to_string()];
+        if unstage {
+            args.push("--reverse".into());
+        }
+        args.push("-".into());
+        self.run_git_changes_op_with_stdin(cwd, args, Some(patch));
+    }
+
     /// `/subagents` without a value: show the live child picker when the
     /// focused session has children, otherwise fall back to the parallel-limit
     /// picker so the old entry point still works.
@@ -388,6 +444,15 @@ impl App {
                         }
                     );
                 }
+            }
+            KeyCode::Char(' ')
+                if kind == PickerKind::Diff
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                // Space picks hunks; typing still filters. Without this the
+                // space would land in the query and hide every row.
+                self.toggle_diff_pick();
             }
             KeyCode::Backspace => {
                 if let Some(picker) = &mut self.picker {
@@ -1122,6 +1187,41 @@ impl App {
                 }
             }
             PickerKind::Diff => {
+                // Picked hunks are the instruction; the row under the cursor is
+                // only what was marked last. Enter on a hunk row stages that
+                // hunk, so the common case needs no Space at all.
+                let (items, mut marks) = self
+                    .picker
+                    .as_ref()
+                    .map(|picker| (picker.items.clone(), picker.marks.clone()))
+                    .unwrap_or_default();
+                if marks.is_empty() {
+                    if let Some(value) = value.as_deref() {
+                        if diff_hunk_row(value).is_some() {
+                            marks.push(value.to_string());
+                        }
+                    }
+                }
+                if !marks.is_empty() {
+                    match picked_hunk_patch(&items, &marks) {
+                        Some((unstage, patch)) => {
+                            let count = marks.len();
+                            self.picker = None;
+                            self.apply_hunk_patch(patch, unstage);
+                            self.status = format!(
+                                "{} {count} hunk(s)…",
+                                if unstage { "unstaging" } else { "staging" }
+                            );
+                        }
+                        // Mixing directions in one `git apply` is not possible,
+                        // and a stale pick means the diff changed under it.
+                        None => {
+                            self.status =
+                                "diff: picks must all stage or all unstage; Esc clears them".into();
+                        }
+                    }
+                    return;
+                }
                 if let Some(value) = value {
                     let preview = self
                         .picker
@@ -1469,6 +1569,7 @@ impl App {
             loading: true,
             preview: PickerPreview::default(),
             preview_request: None,
+            marks: Vec::new(),
         });
         self.status = format!("{title}: loading…");
         let _ = tx.send(Command::PluginPick {
