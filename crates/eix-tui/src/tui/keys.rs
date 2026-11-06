@@ -443,6 +443,14 @@ fn default_bindings() -> Vec<Binding> {
         }
     }
 
+    // `Ctrl-g` toggles the git window from normal mode. It used to sit on the
+    // leader as `Space g`, which put the most-used sidebar behind two keys.
+    push_direct(
+        &mut bindings,
+        KeyAction::GitChanges,
+        "C-g",
+        KeyScope::Normal,
+    );
     push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "PageUp", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-b", KeyScope::Normal);
@@ -493,8 +501,6 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutFibonacci, "r"),
         (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
-        // `Space g` opens the git window; `/git` still opens the picker.
-        (KeyAction::GitChanges, "g"),
     ] {
         push_leader(&mut bindings, action, spec);
     }
@@ -749,6 +755,12 @@ mod tests {
             binds.normal_action(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
             Some(KeyAction::Palette)
         );
+        // `Ctrl-g` toggles the git window, and only from normal mode: insert
+        // mode keeps the editor's own chords.
+        assert_eq!(
+            binds.normal_action(key(KeyCode::Char('g'), KeyModifiers::CONTROL)),
+            Some(KeyAction::GitChanges)
+        );
         assert_eq!(
             binds.normal_action(key(KeyCode::Char('e'), KeyModifiers::CONTROL)),
             None
@@ -770,11 +782,12 @@ mod tests {
             binds.leader_action(key(KeyCode::Char('W'), KeyModifiers::NONE)),
             Some(KeyAction::NewWorktree)
         );
-        // `Space g` opens the git window, `Space s` the content search and
-        // `Space w` the stats sidebar.
+        // `Space s` opens the content search and `Space w` the stats sidebar;
+        // the git window moved to `Ctrl-g`, so the leader has no `g`.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('g'), KeyModifiers::NONE)),
-            Some(KeyAction::GitChanges)
+            None,
+            "`leader g` no longer opens the git window"
         );
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('o'), KeyModifiers::NONE)),
@@ -813,7 +826,7 @@ mod tests {
             Some(KeyAction::Timeline)
         );
         // The git picker has no chord of its own: `/git` opens it, and
-        // `Space g` belongs to the git window.
+        // `Ctrl-g` belongs to the git window.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('G'), KeyModifiers::SHIFT)),
             None

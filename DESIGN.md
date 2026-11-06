@@ -267,8 +267,8 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
   连续切换，daemon 的 session 事件负责最终校正。
 - `Esc`：insert/visual → normal 并保持焦点；normal 下 500ms 内再按一次回到转录区。
 - `Enter` 在 insert 提交；normal 模式把当前 pane 的 session 提到第一位。
-- `@`（insert，行首/空白后）打开文件 picker；`<Space>o` / `<Space>g` / `<Space>h` 在 normal / 转录区打开
-  session picker / git 窗口 / 用户输入 timeline。
+- `@`（insert，行首/空白后）打开文件 picker；`<Space>o` / `<Space>h` 在 normal / 转录区打开
+  session picker / 用户输入 timeline；`<C-g>` 切换 git 窗口。
 - picker：`Ctrl-J`/`Ctrl-K`（或 `↑`/`↓`）上下选择。
 - 不再有 `[input] backend` / `minimal` 配置，也没有外部编辑器回退路径。
 
@@ -417,7 +417,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `<Space>s` | 内容 picker：搜索 workspace 文件内容，插入 `@path:line` |
 | `<Space>w` | 切换 `/stats` 侧栏（不抢键盘焦点） |
 | `<Space>m` | 按住听写，松开停止并转写（无按键释放事件时退化为按一下开、再按一下关） |
-| `<Space>g` | git 变更窗口：整个 frame 换成四个 band（files / branches / commits / stash）加 diff 预览 |
+| `<C-g>` | 切换 git 变更窗口：整个 frame 换成四个 band（files / branches / commits / stash）加 diff 预览 |
 | `<Space>h` | 当前 session 的 user-input timeline |
 | `<Space>b` | 后台进程列表 |
 
@@ -469,8 +469,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
     grep 的预览直接使用匹配行（含 `path:line`），查询防抖后由 daemon 做大小写不敏感的字面量搜索。
   - 入口：`<Space>o`（sessions，已打开则聚焦，否则开新 pane）、`<Space>h`（timeline）、
     `<Space>f`（files）、`<Space>s`（grep，文件内容）、`Ctrl-P`（commands，命令面板；转录区与输入框
-    normal 模式都可用）、`<Space>g`（git，统一列出 worktrees 和 branches；没有 linked worktree 时
-    省略仓库主路径）、prompt 内 `@`（files）、`/grep [query]`、`Eix pick` 经独立前端选择。
+    normal 模式都可用）、prompt 内 `@`（files）、`/grep [query]`、`Eix pick` 经独立前端选择；
+    git 变更窗口走 `<C-g>`，`/git` 打开的是 worktrees / branches picker。
   - provider 由 daemon 的 `picker.query {kind}` 提供：`files`（workspace 相对路径）、`images`
     （按 png/jpg/jpeg/gif/webp 过滤的 workspace 图片，默认最多 5000 行）、`grep`
     （大小写不敏感的字面量内容搜索，返回 `path:line`，跳过二进制/派生目录/4 MiB 以上文件）、`git`
@@ -925,6 +925,8 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
   `Space g`；`/files` 更名 `/fzf`；`Space c` 改为 colorscheme picker，关闭 pane 用 `q`；
   `Space m` 解绑，模式切换只留 `Tab` / `Shift-Tab` 与 `/perm`；subagent 不再占用 leader 键。
 - **2026-11-06 侧栏**：`/stats` 固定在 `Space w`，内容搜索保持 `Space s`（`Space e` 不再绑定）。
+- **2026-11-06 git 窗口**：`Space g` 移到 `Ctrl-g`，从 normal / 转录区直接切换；`Ctrl-r` 轮转与
+  状态栏的 interrupt 徽标取消，策略只由 `/interrupt` 设置。
 
 ## 17. 待定
 

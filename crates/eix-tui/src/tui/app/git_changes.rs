@@ -1510,9 +1510,9 @@ impl App {
     }
 
     pub(super) fn toggle_git_changes(&mut self) {
-        // The window opens from the prompt. Inside it the leader is
-        // off and `Esc`/`i`/`q` close it, so the toggle only ever closes from
-        // the prompt or a configured binding.
+        // One toggle owns both directions: the prompt binding opens the window,
+        // and `handle_git_changes_key` routes the same chord back here to close
+        // it. `Esc`/`i`/`q` stay as the vim-style way out.
         if self.git_changes.enabled
             && (self.git_changes.fullscreen || self.focus == Focus::GitChanges)
         {
@@ -3139,7 +3139,7 @@ impl App {
         text.push_str("  P          push, after confirming · a rejected push offers\n");
         text.push_str("             --force-with-lease\n\n");
         text.push_str("window\n");
-        text.push_str("  Space g    opens the window from the session\n");
+        text.push_str("  Ctrl-g     toggles the window, from here or the session\n");
         text.push_str("  Esc q      back to the session · no leader chords in here\n");
         text.push_str("  i          back to the session, except on a commit (rebase)\n");
         self.open_text_view("git changes · keys", &text);
@@ -5270,6 +5270,14 @@ impl App {
         if self.git_changes.stage_view.is_some() && self.handle_stage_view_key(key) {
             return;
         }
+        // `Ctrl-g` is the window's own toggle: the binding that opened it has to
+        // close it too, or a full-frame window traps the chord that got you in.
+        // The modal blocks above own their keys while they are open, so this
+        // cannot steal a key from a confirm, an input or a rebase todo.
+        if self.keybinds.normal_action(key) == Some(crate::tui::keys::KeyAction::GitChanges) {
+            self.toggle_git_changes();
+            return;
+        }
         // No leader chords in here. The window is a place to work on git, not to
         // reach the rest of the TUI: `Esc`/`i`/`q` hand the frame back and the
         // leader starts working again from the prompt. That is what frees the
@@ -7255,6 +7263,33 @@ mod tests {
     fn tx() -> UnboundedSender<Command> {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         tx
+    }
+
+    #[test]
+    fn ctrl_g_closes_the_window_it_opened() {
+        let mut app = app_with(Vec::new());
+        let tx = tx();
+        app.input.enter_normal();
+
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(
+            app.git_changes.enabled,
+            "the prompt binding opens the window"
+        );
+        assert_eq!(app.focus, Focus::GitChanges);
+
+        // The window owns the keyboard, so the same chord has to reach it
+        // there too: otherwise a full-frame window traps the key that opened
+        // it and only Esc/i/q get out.
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+            &tx,
+        );
+        assert!(!app.git_changes.enabled, "Ctrl-g closes the window");
+        assert_ne!(app.focus, Focus::GitChanges);
     }
 
     #[test]
@@ -9590,6 +9625,6 @@ mod tests {
         assert!(view.title.contains("git changes"));
         let body = view.lines.join("\n");
         assert!(body.contains("range select"), "{body}");
-        assert!(body.contains("Space g"), "{body}");
+        assert!(body.contains("Ctrl-g"), "{body}");
     }
 }

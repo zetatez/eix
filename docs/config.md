@@ -396,8 +396,8 @@ mode, at the cost of that control byte being reserved. `voice_toggle` defaults t
 starts or stops dictation on alternate presses from every mode, so insert-mode dictation needs no
 rebind at all.
 
-`[git_changes]` configures the git changes window opened by `Space g`: which edge it docks to and how
-much of the frame it takes. Docked, the window takes 25% of the terminal's columns, and `Space g`
+`[git_changes]` configures the git changes window opened by `Ctrl-g`: which edge it docks to and how
+much of the frame it takes. Docked, the window takes 25% of the terminal's columns, and `Ctrl-g`
 keeps that same 25/75 edge when it opens the bands over the whole frame, so the preview never
 reflows behind it. `percent` moves that share (10-60); the share keeps the window reading as a
 sidebar instead of a second pane at any terminal width. The window is otherwise

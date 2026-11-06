@@ -126,7 +126,7 @@ absolute path. `missing` means the directory was deleted by hand; the record sta
 
 In the TUI, `/git` opens the git picker with the repository's worktrees and branches. Selecting an
 entry **inserts the path into the prompt** (handy for pointing the agent at that directory); it does
-not `cd` and does not switch sessions. `Space g` is the git changes window instead.
+not `cd` and does not switch sessions. `Ctrl-g` toggles the git changes window instead.
 
 ## Integration: merging the branch back
 

@@ -531,8 +531,7 @@ files = "leader f"
 grep = "leader s"
 stats = "leader w"
 # The worktree/branch picker has no default chord: `/git` opens it. Binding
-# `git` to a leader chord takes that key from whatever else uses it (the git
-# window below defaults to `leader g`).
+# `git` to a leader chord takes that key from whatever else uses it.
 timeline = "leader h"
 processes = "leader b"
 inbox = "leader a"
@@ -543,7 +542,7 @@ layout_tabby = "leader t"
 layout_fibonacci = "leader r"
 layout_hacker = "leader d"
 layout_cycle = "leader l"
-git_changes = "leader g"
+git_changes = "Ctrl-g"
 
 # The git window's own keys are configurable too, as git_<panel>_<action> or
 # git_<action> for the shared ones. Each replaces the built-in key.

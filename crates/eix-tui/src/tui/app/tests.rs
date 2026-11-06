@@ -961,7 +961,7 @@ fn leader_h_opens_the_timeline_picker() {
 }
 
 #[test]
-fn leader_g_opens_the_git_window_while_leader_o_opens_sessions() {
+fn ctrl_g_opens_the_git_window_while_leader_o_opens_sessions() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(SessionView::new(
@@ -970,11 +970,13 @@ fn leader_g_opens_the_git_window_while_leader_o_opens_sessions() {
     ));
     app.focused = 0;
 
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        &tx,
+    );
     assert!(
         app.git_changes.enabled,
-        "leader-g opens the git window, not the old picker"
+        "Ctrl-g opens the git window, not the old picker"
     );
     assert!(app.picker.is_none());
     app.toggle_git_changes();
@@ -7448,11 +7450,13 @@ fn transcript_leader_matches_the_prompt_leader() {
     assert!(app.picker.is_none(), "leader+a is not the command palette");
     assert_eq!(app.status, "no pending approvals");
 
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
+        &tx,
+    );
     assert!(
         app.git_changes.enabled,
-        "Space g opens the git window, not the old picker"
+        "Ctrl-g opens the git window, not the old picker"
     );
     app.toggle_git_changes();
 
@@ -7932,20 +7936,17 @@ fn config_remaps_global_and_leader_actions() {
         ("quit".to_string(), "C-x".to_string()),
     ]));
 
-    // Ctrl-G is no longer a default, and the sessions override replaces the
-    // leader-o default. Leader-g opens the git window. Ctrl-T wins over
-    // reasoning because overrides are matched first.
+    // The sessions override replaces the leader-o default, and Ctrl-G opens the
+    // git window. Ctrl-T wins over reasoning because overrides are matched
+    // first.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), &tx);
+    assert!(app.picker.is_none());
     app.handle_key(
         KeyEvent::new(KeyCode::Char('g'), KeyModifiers::CONTROL),
         &tx,
     );
-    assert!(app.picker.is_none());
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), &tx);
-    assert!(app.picker.is_none());
-    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
-    assert!(app.git_changes.enabled, "leader-g opens the git window");
+    assert!(app.git_changes.enabled, "Ctrl-g opens the git window");
     app.toggle_git_changes();
     app.handle_key(
         KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
