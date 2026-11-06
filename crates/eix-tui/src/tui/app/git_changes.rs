@@ -9167,6 +9167,89 @@ mod tests {
         );
     }
 
+    /// `M` in the working tree is lazygit's merge-conflict menu; a file git
+    /// does not report as conflicted has nothing to settle.
+    #[test]
+    fn capital_m_offers_the_merge_menu_only_for_a_conflicted_file() {
+        let mut app = app_with(vec![change("f.txt", Stage::Unstaged, 'U')]);
+        app.focus_git_changes();
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), &tx);
+        let menu = app.git_changes.menu.as_ref().expect("M opens the menu");
+        assert_eq!(menu.title, "resolve f.txt");
+        let keys: Vec<char> = menu.items.iter().map(|item| item.key).collect();
+        assert_eq!(keys, vec!['c', 'i', 'b', 'm'], "lazygit's four entries");
+
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.focus_git_changes();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.menu.is_none(), "no conflict, no menu");
+        assert!(app.status.contains("no conflict"), "{}", app.status);
+    }
+
+    /// `--union` drops the conflict markers, keeps both sides in file order, and
+    /// stages the result so git counts the file settled.
+    #[test]
+    fn resolving_a_conflict_keeps_both_sides_and_stages_the_file() {
+        let dir = scratch_repo();
+        let run = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        // Two branches that rewrite the same line, then a merge that conflicts.
+        run(&["switch", "-q", "-c", "other"]);
+        std::fs::write(dir.join("a.txt"), "other\n").unwrap();
+        run(&["commit", "-qam", "other"]);
+        run(&["switch", "-q", "main"]);
+        std::fs::write(dir.join("a.txt"), "main\n").unwrap();
+        run(&["commit", "-qam", "main"]);
+        let _ = std::process::Command::new("git")
+            .args(["merge", "other"])
+            .current_dir(&dir)
+            .output();
+        assert!(
+            git_capture(&dir, &["diff", "--name-only", "--diff-filter=U"])
+                .is_some_and(|text| text.contains("a.txt")),
+            "the fixture must be conflicted"
+        );
+
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'U')]);
+        app.git_changes.cwd = Some(dir.clone());
+        app.focus_git_changes();
+        let tx = tx();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('M'), KeyModifiers::NONE), &tx);
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE), &tx);
+        // The add runs off-thread; wait for it the way `tick` would.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.git_changes.op.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.refresh_git_changes();
+        }
+
+        let merged = std::fs::read_to_string(dir.join("a.txt")).unwrap();
+        assert!(
+            merged.contains("main") && merged.contains("other"),
+            "both sides survive: {merged}"
+        );
+        assert!(!merged.contains("<<<<<<<"), "no markers: {merged}");
+        assert!(
+            git_capture(&dir, &["diff", "--name-only", "--diff-filter=U"])
+                .is_some_and(|text| text.trim().is_empty()),
+            "the file is staged, so nothing is left conflicted"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The dialog says `Enter confirms`, so `Enter` has to start the write the
     /// same way `y` does. Asserting the op started proves the key reached the
     /// confirmation instead of being swallowed earlier in `handle_key`.
