@@ -466,10 +466,19 @@ const BAND_MIN_HEIGHT: usize = 3;
 /// leave over go to the largest remainders; on a body too short for every band
 /// to keep `BAND_MIN_HEIGHT` the taller bands lend a row rather than leave one
 /// band a bare header. The result always sums back to `available`.
-fn band_heights(available: usize) -> [usize; 5] {
+///
+/// `stash_focused` hands the stash band a much larger share: when the user is
+/// working on the stash, the other bands only need a glance, so the stash gets
+/// the room to show its entries.
+fn band_heights(available: usize, stash_focused: bool) -> [usize; 5] {
+    let shares = if stash_focused {
+        [20, 10, 10, 20, 40]
+    } else {
+        BAND_SHARES
+    };
     let mut heights = [0; 5];
     let mut remainder = [0; 5];
-    for (index, share) in BAND_SHARES.iter().enumerate() {
+    for (index, share) in shares.iter().enumerate() {
         heights[index] = available * share / 100;
         remainder[index] = available * share % 100;
     }
@@ -6538,7 +6547,9 @@ impl App {
         let available = inner.height as usize;
         // Each band draws its own box, borders included, so the heights are the
         // boxes' full heights and the bands simply stack.
-        let heights = band_heights(available);
+        let stash_focused =
+            self.focus == Focus::GitChanges && self.git_changes.panel == Panel::Stash;
+        let heights = band_heights(available, stash_focused);
         self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 5];
         let mut y = inner.y;
         for section in Section::ALL {
@@ -9283,14 +9294,18 @@ mod tests {
         // Worktrees own a band, so they hold a share instead of a tab slot.
         // Every band is a box now, so the floor is three rows and the tallest
         // band lends the stash one to clear it.
-        assert_eq!(band_heights(40), [15, 6, 4, 12, 3]);
-        assert_eq!(band_heights(100), [40, 15, 10, 30, 5]);
+        assert_eq!(band_heights(40, false), [15, 6, 4, 12, 3]);
+        assert_eq!(band_heights(100, false), [40, 15, 10, 30, 5]);
         // Too short for five usable bands: the taller ones give rows up, and a
         // body this small leaves the last band nothing.
-        assert_eq!(band_heights(4), [2, 1, 0, 1, 0]);
+        assert_eq!(band_heights(4, false), [2, 1, 0, 1, 0]);
+        // Focusing the stash hands it the largest share, so its entries get
+        // room while the other bands stay as a glance.
+        let focused = band_heights(100, true);
+        assert_eq!(focused, [20, 10, 10, 20, 40]);
         for available in 0..200 {
             assert_eq!(
-                band_heights(available).iter().sum::<usize>(),
+                band_heights(available, false).iter().sum::<usize>(),
                 available,
                 "every row is used at {available}"
             );
@@ -9481,8 +9496,12 @@ mod tests {
         let plain = app.git_changes.section_areas;
 
         // Every panel owns the same band rectangle whether it has rows or not:
-        // a one-row worktrees list must not lift branches/commits.
-        for panel in Panel::ALL {
+        // a one-row worktrees list must not lift branches/commits. The stash is
+        // the one exception, because focusing it deliberately grows its band.
+        for panel in Panel::ALL
+            .into_iter()
+            .filter(|panel| *panel != Panel::Stash)
+        {
             app.select_panel(panel);
             terminal
                 .draw(|frame| app.draw_git_changes(frame, area))
@@ -9492,6 +9511,19 @@ mod tests {
                 "{panel:?} moved the bands"
             );
         }
+
+        // Focusing the stash is the intended exception: its band grows and the
+        // bands above it give rows up.
+        app.select_panel(Panel::Stash);
+        terminal
+            .draw(|frame| app.draw_git_changes(frame, area))
+            .unwrap();
+        let grown = app.git_changes.section_areas[Section::Stash.index()].height;
+        assert!(
+            grown > plain[Section::Stash.index()].height,
+            "the focused stash band grows: {grown} vs {}",
+            plain[Section::Stash.index()].height
+        );
     }
 
     #[test]
