@@ -208,7 +208,9 @@ base = "auto"                        # or "main"
 # 0 = fill the model window minus reserve_tokens. Without a known window it
 # starts at 32000 and learns the route's real budget from successful requests
 # (one 1.5x step at a time) and context-length errors; the learned value is
-# cached in <data>/model_limits.json. Set an explicit value to cap large models.
+# cached in <data>/model_limits.json. Set an explicit value to cap large
+# models; anything below 128000 is raised to 128000, because a smaller request
+# cannot hold the system prompt, the instruction files and one tool round.
 budget_tokens = 0
 # Fixed headroom for the completion and estimate error. The reserve is raised
 # when provider_runtime.max_output_tokens needs more and is capped at half of
@@ -218,9 +220,14 @@ auto_compact = true
 # 1.0 compacts when the request reaches the budget (window - reserve); lower
 # values compact earlier.
 auto_compact_threshold = 1.0
-# Recent tokens kept verbatim beside the summary.
-auto_compact_keep_tokens = 24000
-tool_output_tokens = 6000
+# Recent tokens kept verbatim beside the summary. 0 follows the window: an
+# eighth of the budget, floored at 16000 and capped at half the budget, so a
+# 1M model keeps ~123k instead of being compacted down to a 128k model's
+# retention. Set a number to pin it.
+auto_compact_keep_tokens = 0
+# Per-result tool-output cap in the provider view. 0 follows the window: a
+# sixty-fourth of the budget, between 4000 and 16000.
+tool_output_tokens = 0
 image_tokens = 1024
 max_tool_schema_tokens = 12000
 instructions_files = ["AGENTS.md"]

@@ -18,10 +18,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use eix_core::{
-    AssistantMessagePayload, ChatMessage, Config, ContextCacheInfo, ContextCompactedPayload,
-    ContextDropPayload, ContextEntryInfo, ContextLedgerResult, ContextPinPayload,
-    ContextSectorInfo, Event, EventKind, ImagePart, Sector, ToolDefinition, ToolResultPayload,
-    UserMessagePayload,
+    AssistantMessagePayload, BudgetPlan, ChatMessage, Config, ContextCacheInfo,
+    ContextCompactedPayload, ContextDropPayload, ContextEntryInfo, ContextLedgerResult,
+    ContextPinPayload, ContextSectorInfo, Event, EventKind, ImagePart, Sector, ToolDefinition,
+    ToolResultPayload, UserMessagePayload,
 };
 use serde::de::DeserializeOwned;
 use tokio::time::{timeout, Duration};
@@ -40,7 +40,6 @@ const MAX_DETAIL_CHARS: usize = 2_000;
 const MAX_PREVIEW_CHARS: usize = 160;
 const MAX_INSTRUCTION_CHARS: usize = 64_000;
 const MAX_SYSTEM_CHARS: usize = 32_000;
-const MAX_SUMMARY_CHARS: usize = 12_000;
 
 /// The parts of the ledger that do not change between tool rounds in one turn.
 /// Loading instructions walks the repository and `workspace_summary` runs git;
@@ -351,7 +350,7 @@ impl Ledger {
         }
         Self::assemble_full(
             system,
-            static_context.instructions.clone(),
+            cap_instructions_total(static_context.instructions.clone(), budget_tokens),
             sections,
             events,
             budget_tokens,
@@ -422,7 +421,7 @@ impl Ledger {
             &policy,
         ));
 
-        let mut entries = apply_compactions(entries, &policy.compactions);
+        let mut entries = apply_compactions(entries, &policy.compactions, budget_tokens);
         prepare_entries(&mut entries, &policy, token_scale);
         let trimmed = trim(&mut entries, budget_tokens);
         let mut result = summarize(&entries, budget_tokens, trimmed.0, trimmed.1);
@@ -504,7 +503,7 @@ impl Ledger {
             .or(static_context.workspace.as_deref());
         let mut entries = stable_entries(
             system,
-            &static_context.instructions,
+            &cap_instructions_total(static_context.instructions.clone(), budget_tokens),
             sections.skills.as_deref(),
             workspace,
             sections.memory,
@@ -519,7 +518,7 @@ impl Ledger {
             sections.environment.as_deref(),
             &policy,
         ));
-        let mut entries = apply_compactions(entries, &policy.compactions);
+        let mut entries = apply_compactions(entries, &policy.compactions, budget_tokens);
         prepare_entries(&mut entries, &policy, token_scale);
         let trimmed = trim(&mut entries, budget_tokens);
         self.result = summarize(&entries, budget_tokens, trimmed.0, trimmed.1);
@@ -1466,10 +1465,15 @@ fn cache_info(events: &[Event], policy: &Policy) -> ContextCacheInfo {
     info
 }
 
-fn apply_compactions(entries: Vec<Entry>, compactions: &[Compaction]) -> Vec<Entry> {
+fn apply_compactions(
+    entries: Vec<Entry>,
+    compactions: &[Compaction],
+    budget_tokens: usize,
+) -> Vec<Entry> {
     if compactions.is_empty() {
         return entries;
     }
+    let summary_chars = BudgetPlan::for_budget(budget_tokens).summary_tokens;
     // A rolling auto-compaction includes the previous summary, so older
     // summaries would be duplicate context. Keep only the newest rolling one.
     let latest_rolling = compactions
@@ -1498,7 +1502,7 @@ fn apply_compactions(entries: Vec<Entry>, compactions: &[Compaction]) -> Vec<Ent
             entry.info.compacted = true;
             let key = (compaction.from_seq, compaction.to_seq);
             if !superseded.contains(&key) && emitted.insert(key) {
-                out.push(summary_entry(&compaction));
+                out.push(summary_entry(&compaction, summary_chars));
             }
             // Keep the original for the expand view; `messages()` skips it.
             out.push(entry);
@@ -1509,14 +1513,17 @@ fn apply_compactions(entries: Vec<Entry>, compactions: &[Compaction]) -> Vec<Ent
     for compaction in compactions {
         let key = (compaction.from_seq, compaction.to_seq);
         if !superseded.contains(&key) && emitted.insert(key) {
-            out.push(summary_entry(compaction));
+            out.push(summary_entry(compaction, summary_chars));
         }
     }
     out
 }
 
-fn summary_entry(compaction: &Compaction) -> Entry {
-    let summary = cap_text(&compaction.summary, MAX_SUMMARY_CHARS);
+fn summary_entry(compaction: &Compaction, max_chars: usize) -> Entry {
+    // One CJK character can be one token, so the token budget is also a safe
+    // character cap. A 1M window therefore keeps a much longer summary than the
+    // 12k-char constant the 128k era needed.
+    let summary = cap_text(&compaction.summary, max_chars);
     let text = format!(
         "[compacted {} messages (~{} tokens)]\n{summary}",
         compaction.messages, compaction.tokens
@@ -1704,16 +1711,13 @@ fn trim(entries: &mut [Entry], budget: usize) -> (usize, usize) {
     let untrimmed = active_tokens(entries);
     let mut total = untrimmed;
     if total > budget {
-        trim_sector(
-            entries,
-            Sector::Tools,
-            (budget as f64 * Sector::Tools.budget_percent()) as usize,
-        );
-        trim_sector(
-            entries,
-            Sector::History,
-            (budget as f64 * Sector::History.budget_percent()) as usize,
-        );
+        let plan = BudgetPlan::for_budget(budget);
+        for sector in Sector::ALL
+            .into_iter()
+            .filter(|sector| BudgetPlan::is_elastic(*sector))
+        {
+            trim_sector(entries, sector, plan.sector_tokens(sector));
+        }
         total = active_tokens(entries);
     }
 
@@ -1723,7 +1727,10 @@ fn trim(entries: &mut [Entry], budget: usize) -> (usize, usize) {
         // running total is decremented in place, so this is O(entries) rather
         // than re-scanning the ledger for every drop.
         let latest_user = latest_user_seq(entries);
-        for sector in [Sector::Tools, Sector::History] {
+        for sector in Sector::ALL
+            .into_iter()
+            .filter(|sector| BudgetPlan::is_elastic(*sector))
+        {
             let candidates = trimmable_candidates(entries, sector, latest_user);
             let droppable = candidates.len().saturating_sub(KEEP_NEWEST);
             for &index in &candidates[..droppable] {
@@ -1826,6 +1833,7 @@ fn summarize(
     untrimmed: usize,
 ) -> ContextLedgerResult {
     let mut sectors = Vec::new();
+    let plan = BudgetPlan::for_budget(budget);
     for sector in Sector::ALL {
         let selected: Vec<&Entry> = entries
             .iter()
@@ -1837,7 +1845,7 @@ fn summarize(
         sectors.push(ContextSectorInfo {
             sector,
             tokens: active.map(|entry| entry.info.tokens).sum(),
-            budget_tokens: (budget as f64 * sector.budget_percent()) as usize,
+            budget_tokens: plan.sector_tokens(sector),
             entries: selected.len(),
             pinned: selected.iter().filter(|entry| entry.info.pinned).count(),
             dropped: selected.iter().filter(|entry| entry.info.dropped).count(),
@@ -1911,6 +1919,75 @@ async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)>
     out
 }
 
+/// Keep the whole instruction sector inside its [`BudgetPlan`] cap. Each file is
+/// already bounded on its own, but the global file plus one `AGENTS.md` per
+/// directory level can still add up to more than the request can hold, and the
+/// overflow path then drops the *oldest* entry — the global conventions and the
+/// repository root, which are the ones a leaf directory expects to refine.
+///
+/// Truncate from the least specific end instead, so the files nearest the
+/// session survive intact. The cap is derived from the request budget the
+/// ledger is built with, which is stable for a session's model, so the rendered
+/// prefix stays byte-identical between tool rounds.
+fn cap_instructions_total(
+    out: Vec<(String, String)>,
+    budget_tokens: usize,
+) -> Vec<(String, String)> {
+    let max_tokens = BudgetPlan::for_budget(budget_tokens).instructions_tokens;
+    let total: usize = out.iter().map(|(_, text)| estimate_tokens(text)).sum();
+    if total <= max_tokens {
+        return out;
+    }
+    let mut kept: Vec<(String, String)> = Vec::with_capacity(out.len());
+    let mut remaining = max_tokens;
+    for (label, text) in out.into_iter().rev() {
+        let tokens = estimate_tokens(&text);
+        if tokens <= remaining {
+            remaining -= tokens;
+            kept.push((label, text));
+            continue;
+        }
+        if remaining > 0 {
+            // The marker is part of the sector too; without reserving room for
+            // it the "capped" sector still overshoots by its own explanation.
+            let marker = format!(
+                "\n[truncated by eix: the instruction sector exceeded {max_tokens} tokens; \
+                 move general guidance into AGENTS.md or shorten it]"
+            );
+            let room = remaining.saturating_sub(estimate_tokens(&marker));
+            let mut truncated = truncate_to_tokens(&text, room);
+            truncated.push_str(&marker);
+            kept.push((label, truncated));
+        }
+        break;
+    }
+    kept.reverse();
+    kept
+}
+
+/// Longest prefix of `text` that stays within `max_tokens`. Same accounting as
+/// [`estimate_tokens`]: a wide character is one token, four narrow ones are one.
+fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
+    let mut out = String::new();
+    let mut tokens = 0usize;
+    let mut narrow = 0usize;
+    for ch in text.chars() {
+        if is_wide(ch) {
+            tokens += 1;
+        } else {
+            narrow += 1;
+            if narrow % 4 == 1 {
+                tokens += 1;
+            }
+        }
+        if tokens > max_tokens {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn instruction_dirs(cwd: &Path) -> Vec<PathBuf> {
     let mut chain = Vec::new();
     let mut found_root = false;
@@ -1952,7 +2029,9 @@ fn cap_instruction(text: String) -> String {
 /// `provider_runtime.system_prompt` can otherwise be the one sector that makes every
 /// request overflow before any history is even considered.
 fn cap_system(text: String, budget_tokens: usize) -> String {
-    let max_tokens = (budget_tokens / 4).max(256);
+    // The prompt does not grow with the window, so neither does its cap: a
+    // 1M session and a 128k session both get a few thousand tokens, not 250k.
+    let max_tokens = BudgetPlan::for_budget(budget_tokens).system_tokens;
     // One char can be one token (CJK), so using the token budget as the char
     // cap is the only simple bound that holds for mixed-script prompts.
     let max_chars = MAX_SYSTEM_CHARS.min(max_tokens);
@@ -2890,6 +2969,40 @@ mod tests {
             estimate_tokens(&capped)
         );
         assert!(capped.contains("truncated by eix"));
+    }
+
+    #[test]
+    fn instruction_sector_cap_keeps_the_files_nearest_the_session() {
+        // Each file is already bounded on its own, but a global file plus one
+        // AGENTS.md per directory level can exceed the sector cap. Overflow
+        // trimming drops the oldest entry (the global conventions), so the
+        // sector cap must cut the least specific end instead.
+        let budget = 128_000 - 16_384;
+        let max = BudgetPlan::for_budget(budget).instructions_tokens;
+        // Four ASCII bytes per token, so these two files are one cap each.
+        let files: Vec<(String, String)> = vec![
+            ("global AGENTS.md".to_string(), "g".repeat(max * 4)),
+            ("crates/AGENTS.md".to_string(), "c".repeat(max * 4)),
+            ("crates/eixd/AGENTS.md".to_string(), "leaf note".to_string()),
+        ];
+        let capped = cap_instructions_total(files, budget);
+        let total: usize = capped.iter().map(|(_, text)| estimate_tokens(text)).sum();
+        assert!(
+            total <= max,
+            "instruction cap is {total} > {max}: {capped:?}"
+        );
+        // The leaf file survives intact; the outer files give up their text.
+        let leaf = capped
+            .iter()
+            .find(|(label, _)| label == "crates/eixd/AGENTS.md")
+            .expect("leaf instructions survive");
+        assert_eq!(leaf.1, "leaf note");
+        assert!(capped
+            .iter()
+            .any(|(_, text)| text.contains("truncated by eix")));
+        // A sector already under its cap is returned untouched.
+        let small = vec![("global AGENTS.md".to_string(), "brief".to_string())];
+        assert_eq!(cap_instructions_total(small.clone(), budget), small);
     }
 
     #[test]

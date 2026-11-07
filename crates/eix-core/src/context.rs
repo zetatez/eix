@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-/// One bucket of the context window. Budget percentages come from `DESIGN.md`.
+/// One bucket of the context window. Caps come from [`BudgetPlan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Sector {
@@ -24,6 +24,108 @@ pub enum Sector {
     Tools,
     /// Cross-session notes plus the current task list (`memory` / `tasks`).
     Memory,
+}
+
+/// Smallest request budget a user may configure. Smaller budgets cannot hold
+/// the system prompt, the instruction files and one tool round, so a model
+/// that reports 1M would be driven like an 8k one.
+pub const MIN_BUDGET_TOKENS: usize = 128_000;
+
+/// Where one request's tokens go, derived from the budget alone.
+///
+/// The fixed sectors are sized in absolute tokens and grow much slower than the
+/// window: the system prompt, an `AGENTS.md` and a directory listing do not get
+/// bigger just because the model does. History keeps a flat share, and tools
+/// take the remainder, so a 1M request spends its space on the conversation
+/// instead of on a fixed 12%-of-window file listing nobody can fill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetPlan {
+    pub budget_tokens: usize,
+    pub system_tokens: usize,
+    pub instructions_tokens: usize,
+    pub workspace_tokens: usize,
+    pub environment_tokens: usize,
+    pub history_tokens: usize,
+    pub tools_tokens: usize,
+    pub memory_tokens: usize,
+    /// Newest conversation kept verbatim beside a compaction summary.
+    pub keep_tokens: usize,
+    /// Largest summary the ledger sends, in tokens.
+    pub summary_tokens: usize,
+    /// Byte cap for the `<available_skills>` catalog.
+    pub skill_catalog_bytes: usize,
+    /// Per-result cap for tool output in the provider view.
+    pub tool_output_tokens: usize,
+}
+
+impl BudgetPlan {
+    pub fn for_budget(budget_tokens: usize) -> Self {
+        let budget = budget_tokens.max(1);
+        // Absolute caps that only creep up with the window. Each one is the
+        // measured size of its source plus headroom: a large custom prompt, a
+        // repo-wide AGENTS.md, a top-level listing, the worktree environment.
+        let system_tokens = (budget / 32).clamp(2_048, 16_384);
+        let instructions_tokens = (budget / 16).clamp(8_192, 32_768);
+        let workspace_tokens = (budget / 64).clamp(1_024, 8_192);
+        let environment_tokens = (budget / 128).clamp(512, 4_096);
+        let memory_tokens = (budget / 32).clamp(4_096, 16_384);
+        let history_tokens = (budget as f64 * 0.30) as usize;
+        // Tools are the elastic sector: whatever the fixed share and history do
+        // not use, with a floor so a huge instruction file cannot starve the
+        // model of the results it just read.
+        let fixed = system_tokens
+            + instructions_tokens
+            + workspace_tokens
+            + environment_tokens
+            + memory_tokens
+            + history_tokens;
+        let tools_tokens = budget.saturating_sub(fixed).max(budget / 4).max(1);
+        // Retention scales with the window; the absolute floor keeps a 128k
+        // session from compacting down to a couple of turns, and half the
+        // budget is the hard ceiling so compaction still frees something.
+        let keep_tokens = (budget / 8).clamp(16_000, 262_144).min(budget / 2).max(1);
+        let summary_tokens = (budget / 64).clamp(3_000, 16_000);
+        // Two percent of the budget in tokens, expressed in bytes (four ASCII
+        // bytes per token), capped so a machine with hundreds of skills cannot
+        // turn the catalog into a second instruction file.
+        let skill_catalog_bytes = (budget / 12).clamp(8_192, 32_768);
+        let tool_output_tokens = (budget / 64).clamp(4_000, 16_000);
+        Self {
+            budget_tokens: budget,
+            system_tokens,
+            instructions_tokens,
+            workspace_tokens,
+            environment_tokens,
+            history_tokens,
+            tools_tokens,
+            memory_tokens,
+            keep_tokens,
+            summary_tokens,
+            skill_catalog_bytes,
+            tool_output_tokens,
+        }
+    }
+
+    /// Tokens this sector may use before the global budget is enforced. The
+    /// fixed sectors are informational: only `Tools` and `History` are trimmed
+    /// to their cap, and only when the whole request is over budget.
+    pub fn sector_tokens(&self, sector: Sector) -> usize {
+        match sector {
+            Sector::System => self.system_tokens,
+            Sector::Instructions => self.instructions_tokens,
+            Sector::Workspace => self.workspace_tokens,
+            Sector::Environment => self.environment_tokens,
+            Sector::History => self.history_tokens,
+            Sector::Tools => self.tools_tokens,
+            Sector::Memory => self.memory_tokens,
+        }
+    }
+
+    /// Sectors whose cap is enforced by trimming. Everything else is protected
+    /// and only dropped when the request cannot fit at all.
+    pub fn is_elastic(sector: Sector) -> bool {
+        matches!(sector, Sector::Tools | Sector::History)
+    }
 }
 
 impl Sector {
@@ -47,20 +149,6 @@ impl Sector {
             Self::History => "history",
             Self::Tools => "tools",
             Self::Memory => "memory",
-        }
-    }
-
-    /// Share of the total budget this sector may use when the request is over
-    /// budget. Free budget is not redistributed away from recent tool output.
-    pub fn budget_percent(self) -> f64 {
-        match self {
-            Self::System => 0.05,
-            Self::Instructions => 0.05,
-            Self::Workspace => 0.12,
-            Self::Environment => 0.03,
-            Self::History => 0.30,
-            Self::Tools => 0.40,
-            Self::Memory => 0.05,
         }
     }
 }
@@ -173,12 +261,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sectors_round_trip_and_budget_sums_to_one() {
-        let sum: f64 = Sector::ALL.iter().map(|s| s.budget_percent()).sum();
-        assert!((sum - 1.0).abs() < f64::EPSILON);
+    fn sectors_round_trip() {
         for sector in Sector::ALL {
             assert_eq!(sector.as_str().parse::<Sector>(), Ok(sector));
         }
         assert!("nope".parse::<Sector>().is_err());
+    }
+
+    #[test]
+    fn budget_plan_keeps_fixed_sectors_absolute_across_windows() {
+        let small = BudgetPlan::for_budget(128_000 - 16_384);
+        let large = BudgetPlan::for_budget(1_000_000 - 16_384);
+        // The system prompt does not grow with the model, so its cap must not
+        // either. A 1M window spending 5% here would be 49k of unusable cap.
+        assert_eq!(small.system_tokens, 3_488);
+        assert_eq!(large.system_tokens, 16_384);
+        assert!(large.system_tokens < large.budget_tokens / 40);
+        // Same for the workspace listing: it is a top-level directory scan.
+        assert!(large.workspace_tokens <= 8_192);
+        // Retention and the summary do scale, so a big window is not compacted
+        // back down to the 128k retention on every turn.
+        assert_eq!(small.keep_tokens, 16_000);
+        assert_eq!(large.keep_tokens, 122_952);
+        assert!(large.summary_tokens > small.summary_tokens);
+        assert!(large.skill_catalog_bytes > small.skill_catalog_bytes);
+        assert!(large.tool_output_tokens > small.tool_output_tokens);
+    }
+
+    #[test]
+    fn budget_plan_always_leaves_room_for_tools_and_protects_small_windows() {
+        for budget in [16_384, 111_616, 245_616, 495_616, 983_616] {
+            let plan = BudgetPlan::for_budget(budget);
+            assert!(
+                plan.tools_tokens >= plan.budget_tokens / 4,
+                "tools share collapsed at {budget}: {plan:?}"
+            );
+            assert!(
+                plan.keep_tokens <= plan.budget_tokens / 2,
+                "retention must leave room for compaction to free space"
+            );
+            // The fixed caps are accounting/display values; they must not claim
+            // more than the window itself.
+            assert!(plan.system_tokens + plan.workspace_tokens < plan.budget_tokens);
+        }
+        // A tiny window still yields a usable plan rather than a zero budget.
+        let tiny = BudgetPlan::for_budget(0);
+        assert_eq!(tiny.budget_tokens, 1);
+        assert!(tiny.tools_tokens >= 1);
     }
 }

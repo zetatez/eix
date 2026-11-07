@@ -27,8 +27,8 @@ budget_tokens = 0                 # 0 = use the model window
 reserve_tokens = 16384            # fixed headroom for the completion
 auto_compact = true
 auto_compact_threshold = 1.0      # 1.0 = compact at the budget
-auto_compact_keep_tokens = 16000
-tool_output_tokens = 6000
+auto_compact_keep_tokens = 0      # 0 = an eighth of the budget, floor 16000
+tool_output_tokens = 0            # 0 = a sixty-fourth of the budget
 image_tokens = 1500
 instructions_files = ["AGENTS.md"]
 workspace_summary = true
@@ -38,6 +38,10 @@ workspace_summary = true
 factory defaults**. Before changing anything, read the `[context]` comment block in
 `config.tmpl.toml`.
 
+A configured `budget_tokens` below 128,000 is raised to 128,000 on load: a smaller request cannot
+hold the system prompt, the instruction files and one tool round, so it would spend the session
+compacting and re-reading instead of working.
+
 Cross-session memory has its own table:
 
 ```toml
@@ -46,24 +50,42 @@ max_chars = 6000                  # hard cap on one repository's notes
 ```
 
 The `memory` tool refuses a write past the cap, so the injected note is normally complete. Raising
-it buys room for accumulated conventions at the cost of conversation space; the memory sector is
-about 5% of the budget.
+it buys room for accumulated conventions at the cost of conversation space; the memory sector caps
+at `clamp(budget/32, 4096, 16384)` tokens.
 
 | Field | Effect |
 | --- | --- |
-| `budget_tokens` | Soft ceiling for one request; `0` (default) uses the model window minus `reserve_tokens`, falling back to 32k when the window is unknown |
+| `budget_tokens` | Soft ceiling for one request; `0` (default) uses the model window minus `reserve_tokens`, falling back to 32k when the window is unknown. A configured value below 128,000 is raised to 128,000 |
 | `reserve_tokens` | Fixed headroom for the completion and estimate error (default 16,384); raised when the output budget needs more, capped at half of tiny windows |
 | `auto_compact` | Whether to summarise old history automatically before the window overflows |
 | `auto_compact_threshold` | Trigger ratio in (0, 1]; `1.0` (default) compacts when the untrimmed request reaches the budget, i.e. `window - reserve_tokens`; lower it to compact earlier |
-| `auto_compact_keep_tokens` | Budget of recent conversation kept **verbatim** outside the summary (default 16,000); this is the primary retention control |
-| `tool_output_tokens` | Cap on a single tool result entering the request; the full output stays in the event log |
+| `auto_compact_keep_tokens` | Budget of recent conversation kept **verbatim** outside the summary. `0` (default) follows the window: an eighth of the budget, floored at 16,000 and capped at half the budget. This is the primary retention control |
+| `tool_output_tokens` | Cap on a single tool result entering the request. `0` (default) follows the window: a sixty-fourth of the budget, between 4,000 and 16,000. The full output stays in the event log |
 | `image_tokens` | Conservative per-image estimate, since vision pricing varies by model; overridable |
 
 The cut point is token-based: eix walks backwards until it has kept roughly
-`auto_compact_keep_tokens` of the newest conversation, and always keeps the newest user turn. There
-is no separate minimum-turn setting. When the whole conversation is one turn that outgrew the
-budget, the middle of that turn is summarized instead and the instruction plus the newest steps are
-kept, so a long tool loop can still be reclaimed.
+the retention window of the newest conversation, and always keeps the newest user turn. There is no
+separate minimum-turn setting. When the whole conversation is one turn that outgrew the budget, the
+middle of that turn is summarized instead and the instruction plus the newest steps are kept, so a
+long tool loop can still be reclaimed.
+
+### Sector caps
+
+Sector caps come from `BudgetPlan::for_budget`. The fixed sectors are absolute token caps that grow
+much slower than the window, because the system prompt, an `AGENTS.md` and a directory listing do
+not get longer just because the model does. History keeps 30% of the budget, and tools take the
+rest. Only `tools` and `history` are trimmed to their cap, and only when the whole request is over
+budget; the others are protected and dropped only when the request cannot fit at all.
+
+| Sector | Cap |
+| --- | --- |
+| system | `clamp(budget/32, 2,048, 16,384)` |
+| instructions | `clamp(budget/16, 8,192, 32,768)` |
+| workspace | `clamp(budget/64, 1,024, 8,192)` |
+| environment | `clamp(budget/128, 512, 4,096)` |
+| history | `0.30 × budget` |
+| tools | remainder, at least `budget/4` |
+| memory | `clamp(budget/32, 4,096, 16,384)` |
 
 ## 3. Instruction files
 
@@ -131,11 +153,13 @@ threshold to compact earlier, or raise `reserve_tokens` to leave more generation
 Summaries reuse the session model and the conversation prefix, which keeps provider prompt-cache
 hits high when the provider supports them.
 
-A short pressure note is added only **after** the compaction trigger (102% of the budget by
-default) and only when the model window is known. It means asynchronous compaction has not relieved
-the request yet; it is never sent while compaction still has room to work, because a "near the
-limit" nudge at that point makes the model wrap up instead of letting the summary run. The 32k
-fallback for unknown windows never triggers the note.
+A short pressure note is added only **after** the compaction trigger (2% past it, capped at 98% of
+the budget) and only when the model window is known. It is compared against the
+trimmed request, which trimming always brings to at most the budget, so the threshold has to stay
+below 100% or it could never fire. The note means asynchronous compaction has not relieved the
+request yet; it is never sent while compaction still has room to work, because a "near the limit"
+nudge at that point makes the model wrap up instead of letting the summary run. The 32k fallback for
+unknown windows never triggers the note.
 
 Neither the note nor a compaction is a signal to stop. The note tells the model that compaction has
 not caught up yet and to keep working, and the summary is prefixed with an instruction to continue

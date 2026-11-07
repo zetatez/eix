@@ -38,7 +38,8 @@ pub use config::{
     THEME_INHERIT, THEME_PRESETS,
 };
 pub use context::{
-    ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,
+    BudgetPlan, ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,
+    MIN_BUDGET_TOKENS,
 };
 pub use event::{
     payload, ApprovalRequiredPayload, ApprovalResolvedPayload, AssistantMessagePayload,

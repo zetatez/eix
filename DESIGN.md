@@ -676,17 +676,25 @@ sandbox 只读/可写路径会被忽略；项目 `allow` / `sandbox` 规则降�
 
 ## 10. 自动上下文管理
 
-context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界面；它按 sector 分组：
+context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界面；它按 sector 分组。
+预算由 `BudgetPlan::for_budget`（`crates/eix-core/src/context.rs`）从预算推出，按 128k–1M
+分档，而不是一组写死的百分比：固定 sector 用绝对 token 上限（系统提示、AGENTS.md、目录列表
+不会因为模型变大而变长），history 固定 30%，tools 拿剩下的空间：
 
-| sector | 内容 | 预算 |
+| sector | 内容 | 预算（B = 本次请求预算） |
 | --- | --- | --- |
-| system | 系统提示 | 5% |
-| instructions | AGENTS.md（仓库根 → cwd）、项目约定、技能目录 | 5% |
-| workspace | 文件树、选中文件 | 12% |
-| environment | cwd、OS、shell、日期/时区、git 状态、sandbox、mode | 3% |
-| history | 对话历史 | 30% |
-| tools | 工具输出（可截断/引用 blob） | 40% |
-| memory | 跨 session 记忆 + 当前任务列表 | 5% |
+| system | 系统提示 | `clamp(B/32, 2048, 16384)` |
+| instructions | AGENTS.md（仓库根 → cwd）、项目约定、技能目录 | `clamp(B/16, 8192, 32768)` |
+| workspace | 文件树、选中文件 | `clamp(B/64, 1024, 8192)` |
+| environment | cwd、OS、shell、日期/时区、git 状态、sandbox、mode | `clamp(B/128, 512, 4096)` |
+| history | 对话历史 | `0.30 × B` |
+| tools | 工具输出（可截断/引用 blob） | 余量，至少 `B/4` |
+| memory | 跨 session 记忆 + 当前任务列表 | `clamp(B/32, 4096, 16384)` |
+
+典型取值（1M 窗口，B = 983616）：system 16384（1.7%）、instructions 32768（3.3%）、
+workspace 8192（0.8%）、environment 4096（0.4%）、memory 16384（1.7%）、history 295084
+（30%）、tools 610708（62%）。128k 窗口（B = 111616）：system 3488、instructions 8192、
+workspace 1744、environment 872、memory 4096、history 33484、tools 59740。
 
 - 请求布局固定为“稳定前缀 → 历史 → 易变后缀”：system、instructions（含 `<available_skills>`，
   预算 2% 或 8 KiB，先截短 description，再省略 skill）、workspace、memory 与工具 schema 不随
@@ -696,8 +704,10 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
   （无 `spawn_agent` 就不提子代理），权限说明按模式渲染 workspace/read-only/writable roots、
   network allowlist、显式 allow/deny 规则，以及命令分段匹配规则；`persistent_mode` 打开时
   再追加“无新用户消息时如何续接”的契约。
-- 用量超过压缩触发点（默认预算的 102%）时追加一条 `<context>` 压力提示，提醒模型收敛读取范围；
-  触发点之前不提示，否则模型会在压缩尚未运行时提前收尾。压缩摘要带续接前缀，说明这是既有任务的延续。
+- 裁剪后的用量达到压缩触发点再加 2%（封顶 98%）时追加一条 `<context>` 压力提示，提醒模型收敛
+  读取范围；触发点之前不提示，否则模型会在压缩尚未运行时提前收尾。提示比较的是裁剪后的请求
+  （trim 总会把它压到 ≤ 100%），所以阈值必须留在预算以内，否则默认 `auto_compact_threshold = 1.0`
+  下永远不会出现。压缩摘要带续接前缀，说明这是既有任务的延续。
 - 条目的 token 成本只用于内部预算和自动裁剪。
 - 工具结果先按 `tools.max_output_bytes` 截断，再按 `context.tool_output_tokens` 对 provider
   视图做 head/tail 省略；完整输出保留在事件日志。
@@ -786,7 +796,7 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
 - **`turn.stop` 插件钩子**：模型给出最终回答后、`turn.completed` 之前运行；返回
   `block` 时把 `reason` 作为提醒注入下一轮，同一 turn 最多阻塞 2 次，子 agent 不运行。
   用于“测试必须通过才能停”这类团队策略。
-- **预算软提醒**：只在 ledger 用量超过压缩触发点（默认预算的 102%）且模型窗口已知时注入一次
+- **预算软提醒**：只在裁剪后的 ledger 用量超过压缩触发点加 2%（封顶 98%）且模型窗口已知时注入一次
   提醒；32k 回退值不触发。自动压缩在预算处触发，触发点之前的提醒会让模型提前放弃或重组仍有
   充足空间的任务，甚至赶在后台摘要落地前结束 turn；提醒文案明确说明压缩会保留最近 turn，
   让模型继续当前任务。

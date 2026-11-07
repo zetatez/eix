@@ -1251,13 +1251,14 @@ impl PromptResources {
 
     fn load(config: &Config, cwd: &Path) -> Self {
         let skills = eix_core::load_skills(cwd, &config.compations);
-        // 2% of the context budget, capped at 8 KiB. Token estimates are
-        // roughly four bytes each, so the byte budget is 4x the token share.
-        // No model is available here, so an auto budget uses its safe fallback.
+        // A share of the context budget, scaled by the same plan as every other
+        // sector. No model is available here, so an auto budget uses its safe
+        // fallback; the plan's floor still lets 25 installed skills keep their
+        // descriptions instead of collapsing to names only.
         let budget = config
             .context
             .effective_budget_tokens(None, config.provider_runtime.max_output_tokens as usize);
-        let skill_bytes = (budget / 50 * 4).clamp(1_024, 8 * 1_024);
+        let skill_bytes = eix_core::BudgetPlan::for_budget(budget).skill_catalog_bytes;
         Self {
             skill_count: skills.len(),
             skills: eix_core::available_skills_prompt(&skills, skill_bytes),
@@ -11127,7 +11128,13 @@ impl Daemon {
     /// value and drops after a pressure prune so later rounds keep the smaller
     /// results instead of re-inflating the request.
     fn tool_output_cap(&self, session_id: &str) -> usize {
-        let configured = self.config.load().context.tool_output_tokens.max(1);
+        let config = self.config.load();
+        let budget = self.session_budget_hint(session_id).unwrap_or_else(|| {
+            config
+                .context
+                .effective_budget_tokens(None, config.provider_runtime.max_output_tokens as usize)
+        });
+        let configured = config.context.tool_output_limit(budget).max(1);
         let caps = match self.tool_caps.lock() {
             Ok(caps) => caps,
             Err(poisoned) => poisoned.into_inner(),
@@ -11136,6 +11143,22 @@ impl Daemon {
             .copied()
             .map(|cap| cap.min(configured))
             .unwrap_or(configured)
+    }
+
+    /// Budget the session's model would get right now, without awaiting the
+    /// model catalog. Sync callers (tool-output caps, spill files) use this so
+    /// a 1M session is not capped like a 128k one.
+    fn session_budget_hint(&self, session_id: &str) -> Option<usize> {
+        let session = self.require_session(session_id).ok()?;
+        let config = self.config.load();
+        let model = self.model_for_session(&session);
+        let route = config.route(&model);
+        let key = crate::context_limits::key(&route.endpoint, &route.model);
+        Some(config.context.effective_budget_tokens_with_learned(
+            self.context_limits.budget(&key),
+            route.context_tokens,
+            config.provider_runtime.max_output_tokens as usize,
+        ))
     }
 
     fn set_tool_output_cap(&self, session_id: &str, cap: usize) {
@@ -11380,11 +11403,12 @@ impl Daemon {
                     return Ok(false);
                 }
                 // Recovery keeps only the newest turn; normal pressure keeps
-                // roughly `auto_compact_keep_tokens` verbatim.
+                // the configured minimum or a share of the budget, whichever
+                // is larger.
                 let keep_tokens = if request.force {
                     0
                 } else {
-                    config.context.auto_compact_keep_tokens
+                    config.context.keep_tokens(info.budget_tokens)
                 };
                 match ledger.auto_compact_range_tokens(keep_tokens) {
                     Some(range) => range,
@@ -11714,12 +11738,12 @@ impl Daemon {
         if !force && !self.auto_compaction_allowed(session_id, newest_seq) {
             return (ledger, false);
         }
-        // Recovery keeps only the newest turn; normal pressure keeps roughly
-        // `auto_compact_keep_tokens` verbatim.
+        // Recovery keeps only the newest turn; normal pressure keeps the
+        // configured minimum or a share of the budget, whichever is larger.
         let keep_tokens = if force {
             0
         } else {
-            config.context.auto_compact_keep_tokens
+            config.context.keep_tokens(info.budget_tokens)
         };
         let Some((from_seq, to_seq)) = ledger.auto_compact_range_tokens(keep_tokens) else {
             eprintln!(
@@ -16090,7 +16114,13 @@ const MAX_PLANNER_NOTE_CHARS: usize = 6_000;
 /// summary never gets a chance to run. The note therefore means "compaction has
 /// not relieved this request yet", not "the window is nearly full".
 fn pressure_threshold(config: &Config) -> f64 {
-    (config.context.auto_compact_threshold + 0.02).clamp(0.5, 1.25)
+    // Stay below the budget: the notice is compared against the *trimmed*
+    // request, which trimming always brings to `<= 1.0`. A threshold above 1.0
+    // (the old `trigger + 0.02` at the default trigger of 1.0) therefore never
+    // fired in the normal path.
+    (config.context.auto_compact_threshold + 0.02)
+        .min(0.98)
+        .max(0.0)
 }
 
 /// Approval contract for the active mode. Mirrors codex's split between
@@ -16536,17 +16566,25 @@ mod tests {
     }
 
     #[test]
-    fn pressure_notice_waits_until_after_the_compaction_trigger() {
+    fn pressure_notice_stays_below_the_trimmed_budget() {
+        // The notice is compared against the *trimmed* request, which trimming
+        // always brings to <= 1.0 of the budget. A threshold above 1.0 (the old
+        // trigger + 0.02 at the default trigger of 1.0) could therefore never
+        // fire, so it is clamped below the budget instead.
         let config = Config::default();
-        let threshold = pressure_threshold(&config);
-        assert!(threshold > config.context.auto_compact_threshold);
-        assert!(threshold <= 1.25);
+        assert_eq!(config.context.auto_compact_threshold, 1.0);
+        assert_eq!(pressure_threshold(&config), 0.98);
 
         let mut config = Config::default();
         config.context.auto_compact_threshold = 0.5;
         assert_eq!(pressure_threshold(&config), 0.52);
         config.context.auto_compact_threshold = 0.9;
         assert_eq!(pressure_threshold(&config), 0.92);
+        // Never at or above the budget, otherwise it can never be observed.
+        for trigger in [0.95, 0.99, 1.0] {
+            config.context.auto_compact_threshold = trigger;
+            assert!(pressure_threshold(&config) < 1.0);
+        }
     }
 
     #[test]

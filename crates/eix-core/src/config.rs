@@ -16,6 +16,8 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::context::{BudgetPlan, MIN_BUDGET_TOKENS};
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("cannot read config {path}: {source}")]
@@ -1653,7 +1655,9 @@ impl<'de> Deserialize<'de> for FormattersConfig {
 pub struct ContextConfig {
     /// Soft ceiling for one request, used to trim old tool output and history.
     /// `0` (the default) fills the model window minus `reserve_tokens`.
-    /// Without a known window it falls back to a conservative 32k.
+    /// Without a known window it falls back to a conservative 32k. A configured
+    /// value is raised to [`MIN_BUDGET_TOKENS`] when the config is loaded:
+    /// anything smaller cannot hold the fixed prompt plus one tool round.
     pub budget_tokens: usize,
     /// Tokens held back from the model window for the completion and estimate
     /// error. The default matches the fixed reserve other harnesses use; the
@@ -1676,12 +1680,15 @@ pub struct ContextConfig {
     /// compact earlier.
     pub auto_compact_threshold: f64,
     /// Approximate token budget for the newest conversation kept verbatim
-    /// beside the summary. This is the primary retention control, matching
-    /// OpenCode's `compaction.keep.tokens`.
+    /// beside the summary. `0` (the default) follows the window: an eighth of
+    /// the budget, floored at 16k. A fixed number is still accepted, but a
+    /// constant leaves a 1M model with a 128k model's retention.
     pub auto_compact_keep_tokens: usize,
     /// Maximum estimated tokens kept for one tool result in provider context.
     /// The full output remains in the event log; older/short results are left
     /// untouched. This prevents one noisy command from crowding out the task.
+    /// `0` (the default) follows the window: a sixty-fourth of the budget,
+    /// between 4k and 16k.
     pub tool_output_tokens: usize,
     /// Conservative token estimate for one image. Vision pricing varies by
     /// model; override this when a route's documented grid is known.
@@ -1701,8 +1708,8 @@ impl Default for ContextConfig {
             workspace_summary: true,
             auto_compact: true,
             auto_compact_threshold: 1.0,
-            auto_compact_keep_tokens: 16_000,
-            tool_output_tokens: 4_000,
+            auto_compact_keep_tokens: 0,
+            tool_output_tokens: 0,
             image_tokens: 1_024,
             max_tool_schema_tokens: 12_000,
         }
@@ -1737,11 +1744,7 @@ impl ContextConfig {
         // 128k-1M models from compacting at a legacy 32k ceiling while still
         // protecting endpoints whose window is unknown.
         const AUTO_FALLBACK: usize = 32_000;
-        let configured = if self.budget_tokens == 0 {
-            None
-        } else {
-            Some(self.budget_tokens.max(1))
-        };
+        let configured = self.configured_budget_tokens();
         let Some(window) = model_context_tokens.filter(|tokens| *tokens > 0) else {
             if let Some(budget) = configured {
                 return budget;
@@ -1762,6 +1765,46 @@ impl ContextConfig {
             .min((window / 2).max(1_024));
         let available = window.saturating_sub(reserve).max(1);
         configured.map_or(available, |budget| budget.min(available).max(1))
+    }
+
+    /// The user's explicit budget, or `None` for "follow the model window".
+    /// A config read from disk has already been raised to
+    /// [`MIN_BUDGET_TOKENS`] by [`Config::build_for`]; this accessor does not
+    /// clamp again so tests can drive small budgets directly.
+    pub fn configured_budget_tokens(&self) -> Option<usize> {
+        (self.budget_tokens > 0).then_some(self.budget_tokens)
+    }
+
+    /// Sector caps, retention and the per-source limits for one request.
+    pub fn budget_plan(
+        &self,
+        model_context_tokens: Option<usize>,
+        max_output_tokens: usize,
+    ) -> BudgetPlan {
+        BudgetPlan::for_budget(
+            self.effective_budget_tokens(model_context_tokens, max_output_tokens),
+        )
+    }
+
+    /// Newest conversation kept verbatim beside a compaction summary. An
+    /// explicit `auto_compact_keep_tokens` wins; zero follows the window.
+    pub fn keep_tokens(&self, budget_tokens: usize) -> usize {
+        if self.auto_compact_keep_tokens > 0 {
+            self.auto_compact_keep_tokens
+        } else {
+            BudgetPlan::for_budget(budget_tokens).keep_tokens
+        }
+    }
+
+    /// Per-result tool-output cap for the provider view. An explicit value
+    /// wins; zero follows the window so a 1M session is not limited to the
+    /// 4k a 128k session needs.
+    pub fn tool_output_limit(&self, budget_tokens: usize) -> usize {
+        if self.tool_output_tokens > 0 {
+            self.tool_output_tokens
+        } else {
+            BudgetPlan::for_budget(budget_tokens).tool_output_tokens
+        }
     }
 }
 
@@ -2941,6 +2984,13 @@ impl Config {
         config.watch_paths = watch_paths;
         config.security_warnings = security_warnings;
         config.apply_env();
+        // A user-set budget below the floor cannot hold the system prompt, the
+        // instruction files and one tool round, so the session would spend its
+        // life compacting instead of working. Raise it here, once, so every
+        // consumer (`/context`, `eix doctor`, the ledger) sees the same value.
+        if config.context.budget_tokens > 0 && config.context.budget_tokens < MIN_BUDGET_TOKENS {
+            config.context.budget_tokens = MIN_BUDGET_TOKENS;
+        }
         Ok(config)
     }
 
@@ -3812,11 +3862,9 @@ impl Config {
                 "context.auto_compact_threshold must be in (0, 1]".into(),
             ));
         }
-        if self.context.tool_output_tokens == 0 {
-            return Err(ConfigError::Invalid(
-                "context.tool_output_tokens must be > 0".into(),
-            ));
-        }
+        // `tool_output_tokens == 0` is the default and means "follow the
+        // window"; only a negative or absent value would be a mistake, and
+        // `usize` cannot express either.
         if self.context.image_tokens == 0 {
             return Err(ConfigError::Invalid(
                 "context.image_tokens must be > 0".into(),
@@ -4997,7 +5045,11 @@ persistent_mode = true
         assert_eq!(context.reserve_tokens, 16_384);
         assert!(context.auto_compact);
         assert_eq!(context.auto_compact_threshold, 1.0);
-        assert_eq!(context.auto_compact_keep_tokens, 16_000);
+        // Zero means "follow the window": retention is derived per budget, so
+        // a 1M model does not compact down to a 128k model's floor.
+        assert_eq!(context.auto_compact_keep_tokens, 0);
+        assert_eq!(context.keep_tokens(128_000), 16_000);
+        assert_eq!(context.keep_tokens(1_000_000), 125_000);
     }
 
     #[test]
@@ -5837,7 +5889,9 @@ budget_tokens = 12345
         let config = Config::load_for(Some(&path), &dir).expect("toml config");
         assert_eq!(config.default_model(), "toml-model");
         assert!(!config.tools.auto_apply_workspace_edits);
-        assert_eq!(config.context.budget_tokens, 12345);
+        // A configured budget below the floor is raised on load: 12k cannot hold
+        // the fixed prompt plus one tool round.
+        assert_eq!(config.context.budget_tokens, 128_000);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6135,7 +6189,8 @@ action = "ask"
         .unwrap();
 
         let config = Config::load_for(None, &nested).expect("layered config");
-        assert_eq!(config.context.budget_tokens, 3333);
+        // The nearest layer wins, then the floor is applied on load.
+        assert_eq!(config.context.budget_tokens, 128_000);
         assert_eq!(config.tools.max_output_bytes, 20_000);
         assert!(config
             .watch_paths
