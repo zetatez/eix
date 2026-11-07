@@ -64,6 +64,7 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         started_at: row.get(12)?,
         finished_at: row.get(13)?,
         turn_id: row.get(14)?,
+        read_only: row.get::<_, i64>(15)? != 0,
     })
 }
 
@@ -421,7 +422,9 @@ impl Store {
                 -- The turn actually running this task. `NULL` while the
                 -- dispatched prompt still waits behind the session's current
                 -- turn, so that turn cannot finish this task by mistake.
-                turn_id        TEXT
+                turn_id        TEXT,
+                -- Proven by the command classifier, not declared by the model.
+                read_only      INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS tasks_project_state
@@ -482,6 +485,7 @@ impl Store {
         add_column(&conn, "sessions", "project_id", "TEXT")?;
         add_column(&conn, "sessions", "role", "TEXT NOT NULL DEFAULT 'worker'")?;
         add_column(&conn, "tasks", "turn_id", "TEXT")?;
+        add_column(&conn, "tasks", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
         // Sessions created before the column existed inherit their last write
         // time so retention does not instantly delete an established history.
         conn.execute(
@@ -613,7 +617,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
                  FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
                 row_to_task,
@@ -628,7 +632,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
              FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -638,6 +642,98 @@ impl Store {
             tasks.push(row?);
         }
         Ok(tasks)
+    }
+
+    /// Every running task, across sessions. Startup reconciliation uses this to
+    /// find rows whose turn died with the previous daemon: nothing will ever
+    /// finish them, so they would keep their leases forever.
+    pub fn running_tasks(&self) -> Result<Vec<Task>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+             FROM tasks WHERE state = 'running'
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(row?);
+        }
+        Ok(tasks)
+    }
+
+    /// Tasks dispatched to `session_id` that have not reached a terminal state.
+    /// Deleting the session cancels them instead of leaving rows behind that
+    /// hold a path no future task can rent.
+    pub fn active_tasks_for_session(&self, session_id: &str) -> Result<Vec<Task>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+             FROM tasks
+             WHERE session_id = ?1 AND state IN ('queued', 'running')
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![session_id], row_to_task)?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(row?);
+        }
+        Ok(tasks)
+    }
+
+    /// Account one failed attempt.
+    ///
+    /// A task that stops without finishing goes back to the queue so routing can
+    /// hand it to a different worker, and its leases are released in the same
+    /// transaction: a path rented by a task that is not running would block
+    /// every later task for good. After `max_attempts` the task fails and keeps
+    /// its `session_id` so the reason is visible.
+    pub fn retry_task(&self, id: &str, max_attempts: i64) -> Result<Option<Task>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let attempts: Option<i64> = tx
+            .query_row(
+                "SELECT attempts FROM tasks WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(attempts) = attempts else {
+            return Ok(None);
+        };
+        let attempts = attempts + 1;
+        let exhausted = max_attempts > 0 && attempts >= max_attempts;
+        let state = if exhausted {
+            TaskState::Failed
+        } else {
+            TaskState::Queued
+        };
+        tx.execute(
+            "UPDATE tasks SET
+                attempts = ?1,
+                state = ?2,
+                session_id = CASE WHEN ?3 = 1 THEN session_id ELSE NULL END,
+                turn_id = NULL,
+                started_at = CASE WHEN ?3 = 1 THEN started_at ELSE NULL END,
+                finished_at = CASE WHEN ?3 = 1 THEN ?4 ELSE NULL END
+             WHERE id = ?5",
+            params![attempts, state.as_str(), exhausted as i64, now_ms(), id],
+        )?;
+        // A task that is not running must not rent anything.
+        tx.execute("DELETE FROM task_leases WHERE task_id = ?1", params![id])?;
+        let task = tx
+            .query_row(
+                "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                 FROM tasks WHERE id = ?1",
+                params![id],
+                row_to_task,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(task)
     }
 
     /// Attach a session to a project and set its coordination role.
@@ -709,6 +805,43 @@ impl Store {
         Ok(counts)
     }
 
+    /// One row per project: sessions, running tasks, queued tasks and sessions
+    /// waiting on the user.
+    ///
+    /// `/projects` shows all four so a row answers "what is happening here"
+    /// without opening the project. Archived sessions are counted because the
+    /// row describes the project's history, not only live work.
+    pub fn project_workload(&self) -> Result<Vec<eix_core::ProjectCounts>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT p.id,
+                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id),
+                    (SELECT COUNT(*) FROM tasks t
+                      WHERE t.project_id = p.id AND t.state = 'running'),
+                    (SELECT COUNT(*) FROM tasks t
+                      WHERE t.project_id = p.id AND t.state = 'queued'),
+                    (SELECT COUNT(*) FROM sessions s
+                      WHERE s.project_id = p.id
+                        AND s.status IN ('awaiting_approval', 'awaiting_input'))
+             FROM projects p
+             ORDER BY p.updated_at DESC, p.root",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(eix_core::ProjectCounts {
+                project_id: row.get(0)?,
+                sessions: row.get(1)?,
+                running: row.get(2)?,
+                queued: row.get(3)?,
+                attention: row.get(4)?,
+            })
+        })?;
+        let mut counts = Vec::new();
+        for row in rows {
+            counts.push(row?);
+        }
+        Ok(counts)
+    }
+
     /// Every session belonging to `project_id`, newest first. Used by the
     /// project inbox, which projects pending cards for all of them.
     pub fn sessions_for_project(&self, project_id: &str) -> Result<Vec<Session>> {
@@ -746,8 +879,9 @@ impl Store {
         conn.execute(
             "INSERT INTO tasks
                 (id, project_id, title, body, state, session_id, write_set, read_set,
-                 conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id,
+                 read_only)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 task.id,
                 task.project_id,
@@ -764,6 +898,7 @@ impl Store {
                 task.started_at,
                 task.finished_at,
                 task.turn_id,
+                task.read_only as i64,
             ],
         )?;
         Ok(())
@@ -776,7 +911,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
              FROM tasks WHERE project_id = ?1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -793,7 +928,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -831,7 +966,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -4212,6 +4347,7 @@ mod tests {
             turn_id: None,
             write_set,
             read_set: Vec::new(),
+            read_only: false,
             conflict_group: None,
             priority: 0,
             attempts: 0,

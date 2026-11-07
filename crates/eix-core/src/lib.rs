@@ -83,7 +83,8 @@ pub use plugin_package::{
 };
 pub use process::{ProcessInfo, ProcessKillResult, ProcessList, ProcessOutput, ProcessStatus};
 pub use projects::{
-    rank_candidates, Project, ProjectRole, RouteCandidate, Task, TaskState, WriteIntent,
+    rank_candidates, Project, ProjectConventions, ProjectRole, RouteCandidate, Task, TaskState,
+    WriteIntent,
 };
 pub use protocol::{
     AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams, ApprovalListResult,
@@ -97,10 +98,10 @@ pub use protocol::{
     ModeParams, ModelListParams, ModelListResult, ModelUseParams, ModelUseResult, Notification,
     PatchApplyParams, PatchGetParams, PatchGetResult, PatchRejectParams, PatchResult,
     PatchReviseParams, ProcessKillParams, ProcessListParams, ProcessOutputParams,
-    ProjectCoordinatorResult, ProjectInboxItem, ProjectInboxResult, ProjectList, ProjectRef,
-    ProviderAuthInfo, RenameParams, Request, Response, RevertTurnParams, RevertTurnResult,
-    RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult, Schedule,
-    ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+    ProjectCoordinatorResult, ProjectCounts, ProjectInboxItem, ProjectInboxResult, ProjectList,
+    ProjectRef, ProviderAuthInfo, RenameParams, Request, Response, RevertTurnParams,
+    RevertTurnResult, RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult,
+    Schedule, ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
     ScheduleRemoveResult, ServerMessage, SessionAgentParams, SessionArchiveParams, SessionCdParams,
     SessionExport, SessionExportResult, SessionImportParams, SessionList, SessionModelParams,
     SessionReadyParams, SessionRef, SessionResult, SessionWaitParams, SessionWaitResult,

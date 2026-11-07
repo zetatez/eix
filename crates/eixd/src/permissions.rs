@@ -86,13 +86,11 @@ pub fn command_is_parallel_readonly(args: &Value, cwd: &Path) -> bool {
         return false;
     }
     let risk = assess_command(command, cwd);
-    !risk.hard_deny
-        && !risk.mutates_workspace()
-        && risk.level <= RiskLevel::Low
-        && risk
-            .categories
-            .iter()
-            .all(|category| matches!(category, RiskCategory::Read | RiskCategory::ExecSafe))
+    // One definition of "reads and has no side effects" for both the tool
+    // scheduler and task routing. `is_read_only` decides the categories; the
+    // level check keeps a secret read out of the parallel batch, since it is a
+    // read the user has to approve rather than routine inspection.
+    risk.is_read_only() && risk.level <= RiskLevel::Low
 }
 
 /// Analyze a tool call before any rule or approval decision. This never

@@ -210,6 +210,10 @@ pub enum Command {
     ListTodos {
         session_id: String,
     },
+    /// Read the routed task board of a project.
+    ListTasks {
+        project_id: String,
+    },
     /// Hide or restore the newest turn.
     Undo {
         session_id: String,
@@ -415,6 +419,7 @@ impl Command {
             Self::DeleteSession { .. } => "delete",
             Self::DeleteSessionIfEmpty { .. } => "delete",
             Self::ListTodos { .. } => "todos",
+            Self::ListTasks { .. } => "tasks",
             Self::RunShell { .. } => "shell",
             Self::Undo { redo: false, .. } => "undo",
             Self::Undo { redo: true, .. } => "redo",
@@ -456,7 +461,11 @@ impl Command {
 
 pub enum Event {
     Hello(HelloResult),
-    Sessions(Vec<Session>, Vec<eix_core::Project>),
+    Sessions(
+        Vec<Session>,
+        Vec<eix_core::Project>,
+        Vec<eix_core::ProjectCounts>,
+    ),
     Integrations(Vec<IntegrationState>),
     Attached(AttachResult),
     /// An older page of stored events, ready to prepend to a pane.
@@ -635,6 +644,7 @@ pub enum Event {
         removed: usize,
     },
     Todos(Vec<eix_core::TodoItem>),
+    Tasks(eix_core::TaskList),
     ShellRan {
         ok: bool,
         output: String,
@@ -780,7 +790,10 @@ async fn dispatch(
         Command::List => {
             let value = requester.request("session.list", Value::Null).await?;
             let list: SessionList = decode(value)?;
-            send(events, Event::Sessions(list.sessions, list.projects))
+            send(
+                events,
+                Event::Sessions(list.sessions, list.projects, list.counts),
+            )
         }
         Command::Attach(session_id) => {
             let value = requester
@@ -1321,6 +1334,13 @@ async fn dispatch(
                 .await?;
             let result: eix_core::TodoList = decode(value)?;
             send(events, Event::Todos(result.items))
+        }
+        Command::ListTasks { project_id } => {
+            let value = requester
+                .request("task.list", json!({ "project_id": project_id }))
+                .await?;
+            let result: eix_core::TaskList = decode(value)?;
+            send(events, Event::Tasks(result))
         }
         Command::Undo { session_id, redo } => {
             let method = if redo { "session.redo" } else { "session.undo" };

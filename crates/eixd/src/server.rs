@@ -113,6 +113,10 @@ const MAX_EVENTS_PAGE: usize = 5_000;
 /// confused seconds with milliseconds, and a day is longer than any turn.
 const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 
+/// Attempts a routed task gets before it stops being retried. Zero would mean
+/// "never give up", which cannot be told apart from a task that fails forever.
+const MAX_TASK_ATTEMPTS: i64 = 3;
+
 /// Bound fan-out for one read-only tool batch, including `exec_command` lines
 /// that passed the read-only risk check.
 const PARALLEL_TOOL_CONCURRENCY: usize = 16;
@@ -1548,11 +1552,6 @@ impl Daemon {
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
                 || params.get("error").is_some_and(|error| !error.is_null());
-            let state = if failed {
-                eix_core::TaskState::Failed
-            } else {
-                eix_core::TaskState::Done
-            };
             // Only the tasks bound to this turn. A task dispatched while an
             // earlier turn was still running has no turn yet; finishing the
             // earlier turn must leave it queued rather than report it done.
@@ -1562,10 +1561,36 @@ impl Daemon {
                 .unwrap_or_else(|| Ok(Vec::new()))
             {
                 for task in tasks {
-                    if let Ok(Some(updated)) = self.store.set_task_state(&task.id, state, None) {
-                        if let Ok(value) = serde_json::to_value(&updated) {
-                            self.emit_value("task.updated", value);
-                        }
+                    // A task that did not finish goes back to the queue so
+                    // routing can try another worker; only a task that has
+                    // used up its attempts failed. Silently marking it failed
+                    // would throw away work the user already handed over.
+                    let settled = if failed {
+                        self.store.retry_task(&task.id, MAX_TASK_ATTEMPTS)
+                    } else {
+                        self.store
+                            .set_task_state(&task.id, eix_core::TaskState::Done, None)
+                    };
+                    let Ok(Some(updated)) = settled else {
+                        continue;
+                    };
+                    if let Ok(value) = serde_json::to_value(&updated) {
+                        self.emit_value("task.updated", value);
+                    }
+                    if updated.state != eix_core::TaskState::Done {
+                        self.note_project_task(
+                            &task.project_id,
+                            &format!(
+                                "task {} after a failed turn: {} (attempt {})",
+                                if updated.state == eix_core::TaskState::Queued {
+                                    "requeued"
+                                } else {
+                                    "gave up"
+                                },
+                                task.title,
+                                updated.attempts
+                            ),
+                        );
                     }
                 }
             }
@@ -2304,10 +2329,20 @@ impl Daemon {
             }
         };
 
+        // A project may pin its own test command in `.eix/project.toml`, which
+        // is the only place that knows this repository's layout. It wins over
+        // the user config because it travels with the code.
+        let conventions = eix_core::ProjectConventions::load(&repo);
+        let configured_test = conventions
+            .test_command
+            .as_deref()
+            .map(str::trim)
+            .filter(|command| !command.is_empty())
+            .unwrap_or_else(|| config.integration.repo_test(&repo));
         let test = match crate::integration::test_command(
             &worktree,
             Some(&session.cwd),
-            config.integration.repo_test(&repo),
+            configured_test,
         ) {
             Some(test) => test,
             None => {
@@ -3126,6 +3161,7 @@ impl Daemon {
     /// sessions errored instead of pretending they are still running.
     async fn recover(&self) {
         self.recover_integrations().await;
+        self.reconcile_tasks().await;
         let running = match self.store.running_sessions() {
             Ok(sessions) => sessions,
             Err(err) => {
@@ -3253,6 +3289,54 @@ impl Daemon {
                     redact(&format!("{err:#}"))
                 );
             }
+        }
+    }
+
+    /// Settle tasks whose turn died with the previous daemon.
+    ///
+    /// A `running` row holds write leases, so leaving it behind would keep its
+    /// paths rented forever and every later task on them would be refused. The
+    /// turn cannot be resumed: its approval cards and question prompts are
+    /// gone. Requeueing keeps the work instead of discarding it, and the
+    /// attempt counter decides when to stop.
+    async fn reconcile_tasks(&self) {
+        let tasks = match self.store.running_tasks() {
+            Ok(tasks) => tasks,
+            Err(err) => {
+                eprintln!(
+                    "eixd: cannot scan running tasks: {}",
+                    redact(&format!("{err:#}"))
+                );
+                return;
+            }
+        };
+        for task in tasks {
+            let updated = match self.store.retry_task(&task.id, MAX_TASK_ATTEMPTS) {
+                Ok(Some(updated)) => updated,
+                Ok(None) => continue,
+                Err(err) => {
+                    eprintln!(
+                        "eixd: cannot reconcile task {}: {}",
+                        task.id,
+                        redact(&format!("{err:#}"))
+                    );
+                    continue;
+                }
+            };
+            if let Ok(value) = serde_json::to_value(&updated) {
+                self.emit_value("task.updated", value);
+            }
+            let note = match updated.state {
+                eix_core::TaskState::Queued => format!(
+                    "task requeued after a daemon restart: {} (attempt {})",
+                    task.title, updated.attempts
+                ),
+                _ => format!(
+                    "task failed after a daemon restart: {} ({} attempts)",
+                    task.title, updated.attempts
+                ),
+            };
+            self.note_project_task(&task.project_id, &note);
         }
     }
 }
@@ -4154,6 +4238,7 @@ impl Daemon {
                 Ok(serde_json::to_value(SessionList {
                     sessions,
                     projects: self.store.list_projects()?,
+                    counts: self.project_counts()?,
                 })?)
             }
             // Projects are derived from session workspaces, so listing them is
@@ -4162,6 +4247,7 @@ impl Daemon {
             // list, which is why assignment happens at session creation.
             "project.list" => Ok(serde_json::to_value(eix_core::ProjectList {
                 projects: self.store.list_projects()?,
+                counts: self.project_counts()?,
             })?),
             // Explicit fallback for a project whose coordinator was deleted or
             // never created. Idempotent: an existing coordinator is reused.
@@ -4191,50 +4277,7 @@ impl Daemon {
             }
             "task.create" => {
                 let params: eix_core::TaskCreateParams = parse_params(request.params.clone())?;
-                let project = self
-                    .store
-                    .get_project(&params.project_id)?
-                    .ok_or_else(|| rpc("not_found", "unknown project"))?;
-                let title = params.title.trim().to_string();
-                if title.is_empty() {
-                    return Err(rpc("invalid_params", "title must not be empty"));
-                }
-                // Write and read sets are stored repository-relative so a
-                // session in a linked worktree and one in the main tree name
-                // the same file the same way. Otherwise a lease or an affinity
-                // lookup would silently miss.
-                let root = PathBuf::from(&project.root);
-                let mut write_set = params.write_set;
-                for intent in &mut write_set {
-                    intent.path = repo_relative(&root, &intent.path);
-                }
-                let read_set = params
-                    .read_set
-                    .into_iter()
-                    .map(|path| repo_relative(&root, &path))
-                    .collect();
-                let task = eix_core::Task {
-                    id: Uuid::new_v4().to_string(),
-                    project_id: params.project_id,
-                    title,
-                    body: params.body,
-                    state: eix_core::TaskState::Queued,
-                    session_id: None,
-                    turn_id: None,
-                    write_set,
-                    read_set,
-                    conflict_group: params
-                        .conflict_group
-                        .map(|group| group.trim().to_string())
-                        .filter(|group| !group.is_empty()),
-                    priority: params.priority,
-                    attempts: 0,
-                    created_at: now_ms(),
-                    started_at: None,
-                    finished_at: None,
-                };
-                self.store.create_task(&task)?;
-                self.emit_value("task.created", serde_json::to_value(&task)?);
+                let task = self.create_task(params).await?;
                 Ok(serde_json::to_value(eix_core::TaskResult { task })?)
             }
             "task.list" => {
@@ -4263,11 +4306,7 @@ impl Daemon {
                     .get("task_id")
                     .and_then(Value::as_str)
                     .ok_or_else(|| rpc("invalid_params", "task_id is required"))?;
-                let task = self
-                    .store
-                    .set_task_state(id, eix_core::TaskState::Cancelled, None)?
-                    .ok_or_else(|| rpc("not_found", "unknown task"))?;
-                self.emit_value("task.updated", serde_json::to_value(&task)?);
+                let task = self.cancel_task_by_id(id).await?;
                 Ok(serde_json::to_value(eix_core::TaskResult { task })?)
             }
             "session.archive" => {
@@ -4291,6 +4330,9 @@ impl Daemon {
                 if !deleted {
                     return Err(rpc("not_found", "unknown session"));
                 }
+                // A task dispatched here would keep its leases forever once the
+                // session row is gone: nothing is left to finish it.
+                self.cancel_tasks_for_session(&params.session_id, "its session was deleted")?;
                 // The project survives a deleted coordinator; the pointer must
                 // not dangle until the next session creation replaces it.
                 self.store.clear_coordinator(&params.session_id)?;
@@ -4321,6 +4363,7 @@ impl Daemon {
                 }
                 let deleted = self.store.delete_session_if_unused(&params.session_id)?;
                 if deleted {
+                    self.cancel_tasks_for_session(&params.session_id, "its session was discarded")?;
                     self.store.clear_coordinator(&params.session_id)?;
                     self.todos.lock().await.remove(&params.session_id);
                     self.forget_finished_turn(&params.session_id);
@@ -6273,6 +6316,11 @@ impl Daemon {
         Ok(Some(session))
     }
 
+    /// Workload per project, for `/projects` row details.
+    fn project_counts(&self) -> Result<Vec<eix_core::ProjectCounts>> {
+        self.store.project_workload()
+    }
+
     /// Read-only projection of every pending card in a project.
     ///
     /// Nothing is copied: answering an item goes through the existing
@@ -6375,6 +6423,65 @@ impl Daemon {
     }
 
     /// Dispatch a queued task to a worker session.
+    /// Create a queued task for a project.
+    ///
+    /// Paths are stored repository-relative so a session in a linked worktree
+    /// and one in the main tree name the same file the same way; otherwise a
+    /// lease or an affinity lookup would silently miss. `read_only` is proven
+    /// from the declared commands rather than taken from a flag.
+    async fn create_task(&self, params: eix_core::TaskCreateParams) -> Result<eix_core::Task> {
+        let project = self
+            .store
+            .get_project(&params.project_id)?
+            .ok_or_else(|| rpc("not_found", "unknown project"))?;
+        let title = params.title.trim().to_string();
+        if title.is_empty() {
+            return Err(rpc("invalid_params", "title must not be empty"));
+        }
+        let root = PathBuf::from(&project.root);
+        let mut write_set = params.write_set;
+        for intent in &mut write_set {
+            intent.path = repo_relative(&root, &intent.path);
+        }
+        let read_set = params
+            .read_set
+            .into_iter()
+            .map(|path| repo_relative(&root, &path))
+            .collect();
+        let read_only = eix_core::Task::is_read_only_task(&write_set, &params.commands, &root);
+        // A project that maps paths to functional areas can name the group
+        // itself: two edits under one area then serialize without the
+        // coordinator having to invent a group name for every task.
+        let conventions = eix_core::ProjectConventions::load(&root);
+        let conflict_group = params
+            .conflict_group
+            .map(|group| group.trim().to_string())
+            .filter(|group| !group.is_empty())
+            .or_else(|| conventions.shared_area(&write_set));
+        let task = eix_core::Task {
+            id: Uuid::new_v4().to_string(),
+            project_id: params.project_id,
+            title,
+            body: params.body,
+            state: eix_core::TaskState::Queued,
+            session_id: None,
+            turn_id: None,
+            write_set,
+            read_set,
+            read_only,
+            conflict_group,
+            priority: params.priority,
+            attempts: 0,
+            created_at: now_ms(),
+            started_at: None,
+            finished_at: None,
+        };
+        self.store.create_task(&task)?;
+        self.emit_value("task.created", serde_json::to_value(&task)?);
+        Ok(task)
+    }
+
+    /// Dispatch a queued task to a worker session.
     ///
     /// The selection is a total order so a test can predict it: candidates are
     /// worker sessions of the project, filtered by conflict with every running
@@ -6457,10 +6564,10 @@ impl Daemon {
             });
         }
         if candidates.is_empty() {
-            return Err(rpc(
-                "conflict",
-                "every worker is busy with a task that conflicts with this one",
-            ));
+            // Every worker is busy with something this task would interfere
+            // with. That is the queue, not an error: the task keeps its place
+            // and the scheduler dispatches it when a conflicting task ends.
+            return Ok(task);
         }
         // Idle first, then affinity desc, locality desc, load asc, id asc.
         let ranked = eix_core::rank_candidates(candidates);
@@ -6542,10 +6649,10 @@ impl Daemon {
             }
         }
         let Some(session_id) = chosen else {
-            return Err(rpc(
-                "conflict",
-                "every writable path is leased by another running task",
-            ));
+            // Same here: a lease is held by a live task, so waiting is correct.
+            // The task stays queued instead of surfacing a transient conflict
+            // the caller would have to poll for.
+            return Ok(task);
         };
         task = self
             .store
@@ -6572,6 +6679,104 @@ impl Daemon {
             return Err(err);
         }
         Ok(task)
+    }
+
+    /// Cancel one task and release its leases.
+    ///
+    /// When the task is the one the session is running right now, its turn is
+    /// stopped too: leaving it running would keep writing the files the user
+    /// just cancelled. A task that is only queued leaves the turn alone.
+    async fn cancel_task_by_id(self: &Arc<Self>, id: &str) -> Result<eix_core::Task> {
+        let before = self
+            .store
+            .get_task(id)?
+            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+        let task = self
+            .store
+            .set_task_state(id, eix_core::TaskState::Cancelled, None)?
+            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+        self.emit_value("task.updated", serde_json::to_value(&task)?);
+        let running = before.state == eix_core::TaskState::Running;
+        if let (true, Some(session_id), Some(turn_id)) = (
+            running,
+            before.session_id.as_deref(),
+            before.turn_id.as_deref(),
+        ) {
+            if self.turn_is_live(session_id, turn_id).await {
+                let flag = self.turns.lock().await.get(session_id).cloned();
+                if let Some(flag) = flag {
+                    flag.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        Ok(task)
+    }
+
+    /// Whether the task's own turn is still the one running.
+    ///
+    /// A running task is moved to a terminal state by the same code that emits
+    /// its turn's completion, so the session's live turn is this task's turn.
+    /// The last-completed record is consulted only to refuse a cancel when that
+    /// exact turn already finished and the task row failed to follow.
+    async fn turn_is_live(&self, session_id: &str, turn_id: &str) -> bool {
+        if !self.turns.lock().await.contains_key(session_id) {
+            return false;
+        }
+        let finished = self
+            .finished_turns
+            .lock()
+            .ok()
+            .and_then(|finished| finished.get(session_id).cloned());
+        !finished
+            .is_some_and(|params| params.get("turn_id").and_then(Value::as_str) == Some(turn_id))
+    }
+
+    /// Cancel every unfinished task of a session that is going away.
+    ///
+    /// Without this the rows would stay `running` forever, holding write leases
+    /// for a session that no longer exists, and every later task on those paths
+    /// would be refused.
+    fn cancel_tasks_for_session(&self, session_id: &str, reason: &str) -> Result<()> {
+        let tasks = self.store.active_tasks_for_session(session_id)?;
+        for task in tasks {
+            if let Ok(Some(updated)) =
+                self.store
+                    .set_task_state(&task.id, eix_core::TaskState::Cancelled, None)
+            {
+                if let Ok(value) = serde_json::to_value(&updated) {
+                    self.emit_value("task.updated", value);
+                }
+                self.note_project_task(
+                    &task.project_id,
+                    &format!("task cancelled: {} ({reason})", task.title),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Append a task note to the project's coordinator, when it has one.
+    ///
+    /// This is the only channel that survives a deleted session: the worker's
+    /// own log may be gone, but the coordinator still needs to know that work
+    /// was cancelled or has given up.
+    fn note_project_task(&self, project_id: &str, text: &str) {
+        let Some(coordinator) = self
+            .store
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .and_then(|project| project.coordinator_id)
+        else {
+            return;
+        };
+        if let Ok(event) = self.store.append_event(
+            &coordinator,
+            EventKind::Integration,
+            json!({ "status": "tasks", "text": text }),
+        ) {
+            self.emit_event(&event);
+        }
     }
 
     /// Sessions that edited any path of the task before, best first. Routing
@@ -6618,7 +6823,12 @@ impl Daemon {
             return Ok(None);
         };
         if project.kind != "git" {
-            return Ok(None);
+            // A plain directory has no worktree to fork, but it does not need
+            // one: isolation comes from the per-file write locks, so a second
+            // session in the same directory can run a disjoint task now instead
+            // of queueing it. That is what makes file-level concurrency real for
+            // projects that are not repositories.
+            return self.sibling_worker_for_task(source, task);
         }
         let Some(repo) = crate::worktree::main_repo(&source.cwd).await else {
             return Ok(None);
@@ -6659,6 +6869,46 @@ impl Daemon {
         self.save_integration(&integration)?;
         self.emit_session(&forked);
         Ok(Some(forked))
+    }
+
+    /// Run a disjoint task in a second session on the same directory.
+    ///
+    /// A project that is not a repository has no worktree to fork, so waiting
+    /// was the only option before. It does not need a worktree: two sessions
+    /// writing disjoint files in one directory are safe, because every mutating
+    /// tool takes a per-file lock (`WriteLocks::acquire`). The directory-level
+    /// gate is taken shared whenever paths are known, so these two sessions
+    /// overlap instead of serializing on the whole workspace.
+    fn sibling_worker_for_task(
+        &self,
+        source: &Session,
+        task: &eix_core::Task,
+    ) -> Result<Option<Session>> {
+        if !source.cwd.is_dir() {
+            return Ok(None);
+        }
+        let mut sibling = Session::new(
+            Uuid::new_v4().to_string(),
+            self.fork_name(&source.name),
+            source.cwd.clone(),
+        );
+        sibling.project_id = Some(task.project_id.clone());
+        // Same mode and model as the session it works beside: a coordinator's
+        // read-only ceiling must not be bypassed by routing, and the worker
+        // needs the same capabilities the user gave the original.
+        sibling.mode = source.mode;
+        sibling.model = source.model.clone();
+        sibling.plan_model = source.plan_model.clone();
+        sibling.agent = source.agent.clone();
+        sibling.interrupt = source.interrupt;
+        sibling.ask = source.ask;
+        self.store.create_session(&sibling)?;
+        // Nothing to integrate: there is no branch, so the queue entry is
+        // marked worktree-disabled and stays out of the merge loop.
+        let integration = self.store.ensure_integration(&sibling.id, None, true)?;
+        self.save_integration(&integration)?;
+        self.emit_session(&sibling);
+        Ok(Some(sibling))
     }
 
     /// The mode that actually applies right now: a temporary in-memory
@@ -8702,12 +8952,21 @@ impl Daemon {
             .require_session(&session_id)
             .map(|session| session.origin == SessionOrigin::Agent)
             .unwrap_or(true);
+        let coordinator = self
+            .require_session(&session_id)
+            .map(|session| session.is_coordinator())
+            .unwrap_or(false);
         let approvals = mode != SessionMode::Full;
         let asks = self
             .require_session(&session_id)
             .map(|session| session.ask.allows_questions())
             .unwrap_or(true);
-        let mut definitions = if mode.is_chat() {
+        let mut definitions = if coordinator {
+            // A coordinator routes and reports; it never edits. Withholding the
+            // editing schemas is stronger than a mode ceiling, because a later
+            // permission rule cannot hand it one.
+            tools::coordinator_definitions_for(asks)
+        } else if mode.is_chat() {
             tools::chat_definitions_for(asks)
         } else if sub_agent {
             tools::subagent_definitions_for(approvals, asks)
@@ -8737,6 +8996,12 @@ impl Daemon {
         // rewrite the cached tool prefix.
         if !self.config.load().integration.enabled {
             definitions.retain(|tool| tool.function.name != "ready");
+        }
+        // Routing tools belong to the coordinator. They live in the base schema
+        // list so the coordinator can have them, so every other turn has to
+        // drop them explicitly.
+        if !coordinator {
+            definitions.retain(|tool| !tools::is_coordinator_only(&tool.function.name));
         }
         // MCP and plugin tools are deferred: `tool_search` pulls the ones the
         // model actually needs into a later request instead of paying for every
@@ -10547,7 +10812,7 @@ impl Daemon {
     /// Record, gate, execute and feed back a single tool call.
     #[allow(clippy::too_many_arguments)]
     async fn run_tool_call(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         turn_id: &str,
         call: &ToolCall,
@@ -10780,6 +11045,134 @@ impl Daemon {
                 }
             };
             self.record_tool_result(session_id, call, true, false, &output, 0)?;
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
+
+        // The coordinator routes work and reports; it never edits. These three
+        // tools are its whole tool face. A session that is not a coordinator can
+        // still name them from an older prompt, so refuse here as well as in the
+        // schema list.
+        if tools::is_coordinator_only(tool) {
+            let result: Result<String> = async {
+                if !session.is_coordinator() {
+                    bail!("only a project coordinator can route work");
+                }
+                let project_id = session
+                    .project_id
+                    .clone()
+                    .context("this session does not belong to a project")?;
+                let paths = |key: &str| -> Vec<PathBuf> {
+                    args.get(key)
+                        .and_then(Value::as_array)
+                        .map(|paths| {
+                            paths
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(PathBuf::from)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
+                Ok(match tool {
+                    "spawn_task" => {
+                        let title = args
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let body = args.get("body").and_then(Value::as_str).unwrap_or_default();
+                        let commands: Vec<String> = args
+                            .get("commands")
+                            .and_then(Value::as_array)
+                            .map(|commands| {
+                                commands
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let params = eix_core::TaskCreateParams {
+                            project_id: project_id.clone(),
+                            title: title.to_string(),
+                            body: body.to_string(),
+                            // Declared paths are whole files: the coordinator
+                            // cannot promise a line range it has not read.
+                            write_set: paths("write_set")
+                                .into_iter()
+                                .map(eix_core::WriteIntent::whole)
+                                .collect(),
+                            read_set: paths("read_set"),
+                            commands,
+                            conflict_group: args
+                                .get("conflict_group")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            priority: args.get("priority").and_then(Value::as_i64).unwrap_or(0),
+                        };
+                        let task = self.create_task(params).await?;
+                        let dispatched = self
+                            .assign_task(eix_core::TaskAssignParams {
+                                task_id: task.id.clone(),
+                                session_id: None,
+                            })
+                            .await?;
+                        match dispatched.state {
+                            eix_core::TaskState::Running => format!(
+                                "task {} dispatched to {}",
+                                dispatched.id,
+                                dispatched
+                                    .session_id
+                                    .as_deref()
+                                    .unwrap_or("a worker session")
+                            ),
+                            other => format!(
+                                "task {} is {other}; it runs when the conflicting work ends",
+                                dispatched.id
+                            ),
+                        }
+                    }
+                    "route_task" => {
+                        let task_id = args
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .context("route_task needs a task_id")?;
+                        let dispatched = self
+                            .assign_task(eix_core::TaskAssignParams {
+                                task_id: task_id.to_string(),
+                                session_id: None,
+                            })
+                            .await?;
+                        match dispatched.state {
+                            eix_core::TaskState::Running => format!(
+                                "task {} dispatched to {}",
+                                dispatched.id,
+                                dispatched
+                                    .session_id
+                                    .as_deref()
+                                    .unwrap_or("a worker session")
+                            ),
+                            other => {
+                                format!("task {} is {other}; it stays queued", dispatched.id)
+                            }
+                        }
+                    }
+                    _ => {
+                        let text = args
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .context("report needs text")?;
+                        self.note_project_task(&project_id, text);
+                        format!("reported to project {project_id}")
+                    }
+                })
+            }
+            .await;
+            let (ok, output) = match result {
+                Ok(output) => (true, output),
+                Err(err) => (false, format!("{err:#}")),
+            };
+            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -11018,12 +11411,20 @@ impl Daemon {
 
         // Lock before preview parsing: reading old bytes is part of a write.
         // Parent calls participate too, so parent/child patches cannot race.
-        let mut write_permit = if tool == "apply_patch" {
-            let paths = if tool == "apply_patch" {
-                tools::patch_lock_paths(&args, &session.cwd, &self.tool_config(&session))?
-            } else {
-                Vec::new()
-            };
+        //
+        // The lock is per file whenever the write set can be proven: a patch
+        // names its targets, and so does a shell line whose only writes are
+        // redirections. Everything else takes the whole-directory lock, because
+        // a missed path would let two sessions write one file at once.
+        let known_paths = if tool == "apply_patch" {
+            let config = self.tool_config(&session);
+            Some(tools::patch_lock_paths(&args, &session.cwd, &config)?)
+        } else if tool == "exec_command" {
+            tools::command_lock_paths(&args, &session.cwd, &self.tool_config(&session))
+        } else {
+            None
+        };
+        let mut write_permit = if let Some(paths) = known_paths {
             let acquire = self.write_locks.acquire(&session.cwd, &paths);
             tokio::pin!(acquire);
             let permit = loop {
@@ -11573,7 +11974,11 @@ impl Daemon {
             return tools::chat_definitions_for(asks);
         }
         let sub_agent = session.origin == SessionOrigin::Agent;
-        let mut definitions = if sub_agent {
+        let mut definitions = if session.is_coordinator() {
+            // Same list the coordinator's turn gets, so the ledger charges the
+            // request for exactly what will be sent.
+            tools::coordinator_definitions_for(asks)
+        } else if sub_agent {
             tools::subagent_definitions_for(mode != SessionMode::Full, asks)
         } else {
             // Mirrors the turn's own list: Full mode drops the approval-only
@@ -13051,14 +13456,26 @@ impl Daemon {
         if self.session_mode(session).allows_unsandboxed_exec() {
             options.escalated = true;
         }
-        tools::command_plan_with(
+        let mut plan = tools::command_plan_with(
             command,
             cwd,
             &session.cwd,
             session.worktree.as_deref(),
             &self.config.load(),
             options,
-        )
+        )?;
+        // Parallel worktrees otherwise each build into their own `target/`,
+        // which multiplies both time and disk. A project that opts in shares one
+        // directory; the variable is scoped to this command, not exported.
+        if let Some(root) = self.project_root_for(session) {
+            if eix_core::ProjectConventions::load(&root).shared_target {
+                plan.env.push((
+                    std::ffi::OsString::from("CARGO_TARGET_DIR"),
+                    root.join("target").into_os_string(),
+                ));
+            }
+        }
+        Ok(plan)
     }
 
     async fn exec_command_outcome(&self, session_id: &str, args: &Value) -> tools::ToolOutcome {

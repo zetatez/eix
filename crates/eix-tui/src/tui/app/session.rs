@@ -270,17 +270,55 @@ impl App {
             .iter()
             .map(|group| {
                 let count = group.sessions.len();
-                let detail = format!(
+                // The daemon's counts describe the project, including sessions
+                // and tasks this client has not opened. A row that only counted
+                // local sessions would under-report a project worked on from
+                // another terminal.
+                let counts = self
+                    .projects
+                    .iter()
+                    .find(|project| project.root == group.cwd.to_string_lossy())
+                    .and_then(|project| {
+                        self.project_counts
+                            .iter()
+                            .find(|counts| counts.project_id == project.id)
+                    });
+                let mut detail = format!(
                     "{count} session{} · {}",
                     if count == 1 { "" } else { "s" },
                     relative_age(group.latest)
                 );
+                if let Some(counts) = counts {
+                    if counts.running > 0 {
+                        detail.push_str(&format!(" · {} running", counts.running));
+                    }
+                    if counts.queued > 0 {
+                        detail.push_str(&format!(" · {} queued", counts.queued));
+                    }
+                    if counts.attention > 0 {
+                        detail.push_str(&format!(" · ⚠{}", counts.attention));
+                    }
+                }
                 let mut preview = vec![
                     group.cwd.display().to_string(),
                     String::new(),
                     format!("{count} session{}", if count == 1 { "" } else { "s" }),
-                    String::new(),
                 ];
+                if let Some(counts) = counts {
+                    preview.push(format!(
+                        "{} task{} · {} running · {} queued · {} waiting on you",
+                        counts.running + counts.queued,
+                        if counts.running + counts.queued == 1 {
+                            ""
+                        } else {
+                            "s"
+                        },
+                        counts.running,
+                        counts.queued,
+                        counts.attention,
+                    ));
+                }
+                preview.push(String::new());
                 for &index in &group.sessions {
                     let session = &self.sessions[index];
                     let role = if session.is_coordinator() {

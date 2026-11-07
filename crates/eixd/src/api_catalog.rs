@@ -210,7 +210,8 @@ pub fn specs() -> Vec<MethodSpec> {
                 }),
             ),
             P,
-        ),
+        )
+        .rest("GET", "/api/v1/projects/{project_id}/inbox", 200),
         d(
             "ping",
             "Liveness of one connection; answers `{pong, ts}`.",
@@ -268,7 +269,8 @@ pub fn specs() -> Vec<MethodSpec> {
                 json!({ "projects": { "type": "array", "items": project() } }),
             ),
             P,
-        ),
+        )
+        .rest("GET", "/api/v1/projects", 200),
         d(
             "project.coordinator",
             "Return the project's coordinator session, creating it when missing.",
@@ -281,7 +283,8 @@ pub fn specs() -> Vec<MethodSpec> {
                 json!({ "project": project(), "session": session() }),
             ),
             P,
-        ),
+        )
+        .rest("POST", "/api/v1/projects/{project_id}/coordinator", 200),
         d(
             "project.inbox",
             "Pending approvals, staged writes and questions across a project.",
@@ -312,7 +315,8 @@ pub fn specs() -> Vec<MethodSpec> {
                 }),
             ),
             P,
-        ),
+        )
+        .rest("GET", "/api/v1/projects/{project_id}/tasks", 200),
         d(
             "task.create",
             "Queue a unit of work in a project.",
@@ -346,7 +350,8 @@ pub fn specs() -> Vec<MethodSpec> {
             ),
             obj(&["task"], json!({ "task": task() })),
             P,
-        ),
+        )
+        .rest("POST", "/api/v1/projects/{project_id}/tasks", 201),
         d(
             "task.list",
             "Tasks and held write leases of a project.",
@@ -385,14 +390,16 @@ pub fn specs() -> Vec<MethodSpec> {
             ),
             obj(&["task"], json!({ "task": task() })),
             P,
-        ),
+        )
+        .rest("POST", "/api/v1/tasks/{task_id}/assign", 200),
         d(
             "task.cancel",
             "Cancel a task and release its leases.",
             obj(&["task_id"], json!({ "task_id": { "type": "string" } })),
             obj(&["task"], json!({ "task": task() })),
             P,
-        ),
+        )
+        .rest("DELETE", "/api/v1/tasks/{task_id}", 200),
         d(
             "session.get",
             "One session by id.",

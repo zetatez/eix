@@ -677,9 +677,10 @@ impl App {
                     self.integrations.insert(state.session_id.clone(), state);
                 }
             }
-            Event::Sessions(sessions, projects) => {
+            Event::Sessions(sessions, projects, counts) => {
                 self.sessions = sessions;
                 self.projects = projects;
+                self.project_counts = counts;
                 if !self.initialized {
                     self.initialized = true;
                     let index = if let Some(needle) = self.initial_session.as_deref() {
@@ -1275,6 +1276,34 @@ impl App {
                         ),
                         None => format!("todos {done}/{} · all done", items.len()),
                     };
+                }
+            }
+            Event::Tasks(board) => {
+                if let Some(picker) = &mut self.picker {
+                    if picker.kind == PickerKind::Tasks {
+                        picker.set_items(task_picker_items(&board));
+                        picker.selected = 0;
+                        picker.loading = false;
+                    }
+                }
+                if board.tasks.is_empty() {
+                    self.status = "tasks: the project has no tasks yet".into();
+                } else {
+                    let running = board
+                        .tasks
+                        .iter()
+                        .filter(|task| task.state == eix_core::TaskState::Running)
+                        .count();
+                    let queued = board
+                        .tasks
+                        .iter()
+                        .filter(|task| task.state == eix_core::TaskState::Queued)
+                        .count();
+                    self.status = format!(
+                        "tasks: {} total · {running} running · {queued} queued · {} path(s) leased",
+                        board.tasks.len(),
+                        board.leases.len()
+                    );
                 }
             }
             Event::Rewritten { session_id, note } => {

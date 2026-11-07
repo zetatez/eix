@@ -73,6 +73,61 @@ pub fn patch_lock_paths(args: &Value, cwd: &Path, config: &Config) -> Result<Vec
     Ok(paths)
 }
 
+/// The files a shell line provably writes, when that set is complete.
+///
+/// `None` means "not provable": the caller must take the whole-directory lock,
+/// because a missed path would let two sessions write one file at the same time.
+/// Returning `Some` is therefore only allowed when every segment is a proven
+/// read and the only writes are redirection targets — those are enumerated
+/// exactly by the analyzer, so nothing can be missed.
+pub fn command_lock_paths(args: &Value, cwd: &Path, config: &Config) -> Option<Vec<PathBuf>> {
+    let command = args
+        .get("cmd")
+        .or_else(|| args.get("command"))
+        .and_then(Value::as_str)?;
+    if command.trim().is_empty() {
+        return None;
+    }
+    let analysis = eix_core::risk::analyze_command(command);
+    // Command substitution, subshells and `xargs` can hide a writer. The
+    // analyzer treats a substitution as a marker on an argument, which does not
+    // make the line `dynamic`, so check the raw text too: `echo $(rm x) >
+    // out.txt` writes `out.txt` *and* whatever the substitution touches.
+    let hides_a_command = |text: &str| text.contains("$(") || text.contains('`');
+    if analysis.dynamic
+        || hides_a_command(command)
+        || analysis
+            .segments
+            .iter()
+            .any(|segment| hides_a_command(&segment.raw))
+    {
+        return None;
+    }
+    // Any writer among the segments means the write set is not just the
+    // redirections: `tee`, `sed -i` and friends name their targets in argv.
+    if !analysis
+        .segments
+        .iter()
+        .all(|segment| eix_core::risk::assess_command(&segment.raw, cwd).is_read_only())
+    {
+        return None;
+    }
+    let mut paths = Vec::new();
+    for target in &analysis.redirections {
+        if target == "/dev/null" {
+            continue;
+        }
+        // A target this code cannot resolve might be anywhere, so it is not a
+        // provable set either.
+        paths.push(resolve_path_in(cwd, target, config).ok()?);
+    }
+    // No redirection means nothing is written, and the caller must not take a
+    // lock at all. Returning an empty set would read as "unknown scope" and
+    // serialize the whole directory, which is exactly what a proven read must
+    // not do.
+    (!paths.is_empty()).then_some(paths)
+}
+
 /// Single source of truth for tool policy. Definitions stay separate because
 /// they are large JSON schemas, but every list/approval decision derives from
 /// this table so a new tool cannot silently drift between them.
@@ -177,6 +232,23 @@ const TOOL_SPECS: &[ToolSpec] = &[
         parallel_safe: false,
     },
     ToolSpec {
+        name: "spawn_task",
+        // Only a project coordinator routes work; the schema is filtered out of
+        // every other session's list.
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "route_task",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "report",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
         name: "request_user_input",
         subagent_allowed: false,
         parallel_safe: false,
@@ -267,6 +339,114 @@ const OPTIONAL_TOOLS: &[&str] = &[
 /// True for the optional built-ins hidden behind `tool_search`.
 pub fn is_optional(tool: &str) -> bool {
     OPTIONAL_TOOLS.contains(&tool)
+}
+
+/// Tools a project coordinator may call.
+///
+/// The coordinator routes and reports; it never edits. Withholding the editing
+/// schemas means it cannot even try, which is stronger than a mode ceiling that
+/// a later permission rule could widen.
+const COORDINATOR_TOOLS: &[&str] = &[
+    "spawn_task",
+    "route_task",
+    "report",
+    "update_plan",
+    "get_context_remaining",
+    "request_user_input",
+];
+
+pub fn is_coordinator_tool(tool: &str) -> bool {
+    COORDINATOR_TOOLS.contains(&tool)
+}
+
+/// Tools only a coordinator may call. The rest of `COORDINATOR_TOOLS` is shared
+/// with every session, so the list above cannot double as the guard.
+pub fn is_coordinator_only(tool: &str) -> bool {
+    matches!(tool, "spawn_task" | "route_task" | "report")
+}
+
+/// Schemas for a coordinator turn: routing and reporting only.
+pub fn coordinator_definitions_for(asks: bool) -> Vec<ToolDefinition> {
+    // The routing schemas are not in `definitions()`: every other session pays
+    // for its tool list on each request, and none of them can call these.
+    coordinator_only_definitions()
+        .into_iter()
+        .chain(
+            definitions()
+                .into_iter()
+                .filter(|tool| is_coordinator_tool(&tool.function.name)),
+        )
+        .filter(|tool| asks || tool.function.name != "request_user_input")
+        .collect()
+}
+
+/// Schemas only a coordinator ever sees.
+fn coordinator_only_definitions() -> Vec<ToolDefinition> {
+    static DEFINITIONS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+    DEFINITIONS
+        .get_or_init(|| {
+            vec![
+                ToolDefinition::function(
+                    "spawn_task",
+                    "Create a task in this project and dispatch it to a worker session. Say which \
+                     paths it writes so routing can run it beside unrelated work; tasks sharing \
+                     `conflict_group` never run at the same time.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "title": {"type": "string", "description": "One line: what the task does."},
+                            "body": {"type": "string", "description": "The instruction the worker receives."},
+                            "write_set": {
+                                "type": "array",
+                                "description": "Repository-relative paths this task expects to write.",
+                                "items": {"type": "string"}
+                            },
+                            "read_set": {
+                                "type": "array",
+                                "description": "Repository-relative paths it needs to read.",
+                                "items": {"type": "string"}
+                            },
+                            "commands": {
+                                "type": "array",
+                                "description": "Commands it will run. Only read-only commands with no write set make the task a pure read.",
+                                "items": {"type": "string"}
+                            },
+                            "conflict_group": {
+                                "type": "string",
+                                "description": "Name of the functional change; tasks in one group are serialized."
+                            },
+                            "priority": {"type": "integer", "description": "Higher runs first (default 0)."}
+                        },
+                        "required": ["title", "body"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "route_task",
+                    "Dispatch an already-created queued task. Returns `queued` when every worker is \
+                     busy with conflicting work; the task keeps its place and runs later.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "task_id": {"type": "string", "description": "Task id from `spawn_task` or the task board."}
+                        },
+                        "required": ["task_id"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "report",
+                    "Record a status note for this project. Use it to explain what is running, \
+                     blocked or finished; the user reads it on the task board.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "text": {"type": "string", "description": "Markdown status note."}
+                        },
+                        "required": ["text"]
+                    }),
+                ),
+            ]
+        })
+        .clone()
 }
 
 /// True when a sub-agent may call this tool. Mutating tools are allowed (the
@@ -753,6 +933,18 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             format!("spawn_agent {name}")
         }
         "ready" => "ready for integration".to_string(),
+        "spawn_task" => {
+            let title = optional_string(args, "title").unwrap_or("task");
+            format!("spawn_task {title}")
+        }
+        "route_task" => {
+            let id = optional_string(args, "task_id").unwrap_or_default();
+            format!("route_task {}", truncate(id, 12))
+        }
+        "report" => {
+            let text = optional_string(args, "text").unwrap_or_default();
+            format!("report: {}", truncate(text, 80))
+        }
         "update_plan" => {
             let steps = args
                 .get("plan")
@@ -2358,6 +2550,9 @@ pub struct CommandPlan {
     pub program: std::ffi::OsString,
     pub args: Vec<std::ffi::OsString>,
     pub cwd: PathBuf,
+    /// Extra environment for this command only. Project conventions use it to
+    /// point parallel worktrees at one build directory.
+    pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     /// Whether the plan wraps the command in `bwrap`. The daemon uses this to
     /// tell a sandbox denial apart from an ordinary command failure.
     pub sandboxed: bool,
@@ -2484,6 +2679,7 @@ impl CommandPlan {
     pub fn command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.args).current_dir(&self.cwd);
+        cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
         cmd
     }
 }
@@ -2644,6 +2840,7 @@ pub fn command_plan_with(
             program: "script".into(),
             args: vec!["-qefc".into(), script.into(), "/dev/null".into()],
             cwd: command_cwd,
+            env: Vec::new(),
             sandboxed,
         });
     }
@@ -2653,6 +2850,7 @@ pub fn command_plan_with(
         program,
         args: argv,
         cwd: command_cwd,
+        env: Vec::new(),
         sandboxed,
     })
 }
@@ -2992,6 +3190,46 @@ mod tests {
     }
 
     #[test]
+    fn a_coordinator_sees_routing_tools_and_nothing_that_edits() {
+        let names: Vec<String> = coordinator_definitions_for(true)
+            .into_iter()
+            .map(|tool| tool.function.name)
+            .collect();
+        for expected in ["spawn_task", "route_task", "report"] {
+            assert!(
+                names.iter().any(|name| name == expected),
+                "{expected}: {names:?}"
+            );
+        }
+        // The point of the narrowed face: no editing, no shell, no sub-agents.
+        for forbidden in [
+            "apply_patch",
+            "exec_command",
+            "write_stdin",
+            "spawn_agent",
+            "memory",
+            "ready",
+        ] {
+            assert!(
+                !names.iter().any(|name| name == forbidden),
+                "{forbidden} must not reach a coordinator: {names:?}"
+            );
+        }
+        // The three routing tools are coordinator-only; the shared helpers are
+        // not, so the guard list and the schema list cannot be confused.
+        for tool in ["spawn_task", "route_task", "report"] {
+            assert!(is_coordinator_only(tool), "{tool}");
+        }
+        for tool in ["update_plan", "get_context_remaining"] {
+            assert!(!is_coordinator_only(tool), "{tool}");
+        }
+        // With questions off the question tool disappears too.
+        assert!(!coordinator_definitions_for(false)
+            .iter()
+            .any(|tool| tool.function.name == "request_user_input"));
+    }
+
+    #[test]
     fn patch_lock_paths_include_rename_sources_destinations_and_new_files() {
         let cwd = temp_cwd("lock-paths");
         let args = json!({"input": "*** Begin Patch\n*** Update File:a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** Add File: c.txt\n+new\n*** Delete File:d.txt\n*** End Patch"});
@@ -3005,6 +3243,51 @@ mod tests {
             &Config::default()
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_shell_line_locks_only_the_files_it_provably_writes() {
+        let cwd = temp_cwd("command-lock-paths");
+        let config = Config::default();
+
+        // Redirection is the whole write set, so the lock is per file.
+        assert_eq!(
+            command_lock_paths(&json!({"cmd": "echo hi > out.txt"}), &cwd, &config),
+            Some(vec![cwd.join("out.txt")])
+        );
+        assert_eq!(
+            command_lock_paths(&json!({"cmd": "cat a | grep x >> log.txt"}), &cwd, &config),
+            Some(vec![cwd.join("log.txt")])
+        );
+
+        // A proven read writes nothing: no lock at all, so it never blocks a
+        // writer in the same directory.
+        assert_eq!(
+            command_lock_paths(&json!({"cmd": "grep -rn TODO src"}), &cwd, &config),
+            None
+        );
+        assert_eq!(
+            command_lock_paths(&json!({"cmd": "echo hi > /dev/null"}), &cwd, &config),
+            None
+        );
+
+        // Writers that name their targets in argv, or that hide a command,
+        // leave the set unprovable, so the caller takes the directory lock.
+        for command in [
+            "sed -i 's/a/b/' src/lib.rs",
+            "tee out.txt",
+            "rm -rf target",
+            "echo $(cat x) > out.txt",
+            "cargo test",
+        ] {
+            assert_eq!(
+                command_lock_paths(&json!({ "cmd": command }), &cwd, &config),
+                None,
+                "{command} must not claim a provable write set"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]
@@ -3912,6 +4195,10 @@ mod tests {
         let definitions = definitions()
             .into_iter()
             .chain(optional_definitions())
+            // Coordinator schemas are definitions too, just never sent to a
+            // session that cannot call them. Leaving them out would let a spec
+            // and its schema drift apart unnoticed.
+            .chain(coordinator_only_definitions())
             .collect::<Vec<_>>();
         for tool in &definitions {
             let name = tool.function.name.as_str();

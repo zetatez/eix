@@ -1519,6 +1519,8 @@ enum PickerKind {
     Mcp,
     /// The focused session's current task list.
     Todos,
+    /// Routed tasks of the focused session's project.
+    Tasks,
     /// Rows provided by a plugin through `ui/pick`.
     Plugin,
     /// Pick the user message to fork before.
@@ -1582,6 +1584,7 @@ impl PickerKind {
             | Self::Themes
             | Self::Mcp
             | Self::Todos
+            | Self::Tasks
             | Self::Plugin
             | Self::Fork
             | Self::MessageActions
@@ -1633,6 +1636,7 @@ impl PickerKind {
             Self::Themes => "colorschemes — live preview",
             Self::Mcp => "mcp — servers and tools",
             Self::Todos => "todos — model task list",
+            Self::Tasks => "tasks — routed work in this project",
             Self::Plugin => "plugin picker",
             Self::Fork => "fork — pick a user message",
             Self::MessageActions => "message — fork, revert or rewind here",
@@ -1674,6 +1678,7 @@ impl PickerKind {
             Self::Themes => "Enter apply · ↑/↓ live preview · Esc cancel",
             Self::Mcp => "type to search · Space toggle · Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Todos => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
+            Self::Tasks => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Plugin => "type to search · Enter choose · Esc close",
             Self::Fork => "type to search · Enter fork before it · Esc close",
             Self::MessageActions => "Enter run · ↑/↓ choose an action · Esc close",
@@ -2539,6 +2544,9 @@ pub struct App {
     /// Projects reported by the daemon. Empty when the daemon predates
     /// projects, in which case `/projects` falls back to grouping by cwd.
     projects: Vec<eix_core::Project>,
+    /// Per-project workload from the same `session.list` answer, so a
+    /// `/projects` row can say what is running without another request.
+    project_counts: Vec<eix_core::ProjectCounts>,
     selected: usize,
     /// Open panes in a stable order. Focus moves to the previous/next pane or
     /// jumps directly to a session, but sessions never change panes on their
@@ -3505,6 +3513,65 @@ fn mcp_picker_items(servers: &[eix_core::McpServerInfo]) -> Vec<PickerItem> {
             PickerItem::new(&server.name)
                 .with_label(format!("{mark} {}", server.name))
                 .with_detail(state)
+                .with_preview(preview.join("\n"))
+        })
+        .collect()
+}
+
+/// One row per routed task, grouped by state in the detail column so a reader
+/// can scan "what is running" without opening anything.
+fn task_picker_items(board: &eix_core::TaskList) -> Vec<PickerItem> {
+    board
+        .tasks
+        .iter()
+        .map(|task| {
+            let mark = match task.state {
+                eix_core::TaskState::Queued => "[ ]",
+                eix_core::TaskState::Running => "[~]",
+                eix_core::TaskState::Done => "[x]",
+                eix_core::TaskState::Failed => "[!]",
+                eix_core::TaskState::Cancelled => "[-]",
+            };
+            let paths: Vec<String> = task
+                .write_set
+                .iter()
+                .map(|intent| intent.path.display().to_string())
+                .collect();
+            let mut detail = task.state.as_str().to_string();
+            if let Some(group) = task.conflict_group.as_deref() {
+                detail.push_str(&format!(" · group {group}"));
+            }
+            if let Some(session) = task.session_id.as_deref() {
+                detail.push_str(&format!(" · {}", short_id(session)));
+            }
+            if task.attempts > 0 {
+                detail.push_str(&format!(" · {} attempt(s)", task.attempts));
+            }
+            let mut preview = vec![task.title.clone()];
+            if !task.body.trim().is_empty() {
+                preview.push(String::new());
+                preview.push(task.body.clone());
+            }
+            if !paths.is_empty() {
+                preview.push(String::new());
+                preview.push(format!("writes: {}", paths.join(", ")));
+            }
+            if task.read_only {
+                preview.push(String::new());
+                preview.push("read-only: runs beside writers".to_string());
+            }
+            let leased: Vec<&str> = board
+                .leases
+                .iter()
+                .filter(|lease| lease.task_id == task.id)
+                .map(|lease| lease.path.as_str())
+                .collect();
+            if !leased.is_empty() {
+                preview.push(format!("leased: {}", leased.join(", ")));
+            }
+            PickerItem::new(&task.id)
+                .with_label(format!("{mark} {}", task.title))
+                .with_detail(detail)
                 .with_preview(preview.join("\n"))
         })
         .collect()

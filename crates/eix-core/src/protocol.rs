@@ -1028,11 +1028,33 @@ pub struct SessionList {
     /// working directory.
     #[serde(default)]
     pub projects: Vec<crate::projects::Project>,
+    /// Per-project workload, so `/projects` shows what is happening without a
+    /// second request per row.
+    #[serde(default)]
+    pub counts: Vec<ProjectCounts>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectList {
     pub projects: Vec<crate::projects::Project>,
+    /// Per-project workload, so `/projects` can show what is happening without
+    /// a second round trip per row.
+    #[serde(default)]
+    pub counts: Vec<ProjectCounts>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ProjectCounts {
+    pub project_id: String,
+    #[serde(default)]
+    pub sessions: i64,
+    #[serde(default)]
+    pub running: i64,
+    #[serde(default)]
+    pub queued: i64,
+    /// Sessions waiting on an approval or a question.
+    #[serde(default)]
+    pub attention: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1086,6 +1108,11 @@ pub struct TaskCreateParams {
     pub write_set: Vec<crate::projects::WriteIntent>,
     #[serde(default)]
     pub read_set: Vec<std::path::PathBuf>,
+    /// Commands the task will run, so the daemon can prove it read-only instead
+    /// of trusting a flag. A task with no write set and only reading commands
+    /// conflicts with nothing and runs beside writers.
+    #[serde(default)]
+    pub commands: Vec<String>,
     /// Name of the functional change. Tasks sharing it never run concurrently,
     /// even when they write different files.
     #[serde(default)]

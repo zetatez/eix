@@ -20,7 +20,10 @@ fn startup_restores_saved_panes_layout_and_focus() {
         Session::new("a", "a", "/tmp/eix-workspace"),
         Session::new("b", "b", "/tmp/eix-workspace"),
     ];
-    app.handle_event(Event::Sessions(sessions.clone(), Vec::new()), &tx);
+    app.handle_event(
+        Event::Sessions(sessions.clone(), Vec::new(), Vec::new()),
+        &tx,
+    );
     assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "a"));
 
     app.handle_event(

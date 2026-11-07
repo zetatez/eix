@@ -36,6 +36,7 @@ impl App {
             mcp_servers: Vec::new(),
             sessions: Vec::new(),
             projects: Vec::new(),
+            project_counts: Vec::new(),
             selected: 0,
             views: Vec::new(),
             focused: 0,

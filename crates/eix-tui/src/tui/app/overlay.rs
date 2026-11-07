@@ -1253,7 +1253,7 @@ impl App {
             }
             // A help row is prose: there is nothing to insert or run, so
             // picking one just closes the list.
-            PickerKind::Mcp | PickerKind::Todos | PickerKind::GitHelp => {
+            PickerKind::Mcp | PickerKind::Todos | PickerKind::Tasks | PickerKind::GitHelp => {
                 self.picker = None;
             }
         }
@@ -1512,6 +1512,19 @@ impl App {
             picker.loading = true;
             self.status = "todos: loading…".into();
             let _ = tx.send(Command::ListTodos { session_id });
+        } else if kind == PickerKind::Tasks {
+            // The board is per project, so it needs the focused session only
+            // to know which project to read; it does not use its task list.
+            let project_id = self
+                .focused_view()
+                .and_then(|view| view.session.project_id.clone());
+            let Some(project_id) = project_id else {
+                self.status = "tasks: this session belongs to no project".into();
+                return;
+            };
+            picker.loading = true;
+            self.status = "tasks: loading…".into();
+            let _ = tx.send(Command::ListTasks { project_id });
         } else if kind == PickerKind::Themes {
             picker.set_items(theme_picker_items(&self.theme_config.custom));
             let current = self.theme.preset.unwrap_or(THEME_INHERIT_VALUE);
@@ -1642,6 +1655,7 @@ impl App {
             "approvals" => self.open_inbox(),
             "mcp" => self.open_picker(PickerKind::Mcp, tx),
             "todos" => self.open_picker(PickerKind::Todos, tx),
+            "tasks" => self.open_picker(PickerKind::Tasks, tx),
             "new-session" => self.new_session(tx),
             "new-worktree" => self.new_worktree(tx, None),
             "fork" => self.fork_focused(tx, None),

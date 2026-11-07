@@ -814,6 +814,10 @@ impl App {
                 self.open_picker(PickerKind::Todos, tx);
                 true
             }
+            "tasks" => {
+                self.open_picker(PickerKind::Tasks, tx);
+                true
+            }
             "skills" => {
                 let cwd = self
                     .focused_view()

@@ -13557,14 +13557,14 @@ async fn tasks_lease_paths_and_conflicts_stay_queued() -> anyhow::Result<()> {
         .collect();
     assert_eq!(leased, vec!["src/api.rs"]);
 
-    // The overlapping task stays queued: assigning it is refused rather than
-    // queued behind the other session's turn, so the caller learns why.
-    assert_eq!(
-        client
-            .request_error("task.assign", json!({"task_id": second.task.id}))
-            .await?,
-        "conflict"
-    );
+    // The overlapping task stays queued instead of being refused: a conflict
+    // with a live task is the queue, and the dispatch succeeds as soon as the
+    // lease is free again.
+    let waiting: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": second.task.id}))
+        .await?;
+    assert_eq!(waiting.task.state, eix_core::TaskState::Queued);
+    assert!(waiting.task.session_id.is_none(), "{:?}", waiting.task);
 
     let parallel: eix_core::TaskResult = client
         .request("task.assign", json!({"task_id": third.task.id}))
@@ -13929,6 +13929,118 @@ async fn a_worktree_session_reads_the_project_conventions() -> anyhow::Result<()
         sent.contains("Always use tabs, never spaces."),
         "project conventions did not reach a worktree session"
     );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> anyhow::Result<()> {
+    // Not a git repository: there is no worktree to fork. Concurrency has to
+    // come from the per-file write locks, so the router must be willing to put
+    // the task in a second session on the same directory instead of queueing.
+    let dir = temp_dir("route-sibling");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("a.txt"), "a\n")?;
+    std::fs::write(dir.join("b.txt"), "b\n")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // A slow provider keeps the first turn running while the task is routed.
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_secs(30),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 60;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let worker_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let _: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": worker_id, "text": "take your time"}),
+        )
+        .await?;
+    for _ in 0..200 {
+        let row: SessionResult = client
+            .request("session.get", json!({"session_id": worker_id}))
+            .await?;
+        if row.session.status == eix_core::SessionStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "touch another file",
+                "write_set": [{"path": "b.txt"}],
+            }),
+        )
+        .await?;
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": task.task.id}))
+        .await?;
+
+    let sibling_id = assigned
+        .task
+        .session_id
+        .clone()
+        .expect("a disjoint task must not stay queued");
+    assert_eq!(assigned.task.state, eix_core::TaskState::Running);
+    assert_ne!(
+        sibling_id, worker_id,
+        "the busy session was reused instead of isolating the task"
+    );
+
+    let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    let sibling = list
+        .sessions
+        .iter()
+        .find(|session| session.id == sibling_id)
+        .expect("sibling session");
+    // The isolation is the write lock, not a copied directory: the session works
+    // in the same place, so the files it edits are the user's real files.
+    assert!(
+        sibling.worktree.is_none(),
+        "a plain directory has no worktree: {:?}",
+        sibling.worktree
+    );
+    assert_eq!(sibling.cwd, created.session.cwd);
+    assert_eq!(sibling.project_id.as_deref(), Some(project_id.as_str()));
+    assert_eq!(sibling.role, eix_core::ProjectRole::Worker);
+
+    // Two sessions now hold disjoint leases, which is the guarantee the router
+    // made: no path is promised twice.
+    let board: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    let leased: Vec<&str> = board
+        .leases
+        .iter()
+        .map(|lease| lease.path.as_str())
+        .collect();
+    assert_eq!(leased, vec!["b.txt"]);
 
     daemon.abort();
     mock.abort();

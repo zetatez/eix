@@ -795,6 +795,53 @@ async fn rest_route(
                 .await
                 .map(|value| (200, value, String::new()))
         }
+        ("GET", ["projects"]) => call("project.list", json!({}))
+            .await
+            .map(|value| (200, value, String::new())),
+        ("GET", ["projects", id, "inbox"]) => call("project.inbox", json!({ "project_id": id }))
+            .await
+            .map(|value| (200, value, String::new())),
+        ("POST", ["projects", id, "coordinator"]) => {
+            call("project.coordinator", json!({ "project_id": id }))
+                .await
+                .map(|value| (200, value, String::new()))
+        }
+        ("GET", ["projects", id, "tasks"]) => call("task.list", json!({ "project_id": id }))
+            .await
+            .map(|value| (200, value, String::new())),
+        ("POST", ["projects", id, "tasks"]) => {
+            let Some(body) =
+                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            else {
+                return Ok(());
+            };
+            // The project is the route, not a body field: a client cannot
+            // create a task in a project it did not address.
+            let mut params = if body.is_null() { json!({}) } else { body };
+            params["project_id"] = json!(id);
+            call("task.create", params).await.map(|value| {
+                let task = value.get("task").cloned().unwrap_or(Value::Null);
+                (201, task, String::new())
+            })
+        }
+        ("POST", ["tasks", task_id, "assign"]) => {
+            let mut params = json!({ "task_id": task_id });
+            if content_length > 0 {
+                if let Some(body) =
+                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                {
+                    if let Some(session_id) = body_str(&body, "session_id") {
+                        params["session_id"] = json!(session_id);
+                    }
+                }
+            }
+            call("task.assign", params)
+                .await
+                .map(|value| (200, value, String::new()))
+        }
+        ("DELETE", ["tasks", task_id]) => call("task.cancel", json!({ "task_id": task_id }))
+            .await
+            .map(|value| (200, value, String::new())),
         _ => {
             let allow = rest_allow(&route);
             let mut err = match &allow {
@@ -831,6 +878,12 @@ fn rest_allow(route: &[&str]) -> Option<String> {
         ["sessions", _, "events"] | ["sessions", _, "approvals"] => "GET",
         ["sessions", _, "prompts"] => "POST, DELETE",
         ["sessions", _, "wait"] | ["sessions", _, "approvals", _] => "POST",
+        ["projects"] => "GET",
+        ["projects", _, "inbox"] => "GET",
+        ["projects", _, "coordinator"] => "POST",
+        ["projects", _, "tasks"] => "GET, POST",
+        ["tasks", _, "assign"] => "POST",
+        ["tasks", _] => "DELETE",
         _ => return None,
     };
     Some(allow.to_string())
@@ -1932,6 +1985,101 @@ fn openapi_rest_paths() -> serde_json::Map<String, Value> {
                     "summary": "Daemon statistics",
                     "security": secured,
                     "responses": { "200": { "description": "Stats" } }
+                }
+            },
+            "/api/v1/projects": {
+                "get": {
+                    "summary": "Projects and their workload",
+                    "security": secured,
+                    "responses": { "200": { "description": "Projects" } }
+                }
+            },
+            "/api/v1/projects/{project_id}/inbox": {
+                "get": {
+                    "summary": "Pending approvals, staged writes and questions across a project",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "project_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": { "200": { "description": "Project inbox" } }
+                }
+            },
+            "/api/v1/projects/{project_id}/coordinator": {
+                "post": {
+                    "summary": "Return the project's coordinator, creating it when missing",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "project_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": { "200": { "description": "Coordinator session" } }
+                }
+            },
+            "/api/v1/projects/{project_id}/tasks": {
+                "get": {
+                    "summary": "Tasks and held write leases of a project",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "project_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": { "200": { "description": "Task board" } }
+                },
+                "post": {
+                    "summary": "Queue a task in a project",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "project_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": { "201": { "description": "Created task" } }
+                }
+            },
+            "/api/v1/tasks/{task_id}/assign": {
+                "post": {
+                    "summary": "Dispatch a queued task to a worker",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "task_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": { "200": { "description": "Assigned task" } }
+                }
+            },
+            "/api/v1/tasks/{task_id}": {
+                "delete": {
+                    "summary": "Cancel a task and release its leases",
+                    "security": secured,
+                    "parameters": [
+                        {
+                            "name": "task_id",
+                            "in": "path",
+                            "required": true,
+                            "schema": { "type": "string" }
+                        }
+                    ],
+                    "responses": { "200": { "description": "Cancelled task" } }
                 }
             },
             "/api/v1/models": {

@@ -12,7 +12,10 @@ fn startup_attaches_the_session_for_the_launch_directory() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let other = Session::new("other", "other", "/tmp/eix-other-workspace");
     let here = Session::new("here", "here", cwd);
-    app.handle_event(Event::Sessions(vec![other, here], Vec::new()), &tx);
+    app.handle_event(
+        Event::Sessions(vec![other, here], Vec::new(), Vec::new()),
+        &tx,
+    );
 
     assert_eq!(app.selected, 1);
     assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "here"));
@@ -126,7 +129,7 @@ fn startup_falls_back_to_the_latest_workspace_session_for_stale_restore_ids() {
         Session::new("newest", "newest", cwd.clone()),
         Session::new("older", "older", cwd),
     ];
-    app.handle_event(Event::Sessions(sessions, Vec::new()), &tx);
+    app.handle_event(Event::Sessions(sessions, Vec::new(), Vec::new()), &tx);
 
     assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "newest"));
     assert!(!matches!(rx.try_recv(), Ok(Command::Create { .. })));
@@ -147,7 +150,7 @@ fn explicit_session_ignores_saved_restore_state() {
         Session::new("explicit", "explicit", cwd.clone()),
         Session::new("saved", "saved", cwd),
     ];
-    app.handle_event(Event::Sessions(sessions, Vec::new()), &tx);
+    app.handle_event(Event::Sessions(sessions, Vec::new(), Vec::new()), &tx);
 
     assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "explicit"));
     assert!(app.restore_queue.is_empty());
@@ -161,6 +164,7 @@ fn startup_creates_a_session_when_the_launch_directory_has_none() {
     app.handle_event(
         Event::Sessions(
             vec![Session::new("other", "other", "/tmp/eix-other-workspace")],
+            Vec::new(),
             Vec::new(),
         ),
         &tx,
@@ -505,7 +509,10 @@ fn startup_resumes_every_paused_session() {
     child.origin = eix_core::SessionOrigin::Agent;
     let idle = Session::new("idle", "idle", "/tmp/eix-paused-workspace");
 
-    app.handle_event(Event::Sessions(vec![paused, child, idle], Vec::new()), &tx);
+    app.handle_event(
+        Event::Sessions(vec![paused, child, idle], Vec::new(), Vec::new()),
+        &tx,
+    );
     app.tick(&tx);
     let Some(Command::Submit {
         session_id, text, ..

@@ -10,6 +10,111 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// Machine-readable conventions a repository states once for every session.
+///
+/// `.eix/PROJECT.md` carries prose the model reads; this file carries the few
+/// facts the daemon itself acts on. Both live under the project root, so a
+/// session in a linked worktree gets the same answer as one in the main tree.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectConventions {
+    /// Point every session of the project at one `CARGO_TARGET_DIR`, so parallel
+    /// worktrees share build artifacts instead of each rebuilding from scratch.
+    pub shared_target: bool,
+    /// Test command to run for integration in this project. Empty falls back to
+    /// the configured detection.
+    pub test_command: Option<String>,
+    /// Path glob to area label. Used as the default `conflict_group` when a
+    /// task's whole write set falls under one area, so two edits in the same
+    /// functional area serialize without the coordinator naming a group.
+    pub write_owners: std::collections::BTreeMap<String, String>,
+}
+
+impl ProjectConventions {
+    /// Read `<root>/.eix/project.toml`. A missing or malformed file yields the
+    /// defaults: conventions are a convenience, never a reason to fail a turn.
+    pub fn load(root: &std::path::Path) -> Self {
+        let path = root.join(".eix").join("project.toml");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        toml::from_str(&text).unwrap_or_else(|err| {
+            eprintln!("eix: cannot parse {}: {err}", path.display());
+            Self::default()
+        })
+    }
+
+    /// The area label covering `path`, when every pattern that matches agrees.
+    ///
+    /// Two owners claiming one path is ambiguous, so it returns `None` rather
+    /// than picking one: a wrong group would serialize unrelated work.
+    pub fn owner_of(&self, path: &std::path::Path) -> Option<&str> {
+        let path = path.to_string_lossy();
+        let mut found: Option<&str> = None;
+        for (pattern, owner) in &self.write_owners {
+            if glob_matches(pattern, &path) {
+                match found {
+                    Some(existing) if existing != owner => return None,
+                    _ => found = Some(owner.as_str()),
+                }
+            }
+        }
+        found
+    }
+
+    /// The single area label a task's write set falls under, if any.
+    pub fn shared_area(&self, write_set: &[WriteIntent]) -> Option<String> {
+        let mut area: Option<&str> = None;
+        for intent in write_set {
+            let owner = self.owner_of(&intent.path)?;
+            match area {
+                Some(existing) if existing != owner => return None,
+                _ => area = Some(owner),
+            }
+        }
+        area.map(str::to_string)
+    }
+}
+
+/// Minimal glob support for `write_owners`: `*` matches within one path segment,
+/// `**` matches across segments, everything else is literal.
+///
+/// A dedicated crate would be the right call if patterns grew more complex, but
+/// these are hand-written directory prefixes and the whole matcher fits in a few
+/// lines, with no dependency for the daemon to audit.
+fn glob_matches(pattern: &str, path: &str) -> bool {
+    fn walk(pattern: &[u8], path: &[u8]) -> bool {
+        match pattern.split_first() {
+            None => path.is_empty(),
+            Some((b'*', rest)) if rest.first() == Some(&b'*') => {
+                // `**` spans separators.
+                let rest = &rest[1..];
+                let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+                walk(rest, path)
+                    || (!rest.is_empty() || !path.is_empty())
+                        && path
+                            .iter()
+                            .enumerate()
+                            .any(|(index, _)| walk(rest, &path[index + 1..]))
+            }
+            Some((b'*', rest)) => {
+                // `*` stops at a separator.
+                walk(rest, path)
+                    || path
+                        .iter()
+                        .take_while(|byte| **byte != b'/')
+                        .enumerate()
+                        .any(|(index, _)| walk(rest, &path[index + 1..]))
+            }
+            Some((byte, rest)) => match path.split_first() {
+                Some((next, path_rest)) if next == byte => walk(rest, path_rest),
+                _ => false,
+            },
+        }
+    }
+    walk(pattern.as_bytes(), path.as_bytes())
+}
+
 /// One row of `projects`.
 ///
 /// `root` is the main work tree of a repository, so every linked worktree and
@@ -170,6 +275,13 @@ pub struct Task {
     pub write_set: Vec<WriteIntent>,
     #[serde(default)]
     pub read_set: Vec<PathBuf>,
+    /// Reads and never writes.
+    ///
+    /// Derived from the declared commands rather than taken on trust: a task
+    /// that declares no write set but hands over a mutating command is a writer
+    /// whose target is unknown, and an unknown writer conflicts with everything.
+    #[serde(default)]
+    pub read_only: bool,
     /// Tasks sharing this name are the same functional change and never run
     /// concurrently, even when they write different files.
     #[serde(default)]
@@ -198,8 +310,16 @@ impl Task {
                 return true;
             }
         }
-        if self.write_set.is_empty() || other.write_set.is_empty() {
+        // A pure read observes nothing and changes nothing, so it can run
+        // beside any writer. This is what the command classifier buys: a task
+        // that only greps does not queue behind an edit.
+        if self.read_only || other.read_only {
             return false;
+        }
+        // A writer with no declared paths could touch anything, so it conflicts
+        // with every other writer instead of quietly running in parallel.
+        if self.write_set.is_empty() || other.write_set.is_empty() {
+            return true;
         }
         self.write_set.iter().any(|mine| {
             other
@@ -207,6 +327,25 @@ impl Task {
                 .iter()
                 .any(|theirs| mine.path == theirs.path && mine.overlaps(theirs))
         })
+    }
+
+    /// Whether a task reads and never writes.
+    ///
+    /// A declared write set always makes it a writer. Otherwise every command it
+    /// will run must be proven read-only by the risk classifier; a command list
+    /// that cannot be proven, or an empty one, is treated as a writer because
+    /// the caller did not say enough to rule writes out.
+    pub fn is_read_only_task(
+        write_set: &[WriteIntent],
+        commands: &[String],
+        cwd: &std::path::Path,
+    ) -> bool {
+        if !write_set.is_empty() || commands.is_empty() {
+            return false;
+        }
+        commands
+            .iter()
+            .all(|command| crate::risk::assess_command(command, cwd).is_read_only())
     }
 }
 
@@ -280,6 +419,7 @@ mod tests {
             turn_id: None,
             write_set,
             read_set: Vec::new(),
+            read_only: false,
             conflict_group: group.map(str::to_string),
             priority: 0,
             attempts: 0,
@@ -354,14 +494,139 @@ mod tests {
 
     #[test]
     fn a_read_only_task_conflicts_with_nothing_but_a_shared_group() {
-        let read = task(Vec::new(), None);
+        let mut read = task(Vec::new(), None);
+        read.read_only = true;
         let write = task(vec![WriteIntent::whole("src/lib.rs")], None);
         assert!(!read.conflicts_with(&write));
         assert!(!write.conflicts_with(&read));
 
-        let grouped_read = task(Vec::new(), Some("feat-login"));
+        let mut grouped_read = task(Vec::new(), Some("feat-login"));
+        grouped_read.read_only = true;
         let grouped_write = task(vec![WriteIntent::whole("src/lib.rs")], Some("feat-login"));
         assert!(grouped_read.conflicts_with(&grouped_write));
+    }
+
+    #[test]
+    fn an_unproven_writer_conflicts_with_every_writer() {
+        // No write set and no proof from the commands: the task might touch
+        // anything, so it must not run beside another writer.
+        let unknown = task(Vec::new(), None);
+        let write = task(vec![WriteIntent::whole("src/lib.rs")], None);
+        assert!(unknown.conflicts_with(&write));
+        assert!(write.conflicts_with(&unknown));
+        // Two pure reads never conflict, even with no write set on either.
+        let mut first = task(Vec::new(), None);
+        first.read_only = true;
+        let mut second = task(Vec::new(), None);
+        second.read_only = true;
+        assert!(!first.conflicts_with(&second));
+    }
+
+    #[test]
+    fn read_only_is_proven_from_the_commands() {
+        let cwd = std::path::Path::new("/tmp/eix-task-read-only");
+        let reads = vec!["grep -rn TODO src".to_string(), "rg -n fn core".to_string()];
+        assert!(Task::is_read_only_task(&[], &reads, cwd));
+
+        // A declared write set always wins.
+        let writes = vec![WriteIntent::whole("src/lib.rs")];
+        assert!(!Task::is_read_only_task(&writes, &reads, cwd));
+
+        // One mutating command makes the whole task a writer.
+        let mixed = vec![
+            "rg -n TODO src".to_string(),
+            "sed -i 's/a/b/' src/lib.rs".to_string(),
+        ];
+        assert!(!Task::is_read_only_task(&[], &mixed, cwd));
+
+        // Nothing declared is nothing proven.
+        assert!(!Task::is_read_only_task(&[], &[], cwd));
+    }
+
+    #[test]
+    fn project_conventions_parse_and_match_areas() {
+        let root = std::env::temp_dir().join(format!(
+            "eix-conventions-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join(".eix")).unwrap();
+        std::fs::write(
+            root.join(".eix/project.toml"),
+            r#"
+shared_target = true
+test_command = "cargo test --workspace"
+
+[write_owners]
+"src/api/**" = "api"
+"docs/*.md" = "docs"
+"#,
+        )
+        .unwrap();
+
+        let conventions = ProjectConventions::load(&root);
+        assert!(conventions.shared_target);
+        assert_eq!(
+            conventions.test_command.as_deref(),
+            Some("cargo test --workspace")
+        );
+
+        // `**` spans separators, `*` stops at one.
+        assert_eq!(
+            conventions.owner_of(std::path::Path::new("src/api/handlers/user.rs")),
+            Some("api")
+        );
+        assert_eq!(
+            conventions.owner_of(std::path::Path::new("docs/usage.md")),
+            Some("docs")
+        );
+        assert_eq!(
+            conventions.owner_of(std::path::Path::new("docs/nested/usage.md")),
+            None,
+            "`*` must not cross a separator"
+        );
+        assert_eq!(
+            conventions.owner_of(std::path::Path::new("src/main.rs")),
+            None
+        );
+
+        // One area across the whole write set becomes the default group; a set
+        // spanning two areas stays ungrouped rather than serializing them.
+        let api_only = vec![
+            WriteIntent::whole("src/api/a.rs"),
+            WriteIntent::whole("src/api/b.rs"),
+        ];
+        assert_eq!(conventions.shared_area(&api_only).as_deref(), Some("api"));
+        let mixed = vec![
+            WriteIntent::whole("src/api/a.rs"),
+            WriteIntent::whole("docs/usage.md"),
+        ];
+        assert_eq!(conventions.shared_area(&mixed), None);
+        // A path outside every pattern makes the whole set ungrouped.
+        let partial = vec![
+            WriteIntent::whole("src/api/a.rs"),
+            WriteIntent::whole("src/main.rs"),
+        ];
+        assert_eq!(conventions.shared_area(&partial), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_missing_or_broken_conventions_file_falls_back_to_defaults() {
+        // Conventions are a convenience; a typo must never fail a turn.
+        let missing = std::env::temp_dir().join("eix-conventions-missing");
+        let conventions = ProjectConventions::load(&missing);
+        assert!(!conventions.shared_target);
+        assert!(conventions.test_command.is_none());
+        assert!(conventions.write_owners.is_empty());
+        assert_eq!(
+            conventions.shared_area(&[WriteIntent::whole("src/a.rs")]),
+            None
+        );
     }
 
     fn candidate(id: &str, busy: bool, affinity: i64, locality: i64, load: i64) -> RouteCandidate {

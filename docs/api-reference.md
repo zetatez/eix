@@ -294,6 +294,13 @@ _No parameters._
 }
 ```
 
+**REST**: `GET /api/v1/projects/{project_id}/inbox` → `200`
+
+```bash
+curl -s -X GET "$EIX/api/v1/projects/$PROJECT_ID/inbox" \
+  -H "Authorization: Bearer $EIX_TOKEN"
+```
+
 ### `ping`
 
 Liveness of one connection; answers `{pong, ts}`. Scope: `read`. Read-only.
@@ -425,6 +432,13 @@ _No parameters._
 }
 ```
 
+**REST**: `GET /api/v1/projects` → `200`
+
+```bash
+curl -s -X GET "$EIX/api/v1/projects" \
+  -H "Authorization: Bearer $EIX_TOKEN"
+```
+
 ### `project.coordinator`
 
 Return the project's coordinator session, creating it when missing. Scope: `submit`. Mutating.
@@ -461,6 +475,13 @@ curl -s "$EIX/rpc" \
 }
 ```
 
+**REST**: `POST /api/v1/projects/{project_id}/coordinator` → `200`
+
+```bash
+curl -s -X POST "$EIX/api/v1/projects/$PROJECT_ID/coordinator" \
+  -H "Authorization: Bearer $EIX_TOKEN"
+```
+
 ### `project.inbox`
 
 Pending approvals, staged writes and questions across a project. Scope: `read`. Read-only.
@@ -491,6 +512,13 @@ curl -s "$EIX/rpc" \
   ],
   "project_id": "string"
 }
+```
+
+**REST**: `GET /api/v1/projects/{project_id}/tasks` → `200`
+
+```bash
+curl -s -X GET "$EIX/api/v1/projects/$PROJECT_ID/tasks" \
+  -H "Authorization: Bearer $EIX_TOKEN"
 ```
 
 ### `task.create`
@@ -527,6 +555,15 @@ curl -s "$EIX/rpc" \
     "title": "string"
   }
 }
+```
+
+**REST**: `POST /api/v1/projects/{project_id}/tasks` → `201`
+
+```bash
+curl -s -X POST "$EIX/api/v1/projects/$PROJECT_ID/tasks" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"title":"string"}'
 ```
 
 ### `task.list`
@@ -599,6 +636,15 @@ curl -s "$EIX/rpc" \
 }
 ```
 
+**REST**: `POST /api/v1/tasks/{task_id}/assign` → `200`
+
+```bash
+curl -s -X POST "$EIX/api/v1/tasks/$TASK_ID/assign" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"session_id":"string"}'
+```
+
 ### `task.cancel`
 
 Cancel a task and release its leases. Scope: `submit`. Mutating.
@@ -627,6 +673,13 @@ curl -s "$EIX/rpc" \
     "title": "string"
   }
 }
+```
+
+**REST**: `DELETE /api/v1/tasks/{task_id}` → `200`
+
+```bash
+curl -s -X DELETE "$EIX/api/v1/tasks/$TASK_ID" \
+  -H "Authorization: Bearer $EIX_TOKEN"
 ```
 
 ### `session.get`
