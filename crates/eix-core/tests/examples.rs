@@ -165,7 +165,7 @@ fn agents_load_with_roles_and_prompts() {
     let _guard = env_guard();
     let global = global_config();
     // An empty workspace: the agents can only come from the global config
-    // directory, which is exactly what `install.sh` populates.
+    // directory, which is exactly what `install.py` populates.
     let root = scratch("agents-workspace");
     let agents = eix_core::load_agents(&root, &CompatConfig::default());
     for name in [
