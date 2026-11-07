@@ -34,7 +34,7 @@ use crossterm::event::{
     Event as TermEvent, EventStream, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
-use crossterm::execute;
+use crossterm::queue;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
@@ -545,16 +545,18 @@ async fn wait_for_ack(
     }
 }
 
-fn init_terminal() -> Result<Terminal<Backend>> {
-    install_panic_hook();
-    enable_raw_mode().context("cannot enable raw mode")?;
-    let mut stdout = io::stdout();
-    // Ask the terminal to disambiguate modified keys (CSI-u). Without this,
-    // terminals encode Ctrl-2/Ctrl-3/... as NUL/Esc/control characters, so
-    // Ctrl-1..9 cannot be told apart from existing shortcuts.
-    execute!(
-        stdout,
+/// Modes the TUI runs in: alternate screen, mouse reporting, bracketed paste
+/// and the kitty keyboard flags.
+///
+/// One definition, used at startup and again whenever a child process hands the
+/// terminal back. Sharing it is the point: a child that turns mouse reporting
+/// off on exit — nvim does — must not leave the wheel dead until the next
+/// launch.
+pub(crate) fn enter_screen(w: &mut impl Write) -> io::Result<()> {
+    queue!(
+        w,
         EnterAlternateScreen,
+        // Wheel and drag reporting. Without it the transcript cannot scroll.
         EnableMouseCapture,
         // Without bracketed paste the terminal replays a paste as plain key
         // events, so every newline in the pasted text arrives as Enter and
@@ -563,14 +565,34 @@ fn init_terminal() -> Result<Terminal<Backend>> {
         EnableBracketedPaste,
         Hide,
         // The alternate screen has its own keyboard-mode stack, so push only
-        // after switching screens. Event types are needed for hold-to-dictate:
-        // without key-up reports there is no way to know the key was released.
+        // after switching screens. Flags ask the terminal to disambiguate
+        // modified keys (Ctrl-1..9 would otherwise be NUL/Esc) and to report
+        // key events: hold-to-dictate needs the release, not just the press.
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
                 | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
         )
     )
-    .context("cannot enter alternate screen")?;
+}
+
+/// Undo [`enter_screen`]. Safe to run when only some modes were set.
+pub(crate) fn leave_screen(w: &mut impl Write) -> io::Result<()> {
+    queue!(
+        w,
+        PopKeyboardEnhancementFlags,
+        LeaveAlternateScreen,
+        DisableMouseCapture,
+        DisableBracketedPaste,
+        Show
+    )
+}
+
+fn init_terminal() -> Result<Terminal<Backend>> {
+    install_panic_hook();
+    enable_raw_mode().context("cannot enable raw mode")?;
+    let mut stdout = io::stdout();
+    enter_screen(&mut stdout).context("cannot enter alternate screen")?;
+    stdout.flush().ok();
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     terminal.clear().ok();
     Ok(terminal)
@@ -578,15 +600,7 @@ fn init_terminal() -> Result<Terminal<Backend>> {
 
 fn restore_terminal(terminal: &mut Terminal<Backend>) -> Result<()> {
     disable_raw_mode().ok();
-    execute!(
-        terminal.backend_mut(),
-        PopKeyboardEnhancementFlags,
-        LeaveAlternateScreen,
-        DisableMouseCapture,
-        DisableBracketedPaste,
-        Show
-    )
-    .ok();
+    leave_screen(terminal.backend_mut()).ok();
     terminal.show_cursor().ok();
     Ok(())
 }
@@ -597,15 +611,66 @@ fn install_panic_hook() {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let _ = disable_raw_mode();
-            let _ = execute!(
-                io::stdout(),
-                PopKeyboardEnhancementFlags,
-                LeaveAlternateScreen,
-                DisableMouseCapture,
-                DisableBracketedPaste,
-                Show
-            );
+            let _ = leave_screen(&mut io::stdout());
             previous(info);
         }));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Everything the TUI asks the terminal for, as the bytes it writes.
+    fn screen_bytes(enter: bool) -> String {
+        let mut out = Vec::new();
+        if enter {
+            enter_screen(&mut out).expect("write enter_screen");
+        } else {
+            leave_screen(&mut out).expect("write leave_screen");
+        }
+        String::from_utf8(out).expect("ansi is utf-8")
+    }
+
+    #[test]
+    fn entering_the_screen_enables_mouse_reporting() {
+        let bytes = screen_bytes(true);
+        // SGR mouse tracking (`?1006h`) is the one the event stream needs; a
+        // terminal left on plain X10 mode reports drags as garbage keys.
+        assert!(bytes.contains("\u{1b}[?1006h"), "{bytes:?}");
+        assert!(bytes.contains("\u{1b}[?1000h"), "{bytes:?}");
+        // Bracketed paste keeps a pasted newline from submitting the prompt.
+        assert!(bytes.contains("\u{1b}[?2004h"), "{bytes:?}");
+        // Event types carry key releases, which hold-to-dictate needs.
+        assert!(bytes.contains("\u{1b}[>3u"), "{bytes:?}");
+    }
+
+    #[test]
+    fn leaving_the_screen_turns_every_mode_back_off() {
+        let bytes = screen_bytes(false);
+        assert!(bytes.contains("\u{1b}[?1006l"), "{bytes:?}");
+        assert!(bytes.contains("\u{1b}[?2004l"), "{bytes:?}");
+        assert!(bytes.contains("\u{1b}[?1049l"), "{bytes:?}");
+    }
+
+    /// A child process (nvim, `git mergetool`) turns off the modes it does not
+    /// understand on exit. Coming back has to re-assert all of them, or the
+    /// wheel stays dead until the next launch — which is exactly how it broke.
+    #[test]
+    fn handing_the_terminal_back_restores_mouse_reporting() {
+        let source = include_str!("app/mod.rs");
+        let start = source
+            .find("fn run_with_terminal")
+            .expect("run_with_terminal");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+        assert!(
+            body.contains("enter_screen"),
+            "the handback must reuse the startup modes, not a subset"
+        );
+        assert!(
+            !body.contains("EnterAlternateScreen"),
+            "a hand-written subset drifts from enter_screen"
+        );
+    }
 }

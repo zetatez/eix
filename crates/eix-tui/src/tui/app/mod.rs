@@ -5064,34 +5064,21 @@ fn run_editor(path: &std::path::Path) -> anyhow::Result<()> {
 /// or an interactive rebase can drive the screen. The caller sets `force_clear`
 /// so ratatui repaints afterwards.
 fn run_with_terminal(command: &mut std::process::Command) -> anyhow::Result<()> {
-    use crossterm::cursor::{Hide, Show};
-    use crossterm::event::{
-        DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
-    };
-    use crossterm::terminal::{
-        disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
-    };
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+    use std::io::Write;
+
     let mut stdout = std::io::stdout();
     disable_raw_mode().ok();
-    crossterm::execute!(
-        stdout,
-        PopKeyboardEnhancementFlags,
-        LeaveAlternateScreen,
-        DisableBracketedPaste,
-        Show
-    )
-    .ok();
+    crate::tui::leave_screen(&mut stdout).ok();
+    stdout.flush().ok();
     let status = command.status();
     enable_raw_mode().ok();
-    crossterm::execute!(
-        stdout,
-        EnterAlternateScreen,
-        EnableBracketedPaste,
-        Hide,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .ok();
+    // Every mode comes back, not just the alternate screen: the child turns
+    // off the ones it does not know (nvim clears mouse reporting on exit), so
+    // restoring a subset would leave the wheel and key-up reports dead for the
+    // rest of the session.
+    crate::tui::enter_screen(&mut stdout).ok();
+    stdout.flush().ok();
     match status {
         Ok(status) if status.success() => Ok(()),
         Ok(status) => Err(anyhow::anyhow!("editor exited with {status}")),
