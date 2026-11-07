@@ -105,6 +105,7 @@ fn line_patch(lines: &[String], range: std::ops::RangeInclusive<usize>) -> Optio
             _ => {}
         }
     }
+
     flush_segment(&mut patch, &mut body, &mut segment);
     if selected == 0 {
         return None;
@@ -388,9 +389,10 @@ fn line_row_line(row: &LineRow, width: usize, theme: Theme) -> Line<'static> {
     ))
 }
 
-/// A band's tab row: `1 files · 2 worktrees · 3 submodules`. Only the focused
-/// band gets the filled label: a reversed accent badge says which band the keys
-/// act on even when a palette's accent and muted tones sit close together.
+/// A band's top border: `╭1 files · submodules ────╮`. The rule fills the rest of
+/// the border, so the tab row is set into it rather than sitting on a blank row.
+/// The shown panel is bold while the window has the keys; the cursor below marks
+/// the selection, so the tab itself is never reversed.
 fn band_header(
     section: Section,
     shown: Panel,
@@ -422,13 +424,14 @@ fn band_header(
         // the panel without the caller re-deriving the spacing.
         let label_width = UnicodeWidthStr::width(panel.label()) as u16;
         tabs.push((column, label_width, *panel));
+        // The tab row names the panel; the cursor below is what has the focus.
+        // Reversing the shown label made the header read as the selection.
         let style = if *panel == shown {
+            let style = Style::default().fg(composer_text(theme));
             if focused {
-                Style::default()
-                    .fg(composer_accent(theme))
-                    .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                style.add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(composer_text(theme))
+                style
             }
         } else {
             Style::default().fg(composer_muted(theme))
@@ -441,7 +444,11 @@ fn band_header(
         .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
         .sum();
     if used < width {
-        spans.push(Span::raw(" ".repeat(width - used)));
+        // A trailing space keeps the last label off the rule.
+        spans.push(Span::styled(
+            "─".repeat(width - used),
+            Style::default().fg(composer_inactive_border(theme)),
+        ));
     }
     (Line::from(spans), tabs)
 }
@@ -451,8 +458,9 @@ fn band_header(
 /// agent task almost always means one of them, so reaching it should not cost a
 /// tab stop. Fixed, so the cursor never resizes a band.
 const BAND_SHARES: [usize; 5] = [40, 15, 10, 30, 5];
-/// A band needs its tab row plus one entry to say anything.
-const BAND_MIN_HEIGHT: usize = 2;
+/// A band is a box: a top border carrying its tabs, one row of content and a
+/// bottom border. Two of those rows are the frame, so three is the floor.
+const BAND_MIN_HEIGHT: usize = 3;
 
 /// Split the body over the five bands by `BAND_SHARES`. Rows the percentages
 /// leave over go to the largest remainders; on a body too short for every band
@@ -482,16 +490,6 @@ fn band_heights(available: usize) -> [usize; 5] {
         heights[short] += 1;
     }
     heights
-}
-
-/// A rule across the sidebar, drawn between two bands the way lazygit boxes each
-/// side panel apart. Without it the bands only differ by their tab rows, and two
-/// panels whose contents start at the same column read as one list.
-fn band_divider(width: usize, theme: Theme) -> Line<'static> {
-    Line::from(Span::styled(
-        "─".repeat(width),
-        Style::default().fg(composer_inactive_border(theme)),
-    ))
 }
 
 /// The bands the window stacks, the stash last. Each one keeps its own tabs,
@@ -1693,11 +1691,6 @@ struct OpResult {
 }
 
 impl App {
-    /// Persisted preference for the next launch.
-    pub fn git_changes_pref(&self) -> bool {
-        self.git_changes.enabled
-    }
-
     /// Apply `[git_changes]` from config: which edge the panel docks to and how
     /// many columns it takes, if the config pins them.
     pub(crate) fn set_git_changes_layout(
@@ -3489,6 +3482,24 @@ impl App {
         self.git_changes.preview_due = None;
     }
 
+    /// Land the cursor on the panel's first row.
+    ///
+    /// Switching panels used to leave the cursor where the previous panel left
+    /// it, so moving from a long list (a commit history) to a short one (a
+    /// single stash) put the cursor past the end: nothing was highlighted, and
+    /// the tab row above it was the only thing that still looked focused.
+    fn focus_first_git_changes_row(&mut self) {
+        let panel = self.git_changes.panel;
+        if panel == Panel::Files {
+            self.git_changes.selected = 0;
+            self.git_changes.scroll = 0;
+            return;
+        }
+        let cursor = self.git_changes.cursor_mut(panel);
+        cursor.selected = 0;
+        cursor.scroll = 0;
+    }
+
     fn select_panel(&mut self, panel: Panel) {
         if self.git_changes.panel == panel {
             return;
@@ -3499,6 +3510,7 @@ impl App {
         self.git_changes.stage_view = None;
         self.git_changes.band[panel.section().index()] = panel;
         self.git_changes.preview_due = None;
+        self.focus_first_git_changes_row();
         self.status = format!(
             "{} · j/k move · Enter opens · {}",
             panel.label(),
@@ -3512,6 +3524,7 @@ impl App {
         self.git_changes.panel = panel;
         self.git_changes.range_anchor = None;
         self.git_changes.preview_due = None;
+        self.focus_first_git_changes_row();
         self.status = format!(
             "{} · j/k move · Enter opens · {}",
             panel.label(),
@@ -6474,35 +6487,10 @@ impl App {
         } else {
             (composer_inactive_border(theme), None)
         };
-        // The scan owns the branch header: it comes from the same `git status`
-        // run as the rows, so the title can never describe a different
-        // checkout than the files below it.
-        let branch = self.git_changes.branch.head.as_ref().map(|head| {
-            let mut label = head.clone();
-            if self.git_changes.branch.ahead > 0 {
-                label.push_str(&format!(" ↑{}", self.git_changes.branch.ahead));
-            }
-            if self.git_changes.branch.behind > 0 {
-                label.push_str(&format!(" ↓{}", self.git_changes.branch.behind));
-            }
-            label
-        });
-        let worktree = self
-            .git_changes
-            .worktree
-            .as_ref()
-            .map(|worktree| format!(" · wt:{worktree}"));
-        let head = match (branch, worktree) {
-            (Some(branch), Some(worktree)) => format!("{branch}{worktree}"),
-            (Some(branch), None) => branch,
-            (None, Some(worktree)) => worktree,
-            (None, None) => String::new(),
-        };
-        let head = if head.is_empty() {
-            String::new()
-        } else {
-            format!(" · {head}")
-        };
+        // The title carries only what the bands cannot say themselves: the
+        // working tree's line counts, a truncation mark and the live filter. The
+        // branch used to sit here too, but the status bar already names the
+        // checkout, so repeating it crowded the corner without adding anything.
         let (added, removed) = self
             .git_changes
             .changes
@@ -6533,7 +6521,7 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
             .title(Span::styled(
-                format!(" git{head}{totals}{truncated}{filter} "),
+                format!("{totals}{truncated}{filter} "),
                 Style::default().fg(if focused {
                     composer_focus(theme)
                 } else {
@@ -6559,31 +6547,20 @@ impl App {
         // `draw_git_changes_input_popup`), so the bands keep their full height
         // no matter what is being answered or typed.
         let available = inner.height as usize;
-        // One rule between each pair of bands, the way lazygit boxes its side
-        // panels apart. On a body too short to hold a rule and four usable
-        // bands the rules go, so a small terminal still shows every panel.
-        let dividers = if available >= Section::ALL.len() * BAND_MIN_HEIGHT + Section::ALL.len() - 1
-        {
-            Section::ALL.len() - 1
-        } else {
-            0
-        };
-        let heights = band_heights(available.saturating_sub(dividers));
+        // Each band draws its own box, borders included, so the heights are the
+        // boxes' full heights and the bands simply stack.
+        let heights = band_heights(available);
         self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 5];
         let mut y = inner.y;
-        for (index, section) in Section::ALL.into_iter().enumerate() {
+        for section in Section::ALL {
             let height = heights[section.index()];
-            if height == 0 {
+            if height < 2 {
                 continue;
             }
             let band = Rect::new(inner.x, y, inner.width, height as u16);
             self.git_changes.section_areas[section.index()] = band;
             self.draw_band(&mut lines, section, band, width, theme);
             y += height as u16;
-            if index + 1 < Section::ALL.len() && dividers > 0 {
-                lines.push(band_divider(width, theme));
-                y += 1;
-            }
         }
         frame.render_widget(
             Paragraph::new(lines),
@@ -6666,10 +6643,12 @@ impl App {
         line
     }
 
-    /// One band: its tab row, then as many of the panel's rows as fit.
+    /// One band: a box with the tab row set into its top border, then as many of
+    /// the panel's rows as fit.
     ///
-    /// The band always fills exactly `band.height` lines, padding with blanks,
-    /// so a short panel cannot pull the bands below it upwards.
+    /// Neighbouring bands share an edge: the row a band stops at is the one the
+    /// next band's top border is drawn on, so the column reads as a stack of
+    /// boxes instead of a list separated by loose rules.
     fn draw_band(
         &mut self,
         lines: &mut Vec<Line<'static>>,
@@ -6678,29 +6657,37 @@ impl App {
         width: usize,
         theme: Theme,
     ) {
-        let start = lines.len();
         let panel = self.git_changes.shown(section);
-        let focused = self.focus == Focus::GitChanges;
-        let (header, tabs) = band_header(
-            section,
-            panel,
-            focused && self.git_changes.panel.section() == section,
-            width,
-            theme,
-        );
-        lines.push(header);
+        let focused =
+            self.focus == Focus::GitChanges && self.git_changes.panel.section() == section;
+        // The focused band's box takes the accent ring, so which band owns the
+        // keys is visible from its edge as well as from the cursor row.
+        let edge = Style::default().fg(if focused {
+            composer_focus(theme)
+        } else {
+            composer_inactive_border(theme)
+        });
+        // The box spends a column on each side; the tabs and the rows live
+        // inside it.
+        let inner_width = width.saturating_sub(2);
+        let (header, tabs) = band_header(section, panel, focused, inner_width, theme);
         for (column, label_width, panel) in tabs {
             self.git_changes.tabs.push(GitChangesTab {
-                // The tab row is the band's first line, and the paragraph is
-                // drawn from `band.x`, so a span at `column` lands there.
-                rect: Rect::new(band.x + column, band.y, label_width, 1),
+                // The top border is the band's first line, and the corner takes
+                // one column before the labels start.
+                rect: Rect::new(band.x + 1 + column, band.y, label_width, 1),
                 panel,
             });
         }
-        let height = band.height.saturating_sub(1) as usize;
-        if height == 0 {
-            return;
-        }
+        let mut top = vec![Span::styled("╭", edge)];
+        top.extend(header.spans);
+        top.push(Span::styled("╮", edge));
+        lines.push(Line::from(top));
+
+        // The box spends its first and last row on the border, so the content
+        // window is what is left between them.
+        let height = band.height.saturating_sub(2) as usize;
+        let mut rows: Vec<Line<'static>> = Vec::with_capacity(height);
         let total = self.git_changes.len(panel);
         if total == 0 {
             let text = if self.git_changes.loading {
@@ -6708,7 +6695,7 @@ impl App {
             } else {
                 empty_panel_text(panel)
             };
-            lines.push(Line::from(Span::styled(
+            rows.push(Line::from(Span::styled(
                 text,
                 Style::default().fg(composer_muted(theme)),
             )));
@@ -6743,19 +6730,49 @@ impl App {
                 (first, (first + height).min(total))
             };
             for (offset, index) in (first..end).enumerate() {
-                lines.push(self.panel_row_line(panel, index, range, selected, width, theme));
+                rows.push(self.panel_row_line(panel, index, range, selected, inner_width, theme));
                 self.git_changes.rows.push(GitChangesHit {
-                    rect: Rect::new(band.x + 1, band.y + 1 + offset as u16, width as u16, 1),
+                    rect: Rect::new(
+                        band.x + 1,
+                        band.y + 1 + offset as u16,
+                        inner_width as u16,
+                        1,
+                    ),
                     panel,
                     index,
                 });
             }
         }
-        // Pad to the band's full height: the next band starts on a fixed row
-        // whatever this panel holds.
-        let drawn = lines.len() - start;
-        for _ in drawn..band.height as usize {
-            lines.push(Line::default());
+        // Every inner row is framed by the box's own verticals, so a short panel
+        // still draws a closed box instead of an open one.
+        let drawn = rows.len();
+        for line in rows {
+            let mut spans = vec![Span::styled("│", edge)];
+            spans.extend(truncate_line(line, inner_width).spans);
+            let used: usize = spans
+                .iter()
+                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                .sum();
+            if used < width - 1 {
+                spans.push(Span::raw(" ".repeat(width - 1 - used)));
+            }
+            spans.push(Span::styled("│", edge));
+            lines.push(Line::from(spans));
+        }
+        // Pad to the band's full height: the next band's border must land on a
+        // fixed row whatever this panel holds.
+        for _ in drawn..height {
+            let mut spans = vec![Span::styled("│", edge)];
+            spans.push(Span::raw(" ".repeat(inner_width)));
+            spans.push(Span::styled("│", edge));
+            lines.push(Line::from(spans));
+        }
+        if band.height >= 2 {
+            lines.push(Line::from(vec![
+                Span::styled("╰", edge),
+                Span::styled("─".repeat(inner_width), edge),
+                Span::styled("╯", edge),
+            ]));
         }
     }
 }
@@ -9157,6 +9174,48 @@ mod tests {
         assert_eq!(app.git_changes.panel, Panel::Reflog);
     }
 
+    /// Switching to a panel lands on its first row. Leaving the cursor where the
+    /// previous panel had it could point past the end of a shorter list, and
+    /// then no row was highlighted at all.
+    #[test]
+    fn switching_panels_lands_on_the_first_row() {
+        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+        app.git_changes.branch_rows = (0..5)
+            .map(|index| BranchRow {
+                name: format!("b{index}"),
+                ..BranchRow::default()
+            })
+            .collect();
+        app.git_changes.commit_rows = (0..9)
+            .map(|index| CommitRow {
+                hash: format!("h{index}"),
+                short: format!("h{index}"),
+                ..CommitRow::default()
+            })
+            .collect();
+        app.focus_git_changes();
+
+        // Walk to the end of the commit list, then switch to a shorter panel.
+        app.select_panel(Panel::Commits);
+        app.jump_panel(true);
+        assert!(app.git_changes.cursor(Panel::Commits).selected > 0);
+        app.select_panel(Panel::Branches);
+        assert_eq!(
+            app.git_changes.cursor(Panel::Branches).selected,
+            0,
+            "a fresh panel starts at its first row"
+        );
+        assert_eq!(app.git_changes.cursor(Panel::Branches).scroll, 0);
+
+        // `1`–`5` land the same way.
+        app.select_panel(Panel::Commits);
+        app.jump_panel(true);
+        app.select_section(Section::Top);
+        assert_eq!(app.git_changes.panel, Panel::Files);
+        assert_eq!(app.git_changes.selected, 0);
+        assert_eq!(app.git_changes.scroll, 0);
+    }
+
     #[test]
     fn reopening_the_window_puts_every_band_back_on_its_first_tab() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
@@ -9207,7 +9266,9 @@ mod tests {
     fn the_bands_keep_fixed_shares() {
         // 40 / 15 / 10 / 30 / 5, fixed: the shares never follow the cursor.
         // Worktrees own a band, so they hold a share instead of a tab slot.
-        assert_eq!(band_heights(40), [16, 6, 4, 12, 2]);
+        // Every band is a box now, so the floor is three rows and the tallest
+        // band lends the stash one to clear it.
+        assert_eq!(band_heights(40), [15, 6, 4, 12, 3]);
         assert_eq!(band_heights(100), [40, 15, 10, 30, 5]);
         // Too short for five usable bands: the taller ones give rows up, and a
         // body this small leaves the last band nothing.
@@ -9222,7 +9283,7 @@ mod tests {
     }
 
     #[test]
-    fn a_rule_separates_each_pair_of_bands() {
+    fn every_band_is_drawn_as_its_own_box() {
         let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
         app.focus_git_changes();
         let backend = ratatui::backend::TestBackend::new(80, 30);
@@ -9233,24 +9294,31 @@ mod tests {
             .unwrap();
         let areas = app.git_changes.section_areas;
 
-        // Neighbouring bands never touch: the row between them is a rule, so a
-        // panel's last row cannot be mistaken for the next panel's first.
+        // Each band owns its border rows, so neighbouring boxes touch: the last
+        // row of one is the first row of the next, and no gap is reserved.
         for pair in areas.windows(2) {
             let (above, below) = (pair[0], pair[1]);
             assert!(above.height > 0 && below.height > 0, "{areas:?}");
             assert_eq!(
                 below.y,
-                above.y + above.height + 1,
-                "one rule row between {areas:?}"
+                above.y + above.height,
+                "the boxes stack without a gap in {areas:?}"
             );
+            assert!(below.height >= 3, "a box needs both borders: {areas:?}");
         }
 
-        // The rules are drawn, not just reserved: the gap row carries `─`.
+        // The frame is really drawn: the band's own top and bottom rows carry a
+        // corner and the side borders carry a vertical.
         let buffer = terminal.backend().buffer();
-        let row: String = (0..buffer.area.width)
-            .map(|x| buffer[(x, areas[0].y + areas[0].height)].symbol())
-            .collect();
-        assert!(row.contains('─'), "the rule row is drawn: {row:?}");
+        for band in areas.iter().filter(|band| band.height > 0) {
+            let top: String = (band.x..band.x + band.width)
+                .map(|x| buffer[(x, band.y)].symbol())
+                .collect();
+            assert!(top.starts_with('╭'), "top-left corner drawn: {top:?}");
+            assert!(top.ends_with('╮'), "top-right corner drawn: {top:?}");
+            assert_eq!(buffer[(band.x, band.y + 1)].symbol(), "│");
+            assert_eq!(buffer[(band.x + band.width - 1, band.y + 1)].symbol(), "│");
+        }
     }
 
     #[test]
@@ -10141,10 +10209,22 @@ mod tests {
             }
             screen.push('\n');
         }
-        assert!(screen.contains("git"), "the panel owns the frame: {screen}");
+        // The bands own the frame. The title itself no longer says `git` or
+        // names the branch, so claim the tab row instead.
+        assert!(
+            screen.contains("files"),
+            "the bands own the frame: {screen}"
+        );
         assert!(
             !screen.contains("╭─ prompt"),
             "no prompt box in the git window: {screen}"
+        );
+
+        // The corner says what the bands cannot: nothing about the branch, which
+        // the status bar already names.
+        assert!(
+            !screen.contains("git · master") && !screen.contains("git · "),
+            "the title carries no branch header: {screen}"
         );
 
         // `Esc` hands the frame back; the leader starts working again from the
@@ -10715,14 +10795,57 @@ mod tests {
             "the border says which window is live"
         );
         assert!(
-            live_tab.contains(Modifier::REVERSED) && !quiet_tab.contains(Modifier::REVERSED),
-            "the active band's tab is filled only while the window is live"
+            live_tab.contains(Modifier::BOLD) && !quiet_tab.contains(Modifier::BOLD),
+            "the active band's tab is emphasised only while the window is live"
+        );
+        assert!(
+            !live_tab.contains(Modifier::REVERSED),
+            "the tab is a label, not the cursor: the selected row below carries that"
         );
         assert!(
             live_backgrounds
                 .iter()
                 .any(|background| !quiet_backgrounds.contains(background)),
             "the cursor row says which window is live"
+        );
+
+        // Every band draws its own box now, and the focused band's box takes the
+        // accent edge: which band owns the keys is readable from its outline, not
+        // only from the cursor row inside it.
+        let edge_of = |app: &mut App, section: Section| {
+            let backend = ratatui::backend::TestBackend::new(60, 24);
+            let mut terminal = ratatui::Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| app.draw_git_changes(frame, area))
+                .unwrap();
+            let band = app.git_changes.section_areas[section.index()];
+            let buffer = terminal.backend().buffer();
+            (
+                buffer[(band.x, band.y)].fg,
+                buffer[(band.x, band.y)].symbol().to_string(),
+            )
+        };
+        app.focus_git_changes();
+        app.select_panel(Panel::Files);
+        let (live_files_edge, corner) = edge_of(&mut app, Section::Top);
+        assert_eq!(corner, "╭", "the band is a box with a rounded corner");
+        let (quiet_branches_edge, _) = edge_of(&mut app, Section::Middle);
+        assert_ne!(
+            live_files_edge, quiet_branches_edge,
+            "the focused band's box is highlighted, the others stay quiet"
+        );
+
+        // Moving the keys to another band moves the highlight with them.
+        app.select_panel(Panel::Branches);
+        let (moved_files_edge, _) = edge_of(&mut app, Section::Top);
+        let (moved_branches_edge, _) = edge_of(&mut app, Section::Middle);
+        assert_eq!(
+            moved_files_edge, quiet_branches_edge,
+            "the band that lost the keys goes quiet"
+        );
+        assert_eq!(
+            moved_branches_edge, live_files_edge,
+            "the band that took the keys lights up"
         );
     }
 

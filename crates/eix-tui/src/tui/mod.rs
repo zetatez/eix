@@ -115,7 +115,11 @@ pub async fn run(
         loaded.git_changes.width,
         loaded.git_changes.percent,
     );
-    app.set_git_changes_enabled(saved_prefs.git_changes);
+    // The git window always starts closed: a launch lands in the transcript,
+    // which is where a session is read. Reopening it from the last run turned
+    // the first frame into a git view nobody had asked for yet. `Ctrl-g` (or
+    // the configured chord) is one keystroke away when it is wanted.
+    app.set_git_changes_enabled(false);
     // A user who picked plain editing keeps it across restarts, and the prompt
     // starts in that key map before the first frame is drawn.
     app.set_plain_editor(saved_prefs.plain_editor());
@@ -306,7 +310,6 @@ pub async fn run(
         &data_dir,
         &prefs::Prefs {
             theme: Some(app.theme_pref()),
-            git_changes: app.git_changes_pref(),
             editor: Some(if app.plain_editor_pref() {
                 prefs::EDITOR_PLAIN.to_string()
             } else {

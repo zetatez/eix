@@ -43,9 +43,6 @@ pub struct Prefs {
     /// picked one, so `[theme] preset` from config still decides.
     #[serde(default)]
     pub theme: Option<String>,
-    /// The git changes window stays how the user last left it.
-    #[serde(default, alias = "sidebar")]
-    pub git_changes: bool,
     /// Prompt editor picked with `/editor`. `None` keeps the Vim default.
     #[serde(default)]
     pub editor: Option<String>,
@@ -124,7 +121,6 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some("dark-github".into()),
-                git_changes: true,
                 editor: None,
             },
         )
@@ -133,20 +129,16 @@ mod tests {
             load(&data).preset_override(),
             Some(Some("dark-github".into()))
         );
-        assert!(load(&data).git_changes, "the tree stays open across runs");
-
         // Picking `inherit` must override a preset that config still has.
         save(
             &data,
             &Prefs {
                 theme: Some(INHERIT_THEME.into()),
-                git_changes: false,
                 editor: None,
             },
         )
         .unwrap();
         assert_eq!(load(&data).preset_override(), Some(None));
-        assert!(!load(&data).git_changes);
 
         std::fs::remove_dir_all(&data).ok();
     }
@@ -158,7 +150,6 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some(LEGACY_DEFAULT_THEME.into()),
-                git_changes: false,
                 editor: None,
             },
         )
@@ -175,11 +166,22 @@ mod tests {
         std::fs::remove_dir_all(&data).ok();
     }
 
+    /// An older `prefs.json` still carries `git_changes` / `sidebar`. The field
+    /// is gone because the window always opens closed, and an unknown key must
+    /// not stop the rest of the file from loading.
     #[test]
-    fn the_retired_sidebar_key_still_restores_the_window_state() {
+    fn the_retired_window_state_key_is_ignored() {
         let data = temp_dir();
-        std::fs::write(state_path(&data), br#"{"theme":"inherit","sidebar":true}"#).unwrap();
-        assert!(load(&data).git_changes, "old prefs keep the window open");
+        std::fs::write(
+            state_path(&data),
+            br#"{"theme":"dark-github","sidebar":true,"git_changes":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            load(&data).preset_override(),
+            Some(Some("dark-github".into())),
+            "the theme beside the retired key still loads"
+        );
         std::fs::remove_dir_all(&data).ok();
     }
 
