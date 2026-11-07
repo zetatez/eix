@@ -237,9 +237,9 @@ pub struct PluginManager {
     specs: Mutex<BTreeMap<String, PluginSpec>>,
     /// Crash-restart state for plugins that have been started at least once.
     lifecycle: Mutex<BTreeMap<String, Lifecycle>>,
-    /// Serialized `PluginConfig` from the last `load`, used to restart only
-    /// the entries whose configuration changed.
-    fingerprints: Mutex<BTreeMap<String, String>>,
+    /// What each entry declared at the last `load`, so a reload can apply only
+    /// what changed instead of rebuilding every fiber.
+    entries: Mutex<BTreeMap<String, EntryRecord>>,
     /// Inverses each running plugin acquired through the host. Held here, not
     /// in the backend, because stopping a plugin must reclaim them even when
     /// the backend already died.
@@ -332,7 +332,7 @@ impl PluginManager {
             logs: Arc::clone(&log_buffer),
             specs: Mutex::new(BTreeMap::new()),
             lifecycle: Mutex::new(BTreeMap::new()),
-            fingerprints: Mutex::new(BTreeMap::new()),
+            entries: Mutex::new(BTreeMap::new()),
             disposals: Mutex::new(BTreeMap::new()),
             me: OnceLock::new(),
             shutting_down: AtomicBool::new(false),
@@ -370,80 +370,158 @@ impl PluginManager {
         self.shutting_down.store(false, Ordering::Relaxed);
         let desired: BTreeMap<String, PluginConfig> = config.plugins.clone();
 
-        // Drop plugins that disappeared from the config or were disabled.
-        let running: Vec<String> = {
+        // Reconciliation key (§5.2.1) is the entry `id`, not its name, so a
+        // rename stays one entry moving instead of an unrelated removal and
+        // addition.
+        let mut keyed: BTreeMap<String, (String, PluginConfig)> = BTreeMap::new();
+        for (name, plugin) in &desired {
+            keyed.insert(
+                plugin.entry_id(name).to_string(),
+                (name.clone(), plugin.clone()),
+            );
+        }
+
+        let previous: BTreeMap<String, EntryRecord> = self.entries.lock().await.clone();
+        let mut id_by_name: BTreeMap<String, String> = previous
+            .iter()
+            .map(|(id, record)| (record.name.clone(), id.clone()))
+            .collect();
+        let renames: Vec<(String, String)> = previous
+            .iter()
+            .filter_map(|(id, record)| {
+                let (name, _) = keyed.get(id)?;
+                (name != &record.name).then(|| (record.name.clone(), name.clone()))
+            })
+            .collect();
+
+        // Names that still hold state. A spec without a record is possible
+        // (`plugins start` before the first reload), and a renamed entry leaves
+        // its spec under the old name.
+        let mut present: BTreeSet<String> = {
             let specs = self.specs.lock().await;
             specs.keys().cloned().collect()
         };
-        for name in running {
-            let keep = desired.get(&name).is_some_and(|plugin| plugin.enabled);
-            if !keep {
-                self.withdraw(&name, PluginState::Stopped).await;
-                self.specs.lock().await.remove(&name);
-                self.lifecycle.lock().await.remove(&name);
-                self.fingerprints.lock().await.remove(&name);
+        present.extend(id_by_name.keys().cloned());
+
+        // Retire what the config no longer enables, plus every name an entry
+        // moved away from: those rows would otherwise keep serving a plugin the
+        // config no longer names.
+        for name in present {
+            let stays = match id_by_name.get(&name) {
+                Some(id) => keyed
+                    .get(id)
+                    .is_some_and(|(new_name, plugin)| plugin.enabled && new_name == &name),
+                None => desired.get(&name).is_some_and(|plugin| plugin.enabled),
+            };
+            if stays {
+                continue;
+            }
+            self.withdraw(&name, PluginState::Stopped).await;
+            self.specs.lock().await.remove(&name);
+            self.lifecycle.lock().await.remove(&name);
+            if let Some(id) = id_by_name.remove(&name) {
+                self.entries.lock().await.remove(&id);
             }
         }
         self.statuses
             .lock()
             .await
             .retain(|name, _| desired.contains_key(name));
+        for (old, new) in &renames {
+            // The host context and every registry key capture the name, so the
+            // fiber is rebuilt under the new one. What the id buys is that this
+            // is reported as a rename rather than as two unrelated entries.
+            self.logs
+                .push(new, "info", &format!("renamed from {old}; rebuilding"));
+        }
 
         // Specs resolved by this load. Only these may be (re)started: a plugin
         // whose config did not change is left exactly as it is.
         let mut restart: BTreeSet<String> = BTreeSet::new();
-        for (name, plugin) in &desired {
-            let fingerprint = plugin_fingerprint(plugin);
-            let unchanged = self
-                .fingerprints
-                .lock()
-                .await
-                .get(name)
-                .is_some_and(|known| known == &fingerprint);
-            let known = self.specs.lock().await.contains_key(name);
+        for (id, (name, plugin)) in &keyed {
             if !plugin.enabled {
                 self.set_disabled(name, plugin).await;
                 continue;
             }
-            // Keep an unchanged plugin exactly as it is: running, failed (no
-            // retry loop on reload) or waiting for a lazy start.
-            if unchanged && known {
-                if let Some(status) = self.statuses.lock().await.get_mut(name) {
-                    if status.state == PluginState::Disabled {
-                        status.state = PluginState::Stopped;
-                        status.enabled = true;
+            let next = entry_record(name, plugin);
+            let known = self.specs.lock().await.contains_key(name);
+            let change = match previous.get(id) {
+                // A moved entry has a new registry key, so there is nothing to
+                // reconcile against even if every other field matches.
+                Some(record) if known && &record.name == name => entry_change(record, &next),
+                _ => EntryChange::Rebuild,
+            };
+
+            match change {
+                // Keep an unchanged plugin exactly as it is: running, failed
+                // (no retry loop on reload) or waiting for a lazy start.
+                EntryChange::Nothing => {
+                    if let Some(status) = self.statuses.lock().await.get_mut(name) {
+                        if status.state == PluginState::Disabled {
+                            status.state = PluginState::Stopped;
+                            status.enabled = true;
+                        }
                     }
                 }
-                continue;
-            }
-
-            // Stopping a provider takes its dependents down with it, so any of
-            // them that were running have to come back once it does.
-            for dependent in self.dependents_of(name).await {
-                if desired.get(&dependent).is_some_and(|plugin| plugin.enabled)
-                    && self.is_running(&dependent).await
-                {
-                    restart.insert(dependent);
+                // §5.2.1 hands `config` to the component rather than rebuilding
+                // it: the plugin decides what the new payload means.
+                EntryChange::Reconfigure => {
+                    self.apply_settings_in_place(name, &plugin.settings).await;
+                    self.entries.lock().await.insert(id.clone(), next);
                 }
-            }
-            self.withdraw(name, PluginState::Stopped).await;
-            match resolve_spec(name, plugin, &config.load_cwd, &self.data_dir) {
-                Ok(spec) => {
-                    self.specs.lock().await.insert(name.clone(), spec);
-                    self.fingerprints
-                        .lock()
-                        .await
-                        .insert(name.clone(), fingerprint);
-                    restart.insert(name.clone());
-                }
-                Err(err) => {
-                    self.insert_unresolved_status(name, plugin).await;
-                    self.mark_failed(name, plugin, &err).await;
+                EntryChange::Rebuild => {
+                    // Stopping a provider takes its dependents down with it, so
+                    // any of them that were running have to come back.
+                    for dependent in self.dependents_of(name).await {
+                        if desired.get(&dependent).is_some_and(|plugin| plugin.enabled)
+                            && self.is_running(&dependent).await
+                        {
+                            restart.insert(dependent);
+                        }
+                    }
+                    self.withdraw(name, PluginState::Stopped).await;
+                    match resolve_spec(name, plugin, &config.load_cwd, &self.data_dir) {
+                        Ok(spec) => {
+                            self.specs.lock().await.insert(name.clone(), spec);
+                            self.entries.lock().await.insert(id.clone(), next);
+                            restart.insert(name.clone());
+                        }
+                        Err(err) => {
+                            self.insert_unresolved_status(name, plugin).await;
+                            self.mark_failed(name, plugin, &err).await;
+                        }
+                    }
                 }
             }
         }
 
         self.start_in_dependency_order(&desired, restart).await;
+    }
+
+    /// Hand new settings to a running plugin instead of restarting it.
+    ///
+    /// The spec is updated either way, so a plugin that is not running picks
+    /// the new values up with the next `initialize`.
+    async fn apply_settings_in_place(&self, name: &str, settings: &BTreeMap<String, Value>) {
+        if let Some(spec) = self.specs.lock().await.get_mut(name) {
+            spec.settings = settings.clone();
+        }
+        let Some(backend) = self.backends.lock().await.get(name).cloned() else {
+            return;
+        };
+        let notification = serde_json::json!({
+            "plugin": name,
+            "settings": serde_json::to_value(settings).unwrap_or_default(),
+        });
+        if let Err(err) = backend.notify("config.changed", notification).await {
+            // The reload itself succeeded; a plugin that cannot take the update
+            // picks it up on its next start.
+            let message = redact(&format!("{err:#}"));
+            self.logs
+                .push(name, "warn", &format!("config.changed failed: {message}"));
+        } else {
+            self.logs.push(name, "info", "settings applied in place");
+        }
     }
 
     /// Start everything in `restart`, providers before their dependents.
@@ -1516,10 +1594,12 @@ impl PluginManager {
             .lock()
             .await
             .insert(name.to_string(), spec.clone());
-        self.fingerprints
-            .lock()
-            .await
-            .insert(name.to_string(), plugin_fingerprint(plugin));
+        // `plugins start` writes the entry down too, so the next reload sees it
+        // as already reconciled rather than as a first-time appearance.
+        self.entries.lock().await.insert(
+            plugin.entry_id(name).to_string(),
+            entry_record(name, plugin),
+        );
         self.lifecycle
             .lock()
             .await
@@ -1563,7 +1643,10 @@ impl PluginManager {
         self.stop(name).await.ok();
         self.specs.lock().await.remove(name);
         self.lifecycle.lock().await.remove(name);
-        self.fingerprints.lock().await.remove(name);
+        self.entries
+            .lock()
+            .await
+            .retain(|_, record| record.name != name);
         self.statuses.lock().await.remove(name);
         self.logs.clear(Some(name));
     }
@@ -2418,10 +2501,10 @@ impl PluginManager {
             .lock()
             .await
             .insert(name.to_string(), spec.clone());
-        self.fingerprints
-            .lock()
-            .await
-            .insert(name.to_string(), plugin_fingerprint(plugin));
+        self.entries.lock().await.insert(
+            plugin.entry_id(name).to_string(),
+            entry_record(name, plugin),
+        );
         self.lifecycle
             .lock()
             .await
@@ -3044,8 +3127,51 @@ fn dependency_order(specs: &BTreeMap<String, PluginSpec>) -> Result<Vec<String>,
 /// Stable comparison key for "did this plugin's config change". Serializing
 /// is cheap next to spawning a process and avoids deriving `PartialEq` on
 /// every nested config type.
-fn plugin_fingerprint(plugin: &PluginConfig) -> String {
-    serde_json::to_string(plugin).unwrap_or_default()
+/// What one entry declared at the last load, keyed by its `id`.
+#[derive(Clone, Debug)]
+struct EntryRecord {
+    /// Registry key the entry's rows live under. Differs from the id only while
+    /// an entry is being renamed.
+    name: String,
+    /// Every field except `id` and `settings`. The first is the key itself, and
+    /// settings have their own, less disruptive operation.
+    material: String,
+    settings: BTreeMap<String, Value>,
+}
+
+/// Which operation the least disruptive reload can apply to one entry.
+#[derive(Debug, PartialEq, Eq)]
+enum EntryChange {
+    /// Nothing the running fiber can observe.
+    Nothing,
+    /// Only `settings` changed: the plugin can apply them in place.
+    Reconfigure,
+    /// The entry point or an enforcement field changed: the fiber is rebuilt.
+    Rebuild,
+}
+
+/// The reconciliation key is the entry's `id` (§5.2.1), so the record is filed
+/// under the id and remembers the name its rows currently live under.
+fn entry_record(name: &str, plugin: &PluginConfig) -> EntryRecord {
+    let mut material = plugin.clone();
+    // The id is the key, not a field of the thing it keys.
+    material.id = None;
+    material.settings.clear();
+    EntryRecord {
+        name: name.to_string(),
+        material: serde_json::to_string(&material).unwrap_or_default(),
+        settings: plugin.settings.clone(),
+    }
+}
+
+fn entry_change(previous: &EntryRecord, next: &EntryRecord) -> EntryChange {
+    if previous.material != next.material {
+        EntryChange::Rebuild
+    } else if previous.settings != next.settings {
+        EntryChange::Reconfigure
+    } else {
+        EntryChange::Nothing
+    }
 }
 
 fn wildcard(pattern: &str, text: &str) -> bool {
@@ -3260,6 +3386,139 @@ mod tests {
             dependency_order(&specs).unwrap(),
             vec!["consumer".to_string()]
         );
+    }
+
+    /// Records `config.changed` so a settings edit can be told apart from a
+    /// restart: a rebuilt fiber would have been shut down, not notified.
+    #[derive(Default)]
+    struct RecordingBackend {
+        notified: std::sync::Mutex<Vec<(String, Value)>>,
+    }
+
+    impl ExtensionBackend for RecordingBackend {
+        fn name(&self) -> &str {
+            "acme"
+        }
+
+        fn initialize<'a>(
+            &'a self,
+            _spec: &'a PluginSpec,
+        ) -> backend::BackendFuture<'a, Result<PluginInitializeResult>> {
+            Box::pin(async { anyhow::bail!("not used in this test") })
+        }
+
+        fn request<'a>(
+            &'a self,
+            _method: &'a str,
+            _params: Value,
+        ) -> backend::BackendFuture<'a, Result<Value>> {
+            Box::pin(async { Ok(Value::Null) })
+        }
+
+        fn notify<'a>(
+            &'a self,
+            method: &'a str,
+            params: Value,
+        ) -> backend::BackendFuture<'a, Result<()>> {
+            Box::pin(async move {
+                self.notified
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), params));
+                Ok(())
+            })
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn exit_reason<'a>(&'a self) -> backend::BackendFuture<'a, Option<String>> {
+            Box::pin(async { None })
+        }
+
+        fn shutdown<'a>(&'a self) -> backend::BackendFuture<'a, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    fn entry_config() -> PluginConfig {
+        PluginConfig {
+            command: "python3".into(),
+            ..PluginConfig::default()
+        }
+    }
+
+    #[test]
+    fn a_settings_edit_reconfigures_but_an_enforcement_change_rebuilds() {
+        let base = entry_config();
+        let record = entry_record("acme", &base);
+        assert_eq!(
+            entry_change(&record, &entry_record("acme", &base)),
+            EntryChange::Nothing
+        );
+
+        // `config` is handed to the component: the plugin decides what it
+        // means, and a manual edit is the same payload `set_settings` sends.
+        let mut retuned = base.clone();
+        retuned
+            .settings
+            .insert("repo".into(), serde_json::json!("zeta"));
+        assert_eq!(
+            entry_change(&record, &entry_record("acme", &retuned)),
+            EntryChange::Reconfigure
+        );
+
+        // An allowlist is read while the plugin runs, so it needs a new fiber.
+        let mut narrower = base.clone();
+        narrower.allowed_tools = vec!["read".into()];
+        assert_eq!(
+            entry_change(&record, &entry_record("acme", &narrower)),
+            EntryChange::Rebuild
+        );
+
+        // The id is the reconciliation key, not a field of the entry.
+        let mut rekeyed = base.clone();
+        rekeyed.id = Some("acme-v2".into());
+        assert_eq!(
+            entry_change(&record, &entry_record("acme", &rekeyed)),
+            EntryChange::Nothing
+        );
+        assert_eq!(rekeyed.entry_id("acme"), "acme-v2");
+        assert_eq!(base.entry_id("acme"), "acme");
+    }
+
+    #[test]
+    fn a_settings_edit_is_handed_to_the_running_plugin() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            manager
+                .specs
+                .lock()
+                .await
+                .insert("acme".into(), spec("acme"));
+            let backend = Arc::new(RecordingBackend::default());
+            manager.backends.lock().await.insert(
+                "acme".into(),
+                Arc::clone(&backend) as Arc<dyn ExtensionBackend>,
+            );
+            let settings = BTreeMap::from([("repo".to_string(), serde_json::json!("acme"))]);
+
+            manager.apply_settings_in_place("acme", &settings).await;
+
+            // Copy out before awaiting again: the guard is not `Send`.
+            let notified = backend.notified.lock().unwrap().clone();
+            assert_eq!(notified.len(), 1);
+            assert_eq!(notified[0].0, "config.changed");
+            assert_eq!(notified[0].1["settings"]["repo"], serde_json::json!("acme"));
+            // The spec carries the new values for a plugin that is not running,
+            // so the next `initialize` sees what the config says.
+            assert_eq!(
+                manager.specs.lock().await["acme"].settings["repo"],
+                serde_json::json!("acme")
+            );
+        });
     }
 
     fn test_manager() -> Arc<PluginManager> {

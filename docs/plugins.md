@@ -860,6 +860,7 @@ pub struct ManifestCommand {
 }
 
 pub struct PluginConfig {
+  pub id: Option<String>,             // reconciliation key; defaults to the plugin name
   pub command: String,
   pub args: Vec<String>,
   pub library: Option<PathBuf>,       // native dylib; exclusive with command
@@ -894,6 +895,8 @@ methods come back from `initialize`.
   `command` / `components.server`. A dylib must also be granted the capabilities it actually uses, such
   as `tools` and `commands`.
 - `enabled` / `timeout_secs`: enablement and request timeout in seconds.
+- `id`: stable reconciliation key for `/reload`, defaulting to the plugin name. Renaming a plugin
+  keeps the entry while `id` stays the same, and two entries may not share one.
 - `lazy`: defer startup until the first `plugin.start` or `/plugins start`.
 - `require_signature`: refuse unsigned packages or packages without `[package]`; default false.
 - `sandbox`: enable no_new_privs, PDEATHSIG, rlimits, and Landlock on Linux; a no-op elsewhere.

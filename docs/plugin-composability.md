@@ -298,6 +298,43 @@ provider that crashes is restarted by the supervisor but does not, by itself,
 bring a dependent back — the dependent is stopped with the provider, and the
 next `load` (or an explicit start) is what re-establishes the pair.
 
+### 5.4 What P3 actually landed
+
+`/reload` used to treat a plugin as one opaque blob: the whole `PluginConfig`
+was serialized as a fingerprint, and any difference in it tore the fiber down
+and started a new one. That contradicted the daemon's own `plugin.settings.set`,
+which sends `config.changed` to a live plugin precisely so it does not have to
+restart, and a manual edit of the same key took the opposite path.
+
+- `PluginConfig::id` is the reconciliation key from §5.2.1, defaulting to the
+  plugin name so existing configs need no change. Validation rejects an invalid
+  id and, more importantly, two entries sharing one: reconciling a collision
+  would fold two fibers into each other.
+- `EntryRecord` replaces the fingerprint and splits the entry into `material`
+  (every field but `id` and `settings`) and `settings` alone. `entry_change`
+  compares them and answers with the least disruptive operation.
+- `load` dispatches on that answer:
+
+| Change | Operation |
+| --- | --- |
+| nothing | leave the fiber exactly as it is, including a failed or lazy one |
+| `settings` | update the spec, then `config.changed` to the running backend |
+| `material` | withdraw (dependents first, §5.3) and rebuild |
+| `id` | the entry moved: retire the old name's rows, rebuild under the new one |
+
+  A settings edit reaches a stopped plugin through the spec, so its next
+  `initialize` carries the new values either way.
+- Reconciliation is keyed by `id`, so renaming an entry is one entry moving
+  rather than a removal and an unrelated addition. The rows are still rebuilt —
+  a host context and every registry key capture the plugin name — but the move
+  is logged as a rename instead of showing up as two entries.
+
+Two things P3 deliberately leaves alone. `isolate` and `intercept` have no
+equivalent here yet, so they are absent from the table rather than mapped onto
+`rebuild`. And this is still per-entry, not a group: there is no nested entry
+tree for the recursion in §5.2.1 to walk, so a change never has to reconcile
+children.
+
 ## 6. Open questions
 
 - **Key vocabulary.** `plugin.<name>.<service>` is a guess. The alternative is

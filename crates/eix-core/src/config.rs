@@ -3724,12 +3724,29 @@ impl Config {
                 )));
             }
         }
+        let mut entry_ids = std::collections::BTreeMap::new();
         for (name, plugin) in &self.plugins {
             if !crate::plugin::valid_plugin_name(name) {
                 return Err(ConfigError::Invalid(format!(
                     "plugins.{name}: names may contain only letters, digits, '.', '_' or '-', \
                      without '__', and must not be '.' or '..'"
                 )));
+            }
+            if let Some(id) = plugin.id.as_deref() {
+                let id = id.trim();
+                if !crate::plugin::valid_plugin_name(id) {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.id may contain only letters, digits, '.', '_' or '-', \
+                         without '__', and must not be '.' or '..'"
+                    )));
+                }
+                // Two entries sharing a key would make a reload reconcile them
+                // into each other, so the collision has to be a config error.
+                if let Some(other) = entry_ids.insert(id.to_string(), name.clone()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.id {id:?} is already used by plugins.{other}"
+                    )));
+                }
             }
             if plugin.timeout_secs == 0 {
                 return Err(ConfigError::Invalid(format!(
@@ -6253,6 +6270,58 @@ capabilities = ["tools"]
         std::fs::write(
             &path,
             "[plugins.broken]\nenabled = true\ntimeout_secs = 5\n",
+        )
+        .unwrap();
+        assert!(Config::load_for(Some(&path), &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plugin_entry_ids_are_validated_and_unique() {
+        let dir = config_temp_dir("plugin-ids");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[plugins.echo]
+id = "echo-v1"
+command = "python3"
+
+[plugins.echo-copy]
+id = "echo-v2"
+command = "python3"
+"#,
+        )
+        .unwrap();
+        let config = Config::load_for(Some(&path), &dir).expect("plugin ids");
+        assert_eq!(config.plugins["echo"].entry_id("echo"), "echo-v1");
+        assert_eq!(config.plugins["echo-copy"].entry_id("echo-copy"), "echo-v2");
+
+        // An entry without an id keys on its name, so the field stays optional.
+        std::fs::write(&path, "[plugins.echo]\ncommand = \"python3\"\n").unwrap();
+        let config = Config::load_for(Some(&path), &dir).expect("no id");
+        assert_eq!(config.plugins["echo"].entry_id("echo"), "echo");
+
+        // Two entries sharing a key would be reconciled into each other.
+        std::fs::write(
+            &path,
+            r#"
+[plugins.a]
+id = "same"
+command = "python3"
+
+[plugins.b]
+id = "same"
+command = "python3"
+"#,
+        )
+        .unwrap();
+        let error = Config::load_for(Some(&path), &dir).unwrap_err().to_string();
+        assert!(error.contains("already used"), "{error}");
+
+        std::fs::write(
+            &path,
+            "[plugins.a]\nid = \"bad__id\"\ncommand = \"python3\"\n",
         )
         .unwrap();
         assert!(Config::load_for(Some(&path), &dir).is_err());

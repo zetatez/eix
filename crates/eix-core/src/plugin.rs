@@ -496,6 +496,11 @@ fn resolve_component(component: &PluginComponent, base: &Path) -> (String, Vec<S
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginConfig {
+    /// Stable identifier used as the reconciliation key. Plugin names are
+    /// registry keys, so renaming one would otherwise look like "remove one
+    /// entry, add another" to `load`. With an `id` the loader recognises the
+    /// rename and reconciles the entry instead. Defaults to the plugin name.
+    pub id: Option<String>,
     /// Program to execute. When empty and `manifest` is set, the manifest's
     /// server component supplies it.
     pub command: String,
@@ -546,6 +551,7 @@ pub struct PluginConfig {
 impl Default for PluginConfig {
     fn default() -> Self {
         Self {
+            id: None,
             command: String::new(),
             args: Vec::new(),
             library: None,
@@ -569,6 +575,16 @@ impl Default for PluginConfig {
 }
 
 impl PluginConfig {
+    /// The reconciliation key for this entry: `id` when set, the plugin name
+    /// otherwise. A name is what most configs use, so the field stays optional.
+    pub fn entry_id<'a>(&'a self, name: &'a str) -> &'a str {
+        self.id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(name)
+    }
+
     /// Whether one tool advertised by this plugin may be exposed to the model.
     pub fn allows_tool(&self, name: &str) -> bool {
         if self
