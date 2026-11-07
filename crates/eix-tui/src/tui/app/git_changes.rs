@@ -3482,22 +3482,24 @@ impl App {
         self.git_changes.preview_due = None;
     }
 
-    /// Land the cursor on the panel's first row.
+    /// Bring the panel's own cursor back inside its list.
     ///
-    /// Switching panels used to leave the cursor where the previous panel left
-    /// it, so moving from a long list (a commit history) to a short one (a
-    /// single stash) put the cursor past the end: nothing was highlighted, and
-    /// the tab row above it was the only thing that still looked focused.
-    fn focus_first_git_changes_row(&mut self) {
+    /// Every panel keeps its cursor in `flat`, so a band remembers where it was
+    /// left and switching back lands there. A rescan can shorten a list under a
+    /// saved position, though, and a cursor past the end highlights nothing, so
+    /// the row is clamped and the scroll follows it.
+    fn restore_git_changes_row(&mut self) {
         let panel = self.git_changes.panel;
         if panel == Panel::Files {
-            self.git_changes.selected = 0;
-            self.git_changes.scroll = 0;
+            let last = self.git_changes.entries.len().saturating_sub(1);
+            self.git_changes.selected = self.git_changes.selected.min(last);
+            self.git_changes.scroll = self.git_changes.scroll.min(self.git_changes.selected);
             return;
         }
+        let last = self.git_changes.len(panel).saturating_sub(1);
         let cursor = self.git_changes.cursor_mut(panel);
-        cursor.selected = 0;
-        cursor.scroll = 0;
+        cursor.selected = cursor.selected.min(last);
+        cursor.scroll = cursor.scroll.min(cursor.selected);
     }
 
     fn select_panel(&mut self, panel: Panel) {
@@ -3510,7 +3512,7 @@ impl App {
         self.git_changes.stage_view = None;
         self.git_changes.band[panel.section().index()] = panel;
         self.git_changes.preview_due = None;
-        self.focus_first_git_changes_row();
+        self.restore_git_changes_row();
         self.status = format!(
             "{} · j/k move · Enter opens · {}",
             panel.label(),
@@ -3524,7 +3526,7 @@ impl App {
         self.git_changes.panel = panel;
         self.git_changes.range_anchor = None;
         self.git_changes.preview_due = None;
-        self.focus_first_git_changes_row();
+        self.restore_git_changes_row();
         self.status = format!(
             "{} · j/k move · Enter opens · {}",
             panel.label(),
@@ -9174,12 +9176,16 @@ mod tests {
         assert_eq!(app.git_changes.panel, Panel::Reflog);
     }
 
-    /// Switching to a panel lands on its first row. Leaving the cursor where the
-    /// previous panel had it could point past the end of a shorter list, and
-    /// then no row was highlighted at all.
+    /// Each panel keeps its own cursor: leaving and coming back lands where the
+    /// panel was left. A saved row can fall off the end of a list that shrank in
+    /// the meantime, so it is clamped rather than trusted.
     #[test]
-    fn switching_panels_lands_on_the_first_row() {
-        let mut app = app_with(vec![change("a.txt", Stage::Unstaged, 'M')]);
+    fn switching_panels_remembers_where_each_one_was_left() {
+        // Two files, so the files cursor has somewhere to move to.
+        let mut app = app_with(vec![
+            change("a.txt", Stage::Unstaged, 'M'),
+            change("b.txt", Stage::Unstaged, 'M'),
+        ]);
         app.git_changes.branch_rows = (0..5)
             .map(|index| BranchRow {
                 name: format!("b{index}"),
@@ -9195,25 +9201,47 @@ mod tests {
             .collect();
         app.focus_git_changes();
 
-        // Walk to the end of the commit list, then switch to a shorter panel.
+        // Walk two rows into the branches list, then away and back.
+        app.select_panel(Panel::Branches);
+        app.move_panel(2);
+        let left_at = app.git_changes.cursor(Panel::Branches).selected;
+        assert_eq!(left_at, 2);
         app.select_panel(Panel::Commits);
         app.jump_panel(true);
         assert!(app.git_changes.cursor(Panel::Commits).selected > 0);
         app.select_panel(Panel::Branches);
         assert_eq!(
             app.git_changes.cursor(Panel::Branches).selected,
-            0,
-            "a fresh panel starts at its first row"
+            left_at,
+            "the panel resumes where it was left"
         );
-        assert_eq!(app.git_changes.cursor(Panel::Branches).scroll, 0);
 
-        // `1`–`5` land the same way.
+        // The commit list kept its own end-of-list cursor in the meantime.
+        let commits_at = 8;
         app.select_panel(Panel::Commits);
-        app.jump_panel(true);
+        assert_eq!(app.git_changes.cursor(Panel::Commits).selected, commits_at);
+
+        // `1`–`5` go through the same restore, so the files cursor survives a
+        // trip to another band.
+        app.select_panel(Panel::Files);
+        app.move_panel(1);
+        assert_eq!(app.git_changes.selected, 1);
+        app.select_panel(Panel::Commits);
         app.select_section(Section::Top);
         assert_eq!(app.git_changes.panel, Panel::Files);
-        assert_eq!(app.git_changes.selected, 0);
-        assert_eq!(app.git_changes.scroll, 0);
+        assert_eq!(app.git_changes.selected, 1, "files resumed its own row");
+
+        // A list that shrank under a saved cursor is clamped on the way back.
+        app.select_panel(Panel::Branches);
+        assert_eq!(app.git_changes.cursor(Panel::Branches).selected, 2);
+        app.git_changes.branch_rows.truncate(1);
+        app.select_panel(Panel::Commits);
+        app.select_panel(Panel::Branches);
+        assert_eq!(
+            app.git_changes.cursor(Panel::Branches).selected,
+            0,
+            "a shortened list pulls the cursor back to its last row"
+        );
     }
 
     #[test]
