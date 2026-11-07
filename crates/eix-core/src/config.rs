@@ -2174,7 +2174,10 @@ pub struct McpServerConfig {
     /// OAuth client settings for a remote server. Run `eix mcp auth <name>` to
     /// complete the browser flow; the token is stored under the data dir.
     pub oauth: Option<McpOAuthConfig>,
-    /// Set false to keep the entry but ignore it.
+    /// Off by default: an MCP server runs a third-party process the first time
+    /// the session needs it, so each one is opt-in. Set `enabled = true` to
+    /// connect it on startup, or flip it at runtime with `Space` in the
+    /// `/mcp` picker (`mcp.set_enabled`), which writes this flag back.
     pub enabled: bool,
     /// Per-request timeout for `tools/list` and `tools/call`.
     pub timeout_secs: u64,
@@ -2194,7 +2197,7 @@ impl Default for McpServerConfig {
             url: None,
             headers: BTreeMap::new(),
             oauth: None,
-            enabled: true,
+            enabled: false,
             timeout_secs: 30,
             allowed_tools: Vec::new(),
             denied_tools: Vec::new(),
@@ -3684,9 +3687,9 @@ impl Config {
             }
         }
         for (name, server) in &self.mcp.servers {
-            if !server.enabled {
-                continue;
-            }
+            // Every entry is checked, enabled or not: servers now start
+            // disabled, so skipping the check would let a typo sit in the file
+            // until the day the user turns the server on.
             let remote = server.is_remote();
             if remote && !server.command.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
@@ -7069,6 +7072,45 @@ extensions = ["zig"]
         assert!(rule.matches("apply_patch", &json!({"path": "a"})));
         assert!(rule.matches("exec_command", &json!({"cmd": "ls"})));
         assert_eq!(rule.specificity(), 0);
+    }
+
+    #[test]
+    fn mcp_servers_are_opt_in() {
+        // A server entry on its own must not connect: enabling one lets a
+        // third-party process run whenever the model asks for its tools.
+        let server = McpServerConfig {
+            command: "npx".into(),
+            args: vec!["-y".into(), "some-mcp".into()],
+            ..McpServerConfig::default()
+        };
+        assert!(!server.enabled, "a new entry starts disabled");
+
+        let config: Config = toml::from_str(
+            r#"
+[mcp.servers.off]
+command = "npx"
+args = ["-y", "a"]
+
+[mcp.servers.on]
+command = "npx"
+args = ["-y", "b"]
+enabled = true
+"#,
+        )
+        .expect("mcp tables parse");
+        config.validate().expect("both entries are valid");
+        assert!(!config.mcp.servers["off"].enabled, "omitted is disabled");
+        assert!(config.mcp.servers["on"].enabled, "explicit opt-in holds");
+        assert_eq!(
+            config
+                .mcp
+                .servers
+                .values()
+                .filter(|server| server.enabled)
+                .count(),
+            1,
+            "only the opted-in server connects"
+        );
     }
 
     #[test]

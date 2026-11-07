@@ -573,18 +573,25 @@ position = "left"
 # width = 50
 
 # --- MCP --------------------------------------------------------------------
+# Servers are off by default: enabling one lets a third-party process run
+# whenever the model asks for its tools. Turn one on here with
+# `enabled = true`, or at runtime from `/mcp` (Space toggles the highlighted
+# server and writes the flag back to this file).
 # stdio servers start lazily and need Node.js / npx.
 [mcp.servers.context7]
 command = "npx"
 args = ["-y", "@upstash/context7-mcp"]
+# enabled = true
 
 [mcp.servers.sequential-thinking]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-sequential-thinking"]
+# enabled = true
 
 [mcp.servers.memory]
 command = "npx"
 args = ["-y", "@modelcontextprotocol/server-memory"]
+# enabled = true
 
 [mcp.servers.memory.env]
 MEMORY_FILE_PATH = "{env:HOME}/.config/eix/memory.json"
@@ -602,9 +609,12 @@ MEMORY_FILE_PATH = "{env:HOME}/.config/eix/memory.json"
 # [mcp.servers.docs.oauth]
 # scopes = ["read"]                  # or run `eix mcp auth docs`
 
-# Keep an entry but disable it.
+# `enabled = false` is the default; set it explicitly to keep an entry listed
+# but off even if a later edit flips the global default.
 # [mcp.servers.playwright]
-# enabled = false
+# command = "npx"
+# args = ["-y", "@playwright/mcp"]
+# enabled = true
 
 # Speech to text. Nothing is recorded or sent until `/voice`, so an idle
 # session never opens a microphone. See docs/voice.md.

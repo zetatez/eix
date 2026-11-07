@@ -2176,6 +2176,8 @@ for line in sys.stdin:
         eix_core::McpServerConfig {
             command: "python3".to_string(),
             args: vec![script.to_string_lossy().into_owned()],
+            // Servers are opt-in; this test drives the enabled path.
+            enabled: true,
             ..eix_core::McpServerConfig::default()
         },
     );

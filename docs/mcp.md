@@ -1,8 +1,14 @@
 # MCP (Model Context Protocol)
 
 MCP lets eix plug tools, resources, and prompts served by external processes or remote services
-into the model. Each server is a standalone entry: eix connects at startup, lists capabilities, and
-calls into them on demand.
+into the model. Each server is a standalone entry: once enabled, eix connects at startup, lists
+capabilities, and calls into them on demand.
+
+**Servers are off by default.** An enabled server is a third-party process that eix spawns (or a
+remote endpoint it calls) as soon as the model reaches for its tools, so each one is opt-in: turn it
+on with `enabled = true` in `config.toml`, or at runtime by opening `/mcp` and pressing `Space` on
+the highlighted server. The picker writes the flag back to the config file, so the choice survives
+a restart.
 
 Configuration lives under `[mcp.servers.<name>]` (see `config.tmpl.toml`); the implementation is in
 `crates/eixd/src/mcp.rs`.
@@ -44,7 +50,7 @@ timeout_secs = 30
 | `url` | none | Remote endpoint; when set, `command` is ignored |
 | `headers` | empty | Remote only; values accept `{env:NAME}` / `{file:path}` placeholders |
 | `oauth` | none | Remote OAuth client settings, see section 6 |
-| `enabled` | `true` | Set to `false` to keep the entry without connecting |
+| `enabled` | `false` | Opt in per server: `true` connects it, `false` keeps the entry without connecting |
 | `timeout_secs` | `30` | Per-call timeout for `tools/list` and `tools/call` |
 | `allowed_tools` | empty | Expose only matching tool names; empty means all |
 | `denied_tools` | empty | Hide matching tool names, **taking precedence over** `allowed_tools` |
