@@ -3002,25 +3002,47 @@ impl Daemon {
             route.context_tokens,
             config.provider_runtime.max_output_tokens as usize,
         );
+        // The system prompt is never truncated: it states how the agent works,
+        // and cutting it silently drops part of that contract. Report the size
+        // here instead, so an oversized custom prompt or a large agent/ skill
+        // set is visible before it quietly eats the request.
+        let prompt_tokens = self.system_prompt_tokens(&config, &self.default_model());
+        let system_cap = eix_core::BudgetPlan::for_budget(budget).system_tokens;
         lines.push(format!(
-            "context  {} tokens{} · workspace summary {}",
+            "context  {} tokens{} · system {} of {} · workspace summary {}",
             budget,
             if config.context.budget_tokens == 0 {
                 " (auto)"
             } else {
                 ""
             },
+            prompt_tokens,
+            system_cap,
             if config.context.workspace_summary {
                 "on"
             } else {
                 "off"
             }
         ));
+        if let Some(warning) = system_prompt_warning(prompt_tokens, system_cap) {
+            lines.push(warning);
+        }
         for warning in &config.security_warnings {
             lines.push(format!("warning  {warning}"));
         }
         lines.push(format!("sessions {}", self.store.session_count()?));
         Ok(lines)
+    }
+
+    /// Estimated size of the system prompt the next turn would send: the base
+    /// prompt or `provider_runtime.system_prompt`, any model or agent extras,
+    /// and the `<available_skills>` catalog. Doctor reports this instead of
+    /// trimming the prompt, so an oversized one is visible to the user.
+    fn system_prompt_tokens(&self, config: &Config, model: &str) -> usize {
+        let session = Session::new("doctor", "doctor", &config.load_cwd);
+        let resources = PromptResources::load(config, &config.load_cwd);
+        let prompt = stable_system_prompt(config, model, &session, Some(&resources));
+        crate::context::estimate_tokens(&prompt)
     }
 
     /// A daemon restart cannot resume an in-flight HTTP stream. Mark those
@@ -16184,6 +16206,23 @@ fn pressure_threshold(config: &Config) -> f64 {
         .max(0.0)
 }
 
+/// `eix doctor` note for a system prompt over its sector threshold. The prompt
+/// is never cut: it states the agent's working contract, and a silent
+/// truncation drops part of it without telling the model which part. The note
+/// names both numbers so the user can decide whether to shorten the custom
+/// prompt, an agent prompt, or the skill descriptions.
+fn system_prompt_warning(prompt_tokens: usize, threshold: usize) -> Option<String> {
+    (prompt_tokens > threshold).then(|| {
+        let share = (prompt_tokens as f64 / threshold.max(1) as f64) * 100.0;
+        format!(
+            "warning  the system prompt is {prompt_tokens} tokens, {share:.0}% of the \
+             {threshold}-token budget for this sector; it is sent in full, so shorten \
+             provider_runtime.system_prompt, the agent prompt or the skill descriptions \
+             to free the space"
+        )
+    })
+}
+
 /// Approval contract for the active mode. Mirrors codex's split between
 /// sandbox capabilities, approval policy and reusable rules, but renders only
 /// the facts the model needs to choose the next call.
@@ -16646,6 +16685,22 @@ mod tests {
             config.context.auto_compact_threshold = trigger;
             assert!(pressure_threshold(&config) < 1.0);
         }
+    }
+
+    #[test]
+    fn doctor_warns_without_trimming_an_oversized_system_prompt() {
+        // Inside the threshold: nothing to report.
+        assert!(system_prompt_warning(3_500, 4_096).is_none());
+        assert!(system_prompt_warning(4_096, 4_096).is_none());
+        // Over it: the note names both numbers and says the prompt still goes
+        // out whole, so the user knows the warning is advisory.
+        let warning = system_prompt_warning(12_000, 8_192).expect("warning");
+        assert!(warning.starts_with("warning  "), "{warning}");
+        assert!(warning.contains("12000 tokens"), "{warning}");
+        assert!(warning.contains("8192-token"), "{warning}");
+        assert!(warning.contains("146%"), "{warning}");
+        assert!(warning.contains("sent in full"), "{warning}");
+        assert!(warning.contains("system_prompt"), "{warning}");
     }
 
     #[test]

@@ -64,7 +64,14 @@ impl BudgetPlan {
         // Absolute caps that only creep up with the window. Each one is the
         // measured size of its source plus headroom: a large custom prompt, a
         // repo-wide AGENTS.md, a top-level listing, the worktree environment.
-        let system_tokens = (budget / 32).clamp(2_048, 16_384);
+        //
+        // The system share is a warning threshold, not a truncation point: the
+        // prompt is never cut, because silently shortening the contract that
+        // says how the agent works is worse than spending the tokens. The
+        // ceiling matches what comparable harnesses ship (codex's main prompt
+        // is ~5.4-6k tokens, opencode's variants 0.6-2.2k); eix's own base plus
+        // directives plus a 25-skill catalog measures ~3.5k.
+        let system_tokens = (budget / 48).clamp(4_096, 8_192);
         let instructions_tokens = (budget / 16).clamp(8_192, 32_768);
         let workspace_tokens = (budget / 64).clamp(1_024, 8_192);
         let environment_tokens = (budget / 128).clamp(512, 4_096);
@@ -272,11 +279,12 @@ mod tests {
     fn budget_plan_keeps_fixed_sectors_absolute_across_windows() {
         let small = BudgetPlan::for_budget(128_000 - 16_384);
         let large = BudgetPlan::for_budget(1_000_000 - 16_384);
-        // The system prompt does not grow with the model, so its cap must not
-        // either. A 1M window spending 5% here would be 49k of unusable cap.
-        assert_eq!(small.system_tokens, 3_488);
-        assert_eq!(large.system_tokens, 16_384);
-        assert!(large.system_tokens < large.budget_tokens / 40);
+        // The system prompt does not grow with the model, so its threshold must
+        // not either. A 1M window spending 5% here would be 49k, far past what
+        // any harness ships; 8k covers the largest comparable prompt.
+        assert_eq!(small.system_tokens, 4_096);
+        assert_eq!(large.system_tokens, 8_192);
+        assert!(large.system_tokens < large.budget_tokens / 100);
         // Same for the workspace listing: it is a top-level directory scan.
         assert!(large.workspace_tokens <= 8_192);
         // Retention and the summary do scale, so a big window is not compacted

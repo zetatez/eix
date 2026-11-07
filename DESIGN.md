@@ -683,7 +683,7 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
 
 | sector | 内容 | 预算（B = 本次请求预算） |
 | --- | --- | --- |
-| system | 系统提示 | `clamp(B/32, 2048, 16384)` |
+| system | 系统提示 | `clamp(B/48, 4096, 8192)`（仅告警阈值，不截断） |
 | instructions | AGENTS.md（仓库根 → cwd）、项目约定、技能目录 | `clamp(B/16, 8192, 32768)` |
 | workspace | 文件树、选中文件 | `clamp(B/64, 1024, 8192)` |
 | environment | cwd、OS、shell、日期/时区、git 状态、sandbox、mode | `clamp(B/128, 512, 4096)` |
@@ -691,10 +691,15 @@ context ledger 是 daemon 内部机制，不提供用户命令或全屏编辑界
 | tools | 工具输出（可截断/引用 blob） | 余量，至少 `B/4` |
 | memory | 跨 session 记忆 + 当前任务列表 | `clamp(B/32, 4096, 16384)` |
 
-典型取值（1M 窗口，B = 983616）：system 16384（1.7%）、instructions 32768（3.3%）、
+典型取值（1M 窗口，B = 983616）：system 8192（0.8%）、instructions 32768（3.3%）、
 workspace 8192（0.8%）、environment 4096（0.4%）、memory 16384（1.7%）、history 295084
-（30%）、tools 610708（62%）。128k 窗口（B = 111616）：system 3488、instructions 8192、
-workspace 1744、environment 872、memory 4096、history 33484、tools 59740。
+（30%）、tools 618900（63%）。128k 窗口（B = 111616）：system 4096、instructions 8192、
+workspace 1744、environment 872、memory 4096、history 33484、tools 59132。
+
+system 一行是唯一的例外：系统提示**从不截断**。它描述 agent 的工作契约，静默截短会丢掉其中
+一部分而模型无从得知。超过该档位时由 `eix doctor` 报出实际 token 与阈值，提示词仍完整发送。
+上限对齐同行的实际体积：codex 主提示约 5.4–6k token，opencode 各变体 0.6–2.2k；eix 自身
+基座加 directives 加 25 个技能的目录实测约 3.5k。
 
 - 请求布局固定为“稳定前缀 → 历史 → 易变后缀”：system、instructions（含 `<available_skills>`，
   预算 2% 或 8 KiB，先截短 description，再省略 skill）、workspace、memory 与工具 schema 不随
