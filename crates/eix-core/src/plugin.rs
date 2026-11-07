@@ -184,6 +184,15 @@ pub struct PluginManifest {
     /// narrower grant from config.
     #[serde(default)]
     pub capabilities: Vec<PluginCapability>,
+    /// Plugins this one needs running before it may start, by plugin name.
+    ///
+    /// A declared dependency is a requirement, not a hint: the loader starts
+    /// providers first, refuses a cycle at load time, and adds each name to
+    /// `rpc_allow` so the dependency can actually be called. An empty list
+    /// keeps the old behaviour, where plugins start in name order and discover
+    /// each other only when a call fails.
+    #[serde(default)]
+    pub inject: Vec<String>,
     #[serde(default)]
     pub components: PluginComponents,
     #[serde(default)]
@@ -230,6 +239,7 @@ impl Default for PluginManifest {
             min_host_version: None,
             abi: None,
             capabilities: Vec::new(),
+            inject: Vec::new(),
             components: PluginComponents::default(),
             contributes: PluginContributions::default(),
             settings: None,
@@ -317,6 +327,18 @@ impl PluginManifest {
                 if component.command.trim().is_empty() && component.entry.is_none() {
                     return Err(format!("[{label}] needs `command` or `entry`"));
                 }
+            }
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for name in &self.inject {
+            if !valid_plugin_name(name) {
+                return Err(format!("inject entry {name:?} is not a valid plugin name"));
+            }
+            if *name == self.name {
+                return Err("a plugin cannot inject itself".into());
+            }
+            if !seen.insert(name) {
+                return Err(format!("inject lists {name:?} more than once"));
             }
         }
         if let Some(dylib) = &self.components.dylib {
@@ -1795,6 +1817,32 @@ mod tests {
         )
         .unwrap();
         manifest.validate().unwrap();
+    }
+
+    #[test]
+    fn inject_names_must_be_valid_unique_and_not_self() {
+        let parse = |extra: &str| -> Result<(), String> {
+            let document = format!(
+                r#"
+                schema = 2
+                name = "consumer"
+                api_version = 2
+                inject = [{extra}]
+
+                [[contributes.commands]]
+                name = "triage"
+                prompt = "Triage the issue"
+                "#
+            );
+            let manifest: PluginManifest = toml::from_str(&document).unwrap();
+            manifest.validate()
+        };
+
+        // A dependency is a plugin name, so it follows the same rules.
+        assert!(parse(r#""provider""#).is_ok());
+        assert!(parse(r#""../elsewhere""#).is_err());
+        assert!(parse(r#""consumer""#).is_err(), "self-dependency");
+        assert!(parse(r#""provider", "provider""#).is_err(), "duplicate");
     }
 
     #[test]

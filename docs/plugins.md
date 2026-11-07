@@ -22,12 +22,13 @@ Implemented:
 
 | Capability | Implementation |
 | --- | --- |
-| Manifest | `schema = 2`, `api_version = 2`, `[components.server]` / `[components.ui]` / `[components.dylib]`, `abi`, `[[contributes.commands]]`, `[package]` |
+| Manifest | `schema = 2`, `api_version = 2`, `[components.server]` / `[components.ui]` / `[components.dylib]`, `abi`, `inject`, `[[contributes.commands]]`, `[package]` |
 | Native dylib | `ExtensionBackend` plus `DylibBackend`; `describe`, `tool.call`, `command.run`, `hook.run`, and `rpc.call` are wired in and share the registry with process plugins |
 | Protocol | JSON-RPC 2.0 over NDJSON; `initialize`, `tools/call`, `commands/run`, `hooks/run`, `rpc.call`, host reverse requests, notifications |
 | Multiplexing | Writer task, reader task, one oneshot per request; `$/cancel` on timeout |
 | Registry | tools, commands, events, hooks, ui, rpc; namespace and capability checks at startup |
 | Lifecycle | `disabled` / `starting` / `ready` / `degraded` / `failed` / `stopped`; three consecutive backend failures enter `degraded` and one success restores `ready`; `lazy` startup, backoff restart, and config-diff reload |
+| Dependencies | Manifest `inject = ["other"]`; providers start first, a cycle is reported at load time, and a plugin whose dependency is not running stays stopped with the reason on its status row |
 | Host API | `host.log/info/ping`, `storage.*`, `fs.*`, `net.request`, `secrets.get`, `session.*`, `ui.*`, `notify`, `rpc.call`, `blob.*`, `job.*` |
 | Hooks | `tool.before` / `tool.after` / `prompt.build` / `turn.stop` / `turn.end`, ordered by priority then plugin name |
 | Action commands | `action` in a manifest or runtime `commands`; the host calls `commands/run`, which may return a prompt or text output |
@@ -374,6 +375,10 @@ equivalent to configuring `library`.
   a single file is capped at 1 MiB.
 - An RPC target must be in `rpc_allow`, must export the method, and the call chain is capped at depth
   8 with a 60 s timeout.
+- A plugin may declare `inject = ["other"]` in its manifest. Each name is added to that plugin's
+  `rpc_allow` automatically, providers start before their dependents, a declared cycle is reported
+  at load time naming its members, and a plugin whose dependency is not running stays `stopped`
+  with `waiting on <name>` on its status row instead of failing on the first call.
 - `tools.read_only` takes effect only with explicit trust; otherwise plugin tools follow the normal
   approval path as writable tools.
 - The project layer cannot authorize plugins by default; plugins come from the trusted global config

@@ -19,7 +19,7 @@ mod process;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
@@ -129,6 +129,9 @@ struct PluginSpec {
     network_allow: Vec<String>,
     secrets: Vec<String>,
     rpc_allow: Vec<String>,
+    /// Plugin names this one needs running first, from the manifest. Each name
+    /// is also added to `rpc_allow`, so a declared dependency can be called.
+    inject: Vec<String>,
     has_server: bool,
     declarative_commands: Vec<ManifestCommand>,
 }
@@ -241,6 +244,10 @@ pub struct PluginManager {
     /// in the backend, because stopping a plugin must reclaim them even when
     /// the backend already died.
     disposals: Mutex<BTreeMap<String, Arc<Disposal>>>,
+    /// Weak self handle, set once in [`PluginManager::new`]. A registry prune
+    /// recorded as a plugin's inverse needs to reach the manager, but holding
+    /// an `Arc` there would keep every plugin's manager alive forever.
+    me: OnceLock<Weak<PluginManager>>,
     /// Set during shutdown so the supervisor does not restart anything.
     shutting_down: AtomicBool,
     event_tx: mpsc::Sender<PluginEvent>,
@@ -327,6 +334,7 @@ impl PluginManager {
             lifecycle: Mutex::new(BTreeMap::new()),
             fingerprints: Mutex::new(BTreeMap::new()),
             disposals: Mutex::new(BTreeMap::new()),
+            me: OnceLock::new(),
             shutting_down: AtomicBool::new(false),
             event_tx,
             rpc_tx,
@@ -334,6 +342,8 @@ impl PluginManager {
             has_event_subscribers: AtomicBool::new(false),
             has_hooks: AtomicBool::new(false),
         });
+
+        let _ = manager.me.set(Arc::downgrade(&manager));
 
         // A crashed process or dylib backend is detected here rather than on
         // the next RPC. Backoff keeps a plugin that dies during initialize
@@ -379,6 +389,9 @@ impl PluginManager {
             .await
             .retain(|name, _| desired.contains_key(name));
 
+        // Specs resolved by this load. Only these may be (re)started: a plugin
+        // whose config did not change is left exactly as it is.
+        let mut restart: BTreeSet<String> = BTreeSet::new();
         for (name, plugin) in &desired {
             let fingerprint = plugin_fingerprint(plugin);
             let unchanged = self
@@ -407,22 +420,12 @@ impl PluginManager {
             self.stop_one(name, PluginState::Stopped).await;
             match resolve_spec(name, plugin, &config.load_cwd, &self.data_dir) {
                 Ok(spec) => {
-                    self.specs.lock().await.insert(name.clone(), spec.clone());
+                    self.specs.lock().await.insert(name.clone(), spec);
                     self.fingerprints
                         .lock()
                         .await
                         .insert(name.clone(), fingerprint);
-                    if plugin.lazy {
-                        self.insert_lazy_status(&spec).await;
-                    } else {
-                        self.lifecycle
-                            .lock()
-                            .await
-                            .insert(name.clone(), Lifecycle::default());
-                        if let Err(err) = self.start_one(&spec).await {
-                            self.mark_failed(name, plugin, &err).await;
-                        }
-                    }
+                    restart.insert(name.clone());
                 }
                 Err(err) => {
                     self.insert_unresolved_status(name, plugin).await;
@@ -430,6 +433,156 @@ impl PluginManager {
                 }
             }
         }
+
+        self.start_in_dependency_order(&desired, restart).await;
+    }
+
+    /// Start everything in `restart`, providers before their dependents.
+    ///
+    /// Two things this buys over starting in name order. A cycle is visible
+    /// from the declarations alone, so it is reported at load time instead of
+    /// surfacing as a refused RPC later. And a plugin whose declared
+    /// dependency is not running yet stays stopped with the reason on its
+    /// status row, rather than starting and failing on its first call.
+    async fn start_in_dependency_order(
+        &self,
+        desired: &BTreeMap<String, PluginConfig>,
+        restart: BTreeSet<String>,
+    ) {
+        let specs = self.specs.lock().await.clone();
+        // Enabled plugins that should be running after this load.
+        let mut runnable: BTreeMap<String, PluginSpec> = specs
+            .iter()
+            .filter(|(name, _)| desired.get(*name).is_some_and(|plugin| plugin.enabled))
+            .map(|(name, spec)| (name.clone(), spec.clone()))
+            .collect();
+
+        // A declared dependency has to be startable, and nothing may depend on
+        // a plugin the config does not enable. Dropping one can orphan the
+        // plugins that needed it, so repeat until nothing changes.
+        loop {
+            let blocked: Vec<(String, String)> = runnable
+                .iter()
+                .filter_map(|(name, spec)| {
+                    spec.inject
+                        .iter()
+                        .find(|dependency| !runnable.contains_key(*dependency))
+                        .map(|missing| (name.clone(), missing.clone()))
+                })
+                .collect();
+            if blocked.is_empty() {
+                break;
+            }
+            for (name, missing) in blocked {
+                runnable.remove(&name);
+                self.insert_waiting_status(&name, &format!("waiting on {missing}: no such plugin"))
+                    .await;
+            }
+        }
+
+        let order = match dependency_order(&runnable) {
+            Ok(order) => order,
+            Err(cycle) => {
+                for name in runnable.keys() {
+                    self.insert_waiting_status(name, &cycle).await;
+                }
+                self.logs.push("<plugins>", "error", &cycle);
+                return;
+            }
+        };
+
+        // What already provides itself: a running backend, or a declarative
+        // plugin whose commands were committed on an earlier load.
+        let mut ready: BTreeSet<String> = {
+            let backends = self.backends.lock().await;
+            let statuses = self.statuses.lock().await;
+            runnable
+                .keys()
+                .filter(|name| {
+                    !restart.contains(*name)
+                        && (backends.contains_key(*name)
+                            || statuses
+                                .get(*name)
+                                .is_some_and(|status| status.state == PluginState::Ready))
+                })
+                .cloned()
+                .collect()
+        };
+
+        for name in order {
+            if !restart.contains(&name) {
+                continue;
+            }
+            let spec = runnable[&name].clone();
+            let plugin = desired[&name].clone();
+            if let Some(missing) = spec
+                .inject
+                .iter()
+                .find(|dependency| !ready.contains(*dependency))
+            {
+                let reason = format!("waiting on {missing}: not running");
+                self.insert_waiting_status(&name, &reason).await;
+                continue;
+            }
+            // A dependency pulls its provider up: `lazy` cannot win over a
+            // declaration that something else needs.
+            let needed_by_other = runnable
+                .iter()
+                .any(|(other, candidate)| other != &name && candidate.inject.contains(&name));
+            if plugin.lazy && !needed_by_other {
+                self.insert_lazy_status(&spec).await;
+                continue;
+            }
+            self.lifecycle
+                .lock()
+                .await
+                .insert(name.clone(), Lifecycle::default());
+            match self.start_one(&spec).await {
+                Ok(()) => {
+                    ready.insert(name);
+                }
+                Err(err) => self.mark_failed(&name, &plugin, &err).await,
+            }
+        }
+    }
+
+    /// A plugin that is deliberately not running because the context does not
+    /// satisfy what it declared.
+    async fn insert_waiting_status(&self, name: &str, reason: &str) {
+        let reason = redact(reason);
+        self.logs.push(name, "warn", &reason);
+        if let Some(status) = self.statuses.lock().await.get_mut(name) {
+            status.state = PluginState::Stopped;
+            status.error = Some(reason);
+            status.tools = 0;
+            status.commands = 0;
+            status.hooks = 0;
+            status.ui = 0;
+            status.rpc = 0;
+            return;
+        }
+        self.statuses.lock().await.insert(
+            name.to_string(),
+            PluginStatus {
+                name: name.to_string(),
+                version: String::new(),
+                description: String::new(),
+                enabled: true,
+                command: String::new(),
+                state: PluginState::Stopped,
+                tools: 0,
+                commands: 0,
+                hooks: 0,
+                ui: 0,
+                rpc: 0,
+                events: Vec::new(),
+                capabilities: Vec::new(),
+                backend: String::new(),
+                failures: 0,
+                error: Some(reason),
+                settings_schema: None,
+            },
+        );
     }
 
     async fn insert_lazy_status(&self, spec: &PluginSpec) {
@@ -522,11 +675,6 @@ impl PluginManager {
 
     async fn start_one(&self, spec: &PluginSpec) -> Result<()> {
         let declarative = self.declarative_commands(spec)?;
-        if !spec.has_server {
-            self.commit_declarative(spec, declarative).await?;
-            return Ok(());
-        }
-
         // A start replaces whatever the previous incarnation of this plugin
         // acquired: run its old inverses first, then track the new ones.
         let disposal = Arc::new(Disposal::new());
@@ -538,6 +686,12 @@ impl PluginManager {
         {
             previous.run().await;
         }
+        if !spec.has_server {
+            self.commit_declarative(spec, declarative, &disposal)
+                .await?;
+            return Ok(());
+        }
+
         let backend = self.start_backend(spec, &disposal).await?;
         let init = match backend.initialize(spec).await {
             Ok(init) => init,
@@ -548,7 +702,7 @@ impl PluginManager {
             }
         };
         match self
-            .commit_runtime(spec, &backend, &init, declarative)
+            .commit_runtime(spec, &backend, &init, declarative, &disposal)
             .await
         {
             Ok(()) => Ok(()),
@@ -649,10 +803,16 @@ impl PluginManager {
         Ok(out)
     }
 
-    async fn commit_declarative(&self, spec: &PluginSpec, commands: Vec<CommandRef>) -> Result<()> {
+    async fn commit_declarative(
+        &self,
+        spec: &PluginSpec,
+        commands: Vec<CommandRef>,
+        disposal: &Arc<Disposal>,
+    ) -> Result<()> {
         self.check_command_conflicts(&commands).await?;
         let count = commands.len();
         self.commands.lock().await.extend(commands);
+        self.record_registry_prune(&spec.name, disposal);
         self.statuses.lock().await.insert(
             spec.name.clone(),
             PluginStatus {
@@ -684,6 +844,7 @@ impl PluginManager {
         backend: &Arc<dyn ExtensionBackend>,
         init: &PluginInitializeResult,
         declarative: Vec<CommandRef>,
+        disposal: &Arc<Disposal>,
     ) -> Result<()> {
         let capabilities: BTreeSet<PluginCapability> = spec.capabilities.iter().copied().collect();
 
@@ -752,6 +913,9 @@ impl PluginManager {
             .lock()
             .await
             .insert(spec.name.clone(), Arc::clone(backend));
+        // Recorded at the point the entries are installed, so a contribution
+        // point added here later gets its inverse in the same place.
+        self.record_registry_prune(&spec.name, disposal);
         {
             let mut subscriptions = self.subscriptions.lock().await;
             if events.is_empty() {
@@ -976,6 +1140,24 @@ impl PluginManager {
         if let Some(disposal) = disposal {
             disposal.run().await;
         }
+    }
+
+    /// Record "drop this plugin's registry rows" as an inverse.
+    ///
+    /// The registry tables are the manager's own bookkeeping, so the undo has
+    /// to reach the manager — through a `Weak`, never an `Arc`, or the map
+    /// holding the undo would keep the manager alive for every plugin that
+    /// never stops.
+    fn record_registry_prune(&self, name: &str, disposal: &Arc<Disposal>) {
+        let Some(manager) = self.me.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let name = name.to_string();
+        disposal.push(move || {
+            Box::pin(async move {
+                manager.clear_contributions(&name).await;
+            })
+        });
     }
 
     /// Stop one plugin without treating it as a crash. Returns whether a
@@ -1209,6 +1391,26 @@ impl PluginManager {
             return Ok(());
         }
         let spec = resolve_spec(name, plugin, &config.load_cwd, &self.data_dir)?;
+        // A declared dependency has to be up before the first call, not after
+        // it fails: check it here so `eix plugins start` names the gap.
+        for dependency in &spec.inject {
+            let running = {
+                let backends = self.backends.lock().await;
+                backends.contains_key(dependency)
+                    || self
+                        .statuses
+                        .lock()
+                        .await
+                        .get(dependency)
+                        .is_some_and(|status| status.state == PluginState::Ready)
+            };
+            if !running {
+                bail!(
+                    "plugin {name:?} needs {dependency:?}, which is not running; \
+                     start it first or enable it in the config"
+                );
+            }
+        }
         self.specs
             .lock()
             .await
@@ -2108,6 +2310,24 @@ impl PluginManager {
             .lock()
             .await
             .insert(name.to_string(), Lifecycle::default());
+        for dependency in &spec.inject {
+            let running = {
+                let backends = self.backends.lock().await;
+                backends.contains_key(dependency)
+                    || self
+                        .statuses
+                        .lock()
+                        .await
+                        .get(dependency)
+                        .is_some_and(|status| status.state == PluginState::Ready)
+            };
+            if !running {
+                bail!(
+                    "plugin {name:?} needs {dependency:?}, which is not running; \
+                     start it first or enable it in the config"
+                );
+            }
+        }
         if let Err(err) = self.start_one(&spec).await {
             self.insert_unresolved_status(name, plugin).await;
             self.mark_failed(name, plugin, &err).await;
@@ -2275,6 +2495,14 @@ fn resolve_spec(
     capabilities.sort();
     capabilities.dedup();
 
+    // A plugin provides itself under its own name, so `inject` names plugins.
+    // The manifest is the only source: a dependency is a property of the
+    // package, not of one machine's config.
+    let inject = manifest
+        .as_ref()
+        .map(|(_, manifest)| manifest.inject.clone())
+        .unwrap_or_default();
+
     let declarative_commands = manifest
         .as_ref()
         .map(|(_, manifest)| manifest.contributes.commands.clone())
@@ -2319,7 +2547,18 @@ fn resolve_spec(
         sandbox: plugin.sandbox,
         network_allow: plugin.network_allow.clone(),
         secrets: plugin.secrets.clone(),
-        rpc_allow: plugin.rpc_allow.clone(),
+        rpc_allow: {
+            // A declared dependency has to be callable, otherwise `inject` would
+            // only order the start and the first RPC would still be refused.
+            let mut allow = plugin.rpc_allow.clone();
+            for dependency in &inject {
+                if !allow.contains(dependency) {
+                    allow.push(dependency.clone());
+                }
+            }
+            allow
+        },
+        inject,
         has_server,
         declarative_commands,
     })
@@ -2633,6 +2872,41 @@ fn backend_kind(spec: &PluginSpec) -> String {
     }
 }
 
+/// Topological order over the declared dependencies, providers first.
+///
+/// A cycle is a property of the declarations alone, which is what makes it
+/// reportable at load time rather than as a refused `host.rpc.call` or a
+/// stack-depth abort later. Ties break by name, so one config always starts in
+/// one order.
+fn dependency_order(specs: &BTreeMap<String, PluginSpec>) -> Result<Vec<String>, String> {
+    let mut order: Vec<String> = Vec::with_capacity(specs.len());
+    let mut done: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let ready: Vec<String> = specs
+            .iter()
+            .filter(|(name, _)| !done.contains(*name))
+            .filter(|(_, spec)| spec.inject.iter().all(|dep| done.contains(dep)))
+            .map(|(name, _)| name.clone())
+            .collect();
+        if ready.is_empty() {
+            break;
+        }
+        for name in ready {
+            done.insert(name.clone());
+            order.push(name);
+        }
+    }
+    if order.len() == specs.len() {
+        return Ok(order);
+    }
+    let stuck: Vec<&str> = specs
+        .keys()
+        .filter(|name| !done.contains(*name))
+        .map(String::as_str)
+        .collect();
+    Err(format!("plugin dependency cycle: {}", stuck.join(", ")))
+}
+
 /// Stable comparison key for "did this plugin's config change". Serializing
 /// is cheap next to spawning a process and avoids deriving `PartialEq` on
 /// every nested config type.
@@ -2758,6 +3032,7 @@ mod tests {
             network_allow: Vec::new(),
             secrets: Vec::new(),
             rpc_allow: Vec::new(),
+            inject: Vec::new(),
             has_server: false,
             declarative_commands: Vec::new(),
         }
@@ -2787,6 +3062,58 @@ mod tests {
         assert!(validate_events(&spec("a"), &["".into()]).is_err());
         assert!(validate_events(&spec("a"), &["session event".into()]).is_err());
         assert!(validate_events(&spec("a"), &["session!".into()]).is_err());
+    }
+
+    fn with_inject(mut spec: PluginSpec, inject: &[&str]) -> PluginSpec {
+        spec.inject = inject.iter().map(|name| name.to_string()).collect();
+        spec
+    }
+
+    fn graph(specs: &[PluginSpec]) -> BTreeMap<String, PluginSpec> {
+        specs
+            .iter()
+            .map(|spec| (spec.name.clone(), spec.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn dependencies_start_before_their_dependents() {
+        // Names are chosen so a naive alphabetical start would put the
+        // consumer first: the order has to come from `inject`, not the map.
+        let specs = graph(&[
+            with_inject(spec("consumer"), &["provider"]),
+            spec("provider"),
+        ]);
+        assert_eq!(
+            dependency_order(&specs).unwrap(),
+            vec!["provider".to_string(), "consumer".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_declared_cycle_is_reported_with_its_members() {
+        let specs = graph(&[
+            with_inject(spec("a"), &["b"]),
+            with_inject(spec("b"), &["a"]),
+            spec("free"),
+        ]);
+        let error = dependency_order(&specs).unwrap_err();
+        // Both members are named: a message that only says "a cycle exists"
+        // leaves the author to find it.
+        assert!(error.contains("a, b"), "{error}");
+        assert!(
+            !error.contains("free"),
+            "an unrelated plugin is blamed: {error}"
+        );
+    }
+
+    #[test]
+    fn an_order_without_dependencies_is_stable() {
+        let specs = graph(&[spec("a"), spec("b"), spec("c")]);
+        assert_eq!(
+            dependency_order(&specs).unwrap(),
+            vec!["a".to_string(), "b".to_string(), "c".to_string()]
+        );
     }
 
     #[test]

@@ -200,7 +200,7 @@ discards every plugin's in-memory state and any turn waiting on a hook.
 | Phase | Change | Fixes | Cost |
 | --- | --- | --- | --- |
 | P0 | `Disposal` registry; jobs (and future host resources) tracked at acquisition | defect 2 | S |
-| P1 | `provides` / `inject` in the manifest; activation gate; cycle check at load | defect 3 | M |
+| P1 | `inject` in the manifest; activation gate; cycle check at load; registry pruning through `Disposal` | defect 1, defect 3 | M |
 | P2 | Ordered withdrawal (mark unload → notify → dispose) | partial P1 | S |
 | P3 | Entry `id` + per-field reconciliation for `/reload` | reload discards state | M |
 | P4 | `isolate` realms | test/multi-workspace substitution | M |
@@ -229,12 +229,39 @@ outliving their plugin) that happens to be the paper's core primitive.
   its commands in the registry forever. Teardown now runs whether or not a
   backend was running.
 
-Deliberately still in the manager: pruning `tools` / `commands` / `hooks` /
-`ui` / `rpc_methods` / `subscriptions`. Those tables are the manager's own
-bookkeeping rather than a resource handed to the plugin, and a closure that
-pruned them would have to capture `Arc<PluginManager>` — which the disposal
-map itself owns, so it would leak the manager for every plugin that never
-stops. Folding them in needs a `Weak` handle, which is P1 work.
+Registry pruning was still a hand-written list at that point; P1 folded it in
+(§5.2).
+
+### 5.2 What P1 actually landed
+
+- `PluginManifest::inject` (`crates/eix-core/src/plugin.rs`): a dependency is a
+  plugin name. A plugin provides itself under its own name, so `provides` stays
+  implicit — that is also how `host.rpc.call` already routes, and it keeps the
+  manifest from having to predict runtime RPC method names. Validation rejects
+  an invalid name, a self-dependency and a duplicate.
+- `PluginSpec::inject`, and each entry is added to that plugin's `rpc_allow`.
+  A declared dependency that cannot be called would only order the start while
+  the first call still failed.
+- `dependency_order` (Kahn, ties broken by name) and `start_in_dependency_order`:
+  `load` now resolves every changed spec first, then starts in dependency order.
+  A cycle is reported at load time naming its members — the paper's point in
+  §6.5 that a cycle is decidable from the declarations alone — instead of
+  surfacing as a refused RPC or a depth abort.
+- A plugin whose dependency is not an enabled plugin, not running, or stuck
+  behind a cycle stays `stopped` with `waiting on <name>: …` on its status row
+  and a log line, rather than starting and failing on its first call.
+- `lazy` no longer defers a plugin that something else injects: a declaration
+  outranks a startup preference.
+- `eix plugins start` / `/plugins restart` check the declared dependencies
+  first and name the missing one.
+- Registry pruning is now an inverse: `record_registry_prune` pushes a closure
+  that calls `clear_contributions`, reached through `PluginManager::me`, a
+  `Weak` set once in `new`. An `Arc` there would keep the manager alive for
+  every plugin that never stops.
+
+Not done in P1: activation is computed once per `load`, not reactively. Turning
+a provider off while the daemon runs does not yet deactivate its dependents —
+that ordering (mark unload → notify → dispose) is P2.
 
 ## 6. Open questions
 

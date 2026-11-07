@@ -907,6 +907,7 @@ mod tests {
             network_allow: Vec::new(),
             secrets: Vec::new(),
             rpc_allow: Vec::new(),
+            inject: Vec::new(),
             has_server: true,
             declarative_commands: Vec::new(),
         }
