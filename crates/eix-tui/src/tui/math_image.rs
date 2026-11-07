@@ -967,10 +967,10 @@ fn current_shared() -> Option<Arc<Shared>> {
 
 const THUMBNAIL_COLS: u16 = 40;
 /// Share of the pane width a raster thumbnail may occupy when
-/// `[images].thumbnail_width_ratio` is unusable. Text read around an image is
-/// easier to follow when the image is inset, and a screenshot blown up to every
-/// available column reads as a wall of pixels.
-const THUMBNAIL_WIDTH_RATIO_FALLBACK: f64 = 0.45;
+/// `[images].thumbnail_width_ratio` is unusable. A screenshot or figure needs
+/// most of the pane to stay readable, while a full-width image reads as a wall
+/// of pixels and pushes the conversation out of view.
+const THUMBNAIL_WIDTH_RATIO_FALLBACK: f64 = 0.62;
 /// Raster thumbnails are capped by rows as well as columns. Screenshots are
 /// typically much wider than tall, so a small row cap silently wins over the
 /// width fit and shrinks the image to a blurry stamp; keep this generous
@@ -2603,18 +2603,18 @@ mod tests {
 
     /// A wide pane must not blow the image up to its full width, and the cap
     /// never widens a narrow pane. The share comes from
-    /// `[images].thumbnail_width_ratio`; an unusable value falls back to 45%.
+    /// `[images].thumbnail_width_ratio`; an unusable value falls back to 62%.
     #[test]
     fn thumbnails_take_a_share_of_the_pane_width() {
-        assert_eq!(width_budget(200, 0.45), 90);
-        assert_eq!(width_budget(110, 0.45), 50);
+        assert_eq!(width_budget(200, 0.62), 124);
+        assert_eq!(width_budget(110, 0.62), 68);
         assert_eq!(width_budget(110, 1.0), 110);
         assert_eq!(width_budget(110, 0.25), 28);
-        assert_eq!(width_budget(1, 0.45), 1);
-        assert_eq!(width_budget(0, 0.45), 1);
+        assert_eq!(width_budget(1, 0.62), 1);
+        assert_eq!(width_budget(0, 0.62), 1);
         // Out-of-range values keep the default instead of hiding images.
-        assert_eq!(width_budget(200, 0.0), 90);
-        assert_eq!(width_budget(200, 1.5), 90);
+        assert_eq!(width_budget(200, 0.0), 124);
+        assert_eq!(width_budget(200, 1.5), 124);
     }
 
     /// The ratio reaches `Settings` from `[images]`, and a bad layer value is

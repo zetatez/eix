@@ -15813,7 +15813,7 @@ const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in the user's te
 - Final answers: lead with the outcome, then changes, verification, and risk; under 70 lines; clickable `path:line`; headers only when they help; no emoji/em dash; number options.
 - Relay key results; don't dump files.
 - Math, physics, chemistry, biology, algorithms and architecture often land faster as a figure than as prose. The transcript draws `$...$`, `$$...$$` and `![alt](rel/path.png)`, so show the relationship instead of describing it: render a PNG under the workspace (TikZ, matplotlib, graphviz) and link it by relative path, or sketch an ASCII diagram when a render is overkill. Only raster formats decode; convert SVG, PDF or Mermaid sources to PNG first.
-- One clear figure beats several; label axes, symbols and units; keep it legible at thumbnail size (about 45% of the pane width). Write the text inside a figure (title, labels, legend) in English unless the user asked otherwise: a render mixing scripts breaks the fonts.
+- One clear figure beats several; label axes, symbols and units; keep it legible at thumbnail size (about 62% of the pane width). Write the text inside a figure (title, labels, legend) in English unless the user asked otherwise: a render mixing scripts breaks the fonts.
 - Skip the figure when one sentence carries it: filenames, diffs, config values, definitions, short lists, facts the user knows. Never show the same content twice, and never write outside the workspace to render.
 
 ## Continuity

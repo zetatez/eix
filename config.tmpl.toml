@@ -286,7 +286,7 @@ pi = false                           # $PI_CODING_AGENT_DIR + .pi
 # max_store_bytes = 2147483648
 # Share of the pane width an image thumbnail may take (0 < r <= 1). Thumbnails
 # always keep their aspect ratio; lower this if screenshots feel too large.
-# thumbnail_width_ratio = 0.45
+# thumbnail_width_ratio = 0.62
 
 # --- Retention ---------------------------------------------------------------
 # Disk growth controls. Every value is a number of days counted back from now;
