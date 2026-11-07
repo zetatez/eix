@@ -53,6 +53,7 @@ impl App {
     ) {
         let count = models.len();
         self.models = models;
+        self.model_warnings = warnings.clone();
         let plan_kind = self
             .picker
             .as_ref()
@@ -65,7 +66,7 @@ impl App {
                 view.session.model.clone()
             }
         });
-        let items = model_picker_items(&self.models, command);
+        let items = model_picker_items(&self.models, command, &self.model_warnings);
         let selected = current
             .as_deref()
             .and_then(|model| {

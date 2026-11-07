@@ -4365,7 +4365,7 @@ impl App {
             kind: GitChangesInputKind::NewWorktree,
             input,
         });
-        self.status = format!(".worktrees/{slug} · branch eix/{slug} · Enter adds it").into();
+        self.status = format!(".worktrees/{slug} · branch eix/{slug} · Enter adds it");
     }
 
     fn commit_input_done(&mut self) {

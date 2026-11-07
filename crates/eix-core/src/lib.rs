@@ -23,6 +23,7 @@ pub mod risk;
 pub mod sandbox;
 pub mod session;
 pub mod skills;
+pub mod text;
 
 pub use agents::{find_agent, load_agents, AgentRole, AgentSpec};
 pub use commands::{expand as expand_command, load_commands, CustomCommand};
@@ -113,6 +114,7 @@ pub use session::{
     SessionMode, SessionOrigin, SessionStatus,
 };
 pub use skills::{available_prompt as available_skills_prompt, find_skill, load_skills, Skill};
+pub use text::truncate_ellipsis;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 

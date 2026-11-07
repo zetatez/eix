@@ -3266,6 +3266,19 @@ impl Config {
             .as_table_mut()
             .get_mut("providers")
             .and_then(toml_edit::Item::as_table_mut);
+        // Removing the only provider would leave a file with an empty table,
+        // which does not load. Worse, it loads *silently* as the built-in
+        // OpenAI default, so the user sees the provider reappear instead of
+        // an error. Refuse before touching the document.
+        if providers
+            .as_ref()
+            .is_some_and(|providers| providers.len() == 1 && providers.contains_key(name))
+        {
+            return Err(ConfigError::Invalid(format!(
+                "providers.{name} is the only provider in {}; add another one before removing it",
+                path.display()
+            )));
+        }
         let removed = providers
             .as_mut()
             .is_some_and(|providers| providers.remove(name).is_some());
@@ -5095,6 +5108,26 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Point the global config lookup at a scratch directory.
+    ///
+    /// `Config::load_for(None, cwd)` merges the user's global file before the
+    /// project layers, so a test that asserts on trusted-table defaults would
+    /// otherwise inherit whatever the developer has in `~/.config/eix` (for
+    /// example a `[server] tcp` that makes a "project cannot set this"
+    /// assertion fail for the wrong reason). The directory is chosen once per
+    /// test binary and never changes, so tests running in parallel all observe
+    /// the same empty global layer.
+    fn isolate_global_config() -> &'static Path {
+        static DIR: OnceLock<PathBuf> = OnceLock::new();
+        DIR.get_or_init(|| {
+            let dir = config_temp_dir("global-isolated");
+            // `EIX_CONFIG` wins over `EIX_CONFIG_DIR`, so clear it too.
+            std::env::remove_var("EIX_CONFIG");
+            std::env::set_var("EIX_CONFIG_DIR", &dir);
+            dir
+        })
+    }
+
     #[test]
     fn endpoints() {
         let mut config = Config::default();
@@ -5115,8 +5148,21 @@ mod tests {
     fn shipped_toml_template_parses() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let path = root.join("config.tmpl.toml");
-        let config = Config::load_for(Some(&path), &root).expect("parse config.tmpl.toml");
+        // The template must be copyable as-is: an operator who copies it with
+        // nothing else set has to get a working config, not a load failure on a
+        // placeholder they never knew about. The `[server]` block is
+        // therefore commented out until the addresses and token are filled in.
+        let previous = env::var("EIX_REMOTE_TOKEN").ok();
+        std::env::remove_var("EIX_REMOTE_TOKEN");
+        let config = Config::load_for(Some(&path), &root);
+        if let Some(value) = previous {
+            std::env::set_var("EIX_REMOTE_TOKEN", value);
+        }
+        let config = config.expect("config.tmpl.toml parses without any environment");
         config.validate().expect("config.tmpl.toml validates");
+        // Remote listeners stay off until the operator opts in.
+        assert!(config.server.tcp.is_none());
+        assert!(config.server.http.is_none());
         // The template spells out every built-in server and leaves them on.
         assert_eq!(config.lsp.servers.len(), 14);
         assert!(config.lsp.servers.values().all(|server| server.enabled));
@@ -6501,6 +6547,7 @@ action = "ask"
 
     #[test]
     fn project_layers_merge_from_outermost_to_nearest() {
+        isolate_global_config();
         let root = config_temp_dir("layers");
         let nested = root.join("repo").join("crate");
         std::fs::create_dir_all(nested.join(".eix")).unwrap();
@@ -6534,6 +6581,7 @@ action = "ask"
 
     #[test]
     fn project_config_cannot_loosen_permissions() {
+        isolate_global_config();
         let root = config_temp_dir("project-tighten");
         std::fs::create_dir_all(root.join(".eix")).unwrap();
         std::fs::write(
@@ -6641,6 +6689,7 @@ pi = true
 
     #[test]
     fn project_config_cannot_override_trusted_runtime_or_execution() {
+        isolate_global_config();
         let root = config_temp_dir("project-runtime");
         std::fs::create_dir_all(root.join(".eix")).unwrap();
         std::fs::write(
@@ -6751,6 +6800,7 @@ command_timeout_secs = 99999
 
     #[test]
     fn project_config_does_not_interpolate_files_or_environment() {
+        isolate_global_config();
         let root = config_temp_dir("project-interpolation");
         std::fs::create_dir_all(root.join(".eix")).unwrap();
         std::fs::write(root.join(".eix/secret.txt"), "leaked-secret").unwrap();

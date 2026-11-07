@@ -812,7 +812,7 @@ fn key_from_prefix(prefix: &str) -> Option<&str> {
         .strip_suffix(':')
         .or_else(|| key.strip_suffix('='))?
         .trim_end();
-    key = key.trim_start_matches(|ch| ch == '"' || ch == '\'').trim();
+    key = key.trim_start_matches(['"', '\'']).trim();
     (!key.is_empty()).then_some(key)
 }
 

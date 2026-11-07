@@ -896,7 +896,7 @@ fn double_clicking_a_cancelled_prompt_restores_it_to_the_input() {
 
     assert_eq!(app.input.text(), "dropped");
     assert!(
-        app.queues.get("s1").is_none(),
+        !app.queues.contains_key("s1"),
         "the cancelled row is removed after recall"
     );
     assert!(matches!(app.focus, Focus::Input));

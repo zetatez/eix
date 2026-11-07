@@ -8,14 +8,18 @@
 # formatter_defaults = true
 
 # --- Remote ----------------------------------------------------------------
-# TCP is enabled by default so another machine or container can attach.
-# The listener is plaintext: keep it behind an SSH tunnel or a TLS proxy, and
-# use a long random token. Set EIX_REMOTE_TOKEN in the environment that starts
-# eixd; the placeholder fails to load when the variable is unset.
-[server]
-tcp = "0.0.0.0:7420"
-http = "127.0.0.1:7421"
-token = "{env:EIX_REMOTE_TOKEN}"
+# Both listeners are off until you name an address. The TCP listener is
+# plaintext and every client must present `token`, so keep it behind an SSH
+# tunnel or a TLS proxy and use a long random token.
+#
+# Uncomment all three lines together: a listener with an empty token is
+# rejected at startup, and a `{env:...}` placeholder that names an unset
+# variable fails to load. Export EIX_REMOTE_TOKEN in the environment that
+# starts eixd before enabling the block.
+# [server]
+# tcp = "0.0.0.0:7420"
+# http = "127.0.0.1:7421"
+# token = "{env:EIX_REMOTE_TOKEN}"
 
 # --- Providers --------------------------------------------------------------
 # The table key is the model prefix. Exactly one provider sets default = true.

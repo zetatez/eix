@@ -764,10 +764,7 @@ impl Editor {
         // Terminals that do report the shift send `v`+SHIFT or `V`.
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && !key.modifiers.contains(KeyModifiers::ALT)
-            && match key.code {
-                KeyCode::Char('v') | KeyCode::Char('V') => true,
-                _ => false,
-            }
+            && matches!(key.code, KeyCode::Char('v') | KeyCode::Char('V'))
         {
             return Outcome::PasteClipboard;
         }

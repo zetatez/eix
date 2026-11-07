@@ -238,9 +238,13 @@ impl HostContext {
         eprintln!(
             "eix-plugin[{}] {level}: {}",
             self.name,
-            redact(&cap(message, 4096))
+            redact(&eix_core::truncate_ellipsis(message, 4096))
         );
-        self.logs.push(&self.name, level, &cap(message, 4096));
+        self.logs.push(
+            &self.name,
+            level,
+            &eix_core::truncate_ellipsis(message, 4096),
+        );
     }
 
     fn storage_scope(&self, params: &Value) -> Result<String> {
@@ -547,7 +551,7 @@ impl HostContext {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        let message = cap(message, 4096);
+        let message = eix_core::truncate_ellipsis(message, 4096);
         eprintln!("eix-plugin[{}] {level}: {}", self.name, redact(&message));
         self.emit(
             "plugin.notify",
@@ -1077,17 +1081,6 @@ fn wildcard(pattern: &str, text: &str) -> bool {
 fn hex_digest(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-fn cap(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 #[cfg(test)]

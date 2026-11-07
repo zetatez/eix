@@ -269,7 +269,7 @@ impl CloudProvider {
 
 /// Local models run in a helper process, so the daemon never links ONNX
 /// Runtime or CUDA. The helper protocol is documented in `docs/voice.md`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LocalAsrConfig {
     /// `whisper` | `sherpa`, or empty to pick automatically: sherpa
@@ -287,18 +287,6 @@ pub struct LocalAsrConfig {
     pub model_dir: Option<std::path::PathBuf>,
     /// Decoder threads. Zero keeps the helper's own default.
     pub threads: u32,
-}
-
-impl Default for LocalAsrConfig {
-    fn default() -> Self {
-        Self {
-            engine: String::new(),
-            command: None,
-            args: Vec::new(),
-            model_dir: None,
-            threads: 0,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

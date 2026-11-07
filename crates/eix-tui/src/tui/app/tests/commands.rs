@@ -1305,6 +1305,7 @@ fn session_picker_metadata_columns_align() {
 
 #[test]
 fn plugin_commands_join_the_menu_without_shadowing_builtins() {
+    isolate_config_dirs();
     let cwd = std::env::current_dir().unwrap();
     let commands = merge_commands(
         &cwd,
@@ -1796,6 +1797,7 @@ fn command_feedback_stays_out_of_toasts() {
 
 #[test]
 fn config_reload_refreshes_user_commands() {
+    isolate_config_dirs();
     let dir = std::env::temp_dir().join(format!(
         "eix-commands-{}-{}",
         std::process::id(),

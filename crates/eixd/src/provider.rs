@@ -862,7 +862,7 @@ async fn send_request(
         let body = response.text().await.unwrap_or_default();
         return Err(ProviderError::Api {
             status: status.as_u16(),
-            body: truncate(&body, 2048),
+            body: eix_core::truncate_ellipsis(&body, 2048),
             retry_after_secs,
         });
     }
@@ -1317,8 +1317,9 @@ where
     if data.is_empty() {
         return Ok(false);
     }
-    let value: Value = serde_json::from_str(data)
-        .map_err(|e| ProviderError::Decode(format!("{e}: {}", truncate(data, 512))))?;
+    let value: Value = serde_json::from_str(data).map_err(|e| {
+        ProviderError::Decode(format!("{e}: {}", eix_core::truncate_ellipsis(data, 512)))
+    })?;
     acc.saw_event = true;
 
     match value
@@ -1744,8 +1745,9 @@ where
     if data == "[DONE]" {
         return Ok(true);
     }
-    let value: Value = serde_json::from_str(data)
-        .map_err(|e| ProviderError::Decode(format!("{e}: {}", truncate(data, 512))))?;
+    let value: Value = serde_json::from_str(data).map_err(|e| {
+        ProviderError::Decode(format!("{e}: {}", eix_core::truncate_ellipsis(data, 512)))
+    })?;
     apply_gemini_event_value(&value, acc, on_delta)?;
     Ok(false)
 }
@@ -1902,8 +1904,9 @@ where
         return Ok(true);
     }
 
-    let value: Value = serde_json::from_str(data)
-        .map_err(|e| ProviderError::Decode(format!("{e}: {}", truncate(data, 512))))?;
+    let value: Value = serde_json::from_str(data).map_err(|e| {
+        ProviderError::Decode(format!("{e}: {}", eix_core::truncate_ellipsis(data, 512)))
+    })?;
     acc.saw_event = true;
 
     if let Some(error) = value.get("error") {
@@ -2219,17 +2222,6 @@ fn error_message(error: &Value) -> String {
         .unwrap_or_else(|| error.to_string())
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
-}
-
 fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     if let Some(value) = headers
         .get(reqwest::header::RETRY_AFTER)
@@ -2243,17 +2235,14 @@ fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         }
         // RFC 7231 allows an HTTP-date instead of a delta. Respect it so a
         // provider that says "retry after 12:00:05" is not retried too early.
-        for parsed in [
-            chrono::DateTime::parse_from_rfc2822(value),
-            chrono::DateTime::parse_from_rfc3339(value),
-        ] {
-            if let Ok(date) = parsed {
-                let secs = date
-                    .signed_duration_since(chrono::Utc::now())
-                    .num_seconds()
-                    .max(0);
-                return Some(secs as u64);
-            }
+        if let Ok(date) = chrono::DateTime::parse_from_rfc2822(value)
+            .or_else(|_| chrono::DateTime::parse_from_rfc3339(value))
+        {
+            let secs = date
+                .signed_duration_since(chrono::Utc::now())
+                .num_seconds()
+                .max(0);
+            return Some(secs as u64);
         }
     }
     headers

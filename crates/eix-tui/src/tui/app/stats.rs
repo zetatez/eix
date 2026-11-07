@@ -88,7 +88,7 @@ impl App {
         };
         let due = sidebar
             .requested
-            .map_or(true, |at| at.elapsed() >= STATS_REFRESH);
+            .is_none_or(|at| at.elapsed() >= STATS_REFRESH);
         if !due {
             return;
         }

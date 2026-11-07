@@ -1301,7 +1301,7 @@ fn a_cancelled_queue_row_can_be_recalled() {
     );
     assert_eq!(app.queue_len("s1"), 0, "the recalled row is gone");
     assert!(
-        app.queues.get("s1").is_none(),
+        !app.queues.contains_key("s1"),
         "an emptied queue is removed"
     );
 }

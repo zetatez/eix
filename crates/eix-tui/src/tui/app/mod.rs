@@ -2530,6 +2530,9 @@ pub struct App {
     /// Latest `model.list` catalog, kept for the prompt header's model,
     /// provider and variant labels.
     models: Vec<ModelInfo>,
+    /// Providers whose catalog fetch failed, as last reported. `/model` shows
+    /// them as rows so every reason is readable, never just the first.
+    model_warnings: Vec<String>,
     /// Latest `mcp.list` rows, used by the MCP picker's Space toggle.
     mcp_servers: Vec<eix_core::McpServerInfo>,
     sessions: Vec<Session>,
@@ -3154,7 +3157,15 @@ fn theme_preview(
 }
 
 /// Rows for `/model` and `/model-plan`. `@default` clears the session's pin.
-fn model_picker_items(models: &[eix_core::ModelInfo], command: &str) -> Vec<PickerItem> {
+///
+/// Providers whose catalog fetch failed are appended as header rows: a model
+/// missing from the list is usually a failed provider, and showing only the
+/// first reason in the status line leaves the rest undiscoverable.
+fn model_picker_items(
+    models: &[eix_core::ModelInfo],
+    command: &str,
+    warnings: &[String],
+) -> Vec<PickerItem> {
     let preview = format!(
         "Clear this session's {} override.\n\nUse /{command} to pin a model again.",
         if command == "model-plan" {
@@ -3215,6 +3226,20 @@ fn model_picker_items(models: &[eix_core::ModelInfo], command: &str) -> Vec<Pick
                     .with_preview(format!(
                         "{id}\n{} ({}) with reasoning variant `{variant}`.",
                         model.name, provider
+                    )),
+            );
+        }
+    }
+    if !warnings.is_empty() {
+        items.push(command_header("unavailable providers"));
+        for warning in warnings {
+            items.push(
+                PickerItem::new(format!("{COMMAND_HEADER_MARK}{warning}"))
+                    .with_label(warning.clone())
+                    .with_detail("catalog failed")
+                    .with_preview(format!(
+                        "{warning}\n\nThis provider contributes no models to the list.\n\
+                         Check the key with `eix auth list` and the endpoint with `eix provider list`."
                     )),
             );
         }

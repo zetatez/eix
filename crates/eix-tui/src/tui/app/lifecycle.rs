@@ -32,6 +32,7 @@ impl App {
             hello: None,
             subagent_concurrency: eix_core::DEFAULT_MAX_PARALLEL_SUBAGENTS,
             models: Vec::new(),
+            model_warnings: Vec::new(),
             mcp_servers: Vec::new(),
             sessions: Vec::new(),
             selected: 0,

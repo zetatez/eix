@@ -6660,7 +6660,7 @@ impl Daemon {
                 if text.is_empty() {
                     "[image]".to_string()
                 } else {
-                    truncate_ui(text.lines().next().unwrap_or(text), 80)
+                    eix_core::truncate_ellipsis(text.lines().next().unwrap_or(text), 80)
                 }
             });
         let mut text = match prompt {
@@ -8832,7 +8832,7 @@ impl Daemon {
                         }),
                     );
                 }
-                let reason = truncate_ui(&redact(&reason), 240);
+                let reason = eix_core::truncate_ellipsis(&redact(&reason), 240);
                 if recovering {
                     eprintln!(
                         "eixd: turn {turn_id} retry {attempt} (recovering, {kind}) in {}ms: {reason}",
@@ -9411,11 +9411,6 @@ impl Daemon {
         }
     }
 
-    /// Execute one read-only call without borrowing `messages`, so a whole
-    /// segment can be joined concurrently. Event recording and notifications
-    /// are the same as the sequential path. The permission decision was made
-    /// before the call joined the segment and is recorded here, so the
-    /// parallel path cannot bypass the approval pipeline.
     /// Refuse a repeated shell read of a range already returned in this turn.
     /// Only `exec_command` can be a tracked read; everything else passes.
     async fn duplicate_read(
@@ -9431,6 +9426,12 @@ impl Daemon {
         Ok(read_ledger.lock().await.observe(call, &session.cwd))
     }
 
+    /// Execute one read-only call without borrowing `messages`, so a whole
+    /// segment can be joined concurrently. Event recording and notifications
+    /// are the same as the sequential path. The permission decision was made
+    /// before the call joined the segment and is recorded here, so the
+    /// parallel path cannot bypass the approval pipeline.
+    #[allow(clippy::too_many_arguments)]
     async fn run_readonly_call(
         &self,
         session_id: &str,
@@ -10188,7 +10189,7 @@ impl Daemon {
                     output.push_str(&format!(
                         "\n- {}: {}",
                         hit.function.name,
-                        truncate_ui(hit.function.description.trim(), 200)
+                        eix_core::truncate_ellipsis(hit.function.description.trim(), 200)
                     ));
                     if !tools
                         .iter()
@@ -10874,7 +10875,7 @@ impl Daemon {
             eprintln!(
                 "eixd: tool {tool} transient failure; retry {attempt}/{TOOL_RETRY_ATTEMPTS} in {}ms: {}",
                 delay.as_millis(),
-                truncate_ui(&redact(&outcome.output), 160)
+                eix_core::truncate_ellipsis(&redact(&outcome.output), 160)
             );
             if sleep_cancellable(delay, cancel).await {
                 break;
@@ -14315,8 +14316,8 @@ impl CallSignature {
         let arguments = self.arguments.replace('\n', " ");
         format!(
             "`{}` {}",
-            truncate_ui(&self.tool, 60),
-            truncate_ui(arguments.trim(), 160)
+            eix_core::truncate_ellipsis(&self.tool, 60),
+            eix_core::truncate_ellipsis(arguments.trim(), 160)
         )
     }
 }
@@ -14510,17 +14511,6 @@ fn call_is_inspection(call: &ToolCall, cwd: &Path) -> bool {
             .is_some_and(|args| command_is_parallel_readonly(&args, cwd)),
         _ => false,
     }
-}
-
-fn truncate_ui(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 /// Read one newline-delimited frame into `buf`, without allocating more than
@@ -15409,7 +15399,7 @@ fn append_planning_note(messages: &mut Vec<ChatMessage>, plan: Option<&str>) {
 /// keeps a runaway plan from becoming expensive context on every round.
 fn planned_note(text: &str) -> Option<String> {
     let text = text.trim();
-    (!text.is_empty()).then(|| truncate_ui(&redact(text), MAX_PLANNER_NOTE_CHARS))
+    (!text.is_empty()).then(|| eix_core::truncate_ellipsis(&redact(text), MAX_PLANNER_NOTE_CHARS))
 }
 
 /// Keep a session in the same subdirectory when its auto-worktree is created.
@@ -16233,9 +16223,7 @@ fn pressure_threshold(config: &Config) -> f64 {
     // request, which trimming always brings to `<= 1.0`. A threshold above 1.0
     // (the old `trigger + 0.02` at the default trigger of 1.0) therefore never
     // fired in the normal path.
-    (config.context.auto_compact_threshold + 0.02)
-        .min(0.98)
-        .max(0.0)
+    (config.context.auto_compact_threshold + 0.02).clamp(0.0, 0.98)
 }
 
 /// `eix doctor` note for a system prompt over its sector threshold. The prompt

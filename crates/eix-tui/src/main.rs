@@ -3115,7 +3115,7 @@ async fn doctor(cli: &Cli) -> Result<()> {
             " (missing, defaults)"
         }
     ));
-    if let Some(exe) = std::env::current_exe().ok() {
+    if let Ok(exe) = std::env::current_exe() {
         let eixd = exe.with_file_name("eixd");
         lines.push(format!(
             "eixd     {}{}",

@@ -1,5 +1,32 @@
 use super::*;
 use eix_core::InputOption;
+
+/// Point the global skill/command/agent directories at a scratch directory.
+///
+/// `load_commands`, `load_skills` and `load_agents` read `EIX_CONFIG_DIR` and
+/// `XDG_CONFIG_HOME`, so without this a developer's own `~/.config/eix/cmds`
+/// leaks into a test and changes what the picker contains. The directory is
+/// created once per test binary: tests run in parallel and all observe the same
+/// empty global layer.
+fn isolate_config_dirs() {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "eix-tui-test-config-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::remove_var("EIX_CONFIG");
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("EIX_CONFIG_DIR", dir.join("eix"));
+        dir
+    });
+}
 fn app_with_panes(ids: &[&str]) -> App {
     let mut app = App::new(None);
     for id in ids {

@@ -864,7 +864,8 @@ impl PluginManager {
             && status.failures >= DEGRADED_AFTER_FAILURES
         {
             status.state = PluginState::Degraded;
-            let message = cap(error.unwrap_or("repeated backend failures"), 4096);
+            let message =
+                eix_core::truncate_ellipsis(error.unwrap_or("repeated backend failures"), 4096);
             status.error = Some(message.clone());
             drop(statuses);
             self.logs.push(name, "warn", &message);
@@ -1222,7 +1223,7 @@ impl PluginManager {
     /// Drop all state for a plugin that is being removed. The caller removes
     /// it from the config and deletes the installed files.
     pub async fn forget(&self, name: &str) {
-        self.stop(&name).await.ok();
+        self.stop(name).await.ok();
         self.specs.lock().await.remove(name);
         self.lifecycle.lock().await.remove(name);
         self.fingerprints.lock().await.remove(name);
@@ -1588,7 +1589,7 @@ impl PluginManager {
                             .and_then(Value::as_str)
                             .filter(|reason| !reason.trim().is_empty())
                             .unwrap_or("denied by plugin hook");
-                        return Some(cap(reason, 4096));
+                        return Some(eix_core::truncate_ellipsis(reason, 4096));
                     }
                 }
                 Err(err) => {
@@ -1645,7 +1646,7 @@ impl PluginManager {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(output) = value.get("output").and_then(Value::as_str) {
-                        current = cap(output, MAX_PLUGIN_OUTPUT);
+                        current = eix_core::truncate_ellipsis(output, MAX_PLUGIN_OUTPUT);
                         replaced = true;
                     }
                 }
@@ -1741,7 +1742,7 @@ impl PluginManager {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(reason) = hook_denial(&value) {
-                        return Some(cap(&reason, 4096));
+                        return Some(eix_core::truncate_ellipsis(&reason, 4096));
                     }
                 }
                 Err(err) => {
@@ -1788,7 +1789,7 @@ impl PluginManager {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(replacement) = value.get("summary").and_then(Value::as_str) {
                         if !replacement.trim().is_empty() {
-                            current = cap(replacement, MAX_PLUGIN_OUTPUT);
+                            current = eix_core::truncate_ellipsis(replacement, MAX_PLUGIN_OUTPUT);
                         }
                     }
                 }
@@ -1868,7 +1869,7 @@ impl PluginManager {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(reason) = turn_stop_reason(&value) {
-                        return Some(cap(&reason, 4096));
+                        return Some(eix_core::truncate_ellipsis(&reason, 4096));
                     }
                 }
                 Err(err) => {
@@ -2004,7 +2005,10 @@ impl PluginManager {
                     self.record_result(&tool.plugin, true, None).await;
                     ToolOutcome {
                         ok: result.ok && !result.is_error,
-                        output: cap(&result.to_text(), max_output_bytes.min(MAX_PLUGIN_OUTPUT)),
+                        output: eix_core::truncate_ellipsis(
+                            &result.to_text(),
+                            max_output_bytes.min(MAX_PLUGIN_OUTPUT),
+                        ),
                         duration_ms,
                     }
                 }
@@ -2689,17 +2693,6 @@ fn hook_denial(value: &Value) -> Option<String> {
             .unwrap_or("denied by plugin hook")
             .to_string()
     })
-}
-
-fn cap(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 #[cfg(test)]

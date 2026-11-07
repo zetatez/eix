@@ -1068,9 +1068,7 @@ impl App {
                         // A picked hunk in the diff picker is what Enter will
                         // stage, so the mark has to survive scrolling and
                         // filtering: it belongs to the row, not the cursor.
-                        if kind == PickerKind::Diff
-                            && picker.marks.iter().any(|mark| *mark == item.value)
-                        {
+                        if kind == PickerKind::Diff && picker.marks.contains(&item.value) {
                             spans.push(Span::styled(
                                 "✓ ",
                                 Style::default()

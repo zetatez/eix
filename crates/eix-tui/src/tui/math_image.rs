@@ -2621,8 +2621,10 @@ mod tests {
     /// clamped there as well.
     #[test]
     fn settings_carry_the_configured_thumbnail_width_ratio() {
-        let mut images = ImagesConfig::default();
-        images.thumbnail_width_ratio = 0.35;
+        let mut images = ImagesConfig {
+            thumbnail_width_ratio: 0.35,
+            ..ImagesConfig::default()
+        };
         let mermaid = MermaidConfig::default();
         assert_eq!(
             Settings::from_config(&MathConfig::default(), &images, &mermaid).thumbnail_width_ratio,

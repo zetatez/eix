@@ -1254,7 +1254,7 @@ fn editor_opens_a_picker_with_the_current_flavour_selected() {
         vec!["vim", "plain"]
     );
     assert_eq!(picker.selected, 0, "vim is the default");
-    assert!(app.input.is_plain() == false, "opening changes nothing");
+    assert!(!app.input.is_plain(), "opening changes nothing");
 
     // Enter on the plain row switches the prompt and closes the overlay.
     app.picker.as_mut().unwrap().selected = 1;

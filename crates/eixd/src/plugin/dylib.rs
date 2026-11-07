@@ -601,10 +601,13 @@ impl DylibHost {
         eprintln!(
             "eix-plugin[{}] {level}: {}",
             self.name,
-            redact(&cap_text(message, MAX_LOG))
+            redact(&eix_core::truncate_ellipsis(message, MAX_LOG))
         );
-        self.logs
-            .push(&self.name, level, &cap_text(message, MAX_LOG));
+        self.logs.push(
+            &self.name,
+            level,
+            &eix_core::truncate_ellipsis(message, MAX_LOG),
+        );
     }
 
     fn notify(&self, params: &Value) -> std::result::Result<Value, HostError> {
@@ -612,7 +615,7 @@ impl DylibHost {
             .get("level")
             .and_then(Value::as_str)
             .unwrap_or("info");
-        let message = cap_text(
+        let message = eix_core::truncate_ellipsis(
             params
                 .get("message")
                 .and_then(Value::as_str)
@@ -745,17 +748,6 @@ fn invalid(err: anyhow::Error) -> HostError {
 
 fn internal(err: anyhow::Error) -> HostError {
     HostError::new(abi::EIX_ERR_INTERNAL, format!("{err:#}"))
-}
-
-fn cap_text(text: &str, max: usize) -> String {
-    if text.len() <= max {
-        return text.to_string();
-    }
-    let mut end = max;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {

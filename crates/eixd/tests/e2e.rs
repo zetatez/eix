@@ -12404,11 +12404,45 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
 }
 
 fn temp_dir(label: &str) -> PathBuf {
+    isolate_global_config();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     std::env::temp_dir().join(format!("eix-e2e-{label}-{}-{nanos}", std::process::id()))
+}
+
+/// Keep the developer's own `~/.config/eix` out of every test.
+///
+/// The daemon loads skills, commands and agents from the global config
+/// directory when it builds a prompt, so a developer with a `~/.config/eix`
+/// installed would see their personal catalog leak into assertions about what
+/// the model was told. Every test starts with [`temp_dir`], which is the one
+/// chokepoint where this can run before any config read.
+///
+/// `EIX_CONFIG_DIR` is process-wide, so the directory is chosen once. Tests in
+/// this binary run in parallel; a test that started before the first
+/// `temp_dir` call could in principle observe the real path, but every test
+/// calls it before creating a daemon, so in practice the switch lands first.
+fn isolate_global_config() {
+    use std::sync::OnceLock;
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!(
+            "eix-e2e-config-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(dir.join("eix"));
+        // `EIX_CONFIG` outranks `EIX_CONFIG_DIR`, so it would win over this.
+        std::env::remove_var("EIX_CONFIG");
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("EIX_CONFIG_DIR", dir.join("eix"));
+        dir
+    });
 }
 
 /// Provider for the memory test: persist a note on the first call, then answer.

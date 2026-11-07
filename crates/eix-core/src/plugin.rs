@@ -1074,7 +1074,7 @@ impl UiNode {
                 }
                 if let Some(action) = submit {
                     out.push_str(&pad);
-                    out.push_str("[");
+                    out.push('[');
                     out.push_str(&action.label);
                     out.push_str("]\n");
                 }
@@ -1612,7 +1612,7 @@ pub fn target_matches_current(target: &str) -> bool {
         return true;
     }
     let parts: Vec<&str> = target
-        .split(|ch: char| ch == '-' || ch == '/' || ch == '_')
+        .split(['-', '/', '_'])
         .filter(|part| !part.is_empty())
         .collect();
     let os_ok = |part: &str| match std::env::consts::OS {

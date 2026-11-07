@@ -478,6 +478,7 @@ fn render_block(
 
 /// Join one rendered block onto another, collapsing the blank line that both
 /// sides may contribute. Rendering blocks separately must not change spacing.
+#[allow(clippy::too_many_arguments)]
 fn append_piece_parts(
     lines: &mut Vec<Line<'static>>,
     slots: &mut Vec<Option<Fold>>,
@@ -1301,6 +1302,7 @@ fn bubble_border_style(theme: Theme) -> Style {
 /// Draw a right-aligned rounded bubble around the rendered content. Padding
 /// and borders are normal spans, so click selection, search, and horizontal
 /// positioning all see exactly what is drawn.
+#[allow(clippy::too_many_arguments)]
 fn push_bubble(
     out: &mut Transcript,
     mut content: Vec<Line<'static>>,
@@ -2579,9 +2581,8 @@ fn tool_icon(tool: &str, arguments: &Value) -> &'static str {
 /// skipped. If nothing is recognized the generic command glyph is used.
 fn command_icon(command: &str) -> &'static str {
     for segment in command.split(['|', ';', '&']) {
-        let mut words = segment.split_whitespace();
         let mut skip_path = false;
-        while let Some(raw) = words.next() {
+        for raw in segment.split_whitespace() {
             let word = raw.trim_matches(|c: char| {
                 matches!(c, '(' | ')' | '{' | '}' | '!' | ';' | '$' | '\'' | '"')
             });
