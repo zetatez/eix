@@ -6489,23 +6489,10 @@ impl App {
         } else {
             (composer_inactive_border(theme), None)
         };
-        // The title carries only what the bands cannot say themselves: the
-        // working tree's line counts, a truncation mark and the live filter. The
-        // branch used to sit here too, but the status bar already names the
-        // checkout, so repeating it crowded the corner without adding anything.
-        let (added, removed) = self
-            .git_changes
-            .changes
-            .iter()
-            .filter(|change| change.counted)
-            .fold((0u32, 0u32), |(added, removed), change| {
-                (added + change.added, removed + change.removed)
-            });
-        let totals = if added + removed > 0 {
-            format!(" +{added} -{removed}")
-        } else {
-            String::new()
-        };
+        // The title carries only what the bands cannot say themselves: a
+        // truncation mark and the live filter. The line counts used to sit here
+        // too, but the file rows already carry their own +/- and the corner is
+        // quieter without the grand total.
         let truncated = if self.git_changes.truncated {
             " ·"
         } else {
@@ -6523,7 +6510,7 @@ impl App {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(border))
             .title(Span::styled(
-                format!("{totals}{truncated}{filter} "),
+                format!("{truncated}{filter} "),
                 Style::default().fg(if focused {
                     composer_focus(theme)
                 } else {
