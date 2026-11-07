@@ -32,16 +32,16 @@ use eix_core::{
     ImageAttachment, ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams,
     InputResult, IntegrationContinueParams, IntegrationListParams, IntegrationListResult,
     IntegrationState, IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult,
-    McpServerInfo, ModeParams, ModelListResult, ModelRole, ModelUseParams, ModelUseResult,
-    Notification, PatchApplyParams, PatchGetParams, PatchGetResult, PatchProposedPayload,
-    PatchRejectParams, PatchResult, PatchResultPayload, PatchReviseParams, PermissionAction,
-    PermissionRule, PickerParams, PickerPreviewParams, PickerPreviewResult, PluginCommandList,
-    PluginCommandRunParams, PluginListResult, PluginLogsParams, PluginSettingsResult,
-    PluginUiActionParams, PluginUiPickParams, PluginUiRenderParams, ProcessKillParams,
-    ProcessKillResult, ProcessList, ProcessListParams, ProcessOutputParams, ProviderAuthInfo,
-    RenameParams, Request, Response, RevertPayload, RevertTurnParams, RevertTurnResult,
-    RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult, RuleSource,
-    ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+    McpServerInfo, ModeParams, ModelListParams, ModelListResult, ModelRole, ModelUseParams,
+    ModelUseResult, Notification, PatchApplyParams, PatchGetParams, PatchGetResult,
+    PatchProposedPayload, PatchRejectParams, PatchResult, PatchResultPayload, PatchReviseParams,
+    PermissionAction, PermissionRule, PickerParams, PickerPreviewParams, PickerPreviewResult,
+    PluginCommandList, PluginCommandRunParams, PluginListResult, PluginLogsParams,
+    PluginSettingsResult, PluginUiActionParams, PluginUiPickParams, PluginUiRenderParams,
+    ProcessKillParams, ProcessKillResult, ProcessList, ProcessListParams, ProcessOutputParams,
+    ProviderAuthInfo, RenameParams, Request, Response, RevertPayload, RevertTurnParams,
+    RevertTurnResult, RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult,
+    RuleSource, ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
     ScheduleRemoveResult, ServerMessage, Session, SessionAgentParams, SessionArchiveParams,
     SessionCdParams, SessionExport, SessionExportResult, SessionId, SessionImportParams,
     SessionList, SessionMode, SessionModelParams, SessionOrigin, SessionReadyParams, SessionRef,
@@ -1350,6 +1350,9 @@ struct ModelCatalogCache {
     fetched_at: Option<Instant>,
     models: Vec<eix_core::ModelInfo>,
     warnings: Vec<String>,
+    /// Set while a background refresh is in flight, so opening `/model`
+    /// repeatedly does not start several crawls of the same providers.
+    refreshing: bool,
 }
 
 /// Outcome of offering to re-run a sandbox-denied command with more
@@ -4359,9 +4362,19 @@ impl Daemon {
                 })?)
             }
             "model.list" => {
-                let (models, warnings) = self.model_catalog().await;
+                // `model.list` had no parameters before `refresh` existed, so
+                // older SDKs and scripts still send JSON null. Treat that as
+                // "no refresh" instead of rejecting them, while a malformed
+                // object keeps surfacing as `invalid_params`.
+                let params: ModelListParams = if request.params.is_null() {
+                    ModelListParams::default()
+                } else {
+                    parse_params(request.params.clone())?
+                };
+                let (models, warnings, stale) = self.model_catalog(params.refresh).await;
                 Ok(serde_json::to_value(ModelListResult {
                     models,
+                    stale,
                     warnings,
                     default_model: self.default_model(),
                     providers: self.provider_auth_info(),
@@ -7588,7 +7601,7 @@ impl Daemon {
                         .filter(|name| !name.is_empty())
                         .unwrap_or(key)
                         .to_string(),
-                    kind: provider.kind.label().to_string(),
+                    kind: provider.kind().label().to_string(),
                     authenticated,
                     source,
                 }
@@ -7643,11 +7656,20 @@ impl Daemon {
             .max(1_024)
     }
 
-    async fn model_catalog(&self) -> (Vec<eix_core::ModelInfo>, Vec<String>) {
+    /// Merged catalog for `/model`.
+    ///
+    /// A warm cache answers immediately. A cache past its refresh interval is
+    /// returned as-is with `stale = true` while a background crawl runs, so
+    /// opening the picker never waits on a slow provider. `refresh` forces the
+    /// crawl and waits for it, which is what the picker's `r` key does.
+    async fn model_catalog(
+        self: &Arc<Self>,
+        refresh: bool,
+    ) -> (Vec<eix_core::ModelInfo>, Vec<String>, bool) {
         const CACHE_TTL: Duration = Duration::from_secs(300);
         const FAILED_CACHE_TTL: Duration = Duration::from_secs(30);
         {
-            let cache = self.model_catalog.lock().await;
+            let mut cache = self.model_catalog.lock().await;
             let ttl = if cache.warnings.is_empty() {
                 CACHE_TTL
             } else {
@@ -7655,23 +7677,62 @@ impl Daemon {
                 // catalog, without hammering it on every picker open.
                 FAILED_CACHE_TTL
             };
-            if cache
+            let fresh = cache
                 .fetched_at
-                .is_some_and(|fetched| fetched.elapsed() < ttl)
-            {
-                return (cache.models.clone(), cache.warnings.clone());
+                .is_some_and(|fetched| fetched.elapsed() < ttl);
+            if fresh && !refresh {
+                return (cache.models.clone(), cache.warnings.clone(), false);
             }
+            // Serve the previous crawl while the next one runs. A local model
+            // server that is thinking or a provider that is slow would
+            // otherwise freeze the picker for the whole fetch timeout.
+            if !refresh && !cache.models.is_empty() {
+                let stale = (cache.models.clone(), cache.warnings.clone());
+                if !cache.refreshing {
+                    cache.refreshing = true;
+                    drop(cache);
+                    let daemon = Arc::clone(self);
+                    tokio::spawn(async move {
+                        let (models, warnings) = daemon.crawl_catalog().await;
+                        daemon.publish_catalog(models, warnings).await;
+                    });
+                }
+                return (stale.0, stale.1, true);
+            }
+            cache.refreshing = true;
         }
 
+        let (models, warnings) = self.crawl_catalog().await;
+        self.publish_catalog(models, warnings).await
+    }
+
+    /// Query every provider plus the configured rows. Never touches the cache;
+    /// callers publish the result so an in-flight crawl and a forced refresh
+    /// cannot interleave into a half-written row set.
+    async fn crawl_catalog(&self) -> (Vec<eix_core::ModelInfo>, Vec<String>) {
         let config = self.config.load_full();
         let configured = config.models();
         let (fetched, warnings) = crate::model_catalog::fetch_all(&config, &self.auth).await;
-        let models = crate::model_catalog::merge(configured, fetched);
+        (crate::model_catalog::merge(configured, fetched), warnings)
+    }
+
+    async fn publish_catalog(
+        &self,
+        models: Vec<eix_core::ModelInfo>,
+        warnings: Vec<String>,
+    ) -> (Vec<eix_core::ModelInfo>, Vec<String>, bool) {
         let mut cache = self.model_catalog.lock().await;
         cache.fetched_at = Some(Instant::now());
         cache.models = models.clone();
         cache.warnings = warnings.clone();
-        (models, warnings)
+        cache.refreshing = false;
+        drop(cache);
+        // Frontends showing the stale rows can replace them without polling.
+        self.emit_value(
+            "model.catalog",
+            json!({ "models": models, "warnings": warnings }),
+        );
+        (models, warnings, false)
     }
 
     /// Re-read the config layers and rebuild the provider. Existing sessions

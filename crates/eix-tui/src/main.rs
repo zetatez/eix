@@ -45,6 +45,7 @@ async fn main() -> Result<()> {
         Command::Plugin(cmd) => plugin_command(&cli, cmd).await,
         Command::Auth(cmd) => auth_command(&cli, cmd).await,
         Command::Model(cmd) => model_command(&cli, cmd).await,
+        Command::Provider(cmd) => provider_command(&cli, cmd).await,
         Command::Pair(cmd) => pair_command(&cli, cmd).await,
         Command::Acp => {
             acp::run(
@@ -270,6 +271,7 @@ enum Command {
     Plugin(PluginCmd),
     Auth(AuthCmd),
     Model(ModelCmd),
+    Provider(ProviderCmd),
     Pair(PairCmd),
     Acp,
     Doctor,
@@ -342,9 +344,40 @@ enum AuthCmd {
 #[derive(Clone)]
 enum ModelCmd {
     /// Show the daemon's current default model and provider auth state.
-    Show { json: bool, all: bool },
+    /// `refresh` bypasses the daemon's catalog cache for this call.
+    Show {
+        json: bool,
+        all: bool,
+        refresh: bool,
+    },
     /// Switch the daemon's runtime default model.
     Use { model: Option<String> },
+}
+
+/// Add, inspect or remove a `[providers.*]` table without hand-editing TOML.
+#[derive(Clone)]
+enum ProviderCmd {
+    /// Write a provider table (and optionally store its key).
+    Add {
+        /// Table key. Defaults to the preset key or a slug of the base URL.
+        name: Option<String>,
+        /// Preset to start from, e.g. `anthropic`, `moonshot`, `ollama`.
+        preset: Option<String>,
+        base_url: Option<String>,
+        model: Option<String>,
+        kind: Option<String>,
+        api_key: Option<String>,
+        /// Read the key from stdin instead of the terminal.
+        stdin: bool,
+        /// Make this provider the default one.
+        default: bool,
+    },
+    /// Every configured provider with its protocol and credential source.
+    List { json: bool },
+    /// Remove a provider table. The stored credential is left alone.
+    Remove { name: String },
+    /// Built-in presets: endpoint, protocol and a suggested model.
+    Presets { json: bool },
 }
 
 #[derive(Clone)]
@@ -794,13 +827,14 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
         "model" => {
             let json = take_switch(&mut args, "--json");
             let all = take_switch(&mut args, "--all");
+            let refresh = take_switch(&mut args, "--refresh");
             let first = args.first().cloned();
             match first.as_deref() {
                 None | Some("show") | Some("list") | Some("ls") => {
                     if !args.is_empty() {
                         args.remove(0);
                     }
-                    Ok(Command::Model(ModelCmd::Show { json, all }))
+                    Ok(Command::Model(ModelCmd::Show { json, all, refresh }))
                 }
                 Some("default") | Some("reset") => {
                     Ok(Command::Model(ModelCmd::Use { model: None }))
@@ -814,8 +848,53 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
                     model: Some(other.to_string()),
                 })),
                 Some(other) => bail!(
-                    "usage: eix model [show | use <provider/model> | default] (got {other:?})"
+                    "usage: eix model [show | list | use <provider/model> | default] (got {other:?})"
                 ),
+            }
+        }
+        "provider" => {
+            let sub = args
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: eix provider <add|list|remove|presets>"))?;
+            args.remove(0);
+            match sub.as_str() {
+                "add" | "new" => {
+                    let preset = take_flag(&mut args, "--preset")?;
+                    let base_url = take_flag(&mut args, "--base-url")?;
+                    let model = take_flag(&mut args, "--model")?;
+                    let kind = take_flag(&mut args, "--kind")?;
+                    let api_key = take_flag(&mut args, "--api-key")?;
+                    let stdin = take_switch(&mut args, "--stdin");
+                    let default = take_switch(&mut args, "--default");
+                    let name = args.first().cloned();
+                    Ok(Command::Provider(ProviderCmd::Add {
+                        name,
+                        preset,
+                        base_url,
+                        model,
+                        kind,
+                        api_key,
+                        stdin,
+                        default,
+                    }))
+                }
+                "list" | "ls" | "status" => {
+                    let json = take_switch(&mut args, "--json");
+                    Ok(Command::Provider(ProviderCmd::List { json }))
+                }
+                "remove" | "rm" | "delete" => {
+                    let name = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("usage: eix provider remove <name>"))?;
+                    Ok(Command::Provider(ProviderCmd::Remove { name }))
+                }
+                "presets" | "templates" => {
+                    let json = take_switch(&mut args, "--json");
+                    Ok(Command::Provider(ProviderCmd::Presets { json }))
+                }
+                other => bail!("usage: eix provider <add|list|remove|presets> (got {other:?})"),
             }
         }
         "mcp" => {
@@ -2467,7 +2546,7 @@ async fn auth_command(cli: &Cli, cmd: AuthCmd) -> Result<()> {
                 rows.push(json!({
                     "provider": key,
                     "name": spec.name.as_deref().unwrap_or(key),
-                    "kind": spec.kind.label(),
+                    "kind": spec.kind().label(),
                     "model": spec.model.clone(),
                     "default": spec.default,
                     "authenticated": authenticated,
@@ -2621,28 +2700,32 @@ impl Drop for EchoGuard {
 async fn model_command(cli: &Cli, cmd: ModelCmd) -> Result<()> {
     let mut client = cli.connect().await?;
     match cmd {
-        ModelCmd::Show { json, all } => {
-            let value = client.request("model.list", Value::Null).await?;
+        ModelCmd::Show { json, all, refresh } => {
+            let value = client
+                .request("model.list", json!({ "refresh": refresh }))
+                .await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&value)?);
                 return Ok(());
             }
             let result: eix_core::ModelListResult = serde_json::from_value(value)?;
             println!("default  {}", result.default_model);
+            if result.stale {
+                println!("catalog  stale (refreshing in the background; rerun with --refresh)");
+            }
+            for warning in &result.warnings {
+                println!("warning  {warning}");
+            }
             if !result.providers.is_empty() {
                 println!();
                 println!("{:<16} {:<10} AUTH", "PROVIDER", "KIND");
                 for provider in &result.providers {
+                    // `source` already says whether a credential exists
+                    // (`missing`, `store:api-key`, `config`, `env:NAME`), so
+                    // prefixing it with "missing · " would print it twice.
                     println!(
-                        "{:<16} {:<10} {}{}",
-                        provider.key,
-                        provider.kind,
-                        if provider.authenticated {
-                            ""
-                        } else {
-                            "missing · "
-                        },
-                        provider.source,
+                        "{:<16} {:<10} {}",
+                        provider.key, provider.kind, provider.source,
                     );
                 }
             }
@@ -2671,6 +2754,244 @@ async fn model_command(cli: &Cli, cmd: ModelCmd) -> Result<()> {
             println!("default model: {}", result.model);
             Ok(())
         }
+    }
+}
+
+/// Add, list or remove a provider without hand-editing TOML.
+///
+/// Adding a provider is the one step that used to require reading the docs:
+/// `eix auth login` refuses a provider that is not already in `[providers]`.
+/// A preset supplies the endpoint, protocol and a suggested model, so the
+/// common case is one command plus the key.
+async fn provider_command(cli: &Cli, cmd: ProviderCmd) -> Result<()> {
+    let store = eixd::auth::Store::under_data_dir(&cli.data_dir);
+    let config = Config::load(cli.config_path.as_deref())?;
+    match cmd {
+        ProviderCmd::Presets { json } => {
+            let rows: Vec<Value> = eix_core::provider_presets()
+                .iter()
+                .map(|preset| {
+                    json!({
+                        "key": preset.key,
+                        "name": preset.name,
+                        "base_url": preset.base_url,
+                        "kind": preset.kind,
+                        "model": preset.model,
+                        "api_key_env": preset.api_key_env,
+                    })
+                })
+                .collect();
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!(
+                "{:<16} {:<24} {:<9} {:<28} MODEL",
+                "KEY", "NAME", "KIND", "BASE URL"
+            );
+            for preset in eix_core::provider_presets() {
+                println!(
+                    "{:<16} {:<24} {:<9} {:<28} {}",
+                    preset.key,
+                    truncate(preset.name, 24),
+                    preset.kind,
+                    truncate(preset.base_url, 28),
+                    preset.model,
+                );
+            }
+            Ok(())
+        }
+        ProviderCmd::List { json } => {
+            let mut rows = Vec::new();
+            for (key, spec) in &config.providers {
+                let (authenticated, source) = credential_source(&store, key, spec);
+                rows.push(json!({
+                    "provider": key,
+                    "name": spec.name.as_deref().unwrap_or(key),
+                    "kind": spec.kind().label(),
+                    "base_url": spec.base_url,
+                    "model": spec.model,
+                    "default": spec.default,
+                    "authenticated": authenticated,
+                    "source": source,
+                }));
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            println!(
+                "{:<16} {:<9} {:<8} {:<30} AUTH",
+                "PROVIDER", "KIND", "DEFAULT", "BASE URL"
+            );
+            for row in &rows {
+                // Same as `model show`: the source label is the answer, and a
+                // second "missing" prefix only repeats it.
+                println!(
+                    "{:<16} {:<9} {:<8} {:<30} {}",
+                    row["provider"].as_str().unwrap_or_default(),
+                    row["kind"].as_str().unwrap_or_default(),
+                    if row["default"].as_bool().unwrap_or(false) {
+                        "yes"
+                    } else {
+                        "-"
+                    },
+                    truncate(row["base_url"].as_str().unwrap_or_default(), 30),
+                    row["source"].as_str().unwrap_or_default(),
+                );
+            }
+            Ok(())
+        }
+        ProviderCmd::Remove { name } => {
+            let path = config.remove_provider(&name)?;
+            println!("removed providers.{name} from {}", path.display());
+            if store.load(&name)?.is_some() {
+                println!(
+                    "note: the stored credential is kept; run `eix auth logout {name}` to drop it"
+                );
+            }
+            Ok(())
+        }
+        ProviderCmd::Add {
+            name,
+            preset,
+            base_url,
+            model,
+            kind,
+            api_key,
+            stdin,
+            default,
+        } => {
+            // A preset fills every field the user did not pass explicitly.
+            let preset = match preset.as_deref() {
+                Some(name) => Some(eix_core::provider_preset(name).with_context(|| {
+                    let known: Vec<&str> = eix_core::provider_presets()
+                        .iter()
+                        .map(|preset| preset.key)
+                        .collect();
+                    format!("unknown preset {name:?} (available: {})", known.join(", "))
+                })?),
+                // `eix provider add anthropic` uses the positional name as a
+                // preset too, so the short form keeps working.
+                None => name.as_deref().and_then(eix_core::provider_preset),
+            };
+            let key = name
+                .clone()
+                .or_else(|| preset.map(|preset| preset.key.to_string()))
+                .or_else(|| base_url.as_deref().map(slug_from_url))
+                .context(
+                    "usage: eix provider add <name> [--preset P] [--base-url URL] [--model M]",
+                )?;
+            if config.providers.contains_key(&key) && !default {
+                // Re-running `add` is how a user edits an endpoint, so this is
+                // not an error; only say so instead of silently overwriting.
+                println!("updating the existing provider {key:?}");
+            }
+            let base_url = base_url
+                .or_else(|| preset.map(|preset| preset.base_url.to_string()))
+                .with_context(|| {
+                    format!("providers.{key}.base_url is required (no preset supplies one)")
+                })?;
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                bail!("--base-url must start with http:// or https:// (got {base_url:?})");
+            }
+            let kind = match kind.as_deref() {
+                Some(label) => Some(parse_provider_kind(label)?),
+                None => preset
+                    .map(|preset| parse_provider_kind(preset.kind))
+                    .transpose()?,
+            };
+            let mut provider = config.providers.get(&key).cloned().unwrap_or_default();
+            provider.base_url = base_url;
+            if let Some(model) = model {
+                provider.model = model;
+            } else if provider.model.trim().is_empty() {
+                if let Some(preset) = preset {
+                    provider.model = preset.model.to_string();
+                }
+            }
+            if provider.name.is_none() {
+                provider.name =
+                    Some(preset.map_or_else(|| key.clone(), |preset| preset.name.to_string()));
+            }
+            if let Some(kind) = kind {
+                provider.kind = Some(kind);
+            }
+            if provider.api_key_env.trim().is_empty() {
+                if let Some(preset) = preset {
+                    provider.api_key_env = preset.api_key_env.to_string();
+                }
+            }
+            let path = config.write_provider(&key, &provider)?;
+            println!("wrote providers.{key} to {}", path.display());
+            if default {
+                let path = config.set_default_provider(&key)?;
+                println!("providers.{key} is now the default ({})", path.display());
+            }
+
+            // Store the key when it was supplied, so `eix provider add` is the
+            // whole setup instead of a second `eix auth login` step.
+            let key_value = match api_key {
+                Some(key) => Some(key),
+                None if stdin => Some(read_stdin_secret()?),
+                None if io::stdin().is_terminal() && !provider.api_key_env.is_empty() => {
+                    let prompt = format!("API key for {key} (empty to skip): ");
+                    match prompt_secret(&prompt) {
+                        Ok(value) if !value.is_empty() => Some(value),
+                        _ => None,
+                    }
+                }
+                None => None,
+            };
+            if let Some(value) = key_value {
+                store.save_api_key(&key, &value)?;
+                println!(
+                    "saved the API key for {key} to {}",
+                    store.token_path(&key).display()
+                );
+            } else if provider.api_key_env.trim().is_empty() {
+                println!(
+                    "no credential needed; set api_key_env or run `eix auth login {key}` later"
+                );
+            } else {
+                println!(
+                    "no key stored; run `eix auth login {key}` or set ${}",
+                    provider.api_key_env.trim()
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Provider table key derived from an endpoint: the host's first label.
+fn slug_from_url(base_url: &str) -> String {
+    let host = base_url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(base_url)
+        .split('/')
+        .next()
+        .unwrap_or(base_url);
+    let slug: String = host
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '-' })
+        .collect();
+    let slug = slug.trim_matches('-').replace("--", "-");
+    if slug.is_empty() {
+        "custom".to_string()
+    } else {
+        slug
+    }
+}
+
+fn parse_provider_kind(label: &str) -> Result<eix_core::ProviderKind> {
+    match label.trim().to_ascii_lowercase().as_str() {
+        "openai" | "openai-compatible" | "compatible" => Ok(eix_core::ProviderKind::OpenAi),
+        "anthropic" | "claude" => Ok(eix_core::ProviderKind::Anthropic),
+        "gemini" | "google" => Ok(eix_core::ProviderKind::Gemini),
+        "deepseek" | "deepseek-messages" => Ok(eix_core::ProviderKind::DeepSeek),
+        other => bail!("unknown provider kind {other:?} (openai, anthropic, gemini, deepseek)"),
     }
 }
 
@@ -3716,7 +4037,13 @@ COMMANDS:
                                store an API key or run the provider's OAuth flow
     auth list [--json]         show providers and where each credential comes from
     auth logout PROVIDER       remove a stored provider credential
-    model [show] [--all] [--json]
+    provider add NAME [--preset P] [--base-url URL] [--model M] [--kind K]
+                   [--api-key KEY | --stdin] [--default]
+                               add or update a [providers.*] table and its key
+    provider list [--json]     endpoint, protocol and credential source per provider
+    provider presets [--json]  built-in endpoints and suggested models
+    provider remove NAME       drop a provider table (the key stays stored)
+    model [show] [--all] [--json] [--refresh]
                                show the daemon default and provider auth state
     model use PROVIDER/MODEL   switch the daemon default at runtime
     model default              restore the configured default model
@@ -3884,9 +4211,10 @@ mod tests {
     #[test]
     fn model_parses_show_and_runtime_switch() {
         match parse_command("model".to_string(), Vec::new()).unwrap() {
-            Command::Model(ModelCmd::Show { json, all }) => {
+            Command::Model(ModelCmd::Show { json, all, refresh }) => {
                 assert!(!json);
                 assert!(!all);
+                assert!(!refresh);
             }
             _ => panic!("expected model show"),
         }
@@ -3900,7 +4228,7 @@ mod tests {
         )
         .unwrap()
         {
-            Command::Model(ModelCmd::Show { json, all }) => {
+            Command::Model(ModelCmd::Show { json, all, .. }) => {
                 assert!(json);
                 assert!(all);
             }

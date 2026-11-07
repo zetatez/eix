@@ -1998,12 +1998,14 @@ Configured models plus provider auth status. Scope: `read`. Read-only.
 curl -s "$EIX/rpc" \
   -H "Authorization: Bearer $EIX_TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"id":1,"jsonrpc":"2.0","method":"model.list","params":{}}'
+  -d '{"id":1,"jsonrpc":"2.0","method":"model.list","params":{"refresh":false}}'
 ```
 
 **Parameters**
 
-_No parameters._
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `refresh` | boolean | no | Ignore the cached catalog and crawl every provider now |
 
 **Response**
 

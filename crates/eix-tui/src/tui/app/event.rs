@@ -40,6 +40,70 @@ pub(super) fn prune_pasted_images(
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 impl App {
+    /// Replace the cached catalog and, when the picker is open, its rows.
+    ///
+    /// Both the `model.list` reply and the daemon's background
+    /// `model.catalog` notification land here, so a stale list that was shown
+    /// immediately is replaced in place instead of restarting the picker.
+    pub(super) fn apply_model_catalog(
+        &mut self,
+        models: Vec<ModelInfo>,
+        warnings: Vec<String>,
+        stale: bool,
+    ) {
+        let count = models.len();
+        self.models = models;
+        let plan_kind = self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| picker.kind == PickerKind::PlanModels);
+        let command = if plan_kind { "model-plan" } else { "model" };
+        let current = self.focused_view().and_then(|view| {
+            if plan_kind {
+                view.session.plan_model.clone()
+            } else {
+                view.session.model.clone()
+            }
+        });
+        let items = model_picker_items(&self.models, command);
+        let selected = current
+            .as_deref()
+            .and_then(|model| {
+                let (base, variant) = split_model_variant(model);
+                items
+                    .iter()
+                    .position(|item| item.value == model)
+                    .or_else(|| {
+                        (variant == Some("none"))
+                            .then(|| items.iter().position(|item| item.value == base))
+                            .flatten()
+                    })
+            })
+            .unwrap_or(0);
+        if let Some(picker) = &mut self.picker {
+            if matches!(picker.kind, PickerKind::Models | PickerKind::PlanModels) {
+                picker.set_items(items);
+                picker.selected = selected;
+                picker.loading = false;
+            }
+        }
+        // The status line still records the outcome while the picker is open:
+        // a provider that failed is the reason a model is missing, and the
+        // overlay suppresses the rendered status unless it is about a warning
+        // the user needs. `stale` says the rows on screen are being replaced.
+        self.status = format!("{count} model(s)");
+        if stale {
+            self.status.push_str(" · refreshing catalog");
+        }
+        if let Some(warning) = warnings.first() {
+            self.status.push_str(&format!(" · {warning}"));
+        }
+        if warnings.len() > 1 {
+            self.status
+                .push_str(&format!(" (+{} more)", warnings.len() - 1));
+        }
+    }
+
     pub fn handle_paste(&mut self, text: &str) {
         // Some terminals swallow Ctrl-V themselves and forward only the paste
         // event. A clipboard holding nothing but an image reaches us as an
@@ -604,7 +668,7 @@ impl App {
                 self.hello = Some(hello);
                 // Fetch the catalog once so the prompt header can show the
                 // raw model id and provider before `/model` is opened.
-                let _ = tx.send(Command::ListModels);
+                let _ = tx.send(Command::ListModels { refresh: false });
                 let _ = tx.send(Command::ListIntegrations);
             }
             Event::Integrations(integrations) => {
@@ -833,52 +897,14 @@ impl App {
                 models,
                 warnings,
                 default_model,
+                stale,
             } => {
                 if !default_model.is_empty() {
                     if let Some(hello) = self.hello.as_mut() {
                         hello.model = default_model;
                     }
                 }
-                let count = models.len();
-                self.models = models;
-                let plan_kind = self
-                    .picker
-                    .as_ref()
-                    .is_some_and(|picker| picker.kind == PickerKind::PlanModels);
-                let command = if plan_kind { "model-plan" } else { "model" };
-                let current = self.focused_view().and_then(|view| {
-                    if plan_kind {
-                        view.session.plan_model.clone()
-                    } else {
-                        view.session.model.clone()
-                    }
-                });
-                let items = model_picker_items(&self.models, command);
-                let selected = current
-                    .as_deref()
-                    .and_then(|model| {
-                        let (base, variant) = split_model_variant(model);
-                        items
-                            .iter()
-                            .position(|item| item.value == model)
-                            .or_else(|| {
-                                (variant == Some("none"))
-                                    .then(|| items.iter().position(|item| item.value == base))
-                                    .flatten()
-                            })
-                    })
-                    .unwrap_or(0);
-                if let Some(picker) = &mut self.picker {
-                    if matches!(picker.kind, PickerKind::Models | PickerKind::PlanModels) {
-                        picker.set_items(items);
-                        picker.selected = selected;
-                        picker.loading = false;
-                    }
-                }
-                self.status = format!("{count} model(s)");
-                if let Some(warning) = warnings.first() {
-                    self.status.push_str(&format!(" · {warning}"));
-                }
+                self.apply_model_catalog(models, warnings, stale);
             }
             Event::Agents(agents) => {
                 if let Some(picker) = &mut self.picker {

@@ -82,16 +82,62 @@ api_key_env = "OPENAI_API_KEY"
 | `name`        | Display name                                          |
 | `base_url`    | Endpoint root                                         |
 | `model`       | Default model for this provider                       |
-| `kind`        | `openai` (default), `anthropic`, `gemini`, `deepseek` |
+| `kind`        | `openai`, `anthropic`, `gemini`, `deepseek`; inferred from `base_url` when omitted |
 | `api_key`     | Literal key; keep it out of a shared config           |
 | `api_key_env` | Name of the environment variable holding the key      |
+| `include_models` / `exclude_models` | Catalogue filters for `/model` (see below) |
+| `variants`    | Reasoning levels offered as `model#variant`           |
+
+`eix provider add <name>` writes the table for you, so the common setup is one command:
+
+```sh
+eix provider presets                  # key, endpoint, protocol and a suggested model
+eix provider add anthropic            # or --preset moonshot, --base-url, --model, --kind
+eix auth login anthropic              # or --api-key / --stdin
+eix provider list                     # endpoint, protocol and where each key comes from
+```
 
 Prefer `eix auth login <name>` over writing keys: the credential then lives in the data directory,
 not the config. `api_key_env` is for CI and containers.
 
 Native protocols (`anthropic`, `gemini`, `deepseek`) speak each vendor's own API and need
-`max_output_tokens` in `[provider_runtime]`. The OpenAI-compatible `kind` covers OpenAI, OpenRouter,
-Groq, xAI, Ollama, and anything else exposing `/v1`.
+`max_output_tokens` in `[provider_runtime]`. The protocol is inferred from a well-known `base_url`
+(`api.anthropic.com`, `generativelanguage.googleapis.com`, a DeepSeek `/anthropic` endpoint); set
+`kind` explicitly when a proxy hides the vendor host. The OpenAI-compatible `kind` covers OpenAI,
+OpenRouter, Groq, xAI, Mistral, Moonshot, Zhipu, DashScope, Together, Ollama, and anything else
+exposing `/v1`.
+
+### Model catalog
+
+`/model` lists the default model, every `[[models]]` entry, and each provider's own `GET /models`
+result. Catalog behaviour:
+
+- Credentials follow the protocol: `x-api-key` for Anthropic/DeepSeek, `x-goog-api-key` for Gemini
+  (plus `anthropic-version` on every native Messages request, OAuth included), `Bearer` otherwise.
+  A stored OAuth token is refreshed before the catalog request, like on the chat path.
+- Anthropic and Gemini catalogs are paginated and followed to the last page; OpenAI-compatible
+  servers return the whole list in one response.
+- A remote provider that names `api_key_env` but has no key is skipped with a warning instead of
+  spending a request on a guaranteed 401. Loopback endpoints (Ollama, vLLM) are always probed.
+- Non-chat entries (embedding, speech, image, moderation) are filtered out. `include_models`
+  overrides that filter when non-empty; `exclude_models` always wins. Patterns are
+  case-insensitive substrings, and `*` matches any run of characters:
+
+```toml
+[providers.openrouter]
+include_models = ["anthropic/*", "openai/gpt-5*"]
+exclude_models = ["embed"]
+variants = ["low", "medium", "high"]
+```
+
+- Prices and context windows from the provider win. When a provider reports neither (OpenAI) or
+  only the window (Gemini), a built-in table fills the gap for well-known families; an explicit
+  `[[models]]` entry still overrides both. Reasoning `variants` come from `supported_parameters`
+  when a provider advertises them, otherwise from the `variants` key.
+- The merged catalog is cached for five minutes (thirty seconds when a provider failed). A stale
+  cache is served immediately while a background crawl runs, so opening `/model` never waits on a
+  slow provider. `Ctrl-R` inside the picker forces a refresh; `eix model list --refresh` does the
+  same from the CLI.
 
 ### OAuth providers
 

@@ -967,7 +967,15 @@ pub fn specs() -> Vec<MethodSpec> {
         d(
             "model.list",
             "Configured models plus provider auth status.",
-            obj(&[], json!({})),
+            obj(
+                &[],
+                json!({
+                    "refresh": {
+                        "type": "boolean",
+                        "description": "Ignore the cached catalog and crawl every provider now"
+                    }
+                }),
+            ),
             obj(
                 &["models"],
                 json!({
@@ -988,6 +996,7 @@ pub fn specs() -> Vec<MethodSpec> {
                             }),
                         )
                     },
+                    "stale": { "type": "boolean" },
                     "warnings": { "type": "array", "items": { "type": "string" } },
                     "default_model": { "type": "string" },
                     "providers": {

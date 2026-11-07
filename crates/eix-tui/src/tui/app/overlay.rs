@@ -400,6 +400,19 @@ impl App {
                     self.move_picker(10);
                     return;
                 }
+                // Ctrl-R re-crawls the provider catalogs. The daemon serves a
+                // stale list immediately, so this is the only way to see a
+                // provider's new models without waiting out the TTL.
+                KeyCode::Char('r') | KeyCode::Char('R')
+                    if matches!(kind, PickerKind::Models | PickerKind::PlanModels) =>
+                {
+                    if let Some(picker) = &mut self.picker {
+                        picker.loading = true;
+                    }
+                    self.status = "model: refreshing provider catalogs…".into();
+                    let _ = tx.send(Command::ListModels { refresh: true });
+                    return;
+                }
                 // Terminals without kitty keyboard disambiguation report
                 // Ctrl-J as Ctrl-Enter, so treat it as "next" too.
                 KeyCode::Enter => {
@@ -1282,11 +1295,11 @@ impl App {
         } else if kind == PickerKind::Models {
             picker.loading = true;
             self.status = "model: loading provider catalogs…".into();
-            let _ = tx.send(Command::ListModels);
+            let _ = tx.send(Command::ListModels { refresh: false });
         } else if kind == PickerKind::PlanModels {
             picker.loading = true;
             self.status = "plan model: loading provider catalogs…".into();
-            let _ = tx.send(Command::ListModels);
+            let _ = tx.send(Command::ListModels { refresh: false });
         } else if kind == PickerKind::Agents {
             let Some(session_id) = self.focused_session_id() else {
                 self.status = "attach a session first".into();

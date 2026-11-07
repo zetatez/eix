@@ -609,6 +609,11 @@ pub struct SubagentConcurrencyResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelListResult {
     pub models: Vec<crate::ModelInfo>,
+    /// True when `models` came from a cache that is past its refresh interval
+    /// while a background fetch runs. Frontends can show the rows immediately
+    /// and replace them when `model.catalog` arrives.
+    #[serde(default)]
+    pub stale: bool,
     /// Providers whose automatic catalog fetch failed. Configured models are
     /// still present in `models`.
     #[serde(default)]
@@ -620,6 +625,14 @@ pub struct ModelListResult {
     /// will fail before the user sends a prompt.
     #[serde(default)]
     pub providers: Vec<ProviderAuthInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ModelListParams {
+    /// Ignore the cached catalog and query every provider now. The TUI binds
+    /// this to `r` inside the `/model` picker.
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

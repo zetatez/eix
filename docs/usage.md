@@ -61,7 +61,8 @@ eix
 Common variations:
 
 - **Local models**: `base_url = "http://localhost:11434/v1"` with a local `model`.
-- **Native protocols**: `kind = "anthropic"` / `"gemini"` / `"deepseek"`; the default is `openai`.
+- **Native protocols**: `kind = "anthropic"` / `"gemini"` / `"deepseek"`; it is inferred from a
+  well-known `base_url`, and everything else is OpenAI-compatible.
 - **OAuth**: `eix auth login anthropic`; the token is stored daemon-side, never in the config.
 - **Separate planning and execution models**: set `plan` and `execute` under `[model_roles]`. When
   they differ, complex prompts get one automatic read-only planning pass on the `plan` model before
@@ -71,12 +72,18 @@ Common variations:
 To manage credentials without hand-editing config:
 
 ```sh
+eix provider presets                  # built-in endpoints and suggested models
+eix provider add anthropic            # or --preset moonshot, --base-url, --model
 eix auth login openai --api-key $OPENAI_API_KEY   # or --stdin / --no-browser for OAuth
 eix auth list                         # where each provider's credential comes from
+eix provider list                     # endpoint, protocol and credential source
 eix model show                           # daemon default model and auth status
+eix model list --all --refresh         # every discovered model; re-crawl the catalogs
 eix model use openai/gpt-4o              # switch the default at runtime
 eix model default                      # revert to the configured default
 ```
+
+`/model` in the TUI shows the same catalog; `Ctrl-R` inside the picker forces a re-crawl.
 
 Every setting is documented in [`config.tmpl.toml`](../config.tmpl.toml).
 

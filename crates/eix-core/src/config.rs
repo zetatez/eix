@@ -2757,6 +2757,16 @@ pub struct ProviderSource {
     pub base_url: String,
     pub api_key: Option<String>,
     pub default: bool,
+    /// The provider expects a key (`api_key_env` is set), so a request without
+    /// one would only spend a round trip to collect a 401.
+    pub expects_auth: bool,
+    /// Loopback endpoint: always worth probing, key or not.
+    pub local: bool,
+    /// Catalog filters from the provider table.
+    pub include_models: Vec<String>,
+    pub exclude_models: Vec<String>,
+    /// Reasoning variants offered for this provider's models.
+    pub variants: Vec<String>,
 }
 
 /// Cache-hit prompt tokens are billed at this share of the input rate when the
@@ -3204,6 +3214,178 @@ impl Config {
         })?;
         plugin["manifest"] = toml_edit::value(manifest.display().to_string());
         plugin["enabled"] = toml_edit::value(true);
+        self.save_document(&path, &doc)?;
+        Ok(path)
+    }
+
+    /// Make one provider the fallback, clearing `default` from the others.
+    ///
+    /// Validation accepts exactly one default, so writing the flag alone would
+    /// leave a file that no longer loads.
+    pub fn set_default_provider(&self, name: &str) -> Result<PathBuf, ConfigError> {
+        let (path, mut doc) = self.edit_document()?;
+        let providers = doc
+            .as_table_mut()
+            .get_mut("providers")
+            .and_then(toml_edit::Item::as_table_mut)
+            .ok_or_else(|| {
+                ConfigError::Invalid(format!("no `providers` table in {}", path.display()))
+            })?;
+        if !providers.contains_key(name) {
+            return Err(ConfigError::Invalid(format!(
+                "providers.{name} is not defined in {}",
+                path.display()
+            )));
+        }
+        let keys: Vec<String> = providers.iter().map(|(key, _)| key.to_string()).collect();
+        for key in keys {
+            let Some(table) = providers
+                .get_mut(&key)
+                .and_then(toml_edit::Item::as_table_mut)
+            else {
+                continue;
+            };
+            if key == name {
+                table["default"] = toml_edit::value(true);
+            } else {
+                table.remove("default");
+            }
+        }
+        self.save_document(&path, &doc)?;
+        Ok(path)
+    }
+
+    /// Drop `[providers.<name>]` from the writable config file.
+    ///
+    /// The stored credential is left alone: `eix auth logout` owns that, and
+    /// silently deleting a key would make a typo in the provider name
+    /// destructive.
+    pub fn remove_provider(&self, name: &str) -> Result<PathBuf, ConfigError> {
+        let (path, mut doc) = self.edit_document()?;
+        let mut providers = doc
+            .as_table_mut()
+            .get_mut("providers")
+            .and_then(toml_edit::Item::as_table_mut);
+        let removed = providers
+            .as_mut()
+            .is_some_and(|providers| providers.remove(name).is_some());
+        if !removed {
+            return Err(ConfigError::Invalid(format!(
+                "providers.{name} is not defined in {}",
+                path.display()
+            )));
+        }
+        // Dropping the default provider would leave a file that no longer
+        // loads. Promote the first remaining one instead of making the user
+        // repair the file by hand.
+        let providers = providers.expect("checked above");
+        let still_has_default = providers.iter().any(|(_, item)| {
+            item.as_table()
+                .and_then(|table| table.get("default"))
+                .and_then(toml_edit::Item::as_bool)
+                .unwrap_or(false)
+        });
+        if !still_has_default {
+            let first = providers.iter().map(|(key, _)| key.to_string()).next();
+            if let Some(first) = first {
+                if let Some(table) = providers
+                    .get_mut(&first)
+                    .and_then(toml_edit::Item::as_table_mut)
+                {
+                    table["default"] = toml_edit::value(true);
+                }
+            }
+        }
+        self.save_document(&path, &doc)?;
+        Ok(path)
+    }
+
+    /// Persist one `[providers.<name>]` table to the writable config file.
+    ///
+    /// `eix provider add` uses this so a new endpoint only needs the key and
+    /// the base URL instead of hand-written TOML. Only the keys the caller
+    /// sets are written; everything else keeps the file's existing value (or
+    /// the struct default when absent), so re-running the command with a
+    /// different `--model` does not drop an OAuth block.
+    pub fn write_provider(
+        &self,
+        name: &str,
+        provider: &ProviderConfig,
+    ) -> Result<PathBuf, ConfigError> {
+        let (path, mut doc) = self.edit_document()?;
+        let providers = doc
+            .as_table_mut()
+            .entry("providers")
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        let providers = providers.as_table_mut().ok_or_else(|| {
+            ConfigError::Invalid(format!("`providers` in {} must be a table", path.display()))
+        })?;
+        // A parent table that exists only to hold `[providers.<name>]` must not
+        // render its own header, or the file gains a stray `[providers]` line.
+        providers.set_implicit(true);
+        // The first provider written into an empty file has to become the
+        // default: validation requires exactly one, and a file without one does
+        // not load at all. An existing default is left alone so adding a second
+        // provider does not silently take over.
+        let has_default = providers.iter().any(|(_, item)| {
+            item.as_table()
+                .and_then(|table| table.get("default"))
+                .and_then(toml_edit::Item::as_bool)
+                .unwrap_or(false)
+        });
+        let table = providers
+            .entry(name)
+            .or_insert_with(|| toml_edit::Item::Table(toml_edit::Table::new()));
+        let table = table.as_table_mut().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "`providers.{name}` in {} must be a table",
+                path.display()
+            ))
+        })?;
+        if let Some(display) = provider
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|display| !display.is_empty())
+        {
+            table["name"] = toml_edit::value(display);
+        }
+        table["base_url"] = toml_edit::value(provider.base_url.trim());
+        if !provider.model.trim().is_empty() {
+            table["model"] = toml_edit::value(provider.model.trim());
+        }
+        // Only spell `kind` out when it differs from what `base_url` implies;
+        // leaving it out keeps the table readable and lets the inference follow
+        // the endpoint if it is later edited.
+        let inferred = ProviderKind::infer(&provider.base_url);
+        match provider.kind {
+            Some(kind) if kind != inferred => table["kind"] = toml_edit::value(kind.label()),
+            Some(_) => {
+                table.remove("kind");
+            }
+            None => {}
+        }
+        if !provider.api_key_env.trim().is_empty() {
+            table["api_key_env"] = toml_edit::value(provider.api_key_env.trim());
+        }
+        for (key, values) in [
+            ("include_models", &provider.include_models),
+            ("exclude_models", &provider.exclude_models),
+            ("variants", &provider.variants),
+        ] {
+            if values.is_empty() {
+                table.remove(key);
+            } else {
+                let mut array = toml_edit::Array::new();
+                for value in values {
+                    array.push(value.as_str());
+                }
+                table[key] = toml_edit::value(array);
+            }
+        }
+        if !has_default {
+            table["default"] = toml_edit::value(true);
+        }
         self.save_document(&path, &doc)?;
         Ok(path)
     }
@@ -4009,6 +4191,14 @@ impl Config {
                 base_url: provider.base_url.clone(),
                 api_key: provider.api_key(),
                 default: provider.default,
+                // A provider with `api_key_env` set is treated as requiring a
+                // credential; one with no way to name a key at all (a local
+                // server) is probed anyway.
+                expects_auth: !provider.api_key_env.trim().is_empty() || provider.oauth.is_some(),
+                local: is_loopback_url(&provider.base_url),
+                include_models: provider.include_models.clone(),
+                exclude_models: provider.exclude_models.clone(),
+                variants: provider.variants.clone(),
             })
             .collect()
     }
@@ -4278,6 +4468,31 @@ pub fn models_endpoint(base_url: &str) -> String {
     } else {
         format!("{base}/models")
     }
+}
+
+/// Whether a URL points at this machine, where a model server usually runs
+/// without authentication. Used to decide if a catalog probe is worth sending
+/// without a key.
+pub fn is_loopback_url(base_url: &str) -> bool {
+    let base = base_url.trim().to_ascii_lowercase();
+    let authority = base
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(&base)
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+    // Strip the port; IPv6 literals are bracketed.
+    let host = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else {
+        host.split(':').next().unwrap_or(host)
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "0.0.0.0") || host.ends_with(".localhost")
 }
 
 fn env_var(name: &str) -> Option<String> {
@@ -6039,6 +6254,79 @@ repo = "old"
             .unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("[plugins.acme.settings]"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_writes_keep_the_file_loadable() {
+        let dir = config_temp_dir("provider-write");
+        let path = dir.join("config.toml");
+        std::fs::write(
+            &path,
+            r#"# keep this comment
+[providers.openai]
+default = true
+base_url = "https://api.openai.com/v1"
+model = "gpt-5"
+api_key_env = "OPENAI_API_KEY"
+"#,
+        )
+        .unwrap();
+        let config = Config::load_for(Some(&path), &dir).expect("initial config");
+
+        // A native endpoint written without `kind` is inferred back as native,
+        // so the file stays short and the protocol still round-trips.
+        let anthropic = ProviderConfig {
+            name: Some("Anthropic".into()),
+            base_url: "https://api.anthropic.com".into(),
+            model: "claude-sonnet-4".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            variants: vec!["low".into(), "high".into()],
+            ..ProviderConfig::default()
+        };
+        config.write_provider("anthropic", &anthropic).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep this comment"), "{text}");
+        // `base_url` already implies the native protocol, so `kind` stays out
+        // of the table; the reload below proves the inference round-trips.
+        assert!(!text.contains("kind ="), "{text}");
+        assert!(text.contains("variants = [\"low\", \"high\"]"), "{text}");
+
+        let reloaded = Config::load_for(Some(&path), &dir).expect("reload");
+        assert_eq!(
+            reloaded.providers["anthropic"].kind(),
+            ProviderKind::Anthropic
+        );
+        assert_eq!(reloaded.providers["anthropic"].variants, ["low", "high"]);
+
+        // Switching the default must clear the old flag, or the file would no
+        // longer validate (`exactly one provider with default = true`).
+        config.set_default_provider("anthropic").unwrap();
+        let reloaded = Config::load_for(Some(&path), &dir).expect("default swap");
+        assert_eq!(reloaded.default_provider_key(), "anthropic");
+        assert!(reloaded.validate().is_ok());
+
+        // Overwriting one field keeps the rest of the table.
+        let mut edited = reloaded.providers["anthropic"].clone();
+        edited.model = "claude-opus-4".into();
+        edited.variants.clear();
+        config.write_provider("anthropic", &edited).unwrap();
+        let reloaded = Config::load_for(Some(&path), &dir).expect("edit");
+        assert_eq!(reloaded.providers["anthropic"].model, "claude-opus-4");
+        assert_eq!(
+            reloaded.providers["anthropic"].name.as_deref(),
+            Some("Anthropic")
+        );
+        assert!(reloaded.providers["anthropic"].variants.is_empty());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("variants"), "{text}");
+
+        // Removing an unknown provider is an error rather than a no-op, so a
+        // typo does not look like success.
+        assert!(config.remove_provider("nope").is_err());
+        config.remove_provider("anthropic").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("[providers.anthropic]"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

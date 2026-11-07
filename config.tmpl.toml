@@ -52,6 +52,7 @@ api_key = ""
 # base_url = "https://openrouter.ai/api/v1"
 # model = "anthropic/claude-sonnet-4"
 # api_key_env = "OPENROUTER_API_KEY"
+# variants = ["low", "medium", "high"]   # reasoning levels offered in /model
 
 # [providers.groq]
 # base_url = "https://api.groq.com/openai/v1"
@@ -67,18 +68,44 @@ api_key = ""
 # base_url = "http://localhost:11434/v1"
 # model = "qwen2.5-coder:7b"
 
-# Native protocols: kind = "anthropic" | "gemini".
+# Other OpenAI-compatible hosts. `eix provider presets` lists them all.
+# [providers.moonshot]
+# base_url = "https://api.moonshot.cn/v1"
+# model = "kimi-k2-0905-preview"
+# api_key_env = "MOONSHOT_API_KEY"
+
+# [providers.zhipu]
+# base_url = "https://open.bigmodel.cn/api/paas/v4"
+# model = "glm-4.6"
+# api_key_env = "ZHIPU_API_KEY"
+
+# [providers.dashscope]              # Qwen
+# base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# model = "qwen-max"
+# api_key_env = "DASHSCOPE_API_KEY"
+
+# [providers.mistral]
+# base_url = "https://api.mistral.ai/v1"
+# model = "mistral-large-latest"
+# api_key_env = "MISTRAL_API_KEY"
+
+# Native protocols. `kind` is inferred from a well-known base_url, so these
+# work without it; spell it out for a proxy that hides the vendor host.
 # [providers.anthropic]
-# kind = "anthropic"
 # base_url = "https://api.anthropic.com"
 # model = "claude-sonnet-4"
 # api_key_env = "ANTHROPIC_API_KEY"
 
 # [providers.gemini]
-# kind = "gemini"
 # base_url = "https://generativelanguage.googleapis.com/v1beta"
 # model = "gemini-2.5-pro"
 # api_key_env = "GEMINI_API_KEY"
+
+# Catalogue filters for `/model`. Patterns are case-insensitive substrings;
+# `*` matches any run of characters. `include_models` (when non-empty) overrides
+# the built-in chat-model filter, and `exclude_models` always wins.
+# include_models = ["gpt-5*"]
+# exclude_models = ["embed", "whisper", "tts", "dall-e", "moderation"]
 
 # Browser login (`eix auth login <name>`) instead of an API key.
 # [providers.anthropic.oauth]

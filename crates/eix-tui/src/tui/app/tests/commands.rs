@@ -2050,6 +2050,7 @@ fn model_command_opens_the_picker_and_preselects_the_current_model() {
             ],
             warnings: vec!["local: HTTP 401".into()],
             default_model: "gpt-4o".into(),
+            stale: false,
         },
         &tx,
     );
@@ -2112,6 +2113,7 @@ fn model_plan_command_opens_its_picker_and_sets_the_plan_pin() {
             ],
             warnings: Vec::new(),
             default_model: "gpt-4o".into(),
+            stale: false,
         },
         &tx,
     );

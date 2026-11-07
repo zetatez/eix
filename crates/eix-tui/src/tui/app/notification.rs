@@ -838,6 +838,22 @@ impl App {
                 self.config_problem = Some(message.to_string());
                 self.status = "config warning".into();
             }
+            // A background crawl finished after a stale catalog was served.
+            // Replace the rows without reopening the picker or resetting the
+            // cursor the user is moving.
+            "model.catalog" => {
+                let models = notification
+                    .params
+                    .get("models")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                let warnings = notification
+                    .params
+                    .get("warnings")
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+                    .unwrap_or_default();
+                self.apply_model_catalog(models, warnings, false);
+            }
             "patch.applied" | "patch.rejected" | "patch.conflict" => {
                 if let Ok(params) =
                     serde_json::from_value::<PatchOutcomeParams>(notification.params)

@@ -115,7 +115,11 @@ pub enum Command {
         value: usize,
     },
     /// List configured models plus each provider's auto-fetched catalog.
-    ListModels,
+    /// `refresh` ignores the daemon's cache and waits for a fresh crawl; the
+    /// `/model` picker binds it to Ctrl-R.
+    ListModels {
+        refresh: bool,
+    },
     /// List agents visible from a session's workspace.
     ListAgents {
         session_id: String,
@@ -392,7 +396,7 @@ impl Command {
             Self::UseModel { .. } => "model default",
             Self::SetAgent { .. } => "agent",
             Self::SetSubagentConcurrency { .. } => "subagents",
-            Self::ListModels | Self::ListAgents { .. } => "catalog",
+            Self::ListModels { .. } | Self::ListAgents { .. } => "catalog",
             Self::ListMcp => "mcp",
             Self::SetMcpEnabled { .. } => "mcp toggle",
             Self::ListPluginCommands => "plugin commands",
@@ -540,6 +544,9 @@ pub enum Event {
         models: Vec<eix_core::ModelInfo>,
         warnings: Vec<String>,
         default_model: String,
+        /// The rows came from a cache that is being refreshed in the
+        /// background; `model.catalog` will replace them.
+        stale: bool,
     },
     /// The daemon's runtime default model changed.
     DefaultModel(String),
@@ -1017,8 +1024,10 @@ async fn dispatch(
                 },
             )
         }
-        Command::ListModels => {
-            let value = requester.request("model.list", Value::Null).await?;
+        Command::ListModels { refresh } => {
+            let value = requester
+                .request("model.list", json!({ "refresh": refresh }))
+                .await?;
             let result: eix_core::ModelListResult = decode(value)?;
             send(
                 events,
@@ -1026,6 +1035,7 @@ async fn dispatch(
                     models: result.models,
                     warnings: result.warnings,
                     default_model: result.default_model,
+                    stale: result.stale,
                 },
             )
         }
