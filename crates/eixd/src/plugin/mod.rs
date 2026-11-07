@@ -10,6 +10,7 @@
 
 mod backend;
 mod client;
+mod disposal;
 mod dylib;
 mod host_api;
 mod logs;
@@ -41,6 +42,7 @@ use crate::store::Store;
 use crate::tools::ToolOutcome;
 
 use backend::ExtensionBackend;
+use disposal::Disposal;
 use host_api::RpcCallRequest;
 
 const DEFAULT_CAPABILITIES: &[PluginCapability] =
@@ -235,6 +237,10 @@ pub struct PluginManager {
     /// Serialized `PluginConfig` from the last `load`, used to restart only
     /// the entries whose configuration changed.
     fingerprints: Mutex<BTreeMap<String, String>>,
+    /// Inverses each running plugin acquired through the host. Held here, not
+    /// in the backend, because stopping a plugin must reclaim them even when
+    /// the backend already died.
+    disposals: Mutex<BTreeMap<String, Arc<Disposal>>>,
     /// Set during shutdown so the supervisor does not restart anything.
     shutting_down: AtomicBool,
     event_tx: mpsc::Sender<PluginEvent>,
@@ -320,6 +326,7 @@ impl PluginManager {
             specs: Mutex::new(BTreeMap::new()),
             lifecycle: Mutex::new(BTreeMap::new()),
             fingerprints: Mutex::new(BTreeMap::new()),
+            disposals: Mutex::new(BTreeMap::new()),
             shutting_down: AtomicBool::new(false),
             event_tx,
             rpc_tx,
@@ -520,11 +527,23 @@ impl PluginManager {
             return Ok(());
         }
 
-        let backend = self.start_backend(spec).await?;
+        // A start replaces whatever the previous incarnation of this plugin
+        // acquired: run its old inverses first, then track the new ones.
+        let disposal = Arc::new(Disposal::new());
+        if let Some(previous) = self
+            .disposals
+            .lock()
+            .await
+            .insert(spec.name.clone(), Arc::clone(&disposal))
+        {
+            previous.run().await;
+        }
+        let backend = self.start_backend(spec, &disposal).await?;
         let init = match backend.initialize(spec).await {
             Ok(init) => init,
             Err(err) => {
                 backend.shutdown().await;
+                disposal.run().await;
                 return Err(err);
             }
         };
@@ -535,6 +554,7 @@ impl PluginManager {
             Ok(()) => Ok(()),
             Err(err) => {
                 backend.shutdown().await;
+                disposal.run().await;
                 Err(err)
             }
         }
@@ -542,7 +562,11 @@ impl PluginManager {
 
     /// Build the backend selected by the spec: a native library or a child
     /// process. Both expose the same contribution protocol.
-    async fn start_backend(&self, spec: &PluginSpec) -> Result<Arc<dyn ExtensionBackend>> {
+    async fn start_backend(
+        &self,
+        spec: &PluginSpec,
+        disposal: &Arc<Disposal>,
+    ) -> Result<Arc<dyn ExtensionBackend>> {
         if let Some(library) = &spec.library {
             let backend = dylib::DylibBackend::load(
                 library,
@@ -561,6 +585,7 @@ impl PluginManager {
             self.bus.clone(),
             self.rpc_tx.clone(),
             Arc::clone(&self.logs),
+            Arc::clone(disposal),
         )
         .await
         .with_context(|| format!("plugin {} failed to start", spec.name))?;
@@ -902,6 +927,7 @@ impl PluginManager {
             return false;
         }
         backend.shutdown().await;
+        self.release_disposal(name).await;
         self.clear_contributions(name).await;
         let message = error
             .as_deref()
@@ -941,13 +967,28 @@ impl PluginManager {
             .store(!subscriptions.is_empty(), Ordering::Relaxed);
     }
 
-    /// Stop one plugin without treating it as a crash.
+    /// Run the inverses of everything the plugin acquired through the host
+    /// (jobs, streams, storage keys) and forget the accumulator. Called on
+    /// every path that ends a plugin's life, so a crash reclaims exactly what
+    /// a graceful stop does.
+    async fn release_disposal(&self, name: &str) {
+        let disposal = self.disposals.lock().await.remove(name);
+        if let Some(disposal) = disposal {
+            disposal.run().await;
+        }
+    }
+
+    /// Stop one plugin without treating it as a crash. Returns whether a
+    /// backend was running.
+    ///
+    /// Teardown below runs either way: a declarative plugin installs commands
+    /// without ever having a backend, and stopping it has to remove them too.
     async fn stop_one(&self, name: &str, state: PluginState) -> bool {
         let backend = self.backends.lock().await.remove(name);
-        let Some(backend) = backend else {
-            return false;
-        };
-        backend.shutdown().await;
+        if let Some(backend) = &backend {
+            backend.shutdown().await;
+        }
+        self.release_disposal(name).await;
         self.clear_contributions(name).await;
         if let Some(status) = self.statuses.lock().await.get_mut(name) {
             status.state = state;
@@ -962,7 +1003,7 @@ impl PluginManager {
                 status.error = None;
             }
         }
-        true
+        backend.is_some()
     }
 
     /// Schedule a restart with 1s/2s/4s/8s/16s/30s backoff.
@@ -1197,17 +1238,9 @@ impl PluginManager {
     /// Stop one plugin without disabling it in the config.
     pub async fn stop(&self, name: &str) -> Result<()> {
         self.lifecycle.lock().await.remove(name);
-        if !self.stop_one(name, PluginState::Stopped).await {
-            if let Some(status) = self.statuses.lock().await.get_mut(name) {
-                status.state = PluginState::Stopped;
-                status.tools = 0;
-                status.commands = 0;
-                status.hooks = 0;
-                status.ui = 0;
-                status.rpc = 0;
-                status.events.clear();
-            }
-        }
+        // `stop_one` tears down contributions and status whether or not a
+        // backend was running, so there is no separate declarative path here.
+        self.stop_one(name, PluginState::Stopped).await;
         self.logs.push(name, "info", "stopped");
         Ok(())
     }

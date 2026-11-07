@@ -65,6 +65,8 @@ pub struct HostContext {
     rpc_tx: mpsc::Sender<RpcCallRequest>,
     logs: Arc<PluginLogs>,
     jobs: Arc<Mutex<HashMap<String, tokio::task::JoinHandle<()>>>>,
+    /// Inverses this plugin acquired through the host, run LIFO on stop.
+    disposal: Arc<super::disposal::Disposal>,
 }
 
 impl HostContext {
@@ -83,6 +85,7 @@ impl HostContext {
         bus: broadcast::Sender<Notification>,
         rpc_tx: mpsc::Sender<RpcCallRequest>,
         logs: Arc<PluginLogs>,
+        disposal: Arc<super::disposal::Disposal>,
     ) -> Self {
         Self {
             name,
@@ -99,6 +102,7 @@ impl HostContext {
             rpc_tx,
             logs,
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            disposal,
         }
     }
 
@@ -677,6 +681,20 @@ impl HostContext {
         if let Some(previous) = jobs.insert(id.to_string(), handle) {
             previous.abort();
         }
+        drop(jobs);
+        // The ticker outlives a stopped plugin otherwise: dropping a
+        // `JoinHandle` detaches it, and the loop only notices a failed send one
+        // interval later. Track the cancel so stopping the plugin reclaims it
+        // immediately.
+        let owned = id.to_string();
+        let jobs = Arc::clone(&self.jobs);
+        self.disposal.push(move || {
+            Box::pin(async move {
+                if let Some(handle) = jobs.lock().await.remove(&owned) {
+                    handle.abort();
+                }
+            })
+        });
         Ok(json!({"id": id, "interval_secs": interval}))
     }
 
@@ -1111,6 +1129,49 @@ mod tests {
         assert!(validate_job_id("../escape").is_err());
     }
 
+    /// The ticker is an effect on the host: stopping the plugin has to cancel
+    /// it. Dropping a `JoinHandle` only detaches, so before the disposal
+    /// registry a registered job outlived its plugin by up to one interval.
+    #[tokio::test]
+    async fn stopping_the_plugin_cancels_its_jobs() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (bus, _) = broadcast::channel(8);
+        let (rpc_tx, _rpc_rx) = mpsc::channel(8);
+        let disposal = Arc::new(super::super::disposal::Disposal::new());
+        let host = HostContext::new(
+            "acme".into(),
+            [PluginCapability::Jobs].into_iter().collect(),
+            PathBuf::from("/tmp"),
+            Arc::new(Store::in_memory().unwrap()),
+            tx,
+            PathBuf::from("/tmp/plugins/acme"),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            BTreeMap::new(),
+            bus,
+            rpc_tx,
+            Arc::new(PluginLogs::new()),
+            Arc::clone(&disposal),
+        );
+
+        let response = call(
+            &host,
+            &mut rx,
+            "host.job.register",
+            json!({"id": "sync", "interval_secs": 60}),
+        )
+        .await;
+        assert!(response.error.is_none(), "{:?}", response.error);
+        assert_eq!(host.jobs.lock().await.len(), 1, "the ticker is running");
+
+        disposal.run().await;
+        assert!(
+            host.jobs.lock().await.is_empty(),
+            "stopping the plugin must abort the ticker, not detach it"
+        );
+    }
+
     #[test]
     fn capabilities_are_required_per_method() {
         assert_eq!(
@@ -1158,6 +1219,7 @@ mod tests {
             bus,
             rpc_tx,
             Arc::new(PluginLogs::new()),
+            Arc::new(super::super::disposal::Disposal::new()),
         );
         (host, rx)
     }
@@ -1253,6 +1315,7 @@ mod tests {
             bus,
             rpc_tx,
             Arc::new(PluginLogs::new()),
+            Arc::new(super::super::disposal::Disposal::new()),
         );
         let response = call(
             &host,

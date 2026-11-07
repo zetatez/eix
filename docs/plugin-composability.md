@@ -1,0 +1,251 @@
+# Reconsidering the plugin system against spatiotemporal composability
+
+Source: `refs/A-Programming-Paradigm-for-Spatiotemporal-Composability.pdf`
+(Shi, Zhang, Cui — Cordis).
+
+This is an analysis, not a shipped design. It reads the paper's two dimensions
+against what `crates/eixd/src/plugin/` does today, names the four places the
+current design breaks its own promises, and proposes a migration that keeps the
+out-of-process boundary the paper does not have.
+
+## 1. What the paper actually claims
+
+Two orthogonal dimensions, each a runtime mechanism rather than a type-system
+annotation:
+
+- **Temporal composability** — unloading a component restores the shared
+  environment. Effects are pairs `(f, g)` of context transformations where the
+  runtime holds the inverse `g`; `ctx.effect(callback)` folds every yielded
+  inverse into one accumulator and `dispose()` runs it **LIFO**. Tracking and
+  recovery are one mechanism, so `activate` and `deactivate` cannot drift apart.
+- **Spatial composability** — components declare the keys they need (`inject`)
+  and the keys they install (`provide`); every context change is classified
+  against that specification as activating / deactivating / neutral, and drives
+  the component's own activation. A component never reads an absent binding.
+- **Unified context** — one entity carries state, the effect accumulator and the
+  dependency table; every interaction passes through it, which buys an
+  observational equivalence and, under independence, interleaving without
+  interference.
+- **Fiber lifecycle** — `target` is recomputed from the store; a transition in
+  flight is *inertial* (completes before the next one starts); a provider that
+  enters `UNLOADING` stops providing **before** its inverses run, so dependents
+  tear down first.
+- **Declarative loader** — a tree of entries (`id`, `url`, `config`,
+  `disabled`, `isolate`, `intercept`), reconciled by keyed diff: `id`/`url`
+  rebuild, `config` is handed to the component, `disabled` unloads.
+- **Isolation and interception** — the same key resolves to different values in
+  different realms; per-key metadata (not a global capability bit) constrains
+  how a dependency is invoked, and can change at runtime without a reload.
+
+The paper's own §6 is candid about the parts it does not solve: versioning and
+key collision (§6.6), cycles (§6.5, decorable by splitting components), and
+sandboxing (§6.3 — language-level control is not a security boundary).
+
+## 2. Where eix stands
+
+| Paper concept | eix today | Verdict |
+| --- | --- | --- |
+| `ctx.effect` / `dispose` (LIFO inverses) | `clear_contributions` (`plugin/mod.rs:928`) — a hand-written `retain` per registry | **missing**: teardown is a list, not a mechanism |
+| Coeffect `inject` / `provide` | none; `host.rpc.call` + `plugins.<name>.rpc_allow` (`host_api.rs:589`) | **missing**: dependency is discovered at call time |
+| `notify` → activating / deactivating | none; a stopped provider's RPC simply starts failing | **missing** |
+| Fiber `target` + inertial transitions | `degraded` after 3 failures (`plugin/mod.rs:56`), backoff restart | **partial**: crash recovery, no dependency-driven activation |
+| Entry tree + reconciliation | flat `[plugins.<name>]`, diff reload | **partial**: no tree, no stable id, no per-field dispatch |
+| `isolate` (realms) | none | **missing** |
+| `intercept` (per-key metadata) | `PluginCapability` enum (`plugin.rs:45`) + config allowlist | **coarser substitute** |
+| Out-of-process components | process / dylib backends | **eix is stronger** than the paper here |
+
+### 2.1 The four defects this exposes
+
+1. **Teardown is a list to maintain, not a guarantee.** `stop_one`
+   (`plugin/mod.rs:945`) calls `clear_contributions` (`plugin/mod.rs:928`),
+   which prunes tools, commands, hooks and UI with four `retain` calls, removes
+   the plugin's RPC methods and its event subscription, and refreshes one flag.
+   Every future contribution point has to be added there by hand; nothing else
+   a plugin acquired is reverted. This is
+   exactly the `deactivate`-far-from-`activate` locality problem the paper
+   raises against VSCode (§1.2.1).
+2. **Nothing a plugin acquired is explicitly reclaimed.** `host_api.rs:67`
+   keeps `JoinHandle<()>` per job; `job_register` (`host_api.rs:638`)
+   `tokio::spawn`s a ticker. On stop the map is dropped, and dropping a
+   `JoinHandle` **detaches** rather than aborts, so no task is ever cancelled.
+   The ticker does end on its own — it only notices when `send` fails
+   (`host_api.rs:667`), which happens once the writer task has exited and
+   dropped the receiver — but that is one interval later, up to the 86,400 s
+   cap. A daily job therefore stays resident for a day after its plugin is
+   gone, and no other acquisition (subscriptions, streams, storage keys,
+   panels) is reverted at all.
+3. **No declared dependencies, so no ordering.** `rpc_allow` is consulted when
+   the call is made. Nothing stops plugin A from using B, B being disabled
+   later, and A failing mid-turn with an opaque error. There is also no cycle
+   detection: a mutual `rpc.call` pair is only discovered by stack depth
+   (`MAX_RPC_DEPTH`).
+4. **Capability is global and static.** `PluginCapability::WorkspaceWrite` says
+   a plugin may write *somewhere*; it cannot say *where*, and it cannot be
+   narrowed per call, per key, or at runtime without a reload. The paper's
+   interception is the finer instrument: metadata travels on the key, the
+   provider consults it per invocation.
+
+## 3. Proposed shape
+
+Keep the process boundary. The paper composes in one address space; eix does
+not, and should not: a plugin crash must not take the daemon down
+(`docs/plugins.md` §2.2). The bridge is the paper's own answer for untrusted
+components (§6.3): a bridge fiber on the host side whose capabilities are
+attenuated, reached through the existing NDJSON host API.
+
+### 3.1 Temporal: one primitive, then everything goes through it
+
+```rust
+// crates/eixd/src/plugin/mod.rs
+/// Inverses a plugin acquired, run LIFO on stop. Algorithm 1, host side.
+struct Disposal(Mutex<Vec<Box<dyn FnOnce() + Send>>>);
+
+impl Disposal {
+    fn push(&self, undo: impl FnOnce() + Send + 'static);
+    fn run(&self);           // drain in reverse; idempotent
+}
+```
+
+Every host acquisition pushes its inverse at the point it is made, and nothing
+is cleaned anywhere else:
+
+| Acquisition | Inverse |
+| --- | --- |
+| `job.register` | `handle.abort()` — **fixes defect 2** |
+| `plugins.*.events` subscription | remove the subscription |
+| `storage.set` with `scope = "plugin"` | delete the key (opt-in per call) |
+| `ui.render` panel | drop the panel |
+| `net.request` stream | close the stream |
+| tools / commands / hooks / rpc / ui registry entry | remove the entry |
+
+`clear_contributions` then becomes one `disposal.run()` in `stop_one`, and the
+registry removals become pushes rather than a separate list. New contribution
+points cannot forget to clean up, because there is nothing to remember.
+
+For plugin-author-defined resources the host gains one call pair:
+`host.effect` returns an id, and the plugin's dispose closure travels with it;
+unknown ids are dropped at stop. This is `ctx.effect` minus the in-process
+closure, and it is deliberately optional — the built-in acquisitions already
+cover the common case.
+
+### 3.2 Spatial: declared keys, then activation
+
+Manifest additions (schema 3, or `schema = 2` with new optional tables —
+decide when implementing):
+
+```toml
+[plugins.markdown-lint]
+provides = ["plugin.markdown-lint.linter"]     # keys this plugin installs
+inject   = ["plugin.workspace.files"]          # keys it must see before running
+```
+
+The loader builds the graph at load time and answers the paper's two questions
+before anything starts:
+
+- **cycles** are visible from the declarations alone (§6.5), so they are a load
+  error with the cycle named, not a runtime `MAX_RPC_DEPTH` abort;
+- **absence** keeps a fiber `INACTIVE` instead of starting it and failing on the
+  first call. `plugin.list` reports `waiting on <key>`.
+
+Provider withdrawal is ordered the way §5.1.3 requires: mark `UNLOADING`
+(stops providing) → `notify` dependents → wait for them → run the disposal.
+`host.rpc.call` stays as the transport, but its allowlist becomes derivable
+from `inject`: a plugin may call exactly the plugins whose keys it declares.
+
+### 3.3 Loader: entries, not a flat table
+
+`[plugins.<name>]` gains `id` (stable across renames) and optionally nests under
+a group table. Reconciliation dispatches per field, as §5.2.1 prescribes:
+
+| Field changed | Operation |
+| --- | --- |
+| `id`, `manifest` | rebuild the fiber |
+| `config` | hand to the plugin; it decides (today: restart) |
+| `provides` / `inject` | recompute target, activate or deactivate |
+| `enabled` | unload / load |
+
+This is what makes `/reload` answerable: today it restarts everything, which
+discards every plugin's in-memory state and any turn waiting on a hook.
+
+### 3.4 Isolation and interception, in that order
+
+- **Isolation** is what makes multi-workspace and test harnesses honest: two
+  entries providing `plugin.markdown-lint.linter` with `isolate = true` each get
+  a private realm, so a test can substitute a fake linter without touching the
+  real one. It is also the only way to run two variants of the same plugin
+  against different config in one daemon.
+- **Interception** replaces the coarse capability for the cases that matter:
+  `filesystem` metadata carrying a path allowlist, `network` carrying domains,
+  `secrets` carrying variable names. Metadata lives on the key, the provider
+  checks it per call, and narrowing it needs no reload. The `PluginCapability`
+  enum stays as the coarse gate; interception is the fine one under it.
+
+## 4. What not to take
+
+- **HMR (§5.2.2).** It is the payoff for in-process components. eix plugins
+  are processes; the equivalent is "restart the child", which already exists.
+  Worth revisiting only if a hosted runtime lands.
+- **In-process dylib as a default.** §6.3 says language-level control is not a
+  sandbox. `plugin-dylib.md` already treats it as opt-in and fully trusted;
+  keep it that way.
+- **The metatheory, as code.** The theorems justify the design; they do not
+  need transcribing. The one that earns a test is the ordering property:
+  dependents unload before providers, and disposal is LIFO.
+- **Key namespacing by package (§6.6).** eix keys are already namespaced by
+  plugin name; versioning stays a package-manager concern, as Cordis itself
+  concluded.
+
+## 5. Migration, smallest first
+
+| Phase | Change | Fixes | Cost |
+| --- | --- | --- | --- |
+| P0 | `Disposal` registry; jobs (and future host resources) tracked at acquisition | defect 2 | S |
+| P1 | `provides` / `inject` in the manifest; activation gate; cycle check at load | defect 3 | M |
+| P2 | Ordered withdrawal (mark unload → notify → dispose) | partial P1 | S |
+| P3 | Entry `id` + per-field reconciliation for `/reload` | reload discards state | M |
+| P4 | `isolate` realms | test/multi-workspace substitution | M |
+| P5 | Per-key interception metadata for fs/net/secrets | defect 4 | L |
+
+P0 alone is worth doing on its own: it is a bug fix (detached job tickers
+outliving their plugin) that happens to be the paper's core primitive.
+
+### 5.1 What P0 actually landed
+
+- `plugin/disposal.rs`: `Disposal` holds the inverses a plugin acquired and
+  runs them newest-first, exactly once. `push` after `run` is ignored, so a
+  late acquisition cannot leave an undo nobody will call.
+- Each started plugin gets one accumulator, held in `PluginManager::disposals`
+  rather than in the backend: a crashed backend still has to give back what it
+  took.
+- `host.job.register` records a cancel. This is the observable fix: dropping a
+  `JoinHandle` only detaches, so before this a job with a one-day interval
+  stayed resident for a day after its plugin was gone.
+- Every path that ends a plugin runs the inverses: graceful `stop`, config
+  disable, crash (`drop_backend`), and a failed start (both the `initialize`
+  and `commit_runtime` error branches). A restart runs the *previous*
+  incarnation's inverses before the new one records its own.
+- Found while wiring this: `stop_one` returned early when a plugin had no
+  backend, so stopping a **declarative** plugin (manifest commands only) left
+  its commands in the registry forever. Teardown now runs whether or not a
+  backend was running.
+
+Deliberately still in the manager: pruning `tools` / `commands` / `hooks` /
+`ui` / `rpc_methods` / `subscriptions`. Those tables are the manager's own
+bookkeeping rather than a resource handed to the plugin, and a closure that
+pruned them would have to capture `Arc<PluginManager>` — which the disposal
+map itself owns, so it would leak the manager for every plugin that never
+stops. Folding them in needs a `Weak` handle, which is P1 work.
+
+## 6. Open questions
+
+- **Key vocabulary.** `plugin.<name>.<service>` is a guess. The alternative is
+  to key on the capability (`workspace.files`) with the provider as metadata,
+  which allows several providers of one service — closer to OSGi (§6.2) but
+  adds an arbitration rule the paper only sketches.
+- **Out-of-process coeffect granularity.** A declared key is cheap to check at
+  load; the binding itself is a host RPC. Do we re-check satisfaction per turn,
+  or only at transitions?
+- **Project-layer plugins.** Still forbidden outright (`docs/plugins.md:92`,
+  `docs/plugins.md:379`). Isolation realms are the missing piece that would let
+  a project supply a plugin scoped to its own sessions; that decision should
+  follow P4, not precede it.

@@ -56,6 +56,7 @@ impl PluginClient {
         bus: tokio::sync::broadcast::Sender<eix_core::Notification>,
         rpc_tx: mpsc::Sender<super::host_api::RpcCallRequest>,
         logs: Arc<super::logs::PluginLogs>,
+        disposal: Arc<super::disposal::Disposal>,
     ) -> Result<Arc<Self>> {
         let workspace = spec.cwd.clone();
         let plugin_data_dir = spec.data_dir.clone();
@@ -125,6 +126,7 @@ impl PluginClient {
             bus,
             rpc_tx,
             logs,
+            disposal,
         );
 
         let writer_connection = Arc::clone(&connection);

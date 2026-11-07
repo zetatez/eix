@@ -30,8 +30,9 @@ impl ProcessBackend {
         bus: broadcast::Sender<Notification>,
         rpc_tx: mpsc::Sender<RpcCallRequest>,
         logs: Arc<super::logs::PluginLogs>,
+        disposal: Arc<super::disposal::Disposal>,
     ) -> Result<Arc<Self>> {
-        let client = PluginClient::spawn(spec, store, bus, rpc_tx, logs).await?;
+        let client = PluginClient::spawn(spec, store, bus, rpc_tx, logs, disposal).await?;
         Ok(Arc::new(Self { client }))
     }
 }
