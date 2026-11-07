@@ -7,6 +7,8 @@
 command = "python3"
 args = ["{env:HOME}/.config/eix/mcp/workspace-notes/server.py"]
 timeout_secs = 15
+# Servers are off by default; this fragment is the opt-in.
+enabled = true
 # Only these tools reach the model; everything else stays invisible.
 allowed_tools = ["search_notes", "add_note"]
 
