@@ -908,6 +908,11 @@ mod tests {
             secrets: Vec::new(),
             rpc_allow: Vec::new(),
             inject: Vec::new(),
+            inject_keys: Vec::new(),
+            unresolved: Vec::new(),
+            provides: Vec::new(),
+            realm: None,
+            rpc_allow_declared: Vec::new(),
             has_server: true,
             declarative_commands: Vec::new(),
         }

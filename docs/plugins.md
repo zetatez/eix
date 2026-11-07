@@ -22,13 +22,13 @@ Implemented:
 
 | Capability | Implementation |
 | --- | --- |
-| Manifest | `schema = 2`, `api_version = 2`, `[components.server]` / `[components.ui]` / `[components.dylib]`, `abi`, `inject`, `[[contributes.commands]]`, `[package]` |
+| Manifest | `schema = 2`, `api_version = 2`, `[components.server]` / `[components.ui]` / `[components.dylib]`, `abi`, `inject`, `provides`, `[[contributes.commands]]`, `[package]` |
 | Native dylib | `ExtensionBackend` plus `DylibBackend`; `describe`, `tool.call`, `command.run`, `hook.run`, and `rpc.call` are wired in and share the registry with process plugins |
 | Protocol | JSON-RPC 2.0 over NDJSON; `initialize`, `tools/call`, `commands/run`, `hooks/run`, `rpc.call`, host reverse requests, notifications |
 | Multiplexing | Writer task, reader task, one oneshot per request; `$/cancel` on timeout |
 | Registry | tools, commands, events, hooks, ui, rpc; namespace and capability checks at startup |
 | Lifecycle | `disabled` / `starting` / `ready` / `degraded` / `failed` / `stopped`; three consecutive backend failures enter `degraded` and one success restores `ready`; `lazy` startup, backoff restart, and config-diff reload |
-| Dependencies | Manifest `inject = ["other"]`; providers start first, dependents stop first, a cycle is reported at load time, and a plugin whose dependency is not running stays stopped with the reason on its status row |
+| Dependencies | Manifest `inject = ["other"]`; providers start first, dependents stop first, a cycle is reported at load time, and a plugin whose dependency is not running stays stopped with the reason on its status row. `provides` plus `isolate` let a realm substitute the provider of a key |
 | Host API | `host.log/info/ping`, `storage.*`, `fs.*`, `net.request`, `secrets.get`, `session.*`, `ui.*`, `notify`, `rpc.call`, `blob.*`, `job.*` |
 | Hooks | `tool.before` / `tool.after` / `prompt.build` / `turn.stop` / `turn.end`, ordered by priority then plugin name |
 | Action commands | `action` in a manifest or runtime `commands`; the host calls `commands/run`, which may return a prompt or text output |
@@ -383,6 +383,13 @@ equivalent to configuring `library`.
   against a backend that has already torn down. The provider is marked out of service before its
   dependents go, and only then do its own inverses run. `plugins restart` brings the dependents
   back afterwards.
+- Isolation decides which provider answers a declared key. A package may list extra keys in
+  `provides` (its own name is always implicit), and `isolate` puts an entry in a realm: `true` for
+  a realm private to the entry, a string to share one, absent for the root realm. A key resolves in
+  the consumer's own realm first, then in root; root never sees a realm's provider. That is what
+  makes a substitute possible — a fake `linter` in `isolate = "test"` serves the consumers in
+  `test` while the real one keeps serving everyone else. Two providers of one key in one realm is
+  an error reported at load rather than a tie broken by name.
 - `tools.read_only` takes effect only with explicit trust; otherwise plugin tools follow the normal
   approval path as writable tools.
 - The project layer cannot authorize plugins by default; plugins come from the trusted global config
@@ -861,6 +868,7 @@ pub struct ManifestCommand {
 
 pub struct PluginConfig {
   pub id: Option<String>,             // reconciliation key; defaults to the plugin name
+  pub isolate: PluginIsolate,         // false (root), true (own realm), or a shared realm name
   pub command: String,
   pub args: Vec<String>,
   pub library: Option<PathBuf>,       // native dylib; exclusive with command
@@ -897,6 +905,9 @@ methods come back from `initialize`.
 - `enabled` / `timeout_secs`: enablement and request timeout in seconds.
 - `id`: stable reconciliation key for `/reload`, defaulting to the plugin name. Renaming a plugin
   keeps the entry while `id` stays the same, and two entries may not share one.
+- `isolate`: which realm this entry's bindings live in. `true` is a realm private to the entry and
+  tagged by its `id`; a string is a realm every entry naming it shares. Absent means the root realm.
+  See the isolation note below for what a realm actually decides.
 - `lazy`: defer startup until the first `plugin.start` or `/plugins start`.
 - `require_signature`: refuse unsigned packages or packages without `[package]`; default false.
 - `sandbox`: enable no_new_privs, PDEATHSIG, rlimits, and Landlock on Linux; a no-op elsewhere.

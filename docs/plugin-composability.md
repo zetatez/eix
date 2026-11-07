@@ -329,11 +329,40 @@ restart, and a manual edit of the same key took the opposite path.
   a host context and every registry key capture the plugin name — but the move
   is logged as a rename instead of showing up as two entries.
 
-Two things P3 deliberately leaves alone. `isolate` and `intercept` have no
-equivalent here yet, so they are absent from the table rather than mapped onto
-`rebuild`. And this is still per-entry, not a group: there is no nested entry
+Two things P3 deliberately left alone at the time: `isolate` (since landed as
+§5.5) and `intercept` (still absent from the table rather than mapped onto
+`rebuild`). And this is still per-entry, not a group: there is no nested entry
 tree for the recursion in §5.2.1 to walk, so a change never has to reconcile
 children.
+
+### 5.5 What P4 actually landed
+
+Substitution needs two things: a name for the thing being substituted, and a
+scope that decides which provider answers. P1–P3 had neither — `inject` named a
+plugin, and every registry table was keyed by plugin name, so "two providers of
+one service" was not even a representable state.
+
+- `PluginManifest::provides` names extra keys a package installs. Its own name
+  is always implicit, so existing manifests are unchanged. Validation applies
+  the same naming rules as `inject`.
+- `PluginConfig::isolate` is the §5.1.2 annotation: `true` for a realm private
+  to the entry and tagged by its `id`, a string for a realm every entry naming
+  it shares, absent for the root realm. It is deserialized by hand because
+  `toml` cannot read an untagged enum — it has no way to try `bool` and fall
+  back to `string`.
+- `bind_keys` rewrites every spec's `inject` from declared *keys* to the plugin
+  that owns each key in the consumer's realm. A key resolves in the consumer's
+  own realm first, then in the root. The root cannot see a realm's provider:
+  otherwise a substitute would silently take over the real consumer.
+- The resolved owner is what goes into `inject` and `rpc_allow`, not the key.
+  Ordering, teardown and the call allowlist therefore all agree on one owner,
+  which is the property that matters — the key itself is not callable.
+- Two providers of one key in one realm is a configuration error, not a choice:
+  binding would otherwise pick by alphabet. The consumer stays `stopped` with
+  `waiting on <key>: provided by a, b in one realm`, and both providers are
+  named on the load log.
+- A consumer that injects a key it provides itself binds to nothing rather than
+  to itself; the alternative reports a cycle on a legal config.
 
 ## 6. Open questions
 

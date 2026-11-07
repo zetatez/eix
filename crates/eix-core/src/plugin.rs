@@ -193,6 +193,12 @@ pub struct PluginManifest {
     /// each other only when a call fails.
     #[serde(default)]
     pub inject: Vec<String>,
+    /// Keys this plugin installs. A plugin always provides its own name; an
+    /// extra key lets a second plugin provide the same one, which only means
+    /// something together with `isolate`: the realm decides which provider a
+    /// consumer binds to.
+    #[serde(default)]
+    pub provides: Vec<String>,
     #[serde(default)]
     pub components: PluginComponents,
     #[serde(default)]
@@ -240,6 +246,7 @@ impl Default for PluginManifest {
             abi: None,
             capabilities: Vec::new(),
             inject: Vec::new(),
+            provides: Vec::new(),
             components: PluginComponents::default(),
             contributes: PluginContributions::default(),
             settings: None,
@@ -339,6 +346,17 @@ impl PluginManifest {
             }
             if !seen.insert(name) {
                 return Err(format!("inject lists {name:?} more than once"));
+            }
+        }
+        let mut provided = std::collections::BTreeSet::new();
+        for key in &self.provides {
+            if !valid_plugin_name(key) {
+                return Err(format!("provides entry {key:?} is not a valid key"));
+            }
+            // The name is already implicit; listing it again is redundant
+            // rather than wrong, so it is accepted and deduplicated.
+            if !provided.insert(key) {
+                return Err(format!("provides lists {key:?} more than once"));
             }
         }
         if let Some(dylib) = &self.components.dylib {
@@ -493,6 +511,73 @@ fn resolve_component(component: &PluginComponent, base: &Path) -> (String, Vec<S
 
 /// One configured plugin. Mirrors `[mcp.servers.<name>]` so users have one
 /// mental model for child-process extensions.
+/// Isolation annotation for one entry (§5.1.2).
+///
+/// `true` selects a realm private to the entry and tagged by its id; a string
+/// selects a realm shared by every entry naming it. Unset keeps the entry in
+/// the root realm, where each key has exactly one provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum PluginIsolate {
+    Flag(bool),
+    Named(String),
+}
+
+impl<'de> Deserialize<'de> for PluginIsolate {
+    /// Hand-written because `toml` cannot deserialize an untagged enum: it has
+    /// no way to try `bool` and then fall back to `string`. Visiting the value
+    /// directly accepts both spellings in every format.
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct IsolateVisitor;
+
+        impl serde::de::Visitor<'_> for IsolateVisitor {
+            type Value = PluginIsolate;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a boolean or a realm name")
+            }
+
+            fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(PluginIsolate::Flag(value))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(PluginIsolate::Named(value.to_string()))
+            }
+
+            fn visit_string<E: serde::de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(PluginIsolate::Named(value))
+            }
+        }
+
+        deserializer.deserialize_any(IsolateVisitor)
+    }
+}
+
+impl Default for PluginIsolate {
+    fn default() -> Self {
+        Self::Flag(false)
+    }
+}
+
+impl PluginIsolate {
+    /// The realm name, or `None` for the root realm. `true` becomes the entry
+    /// id, so the realm follows the entry when it is renamed.
+    pub fn realm<'a>(&'a self, entry_id: &'a str) -> Option<String> {
+        match self {
+            Self::Flag(false) => None,
+            Self::Flag(true) => Some(entry_id.to_string()),
+            Self::Named(name) => {
+                let name = name.trim();
+                (!name.is_empty()).then(|| name.to_string())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginConfig {
@@ -501,6 +586,10 @@ pub struct PluginConfig {
     /// entry, add another" to `load`. With an `id` the loader recognises the
     /// rename and reconciles the entry instead. Defaults to the plugin name.
     pub id: Option<String>,
+    /// Which realm this entry's bindings live in. Two providers of one key are
+    /// only distinguishable by realm, so this is what makes a substitute
+    /// possible at all.
+    pub isolate: PluginIsolate,
     /// Program to execute. When empty and `manifest` is set, the manifest's
     /// server component supplies it.
     pub command: String,
@@ -552,6 +641,7 @@ impl Default for PluginConfig {
     fn default() -> Self {
         Self {
             id: None,
+            isolate: PluginIsolate::default(),
             command: String::new(),
             args: Vec::new(),
             library: None,
@@ -1940,6 +2030,54 @@ mod tests {
         assert!(!valid_plugin_name("../escape"));
         assert!(!valid_plugin_name("a/b"));
         assert!(!valid_plugin_name("a__b"));
+    }
+
+    #[test]
+    fn provided_keys_follow_the_same_naming_rules() {
+        let parse = |extra: &str| -> Result<(), String> {
+            let document = format!(
+                r#"
+                schema = 2
+                name = "fake-linter"
+                api_version = 2
+                provides = [{extra}]
+
+                [[contributes.commands]]
+                name = "lint"
+                prompt = "Lint"
+                "#
+            );
+            let manifest: PluginManifest = toml::from_str(&document).unwrap();
+            manifest.validate()
+        };
+
+        assert!(parse(r#""linter""#).is_ok());
+        // A plugin always provides its own name, so repeating it is accepted.
+        assert!(parse(r#""fake-linter""#).is_ok());
+        assert!(parse(r#""../escape""#).is_err());
+        assert!(parse(r#""linter", "linter""#).is_err(), "duplicate");
+    }
+
+    #[test]
+    fn isolate_accepts_a_flag_or_a_realm_name() {
+        let parse = |value: &str| -> Option<String> {
+            // Through `PluginConfig`, because that is how a config reaches the
+            // field; a bare `toml::from_str` of the enum would parse a table.
+            let document = format!("isolate = {value}\ncommand = \"python3\"");
+            let plugin: PluginConfig = toml::from_str(&document).ok()?;
+            Some(format!("{:?}", plugin.isolate.realm("my-id")))
+        };
+
+        assert_eq!(parse("true"), Some(r#"Some("my-id")"#.to_string()));
+        assert_eq!(parse("false"), Some("None".to_string()));
+        assert_eq!(parse(r#""ci""#), Some(r#"Some("ci")"#.to_string()));
+        // An absent field is the root realm.
+        let bare: PluginConfig = toml::from_str("command = \"python3\"").unwrap();
+        assert_eq!(bare.isolate.realm("my-id"), None);
+        // Absent means the root realm, where a key has one provider.
+        assert_eq!(PluginIsolate::default().realm("my-id"), None);
+        // An all-whitespace name is not a realm the user can reference.
+        assert_eq!(PluginIsolate::Named("  ".into()).realm("my-id"), None);
     }
 
     #[test]

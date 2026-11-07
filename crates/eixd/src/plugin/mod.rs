@@ -132,11 +132,38 @@ struct PluginSpec {
     /// Plugin names this one needs running first, from the manifest. Each name
     /// is also added to `rpc_allow`, so a declared dependency can be called.
     inject: Vec<String>,
+    /// The keys the manifest declared, before realm resolution. `inject` holds
+    /// the owners those keys resolved to; a key that nothing provides stays
+    /// here unresolved, which is what the `waiting on …` row quotes.
+    inject_keys: Vec<String>,
+    /// Declared keys this realm (and root) cannot satisfy. Kept apart from
+    /// `inject` so a plugin with an unsatisfied key never starts.
+    unresolved: Vec<String>,
+    /// Extra keys this plugin installs. Its own name is always one of them.
+    provides: Vec<String>,
+    /// Realm the entry lives in. `None` is the root realm, where a key has
+    /// exactly one provider.
+    realm: Option<String>,
+    /// `rpc_allow` as the config wrote it. Binding adds the resolved owner to
+    /// `rpc_allow`, so the base has to survive a rebind that changes owners.
+    rpc_allow_declared: Vec<String>,
     has_server: bool,
     declarative_commands: Vec<ManifestCommand>,
 }
 
 impl PluginSpec {
+    /// Every key this plugin installs: its own name, then the declared extras.
+    fn provided_keys(&self) -> Vec<String> {
+        let mut keys = Vec::with_capacity(self.provides.len() + 1);
+        keys.push(self.name.clone());
+        for key in &self.provides {
+            if !keys.contains(key) {
+                keys.push(key.clone());
+            }
+        }
+        keys
+    }
+
     fn allows_tool(&self, name: &str) -> bool {
         if self
             .denied_tools
@@ -495,6 +522,12 @@ impl PluginManager {
             }
         }
 
+        // Keys are declared; owners are computed. Doing it once, after every
+        // spec for this load exists, means a consumer and its provider are
+        // bound from the same graph rather than from a half-built one.
+        for conflict in self.rebind().await {
+            self.logs.push("<plugins>", "error", &conflict);
+        }
         self.start_in_dependency_order(&desired, restart).await;
     }
 
@@ -524,6 +557,18 @@ impl PluginManager {
         }
     }
 
+    /// Recompute every key→owner binding from the current specs.
+    ///
+    /// Returns the realm collisions, which are a configuration mistake rather
+    /// than a per-plugin one: no consumer can decide between two providers of
+    /// one key in one realm, so both stay out of service until it is fixed.
+    async fn rebind(&self) -> Vec<String> {
+        // One lock: binding reads every spec and writes every spec, so a
+        // second acquisition could interleave a resolve that sees half a graph.
+        let mut specs = self.specs.lock().await;
+        bind_keys(&mut specs)
+    }
+
     /// Start everything in `restart`, providers before their dependents.
     ///
     /// Two things this buys over starting in name order. A cycle is visible
@@ -551,19 +596,26 @@ impl PluginManager {
             let blocked: Vec<(String, String)> = runnable
                 .iter()
                 .filter_map(|(name, spec)| {
-                    spec.inject
-                        .iter()
-                        .find(|dependency| !runnable.contains_key(*dependency))
-                        .map(|missing| (name.clone(), missing.clone()))
+                    // An unresolved key has no owner to wait for, so it is a
+                    // reason on its own rather than a missing plugin name.
+                    spec.unresolved
+                        .first()
+                        .cloned()
+                        .or_else(|| {
+                            spec.inject
+                                .iter()
+                                .find(|dependency| !runnable.contains_key(*dependency))
+                                .map(|missing| format!("waiting on {missing}: no such plugin"))
+                        })
+                        .map(|reason| (name.clone(), reason))
                 })
                 .collect();
             if blocked.is_empty() {
                 break;
             }
-            for (name, missing) in blocked {
+            for (name, reason) in blocked {
                 runnable.remove(&name);
-                self.insert_waiting_status(&name, &format!("waiting on {missing}: no such plugin"))
-                    .await;
+                self.insert_waiting_status(&name, &reason).await;
             }
         }
 
@@ -1570,6 +1622,19 @@ impl PluginManager {
             return Ok(());
         }
         let spec = resolve_spec(name, plugin, &config.load_cwd, &self.data_dir)?;
+        self.specs
+            .lock()
+            .await
+            .insert(name.to_string(), spec.clone());
+        // The realm a key resolves in depends on every spec, so the binding is
+        // recomputed before anything is checked against it.
+        for conflict in self.rebind().await {
+            self.logs.push("<plugins>", "error", &conflict);
+        }
+        let spec = self.specs.lock().await.get(name).cloned().unwrap_or(spec);
+        if let Some(reason) = spec.unresolved.first() {
+            bail!("plugin {name:?} {reason}");
+        }
         // A declared dependency has to be up before the first call, not after
         // it fails: check it here so `eix plugins start` names the gap.
         for dependency in &spec.inject {
@@ -1590,10 +1655,6 @@ impl PluginManager {
                 );
             }
         }
-        self.specs
-            .lock()
-            .await
-            .insert(name.to_string(), spec.clone());
         // `plugins start` writes the entry down too, so the next reload sees it
         // as already reconciled rather than as a first-time appearance.
         self.entries.lock().await.insert(
@@ -2505,6 +2566,13 @@ impl PluginManager {
             plugin.entry_id(name).to_string(),
             entry_record(name, plugin),
         );
+        for conflict in self.rebind().await {
+            self.logs.push("<plugins>", "error", &conflict);
+        }
+        let spec = self.specs.lock().await.get(name).cloned().unwrap_or(spec);
+        if let Some(reason) = spec.unresolved.first() {
+            bail!("plugin {name:?} {reason}");
+        }
         self.lifecycle
             .lock()
             .await
@@ -2702,13 +2770,20 @@ fn resolve_spec(
     capabilities.sort();
     capabilities.dedup();
 
-    // A plugin provides itself under its own name, so `inject` names plugins.
     // The manifest is the only source: a dependency is a property of the
-    // package, not of one machine's config.
-    let inject = manifest
+    // package, not of one machine's config. What it declares are *keys*; which
+    // plugin owns one is decided later, per realm, by `bind_keys`.
+    let inject_keys = manifest
         .as_ref()
         .map(|(_, manifest)| manifest.inject.clone())
         .unwrap_or_default();
+    let provides = manifest
+        .as_ref()
+        .map(|(_, manifest)| manifest.provides.clone())
+        .unwrap_or_default();
+    // `isolate = true` tags the realm with the entry id, so the realm travels
+    // with the entry when it is renamed.
+    let realm = plugin.isolate.realm(plugin.entry_id(name));
 
     let declarative_commands = manifest
         .as_ref()
@@ -2754,18 +2829,18 @@ fn resolve_spec(
         sandbox: plugin.sandbox,
         network_allow: plugin.network_allow.clone(),
         secrets: plugin.secrets.clone(),
-        rpc_allow: {
-            // A declared dependency has to be callable, otherwise `inject` would
-            // only order the start and the first RPC would still be refused.
-            let mut allow = plugin.rpc_allow.clone();
-            for dependency in &inject {
-                if !allow.contains(dependency) {
-                    allow.push(dependency.clone());
-                }
-            }
-            allow
-        },
-        inject,
+        // `rebind` adds the owner of each declared key once the realms are
+        // known: allowing the key itself would allow nothing, and allowing a
+        // name before resolution would pin the wrong provider.
+        rpc_allow: plugin.rpc_allow.clone(),
+        rpc_allow_declared: plugin.rpc_allow.clone(),
+        // Owners are not known until the realms are: `rebind` fills this from
+        // `inject_keys`, so nothing here may guess that a key equals a name.
+        inject: Vec::new(),
+        inject_keys,
+        unresolved: Vec::new(),
+        realm,
+        provides,
         has_server,
         declarative_commands,
     })
@@ -3124,6 +3199,93 @@ fn dependency_order(specs: &BTreeMap<String, PluginSpec>) -> Result<Vec<String>,
     Err(format!("plugin dependency cycle: {}", stuck.join(", ")))
 }
 
+/// Rewrite every spec's `inject` from declared *keys* to the plugin that owns
+/// each key in the consumer's realm (§5.2.1).
+///
+/// A key resolves in the consumer's own realm first, then in the root realm.
+/// Two plugins providing one key in one realm is ambiguous and rejected here:
+/// the point of a realm is that a substitution stays decidable, and picking by
+/// name would make which plugin runs depend on the alphabet.
+///
+/// The resolved owner is also appended to `rpc_allow`. A declared dependency
+/// that cannot be called would order the start and still fail on the first
+/// `host.rpc.call`, and with realms the owner is not knowable until now.
+fn bind_keys(specs: &mut BTreeMap<String, PluginSpec>) -> Vec<String> {
+    let mut owners: BTreeMap<String, BTreeMap<Option<String>, Vec<String>>> = BTreeMap::new();
+    for spec in specs.values() {
+        for key in spec.provided_keys() {
+            owners
+                .entry(key)
+                .or_default()
+                .entry(spec.realm.clone())
+                .or_default()
+                .push(spec.name.clone());
+        }
+    }
+
+    let mut ambiguous: Vec<String> = Vec::new();
+    for (key, by_realm) in &owners {
+        for (realm, names) in by_realm {
+            if names.len() < 2 {
+                continue;
+            }
+            ambiguous.push(match realm {
+                Some(realm) => format!("key {key:?} is provided by {names:?} in realm {realm:?}"),
+                None => format!("key {key:?} is provided by {names:?}"),
+            });
+        }
+    }
+
+    for spec in specs.values_mut() {
+        let realm = spec.realm.clone();
+        let mut inject: Vec<String> = Vec::new();
+        let mut unresolved: Vec<String> = Vec::new();
+        let mut allow = spec.rpc_allow_declared.clone();
+        for key in spec.inject_keys.clone() {
+            let picked = owners.get(&key).and_then(|by_realm| match &realm {
+                // In a realm: its own provider wins, root is the fallback.
+                Some(realm) => by_realm
+                    .get(&Some(realm.clone()))
+                    .or_else(|| by_realm.get(&None)),
+                // Root sees only root; a realm's provider is not a candidate.
+                None => by_realm.get(&None),
+            });
+            let Some(found) = picked else {
+                unresolved.push(format!("waiting on {key}: no plugin provides it"));
+                continue;
+            };
+            // Ambiguity is not a binding choice to make here: picking one would
+            // make which plugin runs depend on the alphabet.
+            if found.len() > 1 {
+                let mut names = found.clone();
+                names.sort();
+                unresolved.push(format!(
+                    "waiting on {key}: provided by {} in one realm",
+                    names.join(", ")
+                ));
+                continue;
+            }
+            for owner in found {
+                // A plugin providing a key for itself needs neither an edge nor
+                // an allowlist entry; injecting it would be a self-cycle.
+                if owner == &spec.name {
+                    continue;
+                }
+                if !inject.contains(owner) {
+                    inject.push(owner.clone());
+                }
+                if !allow.contains(owner) {
+                    allow.push(owner.clone());
+                }
+            }
+        }
+        spec.inject = inject;
+        spec.unresolved = unresolved;
+        spec.rpc_allow = allow;
+    }
+    ambiguous
+}
+
 /// Stable comparison key for "did this plugin's config change". Serializing
 /// is cheap next to spawning a process and avoids deriving `PartialEq` on
 /// every nested config type.
@@ -3293,6 +3455,11 @@ mod tests {
             secrets: Vec::new(),
             rpc_allow: Vec::new(),
             inject: Vec::new(),
+            inject_keys: Vec::new(),
+            unresolved: Vec::new(),
+            provides: Vec::new(),
+            realm: None,
+            rpc_allow_declared: Vec::new(),
             has_server: false,
             declarative_commands: Vec::new(),
         }
@@ -3327,6 +3494,137 @@ mod tests {
     fn with_inject(mut spec: PluginSpec, inject: &[&str]) -> PluginSpec {
         spec.inject = inject.iter().map(|name| name.to_string()).collect();
         spec
+    }
+
+    /// A spec that declares `inject` the way a manifest does: as keys, before
+    /// any realm resolves them.
+    fn declaring(name: &str, keys: &[&str]) -> PluginSpec {
+        let mut spec = spec(name);
+        spec.inject_keys = keys.iter().map(|key| key.to_string()).collect();
+        spec
+    }
+
+    fn providing(mut spec: PluginSpec, keys: &[&str]) -> PluginSpec {
+        spec.provides = keys.iter().map(|key| key.to_string()).collect();
+        spec
+    }
+
+    fn in_realm(mut spec: PluginSpec, realm: &str) -> PluginSpec {
+        spec.realm = Some(realm.to_string());
+        spec
+    }
+
+    #[test]
+    fn a_key_resolves_to_its_provider_by_name() {
+        // The common case has to keep working unchanged: a key equal to a
+        // plugin name binds to that plugin.
+        let mut specs = graph(&[declaring("consumer", &["provider"]), spec("provider")]);
+        assert!(bind_keys(&mut specs).is_empty());
+        assert_eq!(specs["consumer"].inject, vec!["provider".to_string()]);
+        assert!(specs["consumer"].unresolved.is_empty());
+        // Ordering and the allowlist both follow the resolved owner.
+        assert_eq!(
+            dependency_order(&specs).unwrap(),
+            vec!["provider".to_string(), "consumer".to_string()]
+        );
+        assert_eq!(
+            specs["consumer"].rpc_allow,
+            vec!["provider".to_string()],
+            "the owner has to be callable, not the key"
+        );
+    }
+
+    #[test]
+    fn a_realm_substitutes_the_provider_of_a_key() {
+        // Two plugins provide one key, in different realms. That is the whole
+        // point: a test can put a fake linter in its own realm.
+        let mut specs = graph(&[
+            in_realm(declaring("consumer", &["linter"]), "test"),
+            providing(spec("real-linter"), &["linter"]),
+            in_realm(providing(spec("fake-linter"), &["linter"]), "test"),
+        ]);
+        assert!(
+            bind_keys(&mut specs).is_empty(),
+            "different realms, no clash"
+        );
+        assert_eq!(
+            specs["consumer"].inject,
+            vec!["fake-linter".to_string()],
+            "a realm's own provider wins over root"
+        );
+        assert_eq!(specs["consumer"].rpc_allow, vec!["fake-linter".to_string()]);
+    }
+
+    #[test]
+    fn a_realm_falls_back_to_the_root_provider() {
+        let mut specs = graph(&[
+            in_realm(declaring("consumer", &["linter"]), "test"),
+            providing(spec("real-linter"), &["linter"]),
+        ]);
+        assert!(bind_keys(&mut specs).is_empty());
+        assert_eq!(specs["consumer"].inject, vec!["real-linter".to_string()]);
+    }
+
+    #[test]
+    fn the_root_realm_cannot_see_a_realm_provider() {
+        // Otherwise a substitute would silently take over the real consumer.
+        let mut specs = graph(&[
+            declaring("consumer", &["linter"]),
+            in_realm(providing(spec("fake-linter"), &["linter"]), "test"),
+        ]);
+        assert!(bind_keys(&mut specs).is_empty());
+        assert!(specs["consumer"].inject.is_empty());
+        assert_eq!(
+            specs["consumer"].unresolved,
+            vec!["waiting on linter: no plugin provides it".to_string()]
+        );
+    }
+
+    #[test]
+    fn two_providers_in_one_realm_are_reported_not_picked() {
+        let mut specs = graph(&[
+            declaring("consumer", &["linter"]),
+            providing(spec("a-linter"), &["linter"]),
+            providing(spec("b-linter"), &["linter"]),
+        ]);
+        let conflicts = bind_keys(&mut specs);
+        assert_eq!(conflicts.len(), 1);
+        assert!(conflicts[0].contains("linter"), "{conflicts:?}");
+        // Neither is chosen, and the consumer says why rather than starting
+        // against an arbitrary one.
+        assert!(specs["consumer"].inject.is_empty());
+        assert!(specs["consumer"].unresolved[0].contains("provided by a-linter, b-linter"));
+    }
+
+    #[test]
+    fn injecting_your_own_key_is_not_a_self_cycle() {
+        // A plugin that provides a key may also be its first consumer; binding
+        // it to itself would make the graph report a cycle on a legal config.
+        let mut specs = graph(&[providing(declaring("both", &["shared"]), &["shared"])]);
+        assert!(bind_keys(&mut specs).is_empty());
+        assert!(specs["both"].inject.is_empty());
+        assert!(!specs["both"].rpc_allow.contains(&"both".to_string()));
+    }
+
+    #[test]
+    fn rebinding_forgets_the_previous_owner() {
+        // A consumer's allowlist is rebuilt from what the config declared, so a
+        // provider that no longer exists does not stay allowed.
+        let mut consumer = declaring("consumer", &["linter"]);
+        consumer.rpc_allow_declared = vec!["explicit".into()];
+        let mut specs = graph(&[consumer, providing(spec("real-linter"), &["linter"])]);
+        bind_keys(&mut specs);
+        assert_eq!(
+            specs["consumer"].rpc_allow,
+            vec!["explicit".to_string(), "real-linter".to_string()]
+        );
+        specs.remove("real-linter");
+        bind_keys(&mut specs);
+        assert_eq!(
+            specs["consumer"].rpc_allow,
+            vec!["explicit".to_string()],
+            "a vanished owner must not stay in the allowlist"
+        );
     }
 
     fn graph(specs: &[PluginSpec]) -> BTreeMap<String, PluginSpec> {
