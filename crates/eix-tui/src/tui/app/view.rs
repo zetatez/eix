@@ -168,6 +168,9 @@ impl App {
         // An open microphone animates the dictation waveform, so it needs the
         // fast tick even while every session is idle.
         self.voice.is_some()
+            // A waiting retry counts down, so it needs the same repaint rate as
+            // the spinner; otherwise the seconds would jump in 200 ms steps.
+            || !self.retries.is_empty()
             || self
                 .views
                 .iter()
@@ -694,6 +697,14 @@ impl App {
         // paragraph that reserved their placeholder rows.
         self.draw_math_images(frame, pane_inner, index, scroll, end);
 
+        // A retry needs to be visible while nothing else happens: the pane is
+        // otherwise frozen on the last attempt's tail. It sits inside the
+        // transcript, above the border, so it reads as part of the turn
+        // without becoming one of its lines.
+        if let Some(retry) = self.retries.get(&session_id) {
+            draw_retry_banner(frame, pane_inner, retry, theme);
+        }
+
         if focused {
             self.draw_approval_card(frame, area, &session_id);
             if let Some(pending) = self.inputs.get(&session_id) {
@@ -1033,4 +1044,92 @@ fn soften_border_cell(cell: &mut ratatui::buffer::Cell, muted: Color) {
     if is_border {
         cell.fg = muted;
     }
+}
+
+/// Retry notice pinned to the foot of a pane.
+///
+/// It is drawn over the transcript rather than into it: the attempt that failed
+/// left nothing worth keeping, and a backoff is transport noise, so the log
+/// stays clean. Nothing here is interactive — there is nothing to confirm — but
+/// the notice names the failure class, which attempt is next and how long the
+/// remaining wait is, then puts the daemon's reason on a row of its own so a
+/// long provider message is never squeezed off the end of a shared line.
+fn draw_retry_banner(frame: &mut Frame, area: Rect, retry: &RetryBanner, theme: Theme) {
+    if area.width < 20 || area.height == 0 {
+        return;
+    }
+    let background = theme.background.or(theme.panel);
+    let warn = composer_warn(theme);
+    let muted = composer_muted(theme);
+    let text = composer_text(theme);
+
+    let (label, glyph) = match retry.kind.as_str() {
+        "rate_limited" => ("rate limited", "⏳"),
+        "quota" => ("quota / credits", "⏳"),
+        "auth" => ("authentication", "✖"),
+        "context_length" => ("context too long", "✖"),
+        "empty_response" => ("empty response", "…"),
+        "transient" => ("upstream error", "⚠"),
+        _ => ("retrying", "⚠"),
+    };
+    // Recovery has no fixed denominator, so show the attempt alone rather than
+    // a fraction that would imply a limit the daemon is not enforcing.
+    let counter = if retry.max_attempts == 0 {
+        format!("attempt {}", retry.attempt)
+    } else {
+        format!("attempt {}/{}", retry.attempt, retry.max_attempts)
+    };
+    let wait = retry.remaining();
+    // A short bar reads faster than a number alone: the wait has a known start
+    // and end, so the filled share says "nearly there" at a glance. Two cells
+    // per second, capped so a long outage does not push the reason off screen.
+    let cells = (retry.delay.as_secs_f32().ceil() as usize * 2).clamp(4, 16);
+    let filled = (retry.progress() * cells as f32).round() as usize;
+    let bar = format!(
+        "{}{}",
+        "█".repeat(filled.min(cells)),
+        "░".repeat(cells.saturating_sub(filled))
+    );
+    // The reason takes its own row, so it gets the full width instead of the
+    // handful of cells the status line leaves. The row is dropped rather than
+    // clipped when the pane is too short to hold both.
+    let show_reason = !retry.reason.is_empty() && area.height >= 2;
+    let rows = 1 + u16::from(show_reason);
+    let rect = Rect {
+        x: area.x,
+        y: area.y + area.height.saturating_sub(rows),
+        width: area.width,
+        height: rows,
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(format!(" {glyph} "), Style::default().fg(warn)),
+        Span::styled(
+            label.to_string(),
+            Style::default().fg(warn).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!(" · {counter}"), Style::default().fg(muted)),
+        Span::styled(format!(" {bar}"), Style::default().fg(warn)),
+        Span::styled(
+            format!(
+                " · retrying in {wait:.1}s ({:.1}s)",
+                retry.delay.as_secs_f32()
+            ),
+            Style::default().fg(text),
+        ),
+    ])];
+    if show_reason {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "   {}",
+                truncate(&retry.reason.replace('\n', " "), area.width as usize - 3)
+            ),
+            Style::default().fg(muted),
+        )));
+    }
+    let mut style = Style::default().fg(text);
+    if let Some(background) = background {
+        style = style.bg(background);
+    }
+    frame.render_widget(Clear, rect);
+    frame.render_widget(Paragraph::new(lines).style(style), rect);
 }

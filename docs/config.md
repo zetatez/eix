@@ -141,6 +141,12 @@ or account cannot start working just because time passed, so the error is surfac
 hidden behind a loop. A rejected key still gets one retry because a gateway that fronts several keys
 may rotate to a healthy one.
 
+While a retry is waiting out its backoff, the TUI draws a two-row notice at the foot of the
+session's pane: the failure class, which attempt is next, a progress bar with the remaining seconds
+(and the full delay the daemon picked), then the provider's own reason. It is UI state, not an
+event: nothing is appended to the transcript, nothing appears in `eix log`, and there is nothing to
+confirm. The notice disappears as soon as the next attempt streams or the turn ends.
+
 ## 5. Models and roles
 
 `[[models]]` adds entries to the `/model` picker. The default provider's model is always present

@@ -1841,6 +1841,47 @@ struct PendingApproval {
     diagnostics: Vec<eix_core::LspDiagnosticInfo>,
 }
 
+/// A retry the daemon is waiting out, drawn at the bottom of its pane.
+///
+/// This is deliberately not an event: the log stays a record of what the model
+/// said, and a backoff is transport noise. It is not a card either — nobody has
+/// to confirm it — but the user does need to know why nothing is happening and
+/// how long the wait is.
+#[derive(Debug, Clone)]
+pub(super) struct RetryBanner {
+    /// `transient`, `rate_limited`, `quota`, `auth`, `context_length`, ...
+    pub kind: String,
+    /// Attempt that just failed, one-based.
+    pub attempt: u32,
+    /// Zero during the extended recovery phase, which has no fixed denominator.
+    pub max_attempts: u32,
+    /// Full backoff the daemon asked for, for the progress bar and the count.
+    pub delay: Duration,
+    /// When the next attempt starts.
+    pub resume_at: Instant,
+    /// Why the last attempt failed, already redacted by the daemon.
+    pub reason: String,
+}
+
+impl RetryBanner {
+    /// Seconds left before the next attempt. Never negative, so a late tick
+    /// reads `0.0s` instead of wrapping.
+    pub(super) fn remaining(&self) -> f32 {
+        self.resume_at
+            .saturating_duration_since(Instant::now())
+            .as_secs_f32()
+    }
+
+    /// Share of the wait already served, for the progress bar. Zero when the
+    /// daemon asked for no delay, so the bar reads as "starting now".
+    pub(super) fn progress(&self) -> f32 {
+        if self.delay.is_zero() {
+            return 1.0;
+        }
+        (1.0 - self.remaining() / self.delay.as_secs_f32()).clamp(0.0, 1.0)
+    }
+}
+
 /// A row in the approval card's action list. The first action is the
 /// recommendation and Enter picks it without moving the cursor.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2593,6 +2634,10 @@ pub struct App {
     process_view: Option<ProcessView>,
     /// Vim-style `/` / `?` search within the focused transcript.
     transcript_search: Option<TranscriptSearch>,
+    /// A retry the daemon is waiting out, drawn at the foot of its pane. Keyed
+    /// by session so a background pane keeps its own wait; it is UI state, not
+    /// an event, so nothing here reaches the transcript or the log.
+    retries: HashMap<String, RetryBanner>,
     status: String,
     /// `/voice` state: `Some(level)` while the microphone is being read.
     voice: Option<f32>,

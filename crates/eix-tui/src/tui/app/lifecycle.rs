@@ -85,6 +85,7 @@ impl App {
             stats_sidebar: None,
             process_view: None,
             transcript_search: None,
+            retries: HashMap::new(),
             status: "connecting…".into(),
             voice: None,
             voice_utterances: Vec::new(),

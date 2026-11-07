@@ -316,6 +316,130 @@ fn retry_notification_clears_the_partial_stream() {
 }
 
 #[test]
+fn a_retry_shows_its_reason_and_backoff_at_the_foot_of_the_pane() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "chat", "/tmp"),
+        Vec::new(),
+    ));
+    app.focused = 0;
+    let events_before = app.views[0].events.len();
+
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "turn.retrying",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "attempt": 2,
+                "max_attempts": 6,
+                "delay_ms": 4000,
+                "kind": "rate_limited",
+                "reason": "provider returned HTTP 429: slow down",
+            }),
+        )),
+        &tx,
+    );
+
+    let retry = app.retries.get("s1").expect("banner state");
+    assert_eq!(retry.attempt, 2);
+    assert_eq!(retry.max_attempts, 6);
+    assert_eq!(retry.delay, std::time::Duration::from_millis(4000));
+    assert_eq!(retry.reason, "provider returned HTTP 429: slow down");
+
+    // The banner is drawn on the pane's last inner row, above the border, so it
+    // is the last thing read after the stalled transcript.
+    let drawn = render_text(&mut app, 100, 24);
+    let bar = status_bar_row(&drawn);
+    assert!(!bar.contains("retrying in"), "not in the status bar: {bar}");
+    assert!(drawn.contains("rate limited"), "{drawn}");
+    assert!(drawn.contains("attempt 2/6"), "{drawn}");
+    assert!(drawn.contains("retrying in"), "{drawn}");
+    assert!(drawn.contains("slow down"), "{drawn}");
+    // The countdown is live, not the delay the daemon reported.
+    assert!(drawn.contains("3.") || drawn.contains("4.0s"), "{drawn}");
+
+    // Nothing about the retry reaches the conversation: no event, no error
+    // dialog, nothing to confirm.
+    assert_eq!(
+        app.views[0].events.len(),
+        events_before,
+        "no event recorded"
+    );
+    assert!(app.error.is_none(), "no card to dismiss");
+    assert!(app.approvals.is_empty() && app.inputs.is_empty());
+    let transcript = render_transcript(&app.views[0], 80);
+    assert!(!transcript.contains("rate limited"), "{transcript}");
+}
+
+#[test]
+fn a_running_attempt_clears_the_retry_banner() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "chat", "/tmp"),
+        Vec::new(),
+    ));
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "turn.retrying",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "attempt": 2,
+                "max_attempts": 6,
+                "delay_ms": 5000,
+                "kind": "transient",
+                "reason": "connection reset",
+            }),
+        )),
+        &tx,
+    );
+    assert!(app.retries.contains_key("s1"));
+
+    // The new attempt is talking again, so the wait it belonged to is over.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "message.delta",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "delta": "hello",
+            }),
+        )),
+        &tx,
+    );
+    assert!(app.retries.is_empty(), "delta cleared the banner");
+
+    // A finished turn clears it too: no attempt is waiting any more.
+    app.retries.insert(
+        "s1".into(),
+        RetryBanner {
+            kind: "transient".into(),
+            attempt: 3,
+            max_attempts: 0,
+            delay: std::time::Duration::from_secs(2),
+            resume_at: std::time::Instant::now() + std::time::Duration::from_secs(2),
+            reason: "connection reset".into(),
+        },
+    );
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "turn.completed",
+            serde_json::json!({
+                "session_id": "s1",
+                "turn_id": "t1",
+                "cancelled": true,
+                "error": null,
+            }),
+        )),
+        &tx,
+    );
+    assert!(app.retries.is_empty(), "the turn ended");
+}
+
+#[test]
 fn an_interrupted_turn_resumes_after_attach() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

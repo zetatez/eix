@@ -187,6 +187,10 @@ impl App {
                     if self.status.starts_with("queued") {
                         self.status = "running".into();
                     }
+                    // A new attempt is running, so the wait it belonged to is
+                    // over; deltas also clear it, but a silent attempt may
+                    // produce no delta before finishing.
+                    self.retries.remove(&started.session_id);
                 }
             }
             "prompt.queued" => {
@@ -537,6 +541,8 @@ impl App {
                     if self.status.starts_with("retrying ") {
                         self.status = "running".into();
                     }
+                    // Output from a new attempt means the backoff is over.
+                    self.retries.remove(&delta.session_id);
                     let mut answer_started = false;
                     match &mut view.stream {
                         Some(stream) if stream.turn_id == delta.turn_id => {
@@ -642,6 +648,22 @@ impl App {
                     } else {
                         format!("{kind}{progress} in {delay:.1}s: {reason}")
                     };
+                    // The status line is invisible for retries (no warning
+                    // toast, no bar segment), so the wait is surfaced as a
+                    // banner at the foot of the pane instead: it must be
+                    // readable while nothing else is happening, it must not
+                    // enter the transcript, and it needs no confirmation.
+                    self.retries.insert(
+                        retry.session_id.clone(),
+                        RetryBanner {
+                            kind: retry.kind.clone(),
+                            attempt: retry.attempt,
+                            max_attempts: retry.max_attempts,
+                            delay: Duration::from_millis(retry.delay_ms),
+                            resume_at: Instant::now() + Duration::from_millis(retry.delay_ms),
+                            reason: retry.reason.clone(),
+                        },
+                    );
                 }
             }
             "tool.approval_required" => {
@@ -865,6 +887,9 @@ impl App {
                     }
                     // A question cannot outlive its turn.
                     self.inputs.remove(&done.session_id);
+                    // Nor can a backoff: the turn is over, so no attempt is
+                    // waiting any more.
+                    self.retries.remove(&done.session_id);
                     let Some(index) = self
                         .views
                         .iter()
