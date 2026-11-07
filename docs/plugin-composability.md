@@ -263,6 +263,41 @@ Not done in P1: activation is computed once per `load`, not reactively. Turning
 a provider off while the daemon runs does not yet deactivate its dependents —
 that ordering (mark unload → notify → dispose) is P2.
 
+### 5.3 What P2 actually landed
+
+The paper's withdrawal order is mark unload, notify the dependents, then run the
+provider's own inverses. eix had the last step only (§5.1), so stopping a
+provider left anything that injected it running against a backend that no
+longer existed.
+
+- `dependents_of` collects who injects a plugin, transitively, and returns them
+  deepest first. The set is then ordered with the same `dependency_order` used
+  for startup and reversed, so the answer comes from the declarations rather
+  than from a name sort — a name sort happens to put `alpha` before `zeta` for
+  the wrong reason.
+- `dependency_order` now treats an edge that leaves the map as satisfied. That
+  is what lets teardown order a subset of the graph: the provider being
+  withdrawn is deliberately outside it, and treating that edge as unsatisfied
+  would report every teardown as a cycle.
+- `withdraw` marks the provider out of service first, stops its dependents, then
+  runs the provider's inverses. Marking first means nothing new binds to a
+  plugin whose dependents are being taken down.
+- Every path that ends a plugin's life goes through it: a config removal, a
+  changed-and-reloaded provider, a disable, `plugins stop`, `restart`, and
+  `stop_all` at shutdown. `stop_all` orders the whole graph in reverse instead
+  of draining the backend map, which was unordered.
+- `restart` takes the dependents down with the provider and starts them again
+  afterwards through `start_in_dependency_order`, so a dependent does not stay
+  stopped with no explanation after its provider came back.
+- A dependent is recognised by `is_running`: a live backend, or the registry
+  rows a declarative plugin committed. A declarative plugin has no backend and
+  still holds a binding into the provider.
+
+What is still not reactive: nothing watches the dependency graph at runtime. A
+provider that crashes is restarted by the supervisor but does not, by itself,
+bring a dependent back — the dependent is stopped with the provider, and the
+next `load` (or an explicit start) is what re-establishes the pair.
+
 ## 6. Open questions
 
 - **Key vocabulary.** `plugin.<name>.<service>` is a guess. The alternative is

@@ -378,7 +378,7 @@ impl PluginManager {
         for name in running {
             let keep = desired.get(&name).is_some_and(|plugin| plugin.enabled);
             if !keep {
-                self.stop_one(&name, PluginState::Stopped).await;
+                self.withdraw(&name, PluginState::Stopped).await;
                 self.specs.lock().await.remove(&name);
                 self.lifecycle.lock().await.remove(&name);
                 self.fingerprints.lock().await.remove(&name);
@@ -417,7 +417,16 @@ impl PluginManager {
                 continue;
             }
 
-            self.stop_one(name, PluginState::Stopped).await;
+            // Stopping a provider takes its dependents down with it, so any of
+            // them that were running have to come back once it does.
+            for dependent in self.dependents_of(name).await {
+                if desired.get(&dependent).is_some_and(|plugin| plugin.enabled)
+                    && self.is_running(&dependent).await
+                {
+                    restart.insert(dependent);
+                }
+            }
+            self.withdraw(name, PluginState::Stopped).await;
             match resolve_spec(name, plugin, &config.load_cwd, &self.data_dir) {
                 Ok(spec) => {
                     self.specs.lock().await.insert(name.clone(), spec);
@@ -646,7 +655,7 @@ impl PluginManager {
     }
 
     async fn set_disabled(&self, name: &str, plugin: &PluginConfig) {
-        self.stop_one(name, PluginState::Disabled).await;
+        self.withdraw(name, PluginState::Disabled).await;
         self.specs.lock().await.remove(name);
         self.lifecycle.lock().await.remove(name);
         self.statuses.lock().await.insert(
@@ -1142,6 +1151,95 @@ impl PluginManager {
         }
     }
 
+    /// Plugins that declared `inject` on `name`, transitively, deepest first.
+    ///
+    /// A provider may only run its inverses once nobody depends on it any
+    /// more, so its dependents have to go first. The result is ordered so a
+    /// plugin always appears before the plugin it injects.
+    async fn dependents_of(&self, name: &str) -> Vec<String> {
+        let specs = self.specs.lock().await;
+        let mut found: BTreeSet<String> = BTreeSet::new();
+        let mut frontier = vec![name.to_string()];
+        while let Some(current) = frontier.pop() {
+            for (candidate, spec) in specs.iter() {
+                if spec.inject.iter().any(|dep| dep == &current) && found.insert(candidate.clone())
+                {
+                    frontier.push(candidate.clone());
+                }
+            }
+        }
+        if found.is_empty() {
+            return Vec::new();
+        }
+        // Order the dependents among themselves, then flip it: dependencies
+        // inside this set now read "stopped first". A name order would put a
+        // provider before its consumer whenever the alphabet agreed with it.
+        let subset: BTreeMap<String, PluginSpec> = specs
+            .iter()
+            .filter(|(candidate, _)| found.contains(*candidate))
+            .map(|(candidate, spec)| (candidate.clone(), spec.clone()))
+            .collect();
+        let mut order = dependency_order(&subset).unwrap_or_else(|_| found.into_iter().collect());
+        order.reverse();
+        order
+    }
+
+    /// Stop every running dependent of `name`, deepest first.
+    ///
+    /// Each one is stopped directly rather than through [`withdraw`], because
+    /// the list is already transitive: stopping a dependent here would walk its
+    /// own dependents a second time.
+    async fn stop_dependents(&self, name: &str) -> usize {
+        let mut stopped = 0;
+        for dependent in self.dependents_of(name).await {
+            // A declarative plugin holds commands and no backend, and those
+            // rows are a binding into the provider all the same.
+            if self.is_running(&dependent).await {
+                self.logs
+                    .push(&dependent, "info", &format!("stopping: depends on {name}"));
+                self.stop_one(&dependent, PluginState::Stopped).await;
+                stopped += 1;
+            }
+        }
+        stopped
+    }
+
+    /// Whether a plugin currently provides what it declares: a live backend,
+    /// or the registry rows a declarative plugin committed on start.
+    async fn is_running(&self, name: &str) -> bool {
+        let has_backend = {
+            let backends = self.backends.lock().await;
+            backends.contains_key(name)
+        };
+        if has_backend {
+            return true;
+        }
+        self.statuses
+            .lock()
+            .await
+            .get(name)
+            .is_some_and(|status| status.state == PluginState::Ready)
+    }
+
+    /// Stop `name` and, before it runs any inverse, stop everything that
+    /// depends on it.
+    ///
+    /// The order matters: a dependent still holding a binding into a provider
+    /// that has already torn down would be reading from a dead backend. This
+    /// marks the provider out of service first, so a dependents' own stop sees
+    /// an unsatisfied context rather than a half-reverted one.
+    async fn withdraw(&self, name: &str, state: PluginState) -> bool {
+        // Out of service before any inverse is scheduled, so nothing new binds
+        // to it while the dependents below are being taken down.
+        if let Some(status) = self.statuses.lock().await.get_mut(name) {
+            if !matches!(status.state, PluginState::Stopped | PluginState::Disabled) {
+                status.state = PluginState::Stopped;
+            }
+        }
+        self.stop_dependents(name).await;
+        self.stop_one(name, state).await
+    }
+
     /// Record "drop this plugin's registry rows" as an inverse.
     ///
     /// The registry tables are the manager's own bookkeeping, so the undo has
@@ -1275,13 +1373,16 @@ impl PluginManager {
     }
 
     /// Stop every running backend before the registry is rebuilt.
+    ///
+    /// Dependents go first even here: shutdown is the one teardown with no
+    /// supervisor left to notice an inverse that ran against a live consumer.
     async fn stop_all(&self) {
-        let backends: Vec<_> = {
-            let mut backends = self.backends.lock().await;
-            std::mem::take(&mut *backends).into_values().collect()
-        };
-        for backend in backends {
-            backend.shutdown().await;
+        let specs = self.specs.lock().await.clone();
+        let mut order =
+            dependency_order(&specs).unwrap_or_else(|_| specs.keys().cloned().collect());
+        order.reverse();
+        for name in order {
+            self.stop_one(&name, PluginState::Stopped).await;
         }
     }
 
@@ -1440,9 +1541,10 @@ impl PluginManager {
     /// Stop one plugin without disabling it in the config.
     pub async fn stop(&self, name: &str) -> Result<()> {
         self.lifecycle.lock().await.remove(name);
-        // `stop_one` tears down contributions and status whether or not a
+        // `withdraw` tears down contributions and status whether or not a
         // backend was running, so there is no separate declarative path here.
-        self.stop_one(name, PluginState::Stopped).await;
+        // It also stops anything that injects `name` first.
+        self.withdraw(name, PluginState::Stopped).await;
         self.logs.push(name, "info", "stopped");
         Ok(())
     }
@@ -2284,7 +2386,21 @@ impl PluginManager {
         let Some(plugin) = config.plugins.get(name) else {
             bail!("unknown plugin {name:?}");
         };
-        self.stop_one(name, PluginState::Stopped).await;
+        // Whoever injects `name` cannot outlive it, so it goes down with it and
+        // comes back with it: leaving dependents running against a provider
+        // that is momentarily gone is exactly the state the ordering avoids.
+        let dependents: Vec<String> = self
+            .dependents_of(name)
+            .await
+            .into_iter()
+            .filter(|dependent| {
+                config
+                    .plugins
+                    .get(dependent)
+                    .is_some_and(|plugin| plugin.enabled)
+            })
+            .collect();
+        self.withdraw(name, PluginState::Stopped).await;
         self.lifecycle.lock().await.remove(name);
         self.statuses.lock().await.remove(name);
         if !plugin.enabled {
@@ -2334,6 +2450,14 @@ impl PluginManager {
             return Err(anyhow::anyhow!(redact(&format!("{err:#}"))));
         }
         self.logs.push(name, "info", "restarted on request");
+        if !dependents.is_empty() {
+            // `name` itself is already back; only the dependents it took down
+            // need a start, and they go through the same ordering so a chain
+            // of them comes back provider-first.
+            let restart: BTreeSet<String> = dependents.into_iter().collect();
+            self.start_in_dependency_order(&config.plugins, restart)
+                .await;
+        }
         Ok(())
     }
 
@@ -2878,6 +3002,12 @@ fn backend_kind(spec: &PluginSpec) -> String {
 /// reportable at load time rather than as a refused `host.rpc.call` or a
 /// stack-depth abort later. Ties break by name, so one config always starts in
 /// one order.
+///
+/// An edge pointing outside `specs` counts as satisfied. Two callers rely on
+/// that: the load path has already pulled aside anything whose dependency is
+/// missing (and says so on its status row), and the teardown path orders a
+/// subset of the graph, where edges leaving the subset are none of its
+/// business.
 fn dependency_order(specs: &BTreeMap<String, PluginSpec>) -> Result<Vec<String>, String> {
     let mut order: Vec<String> = Vec::with_capacity(specs.len());
     let mut done: BTreeSet<String> = BTreeSet::new();
@@ -2885,7 +3015,11 @@ fn dependency_order(specs: &BTreeMap<String, PluginSpec>) -> Result<Vec<String>,
         let ready: Vec<String> = specs
             .iter()
             .filter(|(name, _)| !done.contains(*name))
-            .filter(|(_, spec)| spec.inject.iter().all(|dep| done.contains(dep)))
+            .filter(|(_, spec)| {
+                spec.inject
+                    .iter()
+                    .all(|dep| !specs.contains_key(dep) || done.contains(dep))
+            })
             .map(|(name, _)| name.clone())
             .collect();
         if ready.is_empty() {
@@ -3114,6 +3248,119 @@ mod tests {
             dependency_order(&specs).unwrap(),
             vec!["a".to_string(), "b".to_string(), "c".to_string()]
         );
+    }
+
+    #[test]
+    fn ordering_a_subset_ignores_edges_that_leave_it() {
+        // Teardown orders only the dependents, so an edge to the provider being
+        // withdrawn points outside the set. Treating it as unsatisfied would
+        // make every such set a reported cycle.
+        let specs = graph(&[with_inject(spec("consumer"), &["provider"])]);
+        assert_eq!(
+            dependency_order(&specs).unwrap(),
+            vec!["consumer".to_string()]
+        );
+    }
+
+    fn test_manager() -> Arc<PluginManager> {
+        PluginManager::new(
+            Arc::new(crate::store::Store::in_memory().unwrap()),
+            PathBuf::from("/tmp"),
+            tokio::sync::broadcast::channel(8).0,
+        )
+    }
+
+    async fn mark_ready(manager: &PluginManager, name: &str) {
+        manager.statuses.lock().await.insert(
+            name.to_string(),
+            PluginStatus {
+                name: name.to_string(),
+                version: "1.0.0".into(),
+                description: String::new(),
+                enabled: true,
+                command: String::new(),
+                state: PluginState::Ready,
+                tools: 0,
+                commands: 0,
+                hooks: 0,
+                ui: 0,
+                rpc: 0,
+                events: Vec::new(),
+                capabilities: Vec::new(),
+                backend: "declarative".into(),
+                failures: 0,
+                error: None,
+                settings_schema: None,
+            },
+        );
+    }
+
+    #[test]
+    fn dependents_are_listed_furthest_first() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            {
+                let mut specs = manager.specs.lock().await;
+                for (name, deps) in [
+                    // Deliberately opposite to the alphabet: a name-ordered
+                    // list would also come out [zeta, alpha].
+                    ("root", &[][..]),
+                    ("zeta", &["root"][..]),
+                    ("alpha", &["zeta"][..]),
+                ] {
+                    specs.insert(name.to_string(), with_inject(spec(name), deps));
+                }
+            }
+            assert_eq!(
+                manager.dependents_of("root").await,
+                vec!["alpha".to_string(), "zeta".to_string()]
+            );
+        });
+    }
+
+    #[test]
+    fn withdrawing_a_provider_runs_dependent_inverses_first() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            let order: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+            {
+                let mut specs = manager.specs.lock().await;
+                for (name, deps) in [
+                    ("root", &[][..]),
+                    ("zeta", &["root"][..]),
+                    ("alpha", &["zeta"][..]),
+                ] {
+                    specs.insert(name.to_string(), with_inject(spec(name), deps));
+                }
+            }
+            for name in ["root", "zeta", "alpha"] {
+                mark_ready(&manager, name).await;
+                // One inverse per plugin, recording the plugin's name. The
+                // order they appear in is what the ordering claim is about.
+                let disposal = Arc::new(Disposal::new());
+                let order = Arc::clone(&order);
+                let label = name.to_string();
+                disposal.push(move || Box::pin(async move { order.lock().unwrap().push(label) }));
+                manager
+                    .disposals
+                    .lock()
+                    .await
+                    .insert(name.to_string(), disposal);
+            }
+
+            manager.withdraw("root", PluginState::Stopped).await;
+
+            assert_eq!(
+                *order.lock().unwrap(),
+                vec!["alpha".to_string(), "zeta".to_string(), "root".to_string()]
+            );
+            let statuses = manager.statuses.lock().await;
+            for name in ["root", "zeta", "alpha"] {
+                assert_eq!(statuses[name].state, PluginState::Stopped, "{name}");
+            }
+        });
     }
 
     #[test]

@@ -28,7 +28,7 @@ Implemented:
 | Multiplexing | Writer task, reader task, one oneshot per request; `$/cancel` on timeout |
 | Registry | tools, commands, events, hooks, ui, rpc; namespace and capability checks at startup |
 | Lifecycle | `disabled` / `starting` / `ready` / `degraded` / `failed` / `stopped`; three consecutive backend failures enter `degraded` and one success restores `ready`; `lazy` startup, backoff restart, and config-diff reload |
-| Dependencies | Manifest `inject = ["other"]`; providers start first, a cycle is reported at load time, and a plugin whose dependency is not running stays stopped with the reason on its status row |
+| Dependencies | Manifest `inject = ["other"]`; providers start first, dependents stop first, a cycle is reported at load time, and a plugin whose dependency is not running stays stopped with the reason on its status row |
 | Host API | `host.log/info/ping`, `storage.*`, `fs.*`, `net.request`, `secrets.get`, `session.*`, `ui.*`, `notify`, `rpc.call`, `blob.*`, `job.*` |
 | Hooks | `tool.before` / `tool.after` / `prompt.build` / `turn.stop` / `turn.end`, ordered by priority then plugin name |
 | Action commands | `action` in a manifest or runtime `commands`; the host calls `commands/run`, which may return a prompt or text output |
@@ -379,6 +379,10 @@ equivalent to configuring `library`.
   `rpc_allow` automatically, providers start before their dependents, a declared cycle is reported
   at load time naming its members, and a plugin whose dependency is not running stays `stopped`
   with `waiting on <name>` on its status row instead of failing on the first call.
+- Stopping a provider stops everything that injects it first, transitively, so no plugin runs
+  against a backend that has already torn down. The provider is marked out of service before its
+  dependents go, and only then do its own inverses run. `plugins restart` brings the dependents
+  back afterwards.
 - `tools.read_only` takes effect only with explicit trust; otherwise plugin tools follow the normal
   approval path as writable tools.
 - The project layer cannot authorize plugins by default; plugins come from the trusted global config
