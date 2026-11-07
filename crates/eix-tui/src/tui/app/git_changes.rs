@@ -281,32 +281,33 @@ fn band_header(
     (Line::from(spans), tabs)
 }
 
-/// The share of the body each band asks for, in percent: the working tree keeps
-/// the most room, refs a tenth, history a third and the stash a sliver. Fixed,
-/// so the cursor never resizes a band.
-const BAND_SHARES: [usize; 4] = [45, 10, 35, 5];
+/// The share of the body each band asks for, in percent. The working tree and
+/// history keep the most room; worktrees get their own band because a parallel
+/// agent task almost always means one of them, so reaching it should not cost a
+/// tab stop. Fixed, so the cursor never resizes a band.
+const BAND_SHARES: [usize; 5] = [40, 15, 10, 30, 5];
 /// A band needs its tab row plus one entry to say anything.
 const BAND_MIN_HEIGHT: usize = 2;
 
-/// Split the body over the four bands by `BAND_SHARES`. Rows the percentages
+/// Split the body over the five bands by `BAND_SHARES`. Rows the percentages
 /// leave over go to the largest remainders; on a body too short for every band
 /// to keep `BAND_MIN_HEIGHT` the taller bands lend a row rather than leave one
 /// band a bare header. The result always sums back to `available`.
-fn band_heights(available: usize) -> [usize; 4] {
-    let mut heights = [0; 4];
-    let mut remainder = [0; 4];
+fn band_heights(available: usize) -> [usize; 5] {
+    let mut heights = [0; 5];
+    let mut remainder = [0; 5];
     for (index, share) in BAND_SHARES.iter().enumerate() {
         heights[index] = available * share / 100;
         remainder[index] = available * share % 100;
     }
     for _ in heights.iter().sum::<usize>()..available {
-        let pick = (0..4).max_by_key(|index| remainder[*index]).unwrap_or(0);
+        let pick = (0..5).max_by_key(|index| remainder[*index]).unwrap_or(0);
         heights[pick] += 1;
         remainder[pick] = 0;
     }
-    let floor = BAND_MIN_HEIGHT.min(available / 4);
-    while let Some(short) = (0..4).find(|index| heights[*index] < floor) {
-        let Some(donor) = (0..4)
+    let floor = BAND_MIN_HEIGHT.min(available / 5);
+    while let Some(short) = (0..5).find(|index| heights[*index] < floor) {
+        let Some(donor) = (0..5)
             .filter(|index| heights[*index] >= BAND_MIN_HEIGHT)
             .max_by_key(|index| heights[*index])
         else {
@@ -330,18 +331,24 @@ fn band_divider(width: usize, theme: Theme) -> Line<'static> {
 
 /// The bands the window stacks, the stash last. Each one keeps its own tabs,
 /// and only the focused band follows the cursor, so the others stay put.
+///
+/// `Worktrees` is a band of its own rather than a tab under `Files`: an agent
+/// that runs a task per checkout reaches for it constantly, and a tab stop is
+/// a keystroke between it and the panel above.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Section {
     #[default]
     Top,
+    Worktrees,
     Middle,
     Bottom,
     Stash,
 }
 
 impl Section {
-    const ALL: [Section; 4] = [
+    const ALL: [Section; 5] = [
         Section::Top,
+        Section::Worktrees,
         Section::Middle,
         Section::Bottom,
         Section::Stash,
@@ -350,16 +357,18 @@ impl Section {
     fn index(self) -> usize {
         match self {
             Self::Top => 0,
-            Self::Middle => 1,
-            Self::Bottom => 2,
-            Self::Stash => 3,
+            Self::Worktrees => 1,
+            Self::Middle => 2,
+            Self::Bottom => 3,
+            Self::Stash => 4,
         }
     }
 
     /// Panels this band can show, in tab order.
     fn panels(self) -> &'static [Panel] {
         match self {
-            Self::Top => &[Panel::Files, Panel::Worktrees, Panel::Submodules],
+            Self::Top => &[Panel::Files, Panel::Submodules],
+            Self::Worktrees => &[Panel::Worktrees],
             Self::Middle => &[Panel::Branches, Panel::RemoteBranches, Panel::Tags],
             Self::Bottom => &[Panel::Commits, Panel::Reflog],
             // `stash` gets its own band at the bottom, the way lazygit's side
@@ -407,7 +416,8 @@ impl Panel {
 
     fn section(self) -> Section {
         match self {
-            Self::Files | Self::Worktrees | Self::Submodules => Section::Top,
+            Self::Files | Self::Submodules => Section::Top,
+            Self::Worktrees => Section::Worktrees,
             Self::Branches | Self::RemoteBranches | Self::Tags => Section::Middle,
             Self::Commits | Self::Reflog => Section::Bottom,
             // The stash has a band of its own at the very bottom.
@@ -435,7 +445,7 @@ impl Panel {
             Self::Files => {
                 "Space stage · u unstage · x discard · d menu · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
             }
-            Self::Worktrees => "n new · d remove",
+            Self::Worktrees => "Space/Enter switch this session here · n new · d remove",
             Self::Submodules => "Enter previews the submodule",
             Self::Branches => {
                 "Space/Enter checkout · r rebase · F force · c by name · f ff · u upstream · R rename · M merge · n new · d delete · T tag"
@@ -949,7 +959,7 @@ pub(super) struct GitChanges {
     /// Panel displayed in each band, indexed by `Section::index`. A band keeps
     /// showing the panel it was last switched to while another band has focus;
     /// opening the window puts them all back on their first tab.
-    band: [Panel; 4],
+    band: [Panel; 5],
     /// Local branches, as the last scan reported them.
     branch_rows: Vec<BranchRow>,
     /// Linked worktrees, main worktree first.
@@ -1024,7 +1034,7 @@ pub(super) struct GitChanges {
     tabs: Vec<GitChangesTab>,
     /// Drawn rect of each band, indexed by `Section::index`, for paging and
     /// mouse routing.
-    section_areas: [Rect; 4],
+    section_areas: [Rect; 5],
     /// Change shown in the panes while the panel has focus, cached so `git`
     /// runs once per cursor move instead of once per frame.
     preview: Option<GitChangesPreview>,
@@ -1129,7 +1139,13 @@ impl Default for GitChanges {
             entries: Vec::new(),
             changes: Vec::new(),
             panel: Panel::Files,
-            band: [Panel::Files, Panel::Branches, Panel::Commits, Panel::Stash],
+            band: [
+                Panel::Files,
+                Panel::Worktrees,
+                Panel::Branches,
+                Panel::Commits,
+                Panel::Stash,
+            ],
             branch_rows: Vec::new(),
             worktree_rows: Vec::new(),
             submodule_rows: Vec::new(),
@@ -1162,7 +1178,7 @@ impl Default for GitChanges {
             area: Rect::new(0, 0, 0, 0),
             rows: Vec::new(),
             tabs: Vec::new(),
-            section_areas: [Rect::new(0, 0, 0, 0); 4],
+            section_areas: [Rect::new(0, 0, 0, 0); 5],
             preview: None,
             preview_due: None,
             preview_stale: false,
@@ -3265,7 +3281,7 @@ impl App {
         text.push_str("  Ctrl-f/b   a page down / up · . , too\n");
         text.push_str("  < >        first / last row · Home End too\n");
         text.push_str("  h l        band above / below\n");
-        text.push_str("  1 2 3 4    focus a band\n");
+        text.push_str("  1 2 3 4 5   focus a band\n");
         text.push_str("  ] [        next / previous panel in the band\n");
         text.push_str("  Tab        fold a directory\n");
         text.push_str("  - =        fold / unfold everything (files)\n");
@@ -3392,7 +3408,7 @@ impl App {
         );
     }
 
-    /// `1`–`4`: focus a band, showing whichever panel it last had.
+    /// `1`–`5`: focus a band, showing whichever panel it last had.
     fn select_section(&mut self, section: Section) {
         let panel = self.git_changes.band[section.index()];
         self.git_changes.panel = panel;
@@ -4764,6 +4780,30 @@ impl App {
         );
     }
 
+    /// `Space`/`Enter` in the worktrees panel: point this session at that
+    /// checkout. It takes the same `SetCwd` path `/cd` does, so the daemon moves
+    /// the session the way it would for a typed path.
+    fn switch_to_selected_worktree(&mut self, tx: &UnboundedSender<Command>) {
+        let Some(row) = row_of(&self.git_changes, Panel::Worktrees).cloned() else {
+            self.status = "pick a worktree".into();
+            return;
+        };
+        if row.text.starts_with('*') {
+            self.status = "already in this worktree".into();
+            return;
+        }
+        let Some(session_id) = self.focused_session_id() else {
+            self.status = "no session to move".into();
+            return;
+        };
+        // `key` is the checkout's path, which is exactly what `SetCwd` wants.
+        self.status = format!("switching to {}…", row.key);
+        let _ = tx.send(Command::SetCwd {
+            session_id,
+            path: row.key,
+        });
+    }
+
     /// `d` in the worktrees panel. `git worktree remove` refuses a dirty
     /// worktree, so the confirmation here is about the checkout, not its
     /// contents.
@@ -5631,7 +5671,7 @@ impl App {
 
     // The window resolves its own keys: dropping `tx` here records that no
     // leader chord is routed out of the panel from this dispatch.
-    pub(super) fn handle_git_changes_key(&mut self, key: KeyEvent, _tx: &UnboundedSender<Command>) {
+    pub(super) fn handle_git_changes_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // A destructive action asks first, and owns the keyboard while it does.
         if self.git_changes.confirm.is_some() {
@@ -5713,8 +5753,8 @@ impl App {
             // The action moved to another key, so this one no longer runs it.
             crate::tui::keys::GitKey::Blocked => return,
         };
-        // `1`–`4` focus a band, the way lazygit numbers its left column.
-        if let KeyCode::Char(character @ '1'..='4') = key.code {
+        // `1`–`5` focus a band, the way lazygit numbers its left column.
+        if let KeyCode::Char(character @ '1'..='5') = key.code {
             let section = Section::ALL[(character as u8 - b'1') as usize];
             self.select_section(section);
             return;
@@ -5823,6 +5863,7 @@ impl App {
             // anywhere else it opens the full text (a branch is checked out).
             KeyCode::Enter => match self.git_changes.panel {
                 Panel::Branches => self.checkout_selected_branch(),
+                Panel::Worktrees => self.switch_to_selected_worktree(tx),
                 Panel::Files => {
                     if !self.enter_stage_view() {
                         self.open_git_changes_diff();
@@ -5843,6 +5884,7 @@ impl App {
             // stash, depending on the focused panel.
             KeyCode::Char(' ') if !ctrl => match self.git_changes.panel {
                 Panel::Files => self.stage_selected(),
+                Panel::Worktrees => self.switch_to_selected_worktree(tx),
                 Panel::Branches => self.checkout_selected_branch(),
                 Panel::RemoteBranches => self.checkout_selected_remote_branch(),
                 Panel::Commits => self.checkout_selected_commit(),
@@ -6314,7 +6356,7 @@ impl App {
             0
         };
         let heights = band_heights(available.saturating_sub(dividers));
-        self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 4];
+        self.git_changes.section_areas = [Rect::new(0, 0, 0, 0); 5];
         let mut y = inner.y;
         for (index, section) in Section::ALL.into_iter().enumerate() {
             let height = heights[section.index()];
@@ -8755,7 +8797,10 @@ mod tests {
         let press = |app: &mut App, code: KeyCode| {
             app.handle_git_changes_key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
         };
+        // `2` is the worktrees band now that it stands on its own.
         press(&mut app, KeyCode::Char('2'));
+        assert_eq!(app.git_changes.panel, Panel::Worktrees);
+        press(&mut app, KeyCode::Char('3'));
         assert_eq!(app.git_changes.panel, Panel::Branches);
         // `]`/`[` stay inside the band they were pressed in.
         press(&mut app, KeyCode::Char(']'));
@@ -8780,10 +8825,13 @@ mod tests {
         assert_eq!(app.git_changes.panel, Panel::Commits);
         press(&mut app, KeyCode::Char('h'));
         assert_eq!(app.git_changes.panel, Panel::Branches);
-        // `3` returns to the bottom band with the panel it last showed.
-        press(&mut app, KeyCode::Char('3'));
+        // `4` returns to the bottom band with the panel it last showed.
+        press(&mut app, KeyCode::Char('4'));
         assert_eq!(app.git_changes.panel, Panel::Commits);
-        assert_eq!(app.git_changes.band[2], Panel::Commits);
+        assert_eq!(
+            app.git_changes.band[Section::Bottom.index()],
+            Panel::Commits
+        );
         press(&mut app, KeyCode::Char('1'));
         assert_eq!(app.git_changes.panel, Panel::Files);
     }
@@ -8793,7 +8841,7 @@ mod tests {
         let mut app = app_with(Vec::new());
         app.focus_git_changes();
         app.select_panel(Panel::Reflog);
-        assert_eq!(app.git_changes.band[2], Panel::Reflog);
+        assert_eq!(app.git_changes.band[Section::Bottom.index()], Panel::Reflog);
         app.select_section(Section::Top);
         assert_eq!(app.git_changes.panel, Panel::Files);
         // The bottom band still shows reflog while the top band has focus.
@@ -8808,15 +8856,22 @@ mod tests {
         app.toggle_git_changes();
 
         // Leave the bands on other tabs, the way a session of `]`, `h`/`l` and
-        // `1`–`4` would.
+        // `1`–`5` would.
         app.select_panel(Panel::Submodules);
+        app.select_panel(Panel::Worktrees);
         app.select_panel(Panel::Tags);
         // Selecting the stash moves the focus there, so the bottom band keeps
         // `commits` and the stash band is the one that changes.
         app.select_panel(Panel::Stash);
         assert_eq!(
             app.git_changes.band,
-            [Panel::Submodules, Panel::Tags, Panel::Commits, Panel::Stash]
+            [
+                Panel::Submodules,
+                Panel::Worktrees,
+                Panel::Tags,
+                Panel::Commits,
+                Panel::Stash
+            ]
         );
 
         app.toggle_git_changes();
@@ -8828,7 +8883,13 @@ mod tests {
         // on its first tab and the keys land on `files`.
         assert_eq!(
             app.git_changes.band,
-            [Panel::Files, Panel::Branches, Panel::Commits, Panel::Stash]
+            [
+                Panel::Files,
+                Panel::Worktrees,
+                Panel::Branches,
+                Panel::Commits,
+                Panel::Stash
+            ]
         );
         assert_eq!(app.git_changes.panel, Panel::Files);
         assert_eq!(app.git_changes.shown(Section::Middle), Panel::Branches);
@@ -8837,11 +8898,13 @@ mod tests {
 
     #[test]
     fn the_bands_keep_fixed_shares() {
-        // 45 / 10 / 35 / 5, fixed: the shares never follow the cursor.
-        assert_eq!(band_heights(40), [18, 4, 14, 4]);
-        assert_eq!(band_heights(100), [45, 10, 35, 10]);
-        // Too short for four usable bands: one row each beats a bare header.
-        assert_eq!(band_heights(4), [1, 1, 1, 1]);
+        // 40 / 15 / 10 / 30 / 5, fixed: the shares never follow the cursor.
+        // Worktrees own a band, so they hold a share instead of a tab slot.
+        assert_eq!(band_heights(40), [16, 6, 4, 12, 2]);
+        assert_eq!(band_heights(100), [40, 15, 10, 30, 5]);
+        // Too short for five usable bands: the taller ones give rows up, and a
+        // body this small leaves the last band nothing.
+        assert_eq!(band_heights(4), [2, 1, 0, 1, 0]);
         for available in 0..200 {
             assert_eq!(
                 band_heights(available).iter().sum::<usize>(),
