@@ -170,6 +170,171 @@ fn parse_hunk_start(header: &str) -> Option<(usize, usize)> {
 /// The cursor row's background: tinted harder while the window owns the keys
 /// than while it waits in the background, so the window's focus is visible at a
 /// glance instead of only on the border.
+/// Every key the window answers, in the order the summary has always listed
+/// them. `?` renders one picker row per entry, so search and the written guide
+/// cannot drift apart.
+fn git_changes_help_rows(panel: Panel) -> Vec<(String, String)> {
+    let mut rows: Vec<(String, String)> = vec![
+        (panel.label().to_string(), panel.hint().to_string()),
+        ("j k".into(), "down / up".into()),
+        ("Ctrl-e/y".into(), "half a page down / up".into()),
+        ("Ctrl-f/b".into(), "a page down / up · . , too".into()),
+        ("< >".into(), "first / last row · Home End too".into()),
+        ("h l".into(), "band above / below".into()),
+        ("1 2 3 4 5".into(), "focus a band".into()),
+        ("] [".into(), "next / previous panel in the band".into()),
+        ("Tab".into(), "fold a directory".into()),
+        ("- =".into(), "fold / unfold everything (files)".into()),
+        (
+            "/".into(),
+            "filter the working tree: one tree, a staged path reads green and an unstaged one plain".into(),
+        ),
+        (
+            "R".into(),
+            "rescan (except in branches, which renames, and commits, which rewords)".into(),
+        ),
+        (
+            "Enter".into(),
+            "on a file: a line cursor over its diff · on a branch: check it out · elsewhere: open the text".into(),
+        ),
+        ("o".into(), "open the full text".into()),
+        (
+            "in the line cursor j k".into(),
+            "move a line · g G first / last".into(),
+        ),
+        (
+            "in the line cursor h l".into(),
+            "previous / next hunk".into(),
+        ),
+        ("in the line cursor a".into(), "select the whole hunk".into()),
+        (
+            "in the line cursor Space s".into(),
+            "stage · u unstage the line or the v range".into(),
+        ),
+        (
+            "in the line cursor Esc q".into(),
+            "back to the file list".into(),
+        ),
+        (
+            "Space".into(),
+            "select: stage (files) · check out a branch, commit or tag · apply a stash".into(),
+        ),
+        ("u".into(), "unstage · upstream menu (branches)".into()),
+        (
+            "x".into(),
+            "discard the selection, after confirming".into(),
+        ),
+        (
+            "d".into(),
+            "discard menu (files) · drop a commit · delete a branch, tag or stash row".into(),
+        ),
+        (
+            "a".into(),
+            "stage everything, or unstage it all again".into(),
+        ),
+        (
+            "D".into(),
+            "reset menu: nuke the tree, discard either half, or soft / mixed / hard reset".into(),
+        ),
+        ("v".into(), "range select (files)".into()),
+        ("c".into(), "commit (files) · copy a ref name · checkout by name (branches) · fixup message (commits)".into()),
+        (
+            "C".into(),
+            "commit with the editor (files) · copy a commit".into(),
+        ),
+        (
+            "V".into(),
+            "paste a copied commit (commits, reflog)".into(),
+        ),
+        (
+            "r".into(),
+            "reword a commit · rebase onto a branch · refetch (files)".into(),
+        ),
+        (
+            "R".into(),
+            "rename a branch · reword a commit in $EDITOR".into(),
+        ),
+        ("M n".into(), "merge / create a branch".into()),
+        (
+            "T".into(),
+            "tag the branch or commit under the cursor".into(),
+        ),
+        (
+            "t".into(),
+            "revert a commit with a new commit (commits)".into(),
+        ),
+        (
+            "s f".into(),
+            "squash / fixup a commit into the one below it".into(),
+        ),
+        (
+            "p".into(),
+            "cherry-pick the commit · prune missing worktrees · pull --ff-only".into(),
+        ),
+        (
+            "A".into(),
+            "amend the top commit with the staged changes".into(),
+        ),
+        (
+            "g".into(),
+            "reset menu: mixed / soft / hard (commits)".into(),
+        ),
+        (
+            "i".into(),
+            "interactive rebase from the commit · ignore the file (files)".into(),
+        ),
+        (
+            "e".into(),
+            "stop the rebase on the commit · open the file in $EDITOR".into(),
+        ),
+        (
+            "f".into(),
+            "fetch (files) · fast-forward a branch (branches)".into(),
+        ),
+        ("F".into(), "fetch · force checkout (branches)".into()),
+        (
+            "P".into(),
+            "push the tag under the cursor (tags) · else the branch".into(),
+        ),
+        (
+            "N".into(),
+            "move the row to a new branch · open the worktree in a new session".into(),
+        ),
+        (
+            "+".into(),
+            "half screen: give the panes the bottom half".into(),
+        ),
+        (
+            "W".into(),
+            "split the diff into old and new columns".into(),
+        ),
+        (
+            "w".into(),
+            "commit the index without running the hooks".into(),
+        ),
+        (
+            "S".into(),
+            "stash options (files) · squash the commit and everything above it".into(),
+        ),
+        ("H L".into(), "scroll the diff sideways".into()),
+        (
+            "z Ctrl-z".into(),
+            "undo / redo the last write by moving HEAD back".into(),
+        ),
+        (
+            "Ctrl-g".into(),
+            "toggle the window, from here or the session".into(),
+        ),
+        (
+            "Esc q i".into(),
+            "back to the session · no leader chords in here".into(),
+        ),
+    ];
+    // Panel-specific rows lead, because that is what the cursor is acting on.
+    rows.retain(|(key, _)| !key.is_empty());
+    rows
+}
+
 fn git_changes_selection(theme: Theme, focused: bool) -> Color {
     if !focused {
         return composer_selection(theme);
@@ -446,7 +611,7 @@ impl Panel {
                 "Space stage · u unstage · x discard · d menu · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
             }
             Self::Worktrees => {
-                "Space/Enter switch this session here · o open · y copy path · n new · d remove"
+                "Space/Enter move this session · N new session · o open · y copy · n new · d remove · p prune"
             }
             Self::Submodules => "Enter previews the submodule",
             Self::Branches => {
@@ -3271,95 +3436,26 @@ impl App {
         self.git_changes_scanned_at = None;
     }
 
-    /// `?`: the keys of the focused panel plus the ones shared by all of them.
-    fn open_git_changes_help(&mut self) {
+    /// `?`: the keys of the focused panel and the shared ones, as searchable
+    /// rows. The preview repeats the row in full, so a narrow pane never hides
+    /// half a sentence behind the label.
+    fn open_git_changes_help(&mut self, tx: &UnboundedSender<Command>) {
         let panel = self.git_changes.panel;
-        let mut text = String::new();
-        text.push_str(&format!("{}\n\n", panel.label()));
-        text.push_str(&format!("  {}\n\n", panel.hint()));
-        text.push_str("move\n");
-        text.push_str("  j k        down / up\n");
-        text.push_str("  Ctrl-e/y   half a page down / up\n");
-        text.push_str("  Ctrl-f/b   a page down / up · . , too\n");
-        text.push_str("  < >        first / last row · Home End too\n");
-        text.push_str("  h l        band above / below\n");
-        text.push_str("  1 2 3 4 5   focus a band\n");
-        text.push_str("  ] [        next / previous panel in the band\n");
-        text.push_str("  Tab        fold a directory\n");
-        text.push_str("  - =        fold / unfold everything (files)\n");
-        text.push_str("  /          filter the working tree\n");
-        text.push_str("             one tree: a staged path is green, an\n");
-        text.push_str("             unstaged one keeps the plain colour\n");
-        text.push_str("  R          rescan (except in branches, which renames)\n\n");
-        text.push_str("act\n");
-        text.push_str("  Enter      on a file: a line cursor over its diff\n");
-        text.push_str("             on a branch: check it out; elsewhere: open the text\n");
-        text.push_str("  o          open the full text\n");
-        text.push_str("  in the line cursor\n");
-        text.push_str("    j k      move a line · g G first / last\n");
-        text.push_str("    h l      previous / next hunk\n");
-        text.push_str("    a        select the whole hunk\n");
-        text.push_str("    Space s  stage · u unstage the line or the v range\n");
-        text.push_str("    Esc q    back to the file list\n");
-        text.push_str("  Space      select: stage (files) · check out a branch,\n");
-        text.push_str("             commit or tag · apply a stash\n");
-        text.push_str("  s          stash everything (files)\n");
-        text.push_str("  u          unstage\n");
-        text.push_str("  x          discard the selection, after confirming\n");
-        text.push_str("  d          discard menu (files) · drop a commit · delete a\n");
-        text.push_str("             branch/tag/stash row under the cursor\n");
-        text.push_str("  a          stage everything, or unstage it all again\n");
-        text.push_str("  D          reset menu: nuke / discard halves / reset levels\n");
-        text.push_str("  v          range select (files)\n");
-        text.push_str("  c          commit (files) · copy a ref name\n");
-        text.push_str("  C          commit with the editor (files) · copy a commit\n");
-        text.push_str("  V          paste a copied commit (commits, reflog)\n");
-        text.push_str("  R          rename a branch · reword a commit in $EDITOR\n");
-        text.push_str("  r          reword a commit · rebase onto a branch\n");
-        text.push_str("             refetch (files)\n");
-        text.push_str("  M n        merge / create a branch\n");
-        text.push_str("  T          tag the branch or commit under the cursor\n");
-        text.push_str("  t          revert a commit with a new commit (commits)\n");
-        text.push_str("  s f        squash / fixup a commit into the one below it\n");
-        text.push_str("  d          drop a commit and replay the rest onto its parent\n");
-        text.push_str("  p          cherry-pick the commit onto the checked-out branch\n");
-        text.push_str("  A          amend the top commit with the staged changes\n");
-        text.push_str("  g          reset menu: mixed / soft / hard (commits)\n");
-        text.push_str("  i          interactive rebase from the commit (commits)\n");
-        text.push_str("  e          stop the rebase on the commit to amend it\n");
-        text.push_str("  c          fixup message menu (mid-rebase commits)\n");
-        text.push_str("             check out a branch by name (branches)\n");
-        text.push_str("  u          upstream menu: set / unset / rebase (branches)\n");
-        text.push_str("  f          fetch (files) · fast-forward a branch (branches)\n");
-        text.push_str("  F          fetch · force checkout (branches)\n");
-        text.push_str("  P          push the tag under the cursor (tags) · else the branch\n");
-        text.push_str("  a pushed commit dims; one still to push keeps the accent\n");
-        text.push_str("  +          half screen: give the panes the bottom half\n");
-        text.push_str("  W          split the diff into old and new columns\n");
-        text.push_str("  w          commit the index without running the hooks\n");
-        text.push_str("  S          squash the row and every commit above it into one\n");
-        text.push_str("  F          commit the staged fix as a fixup for the row\n");
-        text.push_str("  N          move the row and everything above to a new branch\n");
-        text.push_str("  i          edit the rebase todo in the window: j/k move,\n");
-        text.push_str("             p/r/e/s/f/d set pick/reword/edit/squash/fixup/drop,\n");
-        text.push_str("             Ctrl-j/Ctrl-k move a line, Enter runs it\n");
-        text.push_str("  H L        scroll the diff sideways\n");
-        text.push_str("  z          undo the last write: reset HEAD to where it was\n");
-        text.push_str("  Ctrl-z     redo, walking the z stack forward again\n");
-        text.push_str("  -          back to the previous branch (branches)\n");
-        text.push_str("  y          copy the path (files)\n");
-        text.push_str("  e          open the file in $EDITOR (files)\n");
-        text.push_str("  S          stash options (files): all / keep index / untracked /\n");
-        text.push_str("             staged / unstaged · s above is plain stash-all\n");
-        text.push_str("  p          pull --ff-only (outside the commit list)\n");
-        text.push_str("  g          pop a stash (stash panel)\n");
-        text.push_str("  P          push, after confirming · a rejected push offers\n");
-        text.push_str("             --force-with-lease\n\n");
-        text.push_str("window\n");
-        text.push_str("  Ctrl-g     toggles the window, from here or the session\n");
-        text.push_str("  Esc q      back to the session · no leader chords in here\n");
-        text.push_str("  i          back to the session, except on a commit (rebase)\n");
-        self.open_text_view("git changes · keys", &text);
+        let mut picker = Picker::new(PickerKind::GitHelp);
+        picker.set_items(
+            git_changes_help_rows(panel)
+                .into_iter()
+                .map(|(key, what)| {
+                    PickerItem::new(key.clone())
+                        .with_label(key.clone())
+                        .with_detail(what.clone())
+                        .with_preview(format!("{key}\n\n{what}"))
+                })
+                .collect(),
+        );
+        self.picker = Some(picker);
+        let _ = tx;
+        self.status = format!("{} keys · type to search · Esc closes", panel.label());
     }
 
     /// Cursor movement, paging and jumps, routed to the visible panel.
@@ -4869,6 +4965,49 @@ impl App {
         );
     }
 
+    /// `p` in the worktrees panel: forget the entries whose directory is gone.
+    ///
+    /// `d` runs `git worktree remove`, which fails when the checkout was deleted
+    /// by hand, so those rows would otherwise stay listed for ever. `prune` is
+    /// the git command that exists for exactly this, and it touches no checkout
+    /// that is still on disk.
+    fn prune_worktrees(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let missing = self
+            .git_changes
+            .worktree_rows
+            .iter()
+            .filter(|row| !std::path::Path::new(&row.key).is_dir())
+            .count();
+        if missing == 0 {
+            self.status = "no missing worktrees to prune".into();
+            return;
+        }
+        self.run_git_changes_op(cwd, vec!["worktree".into(), "prune".into(), "-v".into()]);
+        self.status = format!("pruning {missing} missing worktree(s)…");
+    }
+
+    /// `N` in the worktrees panel: start a new session in that checkout instead
+    /// of moving this one. A parallel task usually wants a second pane, not to
+    /// leave the conversation it is already having.
+    fn worktree_in_new_session(&mut self, tx: &UnboundedSender<Command>) {
+        let Some(row) = row_of(&self.git_changes, Panel::Worktrees).cloned() else {
+            self.status = "pick a worktree".into();
+            return;
+        };
+        let path = std::path::PathBuf::from(&row.key);
+        if !path.is_dir() {
+            self.status = format!("{} is gone: p prunes it", row.key);
+            return;
+        }
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned());
+        self.create_session_in(tx, Some(false), Some(path), name);
+    }
+
     fn drop_selected_stash(&mut self) {
         let Some(row) = self
             .git_changes
@@ -5904,7 +6043,7 @@ impl App {
             // `?` lists the keys of the focused panel plus the shared ones, in
             // the same scrollable overlay as a diff, so it can be read without
             // leaving the panel.
-            KeyCode::Char('?') => self.open_git_changes_help(),
+            KeyCode::Char('?') => self.open_git_changes_help(tx),
             // The line cursor owns the keys while it is open: `j`/`k` move the
             // line, not the file list behind it.
             // `Enter` on a file hands the panes a line cursor over its diff;
@@ -6042,6 +6181,11 @@ impl App {
             KeyCode::Char('n') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
                 self.start_worktree_input()
             }
+            // `N` starts a second session in that checkout; `Space`/`Enter`
+            // move this one, which is not what a parallel task wants.
+            KeyCode::Char('N') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
+                self.worktree_in_new_session(tx)
+            }
             // `m` merges the branch under the cursor into the checked-out one.
             KeyCode::Char('M') if !ctrl && self.git_changes.panel == Panel::Branches => {
                 self.merge_selected_branch()
@@ -6140,6 +6284,11 @@ impl App {
             // lazygit's stash options sit on `S` in the working tree.
             KeyCode::Char('S') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.stash_menu()
+            }
+            // `p` prunes forgotten worktree entries; everywhere else it pulls
+            // (and on a commit it picks).
+            KeyCode::Char('p') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
+                self.prune_worktrees()
             }
             // `p` pulls outside the commit list; there it picks a commit.
             KeyCode::Char('p') if !ctrl && self.git_changes.panel != Panel::Commits => {
@@ -7130,6 +7279,10 @@ fn scan_worktrees(cwd: &Path) -> Vec<LineRow> {
     let Some(text) = git_capture(cwd, &["worktree", "list", "--porcelain"]) else {
         return Vec::new();
     };
+    // A worktree is usually on its own `eix/<slug>` branch, which has no
+    // upstream, so measuring against the base branch is what actually tells the
+    // reader how far the checkout has got.
+    let base = base_branch(cwd);
     let here = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let mut rows = Vec::new();
     for block in text.split("\n\n") {
@@ -7161,9 +7314,9 @@ fn scan_worktrees(cwd: &Path) -> Vec<LineRow> {
             }
         });
         // Whether the checkout can be removed without losing work, and how far
-        // it sits from its upstream, are the two things a cursor on this row is
-        // usually asking. Reading them here saves a trip into the checkout.
-        let state = worktree_state(Path::new(&path));
+        // it sits from the base branch, are the two things a cursor on this row
+        // is usually asking. Reading them here saves a trip into the checkout.
+        let state = worktree_state(Path::new(&path), base.as_deref());
         let track = match &state {
             Some((_, ahead, behind)) if *ahead > 0 || *behind > 0 => {
                 let mut parts = Vec::new();
@@ -7173,7 +7326,11 @@ fn scan_worktrees(cwd: &Path) -> Vec<LineRow> {
                 if *behind > 0 {
                     parts.push(format!("↓{behind}"));
                 }
-                format!(" {}", parts.join(" "))
+                format!(
+                    " vs {} {}",
+                    base.as_deref().unwrap_or("base"),
+                    parts.join(" ")
+                )
             }
             _ => String::new(),
         };
@@ -7195,11 +7352,16 @@ fn scan_worktrees(cwd: &Path) -> Vec<LineRow> {
     rows
 }
 
-/// `(dirty, ahead, behind)` for one checkout, or `None` when git cannot read it
-/// (a bare worktree, a removed directory, a checkout we lack permission for).
-fn worktree_state(path: &Path) -> Option<(bool, u32, u32)> {
+/// `(dirty, ahead, behind)` for one checkout against `base`, or `None` when git
+/// cannot read it (a bare worktree, a removed directory, a checkout we lack
+/// permission for).
+///
+/// `ahead` counts the commits this checkout has that `base` does not, so a
+/// non-zero value means the worktree holds unmerged work; `behind` counts the
+/// other direction.
+fn worktree_state(path: &Path, base: Option<&str>) -> Option<(bool, u32, u32)> {
     let output = std::process::Command::new("git")
-        .args(["status", "--porcelain=v2", "--branch"])
+        .args(["status", "--porcelain=v2"])
         .current_dir(path)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(std::process::Stdio::null())
@@ -7210,27 +7372,44 @@ fn worktree_state(path: &Path) -> Option<(bool, u32, u32)> {
         return None;
     }
     let text = String::from_utf8_lossy(&output.stdout);
-    let mut dirty = false;
-    let mut ahead = 0;
-    let mut behind = 0;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("# branch.ab ") {
-            // `+2 -1`: commits ahead, commits behind.
-            let mut parts = rest.split(' ');
-            if let Some(count) = parts.next().and_then(|part| part.strip_prefix('+')) {
-                ahead = count.parse().unwrap_or(0);
-            }
-            if let Some(count) = parts.next().and_then(|part| part.strip_prefix('-')) {
-                behind = count.parse().unwrap_or(0);
-            }
-            continue;
-        }
-        // Every non-header line is a change of some kind.
-        if !line.starts_with('#') && !line.trim().is_empty() {
-            dirty = true;
-        }
-    }
+    // Every line `--porcelain=v2` prints without `--branch` is a change.
+    let dirty = text.lines().any(|line| !line.trim().is_empty());
+    let (ahead, behind) = base
+        .map(|base| count_against_base(path, base))
+        .unwrap_or((0, 0));
     Some((dirty, ahead, behind))
+}
+
+/// `git rev-list --left-right --count <base>...HEAD`: the left number is how many
+/// commits `base` has that HEAD does not (behind), the right is the reverse
+/// (ahead).
+fn count_against_base(worktree: &Path, base: &str) -> (u32, u32) {
+    let Some(text) = git_capture(
+        worktree,
+        &[
+            "rev-list",
+            "--left-right",
+            "--count",
+            &format!("{base}...HEAD"),
+        ],
+    ) else {
+        return (0, 0);
+    };
+    let mut parts = text.split_whitespace();
+    let behind = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let ahead = parts.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    (ahead, behind)
+}
+
+/// The branch a worktree is measured against: `main`, else `master`, else none.
+fn base_branch(cwd: &Path) -> Option<String> {
+    ["main", "master"].into_iter().find_map(|name| {
+        git_capture(
+            cwd,
+            &["rev-parse", "--verify", &format!("refs/heads/{name}")],
+        )
+        .map(|_| name.to_string())
+    })
 }
 
 /// `git submodule status --recursive`: one line per submodule.
@@ -10339,6 +10518,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `p` prunes only when a listed checkout is actually gone, and the git call
+    /// is `worktree prune` rather than a `remove` that would fail.
+    #[test]
+    fn p_prunes_worktrees_whose_directory_is_gone() {
+        let dir = scratch_repo();
+        let mut app = app_with(Vec::new());
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.worktree_rows = vec![LineRow {
+            key: dir.join("still-here").to_string_lossy().into_owned(),
+            ..LineRow::default()
+        }];
+        std::fs::create_dir_all(dir.join("still-here")).unwrap();
+        app.focus_git_changes();
+        app.select_panel(Panel::Worktrees);
+        let tx = tx();
+
+        // Nothing missing: no command runs.
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_none(), "no prune without a gap");
+        assert!(app.status.contains("no missing"), "{}", app.status);
+
+        // A row whose directory was deleted by hand is what `d` cannot clear.
+        app.git_changes.worktree_rows.push(LineRow {
+            key: dir.join("vanished").to_string_lossy().into_owned(),
+            ..LineRow::default()
+        });
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE), &tx);
+        assert!(app.git_changes.op.is_some(), "the prune started");
+        assert!(app.status.contains("pruning 1"), "{}", app.status);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while app.git_changes.op.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            app.refresh_git_changes();
+        }
+        assert!(
+            app.status.contains("worktree prune"),
+            "git worktree prune ran: {}",
+            app.status
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `N` opens a second session in the checkout; `Space`/`Enter` move this one.
+    /// The command carries the path, which is what a parallel task needs.
+    #[test]
+    fn capital_n_starts_a_session_in_the_worktree() {
+        let dir = scratch_repo();
+        let linked = dir.join("linked");
+        std::fs::create_dir_all(&linked).unwrap();
+        let mut app = app_with(Vec::new());
+        app.git_changes.cwd = Some(dir.clone());
+        app.git_changes.worktree_rows = vec![LineRow {
+            key: linked.to_string_lossy().into_owned(),
+            ..LineRow::default()
+        }];
+        app.git_changes.flat[Panel::Worktrees.index()].selected = 0;
+        app.focus_git_changes();
+        app.select_panel(Panel::Worktrees);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE), &tx);
+        match rx.try_recv() {
+            Ok(Command::Create { cwd, name, .. }) => {
+                assert_eq!(cwd.as_deref(), Some(linked.as_path()));
+                assert_eq!(name.as_deref(), Some("linked"));
+            }
+            Ok(_) => panic!("expected a session create, got another command"),
+            Err(err) => panic!("expected a session create, got {err}"),
+        }
+
+        // A checkout that no longer exists is refused, pointing at `p`.
+        app.git_changes.worktree_rows[0].key = dir.join("gone").to_string_lossy().into_owned();
+        app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('N'), KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err(), "no session for a missing checkout");
+        assert!(app.status.contains("p prunes it"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn only_the_rows_that_fit_are_built() {
         // A big working tree: building a styled line per file per frame is what
@@ -10709,15 +10967,44 @@ mod tests {
     }
 
     #[test]
-    fn question_mark_lists_the_keys_of_the_panel() {
+    fn question_mark_opens_a_searchable_key_list() {
         let mut app = app_with(Vec::new());
         app.focus_git_changes();
         let tx = tx();
         app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT), &tx);
-        let view = app.text_view.as_ref().expect("the help opens in a view");
-        assert!(view.title.contains("git changes"));
-        let body = view.lines.join("\n");
-        assert!(body.contains("range select"), "{body}");
-        assert!(body.contains("Ctrl-g"), "{body}");
+        let picker = app.picker.as_ref().expect("the help opens in a picker");
+        assert_eq!(picker.kind, PickerKind::GitHelp);
+        // One row per key, each carrying its own explanation as detail.
+        let rows: Vec<(String, String)> = picker
+            .items
+            .iter()
+            .map(|item| (item.label.clone(), item.detail.clone().unwrap_or_default()))
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|(key, what)| key == "v" && what.contains("range select")),
+            "{rows:?}"
+        );
+        assert!(rows.iter().any(|(key, _)| key == "Ctrl-g"), "{rows:?}");
+        // Every row has a preview, so a narrow pane can still read it whole.
+        assert!(picker.items.iter().all(|item| item.preview.is_some()));
+
+        // The query narrows the list like any other picker.
+        if let Some(picker) = app.picker.as_mut() {
+            picker.query = "rebase".into();
+        }
+        let hits = app.filtered_items();
+        assert!(!hits.is_empty(), "a query still matches rows");
+        let matched: Vec<String> = hits
+            .iter()
+            .filter_map(|index| app.picker.as_ref()?.items.get(*index))
+            .map(|item| item.label.clone())
+            .collect();
+        assert!(
+            matched
+                .iter()
+                .any(|label| label.contains('i') || label.contains('r')),
+            "rebase keys survive the filter: {matched:?}"
+        );
     }
 }

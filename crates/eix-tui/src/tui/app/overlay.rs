@@ -1247,7 +1247,9 @@ impl App {
                     self.status = "diff · j/k scroll · Esc close".into();
                 }
             }
-            PickerKind::Mcp | PickerKind::Todos => {
+            // A help row is prose: there is nothing to insert or run, so
+            // picking one just closes the list.
+            PickerKind::Mcp | PickerKind::Todos | PickerKind::GitHelp => {
                 self.picker = None;
             }
         }

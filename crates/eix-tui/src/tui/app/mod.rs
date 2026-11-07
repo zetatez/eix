@@ -1536,6 +1536,8 @@ enum PickerKind {
     Editor,
     /// Browse the workspace diff, one row per changed file.
     Diff,
+    /// Search the git window's own keys.
+    GitHelp,
 }
 
 /// Provider behind an open `PickerKind::Plugin` overlay.
@@ -1587,7 +1589,8 @@ impl PickerKind {
             | Self::Interrupt
             | Self::Ask
             | Self::Editor
-            | Self::Diff => None,
+            | Self::Diff
+            | Self::GitHelp => None,
         }
     }
 
@@ -1638,6 +1641,7 @@ impl PickerKind {
             Self::Ask => "ask — when the agent may stop and ask",
             Self::Editor => "editor — prompt key map",
             Self::Diff => "diff — changed files",
+            Self::GitHelp => "git changes — keys",
         }
     }
 
@@ -1680,6 +1684,7 @@ impl PickerKind {
             Self::Diff => {
                 "type to search · Space picks a hunk · Enter stages the picks (or opens the file) · Esc close"
             }
+            Self::GitHelp => "type to search a key · Esc close",
         }
     }
 }
