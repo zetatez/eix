@@ -3,9 +3,10 @@
 > 状态：**P0–P4 已实现**（`projects` 表与根解析、`sessions.project_id` / `role`、
 > `/projects` 按真项目分组、协调者自动创建、`project.inbox` 投影、`tasks` / `task_leases` /
 > `path_owners`、`task.*` 派发与租约、per-worktree `index_lock`、路由排序与自动 fork、
-> `task.assign` 真正提交 turn、`.eix/PROJECT.md` 按项目根注入）。
-> 未实现：`.eix/project.toml` 的机器可读约定（`write_owners` 先验、`shared_target`）。
-> 行号引用以写作时的 `master` 为准。
+> `task.assign` 真正提交 turn、`.eix/PROJECT.md` 按项目根注入、`.eix/project.toml` 的
+> `write_owners` / `test_command` / `shared_target`、非 git 目录的按文件并发、协调者工具面
+> `spawn_task` / `route_task` / `report`、`/tasks` 任务板、`project.*` 与 `task.*` 的 REST 路由）。
+> 未实现见 §11 末尾。行号引用以写作时的 `master` 为准。
 
 ## 1. 目标
 
@@ -311,7 +312,15 @@ test_command  = "cargo test"
 | P1 | `project.inbox` 投影 + 协调者自动创建 + 项目视图 | 低（复用现有审批） |
 | P2 | `tasks` 表 + 手动派发 + 租约 + `index_lock` | 中 |
 | P3 | 路由算法 + `path_owners` + 自动 fork | 中高 |
-| P4 | `.eix/PROJECT.md` 已落地；`project.toml` 约定注入仍待做 | 低 |
+| P4 | `.eix/PROJECT.md` 按项目根注入；`.eix/project.toml` 的 `write_owners`（默认 conflict_group）、`test_command`、`shared_target`（`CARGO_TARGET_DIR`） | 低 |
+
+已落地但超出原表的部分：非 git 目录的兄弟会话并发（`sibling_worker_for_task`）+ 按文件写锁
+（`command_lock_paths`）、协调者工具面收窄、`/tasks` 任务板、`/projects` 行计数、
+`project.*` / `task.*` 的 REST 路由。
+
+仍未实现：§10 描述的项目视图（两栏：左任务板 / 右协调者对话）尚未作为独立 overlay 存在，
+任务板目前是 `/tasks` picker；§8 的「每 N 分钟任务板快照汇报」未做（只有任务进入终态时
+通过 `note_project_task` 通知协调者）。
 
 ## 12. 决策记录
 
