@@ -12,6 +12,7 @@ pub mod config;
 pub mod context;
 pub mod event;
 pub mod message;
+pub mod model_meta;
 pub mod picker;
 pub mod plugin;
 pub mod plugin_package;
@@ -52,6 +53,10 @@ pub use event::{
 };
 pub use message::{
     ChatMessage, FunctionCall, FunctionDefinition, ImagePart, Role, ToolCall, ToolDefinition, Usage,
+};
+pub use model_meta::{
+    looks_like_chat_model, metadata_for, preset as provider_preset, presets as provider_presets,
+    ModelMetadata, ProviderPreset,
 };
 pub use picker::{
     is_data_kind, PickerItem, PickerParams, PickerPreviewParams, PickerPreviewResult, PickerResult,

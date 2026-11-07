@@ -1872,6 +1872,33 @@ impl ProviderKind {
         }
     }
 
+    /// Infer the wire protocol from an endpoint. A provider that leaves `kind`
+    /// unset gets the native protocol of a well-known host instead of silently
+    /// speaking OpenAI JSON to an Anthropic- or Gemini-shaped API. Unknown
+    /// endpoints stay OpenAI-compatible, which is the common case.
+    pub fn infer(base_url: &str) -> Self {
+        let base = base_url.trim_end_matches('/').to_ascii_lowercase();
+        let host = base
+            .split_once("://")
+            .map(|(_, rest)| rest)
+            .unwrap_or(&base)
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        if host.contains("generativelanguage.googleapis.com") {
+            return Self::Gemini;
+        }
+        if host.contains("api.anthropic.com") {
+            return Self::Anthropic;
+        }
+        // DeepSeek serves both: `/anthropic` is the native Messages protocol,
+        // the root is OpenAI-compatible.
+        if host.contains("api.deepseek.com") && base.ends_with("/anthropic") {
+            return Self::DeepSeek;
+        }
+        Self::OpenAi
+    }
+
     /// Whether the native Messages API accepts signed thinking blocks.
     pub fn reasoning_replay(self) -> bool {
         matches!(self, Self::Anthropic | Self::DeepSeek)
@@ -1976,8 +2003,10 @@ pub struct ProviderConfig {
     pub name: Option<String>,
     /// The fallback provider. Exactly one configured provider must set this.
     pub default: bool,
-    /// Wire protocol. Defaults to `openai` (OpenAI-compatible).
-    pub kind: ProviderKind,
+    /// Wire protocol. Unset means "infer from `base_url`": a well-known host
+    /// (Anthropic, Gemini, DeepSeek `/anthropic`) gets its native protocol and
+    /// everything else stays OpenAI-compatible.
+    pub kind: Option<ProviderKind>,
     /// Base URL of the provider API, e.g. `https://api.openai.com/v1`.
     pub base_url: String,
     /// Default model for this provider. Only the default provider's model is
@@ -1989,6 +2018,16 @@ pub struct ProviderConfig {
     pub api_key_env: String,
     /// Optional OAuth endpoints, used by `eix auth login <provider>`.
     pub oauth: Option<ProviderOAuthConfig>,
+    /// Keep only catalog entries matching one of these patterns. Empty means
+    /// "every chat model the provider lists".
+    pub include_models: Vec<String>,
+    /// Drop catalog entries matching one of these patterns. Applied after
+    /// `include_models`, so an explicit exclusion always wins.
+    pub exclude_models: Vec<String>,
+    /// Reasoning variants offered for this provider's models in `/model`.
+    /// OpenRouter reports which models accept `reasoning`; other providers rely
+    /// on this list, which is empty by default.
+    pub variants: Vec<String>,
 }
 
 /// Built-in system prompt variants. `default` carries the full working
@@ -2114,6 +2153,13 @@ impl ProviderConfig {
         } else {
             env_var(name)
         }
+    }
+
+    /// Wire protocol for this provider: an explicit `kind`, otherwise inferred
+    /// from `base_url` so a native provider works without repeating itself.
+    pub fn kind(&self) -> ProviderKind {
+        self.kind
+            .unwrap_or_else(|| ProviderKind::infer(&self.base_url))
     }
 }
 
@@ -3959,7 +4005,7 @@ impl Config {
                     .filter(|name| !name.is_empty())
                     .unwrap_or(key)
                     .to_string(),
-                kind: provider.kind,
+                kind: provider.kind(),
                 base_url: provider.base_url.clone(),
                 api_key: provider.api_key(),
                 default: provider.default,
@@ -4094,8 +4140,8 @@ impl Config {
             Resolved {
                 kind: model
                     .kind
-                    .or_else(|| provider.map(|provider| provider.kind))
-                    .unwrap_or(default.kind),
+                    .or_else(|| provider.map(ProviderConfig::kind))
+                    .unwrap_or_else(|| default.kind()),
                 provider: provider_key,
                 base_url,
                 api_key,
@@ -4107,7 +4153,7 @@ impl Config {
         } else if !base_id.is_empty() && base_id == default_id {
             Resolved {
                 provider: default_key.clone(),
-                kind: default.kind,
+                kind: default.kind(),
                 base_url: default.base_url.clone(),
                 api_key: default.api_key(),
                 model: base_id.to_string(),
@@ -4119,7 +4165,7 @@ impl Config {
             if provider_key == "default" && !self.providers.contains_key("default") {
                 Resolved {
                     provider: default_key.clone(),
-                    kind: default.kind,
+                    kind: default.kind(),
                     base_url: default.base_url.clone(),
                     api_key: default.api_key(),
                     model: model_id.to_string(),
@@ -4130,7 +4176,7 @@ impl Config {
             } else if let Some(provider) = self.providers.get(provider_key) {
                 Resolved {
                     provider: provider_key.to_string(),
-                    kind: provider.kind,
+                    kind: provider.kind(),
                     base_url: provider.base_url.clone(),
                     api_key: provider.api_key(),
                     model: model_id.to_string(),
@@ -4143,7 +4189,7 @@ impl Config {
                 // the default endpoint.
                 Resolved {
                     provider: default_key.clone(),
-                    kind: default.kind,
+                    kind: default.kind(),
                     base_url: default.base_url.clone(),
                     api_key: default.api_key(),
                     model: base_id.to_string(),
@@ -4155,7 +4201,7 @@ impl Config {
         } else {
             Resolved {
                 provider: default_key.clone(),
-                kind: default.kind,
+                kind: default.kind(),
                 base_url: default.base_url.clone(),
                 api_key: default.api_key(),
                 model: if base_id.is_empty() {
