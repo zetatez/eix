@@ -80,19 +80,22 @@ budget; the others are protected and dropped only when the request cannot fit at
 | Sector | Cap |
 | --- | --- |
 | system | `clamp(budget/48, 4,096, 8,192)` — a warning threshold, see below |
-| instructions | `clamp(budget/16, 8,192, 32,768)` |
+| instructions | `clamp(budget/16, 8,192, 32,768)` — a warning threshold, see below |
 | workspace | `clamp(budget/64, 1,024, 8,192)` |
 | environment | `clamp(budget/128, 512, 4,096)` |
 | history | `0.30 × budget` |
 | tools | remainder, at least `budget/4` |
 | memory | `clamp(budget/32, 4,096, 16,384)` |
 
-The system row is the one exception to "cap": the prompt is **never truncated**. It states how the
-agent works, and cutting it silently drops part of that contract without telling the model which
-part. When it exceeds the row's value, `eix doctor` reports the size and the threshold; the prompt
-still goes out whole. The ceiling matches what comparable harnesses ship (codex's main prompt is
-~5.4-6k tokens, opencode's variants 0.6-2.2k); eix's own base plus directives plus a 25-skill
-catalog measures ~3.5k.
+Two rows are exceptions to "cap": the `system` and `instructions` sectors are **never truncated**.
+The system prompt states how the agent works, and instruction files state the user's own policy;
+cutting either silently drops part of what the model is meant to follow, and it cannot tell which
+part went missing. When either exceeds its row's value, `eix doctor` reports the measured size and
+the threshold, and the text still goes out whole. Shorten `provider_runtime.system_prompt`, the
+`AGENTS.md` chain, or the installed skills instead.
+
+The system ceiling matches what comparable harnesses ship (codex's main prompt is ~5.4-6k tokens,
+opencode's variants 0.6-2.2k); eix's own base plus directives plus a 25-skill catalog measures ~3.5k.
 
 ## 3. Instruction files
 

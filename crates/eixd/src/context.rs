@@ -38,7 +38,6 @@ const DEFAULT_TOOL_OUTPUT_TOKENS: usize = 4_000;
 const IMAGE_TOKEN_ESTIMATE: usize = 1_000;
 const MAX_DETAIL_CHARS: usize = 2_000;
 const MAX_PREVIEW_CHARS: usize = 160;
-const MAX_INSTRUCTION_CHARS: usize = 64_000;
 
 /// The parts of the ledger that do not change between tool rounds in one turn.
 /// Loading instructions walks the repository and `workspace_summary` runs git;
@@ -348,7 +347,7 @@ impl Ledger {
         }
         Self::assemble_full(
             system,
-            cap_instructions_total(static_context.instructions.clone(), budget_tokens),
+            static_context.instructions.clone(),
             sections,
             events,
             budget_tokens,
@@ -500,7 +499,7 @@ impl Ledger {
             .or(static_context.workspace.as_deref());
         let mut entries = stable_entries(
             system,
-            &cap_instructions_total(static_context.instructions.clone(), budget_tokens),
+            &static_context.instructions,
             sections.skills.as_deref(),
             workspace,
             sections.memory,
@@ -1869,7 +1868,7 @@ async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)>
         if seen.insert(path.clone()) {
             if let Ok(text) = tokio::fs::read_to_string(&path).await {
                 if !text.trim().is_empty() {
-                    out.push(("global AGENTS.md".to_string(), cap_instruction(text)));
+                    out.push(("global AGENTS.md".to_string(), text));
                 }
             }
         }
@@ -1880,7 +1879,7 @@ async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)>
         }
         if let Ok(text) = tokio::fs::read_to_string(&path).await {
             if !text.trim().is_empty() {
-                out.push((label, cap_instruction(text)));
+                out.push((label, text));
             }
         }
     }
@@ -1908,7 +1907,7 @@ async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)>
                         .strip_prefix(cwd)
                         .map(|relative| relative.display().to_string())
                         .unwrap_or_else(|_| path.display().to_string());
-                    out.push((label, cap_instruction(text)));
+                    out.push((label, text));
                 }
             }
         }
@@ -1916,73 +1915,22 @@ async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)>
     out
 }
 
-/// Keep the whole instruction sector inside its [`BudgetPlan`] cap. Each file is
-/// already bounded on its own, but the global file plus one `AGENTS.md` per
-/// directory level can still add up to more than the request can hold, and the
-/// overflow path then drops the *oldest* entry — the global conventions and the
-/// repository root, which are the ones a leaf directory expects to refine.
-///
-/// Truncate from the least specific end instead, so the files nearest the
-/// session survive intact. The cap is derived from the request budget the
-/// ledger is built with, which is stable for a session's model, so the rendered
-/// prefix stays byte-identical between tool rounds.
-fn cap_instructions_total(
-    out: Vec<(String, String)>,
-    budget_tokens: usize,
-) -> Vec<(String, String)> {
-    let max_tokens = BudgetPlan::for_budget(budget_tokens).instructions_tokens;
-    let total: usize = out.iter().map(|(_, text)| estimate_tokens(text)).sum();
-    if total <= max_tokens {
-        return out;
+/// Estimated tokens the instruction sector will spend for one workspace: every
+/// global and project instruction file plus the skill catalog. `eix doctor`
+/// reports this against the sector threshold; the files themselves are sent
+/// whole, because the conventions they carry are the user's explicit policy and
+/// silently cutting them leaves the model following half a rule.
+pub(crate) async fn instruction_sector_tokens(
+    config: &Config,
+    cwd: &Path,
+    skills: Option<&str>,
+) -> usize {
+    let files = load_instructions(config, cwd).await;
+    let mut total: usize = files.iter().map(|(_, text)| estimate_tokens(text)).sum();
+    if let Some(skills) = skills {
+        total += estimate_tokens(skills);
     }
-    let mut kept: Vec<(String, String)> = Vec::with_capacity(out.len());
-    let mut remaining = max_tokens;
-    for (label, text) in out.into_iter().rev() {
-        let tokens = estimate_tokens(&text);
-        if tokens <= remaining {
-            remaining -= tokens;
-            kept.push((label, text));
-            continue;
-        }
-        if remaining > 0 {
-            // The marker is part of the sector too; without reserving room for
-            // it the "capped" sector still overshoots by its own explanation.
-            let marker = format!(
-                "\n[truncated by eix: the instruction sector exceeded {max_tokens} tokens; \
-                 move general guidance into AGENTS.md or shorten it]"
-            );
-            let room = remaining.saturating_sub(estimate_tokens(&marker));
-            let mut truncated = truncate_to_tokens(&text, room);
-            truncated.push_str(&marker);
-            kept.push((label, truncated));
-        }
-        break;
-    }
-    kept.reverse();
-    kept
-}
-
-/// Longest prefix of `text` that stays within `max_tokens`. Same accounting as
-/// [`estimate_tokens`]: a wide character is one token, four narrow ones are one.
-fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
-    let mut out = String::new();
-    let mut tokens = 0usize;
-    let mut narrow = 0usize;
-    for ch in text.chars() {
-        if is_wide(ch) {
-            tokens += 1;
-        } else {
-            narrow += 1;
-            if narrow % 4 == 1 {
-                tokens += 1;
-            }
-        }
-        if tokens > max_tokens {
-            break;
-        }
-        out.push(ch);
-    }
-    out
+    total
 }
 
 fn instruction_dirs(cwd: &Path) -> Vec<PathBuf> {
@@ -2010,15 +1958,6 @@ fn cap_text(text: &str, max_chars: usize) -> String {
     }
     let mut out: String = text.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
-    out
-}
-
-fn cap_instruction(text: String) -> String {
-    if text.chars().count() <= MAX_INSTRUCTION_CHARS {
-        return text;
-    }
-    let mut out: String = text.chars().take(MAX_INSTRUCTION_CHARS).collect();
-    out.push_str("\n[truncated by eix: instruction file too large]");
     out
 }
 
@@ -2975,37 +2914,36 @@ mod tests {
     }
 
     #[test]
-    fn instruction_sector_cap_keeps_the_files_nearest_the_session() {
-        // Each file is already bounded on its own, but a global file plus one
-        // AGENTS.md per directory level can exceed the sector cap. Overflow
-        // trimming drops the oldest entry (the global conventions), so the
-        // sector cap must cut the least specific end instead.
-        let budget = 128_000 - 16_384;
-        let max = BudgetPlan::for_budget(budget).instructions_tokens;
-        // Four ASCII bytes per token, so these two files are one cap each.
-        let files: Vec<(String, String)> = vec![
-            ("global AGENTS.md".to_string(), "g".repeat(max * 4)),
-            ("crates/AGENTS.md".to_string(), "c".repeat(max * 4)),
-            ("crates/eixd/AGENTS.md".to_string(), "leaf note".to_string()),
-        ];
-        let capped = cap_instructions_total(files, budget);
-        let total: usize = capped.iter().map(|(_, text)| estimate_tokens(text)).sum();
-        assert!(
-            total <= max,
-            "instruction cap is {total} > {max}: {capped:?}"
+    fn instruction_files_reach_the_request_whole() {
+        // Instruction files are the user's explicit policy. Cutting them leaves
+        // the model following half a rule with no way to notice, so an
+        // oversized sector is reported by `eix doctor` and still sent intact.
+        let file = "convention ".repeat(20_000);
+        let ledger = Ledger::assemble(
+            "sys".into(),
+            vec![("AGENTS.md".into(), file.clone())],
+            None,
+            &[user(1, "hello")],
+            200_000,
         );
-        // The leaf file survives intact; the outer files give up their text.
-        let leaf = capped
-            .iter()
-            .find(|(label, _)| label == "crates/eixd/AGENTS.md")
-            .expect("leaf instructions survive");
-        assert_eq!(leaf.1, "leaf note");
-        assert!(capped
-            .iter()
-            .any(|(_, text)| text.contains("truncated by eix")));
-        // A sector already under its cap is returned untouched.
-        let small = vec![("global AGENTS.md".to_string(), "brief".to_string())];
-        assert_eq!(cap_instructions_total(small.clone(), budget), small);
+        let entry = ledger
+            .info()
+            .entries
+            .into_iter()
+            .find(|entry| entry.id == "instructions:AGENTS.md")
+            .expect("instruction entry");
+        assert!(!entry.dropped);
+        // The entry adds the `<instructions file=... scope=...>` wrapper, so it
+        // is larger than the file by exactly that header and footer.
+        let wrapper = instructions_block("AGENTS.md", "").chars().count();
+        assert_eq!(entry.chars, file.chars().count() + wrapper);
+        let sent = ledger
+            .messages()
+            .into_iter()
+            .find(|message| message.content.contains("convention"))
+            .expect("instruction message");
+        assert!(sent.content.contains(&file), "instruction file was altered");
+        assert!(!sent.content.contains("truncated by eix"));
     }
 
     #[test]

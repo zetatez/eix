@@ -394,6 +394,22 @@ fn duplicate_running<'a>(
     })
 }
 
+/// `eix doctor` note for an instruction sector over its threshold. The files and
+/// the skill catalog are still sent whole: they carry the user's explicit
+/// policy, and a silent cut leaves the model following half a rule. The note
+/// names the likely causes so the user can decide what to trim.
+fn instruction_sector_warning(tokens: usize, threshold: usize) -> Option<String> {
+    (tokens > threshold).then(|| {
+        let share = (tokens as f64 / threshold.max(1) as f64) * 100.0;
+        format!(
+            "warning  the instruction sector is {tokens} tokens, {share:.0}% of the \
+             {threshold}-token budget for this sector; AGENTS.md files and the skill \
+             catalog are sent in full, so shorten the project instructions or install \
+             fewer skills to free the space"
+        )
+    })
+}
+
 /// Stable key for the short read-only result cache. Scheduling knobs do not
 /// change the result, so a duplicate call with a different yield still hits.
 fn read_cache_key(session_id: &str, cwd: &Path, command: &str, args: &Value) -> String {
@@ -2915,7 +2931,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn doctor_lines(&self) -> Result<Vec<String>> {
+    async fn doctor_lines(&self) -> Result<Vec<String>> {
         let config = self.config.load_full();
         let mut lines = Vec::new();
         lines.push(format!("socket   {}", self.socket.display()));
@@ -3008,8 +3024,19 @@ impl Daemon {
         // set is visible before it quietly eats the request.
         let prompt_tokens = self.system_prompt_tokens(&config, &self.default_model());
         let system_cap = eix_core::BudgetPlan::for_budget(budget).system_tokens;
+        // The instruction sector is never truncated either: `AGENTS.md` and a
+        // skill catalog state the user's own policy, and cutting them leaves
+        // the model following half a rule. Measure the sector here instead.
+        let resources = self.prompt_resources(&config, &config.load_cwd).await;
+        let instruction_tokens = crate::context::instruction_sector_tokens(
+            &config,
+            &config.load_cwd,
+            (!resources.skills.is_empty()).then_some(resources.skills.as_str()),
+        )
+        .await;
+        let instruction_cap = eix_core::BudgetPlan::for_budget(budget).instructions_tokens;
         lines.push(format!(
-            "context  {} tokens{} · system {} of {} · workspace summary {}",
+            "context  {} tokens{} · system {} of {} · instructions {} of {} · workspace summary {}",
             budget,
             if config.context.budget_tokens == 0 {
                 " (auto)"
@@ -3018,6 +3045,8 @@ impl Daemon {
             },
             prompt_tokens,
             system_cap,
+            instruction_tokens,
+            instruction_cap,
             if config.context.workspace_summary {
                 "on"
             } else {
@@ -3025,6 +3054,9 @@ impl Daemon {
             }
         ));
         if let Some(warning) = system_prompt_warning(prompt_tokens, system_cap) {
+            lines.push(warning);
+        }
+        if let Some(warning) = instruction_sector_warning(instruction_tokens, instruction_cap) {
             lines.push(warning);
         }
         for warning in &config.security_warnings {
@@ -5324,7 +5356,7 @@ impl Daemon {
                 Ok(serde_json::to_value(result)?)
             }
             "doctor.report" => Ok(serde_json::to_value(DoctorReport {
-                lines: self.doctor_lines()?,
+                lines: self.doctor_lines().await?,
             })?),
             "session.goal" => {
                 let params: GoalParams = parse_params(request.params.clone())?;
@@ -16701,6 +16733,23 @@ mod tests {
         assert!(warning.contains("146%"), "{warning}");
         assert!(warning.contains("sent in full"), "{warning}");
         assert!(warning.contains("system_prompt"), "{warning}");
+    }
+
+    #[test]
+    fn doctor_warns_about_an_oversized_instruction_sector() {
+        // Inside the threshold: nothing to report.
+        assert!(instruction_sector_warning(8_000, 8_192).is_none());
+        assert!(instruction_sector_warning(8_192, 8_192).is_none());
+        // Over it: both numbers, the share, and what to trim. The files still
+        // go out whole, so the note must not claim anything was cut.
+        let warning = instruction_sector_warning(20_480, 8_192).expect("warning");
+        assert!(warning.starts_with("warning  "), "{warning}");
+        assert!(warning.contains("20480 tokens"), "{warning}");
+        assert!(warning.contains("8192-token"), "{warning}");
+        assert!(warning.contains("250%"), "{warning}");
+        assert!(warning.contains("sent in full"), "{warning}");
+        assert!(!warning.contains("truncated"), "{warning}");
+        assert!(warning.contains("skills"), "{warning}");
     }
 
     #[test]
