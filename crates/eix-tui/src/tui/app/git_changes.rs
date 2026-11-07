@@ -445,7 +445,9 @@ impl Panel {
             Self::Files => {
                 "Space stage · u unstage · x discard · d menu · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
             }
-            Self::Worktrees => "Space/Enter switch this session here · n new · d remove",
+            Self::Worktrees => {
+                "Space/Enter switch this session here · o open · y copy path · n new · d remove"
+            }
             Self::Submodules => "Enter previews the submodule",
             Self::Branches => {
                 "Space/Enter checkout · r rebase · F force · c by name · f ff · u upstream · R rename · M merge · n new · d delete · T tag"
@@ -4237,14 +4239,24 @@ impl App {
             self.status = "git is still running".into();
             return;
         }
+        // eix's own layout is `<repo>/.worktrees/<slug>`, the same shape
+        // `--worktree` creates, so the path is prefilled down to the slug.
+        let slug = self
+            .git_changes
+            .branch
+            .head
+            .as_deref()
+            .filter(|head| !head.starts_with('('))
+            .unwrap_or("task");
+        let mut input = CmdLine::new('>');
+        input.insert_str(&format!(".worktrees/{slug}"));
         self.git_changes.input = Some(GitChangesInput {
             body: None,
             focus: InputFocus::Summary,
             kind: GitChangesInputKind::NewWorktree,
-            input: CmdLine::new('>'),
+            input,
         });
-        self.status =
-            "new worktree path (git picks the branch name from it) · Enter adds it".into();
+        self.status = format!(".worktrees/{slug} · branch eix/{slug} · Enter adds it").into();
     }
 
     fn commit_input_done(&mut self) {
@@ -4305,7 +4317,22 @@ impl App {
                     self.status = "empty worktree path: cancelled".into();
                     return;
                 }
-                vec!["worktree".into(), "add".into(), message]
+                // `git worktree add <path>` names the new branch after the path's
+                // basename, which collides as soon as the prefilled slug matches
+                // a branch that exists. Name it `eix/<slug>` explicitly, the same
+                // pairing `--worktree` creates.
+                let slug = std::path::Path::new(&message)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "task".to_string());
+                vec![
+                    "worktree".into(),
+                    "add".into(),
+                    "-b".into(),
+                    format!("eix/{slug}"),
+                    message,
+                ]
             }
             GitChangesInputKind::Stash => {
                 let kind = self.git_changes.stash_kind.take().unwrap_or(StashKind::All);
@@ -4778,6 +4805,27 @@ impl App {
             format!("merge {} into the checked-out branch?", row.name),
             vec!["merge".into(), row.name],
         );
+    }
+
+    /// `Space`/`Enter` in the worktrees panel: point this session at that
+    /// `o` in the worktrees panel: hand the checkout under the cursor to
+    /// `$EDITOR`, lazygit's open-in-editor. A directory opens as a file tree.
+    fn open_selected_worktree(&mut self) {
+        let Some(row) = row_of(&self.git_changes, Panel::Worktrees).cloned() else {
+            self.status = "pick a worktree to open".into();
+            return;
+        };
+        let path = std::path::PathBuf::from(&row.key);
+        if !path.is_dir() {
+            self.status = format!("{} is gone: prune it with d, then n", row.key);
+            return;
+        }
+        match super::run_editor(&path) {
+            Ok(()) => self.status = format!("opened {}", row.key),
+            Err(err) => self.status = format!("editor: {err:#}"),
+        }
+        // The editor took the screen, so the next draw repaints from scratch.
+        self.force_clear = true;
     }
 
     /// `Space`/`Enter` in the worktrees panel: point this session at that
@@ -5878,6 +5926,11 @@ impl App {
                     self.toggle_git_changes_fold();
                 }
             }
+            // lazygit's worktree `o` opens the checkout in the editor rather than
+            // showing the row's text: the row already says what it is.
+            KeyCode::Char('o') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
+                self.open_selected_worktree()
+            }
             KeyCode::Char('o') if !ctrl => self.open_git_changes_diff(),
             // lazygit's `Select` key, now that `Space` is not a chord prefix
             // here: stage a change, check out a branch/commit/tag, or apply a
@@ -6096,6 +6149,17 @@ impl App {
             // the two working-tree keys the window was still missing.
             KeyCode::Char('y') if !ctrl && self.git_changes.panel == Panel::Files => {
                 self.copy_selected_path()
+            }
+            // `y` on a worktree copies its path: the checkout is what the key
+            // is asked for there, not a file inside it.
+            KeyCode::Char('y') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
+                match row_of(&self.git_changes, Panel::Worktrees) {
+                    Some(row) => {
+                        crate::tui::copy_to_clipboard(&row.key);
+                        self.status = format!("copied {}", row.key);
+                    }
+                    None => self.status = "pick a worktree to copy".into(),
+                }
             }
             // `e` hands the file to `$EDITOR`, lazygit's edit key.
             KeyCode::Char('e') if !ctrl && self.git_changes.panel == Panel::Files => {
@@ -7096,13 +7160,77 @@ fn scan_worktrees(cwd: &Path) -> Vec<LineRow> {
                 format!("detached {head}")
             }
         });
+        // Whether the checkout can be removed without losing work, and how far
+        // it sits from its upstream, are the two things a cursor on this row is
+        // usually asking. Reading them here saves a trip into the checkout.
+        let state = worktree_state(Path::new(&path));
+        let track = match &state {
+            Some((_, ahead, behind)) if *ahead > 0 || *behind > 0 => {
+                let mut parts = Vec::new();
+                if *ahead > 0 {
+                    parts.push(format!("↑{ahead}"));
+                }
+                if *behind > 0 {
+                    parts.push(format!("↓{behind}"));
+                }
+                format!(" {}", parts.join(" "))
+            }
+            _ => String::new(),
+        };
+        let work = match &state {
+            Some((true, _, _)) => " · dirty",
+            Some((false, _, _)) => " · clean",
+            // No git, a bare entry, or a checkout git refused to read.
+            None => "",
+        };
         rows.push(LineRow {
             key: path.clone(),
-            text: format!("{}{name}  {label}", if current { "* " } else { "  " }),
+            text: format!(
+                "{}{name}  {label}{track}{work}",
+                if current { "* " } else { "  " }
+            ),
             detail: block.to_string(),
         });
     }
     rows
+}
+
+/// `(dirty, ahead, behind)` for one checkout, or `None` when git cannot read it
+/// (a bare worktree, a removed directory, a checkout we lack permission for).
+fn worktree_state(path: &Path) -> Option<(bool, u32, u32)> {
+    let output = std::process::Command::new("git")
+        .args(["status", "--porcelain=v2", "--branch"])
+        .current_dir(path)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut dirty = false;
+    let mut ahead = 0;
+    let mut behind = 0;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("# branch.ab ") {
+            // `+2 -1`: commits ahead, commits behind.
+            let mut parts = rest.split(' ');
+            if let Some(count) = parts.next().and_then(|part| part.strip_prefix('+')) {
+                ahead = count.parse().unwrap_or(0);
+            }
+            if let Some(count) = parts.next().and_then(|part| part.strip_prefix('-')) {
+                behind = count.parse().unwrap_or(0);
+            }
+            continue;
+        }
+        // Every non-header line is a change of some kind.
+        if !line.starts_with('#') && !line.trim().is_empty() {
+            dirty = true;
+        }
+    }
+    Some((dirty, ahead, behind))
 }
 
 /// `git submodule status --recursive`: one line per submodule.
@@ -10110,6 +10238,9 @@ mod tests {
         let target = dir.join("linked");
         let mut app = App::new(None);
         app.git_changes.cwd = Some(dir.clone());
+        // The prefill reads the branch the scan reported; without a scan it
+        // falls back to `task`, so set it here to cover the real path.
+        app.git_changes.branch.head = Some("main".into());
         app.git_changes.enabled = true;
         app.focus_git_changes();
         app.select_panel(Panel::Worktrees);
@@ -10120,6 +10251,18 @@ mod tests {
             app.git_changes.input.as_ref().map(|input| input.kind),
             Some(GitChangesInputKind::NewWorktree)
         ));
+        // `n` prefills eix's own layout; a typed path replaces it.
+        assert_eq!(
+            app.git_changes
+                .input
+                .as_ref()
+                .map(|input| input.input.text.clone()),
+            Some(".worktrees/main".into())
+        );
+        app.handle_git_changes_key(
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            &tx,
+        );
         for ch in target.to_string_lossy().chars() {
             app.handle_git_changes_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
         }
@@ -10133,6 +10276,66 @@ mod tests {
         }
         assert!(app.git_changes.op.is_none(), "the worktree add finished");
         assert!(target.join("a.txt").exists(), "the linked checkout landed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worktree row says whether the checkout is dirty, so a row can be judged
+    /// safe to remove without entering it first.
+    #[test]
+    fn a_worktree_row_reports_whether_its_checkout_is_dirty() {
+        let dir = scratch_repo();
+        // Outside the repository: a checkout created inside it would leave the
+        // main worktree dirty with the untracked directory, which is exactly why
+        // eix's own layout uses the ignored `.worktrees/`.
+        let linked = dir.with_file_name(format!(
+            "{}-linked",
+            dir.file_name().unwrap().to_string_lossy()
+        ));
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@example.com")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@example.com")
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&[
+            "worktree",
+            "add",
+            "-q",
+            linked.to_str().unwrap(),
+            "-b",
+            "topic",
+        ]);
+
+        // Both checkouts start clean.
+        let rows = scan_worktrees(&dir);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().all(|row| row.text.contains("· clean")),
+            "fresh checkouts read clean: {rows:?}"
+        );
+
+        // Only the linked one is dirtied, so the two rows must differ.
+        std::fs::write(linked.join("a.txt"), "changed\n").unwrap();
+        let rows = scan_worktrees(&dir);
+        let dirty = rows
+            .iter()
+            .find(|row| row.key.ends_with("linked"))
+            .expect("the linked worktree");
+        assert!(dirty.text.contains("· dirty"), "{}", dirty.text);
+        let main = rows
+            .iter()
+            .find(|row| !row.key.ends_with("linked"))
+            .expect("the main worktree");
+        assert!(main.text.contains("· clean"), "{}", main.text);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
