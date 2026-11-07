@@ -369,6 +369,14 @@ curl -s "$EIX/rpc" \
 
 ```json
 {
+  "projects": [
+    {
+      "id": "string",
+      "kind": "string",
+      "name": "string",
+      "root": "string"
+    }
+  ],
   "sessions": [
     {
       "cwd": "string",
@@ -385,6 +393,240 @@ curl -s "$EIX/rpc" \
 ```bash
 curl -s -X GET "$EIX/api/v1/sessions" \
   -H "Authorization: Bearer $EIX_TOKEN"
+```
+
+### `project.list`
+
+Projects, newest activity first. Scope: `read`. Read-only.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"project.list","params":{}}'
+```
+
+**Parameters**
+
+_No parameters._
+
+**Response**
+
+```json
+{
+  "projects": [
+    {
+      "id": "string",
+      "kind": "string",
+      "name": "string",
+      "root": "string"
+    }
+  ]
+}
+```
+
+### `project.coordinator`
+
+Return the project's coordinator session, creating it when missing. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"project.coordinator","params":{"project_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `project_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "project": {
+    "id": "string",
+    "kind": "string",
+    "name": "string",
+    "root": "string"
+  },
+  "session": {
+    "cwd": "string",
+    "id": "string",
+    "name": "string",
+    "status": "string"
+  }
+}
+```
+
+### `project.inbox`
+
+Pending approvals, staged writes and questions across a project. Scope: `read`. Read-only.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"project.inbox","params":{"project_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `project_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "items": [
+    {
+      "id": "string",
+      "kind": "string",
+      "session_id": "string"
+    }
+  ],
+  "project_id": "string"
+}
+```
+
+### `task.create`
+
+Queue a unit of work in a project. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"task.create","params":{"project_id":"string","title":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `body` | string | no |  |
+| `conflict_group` | string|null | no | Tasks sharing this name are one functional change and never run concurrently |
+| `priority` | integer | no |  |
+| `project_id` | string | yes |  |
+| `read_set` | array | no |  |
+| `title` | string | yes |  |
+| `write_set` | array | no | Paths this task expects to write; empty means read-only |
+
+**Response**
+
+```json
+{
+  "task": {
+    "id": "string",
+    "project_id": "string",
+    "state": "string",
+    "title": "string"
+  }
+}
+```
+
+### `task.list`
+
+Tasks and held write leases of a project. Scope: `read`. Read-only.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"task.list","params":{"project_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `project_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "leases": [
+    {
+      "path": "string",
+      "session_id": "string",
+      "task_id": "string"
+    }
+  ],
+  "tasks": [
+    {
+      "id": "string",
+      "project_id": "string",
+      "state": "string",
+      "title": "string"
+    }
+  ]
+}
+```
+
+### `task.assign`
+
+Dispatch a queued task to a worker, taking write leases for its paths. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"task.assign","params":{"session_id":"string","task_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `session_id` | string|null | no |  |
+| `task_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "task": {
+    "id": "string",
+    "project_id": "string",
+    "state": "string",
+    "title": "string"
+  }
+}
+```
+
+### `task.cancel`
+
+Cancel a task and release its leases. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"task.cancel","params":{"task_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `task_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "task": {
+    "id": "string",
+    "project_id": "string",
+    "state": "string",
+    "title": "string"
+  }
+}
 ```
 
 ### `session.get`

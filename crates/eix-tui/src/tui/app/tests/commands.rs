@@ -1072,6 +1072,46 @@ fn projects_picker_groups_by_cwd_and_sorts_by_newest_session() {
 }
 
 #[test]
+fn projects_picker_groups_by_project_root_not_by_cwd() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    // Two sessions in different worktrees of one repository share a project
+    // root, so they form one row even though their cwds differ.
+    app.projects = vec![eix_core::Project {
+        id: "prj_repo".into(),
+        root: "/tmp/eix-repo".into(),
+        kind: "git".into(),
+        name: "eix-repo".into(),
+        coordinator_id: None,
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut main = Session::new("m1", "main-tree", "/tmp/eix-repo");
+    main.project_id = Some("prj_repo".into());
+    main.updated_at = 2_000;
+    let mut linked = Session::new("w1", "linked-tree", "/tmp/eix-repo-feature");
+    linked.project_id = Some("prj_repo".into());
+    linked.updated_at = 3_000;
+    // The daemon assigned this one no project, so it falls back to its cwd.
+    // That cwd is the project root, so it joins the same row instead of
+    // producing a second row for one directory.
+    let mut loose = Session::new("u1", "unassigned", "/tmp/eix-repo");
+    loose.updated_at = 1_000;
+    app.sessions = vec![main, linked, loose];
+
+    app.open_picker(PickerKind::Projects, &tx);
+    let items = &app.picker.as_ref().unwrap().items;
+    assert_eq!(items.len(), 1, "one row per project root");
+    assert_eq!(items[0].value, "/tmp/eix-repo", "newest project first");
+    assert!(items[0].detail.as_deref().unwrap().contains("3 sessions"));
+    // The project row previews both worktree sessions.
+    let preview = items[0].preview.as_deref().unwrap();
+    assert!(preview.contains("main-tree"), "{preview}");
+    assert!(preview.contains("linked-tree"), "{preview}");
+    assert!(preview.contains("unassigned"), "{preview}");
+}
+
+#[test]
 fn projects_picker_drills_into_scoped_sessions_and_opens_one() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

@@ -456,7 +456,7 @@ impl Command {
 
 pub enum Event {
     Hello(HelloResult),
-    Sessions(Vec<Session>),
+    Sessions(Vec<Session>, Vec<eix_core::Project>),
     Integrations(Vec<IntegrationState>),
     Attached(AttachResult),
     /// An older page of stored events, ready to prepend to a pane.
@@ -780,7 +780,7 @@ async fn dispatch(
         Command::List => {
             let value = requester.request("session.list", Value::Null).await?;
             let list: SessionList = decode(value)?;
-            send(events, Event::Sessions(list.sessions))
+            send(events, Event::Sessions(list.sessions, list.projects))
         }
         Command::Attach(session_id) => {
             let value = requester

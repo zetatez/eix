@@ -1023,6 +1023,108 @@ pub struct ProcessKillParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionList {
     pub sessions: Vec<Session>,
+    /// Projects the listed sessions belong to. Additive: a daemon that
+    /// predates projects omits the field and clients fall back to grouping by
+    /// working directory.
+    #[serde(default)]
+    pub projects: Vec<crate::projects::Project>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectList {
+    pub projects: Vec<crate::projects::Project>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectRef {
+    pub project_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectCoordinatorResult {
+    pub project: crate::projects::Project,
+    pub session: Session,
+}
+
+/// One pending approval, staged write or question from any session in a
+/// project. Items are answered through the existing `approval.respond` /
+/// `input.respond` with the owning `session_id`, so the coordinator view and
+/// the session view share one source of truth and never need to clear each
+/// other.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectInboxItem {
+    pub session_id: SessionId,
+    pub session_name: String,
+    /// `tool`, `patch` or `input`.
+    pub kind: String,
+    /// Approval id, patch id or input id, depending on `kind`.
+    pub id: String,
+    pub tool: String,
+    pub summary: String,
+    #[serde(default)]
+    pub created_ms: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectInboxResult {
+    pub project_id: String,
+    pub items: Vec<ProjectInboxItem>,
+    /// Cards still queued behind the one shown for their session.
+    #[serde(default)]
+    pub queued: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskCreateParams {
+    pub project_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    /// Paths the task expects to write. Empty means read-only work, which
+    /// conflicts with nothing.
+    #[serde(default)]
+    pub write_set: Vec<crate::projects::WriteIntent>,
+    #[serde(default)]
+    pub read_set: Vec<std::path::PathBuf>,
+    /// Name of the functional change. Tasks sharing it never run concurrently,
+    /// even when they write different files.
+    #[serde(default)]
+    pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub priority: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskListParams {
+    pub project_id: String,
+}
+
+/// One held write lease, so a client can see which paths are busy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskLease {
+    pub path: String,
+    pub task_id: String,
+    pub session_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskList {
+    pub tasks: Vec<crate::projects::Task>,
+    #[serde(default)]
+    pub leases: Vec<TaskLease>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskResult {
+    pub task: crate::projects::Task,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskAssignParams {
+    pub task_id: String,
+    /// When omitted the daemon routes to the best idle worker of the project.
+    #[serde(default)]
+    pub session_id: Option<SessionId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

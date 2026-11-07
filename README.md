@@ -18,6 +18,7 @@ approvals, and context live in the daemon; the TUI, CLI, HTTP/SDK clients, and N
 replaceable frontends. Closing the terminal does not stop a running turn.
 
 [Usage guide](./docs/usage.md) · [Configuration](./docs/config.md) · [Design](./DESIGN.md) ·
+[Projects design](./DESIGN-projects.md) ·
 [Config template](./config.tmpl.toml) ·
 [Permissions](./docs/permissions.md) · [Context](./docs/context.md) · [MCP](./docs/mcp.md) ·
 [Skills, commands, agents](./docs/skills.md) · [Sub-agents](./docs/subagents.md) ·

@@ -1540,6 +1540,35 @@ impl Daemon {
             if let Ok(mut finished) = self.finished_turns.lock() {
                 finished.insert(session_id.to_string(), params.clone());
             }
+            // A dispatched task lives exactly as long as the turn that runs it,
+            // so that turn's outcome is the task's outcome. This is the only
+            // place every ending passes through: success, cancel, failure.
+            let failed = params
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || params.get("error").is_some_and(|error| !error.is_null());
+            let state = if failed {
+                eix_core::TaskState::Failed
+            } else {
+                eix_core::TaskState::Done
+            };
+            // Only the tasks bound to this turn. A task dispatched while an
+            // earlier turn was still running has no turn yet; finishing the
+            // earlier turn must leave it queued rather than report it done.
+            let turn_id = params.get("turn_id").and_then(Value::as_str);
+            if let Ok(tasks) = turn_id
+                .map(|turn_id| self.store.running_tasks_for_turn(session_id, turn_id))
+                .unwrap_or_else(|| Ok(Vec::new()))
+            {
+                for task in tasks {
+                    if let Ok(Some(updated)) = self.store.set_task_state(&task.id, state, None) {
+                        if let Ok(value) = serde_json::to_value(&updated) {
+                            self.emit_value("task.updated", value);
+                        }
+                    }
+                }
+            }
         }
         self.emit_value("turn.completed", params);
     }
@@ -3032,6 +3061,22 @@ impl Daemon {
             &config,
             &config.load_cwd,
             (!resources.skills.is_empty()).then_some(resources.skills.as_str()),
+            // `doctor.report` has no session; measure the conventions of the
+            // launch directory's own project, which is the one it will run in.
+            self.store
+                .list_projects()
+                .ok()
+                .and_then(|projects| {
+                    let cwd = config
+                        .load_cwd
+                        .canonicalize()
+                        .unwrap_or_else(|_| config.load_cwd.clone());
+                    projects
+                        .into_iter()
+                        .find(|project| cwd.starts_with(&project.root))
+                        .map(|project| PathBuf::from(project.root))
+                })
+                .as_deref(),
         )
         .await;
         let instruction_cap = eix_core::BudgetPlan::for_budget(budget).instructions_tokens;
@@ -4106,7 +4151,124 @@ impl Daemon {
                     .unwrap_or(false);
                 let mut sessions = self.store.list_sessions_including(include_archived)?;
                 self.effective_modes(&mut sessions);
-                Ok(serde_json::to_value(SessionList { sessions })?)
+                Ok(serde_json::to_value(SessionList {
+                    sessions,
+                    projects: self.store.list_projects()?,
+                })?)
+            }
+            // Projects are derived from session workspaces, so listing them is
+            // a pure read: no project row is created until a session exists in
+            // it. Backfilling here would spawn `git` calls per cwd on every
+            // list, which is why assignment happens at session creation.
+            "project.list" => Ok(serde_json::to_value(eix_core::ProjectList {
+                projects: self.store.list_projects()?,
+            })?),
+            // Explicit fallback for a project whose coordinator was deleted or
+            // never created. Idempotent: an existing coordinator is reused.
+            "project.coordinator" => {
+                let params: eix_core::ProjectRef = parse_params(request.params.clone())?;
+                if self.store.get_project(&params.project_id)?.is_none() {
+                    return Err(rpc("not_found", "unknown project"));
+                }
+                let session = self
+                    .ensure_coordinator(&params.project_id)
+                    .await?
+                    .ok_or_else(|| rpc("not_found", "project root is gone"))?;
+                let project = self
+                    .store
+                    .get_project(&params.project_id)?
+                    .ok_or_else(|| rpc("not_found", "unknown project"))?;
+                Ok(serde_json::to_value(eix_core::ProjectCoordinatorResult {
+                    project,
+                    session,
+                })?)
+            }
+            "project.inbox" => {
+                let params: eix_core::ProjectRef = parse_params(request.params.clone())?;
+                Ok(serde_json::to_value(
+                    self.project_inbox(&params.project_id).await?,
+                )?)
+            }
+            "task.create" => {
+                let params: eix_core::TaskCreateParams = parse_params(request.params.clone())?;
+                let project = self
+                    .store
+                    .get_project(&params.project_id)?
+                    .ok_or_else(|| rpc("not_found", "unknown project"))?;
+                let title = params.title.trim().to_string();
+                if title.is_empty() {
+                    return Err(rpc("invalid_params", "title must not be empty"));
+                }
+                // Write and read sets are stored repository-relative so a
+                // session in a linked worktree and one in the main tree name
+                // the same file the same way. Otherwise a lease or an affinity
+                // lookup would silently miss.
+                let root = PathBuf::from(&project.root);
+                let mut write_set = params.write_set;
+                for intent in &mut write_set {
+                    intent.path = repo_relative(&root, &intent.path);
+                }
+                let read_set = params
+                    .read_set
+                    .into_iter()
+                    .map(|path| repo_relative(&root, &path))
+                    .collect();
+                let task = eix_core::Task {
+                    id: Uuid::new_v4().to_string(),
+                    project_id: params.project_id,
+                    title,
+                    body: params.body,
+                    state: eix_core::TaskState::Queued,
+                    session_id: None,
+                    turn_id: None,
+                    write_set,
+                    read_set,
+                    conflict_group: params
+                        .conflict_group
+                        .map(|group| group.trim().to_string())
+                        .filter(|group| !group.is_empty()),
+                    priority: params.priority,
+                    attempts: 0,
+                    created_at: now_ms(),
+                    started_at: None,
+                    finished_at: None,
+                };
+                self.store.create_task(&task)?;
+                self.emit_value("task.created", serde_json::to_value(&task)?);
+                Ok(serde_json::to_value(eix_core::TaskResult { task })?)
+            }
+            "task.list" => {
+                let params: eix_core::TaskListParams = parse_params(request.params.clone())?;
+                let tasks = self.store.list_tasks(&params.project_id)?;
+                let leases = self
+                    .store
+                    .project_leases(&params.project_id)?
+                    .into_iter()
+                    .map(|(path, task_id, session_id)| eix_core::TaskLease {
+                        path,
+                        task_id,
+                        session_id,
+                    })
+                    .collect();
+                Ok(serde_json::to_value(eix_core::TaskList { tasks, leases })?)
+            }
+            "task.assign" => {
+                let params: eix_core::TaskAssignParams = parse_params(request.params.clone())?;
+                let task = self.assign_task(params).await?;
+                Ok(serde_json::to_value(eix_core::TaskResult { task })?)
+            }
+            "task.cancel" => {
+                let id = request
+                    .params
+                    .get("task_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rpc("invalid_params", "task_id is required"))?;
+                let task = self
+                    .store
+                    .set_task_state(id, eix_core::TaskState::Cancelled, None)?
+                    .ok_or_else(|| rpc("not_found", "unknown task"))?;
+                self.emit_value("task.updated", serde_json::to_value(&task)?);
+                Ok(serde_json::to_value(eix_core::TaskResult { task })?)
             }
             "session.archive" => {
                 let params: SessionArchiveParams = parse_params(request.params.clone())?;
@@ -4129,6 +4291,9 @@ impl Daemon {
                 if !deleted {
                     return Err(rpc("not_found", "unknown session"));
                 }
+                // The project survives a deleted coordinator; the pointer must
+                // not dangle until the next session creation replaces it.
+                self.store.clear_coordinator(&params.session_id)?;
                 self.todos.lock().await.remove(&params.session_id);
                 // `ON DELETE CASCADE` already removed the session's queue.
                 self.forget_finished_turn(&params.session_id);
@@ -4156,6 +4321,7 @@ impl Daemon {
                 }
                 let deleted = self.store.delete_session_if_unused(&params.session_id)?;
                 if deleted {
+                    self.store.clear_coordinator(&params.session_id)?;
                     self.todos.lock().await.remove(&params.session_id);
                     self.forget_finished_turn(&params.session_id);
                     self.remove_spill(&params.session_id);
@@ -6039,6 +6205,19 @@ impl Daemon {
                 base_branch = self.base_for_session(&session.cwd, &repo).await.ok();
             }
         }
+        // Projects are default-on: every new session joins the project of the
+        // directory it was created in, resolved at creation time so listing
+        // never has to run `git`. Failure to resolve is not fatal: the session
+        // simply belongs to no project, exactly like a pre-project row.
+        if let Some(root) = crate::worktree::resolve_root(&session.cwd).await {
+            let root_path = root.path.to_string_lossy().to_string();
+            if let Ok(project) =
+                self.store
+                    .upsert_project(&root_path, root.kind, &project_name(&root.path))
+            {
+                session.project_id = Some(project.id);
+            }
+        }
         self.store.create_session(&session)?;
         let integration =
             self.store
@@ -6046,7 +6225,440 @@ impl Daemon {
         self.save_integration(&integration)?;
         self.emit_session(&session);
         self.plugins.run_session_start(&session).await;
+        // Every project gets a coordinator as soon as it has a session, so the
+        // user never has to create one by hand. A failure here must not fail
+        // the session the user just asked for.
+        if let Some(project_id) = session.project_id.clone() {
+            let _ = self.ensure_coordinator(&project_id).await;
+        }
         Ok(session)
+    }
+
+    /// Return the project's coordinator, creating it on first use.
+    ///
+    /// The coordinator is an ordinary session with `role = coordinator`. It is
+    /// created in Plan mode, which the permission layer already treats as
+    /// read-only, so "the coordinator never edits code" needs no new mechanism.
+    /// Its cwd is the project root, which is also where `.eix/PROJECT.md` is
+    /// injected from.
+    async fn ensure_coordinator(&self, project_id: &str) -> Result<Option<Session>> {
+        let Some(project) = self.store.get_project(project_id)? else {
+            return Ok(None);
+        };
+        // A pointer to a deleted session is stale: clear it and make a new one.
+        if let Some(id) = project.coordinator_id.as_deref() {
+            if let Some(existing) = self.store.get_session(id)? {
+                return Ok(Some(existing));
+            }
+            self.store.set_project_coordinator(project_id, None)?;
+        }
+        let root = PathBuf::from(&project.root);
+        if !root.is_dir() {
+            return Ok(None);
+        }
+        let mut session = Session::new(
+            Uuid::new_v4().to_string(),
+            format!("{} · coordinator", project.name),
+            &root,
+        );
+        session.project_id = Some(project.id.clone());
+        session.role = eix_core::ProjectRole::Coordinator;
+        session.mode = SessionMode::Plan;
+        self.store.create_session(&session)?;
+        let integration = self.store.ensure_integration(&session.id, None, true)?;
+        self.save_integration(&integration)?;
+        self.store
+            .set_project_coordinator(&project.id, Some(&session.id))?;
+        self.emit_session(&session);
+        Ok(Some(session))
+    }
+
+    /// Read-only projection of every pending card in a project.
+    ///
+    /// Nothing is copied: answering an item goes through the existing
+    /// `approval.respond` / `input.respond` with the owning session id, so the
+    /// coordinator view and the session view always agree and a resolved card
+    /// disappears from both.
+    async fn project_inbox(&self, project_id: &str) -> Result<eix_core::ProjectInboxResult> {
+        if self.store.get_project(project_id)?.is_none() {
+            return Err(rpc("not_found", "unknown project"));
+        }
+        let sessions = self.store.sessions_for_project(project_id)?;
+        let mut items = Vec::new();
+        for session in &sessions {
+            // The card holds the responder channel, so copy only what the
+            // projection needs instead of cloning the pending entry.
+            let Some((approval_id, tool, summary, created_ms)) = ({
+                let approvals = self.approvals.lock().await;
+                approvals.get(&session.id).map(|pending| {
+                    (
+                        pending.approval_id.clone(),
+                        pending.tool.clone(),
+                        pending.summary.clone(),
+                        pending.created_ms,
+                    )
+                })
+            }) else {
+                continue;
+            };
+            items.push(eix_core::ProjectInboxItem {
+                session_id: session.id.clone(),
+                session_name: session.name.clone(),
+                kind: "tool".to_string(),
+                id: approval_id,
+                tool,
+                summary,
+                created_ms,
+            });
+        }
+        // Staged writes survive across turns, so a project view must show them
+        // even when nothing is blocking right now.
+        for patch in self.staging.all() {
+            let Some(session) = sessions.iter().find(|row| row.id == patch.session_id) else {
+                continue;
+            };
+            items.push(eix_core::ProjectInboxItem {
+                session_id: patch.session_id,
+                session_name: session.name.clone(),
+                kind: "patch".to_string(),
+                id: patch.patch_id,
+                tool: patch.tool,
+                summary: patch.label,
+                created_ms: patch.created_ms,
+            });
+        }
+        for session in &sessions {
+            let Some((input_id, first_question)) = ({
+                let inputs = self.inputs.lock().await;
+                inputs.get(&session.id).map(|pending| {
+                    (
+                        pending.input_id.clone(),
+                        pending
+                            .questions
+                            .first()
+                            .map(|question| question.question.clone()),
+                    )
+                })
+            }) else {
+                continue;
+            };
+            let summary = first_question.unwrap_or_else(|| "question".to_string());
+            items.push(eix_core::ProjectInboxItem {
+                session_id: session.id.clone(),
+                session_name: session.name.clone(),
+                kind: "input".to_string(),
+                id: input_id,
+                tool: "input".to_string(),
+                summary,
+                created_ms: 0,
+            });
+        }
+        // Cards behind the visible one still need to be counted, otherwise the
+        // coordinator cannot tell "one thing to do" from "a backlog".
+        let queued = {
+            let queues = self.approval_queue.lock().await;
+            sessions
+                .iter()
+                .filter_map(|session| queues.get(&session.id).map(VecDeque::len))
+                .sum()
+        };
+        items.sort_by(|a, b| {
+            a.created_ms
+                .cmp(&b.created_ms)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(eix_core::ProjectInboxResult {
+            project_id: project_id.to_string(),
+            items,
+            queued,
+        })
+    }
+
+    /// Dispatch a queued task to a worker session.
+    ///
+    /// The selection is a total order so a test can predict it: candidates are
+    /// worker sessions of the project, filtered by conflict with every running
+    /// task of that project, then sorted by affinity (who edited these paths
+    /// before), load, and finally session id. Paths are then leased; if another
+    /// dispatch took one in the meantime the pick is rejected and the next
+    /// candidate is tried, never a wait.
+    async fn assign_task(
+        self: &Arc<Self>,
+        params: eix_core::TaskAssignParams,
+    ) -> Result<eix_core::Task> {
+        let mut task = self
+            .store
+            .get_task(&params.task_id)?
+            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+        if task.state != eix_core::TaskState::Queued {
+            return Err(rpc(
+                "invalid_state",
+                format!("task is {}, only queued tasks can be assigned", task.state),
+            ));
+        }
+
+        let mut sessions = self.store.sessions_for_project(&task.project_id)?;
+        sessions.retain(|session| {
+            !session.is_coordinator() && !session.is_agent() && !session.archived
+        });
+        if sessions.is_empty() {
+            return Err(rpc(
+                "no_worker",
+                "the project has no worker session to assign the task to",
+            ));
+        }
+
+        // A task that conflicts with a running task must wait for it. A task
+        // whose write set is disjoint stays a candidate: it can go to an idle
+        // session, or be forked off a busy one.
+        let running: Vec<eix_core::Task> = self
+            .store
+            .list_tasks(&task.project_id)?
+            .into_iter()
+            .filter(|other| other.id != task.id && other.state == eix_core::TaskState::Running)
+            .collect();
+        if let Some(explicit) = params.session_id.as_deref() {
+            sessions.retain(|session| session.id == explicit);
+            if sessions.is_empty() {
+                return Err(rpc("not_found", "session does not belong to this project"));
+            }
+        }
+        // Affinity and locality are properties of the task, not of a
+        // candidate: compute both once instead of one query per session.
+        let affinity = self.project_affinity(&task).await.unwrap_or_default();
+        let locality = self.project_locality(&task)?;
+        let mut candidates = Vec::new();
+        for session in &sessions {
+            if running.iter().any(|other| {
+                other.session_id.as_deref() == Some(session.id.as_str())
+                    && other.conflicts_with(&task)
+            }) {
+                continue;
+            }
+            let busy = session.status.is_busy()
+                || running
+                    .iter()
+                    .any(|other| other.session_id.as_deref() == Some(session.id.as_str()));
+            let affinity_score = affinity
+                .iter()
+                .position(|owner| owner == &session.id)
+                .map(|rank| (affinity.len() - rank) as i64)
+                .unwrap_or(0);
+            let load = running
+                .iter()
+                .filter(|other| other.session_id.as_deref() == Some(session.id.as_str()))
+                .count() as i64;
+            candidates.push(eix_core::RouteCandidate {
+                session_id: session.id.clone(),
+                busy,
+                affinity: affinity_score,
+                locality: locality.get(&session.id).copied().unwrap_or(0),
+                load,
+            });
+        }
+        if candidates.is_empty() {
+            return Err(rpc(
+                "conflict",
+                "every worker is busy with a task that conflicts with this one",
+            ));
+        }
+        // Idle first, then affinity desc, locality desc, load asc, id asc.
+        let ranked = eix_core::rank_candidates(candidates);
+
+        let paths: Vec<String> = task
+            .write_set
+            .iter()
+            .map(|intent| intent.path.to_string_lossy().to_string())
+            .collect();
+        // Prefer an idle worker: handing work to a busy session only delays it
+        // behind an unrelated turn.
+        let mut chosen = None;
+        let mut busy_fallback = None;
+        for candidate in &ranked {
+            if candidate.busy {
+                busy_fallback.get_or_insert(candidate.session_id.clone());
+                continue;
+            }
+            if paths.is_empty()
+                || self.store.lease_write_set(
+                    &task.project_id,
+                    &task.id,
+                    &candidate.session_id,
+                    &paths,
+                )? == 0
+            {
+                chosen = Some(candidate.session_id.clone());
+                break;
+            }
+        }
+        // Every worker is busy and the write sets do not overlap: forking the
+        // best one keeps the task parallel instead of queueing behind an
+        // unrelated turn. Only for git projects with worktrees enabled; a
+        // plain directory has no isolation to offer, so the task simply waits
+        // on the busy session.
+        // Every worker is busy. When the project can isolate the work, fork the
+        // best candidate so the task runs beside the unrelated turn; when it
+        // cannot (a plain directory, or a session outside a repository) the
+        // task queues on that session instead, which is still safe because the
+        // candidate filter already excluded every conflicting worker.
+        if chosen.is_none() {
+            if let Some(source_id) = busy_fallback {
+                let source = self.require_session(&source_id)?;
+                match self.fork_worker_for_task(&source, &task).await? {
+                    Some(forked) => {
+                        match self.store.lease_write_set(
+                            &task.project_id,
+                            &task.id,
+                            &forked.id,
+                            &paths,
+                        ) {
+                            Ok(0) => chosen = Some(forked.id),
+                            Ok(_) => {
+                                // Lost the lease race after the fork; undo it
+                                // rather than leave an idle worktree behind.
+                                let _ = crate::worktree::remove(&forked.cwd, true).await;
+                                self.store.delete_session(&forked.id)?;
+                            }
+                            Err(err) => {
+                                let _ = crate::worktree::remove(&forked.cwd, true).await;
+                                self.store.delete_session(&forked.id)?;
+                                return Err(err);
+                            }
+                        }
+                    }
+                    None => {
+                        if paths.is_empty()
+                            || self.store.lease_write_set(
+                                &task.project_id,
+                                &task.id,
+                                &source_id,
+                                &paths,
+                            )? == 0
+                        {
+                            chosen = Some(source_id);
+                        }
+                    }
+                }
+            }
+        }
+        let Some(session_id) = chosen else {
+            return Err(rpc(
+                "conflict",
+                "every writable path is leased by another running task",
+            ));
+        };
+        task = self
+            .store
+            .set_task_state(&task.id, eix_core::TaskState::Running, Some(&session_id))?
+            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+        self.emit_value("task.updated", serde_json::to_value(&task)?);
+        // A dispatch that only changed rows would leave the task "running"
+        // forever with nothing running. Hand the work to the session now; the
+        // turn's completion moves the task to a terminal state.
+        let prompt = task_prompt(&task);
+        let submitted = self
+            .submit_or_queue(SubmitParams {
+                session_id: session_id.clone(),
+                text: prompt,
+                images: Vec::new(),
+            })
+            .await;
+        if let Err(err) = submitted {
+            // The lease and the running state must not outlive a turn that
+            // never started, or the path stays blocked for good.
+            let _ =
+                self.store
+                    .set_task_state(&task.id, eix_core::TaskState::Failed, Some(&session_id));
+            return Err(err);
+        }
+        Ok(task)
+    }
+
+    /// Sessions that edited any path of the task before, best first. Routing
+    /// affinity only: the conflict rule never consults it.
+    async fn project_affinity(&self, task: &eix_core::Task) -> Result<Vec<String>> {
+        let mut scores: HashMap<String, i64> = HashMap::new();
+        for intent in &task.write_set {
+            let path = intent.path.to_string_lossy();
+            for owner in self.store.path_owners(&task.project_id, &path)? {
+                *scores.entry(owner).or_default() += 1;
+            }
+        }
+        let mut ranked: Vec<(String, i64)> = scores.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        Ok(ranked.into_iter().map(|(id, _)| id).collect())
+    }
+
+    /// How warm each session's context is for this task: sessions that already
+    /// touched a path in the task's read set do not have to rediscover it.
+    /// Only an ordering hint, so an unreadable row scores zero.
+    fn project_locality(&self, task: &eix_core::Task) -> Result<HashMap<String, i64>> {
+        let mut scores: HashMap<String, i64> = HashMap::new();
+        for path in &task.read_set {
+            let path = path.to_string_lossy();
+            for owner in self.store.path_owners(&task.project_id, &path)? {
+                *scores.entry(owner).or_default() += 1;
+            }
+        }
+        Ok(scores)
+    }
+
+    /// Fork a busy session into its own worktree so a disjoint task can run
+    /// beside it instead of waiting.
+    ///
+    /// Returns `None` when the project cannot offer isolation: not a git
+    /// project, or the session is not inside a repository. The caller then
+    /// keeps the task queued rather than pretending it can run.
+    async fn fork_worker_for_task(
+        &self,
+        source: &Session,
+        task: &eix_core::Task,
+    ) -> Result<Option<Session>> {
+        let Some(project) = self.store.get_project(&task.project_id)? else {
+            return Ok(None);
+        };
+        if project.kind != "git" {
+            return Ok(None);
+        }
+        let Some(repo) = crate::worktree::main_repo(&source.cwd).await else {
+            return Ok(None);
+        };
+        // Branch from the session's base branch, not its temporary `eix/...`
+        // branch, so the fork contains the user's work rather than a private
+        // integration branch.
+        let base = match self
+            .store
+            .get_integration(&source.id)?
+            .and_then(|state| state.base_branch)
+        {
+            Some(base) => base,
+            None => self.base_for_session(&source.cwd, &repo).await?,
+        };
+        let name = self.fork_name(&source.name);
+        let created = crate::worktree::create_from_base(&source.cwd, &name, Some(&base)).await?;
+        let forked = match self.store.fork_session(
+            &source.id,
+            None,
+            &name,
+            Some(&created.path),
+            Some(&created.path),
+        ) {
+            Ok(Some(session)) => session,
+            Ok(None) => {
+                let _ = crate::worktree::remove(&created.path, true).await;
+                return Ok(None);
+            }
+            Err(err) => {
+                let _ = crate::worktree::remove(&created.path, true).await;
+                return Err(err);
+            }
+        };
+        let integration = self
+            .store
+            .ensure_integration(&forked.id, Some(&base), false)?;
+        self.save_integration(&integration)?;
+        self.emit_session(&forked);
+        Ok(Some(forked))
     }
 
     /// The mode that actually applies right now: a temporary in-memory
@@ -7553,6 +8165,13 @@ impl Daemon {
                 return Err(err);
             }
         };
+        // A dispatched task must follow the turn that actually runs it. The
+        // session queue is FIFO, so the oldest unbound task is this one.
+        if let Ok(Some(task)) = self.store.bind_next_task_turn(&session.id, &turn_id) {
+            if let Ok(value) = serde_json::to_value(&task) {
+                self.emit_value("task.updated", value);
+            }
+        }
 
         self.emit_value(
             "turn.started",
@@ -7907,6 +8526,20 @@ impl Daemon {
         } else {
             self.memory.read(&session.cwd).await
         }
+    }
+
+    /// The project root a session belongs to, when it has one.
+    ///
+    /// Project conventions are injected from this path, not from the session's
+    /// cwd, so a session running in a linked worktree still reads the
+    /// `.eix/PROJECT.md` the user wrote once for the whole project.
+    fn project_root_for(&self, session: &Session) -> Option<PathBuf> {
+        let project_id = session.project_id.as_deref()?;
+        self.store
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .map(|project| PathBuf::from(project.root))
     }
 
     fn require_session(&self, id: &str) -> Result<Session> {
@@ -8315,8 +8948,9 @@ impl Daemon {
                     .session_workspace_summary(session_id, &config, &session.cwd)
                     .await;
                 let memory = self.memory.read(&session.cwd).await;
+                let project_root = self.project_root_for(&session);
                 Arc::new(
-                    StaticContext::load(&config, &session.cwd)
+                    StaticContext::load_in_project(&config, &session.cwd, project_root.as_deref())
                         .await
                         .with_workspace(workspace)
                         .with_memory(memory),
@@ -10599,6 +11233,20 @@ impl Daemon {
             let session = self.require_session(session_id)?;
             let config = self.tool_config(&session);
             let paths = written_paths(tool, &args, &session.cwd, &config);
+            // Observation only: which session last changed which path. Routing
+            // reads it as a tie-breaker; the conflict rule never consults it.
+            if let Some(project_id) = session.project_id.as_deref() {
+                for path in &paths {
+                    let _ = self.store.record_path_owner(
+                        project_id,
+                        // Relative to the session's checkout, which is the
+                        // repository root for both the main tree and a linked
+                        // worktree, so owners match a task's write set.
+                        &repo_relative(&session.cwd, path).to_string_lossy(),
+                        &session.id,
+                    );
+                }
+            }
             output.push_str(&self.lsp_notes(&config, &session.cwd, &paths).await);
         }
         // Read the final bytes after the formatter ran, so approved and
@@ -11029,7 +11677,12 @@ impl Daemon {
                 loaded = if mode.is_chat() {
                     StaticContext::empty(&config)
                 } else {
-                    StaticContext::load(&config, &session.cwd).await
+                    StaticContext::load_in_project(
+                        &config,
+                        &session.cwd,
+                        self.project_root_for(&session).as_deref(),
+                    )
+                    .await
                 };
                 &loaded
             }
@@ -14740,6 +15393,9 @@ pub(crate) fn required_scope(method: &str) -> TokenScope {
         | "doctor.report"
         | "model.list"
         | "session.list"
+        | "project.list"
+        | "project.inbox"
+        | "task.list"
         | "session.get"
         | "session.events"
         | "session.timeline"
@@ -15251,6 +15907,16 @@ fn default_name(cwd: &Path) -> String {
         .to_string()
 }
 
+/// Display name for a project root: its directory name. A root with no file
+/// name (`/`) falls back to the whole path so no project is ever nameless.
+fn project_name(root: &Path) -> String {
+    root.file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| root.display().to_string())
+}
+
 /// Route a turn to its task role. Sub-agents are always execution (the same
 /// model as normal work), even if their parent is in Plan mode; other sessions
 /// use `plan` only while Plan mode is active.
@@ -15561,7 +16227,59 @@ async fn load_images(
     Ok(images)
 }
 
+/// Name `path` relative to the checkout it lives in.
+///
+/// A task's write set and the route affinity table must name a file the same way
+/// whether the session runs in the main work tree or in a linked worktree, so
+/// everything crossing that boundary is stored repository-relative.
+fn repo_relative(root: &Path, path: &Path) -> PathBuf {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    let relative = match absolute.strip_prefix(&root) {
+        Ok(rest) => rest.to_path_buf(),
+        Err(_) => absolute,
+    };
+    // `./src/a.rs` and `src/a.rs` are the same file; normalize the redundant
+    // current-directory components so a lease or lookup cannot miss.
+    relative
+        .components()
+        .filter(|part| !matches!(part, std::path::Component::CurDir))
+        .collect()
+}
+
 /// First file named by a unified diff, used to label an auto-applied `patch`.
+fn task_prompt(task: &eix_core::Task) -> String {
+    let mut out = format!("Project task: {}", task.title);
+    if !task.body.trim().is_empty() {
+        out.push_str("\n\n");
+        out.push_str(task.body.trim());
+    }
+    if !task.write_set.is_empty() {
+        out.push_str("\n\nFiles routed to this task:\n");
+        for intent in &task.write_set {
+            out.push_str("- ");
+            out.push_str(&intent.path.to_string_lossy());
+            if let Some(ranges) = &intent.ranges {
+                let joined = ranges
+                    .iter()
+                    .map(|(start, end)| format!("{start}-{end}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                out.push_str(&format!(" (lines {joined})"));
+            }
+            out.push('\n');
+        }
+        out.push_str(
+            "Other files are out of scope: another task may be editing them at the same time.\n",
+        );
+    }
+    out
+}
+
 fn first_diff_path(diff: &str) -> Option<String> {
     diff.lines().find_map(|line| {
         let raw = line.strip_prefix("+++ ")?;

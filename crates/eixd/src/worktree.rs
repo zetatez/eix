@@ -12,15 +12,68 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use tokio::process::Command;
+use tokio::sync::OwnedMutexGuard;
 
 /// Hard ceiling for one git invocation. `fetch`, `pull`, `push` and `rebase`
 /// talk to a remote or can wait on a stale lock; without this the integration
 /// loop could stall forever. Local commands finish in milliseconds.
 const GIT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// One mutex per work tree, held only for the duration of a git command that
+/// rewrites the index.
+type IndexLocks =
+    std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<tokio::sync::Mutex<()>>>>;
+
+fn index_locks() -> &'static IndexLocks {
+    static LOCKS: OnceLock<IndexLocks> = OnceLock::new();
+    LOCKS.get_or_init(Default::default)
+}
+
+/// Whether this git invocation touches `.git/index`.
+///
+/// Two sessions may write different files in one work tree concurrently; the
+/// per-file locks already allow that. But `add`, `commit`, `checkout`, `reset`,
+/// `restore`, `stash`, `rebase`, `merge` and `worktree` all rewrite the index or
+/// take `.git/index.lock`, so running two of them at once fails one of them with
+/// a stale lock. Serializing only these keeps ordinary writes parallel.
+fn touches_index(args: &[&str]) -> bool {
+    match args.first().copied() {
+        Some(
+            "add" | "commit" | "checkout" | "reset" | "restore" | "stash" | "rebase" | "merge"
+            | "cherry-pick" | "revert" | "rm" | "mv",
+        ) => true,
+        Some("worktree") => matches!(args.get(1).copied(), Some("add" | "remove" | "prune")),
+        _ => false,
+    }
+}
+
+/// Serialize index-mutating git commands for one work tree.
+///
+/// The lock is per canonical work tree, so two sessions in different worktrees
+/// never wait on each other. It is never held across an await point that itself
+/// takes the same lock, so it cannot self-deadlock.
+pub(crate) async fn index_lock(dir: &Path) -> OwnedMutexGuard<()> {
+    let key = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    let lock = {
+        let mut locks = index_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Drop entries nobody else holds, so a long-lived daemon does not
+        // accumulate one mutex per worktree ever seen.
+        locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        std::sync::Arc::clone(
+            locks
+                .entry(key)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    lock.lock_owned().await
+}
 
 #[derive(Debug, Clone)]
 pub struct Created {
@@ -42,6 +95,7 @@ pub async fn repo_root(dir: &Path) -> Option<PathBuf> {
     if !output.status.success() {
         return None;
     }
+
     let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
     (!path.is_empty()).then(|| PathBuf::from(path))
 }
@@ -88,6 +142,39 @@ pub async fn main_repo(dir: &Path) -> Option<PathBuf> {
     };
     let repo = common.parent()?.to_path_buf();
     Some(repo.canonicalize().unwrap_or(repo))
+}
+
+/// The project a directory belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectRoot {
+    pub path: PathBuf,
+    /// `git` for a repository (including every linked worktree), `dir`
+    /// otherwise.
+    pub kind: &'static str,
+}
+
+/// Resolve the project root for `dir`.
+///
+/// A directory inside a repository belongs to that repository's main work
+/// tree, so `~/git/eix`, `~/git/eix/src` and `~/git/eix/.worktrees/feat` are
+/// one project. A directory outside any repository is its own project: nothing
+/// is ever resolved above it, because walking up to find `AGENTS.md` or `.eix/`
+/// would make project boundaries depend on unrelated parent directories.
+///
+/// Paths are canonicalized first so a symlinked or relative path cannot create
+/// a second project for the same directory.
+pub async fn resolve_root(dir: &Path) -> Option<ProjectRoot> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if let Some(repo) = main_repo(&dir).await {
+        return Some(ProjectRoot {
+            path: repo,
+            kind: "git",
+        });
+    }
+    dir.is_dir().then_some(ProjectRoot {
+        path: dir,
+        kind: "dir",
+    })
 }
 
 /// Create a worktree named after `name` in `dir`'s repository.
@@ -588,6 +675,14 @@ async fn run_git_log(dir: &Path, args: &[&str]) -> Result<CommandLog> {
 }
 
 async fn run_git_capture(dir: &Path, args: &[&str]) -> Result<CommandOutput> {
+    // Index-mutating commands take a stale `.git/index.lock` when they overlap,
+    // even in separate eix sessions, so serialize just those. Everything else
+    // (`diff`, `log`, `status`) stays parallel.
+    let _index = if touches_index(args) {
+        Some(index_lock(dir).await)
+    } else {
+        None
+    };
     let mut command = Command::new("git");
     command
         .args(args)
@@ -882,7 +977,10 @@ fn slug(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_rebase, is_clean, rebase_has_work, recover_rebase, slug, worktree_for_branch};
+    use super::{
+        in_rebase, is_clean, rebase_has_work, recover_rebase, resolve_root, slug, touches_index,
+        worktree_for_branch,
+    };
     use std::path::Path;
 
     #[test]
@@ -891,6 +989,117 @@ mod tests {
         assert_eq!(slug("Feature/Login"), "feature-login");
         assert_eq!(slug("../../etc"), "etc");
         assert_eq!(slug("中文"), "session");
+    }
+
+    #[test]
+    fn only_index_mutating_git_commands_are_serialized() {
+        for args in [
+            vec!["add", "-A"],
+            vec!["commit", "-m", "msg"],
+            vec!["checkout", "-f", "main"],
+            vec!["reset", "--hard"],
+            vec!["restore", "file.txt"],
+            vec!["stash", "create", "baseline"],
+            vec!["rebase", "main"],
+            vec!["merge", "--ff-only", "main"],
+            vec!["worktree", "add", "-b", "x", "/tmp/x"],
+            vec!["worktree", "remove", "/tmp/x"],
+        ] {
+            assert!(touches_index(&args), "{args:?} rewrites the index");
+        }
+        // Reads and remote operations never take the index lock, so two
+        // sessions inspecting one work tree must not queue behind each other.
+        for args in [
+            vec!["diff", "HEAD"],
+            vec!["log", "--oneline"],
+            vec!["status", "--porcelain"],
+            vec!["rev-parse", "HEAD"],
+            vec!["ls-files"],
+            vec!["worktree", "list", "--porcelain"],
+            vec!["fetch", "origin"],
+            vec!["push", "origin", "main"],
+        ] {
+            assert!(!touches_index(&args), "{args:?} must stay parallel");
+        }
+    }
+
+    #[tokio::test]
+    async fn nested_and_linked_directories_share_one_project_root() -> anyhow::Result<()> {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let root =
+            std::env::temp_dir().join(format!("eix-project-root-{}-{stamp}", std::process::id()));
+        let linked = root.with_extension("linked");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&linked);
+        std::fs::create_dir_all(root.join("crates/nested"))?;
+
+        assert!(git(&root, &["init", "-q", "-b", "main"]).status.success());
+        std::fs::write(root.join("file.txt"), "base\n")?;
+        assert!(git(&root, &["add", "file.txt"]).status.success());
+        assert!(git(&root, &["commit", "-q", "-m", "base"]).status.success());
+        let add = git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "linked",
+                linked.to_str().expect("linked path"),
+            ],
+        );
+        assert!(
+            add.status.success(),
+            "git worktree add: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+
+        let canonical = root.canonicalize()?;
+        let top = resolve_root(&root).await.expect("repository root");
+        assert_eq!(top.path, canonical);
+        assert_eq!(top.kind, "git");
+
+        // A subdirectory must not become its own project.
+        let nested = resolve_root(&root.join("crates/nested"))
+            .await
+            .expect("nested directory");
+        assert_eq!(nested.path, canonical);
+
+        // Neither must a linked worktree: both belong to the same project.
+        let worktree = resolve_root(&linked).await.expect("linked worktree");
+        assert_eq!(worktree.path, canonical);
+        assert_eq!(worktree.kind, "git");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&linked);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_plain_directory_is_its_own_project_and_nothing_above_is_used() -> anyhow::Result<()>
+    {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let outer =
+            std::env::temp_dir().join(format!("eix-project-plain-{}-{stamp}", std::process::id()));
+        let inner = outer.join("inner");
+        let _ = std::fs::remove_dir_all(&outer);
+        std::fs::create_dir_all(&inner)?;
+
+        let resolved = resolve_root(&inner).await.expect("directory project");
+        assert_eq!(resolved.path, inner.canonicalize()?);
+        assert_eq!(resolved.kind, "dir");
+        assert_ne!(
+            resolved.path,
+            outer.canonicalize()?,
+            "a directory must never inherit its parent's project"
+        );
+
+        let _ = std::fs::remove_dir_all(&outer);
+        Ok(())
     }
 
     #[tokio::test]

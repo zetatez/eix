@@ -119,6 +119,54 @@ fn session() -> Value {
             },
             "agent": { "type": ["string", "null"] },
             "archived": { "type": "boolean" },
+            "project_id": {
+                "type": ["string", "null"],
+                "description": "Owning project; null means the session belongs to no project"
+            },
+            "role": { "type": "string", "description": "worker or coordinator" },
+            "created_at": { "type": "integer" },
+            "updated_at": { "type": "integer" }
+        }),
+    )
+}
+
+fn task() -> Value {
+    obj(
+        &["id", "project_id", "title", "state"],
+        json!({
+            "id": { "type": "string" },
+            "project_id": { "type": "string" },
+            "title": { "type": "string" },
+            "body": { "type": "string" },
+            "state": {
+                "type": "string",
+                "description": "queued, running, done, failed or cancelled"
+            },
+            "session_id": { "type": ["string", "null"] },
+            "write_set": { "type": "array", "items": { "type": "object" } },
+            "read_set": { "type": "array", "items": { "type": "string" } },
+            "conflict_group": { "type": ["string", "null"] },
+            "priority": { "type": "integer" },
+            "attempts": { "type": "integer" },
+            "created_at": { "type": "integer" },
+            "started_at": { "type": ["integer", "null"] },
+            "finished_at": { "type": ["integer", "null"] }
+        }),
+    )
+}
+
+fn project() -> Value {
+    obj(
+        &["id", "root", "kind", "name"],
+        json!({
+            "id": { "type": "string" },
+            "root": {
+                "type": "string",
+                "description": "Main work tree of a repository, or the directory itself when it is not in one"
+            },
+            "kind": { "type": "string", "description": "git or dir" },
+            "name": { "type": "string" },
+            "coordinator_id": { "type": ["string", "null"] },
             "created_at": { "type": "integer" },
             "updated_at": { "type": "integer" }
         }),
@@ -202,12 +250,149 @@ pub fn specs() -> Vec<MethodSpec> {
             "Sessions, archived ones only when asked.",
             obj(&[], json!({ "include_archived": { "type": "boolean" } })),
             obj(
-                &["sessions"],
-                json!({ "sessions": { "type": "array", "items": session() } }),
+                &["sessions", "projects"],
+                json!({
+                    "sessions": { "type": "array", "items": session() },
+                    "projects": { "type": "array", "items": project() }
+                }),
             ),
             P,
         )
         .rest("GET", "/api/v1/sessions", 200),
+        d(
+            "project.list",
+            "Projects, newest activity first.",
+            obj(&[], json!({})),
+            obj(
+                &["projects"],
+                json!({ "projects": { "type": "array", "items": project() } }),
+            ),
+            P,
+        ),
+        d(
+            "project.coordinator",
+            "Return the project's coordinator session, creating it when missing.",
+            obj(
+                &["project_id"],
+                json!({ "project_id": { "type": "string" } }),
+            ),
+            obj(
+                &["project", "session"],
+                json!({ "project": project(), "session": session() }),
+            ),
+            P,
+        ),
+        d(
+            "project.inbox",
+            "Pending approvals, staged writes and questions across a project.",
+            obj(
+                &["project_id"],
+                json!({ "project_id": { "type": "string" } }),
+            ),
+            obj(
+                &["project_id", "items"],
+                json!({
+                    "project_id": { "type": "string" },
+                    "items": {
+                        "type": "array",
+                        "items": obj(
+                            &["session_id", "kind", "id"],
+                            json!({
+                                "session_id": { "type": "string" },
+                                "session_name": { "type": "string" },
+                                "kind": { "type": "string", "description": "tool, patch or input" },
+                                "id": { "type": "string" },
+                                "tool": { "type": "string" },
+                                "summary": { "type": "string" },
+                                "created_ms": { "type": "integer" }
+                            }),
+                        )
+                    },
+                    "queued": { "type": "integer" }
+                }),
+            ),
+            P,
+        ),
+        d(
+            "task.create",
+            "Queue a unit of work in a project.",
+            obj(
+                &["project_id", "title"],
+                json!({
+                    "project_id": { "type": "string" },
+                    "title": { "type": "string" },
+                    "body": { "type": "string" },
+                    "write_set": {
+                        "type": "array",
+                        "description": "Paths this task expects to write; empty means read-only",
+                        "items": obj(
+                            &["path"],
+                            json!({
+                                "path": { "type": "string" },
+                                "ranges": {
+                                    "type": ["array", "null"],
+                                    "description": "Inclusive line ranges; null means the whole file"
+                                }
+                            }),
+                        )
+                    },
+                    "read_set": { "type": "array", "items": { "type": "string" } },
+                    "conflict_group": {
+                        "type": ["string", "null"],
+                        "description": "Tasks sharing this name are one functional change and never run concurrently"
+                    },
+                    "priority": { "type": "integer" }
+                }),
+            ),
+            obj(&["task"], json!({ "task": task() })),
+            P,
+        ),
+        d(
+            "task.list",
+            "Tasks and held write leases of a project.",
+            obj(
+                &["project_id"],
+                json!({ "project_id": { "type": "string" } }),
+            ),
+            obj(
+                &["tasks"],
+                json!({
+                    "tasks": { "type": "array", "items": task() },
+                    "leases": {
+                        "type": "array",
+                        "items": obj(
+                            &["path", "task_id", "session_id"],
+                            json!({
+                                "path": { "type": "string" },
+                                "task_id": { "type": "string" },
+                                "session_id": { "type": "string" }
+                            }),
+                        )
+                    }
+                }),
+            ),
+            P,
+        ),
+        d(
+            "task.assign",
+            "Dispatch a queued task to a worker, taking write leases for its paths.",
+            obj(
+                &["task_id"],
+                json!({
+                    "task_id": { "type": "string" },
+                    "session_id": { "type": ["string", "null"] }
+                }),
+            ),
+            obj(&["task"], json!({ "task": task() })),
+            P,
+        ),
+        d(
+            "task.cancel",
+            "Cancel a task and release its leases.",
+            obj(&["task_id"], json!({ "task_id": { "type": "string" } })),
+            obj(&["task"], json!({ "task": task() })),
+            P,
+        ),
         d(
             "session.get",
             "One session by id.",
@@ -2003,7 +2188,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 103, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 110, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

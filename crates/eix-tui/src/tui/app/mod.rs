@@ -2536,6 +2536,9 @@ pub struct App {
     /// Latest `mcp.list` rows, used by the MCP picker's Space toggle.
     mcp_servers: Vec<eix_core::McpServerInfo>,
     sessions: Vec<Session>,
+    /// Projects reported by the daemon. Empty when the daemon predates
+    /// projects, in which case `/projects` falls back to grouping by cwd.
+    projects: Vec<eix_core::Project>,
     selected: usize,
     /// Open panes in a stable order. Focus moves to the previous/next pane or
     /// jumps directly to a session, but sessions never change panes on their

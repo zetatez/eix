@@ -808,7 +808,11 @@ impl App {
                         .sessions
                         .iter()
                         .filter(|session| !session.is_agent())
-                        .filter(|session| session.cwd.to_string_lossy() == item.value)
+                        // Compare project roots, not cwds: a session in a
+                        // linked worktree belongs to the same project row.
+                        .filter(|session| {
+                            self.session_project_root(session).to_string_lossy() == item.value
+                        })
                     {
                         haystack.push(' ');
                         haystack.push_str(&session.name.to_lowercase());

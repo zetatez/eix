@@ -138,9 +138,21 @@ impl App {
         self.cycle_mode(1, tx);
     }
 
-    /// Session indices shown in the picker. Subagents live inside their
-    /// parent's transcript, not in the global session list.
+    /// Session indices shown in the global picker. Subagents live inside
+    /// their parent's transcript; coordinators live in their project view.
     pub(super) fn visible_session_indices(&self) -> Vec<usize> {
+        self.sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, session)| !session.is_agent() && !session.is_coordinator())
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// Every non-subagent session, coordinators included. A project
+    /// drill-down uses this so the user can switch to the coordinator's
+    /// conversation without seeing it in the global list.
+    fn project_session_indices(&self) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
@@ -155,10 +167,18 @@ impl App {
         };
         let query = picker.query.trim().to_lowercase();
         let scope = picker.scope.as_deref();
-        let in_scope = |session: &Session| scope.is_none_or(|cwd| session.cwd.as_path() == cwd);
+        let in_scope = |session: &Session| {
+            scope.is_none_or(|root| self.session_project_root(session).as_path() == root)
+        };
+        // Inside a project the coordinator is a selectable row; globally it is
+        // hidden so it cannot shadow the session the user actually wants.
+        let candidates = if scope.is_some() {
+            self.project_session_indices()
+        } else {
+            self.visible_session_indices()
+        };
         if query.is_empty() {
-            let mut visible: Vec<usize> = self
-                .visible_session_indices()
+            let mut visible: Vec<usize> = candidates
                 .into_iter()
                 .filter(|&index| in_scope(&self.sessions[index]))
                 .collect();
@@ -174,12 +194,11 @@ impl App {
             }
             return visible;
         }
-        let mut hits: Vec<(i32, usize)> = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter_map(|(index, session)| {
-                if session.is_agent() || !in_scope(session) {
+        let mut hits: Vec<(i32, usize)> = candidates
+            .into_iter()
+            .filter_map(|index| {
+                let session = &self.sessions[index];
+                if !in_scope(session) {
                     return None;
                 }
                 let haystack = format!("{} {} {}", session.name, session.id, session.cwd.display())
@@ -197,9 +216,11 @@ impl App {
     pub(super) fn project_groups(&self) -> Vec<ProjectGroup> {
         let mut grouped: std::collections::BTreeMap<std::path::PathBuf, Vec<usize>> =
             std::collections::BTreeMap::new();
-        for index in self.visible_session_indices() {
+        // Coordinators appear here (and only here) so the project row can
+        // preview them and Enter can open their conversation.
+        for index in self.project_session_indices() {
             grouped
-                .entry(self.sessions[index].cwd.clone())
+                .entry(self.session_project_root(&self.sessions[index]))
                 .or_default()
                 .push(index);
         }
@@ -228,6 +249,19 @@ impl App {
         groups
     }
 
+    /// The project root a session belongs to. Sessions the daemon has not
+    /// assigned to a project (including every session on a daemon that
+    /// predates projects) fall back to their working directory, so `/projects`
+    /// keeps working without project rows.
+    pub(super) fn session_project_root(&self, session: &Session) -> std::path::PathBuf {
+        session
+            .project_id
+            .as_deref()
+            .and_then(|id| self.projects.iter().find(|project| project.id == id))
+            .map(|project| std::path::PathBuf::from(&project.root))
+            .unwrap_or_else(|| session.cwd.clone())
+    }
+
     /// One row per project, newest project first. The row value is the cwd;
     /// the preview lists that project's sessions so the right pane explains
     /// what Enter will drill into.
@@ -249,12 +283,18 @@ impl App {
                 ];
                 for &index in &group.sessions {
                     let session = &self.sessions[index];
+                    let role = if session.is_coordinator() {
+                        "coordinator"
+                    } else {
+                        "session"
+                    };
                     preview.push(format!(
-                        "{}  {}  {}  {}",
+                        "{}  {}  {}  {}  {}",
                         session.status.symbol(),
                         session.name,
                         short_id(&session.id),
                         relative_age(session.updated_at),
+                        role,
                     ));
                 }
                 PickerItem::new(group.cwd.to_string_lossy())

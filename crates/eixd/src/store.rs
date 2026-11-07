@@ -13,11 +13,13 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use eix_core::{
     now_ms, AskPolicy, Event, EventKind, Goal, IntegrationState, IntegrationStatus,
-    InterruptPolicy, Schedule, Session, SessionMode, SessionStatus,
+    InterruptPolicy, Project, ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task,
+    TaskState, WriteIntent,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Per-plugin storage is bounded so a buggy or untrusted plugin cannot fill
@@ -32,6 +34,63 @@ pub struct Store {
     /// `append_event` for every other session. `None` for in-memory test
     /// databases, which are private to one connection.
     reader: Option<Mutex<Connection>>,
+}
+
+fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
+    let state_text: String = row.get(4)?;
+    let state = state_text.parse::<TaskState>().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            4,
+            rusqlite::types::Type::Text,
+            format!("unknown task state {state_text:?}").into(),
+        )
+    })?;
+    let write_set: String = row.get(6)?;
+    let read_set: String = row.get(7)?;
+    Ok(Task {
+        id: row.get(0)?,
+        project_id: row.get(1)?,
+        title: row.get(2)?,
+        body: row.get(3)?,
+        state,
+        session_id: row.get(5)?,
+        // A hand-edited row must not make the daemon fail to list tasks.
+        write_set: serde_json::from_str::<Vec<WriteIntent>>(&write_set).unwrap_or_default(),
+        read_set: serde_json::from_str::<Vec<PathBuf>>(&read_set).unwrap_or_default(),
+        conflict_group: row.get(8)?,
+        priority: row.get(9)?,
+        attempts: row.get(10)?,
+        created_at: row.get(11)?,
+        started_at: row.get(12)?,
+        finished_at: row.get(13)?,
+        turn_id: row.get(14)?,
+    })
+}
+
+fn row_to_project(row: &Row<'_>) -> rusqlite::Result<Project> {
+    Ok(Project {
+        id: row.get(0)?,
+        root: row.get(1)?,
+        kind: row.get(2)?,
+        name: row.get(3)?,
+        coordinator_id: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
+}
+
+/// Stable short id derived from the canonical root. Deriving it from the root
+/// keeps ids identical across databases and daemon restarts, which makes them
+/// safe to put in logs and URLs; the `UNIQUE` root constraint still decides
+/// identity.
+fn project_id_for(root: &str) -> String {
+    let digest = Sha256::digest(root.as_bytes());
+    let hex: String = digest
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("prj_{hex}")
 }
 
 #[derive(Debug, Clone, Default)]
@@ -325,6 +384,75 @@ impl Store {
 
             CREATE INDEX IF NOT EXISTS session_shares_active
                 ON session_shares(session_id, revoked_at);
+
+            -- A project is a belonging key, never an execution unit. `root` is
+            -- the main work tree of a repository (so linked worktrees and
+            -- subdirectories share one row) or the canonical directory itself
+            -- when it is not in a repository. Nothing is ever resolved above
+            -- the directory the session was created in.
+            CREATE TABLE IF NOT EXISTS projects (
+                id             TEXT PRIMARY KEY,
+                root           TEXT NOT NULL UNIQUE,
+                kind           TEXT NOT NULL,
+                name           TEXT NOT NULL,
+                coordinator_id TEXT,
+                created_at     INTEGER NOT NULL,
+                updated_at     INTEGER NOT NULL
+            );
+
+            -- Routed work inside a project. `write_set` and `read_set` are
+            -- JSON arrays; `conflict_group` names the functional change so two
+            -- tasks for the same need are serialized even across files.
+            CREATE TABLE IF NOT EXISTS tasks (
+                id             TEXT PRIMARY KEY,
+                project_id     TEXT NOT NULL,
+                title          TEXT NOT NULL,
+                body           TEXT NOT NULL DEFAULT '',
+                state          TEXT NOT NULL DEFAULT 'queued',
+                session_id     TEXT,
+                write_set      TEXT NOT NULL DEFAULT '[]',
+                read_set       TEXT NOT NULL DEFAULT '[]',
+                conflict_group TEXT,
+                priority       INTEGER NOT NULL DEFAULT 0,
+                attempts       INTEGER NOT NULL DEFAULT 0,
+                created_at     INTEGER NOT NULL,
+                started_at     INTEGER,
+                finished_at    INTEGER,
+                -- The turn actually running this task. `NULL` while the
+                -- dispatched prompt still waits behind the session's current
+                -- turn, so that turn cannot finish this task by mistake.
+                turn_id        TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS tasks_project_state
+                ON tasks(project_id, state, priority);
+
+            -- Write leases: the final backstop behind routing. A lease is taken
+            -- before dispatch with `ON CONFLICT DO NOTHING`, so two racing
+            -- dispatches can never hand the same path to two sessions. Rows
+            -- disappear when the task reaches a terminal state.
+            CREATE TABLE IF NOT EXISTS task_leases (
+                project_id TEXT NOT NULL,
+                path       TEXT NOT NULL,
+                task_id    TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                rented_at  INTEGER NOT NULL,
+                PRIMARY KEY (project_id, path)
+            );
+
+            CREATE INDEX IF NOT EXISTS task_leases_task ON task_leases(task_id);
+
+            -- Observation source for routing affinity: which session last
+            -- applied a patch to which path. Never an input to the
+            -- conflict rule, only a tie-breaker.
+            CREATE TABLE IF NOT EXISTS path_owners (
+                project_id TEXT NOT NULL,
+                path       TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                hits       INTEGER NOT NULL DEFAULT 0,
+                last_at    INTEGER NOT NULL,
+                PRIMARY KEY (project_id, path, session_id)
+            );
             "#,
         )?;
         // Databases created before fork/rewind lack the lineage columns.
@@ -349,6 +477,11 @@ impl Store {
             "last_access_at",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        // `NULL` keeps every pre-project session exactly as it behaved before:
+        // it simply belongs to no project.
+        add_column(&conn, "sessions", "project_id", "TEXT")?;
+        add_column(&conn, "sessions", "role", "TEXT NOT NULL DEFAULT 'worker'")?;
+        add_column(&conn, "tasks", "turn_id", "TEXT")?;
         // Sessions created before the column existed inherit their last write
         // time so retention does not instantly delete an established history.
         conn.execute(
@@ -378,8 +511,9 @@ impl Store {
         conn.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at,
+                 project_id, role)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 session.id,
                 session.name,
@@ -400,9 +534,398 @@ impl Store {
                 session.updated_at,
                 // A fork is created by the user, so it starts out accessed.
                 session.updated_at,
+                session.project_id,
+                session.role.as_str(),
             ],
         )?;
         Ok(())
+    }
+
+    /// Resolve (or create) the project row for `root` and return it. `root`
+    /// must already be canonical: the caller owns root resolution so a session
+    /// in a linked worktree and one in the main work tree land on the same row.
+    pub fn upsert_project(&self, root: &str, kind: &str, name: &str) -> Result<Project> {
+        let conn = self.conn();
+        let now = now_ms();
+        conn.execute(
+            "INSERT INTO projects (id, root, kind, name, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+             ON CONFLICT(root) DO UPDATE
+                SET kind = excluded.kind, name = excluded.name, updated_at = excluded.updated_at",
+            params![project_id_for(root), root, kind, name, now],
+        )?;
+        conn.query_row(
+            "SELECT id, root, kind, name, coordinator_id, created_at, updated_at
+             FROM projects WHERE root = ?1",
+            params![root],
+            row_to_project,
+        )
+        .map_err(Into::into)
+    }
+
+    pub fn list_projects(&self) -> Result<Vec<Project>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, root, kind, name, coordinator_id, created_at, updated_at
+             FROM projects ORDER BY updated_at DESC, root",
+        )?;
+        let rows = stmt.query_map([], row_to_project)?;
+        let mut projects = Vec::new();
+        for row in rows {
+            projects.push(row?);
+        }
+        Ok(projects)
+    }
+
+    pub fn get_project(&self, id: &str) -> Result<Option<Project>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, root, kind, name, coordinator_id, created_at, updated_at
+                 FROM projects WHERE id = ?1",
+                params![id],
+                row_to_project,
+            )
+            .optional()?)
+    }
+
+    /// Bind the oldest unbound running task of `session_id` to `turn_id`.
+    ///
+    /// A dispatched prompt can wait behind the session's current turn, so the
+    /// task must not be attributed to whichever turn happens to finish next.
+    /// The session queue is FIFO, which makes "oldest unbound" the prompt the
+    /// daemon is about to start.
+    pub fn bind_next_task_turn(&self, session_id: &str, turn_id: &str) -> Result<Option<Task>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET turn_id = ?2
+             WHERE id = (
+                 SELECT id FROM tasks
+                 WHERE session_id = ?1 AND state = 'running' AND turn_id IS NULL
+                 ORDER BY created_at, id LIMIT 1
+             )",
+            params![session_id, turn_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let task = tx
+            .query_row(
+                "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                 FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
+                params![session_id, turn_id],
+                row_to_task,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    /// Running tasks bound to one specific turn.
+    pub fn running_tasks_for_turn(&self, session_id: &str, turn_id: &str) -> Result<Vec<Task>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+             FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
+             ORDER BY created_at, id",
+        )?;
+        let rows = stmt.query_map(params![session_id, turn_id], row_to_task)?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(row?);
+        }
+        Ok(tasks)
+    }
+
+    /// Attach a session to a project and set its coordination role.
+    pub fn set_session_project(
+        &self,
+        id: &str,
+        project_id: Option<&str>,
+        role: ProjectRole,
+    ) -> Result<Option<Session>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE sessions SET project_id = ?1, role = ?2 WHERE id = ?3",
+            params![project_id, role.as_str(), id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT id, name, cwd, status, model, created_at, updated_at,
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
+                        interrupt, ask, project_id, role
+                 FROM sessions WHERE id = ?1",
+                params![id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// Point a project at its coordinator session. The coordinator is an
+    /// ordinary session; this is only a pointer, so deleting the session clears
+    /// it instead of leaving a dangling row.
+    pub fn set_project_coordinator(
+        &self,
+        project_id: &str,
+        session_id: Option<&str>,
+    ) -> Result<Option<Project>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE projects SET coordinator_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![session_id, now_ms(), project_id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        Ok(conn
+            .query_row(
+                "SELECT id, root, kind, name, coordinator_id, created_at, updated_at
+                 FROM projects WHERE id = ?1",
+                params![project_id],
+                row_to_project,
+            )
+            .optional()?)
+    }
+
+    /// Count sessions per project, including archived ones so a project never
+    /// looks empty while its history still exists.
+    pub fn project_session_counts(&self) -> Result<Vec<(String, i64)>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT project_id, COUNT(*) FROM sessions
+             WHERE project_id IS NOT NULL GROUP BY project_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut counts = Vec::new();
+        for row in rows {
+            counts.push(row?);
+        }
+        Ok(counts)
+    }
+
+    /// Every session belonging to `project_id`, newest first. Used by the
+    /// project inbox, which projects pending cards for all of them.
+    pub fn sessions_for_project(&self, project_id: &str) -> Result<Vec<Session>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, cwd, status, model, created_at, updated_at,
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
+                    interrupt, ask, project_id, role
+             FROM sessions WHERE project_id = ?1
+             ORDER BY updated_at DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map(params![project_id], row_to_session)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
+    /// Drop a project's coordinator pointer when that session is deleted. The
+    /// project survives; the next session creation or `/projects` action
+    /// replaces the coordinator.
+    pub fn clear_coordinator(&self, session_id: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE projects SET coordinator_id = NULL, updated_at = ?1
+             WHERE coordinator_id = ?2",
+            params![now_ms(), session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn create_task(&self, task: &Task) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO tasks
+                (id, project_id, title, body, state, session_id, write_set, read_set,
+                 conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                task.id,
+                task.project_id,
+                task.title,
+                task.body,
+                task.state.as_str(),
+                task.session_id,
+                serde_json::to_string(&task.write_set)?,
+                serde_json::to_string(&task.read_set)?,
+                task.conflict_group,
+                task.priority,
+                task.attempts,
+                task.created_at,
+                task.started_at,
+                task.finished_at,
+                task.turn_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Tasks for one project, in dispatch order: highest priority first, then
+    /// oldest, with the id as a stable tie-break so a test can predict the
+    /// order exactly.
+    pub fn list_tasks(&self, project_id: &str) -> Result<Vec<Task>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+             FROM tasks WHERE project_id = ?1
+             ORDER BY priority DESC, created_at, id",
+        )?;
+        let rows = stmt.query_map(params![project_id], row_to_task)?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(row?);
+        }
+        Ok(tasks)
+    }
+
+    pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                 FROM tasks WHERE id = ?1",
+                params![id],
+                row_to_task,
+            )
+            .optional()?)
+    }
+
+    /// Move a task to a new state, recording the timestamps the state implies.
+    /// Leases are released when the task reaches a terminal state, in the same
+    /// transaction, so a path never stays rented by a finished task.
+    pub fn set_task_state(
+        &self,
+        id: &str,
+        state: TaskState,
+        session_id: Option<&str>,
+    ) -> Result<Option<Task>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let changed = tx.execute(
+            "UPDATE tasks SET
+                state = ?1,
+                session_id = COALESCE(?2, session_id),
+                started_at = CASE WHEN ?1 = 'running' AND started_at IS NULL THEN ?3 ELSE started_at END,
+                finished_at = CASE WHEN ?4 = 1 THEN ?3 ELSE finished_at END
+             WHERE id = ?5",
+            params![state.as_str(), session_id, now, state.is_terminal() as i64, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        if state.is_terminal() {
+            tx.execute("DELETE FROM task_leases WHERE task_id = ?1", params![id])?;
+        }
+        let task = tx
+            .query_row(
+                "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id
+                 FROM tasks WHERE id = ?1",
+                params![id],
+                row_to_task,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    /// Take leases for every path in `write_set`.
+    ///
+    /// Returns the number of paths that could not be rented. Zero means the
+    /// caller may dispatch. The insert is `DO NOTHING`, so a racing dispatch
+    /// either gets the whole set or learns exactly which paths are taken; it
+    /// never blocks and never double-books a path.
+    pub fn lease_write_set(
+        &self,
+        project_id: &str,
+        task_id: &str,
+        session_id: &str,
+        paths: &[String],
+    ) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let now = now_ms();
+        let mut taken = 0;
+        for path in paths {
+            let inserted = tx.execute(
+                "INSERT INTO task_leases (project_id, path, task_id, session_id, rented_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(project_id, path) DO NOTHING",
+                params![project_id, path, task_id, session_id, now],
+            )?;
+            if inserted == 0 {
+                taken += 1;
+            }
+        }
+        if taken > 0 {
+            // All or nothing: a partial set would leave the task holding paths
+            // it will never use, blocking other tasks for nothing.
+            tx.execute(
+                "DELETE FROM task_leases WHERE task_id = ?1",
+                params![task_id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(taken)
+    }
+
+    /// Paths currently rented in a project, with the task holding each one.
+    pub fn project_leases(&self, project_id: &str) -> Result<Vec<(String, String, String)>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT path, task_id, session_id FROM task_leases
+             WHERE project_id = ?1 ORDER BY path",
+        )?;
+        let rows = stmt.query_map(params![project_id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        let mut leases = Vec::new();
+        for row in rows {
+            leases.push(row?);
+        }
+        Ok(leases)
+    }
+
+    /// Record that `session_id` changed `path`, for routing affinity.
+    pub fn record_path_owner(&self, project_id: &str, path: &str, session_id: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO path_owners (project_id, path, session_id, hits, last_at)
+             VALUES (?1, ?2, ?3, 1, ?4)
+             ON CONFLICT(project_id, path, session_id) DO UPDATE
+                SET hits = hits + 1, last_at = excluded.last_at",
+            params![project_id, path, session_id, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// Sessions that have edited `path` before, most hits first. Used only as a
+    /// tie-breaker; the conflict rule never consults it.
+    pub fn path_owners(&self, project_id: &str, path: &str) -> Result<Vec<String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT session_id FROM path_owners
+             WHERE project_id = ?1 AND path = ?2
+             ORDER BY hits DESC, last_at DESC, session_id",
+        )?;
+        let rows = stmt.query_map(params![project_id, path], |row| row.get(0))?;
+        let mut owners = Vec::new();
+        for row in rows {
+            owners.push(row?);
+        }
+        Ok(owners)
     }
 
     pub fn list_sessions(&self) -> Result<Vec<Session>> {
@@ -415,11 +938,11 @@ impl Store {
         let conn = self.read_conn();
         let sql = if include_archived {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
              FROM sessions ORDER BY updated_at DESC, created_at DESC"
         } else {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
              FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -436,7 +959,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -463,7 +986,7 @@ impl Store {
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
                         parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                        interrupt, ask
+                        interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -486,7 +1009,7 @@ impl Store {
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
                         parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                        interrupt, ask
+                        interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -508,7 +1031,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -530,7 +1053,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -552,7 +1075,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -573,7 +1096,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -594,7 +1117,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -660,7 +1183,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
              FROM sessions
              WHERE last_access_at > 0 AND last_access_at < ?1 AND status <> 'running'
              ORDER BY last_access_at",
@@ -1271,10 +1794,12 @@ impl Store {
             agent: Option<String>,
             interrupt: Option<String>,
             ask: Option<String>,
+            project_id: Option<String>,
         }
         let source: Option<ForkSource> = tx
             .query_row(
-                "SELECT cwd, model, plan_model, mode, agent, interrupt, ask FROM sessions WHERE id = ?1",
+                "SELECT cwd, model, plan_model, mode, agent, interrupt, ask, project_id
+                 FROM sessions WHERE id = ?1",
                 params![source_id],
                 |row| {
                     Ok(ForkSource {
@@ -1285,6 +1810,7 @@ impl Store {
                         agent: row.get(4)?,
                         interrupt: row.get(5)?,
                         ask: row.get(6)?,
+                        project_id: row.get(7)?,
                     })
                 },
             )
@@ -1297,6 +1823,7 @@ impl Store {
             agent,
             interrupt,
             ask,
+            project_id,
         }) = source
         else {
             return Ok(None);
@@ -1333,11 +1860,16 @@ impl Store {
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
         session.ask = ask.and_then(|value| value.parse().ok()).unwrap_or_default();
+        // A fork belongs to the source's project, but it is never a second
+        // coordinator: one project has at most one.
+        session.project_id = project_id;
+        session.role = ProjectRole::Worker;
         tx.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
-                 mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                 mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at,
+                 project_id, role)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 session.id,
                 session.name,
@@ -1359,6 +1891,8 @@ impl Store {
                 // Creating a session is itself the first access, so a brand new
                 // row is never eligible for retention.
                 session.updated_at,
+                session.project_id,
+                session.role.as_str(),
             ],
         )?;
         // Sequence numbers are preserved: the fork keeps the source's prefix
@@ -1793,7 +2327,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
              FROM sessions WHERE status IN ('running', 'awaiting_approval', 'awaiting_input')",
         )?;
         let rows = stmt.query_map([], row_to_session)?;
@@ -2432,6 +2966,11 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
             .unwrap_or_default(),
         ask: row
             .get::<_, Option<String>>(16)?
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default(),
+        project_id: row.get(17)?,
+        role: row
+            .get::<_, Option<String>>(18)?
             .and_then(|value| value.parse().ok())
             .unwrap_or_default(),
     })
@@ -3660,5 +4199,164 @@ mod tests {
         store.create_session(&session("s1")).unwrap();
         store.reclaim_space().unwrap();
         assert!(store.get_session("s1").unwrap().is_some());
+    }
+
+    fn task(id: &str, project_id: &str, write_set: Vec<WriteIntent>) -> Task {
+        Task {
+            id: id.into(),
+            project_id: project_id.into(),
+            title: id.into(),
+            body: String::new(),
+            state: TaskState::Queued,
+            session_id: None,
+            turn_id: None,
+            write_set,
+            read_set: Vec::new(),
+            conflict_group: None,
+            priority: 0,
+            attempts: 0,
+            created_at: now_ms(),
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn task_lifecycle_releases_leases_and_orders_by_priority() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-tasks", "dir", "eix-tasks")
+            .unwrap();
+
+        let mut low = task("low", "prj", Vec::new());
+        low.priority = 0;
+        low.created_at = 1;
+        let mut high = task("high", "prj", Vec::new());
+        high.priority = 5;
+        high.created_at = 2;
+        store.create_task(&low).unwrap();
+        store.create_task(&high).unwrap();
+
+        // Dispatch order is priority desc then created_at, so `high` is first.
+        let ids: Vec<String> = store
+            .list_tasks("prj")
+            .unwrap()
+            .into_iter()
+            .map(|task| task.id)
+            .collect();
+        assert_eq!(ids, vec!["high", "low"]);
+
+        let paths = vec!["src/a.rs".to_string(), "src/b.rs".to_string()];
+        assert_eq!(
+            store.lease_write_set("prj", "high", "s1", &paths).unwrap(),
+            0
+        );
+        // A second task cannot rent the same path, and the failed attempt
+        // leaves no partial lease behind.
+        let taken = vec!["src/b.rs".to_string(), "src/c.rs".to_string()];
+        assert_eq!(
+            store.lease_write_set("prj", "low", "s2", &taken).unwrap(),
+            1
+        );
+        let leases = store.project_leases("prj").unwrap();
+        assert_eq!(leases.len(), 2, "{leases:?}");
+        assert!(leases.iter().all(|(_, task_id, _)| task_id == "high"));
+
+        let running = store
+            .set_task_state("high", TaskState::Running, Some("s1"))
+            .unwrap()
+            .expect("task row");
+        assert_eq!(running.state, TaskState::Running);
+        assert_eq!(running.session_id.as_deref(), Some("s1"));
+        assert!(running.started_at.is_some());
+
+        let done = store
+            .set_task_state("high", TaskState::Done, None)
+            .unwrap()
+            .expect("task row");
+        assert!(done.finished_at.is_some());
+        assert!(
+            store.project_leases("prj").unwrap().is_empty(),
+            "a finished task must not keep renting paths"
+        );
+        // The lease is free again, so the waiting task can now take it.
+        assert_eq!(
+            store.lease_write_set("prj", "low", "s2", &taken).unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn path_owners_rank_by_hits_for_route_affinity() {
+        let store = Store::in_memory().unwrap();
+        store.record_path_owner("prj", "src/a.rs", "s1").unwrap();
+        store.record_path_owner("prj", "src/a.rs", "s2").unwrap();
+        store.record_path_owner("prj", "src/a.rs", "s2").unwrap();
+        assert_eq!(
+            store.path_owners("prj", "src/a.rs").unwrap(),
+            vec!["s2".to_string(), "s1".to_string()]
+        );
+        // Another project sees nothing: affinity never crosses project lines.
+        assert!(store.path_owners("other", "src/a.rs").unwrap().is_empty());
+    }
+
+    #[test]
+    fn projects_are_unique_by_root_and_ids_are_stable() {
+        let store = Store::in_memory().unwrap();
+        let first = store
+            .upsert_project("/tmp/eix-one", "dir", "eix-one")
+            .unwrap();
+        let again = store
+            .upsert_project("/tmp/eix-one", "dir", "renamed")
+            .unwrap();
+        assert_eq!(first.id, again.id, "the root decides identity");
+        assert_eq!(again.name, "renamed", "the newest name wins");
+        assert_eq!(store.list_projects().unwrap().len(), 1);
+
+        // Reopening the same database yields the same id: it is derived from
+        // the root, not from a counter.
+        assert_eq!(super::project_id_for("/tmp/eix-one"), first.id);
+
+        let other = store
+            .upsert_project("/tmp/eix-two", "git", "eix-two")
+            .unwrap();
+        assert_ne!(other.id, first.id);
+        assert_eq!(store.list_projects().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn sessions_belong_to_a_project_and_role_survives_a_listing() {
+        let store = Store::in_memory().unwrap();
+        let project = store.upsert_project("/tmp/eix-p", "dir", "eix-p").unwrap();
+        store.create_session(&session("worker")).unwrap();
+        store.create_session(&session("lead")).unwrap();
+        assert_eq!(
+            store.get_session("worker").unwrap().unwrap().project_id,
+            None,
+            "a session without a project keeps the pre-project behavior"
+        );
+
+        store
+            .set_session_project("worker", Some(&project.id), ProjectRole::Worker)
+            .unwrap();
+        store
+            .set_session_project("lead", Some(&project.id), ProjectRole::Coordinator)
+            .unwrap();
+
+        let listed = store.list_sessions().unwrap();
+        let lead = listed.iter().find(|row| row.id == "lead").unwrap();
+        assert_eq!(lead.project_id.as_deref(), Some(project.id.as_str()));
+        assert_eq!(lead.role, ProjectRole::Coordinator);
+
+        assert_eq!(
+            store.project_session_counts().unwrap(),
+            vec![(project.id.clone(), 2)]
+        );
+
+        let pointed = store
+            .set_project_coordinator(&project.id, Some("lead"))
+            .unwrap()
+            .expect("project row");
+        assert_eq!(pointed.coordinator_id.as_deref(), Some("lead"));
     }
 }

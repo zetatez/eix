@@ -35,6 +35,7 @@ impl App {
             model_warnings: Vec::new(),
             mcp_servers: Vec::new(),
             sessions: Vec::new(),
+            projects: Vec::new(),
             selected: 0,
             views: Vec::new(),
             focused: 0,
@@ -738,10 +739,9 @@ impl App {
     /// user session bound to this directory. `list_sessions` is newest first.
     pub(super) fn last_session_for_cwd(&self) -> Option<usize> {
         match std::env::current_dir() {
-            Ok(cwd) => self
-                .sessions
-                .iter()
-                .position(|session| !session.is_agent() && session.cwd_matches(&cwd)),
+            Ok(cwd) => self.sessions.iter().position(|session| {
+                !session.is_agent() && !session.is_coordinator() && session.cwd_matches(&cwd)
+            }),
             // Without a usable launch directory, preserve the previous
             // "most recent session" fallback.
             Err(_) => (!self.sessions.is_empty()).then_some(0),

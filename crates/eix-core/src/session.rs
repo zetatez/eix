@@ -557,6 +557,13 @@ pub struct Session {
     /// Hidden from the default session list, events kept.
     #[serde(default)]
     pub archived: bool,
+    /// Project this session belongs to. `None` means "not assigned", which keeps
+    /// the pre-project behavior for every existing row.
+    #[serde(default)]
+    pub project_id: Option<String>,
+    /// Coordination role inside the project.
+    #[serde(default)]
+    pub role: crate::projects::ProjectRole,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -580,6 +587,8 @@ impl Session {
             interrupt: InterruptPolicy::default(),
             ask: AskPolicy::default(),
             archived: false,
+            project_id: None,
+            role: crate::projects::ProjectRole::default(),
             created_at: now,
             updated_at: now,
         }
@@ -601,6 +610,12 @@ impl Session {
 
     pub fn is_agent(&self) -> bool {
         self.origin == SessionOrigin::Agent
+    }
+
+    /// A project coordinator. It coordinates and reports; it never edits, so
+    /// it is created in Plan mode and kept out of the global session list.
+    pub fn is_coordinator(&self) -> bool {
+        self.role == crate::projects::ProjectRole::Coordinator
     }
 }
 

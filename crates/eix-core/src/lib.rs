@@ -17,6 +17,7 @@ pub mod picker;
 pub mod plugin;
 pub mod plugin_package;
 pub mod process;
+pub mod projects;
 pub mod protocol;
 pub mod redact;
 pub mod risk;
@@ -81,6 +82,9 @@ pub use plugin_package::{
     PluginTrustStore,
 };
 pub use process::{ProcessInfo, ProcessKillResult, ProcessList, ProcessOutput, ProcessStatus};
+pub use projects::{
+    rank_candidates, Project, ProjectRole, RouteCandidate, Task, TaskState, WriteIntent,
+};
 pub use protocol::{
     AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams, ApprovalListResult,
     ApprovalRespondParams, ApprovalResult, ApprovalScope, AskParams, AttachParams, AttachResult,
@@ -92,18 +96,21 @@ pub use protocol::{
     LspDiagnosticInfo, LspWorkspaceParams, LspWorkspaceResult, McpListResult, McpServerInfo,
     ModeParams, ModelListParams, ModelListResult, ModelUseParams, ModelUseResult, Notification,
     PatchApplyParams, PatchGetParams, PatchGetResult, PatchRejectParams, PatchResult,
-    PatchReviseParams, ProcessKillParams, ProcessListParams, ProcessOutputParams, ProviderAuthInfo,
-    RenameParams, Request, Response, RevertTurnParams, RevertTurnResult, RewindParams,
-    RewindResult, RewindScope, RewindToParams, RewindToResult, Schedule, ScheduleAddParams,
-    ScheduleListParams, ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult,
-    ServerMessage, SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport,
-    SessionExportResult, SessionImportParams, SessionList, SessionModelParams, SessionReadyParams,
-    SessionRef, SessionResult, SessionWaitParams, SessionWaitResult, ShareCreateParams,
-    ShareCreated, ShareInfo, ShareListResult, ShareStopParams, ShareStopResult, ShellRunParams,
-    ShellRunResult, StatsResult, SubagentConcurrencyParams, SubagentConcurrencyResult,
-    SubmitParams, SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult,
-    TodoItem, TodoList, UndoResult, WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams,
-    WorktreeRemoveParams, WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
+    PatchReviseParams, ProcessKillParams, ProcessListParams, ProcessOutputParams,
+    ProjectCoordinatorResult, ProjectInboxItem, ProjectInboxResult, ProjectList, ProjectRef,
+    ProviderAuthInfo, RenameParams, Request, Response, RevertTurnParams, RevertTurnResult,
+    RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult, Schedule,
+    ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
+    ScheduleRemoveResult, ServerMessage, SessionAgentParams, SessionArchiveParams, SessionCdParams,
+    SessionExport, SessionExportResult, SessionImportParams, SessionList, SessionModelParams,
+    SessionReadyParams, SessionRef, SessionResult, SessionWaitParams, SessionWaitResult,
+    ShareCreateParams, ShareCreated, ShareInfo, ShareListResult, ShareStopParams, ShareStopResult,
+    ShellRunParams, ShellRunResult, StatsResult, SubagentConcurrencyParams,
+    SubagentConcurrencyResult, SubmitParams, SubmitResult, SubscribeParams, SubscribeResult,
+    TaskAssignParams, TaskCreateParams, TaskLease, TaskList, TaskListParams, TaskResult,
+    TimelineItem, TimelineResult, TodoItem, TodoList, UndoResult, WorkspaceDiffParams,
+    WorkspaceDiffResult, WorktreeCreateParams, WorktreeRemoveParams, WorktreeRemoveResult,
+    PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
 };
 pub use risk::{
     analyze_command, assess_command, assess_read_path, assess_write_path, path_is_private_key,

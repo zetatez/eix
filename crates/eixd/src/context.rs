@@ -91,7 +91,17 @@ impl StaticContext {
     }
 
     pub async fn load(config: &Config, cwd: &Path) -> Self {
-        let instructions = load_instructions(config, cwd).await;
+        Self::load_in_project(config, cwd, None).await
+    }
+
+    /// Load the static context for a session that belongs to a project.
+    ///
+    /// `project_root` is the main work tree (or the directory itself outside a
+    /// repository). `<root>/.eix/PROJECT.md` is injected from there rather than
+    /// from `cwd`, so a session running in a linked worktree still obeys the
+    /// conventions the user wrote once for the project.
+    pub async fn load_in_project(config: &Config, cwd: &Path, project_root: Option<&Path>) -> Self {
+        let instructions = load_instructions(config, cwd, project_root).await;
         let workspace = if config.context.workspace_summary {
             workspace_summary(cwd).await
         } else {
@@ -1859,7 +1869,11 @@ fn summarize(
     }
 }
 
-async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)> {
+async fn load_instructions(
+    config: &Config,
+    cwd: &Path,
+    project_root: Option<&Path>,
+) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -1888,6 +1902,20 @@ async fn load_instructions(config: &Config, cwd: &Path) -> Vec<(String, String)>
     for name in eix_core::compat::project_instruction_names(&config.compations) {
         if !names.iter().any(|existing| existing == name) {
             names.push(name.to_string());
+        }
+    }
+
+    // Project conventions sit between the global file and the per-directory
+    // chain: they bind every session of the project (worktrees included), while
+    // a nearer `AGENTS.md` may still refine them for one subtree.
+    if let Some(root) = project_root {
+        let path = root.join(".eix").join("PROJECT.md");
+        if seen.insert(path.clone()) {
+            if let Ok(text) = tokio::fs::read_to_string(&path).await {
+                if !text.trim().is_empty() {
+                    out.push((".eix/PROJECT.md".to_string(), text));
+                }
+            }
         }
     }
 
@@ -1924,8 +1952,9 @@ pub(crate) async fn instruction_sector_tokens(
     config: &Config,
     cwd: &Path,
     skills: Option<&str>,
+    project_root: Option<&Path>,
 ) -> usize {
-    let files = load_instructions(config, cwd).await;
+    let files = load_instructions(config, cwd, project_root).await;
     let mut total: usize = files.iter().map(|(_, text)| estimate_tokens(text)).sum();
     if let Some(skills) = skills {
         total += estimate_tokens(skills);
@@ -2658,21 +2687,84 @@ mod tests {
         std::fs::write(dir.join("GEMINI.md"), "Gemini rules").unwrap();
 
         let mut config = Config::default();
-        let base = load_instructions(&config, &dir).await;
+        let base = load_instructions(&config, &dir, None).await;
         assert!(!base.iter().any(|(label, _)| label == "CLAUDE.md"));
         assert!(!base.iter().any(|(label, _)| label == "GEMINI.md"));
 
         config.compations.claude_code = true;
-        let claude = load_instructions(&config, &dir).await;
+        let claude = load_instructions(&config, &dir, None).await;
         assert!(claude
             .iter()
             .any(|(label, text)| label == "CLAUDE.md" && text == "Claude rules"));
 
         config.compations.gemini_cli = true;
-        let both = load_instructions(&config, &dir).await;
+        let both = load_instructions(&config, &dir, None).await;
         assert!(both
             .iter()
             .any(|(label, text)| label == "GEMINI.md" && text == "Gemini rules"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn project_conventions_are_loaded_from_the_project_root() {
+        let dir = std::env::temp_dir().join(format!(
+            "eix-context-project-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = dir.join("repo");
+        let worktree = dir.join("repo-feature");
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join(".eix")).unwrap();
+        std::fs::create_dir_all(root.join("crates/nested")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(root.join(".eix/PROJECT.md"), "Use tabs, never spaces").unwrap();
+        let config = Config::default();
+
+        // Without a project root the file is not read at all: conventions are
+        // opt-in by project, not something found by walking upward.
+        let plain = load_instructions(&config, &root.join("crates/nested"), None).await;
+        assert!(!plain.iter().any(|(label, _)| label == ".eix/PROJECT.md"));
+
+        // A subdirectory of the project root gets it.
+        let nested =
+            load_instructions(&config, &root.join("crates/nested"), Some(root.as_path())).await;
+        assert!(
+            nested
+                .iter()
+                .any(|(label, text)| label == ".eix/PROJECT.md" && text.contains("Use tabs")),
+            "{nested:?}"
+        );
+
+        // A session in a linked worktree gets the same file, which is the whole
+        // point of injecting by project root instead of by cwd.
+        let from_worktree = load_instructions(&config, &worktree, Some(root.as_path())).await;
+        assert!(
+            from_worktree
+                .iter()
+                .any(|(label, _)| label == ".eix/PROJECT.md"),
+            "{from_worktree:?}"
+        );
+
+        // It sits before the per-directory chain, so a nearer AGENTS.md can
+        // still refine the project-wide rule.
+        std::fs::write(root.join("crates/AGENTS.md"), "crates rule").unwrap();
+        let ordered = load_instructions(&config, &root.join("crates"), Some(root.as_path())).await;
+        let project_at = ordered
+            .iter()
+            .position(|(label, _)| label == ".eix/PROJECT.md")
+            .expect("project file");
+        let agents_at = ordered
+            .iter()
+            // Labels are relative to the session cwd, so the nearer file is
+            // just `AGENTS.md` here.
+            .position(|(label, text)| label == "AGENTS.md" && text == "crates rule")
+            .expect("nested agents file");
+        assert!(project_at < agents_at, "{ordered:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

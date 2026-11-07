@@ -677,8 +677,9 @@ impl App {
                     self.integrations.insert(state.session_id.clone(), state);
                 }
             }
-            Event::Sessions(sessions) => {
+            Event::Sessions(sessions, projects) => {
                 self.sessions = sessions;
+                self.projects = projects;
                 if !self.initialized {
                     self.initialized = true;
                     let index = if let Some(needle) = self.initial_session.as_deref() {

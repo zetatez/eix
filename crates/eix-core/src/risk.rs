@@ -167,6 +167,23 @@ impl RiskAssessment {
         Self::default()
     }
 
+    /// Whether the call only reads: no writes, no arbitrary execution, no
+    /// network. Used to decide whether a task may run in parallel with others
+    /// (a read-only task conflicts with nothing).
+    ///
+    /// Only `Read`, `SecretRead` and `ExecSafe` qualify. `ExecUnknown` does
+    /// not: the analyzer could not prove the command read-only, and guessing
+    /// would allow two writers into one file.
+    pub fn is_read_only(&self) -> bool {
+        !self.hard_deny
+            && self.categories.iter().all(|category| {
+                matches!(
+                    category,
+                    RiskCategory::Read | RiskCategory::SecretRead | RiskCategory::ExecSafe
+                )
+            })
+    }
+
     pub fn add(&mut self, category: RiskCategory, level: RiskLevel, reason: impl Into<String>) {
         self.categories.insert(category);
         if level > self.level {
@@ -4861,6 +4878,60 @@ mod tests {
         let mut write = RiskAssessment::new();
         write.add(RiskCategory::WriteLocal, RiskLevel::Medium, "");
         assert!(write.definitely_mutates_workspace());
+    }
+
+    #[test]
+    fn only_pure_reads_count_as_read_only() {
+        // Reads that a project coordinator may run in parallel with writers.
+        for command in [
+            "grep -rn TODO crates",
+            "rg -n ProjectRole crates/eix-core",
+            "nl -ba Cargo.toml",
+            "cat Cargo.toml",
+            "head -20 Cargo.toml",
+            "wc -l Cargo.toml",
+            "sort Cargo.toml",
+            "git log --oneline -5",
+            "git diff --cached",
+            "git show HEAD",
+            "grep -rn TODO crates | head -20",
+        ] {
+            let risk = assess_command(command, &cwd());
+            assert!(risk.is_read_only(), "{command}: {risk:?}");
+        }
+
+        // Anything that can write, execute, or head to the network is not.
+        for command in [
+            "grep -rn TODO crates > out.txt",
+            "rg -n TODO crates | tee out.txt",
+            "sed -i 's/a/b/' file",
+            "cat Cargo.toml > copy",
+            "rm -rf target",
+            "git commit -m x",
+            "git push",
+            "cargo test",
+            "curl https://example.com",
+            "cat ~/.ssh/id_rsa",
+        ] {
+            let risk = assess_command(command, &cwd());
+            assert!(
+                !risk.is_read_only(),
+                "{command} must not be read-only: {risk:?}"
+            );
+        }
+
+        // A command the analyzer could not prove read-only is treated as a
+        // writer, so two of them never run in parallel by accident.
+        let mut unproven = RiskAssessment::new();
+        unproven.add(RiskCategory::ExecUnknown, RiskLevel::High, "");
+        assert!(!unproven.is_read_only());
+
+        // A plain read is read-only; a hard deny never is.
+        let mut denied = RiskAssessment::new();
+        denied.add(RiskCategory::Read, RiskLevel::Low, "");
+        assert!(denied.is_read_only());
+        denied.deny("fork bomb");
+        assert!(!denied.is_read_only());
     }
 
     #[test]

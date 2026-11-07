@@ -13295,3 +13295,643 @@ async fn the_session_goal_rides_on_attach() -> anyhow::Result<()> {
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_project_gets_a_coordinator_and_an_inbox() -> anyhow::Result<()> {
+    let dir = temp_dir("project-coordinator");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created
+        .session
+        .project_id
+        .clone()
+        .expect("a new session joins its project");
+    assert_eq!(created.session.role, eix_core::ProjectRole::Worker);
+
+    // Creating the first session is enough: no extra request creates the
+    // coordinator.
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let project = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .expect("project row");
+    let coordinator_id = project
+        .coordinator_id
+        .clone()
+        .expect("coordinator created with the first session");
+    assert_ne!(coordinator_id, created.session.id);
+
+    let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    let coordinator = list
+        .sessions
+        .iter()
+        .find(|session| session.id == coordinator_id)
+        .expect("coordinator row");
+    // Read-only by mode, so it cannot edit code even if it tries.
+    assert_eq!(coordinator.mode, SessionMode::Plan);
+    assert_eq!(coordinator.role, eix_core::ProjectRole::Coordinator);
+    assert_eq!(coordinator.project_id.as_deref(), Some(project_id.as_str()));
+
+    // The explicit entry point is idempotent: it returns the same session.
+    let again: eix_core::ProjectCoordinatorResult = client
+        .request("project.coordinator", json!({"project_id": project_id}))
+        .await?;
+    assert_eq!(again.session.id, coordinator_id);
+    assert_eq!(
+        again.project.coordinator_id.as_deref(),
+        Some(coordinator_id.as_str())
+    );
+
+    // Nothing is blocking yet, so the inbox projects nothing.
+    let inbox: eix_core::ProjectInboxResult = client
+        .request("project.inbox", json!({"project_id": project_id}))
+        .await?;
+    assert_eq!(inbox.project_id, project_id);
+    assert!(inbox.items.is_empty(), "{:?}", inbox.items);
+    assert_eq!(inbox.queued, 0);
+
+    // An unknown project is an error, not an empty inbox.
+    assert_eq!(
+        client
+            .request_error("project.inbox", json!({"project_id": "prj_missing"}))
+            .await?,
+        "not_found"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> anyhow::Result<()> {
+    let dir = temp_dir("project-inbox");
+    std::fs::create_dir_all(dir.join("src"))?;
+    std::fs::write(dir.join("src/keep.txt"), "before")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(command_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let _: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "run it"}),
+        )
+        .await?;
+
+    let approval = loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "tool.approval_required" {
+            break notification.params.clone();
+        }
+    };
+    let approval_id = approval["approval_id"].as_str().unwrap().to_string();
+
+    // The coordinator sees the worker's card without any copying: the inbox is
+    // a projection over the owning session's pending state.
+    let inbox: eix_core::ProjectInboxResult = client
+        .request("project.inbox", json!({"project_id": project_id}))
+        .await?;
+    let item = inbox
+        .items
+        .iter()
+        .find(|item| item.kind == "tool")
+        .expect("projected tool card");
+    assert_eq!(item.session_id, session_id);
+    assert_eq!(item.id, approval_id);
+    assert_eq!(item.tool, "exec_command");
+    assert!(item.summary.contains("sed -i"), "{}", item.summary);
+
+    // Answering through the owning session id is the same path the session
+    // view uses, so both views clear together.
+    let answered: eix_core::ApprovalResult = client
+        .request(
+            "approval.respond",
+            json!({
+                "session_id": session_id,
+                "approval_id": approval_id,
+                "decision": "approve",
+            }),
+        )
+        .await?;
+    assert!(answered.accepted);
+
+    let inbox: eix_core::ProjectInboxResult = client
+        .request("project.inbox", json!({"project_id": project_id}))
+        .await?;
+    assert!(inbox.items.is_empty(), "{:?}", inbox.items);
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed" {
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("src/keep.txt"))?, "after");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tasks_lease_paths_and_conflicts_stay_queued() -> anyhow::Result<()> {
+    let dir = temp_dir("project-tasks");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let worker_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let first: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "edit api.rs",
+                "write_set": [{"path": "src/api.rs"}],
+            }),
+        )
+        .await?;
+    assert_eq!(first.task.state, eix_core::TaskState::Queued);
+
+    // Same path, so it must wait for the first task's lease.
+    let second: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "edit api.rs again",
+                "write_set": [{"path": "src/api.rs"}],
+            }),
+        )
+        .await?;
+
+    // A different file is free to run at the same time.
+    let third: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "edit docs.rs",
+                "write_set": [{"path": "src/docs.rs"}],
+            }),
+        )
+        .await?;
+
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": first.task.id}))
+        .await?;
+    assert_eq!(assigned.task.state, eix_core::TaskState::Running);
+    // The coordinator is never a target: this is the worker session.
+    assert_eq!(
+        assigned.task.session_id.as_deref(),
+        Some(worker_id.as_str())
+    );
+
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    assert_eq!(listed.tasks.len(), 3);
+    let leased: Vec<&str> = listed
+        .leases
+        .iter()
+        .map(|lease| lease.path.as_str())
+        .collect();
+    assert_eq!(leased, vec!["src/api.rs"]);
+
+    // The overlapping task stays queued: assigning it is refused rather than
+    // queued behind the other session's turn, so the caller learns why.
+    assert_eq!(
+        client
+            .request_error("task.assign", json!({"task_id": second.task.id}))
+            .await?,
+        "conflict"
+    );
+
+    let parallel: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": third.task.id}))
+        .await?;
+    assert_eq!(parallel.task.state, eix_core::TaskState::Running);
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    assert_eq!(
+        listed.leases.len(),
+        2,
+        "two disjoint paths may be leased at once: {:?}",
+        listed.leases
+    );
+
+    // Cancelling the first task frees its path, so the waiting task can run.
+    let cancelled: eix_core::TaskResult = client
+        .request("task.cancel", json!({"task_id": first.task.id}))
+        .await?;
+    assert_eq!(cancelled.task.state, eix_core::TaskState::Cancelled);
+    let retried: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": second.task.id}))
+        .await?;
+    assert_eq!(retried.task.state, eix_core::TaskState::Running);
+
+    // A task can only be assigned once.
+    assert_eq!(
+        client
+            .request_error("task.assign", json!({"task_id": second.task.id}))
+            .await?,
+        "invalid_state"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn routing_prefers_the_session_that_edited_the_path_before() -> anyhow::Result<()> {
+    let dir = temp_dir("route-affinity");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "before")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(tool_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    // Two idle workers in the same project; only "alpha" touches the file.
+    let alpha: SessionResult = client
+        .request("session.create", json!({"name": "alpha", "cwd": dir}))
+        .await?;
+    let beta: SessionResult = client
+        .request("session.create", json!({"name": "beta", "cwd": dir}))
+        .await?;
+    let project_id = alpha.session.project_id.clone().expect("project");
+
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": alpha.session.id, "text": "write out.txt"}),
+        )
+        .await?;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(notification.params["error"].is_null());
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, "hello");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "edit out.txt",
+                "write_set": [{"path": "out.txt"}],
+            }),
+        )
+        .await?;
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": task.task.id}))
+        .await?;
+
+    // Both workers are idle, so affinity decides: the session that already
+    // edited this path does not have to rediscover the file.
+    assert_eq!(
+        assigned.task.session_id.as_deref(),
+        Some(alpha.session.id.as_str()),
+        "expected the previous owner of out.txt, got {:?}",
+        assigned.task.session_id
+    );
+    assert_ne!(
+        assigned.task.session_id.as_deref(),
+        Some(beta.session.id.as_str())
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disjoint_task_forks_a_busy_worker_instead_of_queueing() -> anyhow::Result<()> {
+    let dir = temp_dir("route-fork");
+    std::fs::create_dir_all(&dir)?;
+    assert!(git(&dir, &["init", "-q"]).status.success());
+    assert!(git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"])
+        .status
+        .success());
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // A slow provider keeps the first turn running while the task is routed.
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_secs(30),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 60;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let worker_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let _: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": worker_id, "text": "take your time"}),
+        )
+        .await?;
+    // Wait until the worker is actually busy, so routing sees no idle session.
+    for _ in 0..200 {
+        let row: SessionResult = client
+            .request("session.get", json!({"session_id": worker_id}))
+            .await?;
+        if row.session.status == eix_core::SessionStatus::Running {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "unrelated file",
+                "write_set": [{"path": "other.txt"}],
+            }),
+        )
+        .await?;
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": task.task.id}))
+        .await?;
+
+    // A git project can isolate the second task in its own worktree, so the
+    // dispatch goes to a fork rather than queueing behind the running turn.
+    let forked_id = assigned.task.session_id.expect("assigned session");
+    assert_ne!(forked_id, worker_id, "the busy worker was reused");
+
+    let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    let forked = list
+        .sessions
+        .iter()
+        .find(|session| session.id == forked_id)
+        .expect("forked session");
+    assert!(
+        forked.worktree.is_some(),
+        "a fork must run in its own worktree"
+    );
+    assert_eq!(forked.project_id.as_deref(), Some(project_id.as_str()));
+    assert_eq!(forked.role, eix_core::ProjectRole::Worker);
+    assert!(
+        forked.cwd.starts_with(dir.canonicalize()?),
+        "worktree lives under the repository: {}",
+        forked.cwd.display()
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
+    let dir = temp_dir("task-dispatch");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let worker_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "write the greeting",
+                "body": "Change the greeting to hello.",
+                "write_set": [{"path": "greeting.txt"}],
+            }),
+        )
+        .await?;
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": task.task.id}))
+        .await?;
+    assert_eq!(assigned.task.state, eix_core::TaskState::Running);
+    assert_eq!(
+        assigned.task.session_id.as_deref(),
+        Some(worker_id.as_str())
+    );
+
+    // A dispatch that only changed rows would leave nothing running, so the
+    // turn must actually start and the task must finish with it.
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == worker_id.as_str()
+        {
+            assert!(notification.params["error"].is_null());
+            break;
+        }
+    }
+
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    let row = listed
+        .tasks
+        .iter()
+        .find(|row| row.id == task.task.id)
+        .expect("task row");
+    assert_eq!(row.state, eix_core::TaskState::Done, "{row:?}");
+    assert!(row.finished_at.is_some());
+    assert!(
+        listed.leases.is_empty(),
+        "a finished task must release its leases: {:?}",
+        listed.leases
+    );
+
+    // The task body and its routed paths reached the model, so the work was
+    // handed over rather than merely recorded.
+    let prompt = bodies.lock().await.join("\n");
+    assert!(
+        prompt.contains("Change the greeting to hello."),
+        "task body missing"
+    );
+    assert!(prompt.contains("greeting.txt"), "write set missing");
+    assert!(
+        prompt.contains("Project task: write the greeting"),
+        "task prompt missing"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worktree_session_reads_the_project_conventions() -> anyhow::Result<()> {
+    let dir = temp_dir("project-conventions");
+    std::fs::create_dir_all(dir.join(".eix"))?;
+    std::fs::write(
+        dir.join(".eix/PROJECT.md"),
+        "Always use tabs, never spaces.",
+    )?;
+    assert!(git(&dir, &["init", "-q"]).status.success());
+    assert!(git(&dir, &["add", "."]).status.success());
+    assert!(git(&dir, &["commit", "-q", "-m", "init"]).status.success());
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "feature", "cwd": dir, "worktree": true}),
+        )
+        .await?;
+    // The session runs in `.worktrees/feature`, so only injecting by project
+    // root can find the file the user wrote at the repository root.
+    assert!(created.session.worktree.is_some());
+
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": created.session.id, "text": "say hi"}),
+        )
+        .await?;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break;
+        }
+    }
+
+    let sent = bodies.lock().await.join("\n");
+    assert!(
+        sent.contains("Always use tabs, never spaces."),
+        "project conventions did not reach a worktree session"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
