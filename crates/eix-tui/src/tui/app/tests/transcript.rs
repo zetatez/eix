@@ -4,6 +4,7 @@
 
 use super::super::*;
 use super::*;
+use crate::tui::glyphs;
 
 #[test]
 fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
@@ -383,7 +384,7 @@ fn user_messages_render_in_a_bubble() {
     assert!(rendered.contains("│ hi there │"), "{rendered}");
     assert!(rendered.contains("╰"), "{rendered}");
     assert!(
-        lines.iter().all(|line| UnicodeWidthStr::width(*line) == 38),
+        lines.iter().all(|line| glyphs::width(*line) == 38),
         "{rendered:?}"
     );
     assert!(!rendered.contains("you>"), "{rendered}");

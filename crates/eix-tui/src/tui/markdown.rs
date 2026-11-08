@@ -15,12 +15,12 @@
 //! readable: headings, emphasis, inline/fenced code, lists, quotes, rules,
 //! links, images, tables, task lists and inline/display math.
 
+use super::glyphs;
 use std::path::{Path, PathBuf};
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::app::wrap_text;
 use super::math;
@@ -720,7 +720,7 @@ impl Renderer {
                 ));
             } else {
                 spans.push(Span::raw(
-                    " ".repeat(UnicodeWidthStr::width(item.marker.as_str())),
+                    " ".repeat(glyphs::width(item.marker.as_str())),
                 ));
             }
         }
@@ -741,7 +741,7 @@ impl Renderer {
             if first {
                 spans.push(Span::styled(marker, dim(self.theme)));
             } else {
-                let width = UnicodeWidthStr::width(marker.as_str());
+                let width = glyphs::width(marker.as_str());
                 spans.push(Span::raw(" ".repeat(width)));
             }
         }
@@ -751,7 +751,7 @@ impl Renderer {
     fn prefix_width(spans: &[Span<'static>]) -> usize {
         spans
             .iter()
-            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .map(|span| glyphs::width(span.content.as_ref()))
             .sum()
     }
 
@@ -784,7 +784,7 @@ impl Renderer {
                     let before = &rest[..pos];
                     if !before.is_empty() {
                         line.push(Span::styled(before.to_string(), span.style));
-                        column += UnicodeWidthStr::width(before);
+                        column += glyphs::width(before);
                     }
                     rest = &rest[pos + INLINE_IMAGE_MARK.len_utf8()..];
                     let Some(image) = slots.next() else {
@@ -805,7 +805,7 @@ impl Renderer {
                 }
                 if !rest.is_empty() {
                     line.push(Span::styled(rest.to_string(), span.style));
-                    column += UnicodeWidthStr::width(rest);
+                    column += glyphs::width(rest);
                 }
             }
             self.lines.push(Line::from(line));
@@ -1144,7 +1144,7 @@ impl Renderer {
                 ));
             } else {
                 spans.push(Span::raw(
-                    " ".repeat(UnicodeWidthStr::width(item.marker.as_str())),
+                    " ".repeat(glyphs::width(item.marker.as_str())),
                 ));
             }
         }
@@ -1266,7 +1266,7 @@ impl Renderer {
         let mut widths = vec![3usize; columns];
         for row in &table.rows {
             for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(UnicodeWidthStr::width(cell.as_str()));
+                widths[index] = widths[index].max(glyphs::width(cell.as_str()));
             }
         }
         // Shrink the widest columns until the table fits the pane.
@@ -1371,7 +1371,7 @@ fn extract_links(lines: &mut [Line<'static>], dests: &[String]) -> Vec<LinkSpan>
         for span in &mut line.spans {
             let text = span.content.as_ref();
             if !text.contains(LINK_START) && !text.contains(LINK_END) {
-                column += UnicodeWidthStr::width(text);
+                column += glyphs::width(text);
                 continue;
             }
             let mut clean = String::with_capacity(text.len());
@@ -1394,7 +1394,7 @@ fn extract_links(lines: &mut [Line<'static>], dests: &[String]) -> Vec<LinkSpan>
                     }
                 } else {
                     clean.push(ch);
-                    column += UnicodeWidthChar::width(ch).unwrap_or(0);
+                    column += glyphs::char_width(ch);
                 }
             }
             span.content = std::borrow::Cow::Owned(clean);
@@ -1426,7 +1426,7 @@ pub(crate) fn plain_text_lines(
     style: Style,
     theme: Theme,
 ) -> (Vec<Line<'static>>, Vec<LinkSpan>) {
-    let avail = width.saturating_sub(UnicodeWidthStr::width(prefix)).max(1);
+    let avail = width.saturating_sub(glyphs::width(prefix)).max(1);
     let link_style = style
         .fg(link_color(theme))
         .add_modifier(Modifier::UNDERLINED);
@@ -1612,7 +1612,7 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
         let mut current = String::new();
         let mut current_width = 0;
         for ch in line.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let ch_width = glyphs::char_width(ch);
             if current_width + ch_width > width && !current.is_empty() {
                 out.push(std::mem::take(&mut current));
                 current_width = 0;
@@ -1637,7 +1637,7 @@ fn wrap_code_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'stati
     let mut current_width = 0usize;
     for span in spans {
         for ch in span.content.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let ch_width = glyphs::char_width(ch);
             if ch_width > 0 && current_width + ch_width > width && !current.is_empty() {
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
@@ -1670,7 +1670,7 @@ fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> 
         if span.content.starts_with(INLINE_IMAGE_MARK) {
             // The placeholder must stay on one line: splitting it would leave
             // half an image at the end of the previous row.
-            let span_width = UnicodeWidthStr::width(span.content.as_ref());
+            let span_width = glyphs::width(span.content.as_ref());
             if current_width > 0 && current_width + span_width > width {
                 lines.push(std::mem::take(&mut current));
                 current_width = 0;
@@ -1687,7 +1687,7 @@ fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> 
                 current_width = 0;
                 continue;
             }
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let ch_width = glyphs::char_width(ch);
             if ch_width > 0 && current_width + ch_width > width {
                 if let Some(space) = current.iter().rposition(|(ch, _)| *ch == ' ') {
                     let mut rest = current.split_off(space + 1);
@@ -1701,7 +1701,7 @@ fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> 
                     current = rest;
                     current_width = current
                         .iter()
-                        .map(|(ch, _)| UnicodeWidthChar::width(*ch).unwrap_or(0))
+                        .map(|(ch, _)| glyphs::char_width(*ch))
                         .sum();
                 } else {
                     lines.push(std::mem::take(&mut current));
@@ -1744,7 +1744,7 @@ fn chars_to_spans(chars: Vec<(char, Style)>) -> Vec<Span<'static>> {
 
 fn truncate_cell(text: &str, width: usize, align: Alignment) -> String {
     let text = text.replace('\n', " ");
-    let text_width = UnicodeWidthStr::width(text.as_str());
+    let text_width = glyphs::width(text.as_str());
     if text_width <= width {
         return match align {
             Alignment::Right => format!("{}{}", " ".repeat(width - text_width), text),
@@ -1759,7 +1759,7 @@ fn truncate_cell(text: &str, width: usize, align: Alignment) -> String {
     let mut out = String::new();
     let mut used = 0;
     for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let ch_width = glyphs::char_width(ch);
         if used + ch_width > width.saturating_sub(1) {
             break;
         }
@@ -1767,7 +1767,7 @@ fn truncate_cell(text: &str, width: usize, align: Alignment) -> String {
         used += ch_width;
     }
     out.push('…');
-    let used = UnicodeWidthStr::width(out.as_str());
+    let used = glyphs::width(out.as_str());
     format!("{out}{}", " ".repeat(width.saturating_sub(used)))
 }
 

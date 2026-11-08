@@ -180,7 +180,7 @@ impl App {
         let rows = area.height.saturating_sub(1) as usize;
         for (row, toast) in self.toasts.iter().rev().take(rows).enumerate() {
             let text = truncate(&format!(" {} ", toast.text), available as usize);
-            let width = text.width() as u16;
+            let width = glyphs::width(&text) as u16;
             if width == 0 {
                 continue;
             }

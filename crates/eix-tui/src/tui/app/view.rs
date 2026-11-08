@@ -1,6 +1,7 @@
 //! Core layout and pane rendering.
 
 use super::*;
+use crate::tui::glyphs;
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
@@ -291,8 +292,7 @@ impl App {
             // the same shape and the strip stays quiet.
             let name = truncate(&view.session.name, 24);
             let rest = format!(" {} {name}{marker} ", index + 1);
-            let width = (UnicodeWidthStr::width(icon.as_str())
-                + UnicodeWidthStr::width(rest.as_str())) as u16;
+            let width = (glyphs::width(icon.as_str()) + glyphs::width(rest.as_str())) as u16;
             if column < right {
                 let visible = width.min(right - column);
                 self.tab_areas

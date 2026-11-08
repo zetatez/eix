@@ -156,6 +156,7 @@ mod tests {
         let theme = Theme::from_config(&ThemeConfig {
             preset: Some("Journal".into()),
             custom: std::collections::BTreeMap::from([("journal".to_string(), custom)]),
+            ..Default::default()
         });
 
         // The configured key is what the picker and status line show.

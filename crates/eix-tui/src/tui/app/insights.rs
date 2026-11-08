@@ -10,6 +10,7 @@
 //! width, which is what makes a six-row context curve readable in a terminal.
 
 use super::*;
+use crate::tui::glyphs;
 
 /// Widest a plot gets, however much room the overlay has. Past this the
 /// braille columns outrun the data's resolution: a 20-step history has 40
@@ -306,12 +307,12 @@ fn leader_row(
     // A figure wider than its share of the row is cut rather than allowed to
     // push the label off the left edge.
     let value = truncate(&value, value_col(width));
-    let value_width = UnicodeWidthStr::width(value.as_str());
+    let value_width = glyphs::width(value.as_str());
     // The label keeps what the figure and the leader's two gutters leave. One
     // cell is the floor: a label cut to nothing would leave a row of dots with
     // no name on it.
     let label = truncate(label, width.saturating_sub(value_width + 3).max(1));
-    let label_width = UnicodeWidthStr::width(label.as_str());
+    let label_width = glyphs::width(label.as_str());
     let gap = width.saturating_sub(label_width + value_width);
     let mut spans = vec![Span::styled(label, label_style)];
     if gap >= 3 {
@@ -368,13 +369,13 @@ fn append_right_spans(
 ) -> Line<'static> {
     let tail_width: usize = tail
         .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .map(|span| glyphs::width(span.content.as_ref()))
         .sum();
     let budget = width.saturating_sub(tail_width + 1);
     truncate_spans(&mut spans, budget);
     let used: usize = spans
         .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .map(|span| glyphs::width(span.content.as_ref()))
         .sum();
     // `truncate_spans` already reserved a cell for this gap, so the subtraction
     // lands on at least one and the tail never pushes the row past `width`.
@@ -390,7 +391,7 @@ fn truncate_spans(spans: &mut Vec<Span<'static>>, budget: usize) {
     let mut used = 0;
     let mut keep = 0;
     for (index, span) in spans.iter().enumerate() {
-        let span_width = UnicodeWidthStr::width(span.content.as_ref());
+        let span_width = glyphs::width(span.content.as_ref());
         if used + span_width <= budget {
             used += span_width;
             keep = index + 1;
@@ -781,7 +782,7 @@ fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
         if used >= width {
             break;
         }
-        let span_width = UnicodeWidthStr::width(span.content.as_ref());
+        let span_width = glyphs::width(span.content.as_ref());
         if used + span_width <= width {
             used += span_width;
             out.push(span);
@@ -1181,7 +1182,7 @@ mod tests {
                 );
                 // The figure ends on the panel's last cell, which is also where
                 // the section totals and the legend counts end.
-                let end = UnicodeWidthStr::width(text.trim_end());
+                let end = glyphs::width(text.trim_end());
                 assert!(
                     end == width,
                     "width {width}: {label:?} ends its value on column {end}: {text:?}"
@@ -1245,7 +1246,7 @@ mod tests {
                 let text = text_line(row);
                 let trimmed = text.trim_end();
                 if tails.iter().any(|tail| trimmed.ends_with(tail.as_str())) {
-                    ends.push(UnicodeWidthStr::width(trimmed));
+                    ends.push(glyphs::width(trimmed));
                 }
             }
             assert!(!ends.is_empty(), "width {width}: no ranked rows found");
@@ -1298,7 +1299,7 @@ mod tests {
             let rows = report(&busy(), Theme::default(), width);
             for row in &rows {
                 let text = text_line(row);
-                let cells = UnicodeWidthStr::width(text.as_str());
+                let cells = glyphs::width(text.as_str());
                 assert!(
                     cells <= width.max(MIN_WIDTH),
                     "width {width}: {cells} cells in {text:?}"
@@ -1318,7 +1319,7 @@ mod tests {
         );
         let widest = |rows: &[Line<'static>]| {
             rows.iter()
-                .map(|row| UnicodeWidthStr::width(text_line(row).as_str()))
+                .map(|row| glyphs::width(text_line(row).as_str()))
                 .max()
                 .unwrap_or(0)
         };
@@ -1346,7 +1347,7 @@ mod tests {
             let width = usize::from(sidebar_width(total) - 2);
             for row in report(&busy(), Theme::default(), width) {
                 let text = text_line(&row);
-                let cells = UnicodeWidthStr::width(text.as_str());
+                let cells = glyphs::width(text.as_str());
                 assert!(cells <= width, "width {width}: {cells} cells in {text:?}");
             }
         }

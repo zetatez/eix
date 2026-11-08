@@ -12,9 +12,9 @@
 //! so prose keeps its normal line height. Display math is rendered as a LaTeX
 //! image by [`super::math_image`] when a graphics protocol is available.
 
+use super::glyphs;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::markdown::{blackboard, symbol};
 
@@ -928,7 +928,7 @@ struct Cell {
 impl Cell {
     fn new(text: impl Into<String>, style: Style) -> Self {
         let text = text.into();
-        let width = UnicodeWidthStr::width(text.as_str());
+        let width = glyphs::width(text.as_str());
         Self { text, width, style }
     }
 
@@ -958,7 +958,7 @@ impl MBox {
         for line in text.split('\n') {
             let mut row: Vec<Cell> = Vec::new();
             for ch in line.chars() {
-                let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                let width = glyphs::char_width(ch);
                 if width == 0 {
                     if let Some(last) = row.last_mut() {
                         last.text.push(ch);
@@ -1416,7 +1416,7 @@ fn column_box(parts: &[String], style: Style, baseline: usize) -> MBox {
     }
     let width = parts
         .iter()
-        .map(|part| UnicodeWidthStr::width(part.as_str()))
+        .map(|part| glyphs::width(part.as_str()))
         .max()
         .unwrap_or(0);
     let rows = parts
@@ -1556,7 +1556,7 @@ fn accent_row(mut body: MBox, style: Style, mark: &str, over: bool) -> MBox {
 }
 
 fn center_text_row(text: &str, width: usize, style: Style) -> Vec<Cell> {
-    let text_width = UnicodeWidthStr::width(text);
+    let text_width = glyphs::width(text);
     let pad = width.saturating_sub(text_width) / 2;
     let mut row = Vec::new();
     for _ in 0..pad {
@@ -1977,7 +1977,7 @@ fn wrap_plain(text: &str, width: usize) -> Vec<String> {
         let mut current = String::new();
         let mut used = 0usize;
         for ch in line.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let ch_width = glyphs::char_width(ch);
             if used + ch_width > width && !current.is_empty() {
                 out.push(std::mem::take(&mut current));
                 used = 0;

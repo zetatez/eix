@@ -21,10 +21,10 @@
 //!   Vim line motions in normal mode
 //! * `<Space>` is the leader for TUI actions, so plain letters stay native.
 
+use super::glyphs;
 use std::cell::Cell;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use unicode_width::UnicodeWidthChar;
 
 /// Minimum visible editor rows. Long drafts may grow the prompt up to the
 /// host's cap and then scroll.
@@ -668,7 +668,7 @@ impl Editor {
             }
 
             for (index, &ch) in chars.iter().enumerate() {
-                let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+                let ch_width = glyphs::char_width(ch);
                 if segment_width + ch_width > width && !text.is_empty() {
                     segments.push(Segment {
                         text: std::mem::take(&mut text),

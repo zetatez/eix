@@ -4,9 +4,9 @@
 //! stays simple and older clients keep working. Both `/doctor` and
 //! `eix doctor` group those lines into sections and align the values here.
 
+use super::glyphs;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::UnicodeWidthStr;
 
 /// Sections in display order. Unknown labels fall into `details`.
 const SECTIONS: &[&str] = &[
@@ -98,7 +98,7 @@ impl DoctorReport {
             }
             rows.push(Row::Section(name));
             for (label, value) in fields {
-                label_width = label_width.max(UnicodeWidthStr::width(label.as_str()));
+                label_width = label_width.max(glyphs::width(label.as_str()));
                 rows.push(Row::Field { label, value });
             }
             rows.push(Row::Blank);
@@ -306,7 +306,7 @@ fn split_label(line: &str) -> Option<(String, String)> {
 }
 
 fn pad_label(label: &str, width: usize) -> String {
-    let used = UnicodeWidthStr::width(label);
+    let used = glyphs::width(label);
     let mut padded = label.to_string();
     padded.extend(std::iter::repeat_n(' ', width.saturating_sub(used)));
     padded

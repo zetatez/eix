@@ -5,10 +5,10 @@
 //! on the left and the new file is on the right. File and hunk headers stay
 //! full-width so multi-file patches (and the review checkbox) stay legible.
 
+use super::glyphs;
 use eix_core::HunkInfo;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::syntax::{luminance, rgb, CodeHighlighter};
 use super::theme::Theme;
@@ -473,9 +473,9 @@ pub(super) fn diff_base(theme: Theme) -> Color {
 }
 
 fn layout(rows: &[DiffRow], width: usize, indent: &str) -> Option<(usize, usize)> {
-    let indent_width = UnicodeWidthStr::width(indent);
+    let indent_width = glyphs::width(indent);
     let available = width.saturating_sub(indent_width);
-    let separator_width = UnicodeWidthStr::width(SEPARATOR);
+    let separator_width = glyphs::width(SEPARATOR);
     let col_width = available.saturating_sub(separator_width) / 2;
     let max_no = rows
         .iter()
@@ -541,7 +541,7 @@ impl DiffRenderer {
             delete_bg,
             num_width,
             text_width,
-            full_width: width.saturating_sub(UnicodeWidthStr::width(indent)),
+            full_width: width.saturating_sub(glyphs::width(indent)),
             old_highlighter: CodeHighlighter::new(path, theme),
             new_highlighter: CodeHighlighter::new(path, theme),
         })
@@ -738,7 +738,7 @@ fn side_spans(
             break;
         }
         let content = span.content.into_owned();
-        let width = UnicodeWidthStr::width(content.as_str());
+        let width = glyphs::width(content.as_str());
         if used + width <= text_width {
             used += width;
             spans.push(Span::styled(content, span.style.bg(background)));
@@ -747,7 +747,7 @@ fn side_spans(
         let remaining = text_width - used;
         let mut clipped = take_cells(&content, remaining.saturating_sub(1));
         clipped.push('…');
-        used += UnicodeWidthStr::width(clipped.as_str());
+        used += glyphs::width(clipped.as_str());
         spans.push(Span::styled(clipped, span.style.bg(background)));
         break;
     }
@@ -795,46 +795,15 @@ fn tint(base: Color, target: (u8, u8, u8), amount: f32) -> Color {
 }
 
 fn truncate_cells(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= max {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut width = 0;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width + 1 > max {
-            break;
-        }
-        out.push(ch);
-        width += ch_width;
-    }
-    out.push('…');
-    out
+    glyphs::truncate(text, max)
 }
 
 fn take_cells(text: &str, max: usize) -> String {
-    let mut out = String::new();
-    let mut width = 0;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width > max {
-            break;
-        }
-        out.push(ch);
-        width += ch_width;
-    }
-    out
+    glyphs::take(text, max)
 }
 
 fn pad_to(text: &str, width: usize) -> String {
-    let used = UnicodeWidthStr::width(text);
-    let mut out = String::with_capacity(text.len() + width.saturating_sub(used));
-    out.push_str(text);
-    out.push_str(&" ".repeat(width.saturating_sub(used)));
-    out
+    glyphs::pad(text, width)
 }
 
 #[cfg(test)]

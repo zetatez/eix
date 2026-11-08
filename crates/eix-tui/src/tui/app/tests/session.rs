@@ -4,6 +4,7 @@
 
 use super::super::*;
 use super::*;
+use crate::tui::glyphs;
 
 #[test]
 fn startup_attaches_the_session_for_the_launch_directory() {
@@ -1035,7 +1036,7 @@ fn status_bar_keeps_workspace_metadata_when_narrow() {
     let bar = status_bar_row(&rendered);
     assert!(bar.contains("/tmp · main"), "{bar}");
     assert!(bar.contains("Build ·"), "{bar}");
-    assert!(UnicodeWidthStr::width(bar) <= 40, "{bar}");
+    assert!(glyphs::width(bar) <= 40, "{bar}");
 }
 
 #[test]

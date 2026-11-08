@@ -1,6 +1,7 @@
 //! Top-level event loop: bus events, key/mouse/paste input dispatch and pane routing.
 
 use super::*;
+use crate::tui::glyphs;
 
 /// Pasted screenshots are copies, not documents: drop stale ones so the spill
 /// directory tracks recent work instead of growing forever. Anything still
@@ -649,7 +650,7 @@ impl App {
             return Some((line, 0));
         }
         let line = line.min(view.text_lines.len() - 1);
-        let width = UnicodeWidthStr::width(view.text_lines[line].as_str());
+        let width = glyphs::width(view.text_lines[line].as_str());
         Some((line, ((x - left) as usize).min(width)))
     }
 

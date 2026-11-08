@@ -8,6 +8,7 @@ mod controller;
 mod diff;
 pub(crate) mod doctor;
 mod editor;
+mod glyphs;
 mod keys;
 mod markdown;
 mod math;
@@ -93,6 +94,9 @@ pub async fn run(
     // stdin. Without a graphics protocol display math stays on the
     // character grid.
     math_image::init(&loaded.math, &loaded.images, &loaded.mermaid);
+    // Glyph set and ambiguous-cell width are fixed for the whole run: every
+    // width that a draw call computes later must agree with this choice.
+    glyphs::init(&loaded.theme);
     let mut app = App::new(initial_session);
     app.set_data_dir(&data_dir);
     if let Some(message) = config_warning {

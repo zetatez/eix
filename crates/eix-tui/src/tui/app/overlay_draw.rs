@@ -1,6 +1,7 @@
 //! Rendering of cmdline, menus and overlay panels.
 
 use super::*;
+use crate::tui::glyphs;
 use crate::tui::syntax::CodeHighlighter;
 
 impl App {
@@ -30,7 +31,7 @@ impl App {
             ),
         ]);
         frame.render_widget(Paragraph::new(line).style(background), area);
-        let cursor = UnicodeWidthStr::width(&cmdline.text[..cmdline.cursor_byte()]) as u16;
+        let cursor = glyphs::width(&cmdline.text[..cmdline.cursor_byte()]) as u16;
         let max_x = area.x + area.width.saturating_sub(1);
         let x = (area.x + 1 + cursor).min(max_x);
         frame.set_cursor_position((x, area.y));
@@ -1003,7 +1004,7 @@ impl App {
                     picker
                         .items
                         .iter()
-                        .map(|item| UnicodeWidthStr::width(item.label.as_str()))
+                        .map(|item| glyphs::width(item.label.as_str()))
                         .max()
                         .unwrap_or(0)
                         .min(PICKER_LABEL_MAX)
@@ -1024,7 +1025,7 @@ impl App {
                                 .as_deref()
                                 .is_some_and(|detail| !detail.is_empty())
                         })
-                        .map(|item| UnicodeWidthStr::width(item.label.as_str()))
+                        .map(|item| glyphs::width(item.label.as_str()))
                         .max()
                         .unwrap_or(0)
                         .min(PICKER_LABEL_MAX)
@@ -1859,7 +1860,7 @@ fn reason_window(text: &str, cursor: usize, width: usize) -> (String, u16) {
     let chars: Vec<char> = text.chars().collect();
     let cursor = cursor.min(chars.len());
     let width = width.max(1);
-    let char_width = |ch: char| UnicodeWidthChar::width(ch).unwrap_or(0);
+    let char_width = |ch: char| glyphs::char_width(ch);
     let tail_width =
         |start: usize| -> usize { chars[start..].iter().map(|ch| char_width(*ch)).sum() };
 

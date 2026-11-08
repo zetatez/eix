@@ -883,6 +883,32 @@ pub struct ThemeConfig {
     pub preset: Option<String>,
     /// User-defined palettes keyed by name: `[theme.custom.<name>]`.
     pub custom: BTreeMap<String, CustomTheme>,
+    /// Which decorative glyph set the TUI paints: `auto` follows the locale.
+    pub glyphs: GlyphMode,
+    /// Read east-asian-ambiguous characters (`━ ● ▸`) as two cells, matching a
+    /// CJK font that renders them double-wide. Off keeps the Western reading.
+    pub ambiguous_wide: bool,
+}
+
+/// Decorative glyph set for the TUI. `auto` picks ASCII when the locale is not
+/// UTF-8 or `TERM=dumb`, and Unicode otherwise.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GlyphMode {
+    #[default]
+    Auto,
+    Ascii,
+    Unicode,
+}
+
+impl GlyphMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ascii => "ascii",
+            Self::Unicode => "unicode",
+        }
+    }
 }
 
 impl ThemeConfig {

@@ -4,6 +4,7 @@
 
 use super::super::*;
 use super::*;
+use crate::tui::glyphs;
 
 #[test]
 fn fuzzy_matches_subsequences() {
@@ -1226,7 +1227,7 @@ fn help_key_descriptions_align() {
         .expect("short key row");
     let column = |line: &str, needle: &str| {
         let index = line.find(needle).expect("description");
-        UnicodeWidthStr::width(&line[..index])
+        glyphs::width(&line[..index])
     };
     assert_eq!(
         column(long, "horizontal"),
@@ -1294,10 +1295,7 @@ fn picker_detail_columns_align_for_every_kind() {
         let column = |needle: &str| {
             rendered
                 .lines()
-                .find_map(|line| {
-                    line.find(needle)
-                        .map(|index| UnicodeWidthStr::width(&line[..index]))
-                })
+                .find_map(|line| line.find(needle).map(|index| glyphs::width(&line[..index])))
                 .unwrap_or_else(|| panic!("{kind:?}: missing {needle}\n{rendered}"))
         };
         let first = column("first");
@@ -1333,10 +1331,7 @@ fn session_picker_metadata_columns_align() {
     let column = |needle: &str| {
         rendered
             .lines()
-            .find_map(|line| {
-                line.find(needle)
-                    .map(|index| UnicodeWidthStr::width(&line[..index]))
-            })
+            .find_map(|line| line.find(needle).map(|index| glyphs::width(&line[..index])))
             .unwrap_or_else(|| panic!("missing {needle}\n{rendered}"))
     };
     assert_eq!(column("aaaaaaaa"), column("bbbbbbbb"), "{rendered}");

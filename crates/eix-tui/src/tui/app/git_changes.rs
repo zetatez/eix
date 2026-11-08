@@ -12,6 +12,7 @@
 //! never stalls the spinner.
 
 use super::*;
+use crate::tui::glyphs;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -422,7 +423,7 @@ fn band_header(
         }
         // Where this label starts and how wide it is, so a click on it can focus
         // the panel without the caller re-deriving the spacing.
-        let label_width = UnicodeWidthStr::width(panel.label()) as u16;
+        let label_width = glyphs::width(panel.label()) as u16;
         tabs.push((column, label_width, *panel));
         // The tab row names the panel; the cursor below is what has the focus.
         // Reversing the shown label made the header read as the selection.
@@ -441,7 +442,7 @@ fn band_header(
     }
     let used: usize = spans
         .iter()
-        .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+        .map(|span| glyphs::width(span.content.as_ref()))
         .sum();
     if used < width {
         // A trailing space keeps the last label off the rule.
@@ -2095,7 +2096,7 @@ impl App {
         } else {
             (subject.as_str(), input.input.cursor_byte(), inner.y)
         };
-        let cursor = UnicodeWidthStr::width(&text[..byte]) as u16;
+        let cursor = glyphs::width(&text[..byte]) as u16;
         frame.set_cursor_position((inner.x + cursor.min(inner.width.saturating_sub(1)), row));
     }
 
@@ -2185,7 +2186,7 @@ impl App {
             ),
             Rect::new(inner.x, inner.y, inner.width, 1),
         );
-        let cursor = UnicodeWidthStr::width(text.as_str()) as u16;
+        let cursor = glyphs::width(text.as_str()) as u16;
         frame.set_cursor_position((inner.x + cursor.min(inner.width.saturating_sub(1)), inner.y));
     }
 
@@ -6751,7 +6752,7 @@ impl App {
             spans.extend(truncate_line(line, inner_width).spans);
             let used: usize = spans
                 .iter()
-                .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+                .map(|span| glyphs::width(span.content.as_ref()))
                 .sum();
             if used < width - 1 {
                 spans.push(Span::raw(" ".repeat(width - 1 - used)));
@@ -6806,7 +6807,7 @@ fn dir_line(
     } else {
         String::new()
     };
-    let reserve = UnicodeWidthStr::width(counts.as_str());
+    let reserve = glyphs::width(counts.as_str());
     let indent = depth * 2;
     // indent + glyph + space, then the counts and the gap before them.
     let room = width
@@ -6839,7 +6840,7 @@ fn dir_line(
     if !counts.is_empty() {
         let shown = spans
             .iter()
-            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .map(|span| glyphs::width(span.content.as_ref()))
             .sum::<usize>();
         let pad = width.saturating_sub(shown + reserve);
         if pad > 0 {
@@ -6868,7 +6869,7 @@ fn branch_line(row: &BranchRow, selected: bool, width: usize, theme: Theme) -> L
         (0, behind) => format!(" ↓{behind}"),
         (ahead, behind) => format!(" ↑{ahead} ↓{behind}"),
     };
-    let reserved = UnicodeWidthStr::width(marker) + UnicodeWidthStr::width(track.as_str());
+    let reserved = glyphs::width(marker) + glyphs::width(track.as_str());
     let room = width.saturating_sub(reserved).max(1);
     let mut spans = vec![
         Span::styled(
@@ -6912,8 +6913,8 @@ fn commit_line(
     // The date is the optional tail; drop it before the subject when narrow.
     let marker = if yanked { "● " } else { "  " };
     let date = truncate(&row.date, width / 3);
-    let hash_width = UnicodeWidthStr::width(marker) + row.short.chars().count() + 1;
-    let date_width = UnicodeWidthStr::width(date.as_str()) + usize::from(!date.is_empty());
+    let hash_width = glyphs::width(marker) + row.short.chars().count() + 1;
+    let date_width = glyphs::width(date.as_str()) + usize::from(!date.is_empty());
     let room = width.saturating_sub(hash_width + date_width).max(1);
     let mut spans = Vec::with_capacity(4);
     spans.push(if yanked {
@@ -6945,7 +6946,7 @@ fn commit_line(
     } else {
         format!("({}) ", truncate(&row.refs, room / 2))
     };
-    let refs_width = UnicodeWidthStr::width(refs.as_str());
+    let refs_width = glyphs::width(refs.as_str());
     spans.extend([
         Span::styled(format!("{} ", row.short), Style::default().fg(hash_color)),
         Span::styled(refs, Style::default().fg(composer_success(theme))),
@@ -6957,9 +6958,9 @@ fn commit_line(
     if !date.is_empty() && width > 24 {
         let shown = spans
             .iter()
-            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .map(|span| glyphs::width(span.content.as_ref()))
             .sum::<usize>();
-        let pad = width.saturating_sub(shown + UnicodeWidthStr::width(date.as_str()));
+        let pad = width.saturating_sub(shown + glyphs::width(date.as_str()));
         if pad > 0 {
             spans.push(Span::raw(" ".repeat(pad)));
         }
@@ -6982,7 +6983,7 @@ fn commit_line(
 fn stash_line(row: &StashRow, selected: bool, width: usize, theme: Theme) -> Line<'static> {
     let reference = format!("{} ", row.reference);
     let room = width
-        .saturating_sub(UnicodeWidthStr::width(reference.as_str()))
+        .saturating_sub(glyphs::width(reference.as_str()))
         .max(1);
     let spans = vec![
         Span::styled(reference, Style::default().fg(composer_accent(theme))),
@@ -7015,7 +7016,7 @@ fn file_line(
     } else {
         String::new()
     };
-    let reserve = UnicodeWidthStr::width(counts.as_str());
+    let reserve = glyphs::width(counts.as_str());
     // indent + letter + space, then the counts and the gap before them.
     let room = width
         .saturating_sub(depth * 2 + 2 + reserve + usize::from(reserve > 0))
@@ -7051,7 +7052,7 @@ fn file_line(
     if change.counted {
         let shown = spans
             .iter()
-            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .map(|span| glyphs::width(span.content.as_ref()))
             .sum::<usize>();
         let pad = width.saturating_sub(shown + reserve);
         if pad > 0 {
@@ -7647,7 +7648,7 @@ fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'st
         if removed.is_empty() && added.is_empty() {
             // Context: the same text on both sides, so the columns stay aligned.
             let text = &lines[index];
-            let pad = " ".repeat(half.saturating_sub(UnicodeWidthStr::width(text.as_str())));
+            let pad = " ".repeat(half.saturating_sub(glyphs::width(text.as_str())));
             rows.push(Line::from(vec![
                 Span::styled(
                     truncate(text, half),
@@ -7666,7 +7667,7 @@ fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'st
         for row in 0..removed.len().max(added.len()) {
             let left = removed.get(row).map(String::as_str).unwrap_or_default();
             let right = added.get(row).map(String::as_str).unwrap_or_default();
-            let pad = " ".repeat(half.saturating_sub(UnicodeWidthStr::width(left)));
+            let pad = " ".repeat(half.saturating_sub(glyphs::width(left)));
             rows.push(Line::from(vec![
                 Span::styled(
                     truncate(left, half),
@@ -7694,14 +7695,14 @@ fn shift_left(line: Line<'static>, skip: usize) -> Line<'static> {
     let mut left = skip;
     let mut spans = Vec::new();
     for span in line.spans {
-        let width = UnicodeWidthStr::width(span.content.as_ref());
+        let width = glyphs::width(span.content.as_ref());
         if left >= width {
             left -= width;
             continue;
         }
         let mut kept = String::new();
         for character in span.content.chars() {
-            let cell = UnicodeWidthStr::width(character.to_string().as_str());
+            let cell = glyphs::width(character.to_string().as_str());
             if left > 0 {
                 // A wide character the edge cuts through goes whole.
                 left = left.saturating_sub(cell);

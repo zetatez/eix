@@ -4,6 +4,7 @@
 
 use super::super::*;
 use super::*;
+use crate::tui::glyphs;
 
 #[test]
 fn command_palette_ids_are_unique() {
@@ -305,10 +306,7 @@ fn command_palette_aligns_descriptions() {
     let column = |needle: &str| {
         rendered
             .lines()
-            .find_map(|line| {
-                line.find(needle)
-                    .map(|index| UnicodeWidthStr::width(&line[..index]))
-            })
+            .find_map(|line| line.find(needle).map(|index| glyphs::width(&line[..index])))
             .expect("command description")
     };
     assert_eq!(

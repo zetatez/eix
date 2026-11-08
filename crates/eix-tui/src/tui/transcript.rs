@@ -7,6 +7,7 @@
 //! streaming live under a synthetic [`FoldId::Live`] key so they collapse once
 //! the turn is stored.
 
+use super::glyphs;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,6 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use serde::Deserialize;
 use serde_json::Value;
-use unicode_width::UnicodeWidthStr;
 
 use super::app::{tool_call_summary, truncate, wrap_text};
 use super::markdown;
@@ -1588,7 +1588,7 @@ fn image_label(attachment: &ImageAttachment) -> &str {
 /// A one-line status note (context changes, errors).
 fn note(out: &mut Transcript, marker: char, text: &str, color: Color, width: usize) {
     let prefix = format!("  {marker} ");
-    let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+    let prefix_width = glyphs::width(prefix.as_str());
     let style = Style::default().fg(color);
     let wrapped = wrap_text(text, width.saturating_sub(prefix_width).max(1));
     for (index, segment) in wrapped.into_iter().enumerate() {
@@ -1913,7 +1913,7 @@ fn rich_text_inner(
     images: bool,
     raw: bool,
 ) -> Rich {
-    let prefix_width = UnicodeWidthStr::width(prefix);
+    let prefix_width = glyphs::width(prefix);
     let avail = width.saturating_sub(prefix_width).max(1);
     let mut rich = Rich {
         lines: Vec::new(),
@@ -2148,7 +2148,7 @@ fn subagent_block(
         subagent.name.as_str()
     };
     let prefix = format!("  {dot} ↳ ");
-    let prefix_width = UnicodeWidthStr::width(prefix.as_str());
+    let prefix_width = glyphs::width(prefix.as_str());
     let label_width = label.len() + 3; // " · " + label
     let name = truncate(
         name,
@@ -2229,7 +2229,7 @@ fn subagent_window(
             .map(|(text, thinking)| (text.as_str(), *thinking))
             .unwrap_or(("", false));
         let text = truncate(text, inner_width);
-        let padding = inner_width.saturating_sub(UnicodeWidthStr::width(text.as_str()));
+        let padding = inner_width.saturating_sub(glyphs::width(text.as_str()));
         let style = if text.is_empty() || text == "waiting for agent…" {
             dim(theme)
         } else if thinking {
@@ -2490,7 +2490,7 @@ fn queued_prompt(
     } else {
         "  ⏳ queued  "
     };
-    let prefix_width = UnicodeWidthStr::width(prefix);
+    let prefix_width = glyphs::width(prefix);
     let mut head = Style::default().fg(theme.function.unwrap_or(WARN));
     let mut body = dim(theme);
     if prompt.cancelled {
@@ -2538,7 +2538,7 @@ fn tool_summary(block: &ToolBlock) -> String {
 /// Pad an icon to the fixed two-cell column used by tool headers. Emoji and
 /// plain glyphs mix widths, so the padding is measured instead of assumed.
 fn icon_cell(icon: &str) -> String {
-    let pad = 2usize.saturating_sub(UnicodeWidthStr::width(icon));
+    let pad = 2usize.saturating_sub(glyphs::width(icon));
     format!("{icon}{} ", " ".repeat(pad))
 }
 
@@ -3282,10 +3282,10 @@ mod tests {
 
     #[test]
     fn icon_cell_keeps_a_two_cell_column() {
-        assert_eq!(UnicodeWidthStr::width(THINKING_ICON), 1);
-        assert_eq!(UnicodeWidthStr::width(icon_cell("▤").as_str()), 3);
-        assert_eq!(UnicodeWidthStr::width(icon_cell(">_").as_str()), 3);
-        assert_eq!(UnicodeWidthStr::width(icon_cell("⑂").as_str()), 3);
+        assert_eq!(glyphs::width(THINKING_ICON), 1);
+        assert_eq!(glyphs::width(icon_cell("▤").as_str()), 3);
+        assert_eq!(glyphs::width(icon_cell(">_").as_str()), 3);
+        assert_eq!(glyphs::width(icon_cell("⑂").as_str()), 3);
     }
 
     #[test]

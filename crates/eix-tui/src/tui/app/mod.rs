@@ -3,6 +3,7 @@
 //! The prompt is a self-contained Vim-style editor (see [`super::editor`]);
 //! there is no embedded editor process.
 
+use crate::tui::glyphs;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -31,7 +32,6 @@ use ratatui::Frame;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::mpsc::UnboundedSender;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::controller::{Command, Event};
 use super::diff::DiffRow;
@@ -4004,7 +4004,7 @@ pub(super) fn wrap_text(text: &str, width: usize) -> Vec<String> {
         let mut current = String::new();
         let mut current_width = 0;
         for ch in line.chars() {
-            let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let ch_width = glyphs::char_width(ch);
             if current_width + ch_width > width && !current.is_empty() {
                 out.push(std::mem::take(&mut current));
                 current_width = 0;
@@ -4686,7 +4686,7 @@ fn draw_help(
         .iter()
         .filter(|section| scope.is_none_or(|scope| scope == section.scope))
         .flat_map(|section| section.entries.iter())
-        .map(|entry| UnicodeWidthStr::width(entry.key))
+        .map(|entry| glyphs::width(entry.key))
         .max()
         .unwrap_or(0)
         .min(HELP_KEY_MAX);
@@ -4751,7 +4751,7 @@ fn draw_help(
                         .take_while(|row| !matches!(row, HelpRow::Section(_)))
                         .filter(|row| matches!(row, HelpRow::Entry(_)))
                         .count();
-                    let used = 2 + UnicodeWidthStr::width(*title) + 2;
+                    let used = 2 + glyphs::width(*title) + 2;
                     let rule = width.saturating_sub(used + count.to_string().len() + 1);
                     Line::from(vec![
                         Span::styled("▍ ", Style::default().fg(accent)),
@@ -4767,7 +4767,7 @@ fn draw_help(
                     let is_selected = ordinal == selected;
                     ordinal += 1;
                     let key = pad_to(&truncate(entry.key, key_width), key_width);
-                    let used = 2 + key_width + 1 + UnicodeWidthStr::width(entry.description);
+                    let used = 2 + key_width + 1 + glyphs::width(entry.description);
                     let mut line = Line::from(vec![
                         Span::styled(
                             if is_selected { "› " } else { "  " },
@@ -5303,7 +5303,7 @@ impl App {
         let risk_label = format!("  [{risk}]");
         let prefix_width = 2; // "⚠ "
         let body_width = inner
-            .saturating_sub(prefix_width + UnicodeWidthStr::width(risk_label.as_str()))
+            .saturating_sub(prefix_width + glyphs::width(risk_label.as_str()))
             .max(8);
         let mut summary_lines = wrap_text(body, body_width);
         let max_height = area.height.saturating_sub(1) as usize;
@@ -5680,13 +5680,7 @@ fn draw_input_card(frame: &mut Frame, area: Rect, pending: &PendingInput, theme:
 
 /// Pad a single-line string with spaces to `width` terminal cells.
 fn pad_to(text: &str, width: usize) -> String {
-    let used = UnicodeWidthStr::width(text);
-    let mut out = String::with_capacity(text.len() + width.saturating_sub(used));
-    out.push_str(text);
-    for _ in used..width {
-        out.push(' ');
-    }
-    out
+    glyphs::pad(text, width)
 }
 
 fn diff_line_style(line: &str, theme: Theme) -> Style {
@@ -5944,24 +5938,7 @@ fn origin_marker(session: &Session) -> &'static str {
 }
 
 pub(super) fn truncate(text: &str, max: usize) -> String {
-    if max == 0 {
-        return String::new();
-    }
-    if UnicodeWidthStr::width(text) <= max {
-        return text.to_string();
-    }
-    let mut out = String::new();
-    let mut width = 0;
-    for ch in text.chars() {
-        let ch_width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width + ch_width + 1 > max {
-            break;
-        }
-        out.push(ch);
-        width += ch_width;
-    }
-    out.push('…');
-    out
+    glyphs::truncate(text, max)
 }
 
 /// The prompt is deliberately transparent: its chrome paints text and borders
@@ -6223,28 +6200,7 @@ fn uses_terminal_palette(theme: Theme) -> bool {
 }
 
 fn truncate_line(line: Line<'static>, width: usize) -> Line<'static> {
-    if width == 0 {
-        return Line::default();
-    }
-    let mut used = 0usize;
-    let mut spans = Vec::new();
-    for span in line.spans {
-        let span_width = UnicodeWidthStr::width(span.content.as_ref());
-        if used + span_width <= width {
-            used += span_width;
-            spans.push(span);
-            continue;
-        }
-        let remaining = width.saturating_sub(used);
-        if remaining > 0 {
-            spans.push(Span::styled(
-                truncate(span.content.as_ref(), remaining),
-                span.style,
-            ));
-        }
-        break;
-    }
-    Line::from(spans)
+    glyphs::clip_line(line, width)
 }
 
 fn text_line(line: &Line<'static>) -> String {
@@ -6321,7 +6277,7 @@ fn slice_cells(text: &str, start: usize, end: usize) -> String {
     let mut out = String::new();
     let mut column = 0usize;
     for ch in text.chars() {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let width = glyphs::char_width(ch);
         let selected = if width == 0 {
             column >= start && column < end
         } else {
@@ -6373,7 +6329,7 @@ fn highlight_line(line: &Line<'static>, start: usize, end: usize) -> Line<'stati
         let mut run = String::new();
         let mut selected_run = false;
         for ch in span.content.chars() {
-            let width = UnicodeWidthChar::width(ch).unwrap_or(0);
+            let width = glyphs::char_width(ch);
             let selected = if width == 0 {
                 column >= start && column < end
             } else {
