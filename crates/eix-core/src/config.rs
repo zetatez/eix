@@ -1057,7 +1057,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 37] = [
+pub const THEME_PRESETS: [ThemePreset; 35] = [
     ThemePreset {
         name: "light-ayu",
         description: "Ayu Light (readability adapted)",
@@ -1406,42 +1406,6 @@ pub const THEME_PRESETS: [ThemePreset; 37] = [
         stripe: None,
     },
     ThemePreset {
-        name: "light-nord",
-        description: "Nord Light (readability adapted)",
-        // nordtheme/nord: nord6 #eceff4 page, nord0 #2e3440 ink,
-        // nord3 #4c566a comments, nord14 #a3be8c green, nord10 #5e81ac blue,
-        // nord11 #bf616a red. The accent trio is tuned for dark pages, so on
-        // nord6 the green, blue and red are darkened until they clear 4.5:1.
-        background: Some("#eceff4"),
-        normal: Some("#2e3440"),
-        comment: Some("#4c566a"),
-        string: Some("#5d6c50"),
-        function: Some("#4d6a8d"),
-        error: Some("#9e5057"),
-        diff_add: Some("#5d6c50"),
-        diff_delete: Some("#9e5057"),
-        panel: Some("#e5e9f0"),
-        stripe: None,
-    },
-    ThemePreset {
-        name: "dark-nord",
-        description: "Nord Dark (readability adapted)",
-        // The same Nord roles on nord0 #2e3440: nord4 #d8dee9 ink,
-        // nord8 #88c0d0 functions, nord14 #a3be8c strings, nord1 #3b4252
-        // panels. nord3 #4c566a is only 1.7:1 here, so comments are lifted to
-        // a readable grey and the red accent is softened until it clears 4.5:1.
-        background: Some("#2e3440"),
-        normal: Some("#d8dee9"),
-        comment: Some("#9da2ad"),
-        string: Some("#a3be8c"),
-        function: Some("#88c0d0"),
-        error: Some("#d29097"),
-        diff_add: Some("#a3be8c"),
-        diff_delete: Some("#d29097"),
-        panel: Some("#3b4252"),
-        stripe: None,
-    },
-    ThemePreset {
         name: "light-ocean",
         description: "Ocean (sunlit swell, sea foam)",
         // Sun on open water: the page is sea foam, the body text is the deep
@@ -1526,7 +1490,7 @@ pub const THEME_PRESETS: [ThemePreset; 37] = [
         description: "Vim PeachPuff (readability adapted)",
         // Vim's $VIMRUNTIME/colors/peachpuff.vim with X11 names: Normal is
         // Black on PeachPuff #ffdab9, Comment #406090, Constant #c00058,
-        // Identifier #2e8b57, Statement #a52a2a, Visual Wheat #f5deb3.
+        // Identifier #2e8b57, Statement #a52a2a.
         // SeaGreen is only 3.2:1 on the peach page, so it is darkened one step
         // to #23704a; the other accents already clear 4.5:1 unchanged.
         background: Some("#ffdab9"),
@@ -1538,9 +1502,8 @@ pub const THEME_PRESETS: [ThemePreset; 37] = [
         diff_add: Some("#23704a"),
         diff_delete: Some("#a52a2a"),
         panel: Some("#ffe4c4"),
-        // Visual's Wheat #f5deb3 is the same lightness as the page (1.00:1),
-        // so the rule keeps its tint but is lifted until it reads as a row.
-        stripe: Some("#fbe9cd"),
+        // The peach page stays flat: no alternate-row rule, unlike Cornell.
+        stripe: None,
     },
     ThemePreset {
         name: "dark-ron",
@@ -5767,7 +5730,6 @@ persistent_mode = true
             "monokai",
             "sublime-mariana",
             "rose-pine-dawn",
-            "nord",
             "dracula",
             "delek",
             "peachpuff",
@@ -5792,12 +5754,10 @@ persistent_mode = true
     #[test]
     fn the_new_light_and_dark_pairs_resolve_to_their_palette() {
         // The two gruvbox/solarized light halves complete pairs whose dark
-        // half already shipped; Nord joins as a full pair.
+        // half already shipped.
         for name in [
             "light-solarized",
             "light-gruvbox",
-            "light-nord",
-            "dark-nord",
             "light-peachpuff",
             "dark-molokai",
         ] {
@@ -5888,6 +5848,21 @@ persistent_mode = true
     }
 
     #[test]
+    fn only_the_cornell_presets_paint_a_ruled_page() {
+        // `stripe` is the ruled-paper treatment rather than a palette slot: the
+        // Cornell presets own it, and every other preset - PeachPuff included -
+        // renders its page as a flat fill.
+        for preset in &THEME_PRESETS {
+            assert_eq!(
+                preset.stripe.is_some(),
+                preset.name.ends_with("-cornell"),
+                "{} must only stripe when it is a Cornell preset",
+                preset.name
+            );
+        }
+    }
+
+    #[test]
     fn readability_presets_have_readable_text_on_their_backgrounds() {
         fn luminance(value: &str) -> f64 {
             let Some(ThemeColor::Rgb(red, green, blue)) = ThemeColor::parse(value) else {
@@ -5921,8 +5896,6 @@ persistent_mode = true
             "dark-ocean",
             "light-solarized",
             "light-gruvbox",
-            "light-nord",
-            "dark-nord",
             "light-peachpuff",
             "dark-molokai",
         ] {

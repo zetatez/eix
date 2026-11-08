@@ -64,7 +64,7 @@ fn colorscheme_command_opens_picker_and_escape_restores() {
     assert!(app.theme_picker_backup.is_none());
 
     // Colorscheme arguments no longer switch directly; the picker is the only path.
-    assert!(app.handle_prompt_command("/colorscheme nord", &tx));
+    assert!(app.handle_prompt_command("/colorscheme dark-github", &tx));
     assert!(app.picker.is_none());
     assert!(app
         .error
