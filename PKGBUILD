@@ -29,10 +29,14 @@ package() {
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 DESIGN.md "$pkgdir/usr/share/doc/$pkgname/DESIGN.md"
   install -Dm644 docs/nvim.md "$pkgdir/usr/share/doc/$pkgname/docs/nvim.md"
-  install -Dm644 assets/icon/eix.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/eix.svg"
-  install -Dm644 assets/icon/eix.desktop "$pkgdir/usr/share/applications/eix.desktop"
-  for size in 16 22 24 32 48 64 128 256 512; do
-    install -Dm644 "assets/icon/png/eix-$size.png" \
-      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/eix.png"
-  done
+  # Icon sources are not shipped in this checkout; install them when present so
+  # packaging still produces the binaries otherwise.
+  if [ -d assets/icon ]; then
+    install -Dm644 assets/icon/eix.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/eix.svg"
+    install -Dm644 assets/icon/eix.desktop "$pkgdir/usr/share/applications/eix.desktop"
+    for size in 16 22 24 32 48 64 128 256 512; do
+      install -Dm644 "assets/icon/png/eix-$size.png" \
+        "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/eix.png"
+    done
+  fi
 }

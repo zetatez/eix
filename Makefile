@@ -118,12 +118,17 @@ SKIP_BUILD ?=
 BUILD_DEPS = $(if $(SKIP_BUILD),,build-release)
 
 # $(call stage-icons,share_dir): hicolor PNGs, the SVG master, and the entry.
+#
+# The icon sources are not part of this checkout, so staging them is skipped
+# when they are absent instead of failing the install that ships the binaries.
 ICON_SIZES := 16 22 24 32 48 64 128 256 512
-stage-icons = install -Dm0644 assets/icon/eix.svg '$(1)/icons/hicolor/scalable/apps/eix.svg' \
-	&& install -Dm0644 assets/icon/eix.desktop '$(1)/applications/eix.desktop' \
-	&& for size in $(ICON_SIZES); do \
-		install -Dm0644 assets/icon/png/eix-$$size.png '$(1)/icons/hicolor/'$${size}x$${size}'/apps/eix.png'; \
-	done
+stage-icons = if [ -d assets/icon ]; then \
+		install -Dm0644 assets/icon/eix.svg '$(1)/icons/hicolor/scalable/apps/eix.svg' \
+		&& install -Dm0644 assets/icon/eix.desktop '$(1)/applications/eix.desktop' \
+		&& for size in $(ICON_SIZES); do \
+			install -Dm0644 assets/icon/png/eix-$$size.png '$(1)/icons/hicolor/'$${size}x$${size}'/apps/eix.png'; \
+		done; \
+	fi
 
 # $(call stage,bin_dir,doc_dir[,share_dir]): install release binaries, docs, and
 # (when share_dir is given) the launcher icon into a tree.
@@ -195,7 +200,10 @@ install: build-install ## Install eix/eixd to PREFIX/bin (fast incremental build
 	@printf 'installed eix and eixd to %s (icons in %s)\n' '$(BINDIR)' '$(PREFIX)/share'
 
 icons: ## Regenerate the launcher icon PNG/ICNS/ICO from assets/icon/*.svg
-	@scripts/icons.sh
+	@if [ -x scripts/icons.sh ]; then scripts/icons.sh; else \
+		printf 'icon sources are not in this checkout (assets/icon and scripts/icons.sh are absent)\n' >&2; \
+		exit 1; \
+	fi
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
