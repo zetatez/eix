@@ -1233,6 +1233,52 @@ async fn rereading_tool_provider(
     }
 }
 
+/// Answers the first two requests with `list_tasks`, then finishes. The second
+/// call is the polling loop the daemon must refuse.
+async fn polling_list_tasks_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let round = {
+                let mut bodies = bodies.lock().await;
+                bodies.push(body);
+                bodies.len() - 1
+            };
+            let chunk = if round < 2 {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": format!("call_{round}"),
+                                "type": "function",
+                                "function": {"name": "list_tasks", "arguments": "{}"},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+            } else {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {"content": "waiting for the task to finish"},
+                        "finish_reason": "stop",
+                    }],
+                })
+            };
+            write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        });
+    }
+}
+
 /// There is no fixed round cap: the model keeps going past the old 64-round
 /// limit and ends the turn by returning a normal answer.
 #[tokio::test]
@@ -14775,6 +14821,10 @@ async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
         "board missing from the turn"
     );
     assert!(sent.contains("wire the retry path"), "{sent}");
+    assert!(
+        sent.contains("Do not poll") && sent.contains("end the turn"),
+        "the board must tell the coordinator to stop instead of polling: {sent}"
+    );
     let attached: AttachResult = client
         .request(
             "session.attach",
@@ -14788,6 +14838,93 @@ async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
                     .is_ok_and(|payload| payload.text.contains("Task board update"))
         }),
         "the board notice is transient; it must not be persisted as a user message"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_coordinator_cannot_poll_the_board_twice_in_one_turn() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-no-poll");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(polling_list_tasks_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": coordinator_id, "text": "what is running?"}),
+        )
+        .await?;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(notification.params["error"].is_null());
+            break;
+        }
+    }
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 100}),
+        )
+        .await?;
+    let results: Vec<_> = attached
+        .events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::ToolResult && event.payload["tool"] == "list_tasks"
+        })
+        .collect();
+    assert_eq!(
+        results.len(),
+        2,
+        "expected one allowed and one refused call"
+    );
+    assert_eq!(results[0].payload["ok"], true, "first read may be allowed");
+    assert_eq!(
+        results[1].payload["ok"], false,
+        "a second read in the same turn is polling"
+    );
+    assert_eq!(results[1].payload["denied"], true);
+    assert!(
+        results[1].payload["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("do not poll"),
+        "refusal was: {}",
+        results[1].payload
     );
 
     daemon.abort();

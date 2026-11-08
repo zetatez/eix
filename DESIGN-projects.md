@@ -305,7 +305,9 @@ struct Task {
 - **只在终态汇报，不按定时器轮询**：任务进入终态时 `note_project_task` 写入事件并通过 wake
   channel 启动协调者 turn（2 秒去抖，合并同一批完成，一次 turn 看整板）。除此之外 daemon
   不读任务板；用户开口时 `coordinator_turn_notice` 在 turn 开始注入当前任务板，这就是
-  「用户问进度」的路径。可选的 `[projects] task_timeout_secs`（默认 0 = 关）是停滞保护：
+  「用户问进度」的路径。角色提示与任务板结尾都明确要求：下发后结束 turn，不要在同一 turn
+  里反复 `list_tasks`，也不要派生“等待/轮询”任务；`list_tasks` 只用于用户主动要求板外细节。
+  可选的 `[projects] task_timeout_secs`（默认 0 = 关）是停滞保护：
   超过时限的 running 任务走既有取消路径并以 `timed out after Ns` 通知协调者，不是进度轮询。
 - **可随时切过去对话**：`/project` 页面 `Tab` 在「子会话条 → 收件箱 → 输入框」之间循环，
   `Enter` 或点击子会话框把那个 session 开到新 pane；底部输入框直接给它发 prompt。

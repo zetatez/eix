@@ -635,6 +635,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         task_dispatch: Mutex::new(()),
         coordinator_lock: Mutex::new(()),
         project_wake,
+        board_reads: std::sync::Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
         idempotent: std::sync::Mutex::new(HashMap::new()),
@@ -1071,6 +1072,9 @@ pub(crate) struct Daemon {
     /// channel lets synchronous completion paths notify without holding an
     /// `Arc<Daemon>`.
     project_wake: mpsc::UnboundedSender<String>,
+    /// Last turn in which each coordinator called `list_tasks`, with its count.
+    /// The board is already injected at turn start, so a second call is polling.
+    board_reads: std::sync::Mutex<HashMap<SessionId, (String, u32)>>,
     /// In-flight turns, used for busy checks and cancellation.
     turns: Mutex<HashMap<SessionId, Arc<AtomicBool>>>,
     /// Last `turn.completed` payload per session. `session.wait` consults it so
@@ -3200,7 +3204,10 @@ impl Daemon {
         if let Err(err) = self
             .submit_or_queue(SubmitParams {
                 session_id: coordinator.id.clone(),
-                text: "A task reached a terminal state. Review the board above and decide the next action.".to_string(),
+                text:
+                    "A task reached a terminal state. Act on the board above; if other tasks are \
+                       still running or queued, end the turn and wait for the next note."
+                        .to_string(),
                 images: Vec::new(),
             })
             .await
@@ -3370,8 +3377,11 @@ impl Daemon {
             );
         }
         out.push_str(
-            "\n\nDecide what to do next: inspect with `list_tasks`, dispatch queued work with \
-             `route_task`, add a task with `spawn_task`, cancel a mistaken or stuck task with \
+            "\n\nDo not poll: a queued or running task will wake you when it reaches a terminal \
+             state, so end the turn instead of calling `list_tasks` again or spawning a task that \
+             waits or polls. Answer a progress question from this board; use `list_tasks` only \
+             when the user asks for detail that is not shown here. Otherwise dispatch queued work \
+             with `route_task`, add a task with `spawn_task`, cancel a mistaken or stuck task with \
              `cancel_task`, or record status with `report`. Do not edit files.",
         );
         Ok(out)
@@ -11694,6 +11704,49 @@ impl Daemon {
         // mutating calls are serialized by the workspace write lock, and an
         // `ask` is forwarded to the parent's approval card below.
         let session = self.require_session(session_id)?;
+        // A coordinator already received the board at the start of this turn.
+        // A second read in the same turn is polling, not new information; refuse
+        // it so the model ends the turn and waits for a terminal-state wake.
+        if tool == "list_tasks" && session.is_coordinator() {
+            let repeated = {
+                let mut reads = self
+                    .board_reads
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                match reads.get_mut(session_id) {
+                    Some((seen_turn, count)) if seen_turn == turn_id => {
+                        *count += 1;
+                        *count > 1
+                    }
+                    _ => {
+                        reads.insert(session_id.to_string(), (turn_id.to_string(), 1));
+                        false
+                    }
+                }
+            };
+            if repeated {
+                let output = "list_tasks was already called in this turn. The task board is \
+                              injected at the start of every turn, so do not poll: end the turn \
+                              and wait for a terminal-state notification, or answer the user from \
+                              the board already shown."
+                    .to_string();
+                self.record_tool_result(session_id, call, false, true, &output, 0)?;
+                self.emit_value(
+                    "tool.completed",
+                    json!({
+                        "session_id": session_id,
+                        "turn_id": turn_id,
+                        "call_id": call.id,
+                        "tool": tool,
+                        "ok": false,
+                        "denied": true,
+                        "duration_ms": 0,
+                    }),
+                );
+                messages.push(ChatMessage::tool(call.id.clone(), output));
+                return Ok(());
+            }
+        }
         let mode = self.session_mode(&session);
         let session_rules = self.session_rules(&session).await;
         let mut decision = {
@@ -18516,6 +18569,11 @@ fn coordinator_note(config: &Config) -> String {
          why it cannot be routed. Use `spawn_worker` when the project has no worker. When work \
          finishes, read the result and verify it against the task before declaring the project \
          done.\n\
+         After dispatching, stop. A queued or running task wakes you when it reaches a terminal \
+         state, so do not poll: never call `list_tasks` repeatedly in one turn, and never spawn a \
+         task whose job is to wait, sleep, or poll another task. If the user asks for progress, \
+         answer from the board already shown at the start of this turn. End the turn while work \
+         is still in flight.\n\
          Sandbox: {}; network: {}.",
         config.tools.sandbox.as_str(),
         if network_allowed(config) {

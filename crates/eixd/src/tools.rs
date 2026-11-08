@@ -491,8 +491,9 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                 ToolDefinition::function(
                     "list_tasks",
                     "Return this project's task board as JSON: id, title, state, attempts, session, \
-                     blocked reason, and the worker's final result. Use it when a board notice is \
-                     stale, for example after dispatching several tasks in one turn.",
+                     blocked reason, and the worker's final result. The board is already injected \
+                     at the start of every turn; call this only when the user asks for detail that \
+                     is not shown there. Never poll a running task.",
                     json!({"type": "object", "properties": {}}),
                 ),
                 ToolDefinition::function(
