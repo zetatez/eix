@@ -636,6 +636,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         coordinator_lock: Mutex::new(()),
         project_wake,
         project_reported: std::sync::Mutex::new(HashMap::new()),
+        pending_wakes: std::sync::Mutex::new(HashMap::new()),
         report_only_turns: std::sync::Mutex::new(HashMap::new()),
         board_reads: std::sync::Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
@@ -1077,6 +1078,9 @@ pub(crate) struct Daemon {
     /// Last timestamp already included in a coordinator wake. Prevents the same
     /// finished task from being re-reported on every wake.
     project_reported: std::sync::Mutex<HashMap<String, i64>>,
+    /// Reported projects whose coordinator was busy. The wake is replayed when
+    /// that turn ends, so a completion landing during a user turn is not lost.
+    pending_wakes: std::sync::Mutex<HashMap<String, WakeReason>>,
     /// Turns started automatically to report verified `Done` work. They are
     /// report-only: routing tools are refused so a finished batch cannot grow
     /// a second verification round.
@@ -1705,6 +1709,23 @@ impl Daemon {
                                 task.title, updated.attempts
                             ),
                         );
+                    }
+                }
+            }
+            // A report that arrived while this coordinator turn was running
+            // was parked instead of dropped. Replay it now that the turn is
+            // over, so a batch does not wait for the user's next message.
+            if let Ok(Some(session)) = self.store.get_session(session_id) {
+                if session.is_coordinator() {
+                    if let Some(project_id) = session.project_id.as_deref() {
+                        let pending = self
+                            .pending_wakes
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.remove(project_id));
+                        if let Some(reason) = pending {
+                            let _ = self.project_wake.send((project_id.to_string(), reason));
+                        }
                     }
                 }
             }
@@ -3223,11 +3244,18 @@ impl Daemon {
             return Ok(());
         };
         if coordinator.status.is_busy() {
-            // Its current turn will read the note; a second prompt would only
-            // queue behind work already in flight.
+            // Do not drop the report: remember it and replay when this turn
+            // ends. A user turn that was already running may have started
+            // before the task finished, so it has no note to read.
+            if let Ok(mut pending) = self.pending_wakes.lock() {
+                let entry = pending.entry(project_id.to_string()).or_insert(reason);
+                if reason == WakeReason::Act {
+                    *entry = WakeReason::Act;
+                }
+            }
             return Ok(());
         }
-        let (text, reported_through) = self.coordinator_wake_text(project_id, reason)?;
+        let (text, reported_through) = self.coordinator_wake_text(project_id, reason).await?;
         let submitted = self
             .submit_or_queue(SubmitParams {
                 session_id: coordinator.id.clone(),
@@ -3265,7 +3293,11 @@ impl Daemon {
     /// then sometimes spawn a verification task. Inlining the worker reports
     /// removes the reason to call any tool at all: the coordinator only has to
     /// relay the outcome (or decide on a failure).
-    fn coordinator_wake_text(&self, project_id: &str, reason: WakeReason) -> Result<(String, i64)> {
+    async fn coordinator_wake_text(
+        &self,
+        project_id: &str,
+        reason: WakeReason,
+    ) -> Result<(String, i64)> {
         let since = self
             .project_reported
             .lock()
@@ -3324,6 +3356,54 @@ impl Daemon {
             text.push_str(
                 "\n\nNo new terminal result was found; use the board injected at the start of \
                  this turn.",
+            );
+        }
+        // Cards are the other reason a coordinator turn exists. A worker that
+        // is blocked on an approval or a question cannot finish until someone
+        // answers, so include the exact card instead of making the coordinator
+        // go looking for it.
+        let inbox = self.project_inbox(project_id).await?;
+        let cards: Vec<&eix_core::ProjectInboxItem> = inbox
+            .items
+            .iter()
+            .filter(|item| item.kind == "tool" || item.kind == "input")
+            .collect();
+        if !cards.is_empty() {
+            text.push_str("\n\nPending cards (a worker is blocked until these are answered):");
+            for item in cards.iter().take(10) {
+                let queued = if item.queued { " · queued" } else { "" };
+                text.push_str(&format!(
+                    "\n- {} · {} · session {}{queued} · id {}",
+                    item.kind, item.session_name, item.session_id, item.id
+                ));
+                if item.kind == "tool" {
+                    text.push_str(&format!("\n  tool {}: {}", item.tool, item.summary));
+                } else {
+                    let questions = self.inputs.lock().await;
+                    if let Some(pending) = questions.get(&item.session_id) {
+                        for question in &pending.questions {
+                            text.push_str(&format!("\n  Q {}: {}", question.id, question.question));
+                            if !question.options.is_empty() {
+                                let labels = question
+                                    .options
+                                    .iter()
+                                    .map(|option| option.label.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" · ");
+                                text.push_str(&format!("\n    options: {labels}"));
+                            }
+                        }
+                    }
+                }
+            }
+            if cards.len() > 10 {
+                text.push_str(&format!("\n- ({} more cards)", cards.len() - 10));
+            }
+            text.push_str(
+                "\nAnswer with `answer_approval` or `answer_question`, passing the owning \
+                 session id and card id. Forward the user's answer unchanged: do not decide the \
+                 worker's card yourself. If the user already answered it in the worker session, \
+                 the tool returns accepted=false; just stop.",
             );
         }
         text.push_str(
@@ -7142,6 +7222,26 @@ impl Daemon {
         })
     }
 
+    /// Refuse to answer a card that belongs to another project or to the
+    /// coordinator itself. The session id comes from the model, so it is
+    /// checked rather than trusted.
+    fn require_project_worker(&self, project_id: &str, session_id: &str) -> Result<()> {
+        let session = self.require_session(session_id)?;
+        if session.is_coordinator() {
+            return Err(rpc(
+                "forbidden",
+                "the coordinator cannot answer its own card; ask the user instead",
+            ));
+        }
+        if session.project_id.as_deref() != Some(project_id) {
+            return Err(rpc(
+                "forbidden",
+                "that session does not belong to this project",
+            ));
+        }
+        Ok(())
+    }
+
     /// Worker candidates a coordinator may dispatch to.
     ///
     /// Mirrors the filter in [`Self::assign_task`]: a coordinator routes but is
@@ -7735,6 +7835,37 @@ impl Daemon {
                 .project_wake
                 .send((project_id.to_string(), WakeReason::Report));
         }
+    }
+
+    /// Tell a project's coordinator that a worker is blocked on a card.
+    ///
+    /// This only raises visibility. The card itself stays owned by the worker,
+    /// so answering it there or through `answer_approval` / `answer_question`
+    /// resolves the same pending request.
+    fn note_project_card(&self, session_id: &str, text: &str) {
+        let Ok(Some(session)) = self.store.get_session(session_id) else {
+            return;
+        };
+        if session.is_coordinator() || session.origin == SessionOrigin::Agent {
+            return;
+        }
+        let Some(project_id) = session.project_id.as_deref() else {
+            return;
+        };
+        if self
+            .store
+            .get_project(project_id)
+            .ok()
+            .flatten()
+            .and_then(|project| project.coordinator_id)
+            .is_none()
+        {
+            return;
+        }
+        self.append_project_note(project_id, text);
+        let _ = self
+            .project_wake
+            .send((project_id.to_string(), WakeReason::Act));
     }
 
     /// Whether this turn is an automatic report of already-finished work.
@@ -12451,6 +12582,95 @@ impl Daemon {
                             "name": session.name,
                         }))?
                     }
+                    "answer_approval" => {
+                        let target = args
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .context("answer_approval needs a session_id")?;
+                        self.require_project_worker(&project_id, target)?;
+                        let approval_id = args
+                            .get("approval_id")
+                            .and_then(Value::as_str)
+                            .context("answer_approval needs an approval_id")?;
+                        let decision = match args
+                            .get("decision")
+                            .and_then(Value::as_str)
+                            .unwrap_or("approve")
+                        {
+                            "approve" => eix_core::ApprovalDecision::Approve,
+                            "deny" => eix_core::ApprovalDecision::Deny,
+                            "always" => eix_core::ApprovalDecision::Always,
+                            other => {
+                                return Err(rpc(
+                                    "invalid_params",
+                                    format!("unknown decision {other:?}"),
+                                ))
+                            }
+                        };
+                        let hunks = args.get("hunks").and_then(Value::as_array).map(|hunks| {
+                            hunks
+                                .iter()
+                                .filter_map(Value::as_u64)
+                                .map(|index| index as usize)
+                                .collect::<Vec<_>>()
+                        });
+                        let result = self
+                            .respond_approval(eix_core::ApprovalRespondParams {
+                                session_id: target.to_string(),
+                                approval_id: approval_id.to_string(),
+                                decision,
+                                reason: args
+                                    .get("reason")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                hunks,
+                                scope: eix_core::ApprovalScope::Once,
+                            })
+                            .await?;
+                        serde_json::to_string(&json!({ "accepted": result.accepted }))?
+                    }
+                    "answer_question" => {
+                        let target = args
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .context("answer_question needs a session_id")?;
+                        self.require_project_worker(&project_id, target)?;
+                        let input_id = args
+                            .get("input_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        let answers = args
+                            .get("answers")
+                            .and_then(Value::as_object)
+                            .map(|answers| {
+                                answers
+                                    .iter()
+                                    .map(|(id, values)| {
+                                        let values = values
+                                            .as_array()
+                                            .map(|values| {
+                                                values
+                                                    .iter()
+                                                    .filter_map(Value::as_str)
+                                                    .map(str::to_string)
+                                                    .collect::<Vec<_>>()
+                                            })
+                                            .unwrap_or_default();
+                                        (id.clone(), values)
+                                    })
+                                    .collect::<std::collections::BTreeMap<_, _>>()
+                            })
+                            .unwrap_or_default();
+                        let result = self
+                            .respond_input(eix_core::InputRespondParams {
+                                session_id: target.to_string(),
+                                input_id: input_id.to_string(),
+                                answers,
+                                option_index: None,
+                            })
+                            .await?;
+                        serde_json::to_string(&json!({ "accepted": result.accepted }))?
+                    }
                     _ => {
                         let text = args
                             .get("text")
@@ -15703,6 +15923,18 @@ impl Daemon {
             }),
         );
         self.transition(session_id, SessionStatus::AwaitingInput)?;
+        self.note_project_card(
+            session_id,
+            &format!(
+                "worker asks a question: {} · input_id {} · session {}",
+                questions
+                    .first()
+                    .map(|question| question.question.as_str())
+                    .unwrap_or("question"),
+                input_id,
+                session_id
+            ),
+        );
 
         let answers = tokio::select! {
             answer = receiver => answer.ok(),
@@ -16105,6 +16337,13 @@ impl Daemon {
             }),
         );
         self.transition(host_id, SessionStatus::AwaitingApproval)?;
+        self.note_project_card(
+            host_id,
+            &format!(
+                "worker needs approval: {} · tool {} · approval_id {} · session {}",
+                payload.summary, payload.tool, payload.approval_id, host_id
+            ),
+        );
         Ok(())
     }
 

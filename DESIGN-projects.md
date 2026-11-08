@@ -261,6 +261,18 @@ struct Task {
 协调者的每个 turn 由 `coordinator_turn_notice` 注入任务板与待处理卡片，作为 transient 消息
 进 provider 上下文、不写入事件日志。
 
+**协调者转发，不做二次判断**。worker 进入审批/提问时，协调者会收到一次 `Act` 唤醒，唤醒文本
+直接带上卡片的 kind、持有者 `session_id`、卡片 id、工具摘要，以及问题的选项。协调者可以：
+
+- 用 `answer_approval {session_id, approval_id, decision, reason?, hunks?}` 原样转交用户的答复；
+- 用 `answer_question {session_id, input_id, answers}` 原样转交用户的选择。
+
+这两个工具只是 `approval.respond` / `input.respond` 的薄包装，参数用**持有者的** session id，
+所以卡片仍然只有一个来源：在 worker 处回答和在协调者处回答解析的是同一个 pending 请求。
+工具会拒绝把卡片答到协调者自己身上或答到别的项目：模型给的 id 必须先通过
+`require_project_worker`，不能凭信任使用。协调者不应替 worker 决定批准与否，也不应改写答案；
+若用户已在 worker session 里答过，工具返回 `accepted=false`，协调者直接结束即可。
+
 ## 8. 协调者
 
 - **自动创建**：项目里出现**第一个 session** 时，为该 project 建好协调者，写进
@@ -314,6 +326,9 @@ struct Task {
   「用户问进度」的路径。角色提示与任务板结尾都明确要求：下发后结束 turn，不要在同一 turn
   里反复 `list_tasks`，也不要派生“等待/轮询”任务；`list_tasks` 只用于用户主动要求板外细节。
   全部任务 `Done` 后直接汇总结束，不再为已完成的 worker 另开一轮复验。
+- **协调者忙时不丢报告**：任务在协调者已有 turn 运行时结束，wake 先记入 `pending_wakes`；
+  该 turn 的 `turn.completed` 再把报告重新投递。之前 busy 分支直接 `return`，如果用户 turn 在
+  任务结束前就已开始，注入的任务板看不到新结果，报告就永久丢失，只能等用户下次开口。
 - **汇报 turn 自带结果，且不能派生验证**：自动唤醒的 prompt 不再只说「看任务板」，而是把本批
   终态任务的 `result_summary`、状态、声明命令和 session 直接内联，协调者不需要再 `list_tasks`。
   干净 `Done` 的唤醒是 **report-only turn**：daemon 通过 `report_only_turns` 记录该 turn，

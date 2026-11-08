@@ -269,6 +269,16 @@ const TOOL_SPECS: &[ToolSpec] = &[
         parallel_safe: false,
     },
     ToolSpec {
+        name: "answer_approval",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "answer_question",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
         name: "request_user_input",
         subagent_allowed: false,
         parallel_safe: false,
@@ -374,6 +384,8 @@ const COORDINATOR_TOOLS: &[&str] = &[
     "update_task",
     "spawn_worker",
     "report",
+    "answer_approval",
+    "answer_question",
     "update_plan",
     "get_context_remaining",
     "request_user_input",
@@ -395,6 +407,8 @@ pub fn is_coordinator_only(tool: &str) -> bool {
             | "update_task"
             | "spawn_worker"
             | "report"
+            | "answer_approval"
+            | "answer_question"
     )
 }
 
@@ -558,6 +572,55 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                             "text": {"type": "string", "description": "Markdown status note."}
                         },
                         "required": ["text"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "answer_approval",
+                    "Answer a worker's pending approval card. Pass the owning session id and \
+                     approval id from the board or a card notice. Do not decide on the worker's \
+                     behalf: send the user's answer unchanged. Returns `{accepted}`; false means \
+                     the card was already answered elsewhere or is stale.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string", "description": "Worker session that owns the card."},
+                            "approval_id": {"type": "string", "description": "Approval id from the card."},
+                            "decision": {
+                                "type": "string",
+                                "enum": ["approve", "deny", "always"],
+                                "description": "The user's answer, unchanged."
+                            },
+                            "reason": {"type": "string", "description": "Optional reason for a denial."},
+                            "hunks": {
+                                "type": "array",
+                                "description": "For a staged patch: hunk indexes to approve. Omit to apply the whole patch.",
+                                "items": {"type": "integer"}
+                            }
+                        },
+                        "required": ["session_id", "approval_id", "decision"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "answer_question",
+                    "Answer a worker's pending question. Pass the owning session id and input id \
+                     from the board or a card notice. Do not paraphrase or decide: send the user's \
+                     answers unchanged. Returns `{accepted}`; false means the question was already \
+                     answered elsewhere or is stale.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "session_id": {"type": "string", "description": "Worker session that asked."},
+                            "input_id": {"type": "string", "description": "Input id from the card."},
+                            "answers": {
+                                "type": "object",
+                                "description": "Question id mapped to the selected answer values, exactly as the user gave them.",
+                                "additionalProperties": {
+                                    "type": "array",
+                                    "items": {"type": "string"}
+                                }
+                            }
+                        },
+                        "required": ["session_id", "input_id", "answers"]
                     }),
                 ),
             ]
@@ -1073,6 +1136,15 @@ pub fn summarize(tool: &str, args: &Value) -> String {
         "report" => {
             let text = optional_string(args, "text").unwrap_or_default();
             format!("report: {}", truncate(text, 80))
+        }
+        "answer_approval" => {
+            let decision = optional_string(args, "decision").unwrap_or("approve");
+            let id = optional_string(args, "approval_id").unwrap_or_default();
+            format!("answer_approval {decision} {}", truncate(id, 12))
+        }
+        "answer_question" => {
+            let id = optional_string(args, "input_id").unwrap_or_default();
+            format!("answer_question {}", truncate(id, 12))
         }
         "update_plan" => {
             let steps = args
@@ -3332,6 +3404,8 @@ mod tests {
             "update_task",
             "spawn_worker",
             "report",
+            "answer_approval",
+            "answer_question",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),
@@ -3362,6 +3436,8 @@ mod tests {
             "update_task",
             "spawn_worker",
             "report",
+            "answer_approval",
+            "answer_question",
         ] {
             assert!(is_coordinator_only(tool), "{tool}");
         }

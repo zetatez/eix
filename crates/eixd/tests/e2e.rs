@@ -1330,6 +1330,145 @@ async fn coordinator_tries_to_verify_provider(
     }
 }
 
+/// Coordinator requests answer slowly so a worker can finish while the user's
+/// coordinator turn is still running; worker requests answer immediately.
+async fn slow_coordinator_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body.clone());
+            if body.contains("## Coordinator") {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            let chunk = json!({
+                "model": "mock-tools",
+                "choices": [{
+                    "delta": {"content": "ok"},
+                    "finish_reason": "stop",
+                }],
+            });
+            write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        });
+    }
+}
+
+/// Which card the worker blocks on in [`coordinator_relays_card_provider`].
+#[derive(Clone, Copy)]
+enum WorkerCard {
+    Approval,
+    Question,
+}
+
+/// The worker blocks on a card. Its coordinator wake carries the exact card,
+/// and the coordinator model answers it with `answer_approval` /
+/// `answer_question` instead of deciding on the worker's behalf.
+async fn coordinator_relays_card_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+    card: WorkerCard,
+) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body.clone());
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let events = if body.contains("## Coordinator") {
+                if used_tool(&value, "answer_approval") || used_tool(&value, "answer_question") {
+                    final_text("relayed")
+                } else if let Some((kind, session, id)) = pending_card(&value) {
+                    if kind == "input" {
+                        tool_call_event(
+                            json!({
+                                "session_id": session,
+                                "input_id": id,
+                                "answers": {"confirm": ["yes"]},
+                            }),
+                            "answer_question",
+                            "call_answer_question",
+                        )
+                    } else {
+                        tool_call_event(
+                            json!({
+                                "session_id": session,
+                                "approval_id": id,
+                                "decision": "approve",
+                            }),
+                            "answer_approval",
+                            "call_answer_approval",
+                        )
+                    }
+                } else {
+                    final_text("no card")
+                }
+            } else {
+                match card {
+                    WorkerCard::Approval => {
+                        if used_tool(&value, "exec_command") {
+                            final_text("done")
+                        } else {
+                            tool_call_event(json!({"cmd": "rm a.txt"}), "exec_command", "call_rm")
+                        }
+                    }
+                    WorkerCard::Question => {
+                        if used_tool(&value, "request_user_input") {
+                            final_text("done")
+                        } else {
+                            tool_call_event(
+                                json!({
+                                    "questions": [{
+                                        "id": "confirm",
+                                        "header": "Confirm",
+                                        "question": "Should I continue?",
+                                        "options": [{"label": "yes"}, {"label": "no"}],
+                                    }]
+                                }),
+                                "request_user_input",
+                                "call_question",
+                            )
+                        }
+                    }
+                }
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+/// The first pending card in a coordinator wake: kind, owning session and id.
+fn pending_card(value: &Value) -> Option<(String, String, String)> {
+    for message in value["messages"].as_array()? {
+        let Some(text) = message["content"].as_str() else {
+            continue;
+        };
+        for line in text.lines() {
+            let Some(rest) = line.strip_prefix("- ") else {
+                continue;
+            };
+            let Some(session_part) = rest.split("· session ").nth(1) else {
+                continue;
+            };
+            let mut parts = session_part.split(" · id ");
+            let session = parts.next()?.trim().to_string();
+            let id = parts.next()?.trim().to_string();
+            let kind = rest.split(" · ").next()?.trim().to_string();
+            return Some((kind, session, id));
+        }
+    }
+    None
+}
+
 /// There is no fixed round cap: the model keeps going past the old 64-round
 /// limit and ends the turn by returning a normal answer.
 #[tokio::test]
@@ -14689,6 +14828,453 @@ async fn a_finished_report_turn_cannot_spawn_a_verification_task() -> anyhow::Re
             .iter()
             .any(|body| body.contains("Finished work follows")),
         "the wake prompt must carry the finished report"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_report_that_arrives_during_a_user_turn_is_delivered_after_it() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-pending-report");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(slow_coordinator_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    // Start a user turn, then finish a task while that turn is still running.
+    let _user: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": coordinator_id, "text": "how is it going?"}),
+        )
+        .await?;
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "write while busy",
+                "body": "Write the file.",
+                "write_set": [{"path": "a.txt"}],
+                "auto_dispatch": true,
+            }),
+        )
+        .await?;
+    wait_for_task_state(
+        &mut client,
+        &project_id,
+        &task.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    // The user turn ends, then the parked report must start its own turn.
+    wait_for_turn_completed(&mut client, &coordinator_id).await?;
+    wait_for_turn_completed(&mut client, &coordinator_id).await?;
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 200}),
+        )
+        .await?;
+    assert!(
+        attached.events.iter().any(|event| {
+            event.kind == EventKind::UserMessage
+                && serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
+                    .is_ok_and(|payload| payload.text.contains("Finished work follows"))
+        }),
+        "the parked report must be delivered after the user turn: {:#?}",
+        attached.events
+    );
+    assert!(
+        bodies
+            .lock()
+            .await
+            .iter()
+            .any(|body| body.contains("Finished work follows")),
+        "the wake prompt must carry the finished report"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_approval_is_answered_from_the_coordinator() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-relay-approval");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("a.txt"), "delete me\n")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(coordinator_relays_card_provider(
+        listener,
+        Arc::clone(&bodies),
+        WorkerCard::Approval,
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    // `rm` asks for approval in Build mode and must be allowed to run once the
+    // coordinator forwards the answer.
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "remove the file",
+                "body": "Remove a.txt.",
+                "write_set": [{"path": "a.txt"}],
+                "auto_dispatch": true,
+            }),
+        )
+        .await?;
+    let done = wait_for_task_state(
+        &mut client,
+        &project_id,
+        &task.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    let worker_id = done.session_id.clone().expect("worker session");
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": worker_id, "tail": 400}),
+        )
+        .await?;
+    let resolved = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::ApprovalResolved)
+        .filter_map(|event| {
+            serde_json::from_value::<eix_core::ApprovalResolvedPayload>(event.payload.clone()).ok()
+        })
+        .find(|payload| payload.decision == "approve");
+    assert!(
+        resolved.is_some(),
+        "the coordinator's answer must resolve the worker's approval: {:#?}",
+        attached.events
+    );
+
+    let wakes = bodies.lock().await;
+    assert!(
+        wakes.iter().any(|body| {
+            body.contains("Pending cards (a worker is blocked")
+                && body.contains("exec_command: rm a.txt")
+                && body.contains(&worker_id)
+        }),
+        "the coordinator wake must carry the exact card"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_question_is_answered_from_the_coordinator() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-relay-question");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(coordinator_relays_card_provider(
+        listener,
+        Arc::clone(&bodies),
+        WorkerCard::Question,
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "ask first",
+                "body": "Ask before writing.",
+                "write_set": [{"path": "a.txt"}],
+                "auto_dispatch": true,
+            }),
+        )
+        .await?;
+    let done = wait_for_task_state(
+        &mut client,
+        &project_id,
+        &task.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    let worker_id = done.session_id.clone().expect("worker session");
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": worker_id, "tail": 400}),
+        )
+        .await?;
+    let answered = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::InputAnswered)
+        .filter_map(|event| {
+            serde_json::from_value::<eix_core::InputAnsweredPayload>(event.payload.clone()).ok()
+        })
+        .find(|payload| {
+            payload
+                .answers
+                .get("confirm")
+                .is_some_and(|values| values.as_slice() == ["yes"])
+        });
+    assert!(
+        answered.is_some(),
+        "the coordinator's answer must unblock the worker's question: {:#?}",
+        attached.events
+    );
+
+    let wakes = bodies.lock().await;
+    assert!(
+        wakes.iter().any(|body| {
+            body.contains("Pending cards (a worker is blocked")
+                && body.contains("Should I continue?")
+                && body.contains(&worker_id)
+        }),
+        "the coordinator wake must carry the question and its options"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// Coordinator requests answer with two `answer_approval` calls whose targets
+/// are the coordinator itself and a worker in another project.
+async fn coordinator_card_guard_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body.clone());
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let events = if used_tool(&value, "answer_approval") {
+                final_text("checked")
+            } else {
+                let text = last_user_text(&value);
+                let ids: Vec<&str> = text
+                    .split_whitespace()
+                    .filter(|token| token.len() == 36 && token.matches('-').count() == 4)
+                    .collect();
+                let own = ids.first().copied().unwrap_or_default();
+                let other = ids.get(1).copied().unwrap_or_default();
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [
+                                {
+                                    "index": 0,
+                                    "id": "call_own",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "answer_approval",
+                                        "arguments": json!({
+                                            "session_id": own,
+                                            "approval_id": "bogus",
+                                            "decision": "approve",
+                                        })
+                                        .to_string(),
+                                    },
+                                },
+                                {
+                                    "index": 1,
+                                    "id": "call_other",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "answer_approval",
+                                        "arguments": json!({
+                                            "session_id": other,
+                                            "approval_id": "bogus",
+                                            "decision": "approve",
+                                        })
+                                        .to_string(),
+                                    },
+                                },
+                            ]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn a_coordinator_cannot_answer_another_projects_card() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-card-guard");
+    let other_dir = dir.join("other");
+    std::fs::create_dir_all(&other_dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mock = tokio::spawn(coordinator_card_guard_provider(
+        listener,
+        Arc::clone(&bodies),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    let other: SessionResult = client
+        .request("session.create", json!({"name": "other", "cwd": other_dir}))
+        .await?;
+    assert_ne!(
+        other.session.project_id.as_deref(),
+        Some(project_id.as_str()),
+        "the second session must belong to another project"
+    );
+
+    let _submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({
+                "session_id": coordinator_id,
+                "text": format!(
+                    "check the guard with {} and {}",
+                    coordinator_id, other.session.id
+                ),
+            }),
+        )
+        .await?;
+    wait_for_turn_completed(&mut client, &coordinator_id).await?;
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 400}),
+        )
+        .await?;
+    let results: Vec<eix_core::ToolResultPayload> = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::ToolResult)
+        .filter_map(|event| {
+            serde_json::from_value::<eix_core::ToolResultPayload>(event.payload.clone()).ok()
+        })
+        .filter(|payload| payload.tool == "answer_approval")
+        .collect();
+    assert_eq!(results.len(), 2, "both calls must be refused: {results:#?}");
+    assert!(results.iter().all(|payload| !payload.ok), "{results:#?}");
+    assert!(
+        results
+            .iter()
+            .any(|payload| payload.output.contains("cannot answer its own card")),
+        "{results:#?}"
+    );
+    assert!(
+        results
+            .iter()
+            .any(|payload| payload.output.contains("does not belong to this project")),
+        "{results:#?}"
     );
 
     daemon.abort();
