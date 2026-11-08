@@ -328,9 +328,10 @@ test_command  = "cargo test"
 （`command_lock_paths`）、协调者工具面收窄、`/tasks` 任务板、`/projects` 行计数、
 `project.*` / `task.*` 的 REST 路由。
 
-§10 的项目视图已作为独立 overlay 落地：`/project` 打开左侧任务板 + 右侧协调者对话，
-`Tab` 切换列、`r` 派发、`x` 取消、`Enter` 跳到协调者 pane、`Esc` 关闭；
-`/tasks` picker 仍然保留，两者读同一份 `task.list`。
+§10 的项目页已作为独立 overlay 落地：`/project` 打开「顶部子会话条 / 中部协调者对话 /
+底部输入框」三段式页面，`Ctrl-h`/`Ctrl-l` 翻子会话条、`Enter` 或点击框打开该 session、
+`Tab` 切到输入框、`Enter` 发送给协调者、`PgUp`/`PgDn` 滚历史、`Esc` 关闭。
+`/tasks` picker 保留并读同一份 `task.list`，派发与取消在那里（`r` / `x`）。
 
 §8 的周期汇报已落地：`[projects] report_interval_secs`（默认 600，0 关闭）控制节奏，
 daemon 的 `project_report_loop` 只在项目有未完成任务、协调者空闲、且距上次汇报超过一个
