@@ -1926,25 +1926,41 @@ fn mermaid_png(source: &str, settings: &Settings) -> Result<Vec<u8>, String> {
     fs::write(&input, source)
         .map_err(|error| format!("could not write mermaid source: {error}"))?;
 
-    let mut child = Command::new(&settings.mermaid_command)
-        .arg("--input")
-        .arg(&input)
-        .arg("--output")
-        .arg(&output)
-        .arg("--backgroundColor")
-        .arg("transparent")
-        .arg("--quiet")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => format!(
-                "{} not found; install mermaid-cli or set mermaid.command",
-                settings.mermaid_command
-            ),
-            _ => format!("could not run {}: {error}", settings.mermaid_command),
-        })?;
+    // A command that was only just written can still lose the race at `exec`:
+    // any concurrent fork inherits the open write handle, and the kernel then
+    // answers `ETXTBSY` instead of loading it. That window closes in
+    // microseconds, so a short retry beats reporting a bogus failure.
+    let mut busy = 0;
+    let mut child = loop {
+        match Command::new(&settings.mermaid_command)
+            .arg("--input")
+            .arg(&input)
+            .arg("--output")
+            .arg(&output)
+            .arg("--backgroundColor")
+            .arg("transparent")
+            .arg("--quiet")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => break child,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && busy < 20 => {
+                busy += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => {
+                return Err(match error.kind() {
+                    std::io::ErrorKind::NotFound => format!(
+                        "{} not found; install mermaid-cli or set mermaid.command",
+                        settings.mermaid_command
+                    ),
+                    _ => format!("could not run {}: {error}", settings.mermaid_command),
+                })
+            }
+        }
+    };
 
     let deadline = std::time::Instant::now() + settings.mermaid_timeout;
     let status = loop {
