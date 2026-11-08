@@ -1,10 +1,15 @@
 # eix icon
 
-The mark is a lowercase **e**: the initial of `eix`, and Euler's number. It is
-drawn the way a bold sans draws an `e` -- a bowl with the mouth open at the
-lower right and a crossbar that meets the bowl's outer edge -- rather than as a
-circle with a line through it. Geometry and colors are flat, so it holds up
-from 16 px to 1024 px.
+The mark is a lowercase **e** on a **diamond**, drawn in the vim mark's
+language: one flat field, one ink letter, no gradient, rim or shadow. The `e` is
+the initial of `eix` and Euler's number; the diamond is the editor lineage vim
+established, and it holds a wider field at 16 px than a rounded square, whose
+corners vanish into antialiasing at that size.
+
+The letter is Noto Sans Bold outlined to a path, not a geometric construction:
+a bowl with the mouth open at the lower right and a crossbar that meets the
+bowl's outer edge. It is sheared 11° so it leans with the diamond the way vim's
+word leans.
 
 | File | Use |
 | --- | --- |
@@ -14,8 +19,10 @@ from 16 px to 1024 px.
 | `eix.icns` / `eix.ico` | macOS and Windows single-file bundles. |
 | `preview.png` | The 512 px tile above a 16/24/32/48/64/128 px strip. |
 
-Regenerate with `scripts/icons.sh` (`make icons`); it needs `rsvg-convert`,
-`python3`, and ImageMagick for the `.ico`.
+The two SVGs are generated: `python3 scripts/icon-paths.py` outlines the letter
+from the font and inscribes it in the diamond (needs `fontTools`).
+`scripts/icons.sh` (`make icons`) then renders the PNG/ICNS/ICO from them, and
+needs `rsvg-convert`, `python3`, and ImageMagick for the `.ico`.
 
 ## Palette
 
@@ -25,7 +32,7 @@ background.
 
 | Role | Color | Contrast |
 | --- | --- | --- |
-| Tile | `#80b979` | 2.3:1 against white, so the tile needs no rim |
+| Field | `#80b979` | 2.3:1 against white, so the diamond needs no rim |
 | Glyph | `#171b1c` | 7.6:1 on the tile |
 
 The swapped variant (dark tile `#171b1c`, green e) measures the same 7.6:1.
@@ -34,16 +41,17 @@ reverse) at 4.8:1.
 
 ## Geometry
 
-On the 1024 grid, centered at `(512, 512)`, with the tile inset 32 and corner
-radius 224:
+On the 1024 grid, centered at `(512, 512)`:
 
-- bowl radius `298` (outer diameter `720`, 70% of the grid), stroke `124`
-- stroke is 17% of the x-height, the crossbar sits 14 units above center (52%)
-- bowl starts at `2.7°` (the crossbar's lower edge) and runs 315° to `-42°`,
-  leaving the mouth open at the lower right
-- crossbar runs from `x=152.3` to `x=871.7`, flush with the bowl's outer edge
+- diamond vertices at `(512, 44)`, `(980, 512)`, `(512, 980)`, `(44, 512)`, so
+  the half-diagonal is `468` and the shape touches 4.3% in from each edge
+- the letter's upright bounding box is inscribed in that diamond:
+  `|dx| + |dy| <= 468 - 14`, which works out to `439 x 469` (half-diagonal
+  `454`), leaving a 14-unit margin that absorbs the outline's antialiasing
+- the box is centered on the tile, and the shear is `11°` about its center
 
-These ratios come from bold sans `e`s (Noto Sans, Liberation Sans, DejaVu Sans):
-width/x-height `0.88-1.03`, stroke/x-height `0.16-0.19`, crossbar at `0.51-0.53`
-of the x-height. One source serves every size; at 16 px the counter stays open
-and the two strokes stay separate.
+The inscription is what keeps the counters inside the field: a box that is
+merely centered on the diamond pushes its corners out through the edges. The
+regenerated `eix-1024.png` has zero ink pixels outside `|dx| + |dy| = 468`; at
+16 px the `e` still reads as an `e`, which a three-letter wordmark did not
+(every letter landed in the same 2-3 pixel bowl).
