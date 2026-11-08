@@ -4,6 +4,9 @@
 *.swo
 .worktrees/
 
+# Local reference papers and notes; never part of the history.
+/refs/
+
 # Packaging artifacts
 /dist/
 clients/ts/dist/
