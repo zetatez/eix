@@ -1,8 +1,8 @@
 """One-off generator for assets/icon/eix.svg and eix-symbolic.svg.
 
-The mark follows vim's logo: a diamond silhouette, a green field with a white
-slanted wordmark. The word is `Eix` -- the capital E carries the mark and the
-`ix` run-up sits smaller on the same baseline.
+The mark follows vim's logo: a diamond silhouette and a green field with white
+lettering. The word is `Eix` -- the capital E carries the mark and the `ix`
+sits smaller beside it.
 
 Outlines Noto Sans Bold into paths, so rendering needs no font. Needs
 fontTools; `scripts/icons.sh` turns the SVGs into PNG/ICNS/ICO.
@@ -24,9 +24,11 @@ SLANT_DEG = 11.0
 SLANT = math.tan(math.radians(SLANT_DEG))
 TRACK_EM = 0.02  # tracking, as a fraction of the following letter's em
 TILE = 1024.0
-INSET = 44.0  # diamond vertices, in from each edge
+# Diamond vertices, in from each edge. This is the field's size, not the
+# lettering's: raising it shrinks the diamond and everything inscribed in it.
+INSET = 112.0
 HALF_DIAGONAL = TILE / 2 - INSET
-PAD = 16.0  # field kept between the wordmark and the edge
+PAD = 18.0  # clearance kept between every letter and the diamond's edge
 
 # Vim's own colours: the logo's green field and its white lettering.
 FIELD = "#019833"
@@ -36,15 +38,16 @@ font = TTFont(FONT)
 glyph_set = font.getGlyphSet()
 cmap = font.getBestCmap()
 assert cmap is not None, f"{FONT} has no unicode cmap"
+UPEM = getattr(font["head"], "unitsPerEm", None)
+assert isinstance(UPEM, int) and UPEM > 0, f"{FONT} has no unitsPerEm"
 glyphs = [cmap[ord(ch)] for ch in WORD]
-UPEM = font["head"].unitsPerEm
 
 
 def transform(scale, dx, dy):
-    """Shear about the baseline, flip to SVG's y-down, then translate.
+    """Shear, flip to SVG's y-down, then place.
 
-    Glyph outlines are y-up, so the negation on `scale` is not decoration:
-    without it the wordmark is rendered upside down inside the diamond.
+    Glyph outlines are y-up, so the negation on the vertical scale is not
+    decoration: without it the wordmark renders upside down in the diamond.
     """
     return Transform(scale, 0, SLANT * scale, -scale, dx, dy)
 
@@ -52,9 +55,8 @@ def transform(scale, dx, dy):
 def layout(big):
     """Place the word on one baseline, `big` being the capital's em size.
 
-    `big` is in tile units, so the glyph scale is `big / UPEM`; outlines are in
-    font units. Returns (transforms, bbox) with no centring applied, so the
-    caller can measure the group before moving it.
+    Returns (transforms, bbox) without centring, so the caller can measure the
+    group before moving it.
     """
     scales = [big / UPEM] + [big * LEAD_RATIO / UPEM] * (len(WORD) - 1)
     track = TRACK_EM * big
@@ -74,33 +76,46 @@ def layout(big):
     return transforms, lo, hi
 
 
-def fit():
-    """Largest wordmark whose upright box is inscribed in the diamond.
+def clearance(transforms):
+    """Smallest distance from any letter to the diamond's edge.
 
-    The box corner sits at `(w/2, h/2)` from the diamond's centre, so the
-    constraint is `w/2 + h/2 <= HALF_DIAGONAL - PAD`. Bisect on the capital's
-    scale: a fixed growth step overshoots and puts the corner through the edge.
+    Measured per letter, not on the group's box: the shear means one letter's
+    corner can poke through an edge while the group box still fits.
+    """
+    worst = math.inf
+    for glyph, t in zip(glyphs, transforms):
+        pen = BoundsPen(glyph_set)
+        glyph_set[glyph].draw(TransformPen(pen, t))
+        x0, y0, x1, y1 = pen.bounds
+        for x in (x0, x1):
+            for y in (y0, y1):
+                worst = min(worst, HALF_DIAGONAL - (abs(x - TILE / 2) + abs(y - TILE / 2)))
+    return worst
+
+
+def fit():
+    """Largest wordmark that keeps every letter `PAD` clear of the edge.
+
+    Each candidate is centred before it is measured: an uncentred word sits at
+    the origin, which is outside the diamond at every size, so measuring there
+    would reject even a one-unit mark.
     """
 
-    def half_diagonal(big):
+    def centred(big):
         _, lo, hi = layout(big)
-        return (hi[0] - lo[0]) / 2 + (hi[1] - lo[1]) / 2
+        dx = TILE / 2 - (lo[0] + hi[0]) / 2
+        dy = TILE / 2 - (lo[1] + hi[1]) / 2
+        placed, _, _ = layout(big)
+        return [Transform(1, 0, 0, 1, dx, dy).transform(t) for t in placed]
 
-    limit = HALF_DIAGONAL - PAD
     low, high = 1.0, 2000.0
     for _ in range(60):
         mid = (low + high) / 2
-        if half_diagonal(mid) <= limit:
+        if clearance(centred(mid)) >= PAD:
             low = mid
         else:
             high = mid
-    big = low
-    _, lo, hi = layout(big)
-    dx = TILE / 2 - (lo[0] + hi[0]) / 2
-    dy = TILE / 2 - (lo[1] + hi[1]) / 2
-    placed, _, _ = layout(big)
-    placed = [Transform(1, 0, 0, 1, dx, dy).transform(t) for t in placed]
-    return big, placed
+    return low, centred(low)
 
 
 def bounds(transforms):
@@ -120,8 +135,11 @@ def outline(transforms, places=1):
     for glyph, t in zip(glyphs, transforms):
         pen = SVGPathPen(glyph_set)
         glyph_set[glyph].draw(TransformPen(pen, t))
-        d = pen.getCommands()
-        d = re.sub(r"-?\d+\.\d+", lambda m: f"{round(float(m.group(0)), places):g}", d)
+        d = re.sub(
+            r"-?\d+\.\d+",
+            lambda m: f"{round(float(m.group(0)), places):g}",
+            pen.getCommands(),
+        )
         out.append(d)
     return out
 
@@ -129,7 +147,8 @@ def outline(transforms, places=1):
 big, transforms = fit()
 lo, hi = bounds(transforms)
 ink_w, ink_h = hi[0] - lo[0], hi[1] - lo[1]
-assert ink_w / 2 + ink_h / 2 <= HALF_DIAGONAL, "the wordmark overflows the diamond"
+gap = clearance(transforms)
+assert gap >= PAD - 0.5, f"a letter sits {gap:.1f} from the edge, wanted {PAD}"
 
 DIAMOND = (
     f"M{TILE / 2:g} {INSET:g} "
@@ -148,9 +167,9 @@ master = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" 
   <path d="{DIAMOND}" fill="{FIELD}"/>
 
   <!-- Noto Sans Bold, outlined to paths. The capital E sets the size and "ix"
-       runs up to it at {LEAD_RATIO:.2f}, all three slanted {SLANT_DEG:.0f} degrees on one baseline. The
-       group's box is inscribed in the diamond: {ink_w:.0f} x {ink_h:.0f}, half-diagonal
-       {ink_w / 2 + ink_h / 2:.0f} of {HALF_DIAGONAL:.0f}. -->
+       runs up to it at {LEAD_RATIO:.2f}, all three slanted {SLANT_DEG:.0f} degrees on one baseline. Frozen at
+       E {big:.0f} units, which keeps every letter {gap:.0f} clear of the edge; the
+       wordmark is {ink_w:.0f} x {ink_h:.0f}. -->
   <g fill="{INK}">{word}
   </g>
 </svg>
@@ -172,6 +191,6 @@ symbolic = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" vi
 open("assets/icon/eix-symbolic.svg", "w").write(symbolic)
 
 print(
-    f"capital {big:.1f} units, wordmark {ink_w:.0f}x{ink_h:.0f}, "
-    f"half-diagonal {ink_w / 2 + ink_h / 2:.0f}/{HALF_DIAGONAL:.0f}"
+    f"E {big:.0f} units | wordmark {ink_w:.0f}x{ink_h:.0f} "
+    f"| diamond half-diagonal {HALF_DIAGONAL:.0f} | clearance {gap:.0f} (pad {PAD:.0f})"
 )

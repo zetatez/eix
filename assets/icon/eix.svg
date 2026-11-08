@@ -4,12 +4,12 @@
     wordmark, a capital E followed by a smaller ix on the same baseline.</desc>
 
   <!-- The diamond and the green are vim's own. -->
-  <path d="M512 44 L980 512 L512 980 L44 512 Z" fill="#019833"/>
+  <path d="M512 112 L912 512 L512 912 L112 512 Z" fill="#019833"/>
 
   <!-- Noto Sans Bold, outlined to paths. The capital E sets the size and "ix"
-       runs up to it at 0.58, all three slanted 11 degrees on one baseline. The
-       group's box is inscribed in the diamond: 543 x 361, half-diagonal
-       452 of 468. -->
-  <g fill="#FFFFFF"><path d="M448.6 692.6H240.6L310.9 331.4H518.8L506.6 394.1H375.1L359.6 473.5H482.1L469.9 536.3H347.4L329.3 629.4H460.9Z"/><path d="M576 469.3Q585.7 469.3 592 473.9Q598.3 478.4 595.8 491Q593.5 503.1 585.4 507.7Q577.3 512.4 567.6 512.4Q557.6 512.4 551.5 507.7Q545.4 503.1 547.7 491Q550.2 478.4 558.1 473.9Q566 469.3 576 469.3ZM585.7 532.4 554.6 692.6H510.3L541.4 532.4Z"/><path d="M658.1 610.8 621.7 532.4H671.3L692.4 583.5L733.8 532.4H783.4L715.9 610.8L754.6 692.6H705L681.9 637.8L637.5 692.6H587.9Z"/>
+       runs up to it at 0.58, all three slanted 11 degrees on one baseline. Frozen at
+       E 428 units, which keeps every letter 18 clear of the edge; the
+       wordmark is 459 x 305. -->
+  <g fill="#FFFFFF"><path d="M458.4 664.7H282.7L342 359.3H517.8L507.4 412.4H396.3L383.2 479.5H486.7L476.4 532.5H372.9L357.6 611.2H468.8Z"/><path d="M566.1 475.9Q574.3 475.9 579.6 479.8Q584.9 483.6 582.8 494.3Q580.9 504.4 574 508.4Q567.2 512.4 559 512.4Q550.6 512.4 545.4 508.4Q540.2 504.4 542.2 494.3Q544.2 483.6 550.9 479.8Q557.6 475.9 566.1 475.9ZM574.3 529.2 548 664.7H510.5L536.9 529.2Z"/><path d="M635.5 595.5 604.7 529.2H646.6L664.5 572.4L699.4 529.2H741.3L684.3 595.5L717 664.7H675.1L655.6 618.3L618 664.7H576.1Z"/>
   </g>
 </svg>
