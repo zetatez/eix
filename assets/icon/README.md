@@ -1,15 +1,20 @@
 # eix icon
 
-The mark is a lowercase **e** on a **diamond**, drawn in the vim mark's
-language: one flat field, one ink letter, no gradient, rim or shadow. The `e` is
-the initial of `eix` and Euler's number; the diamond is the editor lineage vim
-established, and it holds a wider field at 16 px than a rounded square, whose
-corners vanish into antialiasing at that size.
+The mark is the **vim logo in vim's own three decisions**, lettered `eix`:
+the diamond silhouette, the green field with white lettering, and the wordmark's
+size order -- the leading letters small, the last one large, the way vim sets
+`VI` small and `M` large.
 
-The letter is Noto Sans Bold outlined to a path, not a geometric construction:
-a bowl with the mouth open at the lower right and a crossbar that meets the
-bowl's outer edge. It is sheared 11° so it leans with the diamond the way vim's
-word leans.
+| Vim | eix |
+| --- | --- |
+| green diamond | `#019833`, vertices 44 in from each edge |
+| white lettering | `#FFFFFF` |
+| `VI` small, `M` large | `ei` at 58% of the `x` |
+| slanted wordmark | 11°, all three letters on one baseline |
+
+The letters are Noto Sans Bold outlined to paths, so no font is needed at render
+time. The group's bounding box is inscribed in the diamond rather than merely
+centred: a centred box pushes its corners out through the diamond's edges.
 
 | File | Use |
 | --- | --- |
@@ -26,18 +31,16 @@ needs `rsvg-convert`, `python3`, and ImageMagick for the `.ico`.
 
 ## Palette
 
-Both colors are taken from the `dark-eix` TUI preset so the icon and the app
-read as one product. Green is the preset's string color, the ink is its
-background.
+Both colors are vim's, so the mark reads as the same family of tool:
 
 | Role | Color | Contrast |
 | --- | --- | --- |
-| Field | `#80b979` | 2.3:1 against white, so the diamond needs no rim |
-| Glyph | `#171b1c` | 7.6:1 on the tile |
+| Field | `#019833` | 3.8:1 against white, so the diamond needs no rim |
+| Wordmark | `#FFFFFF` | 3.8:1 on the field |
 
-The swapped variant (dark tile `#171b1c`, green e) measures the same 7.6:1.
-Blue and white are available as alternates (`#1e66f5` with `#fcfdfd`, and the
-reverse) at 4.8:1.
+3.8:1 is below the 4.5:1 body-text floor and is the ratio vim's own logo
+carries: this is a mark, not text. The lettering also sits at 32 px and up,
+where the strokes are solid rather than antialiased.
 
 ## Geometry
 
@@ -45,13 +48,14 @@ On the 1024 grid, centered at `(512, 512)`:
 
 - diamond vertices at `(512, 44)`, `(980, 512)`, `(512, 980)`, `(44, 512)`, so
   the half-diagonal is `468` and the shape touches 4.3% in from each edge
-- the letter's upright bounding box is inscribed in that diamond:
-  `|dx| + |dy| <= 468 - 14`, which works out to `439 x 469` (half-diagonal
-  `454`), leaving a 14-unit margin that absorbs the outline's antialiasing
-- the box is centered on the tile, and the shear is `11°` about its center
+- the wordmark's upright bounding box is inscribed in that diamond:
+  `|dx| + |dy| <= 468 - 16`, which works out to `602 x 302` (half-diagonal
+  `452`), leaving a 16-unit margin that absorbs the outline's antialiasing
+- `ei` is set at 58% of the `x` and the three are tracked -0.02 em, so the run-up
+  reads as one cluster against the large last letter
+- the box is centered on the tile; the shear is `11°` about the baseline
 
-The inscription is what keeps the counters inside the field: a box that is
-merely centered on the diamond pushes its corners out through the edges. The
-regenerated `eix-1024.png` has zero ink pixels outside `|dx| + |dy| = 468`; at
-16 px the `e` still reads as an `e`, which a three-letter wordmark did not
-(every letter landed in the same 2-3 pixel bowl).
+The regenerated `eix-1024.png` has zero white pixels outside `|dx| + |dy| = 468`.
+Below 32 px the three letters merge into the field, which is why the launcher
+set starts at 16 px but the mark is designed to be read from 32 px up; vim's own
+logo behaves the same way at those sizes.

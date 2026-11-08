@@ -1,7 +1,10 @@
 """One-off generator for assets/icon/eix.svg and eix-symbolic.svg.
 
-Outlines the lowercase "e" of Noto Sans Bold into a path, shears it 11
-degrees, and inscribes its bounding box in the vim-style diamond. Needs
+The mark follows vim's logo on all three axes: the diamond silhouette, the green
+field with a white wordmark, and the wordmark's size order -- the leading letters
+are small and the last one is large, the way vim sets VI small and M large.
+
+Outlines Noto Sans Bold into paths, so rendering needs no font. Needs
 fontTools; `scripts/icons.sh` turns the SVGs into PNG/ICNS/ICO.
 """
 
@@ -15,94 +18,155 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 
 FONT = "/usr/share/fonts/noto/NotoSans-Bold.ttf"
+WORD = "eix"
 SLANT_DEG = 11.0
 SLANT = math.tan(math.radians(SLANT_DEG))
+SMALL_RATIO = 0.58  # the run-up letters, relative to the last one
+TRACK_EM = -0.02  # tracking, as a fraction of the big letter's em
 TILE = 1024.0
-INSET = 44.0
+INSET = 44.0  # diamond vertices, in from each edge
 HALF_DIAGONAL = TILE / 2 - INSET
-# Breathing room between the letter's inscribed box and the diamond's edge.
-# 14 leaves a clear field at 16 px and still absorbs the antialiasing bleed of
-# the outline at 1024 (a 10-unit margin let a few edge pixels land 3 units out).
-PAD = 14.0
+PAD = 16.0  # field kept between the wordmark and the edge
+
+# Vim's own colours: the logo's green field and its white lettering.
+FIELD = "#019833"
+INK = "#FFFFFF"
 
 font = TTFont(FONT)
-glyphs = font.getGlyphSet()
+glyph_set = font.getGlyphSet()
 cmap = font.getBestCmap()
 assert cmap is not None, f"{FONT} has no unicode cmap"
-glyph = cmap[ord("e")]
+glyphs = [cmap[ord(ch)] for ch in WORD]
+UPEM = font["head"].unitsPerEm
 
 
 def transform(scale, dx, dy):
-    # Shear around the baseline, then place: x' = x + SLANT * y.
-    return Transform(scale, 0, -SLANT * scale, scale, dx + SLANT * scale * dy, dy)
+    """Shear about the baseline (a forward italic lean), then translate."""
+    return Transform(scale, 0, SLANT * scale, scale, dx, dy)
 
 
-def bounds(scale, dx, dy):
-    pen = BoundsPen(glyphs)
-    glyphs[glyph].draw(TransformPen(pen, transform(scale, dx, dy)))
-    return pen.bounds
+def layout(big):
+    """Place the word on one baseline, `big` being the last letter's em size.
+
+    `big` is in tile units, so the glyph scale is `big / UPEM`; glyph outlines
+    are in font units. Returns (transforms, bbox) with no centring applied, so
+    the caller can measure the group before moving it.
+    """
+    scales = [big * SMALL_RATIO / UPEM] * (len(WORD) - 1) + [big / UPEM]
+    track = TRACK_EM * big
+    pen_x = 0.0
+    transforms = []
+    lo = [math.inf, math.inf]
+    hi = [-math.inf, -math.inf]
+    for glyph, scale in zip(glyphs, scales):
+        t = transform(scale, pen_x, 0.0)
+        pen = BoundsPen(glyph_set)
+        glyph_set[glyph].draw(TransformPen(pen, t))
+        x0, y0, x1, y1 = pen.bounds
+        lo = [min(lo[0], x0), min(lo[1], y0)]
+        hi = [max(hi[0], x1), max(hi[1], y1)]
+        transforms.append(t)
+        pen_x += glyph_set[glyph].width * scale + track
+    return transforms, lo, hi
 
 
-def path(scale, dx, dy):
-    pen = SVGPathPen(glyphs)
-    glyphs[glyph].draw(TransformPen(pen, transform(scale, dx, dy)))
-    return pen.getCommands()
+def fit():
+    """Largest wordmark whose upright box is inscribed in the diamond.
+
+    The box corner sits at `(w/2, h/2)` from the diamond's centre, so the
+    constraint is `w/2 + h/2 <= HALF_DIAGONAL - PAD`. Bisect on the big letter's
+    scale: a fixed growth step overshoots and puts the corner through the edge.
+    """
+
+    def half_diagonal(big):
+        _, lo, hi = layout(big)
+        return (hi[0] - lo[0]) / 2 + (hi[1] - lo[1]) / 2
+
+    limit = HALF_DIAGONAL - PAD
+    low, high = 1.0, 2000.0
+    for _ in range(60):
+        mid = (low + high) / 2
+        if half_diagonal(mid) <= limit:
+            low = mid
+        else:
+            high = mid
+    big = low
+    _, lo, hi = layout(big)
+    dx = TILE / 2 - (lo[0] + hi[0]) / 2
+    dy = TILE / 2 - (lo[1] + hi[1]) / 2
+    placed, lo, hi = layout(big)
+    placed = [Transform(1, 0, 0, 1, dx, dy).transform(t) for t in placed]
+    return big, placed
 
 
-def fit(margin):
-    """Largest upright-box fit inside |dx| + |dy| <= HALF_DIAGONAL."""
-    x0, y0, x1, y1 = bounds(1.0, 0.0, 0.0)
-    aspect = (y1 - y0) / (x1 - x0)
-    width = 2 * (HALF_DIAGONAL - margin) / (1 + aspect)
-    scale = width / (x1 - x0)
-    x0, y0, x1, y1 = bounds(scale, 0.0, 0.0)
-    dx = TILE / 2 - (x0 + x1) / 2
-    dy = TILE / 2 - (y0 + y1) / 2
-    return scale, dx, dy, bounds(scale, dx, dy)
+def bounds(transforms):
+    lo = [math.inf, math.inf]
+    hi = [-math.inf, -math.inf]
+    for glyph, t in zip(glyphs, transforms):
+        pen = BoundsPen(glyph_set)
+        glyph_set[glyph].draw(TransformPen(pen, t))
+        x0, y0, x1, y1 = pen.bounds
+        lo = [min(lo[0], x0), min(lo[1], y0)]
+        hi = [max(hi[0], x1), max(hi[1], y1)]
+    return lo, hi
 
 
-def round_path(d, places=1):
-    return re.sub(r"-?\d+\.\d+", lambda m: f"{round(float(m.group(0)), places):g}", d)
+def outline(transforms, places=1):
+    out = []
+    for glyph, t in zip(glyphs, transforms):
+        pen = SVGPathPen(glyph_set)
+        glyph_set[glyph].draw(TransformPen(pen, t))
+        d = pen.getCommands()
+        d = re.sub(r"-?\d+\.\d+", lambda m: f"{round(float(m.group(0)), places):g}", d)
+        out.append(d)
+    return out
 
 
-scale, dx, dy, (x0, y0, x1, y1) = fit(PAD)
-ink_w, ink_h = x1 - x0, y1 - y0
-assert ink_w / 2 + ink_h / 2 <= HALF_DIAGONAL, "the letter overflows the diamond"
-print(
-    f"ink {ink_w:.0f}x{ink_h:.0f}, half-diagonal {ink_w / 2 + ink_h / 2:.0f}"
-    f"/{HALF_DIAGONAL:.0f}, scale {scale:.4f}"
+big, transforms = fit()
+lo, hi = bounds(transforms)
+ink_w, ink_h = hi[0] - lo[0], hi[1] - lo[1]
+assert ink_w / 2 + ink_h / 2 <= HALF_DIAGONAL, "the wordmark overflows the diamond"
+
+DIAMOND = (
+    f"M{TILE / 2:g} {INSET:g} "
+    f"L{TILE - INSET:g} {TILE / 2:g} "
+    f"L{TILE / 2:g} {TILE - INSET:g} "
+    f"L{INSET:g} {TILE / 2:g} Z"
 )
-
-DIAMOND = f"M{TILE / 2:g} {INSET:g} L{TILE - INSET:g} {TILE / 2:g} L{TILE / 2:g} {TILE - INSET:g} L{INSET:g} {TILE / 2:g} Z"
-FIELD = "#80b979"
-INK = "#171b1c"
+word = "".join(f'<path d="{d}"/>' for d in outline(transforms))
 
 master = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="eix">
   <title>eix</title>
-  <desc>A lowercase e on a green diamond, drawn the way the vim mark is: one flat
-    field, one ink letter, no gradient or rim. The e is the initial of eix and
-    Euler's number.</desc>
+  <desc>Vim's logo in vim's colours -- a green diamond with a slanted white
+    wordmark, the leading letters small and the last one large -- lettered eix.</desc>
 
-  <!-- The vim silhouette: a diamond, which keeps a wide field at 16 px where a
-       rounded square loses its corners to antialiasing. -->
+  <!-- The diamond and the green are vim's own. -->
   <path d="{DIAMOND}" fill="{FIELD}"/>
 
-  <!-- Noto Sans Bold, outlined to a path and sheared {SLANT_DEG:.0f} degrees so the letter leans
-       with the diamond. The bounding box is inscribed: {ink_w:.0f} x {ink_h:.0f}, half-diagonal
-       {ink_w / 2 + ink_h / 2:.0f} of {HALF_DIAGONAL:.0f}, so the counters stay inside the field. -->
-  <path fill="{INK}" d="{round_path(path(scale, dx, dy))}"/>
+  <!-- Noto Sans Bold, outlined to paths. "ei" at {SMALL_RATIO:.2f} of the X, all three slanted
+       {SLANT_DEG:.0f} degrees on one baseline. The group's box is inscribed in the diamond:
+       {ink_w:.0f} x {ink_h:.0f}, half-diagonal {ink_w / 2 + ink_h / 2:.0f} of {HALF_DIAGONAL:.0f}. -->
+  <g fill="{INK}">{word}
+  </g>
 </svg>
 """
 open("assets/icon/eix.svg", "w").write(master)
 
-# Symbolic variant: the same letter on the 16 grid, no field, inherits colour.
+# Symbolic: the wordmark alone on the 16 grid, inheriting the foreground colour.
 grid = 16 / TILE
+scaled = [Transform(grid, 0, 0, grid, 0, 0).transform(t) for t in transforms]
 symbolic = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" role="img" aria-label="eix">
   <title>eix</title>
-  <desc>The e without a field, for panels, trays and symbolic icon themes.
-    Inherits the foreground colour.</desc>
+  <desc>The eix wordmark without a field, for panels, trays and symbolic icon
+    themes. Inherits the foreground colour.</desc>
 
-  <path fill="currentColor" d="{round_path(path(scale * grid, dx * grid, dy * grid), 2)}"/>
+  <g fill="currentColor">{"".join(f'<path d="{d}"/>' for d in outline(scaled, 2))}
+  </g>
 </svg>
 """
 open("assets/icon/eix-symbolic.svg", "w").write(symbolic)
+
+print(
+    f"big letter {big:.1f} units, wordmark {ink_w:.0f}x{ink_h:.0f}, "
+    f"half-diagonal {ink_w / 2 + ink_h / 2:.0f}/{HALF_DIAGONAL:.0f}"
+)

@@ -1,15 +1,14 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="eix">
   <title>eix</title>
-  <desc>A lowercase e on a green diamond, drawn the way the vim mark is: one flat
-    field, one ink letter, no gradient or rim. The e is the initial of eix and
-    Euler's number.</desc>
+  <desc>Vim's logo in vim's colours -- a green diamond with a slanted white
+    wordmark, the leading letters small and the last one large -- lettered eix.</desc>
 
-  <!-- The vim silhouette: a diamond, which keeps a wide field at 16 px where a
-       rounded square loses its corners to antialiasing. -->
-  <path d="M512 44 L980 512 L512 980 L44 512 Z" fill="#80b979"/>
+  <!-- The diamond and the green are vim's own. -->
+  <path d="M512 44 L980 512 L512 980 L44 512 Z" fill="#019833"/>
 
-  <!-- Noto Sans Bold, outlined to a path and sheared 11 degrees so the letter leans
-       with the diamond. The bounding box is inscribed: 439 x 469, half-diagonal
-       454 of 468, so the counters stay inside the field. -->
-  <path fill="#171b1c" d="M514.8 746.7Q609.4 746.7 674 693.6Q738.7 640.6 758 541L769.8 480.5H478.7Q491.2 429.1 526.3 399.6Q561.5 370.2 617.1 370.2Q659.4 370.2 692.6 378.5Q725.8 386.8 759.1 403.3L777.3 309.6Q747.4 293 711.6 285.1Q675.8 277.3 621.9 277.3Q554.7 277.3 497.9 302.6Q441.2 327.9 401.3 379.3Q361.4 430.7 346.3 508.7Q323.2 627.3 370.9 687Q418.6 746.7 514.8 746.7ZM535.4 658Q498.1 658 479 634.3Q460 610.7 465.7 564.3H636.6Q627.8 604.9 602.4 631.4Q576.9 658 535.4 658Z"/>
+  <!-- Noto Sans Bold, outlined to paths. "ei" at 0.58 of the X, all three slanted
+       11 degrees on one baseline. The group's box is inscribed in the diamond:
+       602 x 302, half-diagonal 452 of 468. -->
+  <g fill="#FFFFFF"><path d="M313.8 540.7Q350 540.7 366.9 520.4Q383.7 500 376.3 461.9L371.8 438.7H260.2Q257.4 419 266.5 407.7Q275.5 396.4 296.8 396.4Q313 396.4 327 399.6Q341 402.8 356.2 409.1L349.2 373.2Q335.3 366.8 320.4 363.8Q305.5 360.8 284.8 360.8Q259.1 360.8 241.1 370.5Q223.1 380.2 215.5 399.9Q207.9 419.6 213.7 449.5Q222.5 494.9 249.7 517.8Q276.9 540.7 313.8 540.7ZM308.4 506.7Q294.1 506.7 283.3 497.6Q272.5 488.6 267.7 470.8H333.2Q335.9 486.4 330.1 496.5Q324.3 506.7 308.4 506.7Z"/><path d="M455.6 605.9Q466.1 605.9 473 600.9Q479.8 596 477.1 582.3Q474.6 569.3 465.8 564.2Q457 559.1 446.6 559.1Q435.7 559.1 429.1 564.2Q422.5 569.3 425 582.3Q427.7 596 436.2 600.9Q444.8 605.9 455.6 605.9ZM466.2 537.5 432.5 364H384.5L418.2 537.5Z"/><path d="M578.9 516.9 510.9 663.2H603.5L643 567.8L720.2 663.2H812.8L686.8 516.9L759 364H666.4L623.3 466.5L540.4 364H447.8Z"/>
+  </g>
 </svg>
