@@ -288,6 +288,11 @@ struct Task {
 - **验收命令随任务走**：`spawn_task` / `update_task` 接受 `commands`，持久化在 `Task` 上，
   注入 worker prompt 的 "Verification commands" 段；prompt 同时要求 worker 结束时报告
   改了哪些文件、跑了哪些命令、各自的退出码。结果文本是证据，不是 daemon 代做的验证。
+- **任务尽量端到端**：一个任务应当让 worker 在同一个 turn 内完成「理解 → 修改 → 验证 → 汇报」。
+  协调者要把目标、上下文、约束、验收标准与验证命令一次写进 `body`，而不是拆成
+  「只读调查 → 协调者判断 → 再派修改」。只有结果暴露出真正的新决策、或验证失败时，才创建
+  后续任务，并把失败证据写进新 body。worker 已运行验证命令并报告退出码时，不再额外派一个
+  “复验”任务。worker prompt 同样明确：不要只收集信息或只给计划就停下。
 - **依赖是硬门**：`depends_on` 只接受同项目内已存在的任务 id（创建时校验）。任一依赖未
   `Done` 时 `assign_task` 不派发，只把 `blocked_reason` 写成 `waiting on ...` 并推
   `task.updated`；依赖全部 `Done` 才开门，开门后清掉这条等待原因。Cancelled/Failed 的依赖
@@ -302,11 +307,20 @@ struct Task {
   标记，作为兜底审计。
 - **队列自驱**：`spawn_task` 创建的任务带 `auto_dispatch`，由后台 dispatcher 在租约释放或
   依赖满足后自动继续派发；它自己不轮询进度。`task.create` 默认不开，保留手动派发语义。
-- **只在终态汇报，不按定时器轮询**：任务进入终态时 `note_project_task` 写入事件并通过 wake
-  channel 启动协调者 turn（2 秒去抖，合并同一批完成，一次 turn 看整板）。除此之外 daemon
-  不读任务板；用户开口时 `coordinator_turn_notice` 在 turn 开始注入当前任务板，这就是
+- **只在终态汇报，不按定时器轮询**：任务进入终态时先写入项目事件；`Done` 只在项目没有
+  任何 queued/running 任务时才唤醒协调者，因此一批任务只产生一次 turn，而不是每个任务醒来
+  一次。失败/放弃的终态立即唤醒；自动重试中的 `Queued` 不通知，避免重试噪声。daemon 其余
+  时间不读任务板；用户开口时 `coordinator_turn_notice` 在 turn 开始注入当前任务板，这就是
   「用户问进度」的路径。角色提示与任务板结尾都明确要求：下发后结束 turn，不要在同一 turn
   里反复 `list_tasks`，也不要派生“等待/轮询”任务；`list_tasks` 只用于用户主动要求板外细节。
+  全部任务 `Done` 后直接汇总结束，不再为已完成的 worker 另开一轮复验。
+- **汇报 turn 自带结果，且不能派生验证**：自动唤醒的 prompt 不再只说「看任务板」，而是把本批
+  终态任务的 `result_summary`、状态、声明命令和 session 直接内联，协调者不需要再 `list_tasks`。
+  干净 `Done` 的唤醒是 **report-only turn**：daemon 通过 `report_only_turns` 记录该 turn，
+  代码直接拒绝 `list_tasks`、`spawn_task`、`route_task`、`update_task`、`cancel_task`、
+  `spawn_worker`，只能把已有报告转述给用户后结束。写集越界、失败、取消则走可决策的 `Act`
+  唤醒，仍可在检查证据后派生后续任务。这样「worker 已完成」与「是否还要再查一轮」被彻底解耦：
+  成功结果不会触发任何二次检查，只有真正的失败/歧义才进入协调者决策。
   可选的 `[projects] task_timeout_secs`（默认 0 = 关）是停滞保护：
   超过时限的 running 任务走既有取消路径并以 `timed out after Ns` 通知协调者，不是进度轮询。
 - **可随时切过去对话**：`/project` 页面 `Tab` 在「子会话条 → 收件箱 → 输入框」之间循环，
@@ -375,9 +389,10 @@ test_command  = "cargo test"
 `/tasks` picker 保留并读同一份 `task.list`，派发与取消在那里（`r` / `x`）。
 
 §8 的汇报已落地为「只在终态汇报」：没有周期任务板，也没有按时间轮询进度。任务进入终态时
-`note_project_task` 写事件并通过 wake channel 启动协调者 turn（2 秒去抖、合并同批完成）；
-用户开口时由 `coordinator_turn_notice` 在 turn 开始注入当前任务板，覆盖「用户先问进度」的
-顺序。`[projects] task_timeout_secs`（默认 0）只作为停滞保护，超时任务走既有取消路径并通知
+写事件并通过 wake channel 启动协调者 turn（2 秒去抖、合并同批完成）；唤醒 prompt 内联本批
+结果，干净 `Done` 的 turn 被标记为 report-only，拒绝一切派活/查板工具。用户开口时由
+`coordinator_turn_notice` 在 turn 开始注入当前任务板，覆盖「用户先问进度」的顺序。
+`[projects] task_timeout_secs`（默认 0）只作为停滞保护，超时任务走既有取消路径并通知
 协调者。
 
 ## 12. 决策记录

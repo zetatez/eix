@@ -421,17 +421,20 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
             vec![
                 ToolDefinition::function(
                     "spawn_task",
-                    "Create a task in this project and dispatch it to a worker session. Returns \
-                     `{task_id, state}`; the task id is what `route_task` and `cancel_task` take. \
-                     Creating a task with the same title and write set, or the same group and write \
-                     set, as unfinished work returns that task instead of adding a duplicate. Say \
-                     which paths it writes so routing can run it beside unrelated work; tasks \
+                    "Create a task in this project and dispatch it to a worker session. Write an \
+                     end-to-end task: the worker inspects, implements, verifies and reports in one \
+                     turn. Do not split discovery and implementation into separate tasks, and do \
+                     not create a second task just to verify work whose commands already ran. \
+                     Returns `{task_id, state}`; the task id is what `route_task` and `cancel_task` \
+                     take. Creating a task with the same title and write set, or the same group and \
+                     write set, as unfinished work returns that task instead of adding a duplicate. \
+                     Say which paths it writes so routing can run it beside unrelated work; tasks \
                      sharing `conflict_group` never run at the same time.",
                     json!({
                         "type": "object",
                         "properties": {
                             "title": {"type": "string", "description": "One line: what the task does."},
-                            "body": {"type": "string", "description": "The instruction the worker receives."},
+                            "body": {"type": "string", "description": "Complete instruction: goal, relevant context, constraints, acceptance criteria, and verification. Everything the worker needs to finish in one turn."},
                             "write_set": {
                                 "type": "array",
                                 "description": "Repository-relative paths this task expects to write.",

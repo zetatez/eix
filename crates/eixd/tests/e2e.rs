@@ -1279,6 +1279,57 @@ async fn polling_list_tasks_provider(listener: TcpListener, bodies: Arc<Mutex<Ve
     }
 }
 
+/// On the automatic completion report, tries to spawn a verification task,
+/// then answers normally once the daemon refuses. Worker turns answer directly.
+async fn coordinator_tries_to_verify_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body.clone());
+            let coordinator_report =
+                body.contains("## Coordinator") && body.contains("Finished work follows");
+            let already_refused = body.contains("started automatically to report work");
+            let chunk = if coordinator_report && !already_refused {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_verify",
+                                "type": "function",
+                                "function": {
+                                    "name": "spawn_task",
+                                    "arguments": "{\"title\":\"verify the work\",\"body\":\"check it again\"}",
+                                },
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                })
+            } else {
+                json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {"content": "the work is finished"},
+                        "finish_reason": "stop",
+                    }],
+                })
+            };
+            write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        });
+    }
+}
+
 /// There is no fixed round cap: the model keeps going past the old 64-round
 /// limit and ends the turn by returning a normal answer.
 #[tokio::test]
@@ -14296,7 +14347,8 @@ async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
     assert!(
         prompt.contains("Verification commands:")
             && prompt.contains("cargo test -p eixd")
-            && prompt.contains("exit status"),
+            && prompt.contains("exit status")
+            && prompt.contains("Work end-to-end"),
         "verification contract missing: {prompt}"
     );
     assert!(
@@ -14426,6 +14478,217 @@ async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done() -> anyhow::
     assert!(
         done.blocked_reason.is_none(),
         "the stale wait note must clear when the gate opens: {done:?}"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_batch_wakes_the_coordinator_once() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-one-wake");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    let mut tasks = Vec::new();
+    for (title, path) in [("write a", "a.txt"), ("write b", "b.txt")] {
+        let task: eix_core::TaskResult = client
+            .request(
+                "task.create",
+                json!({
+                    "project_id": project_id,
+                    "title": title,
+                    "body": "Write the file.",
+                    "write_set": [{"path": path}],
+                    "auto_dispatch": true,
+                }),
+            )
+            .await?;
+        tasks.push(task.task.id);
+    }
+    for id in &tasks {
+        wait_for_task_state(&mut client, &project_id, id, eix_core::TaskState::Done).await?;
+    }
+
+    // The coordinator was woken once, after the batch settled; it must not
+    // have received a turn for the first task while the second was still queued.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "coordinator was never woken");
+        let notification = tokio::time::timeout(remaining, client.next_notification()).await??;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == coordinator_id.as_str()
+        {
+            break;
+        }
+    }
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 200}),
+        )
+        .await?;
+    let wakes: Vec<String> = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::UserMessage)
+        .filter_map(|event| {
+            serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
+                .ok()
+                .map(|payload| payload.text)
+        })
+        .filter(|text| text.contains("Finished work follows"))
+        .collect();
+    assert_eq!(
+        wakes.len(),
+        1,
+        "a finished batch must wake the coordinator once"
+    );
+    assert!(
+        wakes[0].contains("write a") && wakes[0].contains("write b"),
+        "the wake prompt must carry every finished task: {}",
+        wakes[0]
+    );
+    assert!(
+        wakes[0].contains("do not inspect the repository")
+            && wakes[0].contains("Do not call `list_tasks`"),
+        "the wake prompt must forbid re-checking: {}",
+        wakes[0]
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_finished_report_turn_cannot_spawn_a_verification_task() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-report-only");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(coordinator_tries_to_verify_provider(
+        listener,
+        Arc::clone(&bodies),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "write it",
+                "body": "Write the file.",
+                "write_set": [{"path": "a.txt"}],
+                "auto_dispatch": true,
+            }),
+        )
+        .await?;
+    wait_for_task_state(
+        &mut client,
+        &project_id,
+        &task.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "coordinator was never woken");
+        let notification = tokio::time::timeout(remaining, client.next_notification()).await??;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == coordinator_id.as_str()
+        {
+            break;
+        }
+    }
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 200}),
+        )
+        .await?;
+    let refusal = attached
+        .events
+        .iter()
+        .find(|event| {
+            event.kind == EventKind::ToolResult
+                && event.payload["tool"] == "spawn_task"
+                && event.payload["denied"] == true
+        })
+        .unwrap_or_else(|| panic!("spawn_task was not refused: {:#?}", attached.events));
+    assert!(
+        refusal.payload["output"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("started automatically to report work"),
+        "refusal was: {}",
+        refusal.payload
+    );
+    assert!(
+        bodies
+            .lock()
+            .await
+            .iter()
+            .any(|body| body.contains("Finished work follows")),
+        "the wake prompt must carry the finished report"
     );
 
     daemon.abort();
@@ -14824,6 +15087,10 @@ async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
     assert!(
         sent.contains("Do not poll") && sent.contains("end the turn"),
         "the board must tell the coordinator to stop instead of polling: {sent}"
+    );
+    assert!(
+        sent.contains("Make each task end-to-end"),
+        "the coordinator must be told to dispatch complete tasks: {sent}"
     );
     let attached: AttachResult = client
         .request(

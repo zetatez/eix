@@ -635,6 +635,8 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         task_dispatch: Mutex::new(()),
         coordinator_lock: Mutex::new(()),
         project_wake,
+        project_reported: std::sync::Mutex::new(HashMap::new()),
+        report_only_turns: std::sync::Mutex::new(HashMap::new()),
         board_reads: std::sync::Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
@@ -1070,8 +1072,15 @@ pub(crate) struct Daemon {
     coordinator_lock: Mutex<()>,
     /// Project ids whose coordinator should be woken with a fresh board. A
     /// channel lets synchronous completion paths notify without holding an
-    /// `Arc<Daemon>`.
-    project_wake: mpsc::UnboundedSender<String>,
+    /// `Arc<Daemon>`. The reason decides whether the turn may route new work.
+    project_wake: mpsc::UnboundedSender<(String, WakeReason)>,
+    /// Last timestamp already included in a coordinator wake. Prevents the same
+    /// finished task from being re-reported on every wake.
+    project_reported: std::sync::Mutex<HashMap<String, i64>>,
+    /// Turns started automatically to report verified `Done` work. They are
+    /// report-only: routing tools are refused so a finished batch cannot grow
+    /// a second verification round.
+    report_only_turns: std::sync::Mutex<HashMap<SessionId, String>>,
     /// Last turn in which each coordinator called `list_tasks`, with its count.
     /// The board is already injected at turn start, so a second call is polling.
     board_reads: std::sync::Mutex<HashMap<SessionId, (String, u32)>>,
@@ -1581,6 +1590,10 @@ impl Daemon {
             if let Ok(mut finished) = self.finished_turns.lock() {
                 finished.insert(session_id.to_string(), params.clone());
             }
+            // The report-only flag lives exactly as long as that turn.
+            if let Ok(mut turns) = self.report_only_turns.lock() {
+                turns.remove(session_id);
+            }
             // A dispatched task lives exactly as long as the turn that runs it,
             // so that turn's outcome is the task's outcome. This is the only
             // place every ending passes through: success, cancel, failure.
@@ -1662,30 +1675,34 @@ impl Daemon {
                         self.emit_value("task.updated", value);
                     }
                     if updated.state == eix_core::TaskState::Done {
-                        // Success used to be silent: the board drops finished
-                        // tasks and nothing else announced the outcome, so the
-                        // coordinator never learned it. Say it explicitly.
-                        let scope = if extra.is_empty() {
-                            String::new()
+                        if extra.is_empty() {
+                            // Announce the outcome once, but only wake the
+                            // coordinator when the whole batch is settled:
+                            // waking per task makes it check work that is still
+                            // running.
+                            self.note_project_task_settled(
+                                &task.project_id,
+                                &format!("task finished: {}", task.title),
+                            );
                         } else {
-                            " with out-of-scope writes".to_string()
-                        };
-                        self.note_project_task(
-                            &task.project_id,
-                            &format!("task finished: {}{scope}", task.title),
-                        );
-                    } else {
+                            // A scope violation is ambiguous work, not a clean
+                            // finish; the coordinator may need to decide.
+                            self.note_project_task(
+                                &task.project_id,
+                                &format!(
+                                    "task finished but wrote outside its write set: {}",
+                                    task.title
+                                ),
+                            );
+                        }
+                    } else if updated.state != eix_core::TaskState::Queued {
+                        // A requeue is retried by the dispatcher; the coordinator
+                        // only needs to decide once the attempts are exhausted.
                         self.note_project_task(
                             &task.project_id,
                             &format!(
-                                "task {} after a failed turn: {} (attempt {})",
-                                if updated.state == eix_core::TaskState::Queued {
-                                    "requeued"
-                                } else {
-                                    "gave up"
-                                },
-                                task.title,
-                                updated.attempts
+                                "task gave up after a failed turn: {} (attempt {})",
+                                task.title, updated.attempts
                             ),
                         );
                     }
@@ -3160,17 +3177,25 @@ impl Daemon {
     /// The daemon never polls the board: a task reports when its turn ends.
     /// This coalesces a burst of completions into one wake so a project that
     /// finishes ten tasks does not pay for ten coordinator turns.
-    async fn coordinator_wake_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<String>) {
-        while let Some(project_id) = rx.recv().await {
+    async fn coordinator_wake_loop(
+        self: Arc<Self>,
+        mut rx: mpsc::UnboundedReceiver<(String, WakeReason)>,
+    ) {
+        while let Some((project_id, reason)) = rx.recv().await {
             // Coalesce: a task finishing usually means another is about to.
             tokio::time::sleep(Duration::from_secs(2)).await;
-            let mut projects: HashSet<String> = HashSet::new();
-            projects.insert(project_id);
-            while let Ok(more) = rx.try_recv() {
-                projects.insert(more);
+            let mut projects: HashMap<String, WakeReason> = HashMap::new();
+            projects.insert(project_id, reason);
+            while let Ok((more, reason)) = rx.try_recv() {
+                // A batch that contains any failure is actionable even when
+                // other tasks in it finished cleanly.
+                let entry = projects.entry(more).or_insert(reason);
+                if reason == WakeReason::Act {
+                    *entry = WakeReason::Act;
+                }
             }
-            for project_id in projects {
-                if let Err(err) = self.notify_project_coordinator(&project_id).await {
+            for (project_id, reason) in projects {
+                if let Err(err) = self.notify_project_coordinator(&project_id, reason).await {
                     eprintln!(
                         "eixd: coordinator wake {}: {}",
                         project_id,
@@ -3181,7 +3206,11 @@ impl Daemon {
         }
     }
 
-    async fn notify_project_coordinator(self: &Arc<Self>, project_id: &str) -> Result<()> {
+    async fn notify_project_coordinator(
+        self: &Arc<Self>,
+        project_id: &str,
+        reason: WakeReason,
+    ) -> Result<()> {
         let Some(project) = self.store.get_project(project_id)? else {
             return Ok(());
         };
@@ -3198,26 +3227,115 @@ impl Daemon {
             // queue behind work already in flight.
             return Ok(());
         }
-        // The board is injected at the start of the turn this prompt starts
-        // (`coordinator_turn_notice`), so the prompt stays one line instead of
-        // repeating a snapshot into the transcript.
-        if let Err(err) = self
+        let (text, reported_through) = self.coordinator_wake_text(project_id, reason)?;
+        let submitted = self
             .submit_or_queue(SubmitParams {
                 session_id: coordinator.id.clone(),
-                text:
-                    "A task reached a terminal state. Act on the board above; if other tasks are \
-                       still running or queued, end the turn and wait for the next note."
-                        .to_string(),
+                text,
                 images: Vec::new(),
             })
-            .await
-        {
-            eprintln!(
+            .await;
+        match submitted {
+            Ok(result) => {
+                // The prompt carries the full report, so this turn never needs
+                // to inspect the board or spawn verification work.
+                if reason == WakeReason::Report && !result.queued && !result.turn_id.is_empty() {
+                    if let Ok(mut turns) = self.report_only_turns.lock() {
+                        turns.insert(coordinator.id, result.turn_id);
+                    }
+                }
+                // Advance to the newest report included, not the wall clock: a
+                // task finishing while this prompt is built must still appear
+                // in the next wake instead of being skipped.
+                if let Ok(mut reported) = self.project_reported.lock() {
+                    reported.insert(project_id.to_string(), reported_through);
+                }
+            }
+            Err(err) => eprintln!(
                 "eixd: coordinator wake submit failed: {}",
                 redact(&format!("{err:#}"))
-            );
+            ),
         }
         Ok(())
+    }
+
+    /// Build a wake prompt that already contains the finished work.
+    ///
+    /// Asking the model to "review the board" made it call `list_tasks` and
+    /// then sometimes spawn a verification task. Inlining the worker reports
+    /// removes the reason to call any tool at all: the coordinator only has to
+    /// relay the outcome (or decide on a failure).
+    fn coordinator_wake_text(&self, project_id: &str, reason: WakeReason) -> Result<(String, i64)> {
+        let since = self
+            .project_reported
+            .lock()
+            .ok()
+            .and_then(|reported| reported.get(project_id).copied())
+            // Before the first wake, only surface recent work rather than the
+            // whole project history.
+            .unwrap_or_else(|| now_ms() - 10 * 60 * 1000);
+        let mut fresh: Vec<eix_core::Task> = self
+            .store
+            .list_tasks(project_id)?
+            .into_iter()
+            .filter(|task| task.state.is_terminal())
+            .filter(|task| task.finished_at.unwrap_or(0) > since)
+            .collect();
+        fresh.sort_by_key(|task| std::cmp::Reverse(task.finished_at.unwrap_or(0)));
+        fresh.truncate(8);
+        let mut text = match reason {
+            WakeReason::Report => {
+                "Finished work follows. The worker's report is the evidence; the daemon already \
+                 checked the write scope, so do not inspect the repository, call `list_tasks`, or \
+                 spawn a verification task. Reply to the user with the outcome, then stop."
+                    .to_string()
+            }
+            WakeReason::Act => {
+                "Task work needs a decision. The results are below; use them instead of \
+                 re-reading the board. Do not re-run the worker's commands or spawn a task whose \
+                 only job is to verify them. Act only if the result shows a real failure, an \
+                 out-of-scope write, or a decision the worker could not make."
+                    .to_string()
+            }
+        };
+        for task in &fresh {
+            text.push_str(&format!("\n\n[{}] {}", task.state.as_str(), task.title));
+            if let Some(reason) = task.blocked_reason.as_deref() {
+                text.push_str(&format!("\n  blocked: {reason}"));
+            }
+            match task.result_summary.as_deref() {
+                Some(result) if !result.trim().is_empty() => {
+                    text.push_str("\n  report: ");
+                    text.push_str(result.trim());
+                }
+                _ => text.push_str("\n  report: (the worker returned no written report)"),
+            }
+            if !task.commands.is_empty() {
+                text.push_str(&format!(
+                    "\n  declared verification: {}",
+                    task.commands.join(" · ")
+                ));
+            }
+            if let Some(session_id) = task.session_id.as_deref() {
+                text.push_str(&format!("\n  session: {session_id}"));
+            }
+        }
+        if fresh.is_empty() {
+            text.push_str(
+                "\n\nNo new terminal result was found; use the board injected at the start of \
+                 this turn.",
+            );
+        }
+        text.push_str(
+            "\n\nDo not call `list_tasks` and do not start another round of checks for work that \
+             is already done.",
+        );
+        let reported_through = fresh
+            .iter()
+            .filter_map(|task| task.finished_at)
+            .max()
+            .unwrap_or(since);
+        Ok((text, reported_through))
     }
 
     /// Render what a coordinator needs to decide what to do next.
@@ -3380,9 +3498,11 @@ impl Daemon {
             "\n\nDo not poll: a queued or running task will wake you when it reaches a terminal \
              state, so end the turn instead of calling `list_tasks` again or spawning a task that \
              waits or polls. Answer a progress question from this board; use `list_tasks` only \
-             when the user asks for detail that is not shown here. Otherwise dispatch queued work \
-             with `route_task`, add a task with `spawn_task`, cancel a mistaken or stuck task with \
-             `cancel_task`, or record status with `report`. Do not edit files.",
+             when the user asks for detail that is not shown here. If nothing is queued or running, \
+             summarize the finished results and stop: do not open another verification round for \
+             work that is already Done. Otherwise dispatch queued work with `route_task`, add a \
+             task with `spawn_task`, cancel a mistaken or stuck task with `cancel_task`, or record \
+             status with `report`. Do not edit files.",
         );
         Ok(out)
     }
@@ -3872,19 +3992,30 @@ impl Daemon {
             if let Ok(value) = serde_json::to_value(&updated) {
                 self.emit_value("task.updated", value);
             }
-            let note = match updated.state {
-                eix_core::TaskState::Queued => format!(
-                    "task requeued after a daemon restart: {} (attempt {})",
-                    task.title, updated.attempts
-                ),
-                _ => format!(
-                    "task failed after a daemon restart: {} ({} attempts)",
-                    task.title, updated.attempts
-                ),
-            };
-            self.note_project_task(&task.project_id, &note);
+            // A restart requeues interrupted work; the dispatcher retries it.
+            // Only an exhausted task needs the coordinator's attention.
+            if updated.state != eix_core::TaskState::Queued {
+                self.note_project_task(
+                    &task.project_id,
+                    &format!(
+                        "task failed after a daemon restart: {} ({} attempts)",
+                        task.title, updated.attempts
+                    ),
+                );
+            }
         }
     }
+}
+
+/// Why a coordinator is being woken.
+///
+/// `Report` means the work is finished: the prompt carries every result, so the
+/// coordinator only relays it to the user. `Act` means a task failed, was
+/// cancelled, or wrote outside its scope, so a decision may be needed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeReason {
+    Report,
+    Act,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7457,14 +7588,18 @@ impl Daemon {
                 if let Ok(value) = serde_json::to_value(updated) {
                     self.emit_value("task.updated", value);
                 }
-                self.note_project_task(
-                    &task.project_id,
-                    &format!(
-                        "task dispatch failed: {} ({})",
-                        task.title,
-                        redact(&format!("{err:#}"))
-                    ),
-                );
+                // A requeue is retried automatically; only an exhausted task
+                // needs the coordinator to decide.
+                if updated.state != eix_core::TaskState::Queued {
+                    self.note_project_task(
+                        &task.project_id,
+                        &format!(
+                            "task dispatch failed after retries: {} ({})",
+                            task.title,
+                            redact(&format!("{err:#}"))
+                        ),
+                    );
+                }
             }
             return Ok(updated.unwrap_or(task));
         }
@@ -7566,6 +7701,52 @@ impl Daemon {
     /// own log may be gone, but the coordinator still needs to know that work
     /// was cancelled or has given up.
     fn note_project_task(&self, project_id: &str, text: &str) {
+        self.append_project_note(project_id, text);
+        // The note alone is passive. Wake an idle coordinator when a task has
+        // given up, so a failure that needs a decision does not wait.
+        let _ = self
+            .project_wake
+            .send((project_id.to_string(), WakeReason::Act));
+    }
+
+    /// Record a finished task, but wake the coordinator only when the project
+    /// has no queued or running work left.
+    ///
+    /// Waking after every task in a batch makes the coordinator read a board
+    /// that is still moving and spawn follow-up checks. One wake at the end of
+    /// the batch is enough; the board then shows every result at once.
+    fn note_project_task_settled(&self, project_id: &str, text: &str) {
+        self.append_project_note(project_id, text);
+        let unfinished = self
+            .store
+            .list_tasks(project_id)
+            .map(|tasks| {
+                tasks.iter().any(|task| {
+                    matches!(
+                        task.state,
+                        eix_core::TaskState::Queued | eix_core::TaskState::Running
+                    )
+                })
+            })
+            // An unreadable board must not strand the result.
+            .unwrap_or(false);
+        if !unfinished {
+            let _ = self
+                .project_wake
+                .send((project_id.to_string(), WakeReason::Report));
+        }
+    }
+
+    /// Whether this turn is an automatic report of already-finished work.
+    fn is_report_only_turn(&self, session_id: &str, turn_id: &str) -> bool {
+        self.report_only_turns
+            .lock()
+            .ok()
+            .and_then(|turns| turns.get(session_id).cloned())
+            .is_some_and(|marked| marked == turn_id)
+    }
+
+    fn append_project_note(&self, project_id: &str, text: &str) {
         let Some(coordinator) = self
             .store
             .get_project(project_id)
@@ -7582,9 +7763,6 @@ impl Daemon {
         ) {
             self.emit_event(&event);
         }
-        // The note alone is passive. Wake the coordinator when it is idle so a
-        // finished or failed task does not wait for the report interval.
-        let _ = self.project_wake.send(project_id.to_string());
     }
 
     /// Sessions that edited any path of the task before, best first. Routing
@@ -11704,6 +11882,42 @@ impl Daemon {
         // mutating calls are serialized by the workspace write lock, and an
         // `ask` is forwarded to the parent's approval card below.
         let session = self.require_session(session_id)?;
+        // An automatic wake for verified `Done` work is a reporting turn, not a
+        // planning turn. Refuse routing and board reads so the model cannot turn
+        // a finished batch into another verification round; it must relay the
+        // report that the wake prompt already contains.
+        if session.is_coordinator()
+            && self.is_report_only_turn(session_id, turn_id)
+            && matches!(
+                tool,
+                "list_tasks"
+                    | "spawn_task"
+                    | "route_task"
+                    | "update_task"
+                    | "cancel_task"
+                    | "spawn_worker"
+            )
+        {
+            let output = "This turn was started automatically to report work that is already \
+                          finished. Do not inspect the board, route new work, or spawn a \
+                          verification task; summarize the report above and stop."
+                .to_string();
+            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.emit_value(
+                "tool.completed",
+                json!({
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "call_id": call.id,
+                    "tool": tool,
+                    "ok": false,
+                    "denied": true,
+                    "duration_ms": 0,
+                }),
+            );
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
         // A coordinator already received the board at the start of this turn.
         // A second read in the same turn is polling, not new information; refuse
         // it so the model ends the turn and waits for a terminal-state wake.
@@ -17861,7 +18075,12 @@ fn task_prompt(task: &eix_core::Task) -> String {
         }
     }
     out.push_str(
-        "\nFinish by reporting: what changed, which files you touched, and the exact commands \
+        "\nWork end-to-end in this turn: inspect the relevant code, make the change, run the \
+         verification, and report the outcome. Do not stop after gathering information or \
+         proposing a plan; a read-only task must still answer the question fully in this turn. \
+         Resolve what you can from the repository instead of asking the coordinator, and note any \
+         assumption you made.\n\
+         Finish by reporting: what changed, which files you touched, and the exact commands \
          you ran with their exit status.",
     );
     out
@@ -18566,9 +18785,20 @@ fn coordinator_note(config: &Config) -> String {
          `route_task`, `cancel_task`, `list_tasks` and `report`. Give each task a precise body, its \
          write set, and a `conflict_group` when steps belong to one functional change. Do not \
          answer a change request with a plan or with \"switch mode\": either spawn the work or say \
-         why it cannot be routed. Use `spawn_worker` when the project has no worker. When work \
-         finishes, read the result and verify it against the task before declaring the project \
-         done.\n\
+         why it cannot be routed. Use `spawn_worker` when the project has no worker. A worker's \
+         final report is the completion evidence: it already did the work and ran the checks. Do \
+         not verify it again, re-run its commands, or spawn a task to confirm it. An automatic \
+         wake that reports finished work is a relay turn: summarize the given report for the user \
+         and stop, without calling a tool.\n\
+         Make each task end-to-end. The worker should inspect, implement, verify and report in one \
+         turn, so put the goal, relevant context, constraints, acceptance criteria and verification \
+         commands in the body instead of staging a read-only probe, then a decision, then an edit. \
+         Do not spawn a separate task to gather information the worker can gather while doing the \
+         work, and do not spawn a second verification task when the worker already ran the commands \
+         and reported their exit status. Only create a follow-up when the result reveals a genuinely \
+         new decision or when verification failed; include that failure in the new body. A Done \
+         task with a report and exit status is finished: do not re-check it. When the board has no \
+         queued or running tasks, summarize the outcome for the user and end the turn.\n\
          After dispatching, stop. A queued or running task wakes you when it reaches a terminal \
          state, so do not poll: never call `list_tasks` repeatedly in one turn, and never spawn a \
          task whose job is to wait, sleep, or poll another task. If the user asks for progress, \
