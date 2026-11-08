@@ -14256,3 +14256,59 @@ async fn a_coordinator_sees_the_board_at_turn_start_not_only_on_a_timer() -> any
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn sessions_that_predate_projects_are_attached_at_startup() -> anyhow::Result<()> {
+    let dir = temp_dir("project-backfill");
+    std::fs::create_dir_all(dir.join("work"))?;
+    std::fs::write(dir.join("work/keep.txt"), "x\n")?;
+
+    // The row a pre-project daemon wrote: a real session with no `project_id`.
+    // Nothing back then knew about `project_id`, so the column is NULL and
+    // `/project` could only answer "this session belongs to no project".
+    let data_dir = dir.join("data");
+    {
+        let store = eixd::store::Store::open(&data_dir.join("eix.sqlite3"))?;
+        let legacy = eix_core::Session::new("legacy", "legacy", dir.join("work"));
+        assert_eq!(legacy.project_id, None);
+        store.create_session(&legacy)?;
+    }
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(Config::default(), socket.clone(), data_dir));
+    let mut client = connect(&socket).await?;
+
+    let listed: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    let row = listed
+        .sessions
+        .iter()
+        .find(|session| session.id == "legacy")
+        .expect("the legacy session");
+    let project_id = row
+        .project_id
+        .clone()
+        .expect("startup must attach a pre-project session to its directory's project");
+
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let project = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .expect("the project the session was attached to");
+    assert_eq!(project.kind, "dir");
+    assert!(
+        project.coordinator_id.is_some(),
+        "a project that just gained sessions needs a coordinator"
+    );
+
+    // The page the user was trying to open is now reachable: this is the RPC
+    // `/project` drives once it has a project id.
+    let inbox: eix_core::ProjectInboxResult = client
+        .request("project.inbox", json!({ "project_id": project_id }))
+        .await?;
+    assert!(inbox.items.is_empty());
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

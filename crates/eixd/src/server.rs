@@ -3372,6 +3372,7 @@ impl Daemon {
     async fn recover(&self) {
         self.recover_integrations().await;
         self.reconcile_tasks().await;
+        self.backfill_projects().await;
         let running = match self.store.running_sessions() {
             Ok(sessions) => sessions,
             Err(err) => {
@@ -3419,6 +3420,88 @@ impl Daemon {
                     redact(&format!("{err:#}"))
                 );
             }
+        }
+    }
+
+    /// Attach sessions that predate projects to the project of their directory.
+    ///
+    /// `project_id` is resolved once, when a session is created, so every
+    /// session that already existed when projects landed has `NULL` and
+    /// `/project` can only answer "this session belongs to no project". Nothing
+    /// else ever wrote that column for them, so the feature looked broken to the
+    /// very people who had work in flight. Backfilling at startup converges the
+    /// old rows; the next start finds nothing left to do.
+    ///
+    /// Resolution runs `git` per distinct directory rather than per session, and
+    /// agent sessions are skipped: a child belongs to its parent's project, and
+    /// guessing one from its cwd would file it under whatever directory the
+    /// parent happened to spawn it from.
+    async fn backfill_projects(&self) {
+        let sessions = match self.store.list_sessions_including(true) {
+            Ok(sessions) => sessions,
+            Err(err) => {
+                eprintln!(
+                    "eixd: cannot scan sessions for project backfill: {}",
+                    redact(&format!("{err:#}"))
+                );
+                return;
+            }
+        };
+        let mut resolved: HashMap<PathBuf, Option<String>> = HashMap::new();
+        let mut touched: Vec<String> = Vec::new();
+        let mut adopted = 0usize;
+        for session in sessions {
+            if session.project_id.is_some() || session.is_agent() {
+                continue;
+            }
+            let cwd = session.cwd.clone();
+            let project_id = match resolved.get(&cwd) {
+                Some(project_id) => project_id.clone(),
+                None => {
+                    let project_id = match crate::worktree::resolve_root(&cwd).await {
+                        Some(root) => {
+                            let root_path = root.path.to_string_lossy().to_string();
+                            self.store
+                                .upsert_project(&root_path, root.kind, &project_name(&root.path))
+                                .ok()
+                                .map(|project| project.id)
+                        }
+                        None => None,
+                    };
+                    resolved.insert(cwd, project_id.clone());
+                    project_id
+                }
+            };
+            let Some(project_id) = project_id else {
+                continue;
+            };
+            match self
+                .store
+                .set_session_project(&session.id, Some(&project_id), session.role)
+            {
+                Ok(Some(_)) => {
+                    adopted += 1;
+                    if !touched.contains(&project_id) {
+                        touched.push(project_id);
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => eprintln!(
+                    "eixd: cannot attach {} to a project: {}",
+                    session.id,
+                    redact(&format!("{err:#}"))
+                ),
+            }
+        }
+        if adopted == 0 {
+            return;
+        }
+        eprintln!("eixd: attached {adopted} pre-project session(s) to their project");
+        // A project that just gained sessions needs a coordinator, exactly like
+        // one created today. Only the projects this pass touched: a restart must
+        // not resurrect a coordinator the user deliberately deleted.
+        for project_id in touched {
+            let _ = self.ensure_coordinator(&project_id).await;
         }
     }
 
