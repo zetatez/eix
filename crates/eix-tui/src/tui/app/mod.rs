@@ -2275,14 +2275,17 @@ struct ProjectView {
     project_name: String,
     /// Session that coordinates this project, when one exists.
     coordinator_id: Option<String>,
-    /// The coordinator's own conversation, loaded for this page.
+    /// The coordinator, rendered as the ordinary session it is.
     ///
-    /// Kept here rather than read out of `views`: a coordinator is an ordinary
-    /// session and is usually *not* open as a pane, so reading its history from
-    /// the panes would show an empty page for the normal case. Live events are
-    /// appended as they arrive, so the record stays current whether or not the
-    /// coordinator has a pane of its own.
-    coordinator_events: Vec<SessionEvent>,
+    /// This is a real `SessionView` driven by the same transcript pipeline as a
+    /// pane, not a vector of message strings. A coordinator's turn is mostly
+    /// tool calls (`spawn_task`, `route_task`, `report`) with short text around
+    /// them, so an extractor that only understood user and assistant messages
+    /// showed an empty page for a coordinator that had plenty to show.
+    ///
+    /// Kept here rather than read out of `views`: a coordinator is usually not
+    /// open as a pane, so there is nothing to borrow for the normal case.
+    coordinator: Option<SessionView>,
     /// Task counts for the header; the board itself lives in `/tasks`.
     board: eix_core::TaskList,
     /// Pending cards across the project, so the page can unblock a worker

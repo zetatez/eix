@@ -243,7 +243,7 @@ impl App {
             coordinator_id: coordinator_id.clone(),
             // Loaded below, from the coordinator's own log rather than from a
             // pane: a coordinator usually has no pane open.
-            coordinator_events: Vec::new(),
+            coordinator: None,
             board: eix_core::TaskList {
                 project_id: project_id.clone(),
                 tasks: Vec::new(),

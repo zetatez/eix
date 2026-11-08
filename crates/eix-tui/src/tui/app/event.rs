@@ -1375,30 +1375,39 @@ impl App {
                     }
                 }
             }
-            Event::CoordinatorEvents { session_id, events } => {
+            Event::CoordinatorEvents { session, events } => {
                 // A late answer for a page that has since been reopened on
                 // another project must not land in the new one.
-                if let Some(view) = self.project_view.as_mut() {
-                    if view.coordinator_id.as_deref() == Some(session_id.as_str()) {
-                        // Live events can arrive before this answer does, since
-                        // the request and the stream are independent. Merge by
-                        // sequence instead of overwriting, or the events that
-                        // landed first would be dropped.
-                        let mut merged = events;
-                        // Collect first: `extend` borrows `merged` mutably, so a
-                        // filter closure reading it could not compile.
-                        let known: Vec<u64> = merged.iter().map(|event| event.seq).collect();
-                        let missing: Vec<eix_core::Event> = view
-                            .coordinator_events
-                            .iter()
-                            .filter(|event| !known.contains(&event.seq))
-                            .cloned()
-                            .collect();
-                        merged.extend(missing);
-                        merged.sort_by_key(|event| event.seq);
-                        merged.dedup_by_key(|event| event.seq);
-                        view.coordinator_events = merged;
+                let matches = self.project_view.as_ref().is_some_and(|view| {
+                    view.coordinator_id.as_deref() == Some(session.id.as_str())
+                });
+                if !matches {
+                    return;
+                }
+                let Some(view) = self.project_view.as_mut() else {
+                    return;
+                };
+                if let Some(existing) = view.coordinator.as_mut() {
+                    // Live events can arrive before this answer does, since the
+                    // request and the stream are independent. Merge by sequence
+                    // instead of overwriting, or the events that landed first
+                    // would be dropped.
+                    let known: Vec<u64> = existing.events.iter().map(|event| event.seq).collect();
+                    let missing: Vec<eix_core::Event> = events
+                        .into_iter()
+                        .filter(|event| !known.contains(&event.seq))
+                        .collect();
+                    if !missing.is_empty() {
+                        existing.events.extend(missing);
+                        existing.events.sort_by_key(|event| event.seq);
+                        existing.events_rev = existing.events_rev.wrapping_add(1);
                     }
+                    existing.session = session;
+                } else {
+                    // A real transcript view, so the page renders the same
+                    // blocks a pane would: tool calls, results, diffs and
+                    // reasoning included.
+                    view.coordinator = Some(SessionView::new(session, events));
                 }
             }
             Event::Rewritten { session_id, note } => {

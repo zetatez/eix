@@ -670,7 +670,7 @@ pub enum Event {
     ProjectInbox(eix_core::ProjectInboxResult),
     /// The coordinator's conversation, for the project page.
     CoordinatorEvents {
-        session_id: String,
+        session: eix_core::Session,
         events: Vec<eix_core::Event>,
     },
     ShellRan {
@@ -1391,7 +1391,7 @@ async fn dispatch(
             send(
                 events,
                 Event::CoordinatorEvents {
-                    session_id,
+                    session: attached.session,
                     events: attached.events,
                 },
             )

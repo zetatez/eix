@@ -523,7 +523,6 @@ impl App {
         let project_id = view.project_id.clone();
         let project_name = view.project_name.clone();
         let coordinator_id = view.coordinator_id.clone();
-        let coordinator_events = view.coordinator_events.clone();
         let cursor = view.cursor;
         let focus = view.focus;
         let strip_scroll = view.strip_scroll;
@@ -705,39 +704,56 @@ impl App {
         }
         let height = content_height.saturating_sub(card_rows);
 
-        let mut lines: Vec<(bool, String)> = Vec::new();
-        // The page's own copy of the coordinator's log, not a pane's: the
-        // coordinator is an ordinary session and is normally not open as one.
-        for event in &coordinator_events {
-            let text = match event.kind {
-                EventKind::UserMessage => {
-                    serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
-                        .ok()
-                        .map(|payload| payload.text)
-                }
-                EventKind::AssistantMessage => serde_json::from_value::<
-                    eix_core::AssistantMessagePayload,
-                >(event.payload.clone())
-                .ok()
-                .map(|payload| payload.text),
-                _ => None,
-            };
-            let Some(text) = text else { continue };
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            for (nth, paragraph) in trimmed.split('\n').enumerate() {
-                if paragraph.trim().is_empty() && nth > 0 {
-                    continue;
-                }
-                lines.push((event.kind == EventKind::UserMessage, paragraph.to_string()));
-            }
+        // The coordinator is a session like any other, so it renders through
+        // the same transcript pipeline a pane uses. Extracting user and
+        // assistant text instead dropped everything else — and a coordinator's
+        // turn is mostly tool calls (`spawn_task`, `route_task`, `report`), so
+        // its own log looked empty while it had plenty to show.
+        let tick = self.tick;
+        if let Some(coordinator) = self
+            .project_view
+            .as_mut()
+            .and_then(|view| view.coordinator.as_mut())
+        {
+            coordinator.ensure_history(width, height, theme);
+            coordinator.ensure_tail(width, height, theme, tick, &[]);
+            coordinator.line_count = coordinator
+                .history_cache
+                .as_ref()
+                .map(|cache| cache.lines.len())
+                .unwrap_or(0)
+                + coordinator.tail.lines.len();
         }
-        let total = lines.len();
-        let max_scroll = total.saturating_sub(height);
-        let scroll = scroll.min(max_scroll);
-        if total == 0 {
+        let mut transcript_rows = 0usize;
+        if let Some(coordinator) = self
+            .project_view
+            .as_ref()
+            .and_then(|view| view.coordinator.as_ref())
+        {
+            let total = coordinator.line_count;
+            let max_scroll = total.saturating_sub(height);
+            let back = scroll.min(max_scroll);
+            let end = (max_scroll - back + height).min(total);
+            let start = end.saturating_sub(height);
+            let history_len = coordinator
+                .history_cache
+                .as_ref()
+                .map(|cache| cache.lines.len())
+                .unwrap_or(0);
+            if let Some(cache) = coordinator.history_cache.as_ref() {
+                if start < history_len {
+                    let stop = end.min(history_len);
+                    rendered.extend_from_slice(&cache.lines[start..stop]);
+                }
+            }
+            if end > history_len {
+                let from = start.saturating_sub(history_len);
+                let to = end - history_len;
+                rendered.extend_from_slice(&coordinator.tail.lines[from..to]);
+            }
+            transcript_rows = rendered.len().saturating_sub(card_rows);
+        }
+        if transcript_rows == 0 {
             let note = match coordinator_id {
                 Some(_) => " the coordinator has not said anything yet ",
                 None => " this project has no coordinator yet ",
@@ -746,22 +762,6 @@ impl App {
                 truncate(note, width),
                 Style::default().fg(muted),
             )));
-        } else {
-            let start = max_scroll.saturating_sub(scroll);
-            for (from_user, text) in lines.into_iter().skip(start).take(height) {
-                let (who, color) = if from_user {
-                    ("you   ", muted)
-                } else {
-                    ("coord ", body)
-                };
-                rendered.push(Line::from(vec![
-                    Span::styled(who, Style::default().fg(accent)),
-                    Span::styled(
-                        truncate(&text, width.saturating_sub(6)),
-                        Style::default().fg(color),
-                    ),
-                ]));
-            }
         }
         frame.render_widget(
             Paragraph::new(rendered).style(Style::default().fg(body).bg(dialog_bg)),

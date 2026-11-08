@@ -3322,7 +3322,7 @@ fn the_coordinator_keeps_its_own_log_without_a_pane() {
 
     app.handle_event(
         Event::CoordinatorEvents {
-            session_id: "coord".into(),
+            session: Session::new("coord", "eix-log · coordinator", "/tmp/eix-log"),
             events: vec![
                 SessionEvent::new(
                     "coord",
@@ -3360,7 +3360,14 @@ fn the_coordinator_keeps_its_own_log_without_a_pane() {
         &tx,
     );
     assert_eq!(
-        app.project_view.as_ref().unwrap().coordinator_events.len(),
+        app.project_view
+            .as_ref()
+            .unwrap()
+            .coordinator
+            .as_ref()
+            .unwrap()
+            .events
+            .len(),
         3,
         "a live event for the coordinator is appended to the page"
     );
@@ -3405,7 +3412,7 @@ fn a_late_coordinator_answer_keeps_events_that_arrived_first() {
     );
     app.handle_event(
         Event::CoordinatorEvents {
-            session_id: "coord".into(),
+            session: Session::new("coord", "eix-merge · coordinator", "/tmp/eix-merge"),
             events: vec![
                 SessionEvent::new(
                     "coord",
@@ -3424,11 +3431,86 @@ fn a_late_coordinator_answer_keeps_events_that_arrived_first() {
         &tx,
     );
 
-    let events = &app.project_view.as_ref().unwrap().coordinator_events;
+    let events = &app
+        .project_view
+        .as_ref()
+        .unwrap()
+        .coordinator
+        .as_ref()
+        .unwrap()
+        .events;
     let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
     assert_eq!(
         seqs,
         vec![1, 2],
         "the answer must merge with live events, not replace or duplicate them"
+    );
+}
+
+#[test]
+fn the_coordinator_tool_calls_are_part_of_its_transcript() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_tools".into(),
+        root: "/tmp/eix-tools".into(),
+        kind: "dir".into(),
+        name: "eix-tools".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-tools");
+    worker.project_id = Some("prj_tools".into());
+    worker.updated_at = eix_core::now_ms();
+    app.views.push(SessionView::new(worker, Vec::new()));
+    app.focused = 0;
+    app.connected = true;
+    app.open_project_view(&tx);
+
+    // A coordinator's turn is mostly tool calls with a sentence around them.
+    // The page renders through the transcript pipeline, so the call has to be
+    // visible: extracting only user and assistant text showed nothing at all.
+    app.handle_event(
+        Event::CoordinatorEvents {
+            session: Session::new("coord", "eix-tools · coordinator", "/tmp/eix-tools"),
+            events: vec![
+                SessionEvent::new(
+                    "coord",
+                    1,
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": "dispatch the work" }),
+                ),
+                SessionEvent::new(
+                    "coord",
+                    2,
+                    EventKind::ToolCall,
+                    serde_json::json!({
+                        "call_id": "c1",
+                        "tool": "spawn_task",
+                        "arguments": { "title": "write the docs" },
+                    }),
+                ),
+                SessionEvent::new(
+                    "coord",
+                    3,
+                    EventKind::ToolResult,
+                    serde_json::json!({
+                        "call_id": "c1",
+                        "tool": "spawn_task",
+                        "ok": true,
+                        "output": "task t1 queued",
+                    }),
+                ),
+            ],
+        },
+        &tx,
+    );
+
+    let rendered = render_text(&mut app, 100, 30);
+    assert!(rendered.contains("dispatch the work"), "{rendered}");
+    assert!(
+        rendered.contains("write the docs"),
+        "the tool call is part of the coordinator's history: {rendered}"
     );
 }
