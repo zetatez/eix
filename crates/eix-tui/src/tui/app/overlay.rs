@@ -236,10 +236,14 @@ impl App {
             .as_ref()
             .map(|project| project.name.clone())
             .unwrap_or_else(|| project_id.chars().take(8).collect());
+        let coordinator_id = project.and_then(|project| project.coordinator_id);
         self.project_view = Some(ProjectView {
             project_id: project_id.clone(),
             project_name,
-            coordinator_id: project.and_then(|project| project.coordinator_id),
+            coordinator_id: coordinator_id.clone(),
+            // Loaded below, from the coordinator's own log rather than from a
+            // pane: a coordinator usually has no pane open.
+            coordinator_events: Vec::new(),
             board: eix_core::TaskList {
                 project_id: project_id.clone(),
                 tasks: Vec::new(),
@@ -261,7 +265,12 @@ impl App {
         let _ = tx.send(Command::ListTasks {
             project_id: project_id.clone(),
         });
-        let _ = tx.send(Command::ListProjectInbox { project_id });
+        let _ = tx.send(Command::ListProjectInbox {
+            project_id: project_id.clone(),
+        });
+        if let Some(session_id) = coordinator_id {
+            let _ = tx.send(Command::ListCoordinatorEvents { session_id });
+        }
     }
 
     /// Sessions the strip shows, in display order.

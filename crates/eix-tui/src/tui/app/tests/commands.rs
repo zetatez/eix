@@ -1156,7 +1156,8 @@ fn project_view_scrolls_the_strip_and_opens_the_session_under_the_cursor() {
     app.selected = 0;
 
     app.open_project_view(&tx);
-    // Opening the page asks for the board and the inbox.
+    // Opening the page asks for the board, the inbox and the coordinator's log.
+    let _ = rx.try_recv();
     let _ = rx.try_recv();
     let _ = rx.try_recv();
 
@@ -1208,6 +1209,7 @@ fn project_view_draft_goes_to_the_coordinator() {
     app.selected = 0;
 
     app.open_project_view(&tx);
+    let _ = rx.try_recv();
     let _ = rx.try_recv();
     let _ = rx.try_recv();
 
@@ -3135,6 +3137,7 @@ fn project_view_lists_inbox_cards_and_answers_them_in_place() {
     app.open_project_view(&tx);
     let _ = rx.try_recv();
     let _ = rx.try_recv();
+    let _ = rx.try_recv();
     app.handle_event(
         Event::ProjectInbox(eix_core::ProjectInboxResult {
             project_id: "prj_i".into(),
@@ -3279,4 +3282,153 @@ fn the_project_strip_is_drawn_inside_the_session_box() {
             "strip box {rect:?} is not inside the session box {pane:?}"
         );
     }
+}
+
+#[test]
+fn the_coordinator_keeps_its_own_log_without_a_pane() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_log".into(),
+        root: "/tmp/eix-log".into(),
+        kind: "dir".into(),
+        name: "eix-log".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-log");
+    worker.project_id = Some("prj_log".into());
+    worker.updated_at = eix_core::now_ms();
+    app.views.push(SessionView::new(worker, Vec::new()));
+    app.focused = 0;
+    app.connected = true;
+    // The coordinator is a normal session but is deliberately *not* open as a
+    // pane: that is the ordinary case, and the page must still show its log.
+    assert!(!app.views.iter().any(|view| view.session.id == "coord"));
+
+    app.open_project_view(&tx);
+    let mut asked = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::ListCoordinatorEvents { session_id } = command {
+            asked = Some(session_id);
+        }
+    }
+    assert_eq!(
+        asked.as_deref(),
+        Some("coord"),
+        "opening the page must ask for the coordinator's own log"
+    );
+
+    app.handle_event(
+        Event::CoordinatorEvents {
+            session_id: "coord".into(),
+            events: vec![
+                SessionEvent::new(
+                    "coord",
+                    1,
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": "plan the work" }),
+                ),
+                SessionEvent::new(
+                    "coord",
+                    2,
+                    EventKind::AssistantMessage,
+                    serde_json::json!({ "text": "routing two tasks", "model": "mock" }),
+                ),
+            ],
+        },
+        &tx,
+    );
+    let rendered = render_text(&mut app, 100, 30);
+    assert!(rendered.contains("plan the work"), "{rendered}");
+    assert!(rendered.contains("routing two tasks"), "{rendered}");
+
+    // Live events keep the record current: the coordinator has no pane whose
+    // transcript could otherwise carry them.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(SessionEvent::new(
+                "coord",
+                3,
+                EventKind::AssistantMessage,
+                serde_json::json!({ "text": "third update", "model": "mock" }),
+            ))
+            .unwrap(),
+        )),
+        &tx,
+    );
+    assert_eq!(
+        app.project_view.as_ref().unwrap().coordinator_events.len(),
+        3,
+        "a live event for the coordinator is appended to the page"
+    );
+    let rendered = render_text(&mut app, 100, 30);
+    assert!(rendered.contains("third update"), "{rendered}");
+}
+
+#[test]
+fn a_late_coordinator_answer_keeps_events_that_arrived_first() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_merge".into(),
+        root: "/tmp/eix-merge".into(),
+        kind: "dir".into(),
+        name: "eix-merge".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-merge");
+    worker.project_id = Some("prj_merge".into());
+    worker.updated_at = eix_core::now_ms();
+    app.views.push(SessionView::new(worker, Vec::new()));
+    app.focused = 0;
+    app.connected = true;
+    app.open_project_view(&tx);
+
+    // The live stream delivers seq 2 before the request answers with 1 and 2.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(SessionEvent::new(
+                "coord",
+                2,
+                EventKind::AssistantMessage,
+                serde_json::json!({ "text": "second", "model": "mock" }),
+            ))
+            .unwrap(),
+        )),
+        &tx,
+    );
+    app.handle_event(
+        Event::CoordinatorEvents {
+            session_id: "coord".into(),
+            events: vec![
+                SessionEvent::new(
+                    "coord",
+                    1,
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": "first" }),
+                ),
+                SessionEvent::new(
+                    "coord",
+                    2,
+                    EventKind::AssistantMessage,
+                    serde_json::json!({ "text": "second", "model": "mock" }),
+                ),
+            ],
+        },
+        &tx,
+    );
+
+    let events = &app.project_view.as_ref().unwrap().coordinator_events;
+    let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
+    assert_eq!(
+        seqs,
+        vec![1, 2],
+        "the answer must merge with live events, not replace or duplicate them"
+    );
 }

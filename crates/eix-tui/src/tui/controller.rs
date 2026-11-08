@@ -218,6 +218,10 @@ pub enum Command {
     ListProjectInbox {
         project_id: String,
     },
+    /// Read the coordinator's own conversation for the project page.
+    ListCoordinatorEvents {
+        session_id: String,
+    },
     /// Dispatch one queued task, then refresh the board.
     RouteTask {
         project_id: String,
@@ -435,6 +439,7 @@ impl Command {
             Self::ListTodos { .. } => "todos",
             Self::ListTasks { .. } => "tasks",
             Self::ListProjectInbox { .. } => "project inbox",
+            Self::ListCoordinatorEvents { .. } => "coordinator history",
             Self::RouteTask { .. } => "route task",
             Self::CancelTask { .. } => "cancel task",
             Self::RunShell { .. } => "shell",
@@ -663,6 +668,11 @@ pub enum Event {
     Todos(Vec<eix_core::TodoItem>),
     Tasks(eix_core::TaskList),
     ProjectInbox(eix_core::ProjectInboxResult),
+    /// The coordinator's conversation, for the project page.
+    CoordinatorEvents {
+        session_id: String,
+        events: Vec<eix_core::Event>,
+    },
     ShellRan {
         ok: bool,
         output: String,
@@ -1366,6 +1376,25 @@ async fn dispatch(
                 .await?;
             let result: eix_core::ProjectInboxResult = decode(value)?;
             send(events, Event::ProjectInbox(result))
+        }
+        Command::ListCoordinatorEvents { session_id } => {
+            // The tail of the coordinator's own log, read without opening it as
+            // a pane. `session.attach` is the read that returns the newest page
+            // rather than the oldest, which is what a conversation view needs.
+            let value = requester
+                .request(
+                    "session.attach",
+                    json!({ "session_id": session_id, "tail": ATTACH_TAIL_EVENTS }),
+                )
+                .await?;
+            let attached: AttachResult = decode(value)?;
+            send(
+                events,
+                Event::CoordinatorEvents {
+                    session_id,
+                    events: attached.events,
+                },
+            )
         }
         Command::RouteTask {
             project_id,

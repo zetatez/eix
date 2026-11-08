@@ -523,6 +523,7 @@ impl App {
         let project_id = view.project_id.clone();
         let project_name = view.project_name.clone();
         let coordinator_id = view.coordinator_id.clone();
+        let coordinator_events = view.coordinator_events.clone();
         let cursor = view.cursor;
         let focus = view.focus;
         let strip_scroll = view.strip_scroll;
@@ -705,37 +706,32 @@ impl App {
         let height = content_height.saturating_sub(card_rows);
 
         let mut lines: Vec<(bool, String)> = Vec::new();
-        if let Some(pane) = coordinator_id
-            .as_deref()
-            .and_then(|id| self.views.iter().find(|pane| pane.session.id == id))
-        {
-            for event in &pane.events {
-                let text = match event.kind {
-                    EventKind::UserMessage => {
-                        serde_json::from_value::<eix_core::UserMessagePayload>(
-                            event.payload.clone(),
-                        )
+        // The page's own copy of the coordinator's log, not a pane's: the
+        // coordinator is an ordinary session and is normally not open as one.
+        for event in &coordinator_events {
+            let text = match event.kind {
+                EventKind::UserMessage => {
+                    serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
                         .ok()
                         .map(|payload| payload.text)
-                    }
-                    EventKind::AssistantMessage => serde_json::from_value::<
-                        eix_core::AssistantMessagePayload,
-                    >(event.payload.clone())
-                    .ok()
-                    .map(|payload| payload.text),
-                    _ => None,
-                };
-                let Some(text) = text else { continue };
-                let trimmed = text.trim();
-                if trimmed.is_empty() {
+                }
+                EventKind::AssistantMessage => serde_json::from_value::<
+                    eix_core::AssistantMessagePayload,
+                >(event.payload.clone())
+                .ok()
+                .map(|payload| payload.text),
+                _ => None,
+            };
+            let Some(text) = text else { continue };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            for (nth, paragraph) in trimmed.split('\n').enumerate() {
+                if paragraph.trim().is_empty() && nth > 0 {
                     continue;
                 }
-                for (nth, paragraph) in trimmed.split('\n').enumerate() {
-                    if paragraph.trim().is_empty() && nth > 0 {
-                        continue;
-                    }
-                    lines.push((event.kind == EventKind::UserMessage, paragraph.to_string()));
-                }
+                lines.push((event.kind == EventKind::UserMessage, paragraph.to_string()));
             }
         }
         let total = lines.len();

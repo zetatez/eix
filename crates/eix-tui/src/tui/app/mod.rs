@@ -2275,6 +2275,14 @@ struct ProjectView {
     project_name: String,
     /// Session that coordinates this project, when one exists.
     coordinator_id: Option<String>,
+    /// The coordinator's own conversation, loaded for this page.
+    ///
+    /// Kept here rather than read out of `views`: a coordinator is an ordinary
+    /// session and is usually *not* open as a pane, so reading its history from
+    /// the panes would show an empty page for the normal case. Live events are
+    /// appended as they arrive, so the record stays current whether or not the
+    /// coordinator has a pane of its own.
+    coordinator_events: Vec<SessionEvent>,
     /// Task counts for the header; the board itself lives in `/tasks`.
     board: eix_core::TaskList,
     /// Pending cards across the project, so the page can unblock a worker

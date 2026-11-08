@@ -297,6 +297,14 @@ impl App {
                     // Any persisted event means the session was used, even if
                     // it is not currently open in a pane.
                     self.created_sessions.remove(&id);
+                    // The project page keeps its own copy of the coordinator's
+                    // conversation, because the coordinator is normally not
+                    // open as a pane and so has no view to append to.
+                    if let Some(view) = self.project_view.as_mut() {
+                        if view.coordinator_id.as_deref() == Some(id.as_str()) {
+                            view.coordinator_events.push(event.clone());
+                        }
+                    }
                     // Child sessions are not always open as panes. Feed their
                     // events into the parent's subagent card even when the
                     // child has no view of its own.
