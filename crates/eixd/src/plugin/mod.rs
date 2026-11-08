@@ -268,6 +268,10 @@ pub struct PluginManager {
     specs: Mutex<BTreeMap<String, PluginSpec>>,
     /// Crash-restart state for plugins that have been started at least once.
     lifecycle: Mutex<BTreeMap<String, Lifecycle>>,
+    /// Dependents a crashed provider took down, keyed by that provider. The
+    /// supervisor replays these once the provider is back, so a crash does not
+    /// silently leave a consumer stopped forever.
+    awaiting: Mutex<BTreeMap<String, BTreeSet<String>>>,
     /// What each entry declared at the last `load`, so a reload can apply only
     /// what changed instead of rebuilding every fiber.
     entries: Mutex<BTreeMap<String, EntryRecord>>,
@@ -363,6 +367,7 @@ impl PluginManager {
             logs: Arc::clone(&log_buffer),
             specs: Mutex::new(BTreeMap::new()),
             lifecycle: Mutex::new(BTreeMap::new()),
+            awaiting: Mutex::new(BTreeMap::new()),
             entries: Mutex::new(BTreeMap::new()),
             disposals: Mutex::new(BTreeMap::new()),
             me: OnceLock::new(),
@@ -1275,7 +1280,7 @@ impl PluginManager {
         self.logs.push(name, "error", &message);
         if let Some(status) = self.statuses.lock().await.get_mut(name) {
             status.state = PluginState::Failed;
-            status.error = Some(message);
+            status.error = Some(message.clone());
             status.tools = 0;
             status.commands = 0;
             status.hooks = 0;
@@ -1283,6 +1288,19 @@ impl PluginManager {
             status.rpc = 0;
             status.failures = 0;
             status.events.clear();
+        }
+        // A consumer must not keep calling a backend that just died, and it
+        // should not stay down for good either. Stop it here, then remember it
+        // so the supervisor can replay the start once this provider is back.
+        let reason = format!("stopped: depends on {name}, which crashed");
+        let stopped = self.stop_dependents(name, Some(&reason)).await;
+        if !stopped.is_empty() {
+            self.awaiting
+                .lock()
+                .await
+                .entry(name.to_string())
+                .or_default()
+                .extend(stopped);
         }
         self.schedule_restart(name).await;
         true
@@ -1355,8 +1373,11 @@ impl PluginManager {
     /// Each one is stopped directly rather than through [`withdraw`], because
     /// the list is already transitive: stopping a dependent here would walk its
     /// own dependents a second time.
-    async fn stop_dependents(&self, name: &str) -> usize {
-        let mut stopped = 0;
+    ///
+    /// `reason` replaces the row's error text, which a crash uses to say why the
+    /// consumer is down; a deliberate stop leaves it empty.
+    async fn stop_dependents(&self, name: &str, reason: Option<&str>) -> Vec<String> {
+        let mut stopped = Vec::new();
         for dependent in self.dependents_of(name).await {
             // A declarative plugin holds commands and no backend, and those
             // rows are a binding into the provider all the same.
@@ -1364,7 +1385,10 @@ impl PluginManager {
                 self.logs
                     .push(&dependent, "info", &format!("stopping: depends on {name}"));
                 self.stop_one(&dependent, PluginState::Stopped).await;
-                stopped += 1;
+                if let Some(reason) = reason {
+                    self.insert_waiting_status(&dependent, reason).await;
+                }
+                stopped.push(dependent);
             }
         }
         stopped
@@ -1402,7 +1426,7 @@ impl PluginManager {
                 status.state = PluginState::Stopped;
             }
         }
-        self.stop_dependents(name).await;
+        self.stop_dependents(name, None).await;
         self.stop_one(name, state).await
     }
 
@@ -1436,6 +1460,9 @@ impl PluginManager {
         }
         self.release_disposal(name).await;
         self.clear_contributions(name).await;
+        // A deliberate stop supersedes crash bookkeeping: anything waiting for
+        // this plugin to come back must not be replayed later on.
+        self.awaiting.lock().await.remove(name);
         if let Some(status) = self.statuses.lock().await.get_mut(name) {
             status.state = state;
             status.tools = 0;
@@ -1525,6 +1552,7 @@ impl PluginManager {
                     lifecycle.insert(spec.name.clone(), Lifecycle::default());
                     drop(lifecycle);
                     self.logs.push(&spec.name, "info", "restarted");
+                    self.resume_dependents(&spec.name).await;
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
@@ -1533,6 +1561,86 @@ impl PluginManager {
                     self.mark_failed(&spec.name, &PluginConfig::default(), &err)
                         .await;
                     self.schedule_restart(&spec.name).await;
+                }
+            }
+        }
+    }
+
+    /// Start the dependents a crashed provider took down with it.
+    ///
+    /// Without this a crash would be permanent from the consumer's point of
+    /// view: the provider comes back on its own schedule, but the consumer was
+    /// stopped with an error explaining someone else's failure and nothing
+    /// would ever start it again.
+    ///
+    /// Ordering comes from the same helper the rest of the lifecycle uses, so a
+    /// chain of consumers comes back provider-first.
+    async fn resume_dependents(&self, provider: &str) {
+        let Some(waiting) = self.awaiting.lock().await.remove(provider) else {
+            return;
+        };
+        // Only what still exists: a dependent disabled or removed while the
+        // provider was down must stay down, and its spec is already gone.
+        let specs = self.specs.lock().await.clone();
+        let subset: BTreeMap<String, PluginSpec> = specs
+            .iter()
+            .filter(|(name, _)| waiting.contains(*name))
+            .map(|(name, spec)| (name.clone(), spec.clone()))
+            .collect();
+        if subset.is_empty() {
+            return;
+        }
+        self.logs.push(
+            provider,
+            "info",
+            &format!(
+                "restarting {} dependent(s): depends on this plugin",
+                subset.len()
+            ),
+        );
+        // Ordering among the dependents comes from the same helper the rest of
+        // the lifecycle uses: edges that leave this subset (to the provider that
+        // just came back) count as satisfied.
+        let order = dependency_order(&subset).unwrap_or_else(|_| subset.keys().cloned().collect());
+        let mut ready: BTreeSet<String> = {
+            let backends = self.backends.lock().await;
+            subset
+                .keys()
+                .filter(|name| backends.contains_key(*name))
+                .cloned()
+                .collect()
+        };
+        // The provider this replay is for is running by now, but it is
+        // deliberately outside `subset`, so every consumer's edge to it would
+        // read as unsatisfied and the whole replay would do nothing.
+        ready.insert(provider.to_string());
+        for name in order {
+            let spec = &subset[&name];
+            if let Some(reason) = spec.unresolved.first() {
+                self.insert_waiting_status(&name, reason).await;
+                continue;
+            }
+            if let Some(missing) = spec.inject.iter().find(|dep| !ready.contains(*dep)) {
+                let reason = format!("waiting on {missing}: not running");
+                self.insert_waiting_status(&name, &reason).await;
+                continue;
+            }
+            match self.start_one(spec).await {
+                Ok(()) => {
+                    self.lifecycle
+                        .lock()
+                        .await
+                        .insert(name.clone(), Lifecycle::default());
+                    self.logs.push(&name, "info", "restarted with its provider");
+                    ready.insert(name);
+                }
+                Err(err) => {
+                    let message = redact(&format!("{err:#}"));
+                    self.logs
+                        .push(&name, "error", &format!("restart failed: {message}"));
+                    self.mark_failed(&name, &PluginConfig::default(), &err)
+                        .await;
+                    self.schedule_restart(&name).await;
                 }
             }
         }
@@ -3980,6 +4088,115 @@ mod tests {
             for name in ["root", "zeta", "alpha"] {
                 assert_eq!(statuses[name].state, PluginState::Stopped, "{name}");
             }
+        });
+    }
+
+    /// A provider with a live backend, plus two declarative consumers that
+    /// depend on it transitively.
+    async fn crashed_chain(manager: &PluginManager) -> Arc<dyn ExtensionBackend> {
+        {
+            let mut specs = manager.specs.lock().await;
+            for (name, deps) in [
+                ("root", &[][..]),
+                ("zeta", &["root"][..]),
+                ("alpha", &["zeta"][..]),
+            ] {
+                specs.insert(name.to_string(), with_inject(spec(name), deps));
+            }
+        }
+        for name in ["root", "zeta", "alpha"] {
+            mark_ready(manager, name).await;
+        }
+        let backend = Arc::new(RecordingBackend::default());
+        manager.backends.lock().await.insert(
+            "root".into(),
+            Arc::clone(&backend) as Arc<dyn ExtensionBackend>,
+        );
+        backend
+    }
+
+    #[test]
+    fn a_crash_stops_consumers_and_remembers_them() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            let backend = crashed_chain(&manager).await;
+
+            assert!(
+                manager
+                    .drop_backend("root", &backend, Some("boom".into()))
+                    .await
+            );
+
+            // A consumer must not keep calling a backend that is gone, and its
+            // row has to say why rather than looking like a deliberate stop.
+            let statuses = manager.statuses.lock().await;
+            assert_eq!(statuses["root"].state, PluginState::Failed);
+            for name in ["alpha", "zeta"] {
+                assert_eq!(statuses[name].state, PluginState::Stopped, "{name}");
+                let error = statuses[name].error.as_deref().unwrap_or_default();
+                assert!(error.contains("root"), "{name}: {error}");
+                assert!(error.contains("crashed"), "{name}: {error}");
+            }
+            drop(statuses);
+            // ...and the supervisor has to know to replay them later.
+            let awaiting = manager.awaiting.lock().await;
+            assert_eq!(
+                awaiting["root"],
+                ["alpha".to_string(), "zeta".to_string()]
+                    .into_iter()
+                    .collect()
+            );
+        });
+    }
+
+    #[test]
+    fn a_deliberate_stop_cancels_the_crash_replay() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            let backend = crashed_chain(&manager).await;
+            manager
+                .drop_backend("root", &backend, Some("boom".into()))
+                .await;
+            assert!(!manager.awaiting.lock().await.is_empty());
+
+            // The operator stopped it on purpose: bringing the consumers back
+            // when nothing is meant to run again would resurrect the pair.
+            manager.stop("root").await.unwrap();
+
+            assert!(manager.awaiting.lock().await.is_empty());
+        });
+    }
+
+    #[test]
+    fn consumers_come_back_with_the_provider() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            let backend = crashed_chain(&manager).await;
+            manager
+                .drop_backend("root", &backend, Some("boom".into()))
+                .await;
+
+            // The provider is back (the supervisor started it before calling
+            // this), so the replay must actually start the consumers instead of
+            // leaving them waiting on a provider outside their own subset.
+            mark_ready(&manager, "root").await;
+            manager
+                .backends
+                .lock()
+                .await
+                .insert("root".into(), Arc::clone(&backend));
+            manager.resume_dependents("root").await;
+
+            let statuses = manager.statuses.lock().await;
+            for name in ["alpha", "zeta"] {
+                assert_eq!(statuses[name].state, PluginState::Ready, "{name}");
+                assert!(statuses[name].error.is_none(), "{name}");
+            }
+            drop(statuses);
+            assert!(manager.awaiting.lock().await.is_empty());
         });
     }
 

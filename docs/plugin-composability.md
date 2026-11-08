@@ -293,10 +293,18 @@ longer existed.
   rows a declarative plugin committed. A declarative plugin has no backend and
   still holds a binding into the provider.
 
-What is still not reactive: nothing watches the dependency graph at runtime. A
-provider that crashes is restarted by the supervisor but does not, by itself,
-bring a dependent back — the dependent is stopped with the provider, and the
-next `load` (or an explicit start) is what re-establishes the pair.
+A crash used to be the one teardown this ordering missed: `drop_backend` removed
+the dead backend and scheduled its restart, but every consumer kept running
+against a binding that no longer resolved. It now goes through the same
+`stop_dependents`, with the reason on each consumer's row, and the supervisor
+replays them through `resume_dependents` once the provider is back. The replay
+adds the recovered provider to the ready set explicitly — it is deliberately
+outside the replayed subset, so without that every consumer's edge to it would
+read as unsatisfied and the replay would silently do nothing.
+
+A deliberate `stop` clears the pending replay: an operator who stopped the
+provider on purpose does not want its consumers resurrected on the next
+supervisor tick.
 
 ### 5.4 What P3 actually landed
 
