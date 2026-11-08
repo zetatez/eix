@@ -177,7 +177,7 @@ references one still resolves.
 | `/branch`  `/diff`  `/goal`  `/loop`  `/schedule`          | Branch, show the diff, long-running goals, loops, schedules           |
 | `/ready`  `/integrate`                                     | Queue for integration / show integration status                       |
 | `/new-worktree`                                            | Move the current session into a new worktree                          |
-| `/projects`  `/project`                                    | Projects overview / this project's page: sessions, coordinator, cards |
+| `/projects`  `/project`                                    | Projects overview / open this project's coordinator pane               |
 | `/tasks`                                                   | Routed tasks of this project · `r` dispatches, `x` cancels             |
 | `/doctor`  `/voice`                                        | Self-check / voice input                                              |
 | `/config`                                                  | Edit the config in `$EDITOR`, in a window of the terminal eix runs in |
@@ -191,15 +191,13 @@ Set `[server] public_url` when guests reach the daemon through a hostname or TLS
 
 The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
 
-`/project` turns the focused pane into the project page without leaving the session layout: the
-composer, the status bar and the pane frames stay as they are. Inside that pane, top to bottom: a
-strip of the project's live sessions (`Ctrl-h`/`Ctrl-l` pages it, `Enter` or a click opens one in
-its own pane), pending approval and question cards (`y`/`n` answer, `Enter` opens the blocked
-session), and the coordinator's conversation. `Tab` cycles the strip, the cards and the composer;
-while the composer has the keys, `Enter` sends the draft to the coordinator instead of the session.
-`/tasks` is the routed task board: `r` dispatches the selected task, `x` cancels it. Which sessions
-and tasks belong to a project is decided by its root directory — a git repository's main work tree,
-or the directory itself when it is not a repository. `DESIGN-projects.md` explains the model.
+A project coordinator is an ordinary session: it appears in `/sessions` (and `Space o`), it can be
+found by name, and it opens in a pane like any other. The only difference is a `◆` badge in its
+list row and its pane title. `/project` is a shortcut that opens that coordinator pane for the
+project of the session you are looking at — it is not a separate page. `/tasks` is the routed task
+board: `r` dispatches the selected task, `x` cancels it. Which sessions and tasks belong to a
+project is decided by its root directory — a git repository's main work tree, or the directory
+itself when it is not a repository. `DESIGN-projects.md` explains the model.
 
 ### Approvals and diffs
 

@@ -276,59 +276,6 @@ impl App {
             self.picker_mouse(mouse, tx);
             return;
         }
-        // The project view is a full-screen page. Its session strip is the only
-        // clickable row; the wheel scrolls the strip over that row and the
-        // conversation everywhere else. Nothing behind the page may take the
-        // click, or a stray press would move focus to a hidden pane.
-        if self.project_view.is_some() {
-            let strip = self
-                .project_strip_areas
-                .first()
-                .map(|(rect, _)| (rect.y, rect.y.saturating_add(rect.height)));
-            let over_strip = strip.is_some_and(|(top, bottom)| y >= top && y < bottom);
-            match mouse.kind {
-                MouseEventKind::Down(MouseButton::Left) => {
-                    let hit = self
-                        .project_strip_areas
-                        .iter()
-                        .find(|(rect, _)| {
-                            x >= rect.x
-                                && x < rect.x.saturating_add(rect.width)
-                                && y >= rect.y
-                                && y < rect.y.saturating_add(rect.height)
-                        })
-                        .map(|(_, id)| id.clone());
-                    let Some(id) = hit else {
-                        return;
-                    };
-                    self.project_view = None;
-                    self.open_or_focus_session_id(id, tx);
-                    return;
-                }
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                    let forward = mouse.kind == MouseEventKind::ScrollDown;
-                    if over_strip {
-                        if let Some(view) = self.project_view.as_mut() {
-                            view.strip_scroll = if forward {
-                                view.strip_scroll.saturating_add(1)
-                            } else {
-                                view.strip_scroll.saturating_sub(1)
-                            };
-                        }
-                    } else if let Some(view) = self.project_view.as_mut() {
-                        // Older messages are further up, so the wheel moves the
-                        // scroll-back offset the same way `PageUp` does.
-                        view.scroll = if forward {
-                            view.scroll.saturating_sub(1)
-                        } else {
-                            view.scroll.saturating_add(1)
-                        };
-                    }
-                    return;
-                }
-                _ => return,
-            }
-        }
         // The git window owns clicks and scrolls inside its own columns, so they
         // never reach the transcript selection or pane focus below. An open
         // overlay draws over it, so it keeps the mouse to itself.
@@ -1339,14 +1286,6 @@ impl App {
                         picker.loading = false;
                     }
                 }
-                // The project view holds one board at a time; a board for a
-                // different project is a stale answer to an earlier request.
-                if let Some(view) = self.project_view.as_mut() {
-                    if view.project_id == board.project_id {
-                        view.board = board.clone();
-                        view.cursor = view.cursor.min(view.board.tasks.len().saturating_sub(1));
-                    }
-                }
                 if board.tasks.is_empty() {
                     self.status = "tasks: the project has no tasks yet".into();
                 } else {
@@ -1365,49 +1304,6 @@ impl App {
                         board.tasks.len(),
                         board.leases.len()
                     );
-                }
-            }
-            Event::ProjectInbox(inbox) => {
-                if let Some(view) = self.project_view.as_mut() {
-                    if view.project_id == inbox.project_id {
-                        view.inbox = inbox;
-                        view.inbox_cursor = 0;
-                    }
-                }
-            }
-            Event::CoordinatorEvents { session, events } => {
-                // A late answer for a page that has since been reopened on
-                // another project must not land in the new one.
-                let matches = self.project_view.as_ref().is_some_and(|view| {
-                    view.coordinator_id.as_deref() == Some(session.id.as_str())
-                });
-                if !matches {
-                    return;
-                }
-                let Some(view) = self.project_view.as_mut() else {
-                    return;
-                };
-                if let Some(existing) = view.coordinator.as_mut() {
-                    // Live events can arrive before this answer does, since the
-                    // request and the stream are independent. Merge by sequence
-                    // instead of overwriting, or the events that landed first
-                    // would be dropped.
-                    let known: Vec<u64> = existing.events.iter().map(|event| event.seq).collect();
-                    let missing: Vec<eix_core::Event> = events
-                        .into_iter()
-                        .filter(|event| !known.contains(&event.seq))
-                        .collect();
-                    if !missing.is_empty() {
-                        existing.events.extend(missing);
-                        existing.events.sort_by_key(|event| event.seq);
-                        existing.events_rev = existing.events_rev.wrapping_add(1);
-                    }
-                    existing.session = session;
-                } else {
-                    // A real transcript view, so the page renders the same
-                    // blocks a pane would: tool calls, results, diffs and
-                    // reasoning included.
-                    view.coordinator = Some(SessionView::new(session, events));
                 }
             }
             Event::Rewritten { session_id, note } => {
@@ -1972,11 +1868,6 @@ impl App {
 
         if self.picker.is_some() {
             self.handle_picker_key(key, tx);
-            return;
-        }
-
-        if self.project_view.is_some() {
-            self.handle_project_view_key(key, tx);
             return;
         }
 

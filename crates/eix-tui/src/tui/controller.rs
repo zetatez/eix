@@ -214,14 +214,6 @@ pub enum Command {
     ListTasks {
         project_id: String,
     },
-    /// Read the pending cards across a project's sessions.
-    ListProjectInbox {
-        project_id: String,
-    },
-    /// Read the coordinator's own conversation for the project page.
-    ListCoordinatorEvents {
-        session_id: String,
-    },
     /// Dispatch one queued task, then refresh the board.
     RouteTask {
         project_id: String,
@@ -438,8 +430,6 @@ impl Command {
             Self::DeleteSessionIfEmpty { .. } => "delete",
             Self::ListTodos { .. } => "todos",
             Self::ListTasks { .. } => "tasks",
-            Self::ListProjectInbox { .. } => "project inbox",
-            Self::ListCoordinatorEvents { .. } => "coordinator history",
             Self::RouteTask { .. } => "route task",
             Self::CancelTask { .. } => "cancel task",
             Self::RunShell { .. } => "shell",
@@ -667,12 +657,6 @@ pub enum Event {
     },
     Todos(Vec<eix_core::TodoItem>),
     Tasks(eix_core::TaskList),
-    ProjectInbox(eix_core::ProjectInboxResult),
-    /// The coordinator's conversation, for the project page.
-    CoordinatorEvents {
-        session: eix_core::Session,
-        events: Vec<eix_core::Event>,
-    },
     ShellRan {
         ok: bool,
         output: String,
@@ -1369,32 +1353,6 @@ async fn dispatch(
                 .await?;
             let result: eix_core::TaskList = decode(value)?;
             send(events, Event::Tasks(result))
-        }
-        Command::ListProjectInbox { project_id } => {
-            let value = requester
-                .request("project.inbox", json!({ "project_id": project_id }))
-                .await?;
-            let result: eix_core::ProjectInboxResult = decode(value)?;
-            send(events, Event::ProjectInbox(result))
-        }
-        Command::ListCoordinatorEvents { session_id } => {
-            // The tail of the coordinator's own log, read without opening it as
-            // a pane. `session.attach` is the read that returns the newest page
-            // rather than the oldest, which is what a conversation view needs.
-            let value = requester
-                .request(
-                    "session.attach",
-                    json!({ "session_id": session_id, "tail": ATTACH_TAIL_EVENTS }),
-                )
-                .await?;
-            let attached: AttachResult = decode(value)?;
-            send(
-                events,
-                Event::CoordinatorEvents {
-                    session: attached.session,
-                    events: attached.events,
-                },
-            )
         }
         Command::RouteTask {
             project_id,

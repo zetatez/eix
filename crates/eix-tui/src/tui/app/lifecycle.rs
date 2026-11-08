@@ -163,8 +163,6 @@ impl App {
             git_changes: git_changes::GitChanges::default(),
             git_changes_scan: None,
             git_changes_scanned_at: None,
-            project_view: None,
-            project_strip_areas: Vec::new(),
         }
     }
 
@@ -275,7 +273,6 @@ impl App {
             && self.btw.is_none()
             && self.error.is_none()
             && self.reason_prompt.is_none()
-            && self.project_view.is_none()
     }
 
     /// Replace the prompt text without pulling a user who is in normal mode
@@ -740,12 +737,14 @@ impl App {
     }
 
     /// Fallback for a workspace with no saved panes: the most recently updated
-    /// user session bound to this directory. `list_sessions` is newest first.
+    /// session bound to this directory. `list_sessions` is newest first, and a
+    /// coordinator is an ordinary session, so it qualifies too.
     pub(super) fn last_session_for_cwd(&self) -> Option<usize> {
         match std::env::current_dir() {
-            Ok(cwd) => self.sessions.iter().position(|session| {
-                !session.is_agent() && !session.is_coordinator() && session.cwd_matches(&cwd)
-            }),
+            Ok(cwd) => self
+                .sessions
+                .iter()
+                .position(|session| !session.is_agent() && session.cwd_matches(&cwd)),
             // Without a usable launch directory, preserve the previous
             // "most recent session" fallback.
             Err(_) => (!self.sessions.is_empty()).then_some(0),

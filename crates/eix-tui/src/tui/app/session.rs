@@ -138,21 +138,13 @@ impl App {
         self.cycle_mode(1, tx);
     }
 
-    /// Session indices shown in the global picker. Subagents live inside
-    /// their parent's transcript; coordinators live in their project view.
+    /// Session indices shown in the session list and the global picker.
+    ///
+    /// Subagents live inside their parent's transcript, so they stay out. A
+    /// coordinator is an ordinary session: it belongs in the list, it can be
+    /// found by name, and it opens in a pane like any other. Only its badge
+    /// differs.
     pub(super) fn visible_session_indices(&self) -> Vec<usize> {
-        self.sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, session)| !session.is_agent() && !session.is_coordinator())
-            .map(|(index, _)| index)
-            .collect()
-    }
-
-    /// Every non-subagent session, coordinators included. A project
-    /// drill-down uses this so the user can switch to the coordinator's
-    /// conversation without seeing it in the global list.
-    fn project_session_indices(&self) -> Vec<usize> {
         self.sessions
             .iter()
             .enumerate()
@@ -170,13 +162,7 @@ impl App {
         let in_scope = |session: &Session| {
             scope.is_none_or(|root| self.session_project_root(session).as_path() == root)
         };
-        // Inside a project the coordinator is a selectable row; globally it is
-        // hidden so it cannot shadow the session the user actually wants.
-        let candidates = if scope.is_some() {
-            self.project_session_indices()
-        } else {
-            self.visible_session_indices()
-        };
+        let candidates = self.visible_session_indices();
         if query.is_empty() {
             let mut visible: Vec<usize> = candidates
                 .into_iter()
@@ -216,9 +202,7 @@ impl App {
     pub(super) fn project_groups(&self) -> Vec<ProjectGroup> {
         let mut grouped: std::collections::BTreeMap<std::path::PathBuf, Vec<usize>> =
             std::collections::BTreeMap::new();
-        // Coordinators appear here (and only here) so the project row can
-        // preview them and Enter can open their conversation.
-        for index in self.project_session_indices() {
+        for index in self.visible_session_indices() {
             grouped
                 .entry(self.session_project_root(&self.sessions[index]))
                 .or_default()
@@ -1027,6 +1011,36 @@ impl App {
         self.selected = index.min(self.sessions.len() - 1);
         let id = self.sessions[self.selected].id.clone();
         self.open_or_focus_session_id(id, tx);
+    }
+
+    /// `/project`: open the current project's coordinator as an ordinary pane.
+    ///
+    /// A coordinator *is* an ordinary session, so there is nothing special to
+    /// draw for it: the command only has to find which session coordinates the
+    /// project the user is looking at and open that one like any other.
+    pub(super) fn open_project_coordinator(&mut self, tx: &UnboundedSender<Command>) {
+        let session = self
+            .focused_view()
+            .map(|view| view.session.clone())
+            .or_else(|| self.sessions.get(self.selected).cloned());
+        let Some(session) = session else {
+            self.status = "attach a session first".into();
+            return;
+        };
+        let Some(project_id) = session.project_id.clone() else {
+            self.status = "this session belongs to no project".into();
+            return;
+        };
+        let coordinator = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .and_then(|project| project.coordinator_id.clone());
+        let Some(coordinator) = coordinator else {
+            self.status = "this project has no coordinator yet".into();
+            return;
+        };
+        self.open_or_focus_session_id(coordinator, tx);
     }
 
     /// Open or focus one session in a new pane. The subagent card uses the

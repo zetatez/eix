@@ -1072,180 +1072,6 @@ fn projects_picker_groups_by_cwd_and_sorts_by_newest_session() {
 }
 
 #[test]
-fn project_view_lists_live_sessions_active_first() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_p".into(),
-        root: "/tmp/eix-view".into(),
-        kind: "dir".into(),
-        name: "eix-view".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let now = eix_core::now_ms();
-    // Idle and old enough to fall outside the one-day window.
-    let mut stale = Session::new("old", "stale", "/tmp/eix-view");
-    stale.project_id = Some("prj_p".into());
-    stale.updated_at = now - 3 * 24 * 60 * 60 * 1_000;
-    // Idle but recent: it stays, below the active work.
-    let mut recent = Session::new("recent", "recent", "/tmp/eix-view");
-    recent.project_id = Some("prj_p".into());
-    recent.updated_at = now - 60_000;
-    // Running: always first, whatever its age.
-    let mut busy = Session::new("busy", "busy", "/tmp/eix-view");
-    busy.project_id = Some("prj_p".into());
-    busy.status = eix_core::SessionStatus::Running;
-    busy.updated_at = now - 5 * 24 * 60 * 60 * 1_000;
-    let mut coordinator = Session::new("coord", "lead", "/tmp/eix-view");
-    coordinator.project_id = Some("prj_p".into());
-    coordinator.role = eix_core::ProjectRole::Coordinator;
-    coordinator.updated_at = now - 120_000;
-    // Another project and a sub-agent must not appear.
-    let mut other = Session::new("other", "other", "/tmp/eix-other");
-    other.project_id = Some("prj_other".into());
-    let mut child = Session::new("kid", "kid", "/tmp/eix-view");
-    child.project_id = Some("prj_p".into());
-    child.origin = eix_core::SessionOrigin::Agent;
-    app.sessions = vec![stale, recent, busy, coordinator, other, child];
-    app.selected = 1;
-
-    app.open_project_view(&tx);
-    assert_eq!(
-        app.project_view.as_ref().unwrap().focus,
-        ProjectFocus::Sessions,
-        "the strip takes the keys"
-    );
-    // Opening is a read; the board loads in the background.
-    assert!(
-        matches!(rx.try_recv(), Ok(Command::ListTasks { project_id }) if project_id == "prj_p")
-    );
-
-    let strip = app.project_strip_sessions("prj_p");
-    let ids: Vec<&str> = strip.iter().map(|session| session.id.as_str()).collect();
-    assert_eq!(
-        ids,
-        vec!["busy", "recent", "coord"],
-        "active first, then the last day; the stale session, other projects and sub-agents stay out"
-    );
-}
-
-#[test]
-fn project_view_scrolls_the_strip_and_opens_the_session_under_the_cursor() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_s".into(),
-        root: "/tmp/eix-strip".into(),
-        kind: "dir".into(),
-        name: "eix-strip".into(),
-        coordinator_id: Some("c1".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let now = eix_core::now_ms();
-    let mut sessions = Vec::new();
-    for index in 0..4 {
-        let mut session = Session::new(format!("s{index}"), format!("s{index}"), "/tmp/eix-strip");
-        session.project_id = Some("prj_s".into());
-        session.updated_at = now - (index as i64) * 1_000;
-        sessions.push(session);
-    }
-    app.sessions = sessions;
-    app.selected = 0;
-
-    app.open_project_view(&tx);
-    // Opening the page asks for the board, the inbox and the coordinator's log.
-    let _ = rx.try_recv();
-    let _ = rx.try_recv();
-    let _ = rx.try_recv();
-
-    // `Ctrl-l` pages forward, `Ctrl-h` back; both clamp at zero.
-    let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
-    app.handle_project_view_key(ctrl_l, &tx);
-    assert_eq!(app.project_view.as_ref().unwrap().strip_scroll, 1);
-    let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
-    app.handle_project_view_key(ctrl_h, &tx);
-    app.handle_project_view_key(ctrl_h, &tx);
-    assert_eq!(
-        app.project_view.as_ref().unwrap().strip_scroll,
-        0,
-        "the strip never scrolls past its first box"
-    );
-
-    // `j` moves the cursor, `Enter` opens that session in a pane.
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-    assert_eq!(app.project_view.as_ref().unwrap().cursor, 1);
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    assert!(
-        app.project_view.is_none(),
-        "opening a session closes the page"
-    );
-    assert!(
-        matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "s1"),
-        "Enter must open the session under the cursor"
-    );
-}
-
-#[test]
-fn project_view_draft_goes_to_the_coordinator() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_d".into(),
-        root: "/tmp/eix-draft".into(),
-        kind: "dir".into(),
-        name: "eix-draft".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let mut coordinator = Session::new("coord", "lead", "/tmp/eix-draft");
-    coordinator.project_id = Some("prj_d".into());
-    coordinator.role = eix_core::ProjectRole::Coordinator;
-    coordinator.updated_at = eix_core::now_ms();
-    app.sessions = vec![coordinator];
-    app.selected = 0;
-
-    app.open_project_view(&tx);
-    let _ = rx.try_recv();
-    let _ = rx.try_recv();
-    let _ = rx.try_recv();
-
-    // `Tab` moves to the composer, which is the session's own editor: printable
-    // keys type into it and Backspace erases, with the real editor's semantics.
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-    assert_eq!(
-        app.project_view.as_ref().unwrap().focus,
-        ProjectFocus::Input
-    );
-    assert_eq!(app.focus, Focus::Input, "the composer takes the keys");
-    for ch in "ship it".chars() {
-        app.handle_project_view_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
-    }
-    assert_eq!(app.input.text(), "ship it");
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
-    assert_eq!(app.input.text(), "ship i");
-
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
-    assert!(
-        matches!(
-            rx.try_recv(),
-            Ok(Command::Submit { session_id, text, .. })
-                if session_id == "coord" && text == "ship i"
-        ),
-        "Enter must send the draft to the coordinator"
-    );
-    assert_eq!(app.input.text(), "", "the draft is cleared once it is sent");
-
-    // Esc closes the page and gives the prompt back.
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
-    assert!(app.project_view.is_none());
-    assert!(app.overlay_closed());
-}
-
-#[test]
 fn projects_picker_groups_by_project_root_not_by_cwd() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
@@ -3098,118 +2924,59 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
 }
 
 #[test]
-fn project_view_lists_inbox_cards_and_answers_them_in_place() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+fn coordinators_are_listed_and_searchable_like_any_session() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_i".into(),
-        root: "/tmp/eix-inbox".into(),
-        kind: "dir".into(),
-        name: "eix-inbox".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let mut worker = Session::new("w1", "worker", "/tmp/eix-inbox");
-    worker.project_id = Some("prj_i".into());
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-list");
+    worker.project_id = Some("prj_l".into());
     worker.updated_at = eix_core::now_ms();
-    app.sessions = vec![worker];
-    app.selected = 0;
-    // The card the daemon is showing for the worker, so answering in place can
-    // resolve it through the same path the session pane uses.
-    app.approvals.insert(
-        "w1".into(),
-        PendingApproval {
-            kind: PendingKind::Tool,
-            approval_id: "a1".into(),
-            call_id: "c1".into(),
-            tool: "exec_command".into(),
-            summary: "blocked write".into(),
-            diff: None,
-            path: None,
-            hunks: Vec::new(),
-            selected: Vec::new(),
-            cursor: 0,
-            diagnostics: Vec::new(),
-        },
-    );
+    let mut coordinator = Session::new("coord", "eix-list · coordinator", "/tmp/eix-list");
+    coordinator.project_id = Some("prj_l".into());
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.updated_at = eix_core::now_ms() - 1_000;
+    app.sessions = vec![worker, coordinator];
+    app.connected = true;
 
-    app.open_project_view(&tx);
-    let _ = rx.try_recv();
-    let _ = rx.try_recv();
-    let _ = rx.try_recv();
-    app.handle_event(
-        Event::ProjectInbox(eix_core::ProjectInboxResult {
-            project_id: "prj_i".into(),
-            items: vec![
-                eix_core::ProjectInboxItem {
-                    session_id: "w1".into(),
-                    session_name: "worker".into(),
-                    kind: "tool".into(),
-                    id: "a1".into(),
-                    tool: "exec_command".into(),
-                    summary: "blocked write".into(),
-                    created_ms: 1,
-                    queued: false,
-                },
-                // Behind the visible card: listed, but not answerable in place.
-                eix_core::ProjectInboxItem {
-                    session_id: "w1".into(),
-                    session_name: "worker".into(),
-                    kind: "tool".into(),
-                    id: "a2".into(),
-                    tool: "exec_command".into(),
-                    summary: "second blocked write".into(),
-                    created_ms: 2,
-                    queued: true,
-                },
-            ],
-            queued: 1,
-        }),
-        &tx,
-    );
-    assert_eq!(app.project_view.as_ref().unwrap().inbox.items.len(), 2);
-
-    // Tab reaches the inbox from the strip.
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-    assert_eq!(
-        app.project_view.as_ref().unwrap().focus,
-        ProjectFocus::Inbox
-    );
-
-    // A queued card cannot be answered before the one on screen.
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
-    assert_eq!(app.project_view.as_ref().unwrap().inbox_cursor, 1);
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    // A coordinator is a session, so the list keeps it and `Space o` can reach
+    // it. Hiding it was what made it feel like a second-class citizen.
+    let visible = app.visible_session_indices();
     assert!(
-        !matches!(rx.try_recv(), Ok(Command::Approval { .. })),
-        "a queued card must not be approved in place"
+        visible
+            .iter()
+            .any(|&index| app.sessions[index].id == "coord"),
+        "the coordinator belongs in the session list: {visible:?}"
     );
 
-    // The visible card is approved with the owning session id.
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
-    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    // Typing its name finds it in the sessions picker.
+    app.open_picker(PickerKind::Sessions, &tx);
+    app.picker.as_mut().unwrap().query = "coordinator".into();
+    let filtered = app.picker_filtered();
     assert!(
-        matches!(
-            rx.try_recv(),
-            Ok(Command::Approval { session_id, approval_id, .. })
-                if session_id == "w1" && approval_id == "a1"
-        ),
-        "y must answer the card through its owning session"
-    );
-    // ...and then refresh the projection, since the daemon promotes the next.
-    assert!(
-        matches!(rx.try_recv(), Ok(Command::ListProjectInbox { project_id }) if project_id == "prj_i"),
-        "answering refreshes the project inbox"
+        filtered
+            .iter()
+            .any(|&index| app.sessions[index].id == "coord"),
+        "the coordinator must be searchable by name"
     );
 }
 
 #[test]
-fn the_project_slash_command_opens_the_page_instead_of_erroring() {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+fn a_coordinator_row_carries_its_badge() {
+    let worker = Session::new("w1", "worker", "/tmp/eix-badge");
+    let mut coordinator = Session::new("coord", "lead", "/tmp/eix-badge");
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+
+    // The only thing that distinguishes a coordinator is the badge; the rest of
+    // the row is an ordinary session row.
+    assert_eq!(origin_marker(&coordinator), COORDINATOR_MARK);
+    assert_eq!(origin_marker(&worker), "");
+}
+
+#[test]
+fn the_project_command_opens_the_coordinator_pane() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.projects = vec![eix_core::Project {
-        id: "prj_c".into(),
+        id: "prj_cmd".into(),
         root: "/tmp/eix-cmd".into(),
         kind: "dir".into(),
         name: "eix-cmd".into(),
@@ -3218,299 +2985,43 @@ fn the_project_slash_command_opens_the_page_instead_of_erroring() {
         updated_at: 0,
     }];
     let mut worker = Session::new("w1", "worker", "/tmp/eix-cmd");
-    worker.project_id = Some("prj_c".into());
-    worker.updated_at = eix_core::now_ms();
-    app.sessions = vec![worker];
-    app.selected = 0;
-
-    // `project` is in `builtin_commands`, so typing it must reach the same
-    // handler the palette uses. A registered command without a match arm here
-    // falls through to the plugin branch and reports "unknown command".
-    assert!(app.handle_command_text("/project", &tx, true));
-    assert_eq!(
-        app.error, None,
-        "`/project` must not report an unknown command"
-    );
-    assert!(
-        app.project_view.is_some(),
-        "`/project` must open the project page"
-    );
-    assert_eq!(app.project_view.as_ref().unwrap().project_id, "prj_c");
-}
-
-#[test]
-fn the_project_strip_is_drawn_inside_the_session_box() {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_box".into(),
-        root: "/tmp/eix-box".into(),
-        kind: "dir".into(),
-        name: "eix-box".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let now = eix_core::now_ms();
-    let mut focus = Session::new("w1", "worker", "/tmp/eix-box");
-    focus.project_id = Some("prj_box".into());
-    focus.updated_at = now;
-    app.views.push(SessionView::new(focus, Vec::new()));
-    app.focused = 0;
-    let mut second = Session::new("w2", "sibling", "/tmp/eix-box");
-    second.project_id = Some("prj_box".into());
-    second.updated_at = now - 1_000;
-    app.sessions = vec![second];
-    app.connected = true;
-
-    app.open_project_view(&tx);
-    let _ = render_text(&mut app, 100, 30);
-
-    let pane = app.pane_areas[0];
-    assert!(
-        !app.project_strip_areas.is_empty(),
-        "the strip drew nothing"
-    );
-    for (rect, _) in &app.project_strip_areas {
-        // One cell of border on each side is the session box itself; the page
-        // must not paint over it or start outside it.
-        assert!(
-            rect.x > pane.x
-                && rect.y > pane.y
-                && rect.right() <= pane.right().saturating_sub(1)
-                && rect.bottom() <= pane.bottom().saturating_sub(1),
-            "strip box {rect:?} is not inside the session box {pane:?}"
-        );
-    }
-}
-
-#[test]
-fn the_coordinator_keeps_its_own_log_without_a_pane() {
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_log".into(),
-        root: "/tmp/eix-log".into(),
-        kind: "dir".into(),
-        name: "eix-log".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let mut worker = Session::new("w1", "worker", "/tmp/eix-log");
-    worker.project_id = Some("prj_log".into());
+    worker.project_id = Some("prj_cmd".into());
     worker.updated_at = eix_core::now_ms();
     app.views.push(SessionView::new(worker, Vec::new()));
     app.focused = 0;
     app.connected = true;
-    // The coordinator is a normal session but is deliberately *not* open as a
-    // pane: that is the ordinary case, and the page must still show its log.
-    assert!(!app.views.iter().any(|view| view.session.id == "coord"));
 
-    app.open_project_view(&tx);
-    let mut asked = None;
+    // `/project` is not a page of its own: it opens the coordinator as an
+    // ordinary pane, which is where its transcript already lives.
+    assert!(app.handle_command_text("/project", &tx, true));
+    assert_eq!(app.error, None);
+    // Dispatching a command also persists the now-empty draft, so look for the
+    // attach rather than assuming it is the first message.
+    let mut opened = None;
     while let Ok(command) = rx.try_recv() {
-        if let Command::ListCoordinatorEvents { session_id } = command {
-            asked = Some(session_id);
+        if let Command::Attach(id) = command {
+            opened = Some(id);
         }
     }
-    assert_eq!(
-        asked.as_deref(),
-        Some("coord"),
-        "opening the page must ask for the coordinator's own log"
-    );
-
-    app.handle_event(
-        Event::CoordinatorEvents {
-            session: Session::new("coord", "eix-log · coordinator", "/tmp/eix-log"),
-            events: vec![
-                SessionEvent::new(
-                    "coord",
-                    1,
-                    EventKind::UserMessage,
-                    serde_json::json!({ "text": "plan the work" }),
-                ),
-                SessionEvent::new(
-                    "coord",
-                    2,
-                    EventKind::AssistantMessage,
-                    serde_json::json!({ "text": "routing two tasks", "model": "mock" }),
-                ),
-            ],
-        },
-        &tx,
-    );
-    let rendered = render_text(&mut app, 100, 30);
-    assert!(rendered.contains("plan the work"), "{rendered}");
-    assert!(rendered.contains("routing two tasks"), "{rendered}");
-
-    // Live events keep the record current: the coordinator has no pane whose
-    // transcript could otherwise carry them.
-    app.handle_event(
-        Event::Notification(eix_core::Notification::new(
-            "session.event",
-            serde_json::to_value(SessionEvent::new(
-                "coord",
-                3,
-                EventKind::AssistantMessage,
-                serde_json::json!({ "text": "third update", "model": "mock" }),
-            ))
-            .unwrap(),
-        )),
-        &tx,
-    );
-    assert_eq!(
-        app.project_view
-            .as_ref()
-            .unwrap()
-            .coordinator
-            .as_ref()
-            .unwrap()
-            .events
-            .len(),
-        3,
-        "a live event for the coordinator is appended to the page"
-    );
-    let rendered = render_text(&mut app, 100, 30);
-    assert!(rendered.contains("third update"), "{rendered}");
-}
-
-#[test]
-fn a_late_coordinator_answer_keeps_events_that_arrived_first() {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_merge".into(),
-        root: "/tmp/eix-merge".into(),
-        kind: "dir".into(),
-        name: "eix-merge".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let mut worker = Session::new("w1", "worker", "/tmp/eix-merge");
-    worker.project_id = Some("prj_merge".into());
-    worker.updated_at = eix_core::now_ms();
-    app.views.push(SessionView::new(worker, Vec::new()));
-    app.focused = 0;
-    app.connected = true;
-    app.open_project_view(&tx);
-
-    // The live stream delivers seq 2 before the request answers with 1 and 2.
-    app.handle_event(
-        Event::Notification(eix_core::Notification::new(
-            "session.event",
-            serde_json::to_value(SessionEvent::new(
-                "coord",
-                2,
-                EventKind::AssistantMessage,
-                serde_json::json!({ "text": "second", "model": "mock" }),
-            ))
-            .unwrap(),
-        )),
-        &tx,
-    );
-    app.handle_event(
-        Event::CoordinatorEvents {
-            session: Session::new("coord", "eix-merge · coordinator", "/tmp/eix-merge"),
-            events: vec![
-                SessionEvent::new(
-                    "coord",
-                    1,
-                    EventKind::UserMessage,
-                    serde_json::json!({ "text": "first" }),
-                ),
-                SessionEvent::new(
-                    "coord",
-                    2,
-                    EventKind::AssistantMessage,
-                    serde_json::json!({ "text": "second", "model": "mock" }),
-                ),
-            ],
-        },
-        &tx,
-    );
-
-    let events = &app
-        .project_view
-        .as_ref()
-        .unwrap()
-        .coordinator
-        .as_ref()
-        .unwrap()
-        .events;
-    let seqs: Vec<u64> = events.iter().map(|event| event.seq).collect();
-    assert_eq!(
-        seqs,
-        vec![1, 2],
-        "the answer must merge with live events, not replace or duplicate them"
-    );
-}
-
-#[test]
-fn the_coordinator_tool_calls_are_part_of_its_transcript() {
-    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let mut app = App::new(None);
-    app.projects = vec![eix_core::Project {
-        id: "prj_tools".into(),
-        root: "/tmp/eix-tools".into(),
-        kind: "dir".into(),
-        name: "eix-tools".into(),
-        coordinator_id: Some("coord".into()),
-        created_at: 0,
-        updated_at: 0,
-    }];
-    let mut worker = Session::new("w1", "worker", "/tmp/eix-tools");
-    worker.project_id = Some("prj_tools".into());
-    worker.updated_at = eix_core::now_ms();
-    app.views.push(SessionView::new(worker, Vec::new()));
-    app.focused = 0;
-    app.connected = true;
-    app.open_project_view(&tx);
-
-    // A coordinator's turn is mostly tool calls with a sentence around them.
-    // The page renders through the transcript pipeline, so the call has to be
-    // visible: extracting only user and assistant text showed nothing at all.
-    app.handle_event(
-        Event::CoordinatorEvents {
-            session: Session::new("coord", "eix-tools · coordinator", "/tmp/eix-tools"),
-            events: vec![
-                SessionEvent::new(
-                    "coord",
-                    1,
-                    EventKind::UserMessage,
-                    serde_json::json!({ "text": "dispatch the work" }),
-                ),
-                SessionEvent::new(
-                    "coord",
-                    2,
-                    EventKind::ToolCall,
-                    serde_json::json!({
-                        "call_id": "c1",
-                        "tool": "spawn_task",
-                        "arguments": { "title": "write the docs" },
-                    }),
-                ),
-                SessionEvent::new(
-                    "coord",
-                    3,
-                    EventKind::ToolResult,
-                    serde_json::json!({
-                        "call_id": "c1",
-                        "tool": "spawn_task",
-                        "ok": true,
-                        "output": "task t1 queued",
-                    }),
-                ),
-            ],
-        },
-        &tx,
-    );
-
-    let rendered = render_text(&mut app, 100, 30);
-    assert!(rendered.contains("dispatch the work"), "{rendered}");
     assert!(
-        rendered.contains("write the docs"),
-        "the tool call is part of the coordinator's history: {rendered}"
+        opened.as_deref() == Some("coord"),
+        "/project must open the coordinator session"
+    );
+}
+
+#[test]
+fn a_coordinator_pane_is_titled_with_its_badge() {
+    let mut coordinator = Session::new("coord", "lead", "/tmp/eix-title");
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.updated_at = eix_core::now_ms();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(coordinator, Vec::new()));
+    app.focused = 0;
+    app.connected = true;
+
+    let rendered = render_text(&mut app, 80, 20);
+    assert!(
+        rendered.contains(COORDINATOR_MARK),
+        "the pane title must say this session coordinates: {rendered}"
     );
 }

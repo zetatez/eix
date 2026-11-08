@@ -97,13 +97,6 @@ impl App {
         if self.btw.is_some() {
             self.draw_btw(frame, chunks[0]);
         }
-        // The project page fills the focused pane inside the session layout, so
-        // it has to be drawn before every real overlay: `/tasks`, `/help` and a
-        // diff opened from its composer must appear above the band, not under it.
-        if self.project_view.is_some() {
-            self.draw_project_view(frame, area);
-        }
-
         if self.picker.is_some() {
             self.draw_picker(frame, area);
         }
@@ -677,9 +670,17 @@ impl App {
         } else {
             title_style
         };
+        // The coordinator badge rides on the title, so a coordinator pane is
+        // recognisable at a glance without being a different kind of pane.
+        let role = if view.session.is_coordinator() {
+            format!("{COORDINATOR_MARK} ")
+        } else {
+            String::new()
+        };
         let title = Line::from(vec![
             Span::styled(format!(" {} ", index + 1), title_style),
             Span::styled(self.status_icon(status), icon_style),
+            Span::styled(role, Style::default().fg(composer_accent(theme))),
             Span::styled(format!("{marker} {name} "), name_style),
         ]);
         block = block

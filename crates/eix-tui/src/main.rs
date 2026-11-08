@@ -3351,11 +3351,13 @@ async fn resolve_session(
     bail!("no sessions yet — run `eix new` first")
 }
 
-/// Prefer the most recently updated user session bound to this workspace.
+/// Prefer the most recently updated session bound to this workspace.
+///
+/// A coordinator qualifies like any other session: it is one.
 fn session_for_cwd<'a>(sessions: &'a [Session], cwd: &Path) -> Option<&'a Session> {
-    sessions.iter().find(|session| {
-        !session.is_agent() && !session.is_coordinator() && session.cwd_matches(cwd)
-    })
+    sessions
+        .iter()
+        .find(|session| !session.is_agent() && session.cwd_matches(cwd))
 }
 
 async fn attach_events(client: &mut Client, session_id: &str) -> Result<Vec<Event>> {

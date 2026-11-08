@@ -305,7 +305,7 @@ impl App {
                 true
             }
             "project" => {
-                self.open_project_view(tx);
+                self.open_project_coordinator(tx);
                 true
             }
             "abort" => {

@@ -309,28 +309,19 @@ test_command  = "cargo test"
 ## 10. 界面
 
 - `/projects` 从「按 cwd 分组」升级为真项目列表：行详情 `3 sessions · 2 running · 1 queued · ⚠1`。
-- `/project` 复用 session 模式自身的布局，只把**当前聚焦 pane 的边框内**换成分区内容，
-  自下而上仍是 pane 边框、composer、状态栏原样。分区自上而下：
-  1. **项目标题行**：项目名 + `N queued · M running`。
-  2. **子会话条**：每个框一个 session，画在 pane 边框**内部**；只显示活跃（running /
-     awaiting）或最近 24 小时更新过的，活跃的排在前面，框边框与状态符号按状态着色
-     （⚠/error 危险色、运行中警告色）。框宽至少 18 列，装不下用 `Ctrl-h` / `Ctrl-l`
-     翻页。`Enter` 或**鼠标点击**框会在新 pane 打开该 session 并聚焦。
-  3. **卡片 + 协调者对话**：先列 `project.inbox` 的待处理卡片，再渲染协调者会话；
-     最后一行固定为按键提示。
-- **协调者有自己的会话记录**：协调者是普通 session，通常**不会**被开成 pane，所以页面
-  自己持有一份 `coordinator_events`——打开时用 `session.attach` 取它自己的日志尾部，
-  之后按 `session.event` 实时追加。不能从 `views` 里找协调者，否则最常见的状态下页面是空的。
-- **composer 就是 session 自己的那个**：`Tab` 把键盘焦点移到它（自动进 insert 模式），
-  `Enter` 把草稿发给协调者而不是当前 session；其余按键交给真实编辑器，项目页不另造
-  一个弱化输入框。代价是发给协调者前必须先把当前 pane 未发出的草稿挪走
-  （`ProjectView::saved_draft`），离开输入焦点或关闭页面时还原，否则会误发、误清。
-- 真实 overlay（`/tasks`、`/help`、审批收件箱）必须画在项目页**之上**并且**先**拿到按键；
-  否则「打开看不见、按键没反应」。
-- `/tasks` picker 保留，读同一份 `task.list`；任务板不再占用项目页的一半。
-  `Space a` 的审批收件箱在项目语境下等价于 `project.inbox`。
-- 现有 pane、布局、picker、快捷键完全不动。项目页只是往已经画好的聚焦 pane 里填内容，
-  不是新的布局引擎，也不接管全屏。
+- **协调者就是一个普通 session**，这一点是硬约束：它出现在 session 列表与 `/sessions`
+  picker 里，可以按名字搜索，可以开成 pane，可以对话、可以 `/close`。唯一的区别是列表行
+  与 pane 标题上多一个 `◆` 标记（`COORDINATOR_MARK`），说明它是协调者。
+  早期实现把协调者藏在项目页里、从全局列表过滤掉，那是错的：它让协调者变成了二等公民，
+  用户既搜不到也开不出来。
+- **没有独立的项目页**。`/project` 只是一个快捷方式：找到当前 session 所属项目的协调者，
+  用与 `/sessions` 完全相同的路径 `open_or_focus_session_id` 把那个 pane 打开或聚焦。
+  它不画任何自己的界面，因此也不存在「悬浮页」与 session 模式两套外观的问题。
+- 协调者的历史就是它自己的会话记录：它开成 pane 后由普通 transcript 管线渲染，
+  工具调用、结果、diff、推理一应俱全；不需要另存一份 `coordinator_events`。
+- `/tasks` picker 保留，读同一份 `task.list`。`Space a` 的审批收件箱在项目语境下等价于
+  `project.inbox`。
+- 现有 pane、布局、picker、快捷键完全不动。
 - 并发可见性：`/projects` 行详情 + `/tasks` 看板 + 现有 `/ps` 三处一致。
 
 ## 11. 实施阶段

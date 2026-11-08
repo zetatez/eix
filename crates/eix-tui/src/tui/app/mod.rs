@@ -2244,72 +2244,6 @@ struct TextView {
     diff: Option<DiffBody>,
 }
 
-/// Which row of the project view owns the keys.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProjectFocus {
-    /// The child-session strip along the top.
-    Sessions,
-    /// Cards waiting on the user across the project.
-    Inbox,
-    /// The draft for the coordinator.
-    Input,
-}
-
-/// Height of the child-session strip: the box plus a little breathing room, so
-/// the conversation below does not shift when a session starts or stops.
-const PROJECT_STRIP_HEIGHT: u16 = 5;
-
-/// Minimum width of one session box. The strip fits as many as the terminal
-/// allows and pages the rest with `Ctrl-h` / `Ctrl-l`.
-const PROJECT_STRIP_BOX_MIN: u16 = 18;
-
-/// The project page for one project, layered into the session layout.
-///
-/// It does not replace the screen: the panes, the composer and the status bar
-/// stay exactly as the session mode drew them, and the page only fills the
-/// focused pane's inner area. The child sessions therefore sit inside a session
-/// box, and the composer at the bottom is the session's own — it speaks to the
-/// coordinator while the page is open.
-struct ProjectView {
-    project_id: String,
-    project_name: String,
-    /// Session that coordinates this project, when one exists.
-    coordinator_id: Option<String>,
-    /// The coordinator, rendered as the ordinary session it is.
-    ///
-    /// This is a real `SessionView` driven by the same transcript pipeline as a
-    /// pane, not a vector of message strings. A coordinator's turn is mostly
-    /// tool calls (`spawn_task`, `route_task`, `report`) with short text around
-    /// them, so an extractor that only understood user and assistant messages
-    /// showed an empty page for a coordinator that had plenty to show.
-    ///
-    /// Kept here rather than read out of `views`: a coordinator is usually not
-    /// open as a pane, so there is nothing to borrow for the normal case.
-    coordinator: Option<SessionView>,
-    /// Task counts for the header; the board itself lives in `/tasks`.
-    board: eix_core::TaskList,
-    /// Pending cards across the project, so the page can unblock a worker
-    /// without switching panes.
-    inbox: eix_core::ProjectInboxResult,
-    /// Index into `inbox.items`, which is sorted oldest first by the daemon.
-    inbox_cursor: usize,
-    /// Index into the visible strip, not into `sessions`.
-    cursor: usize,
-    focus: ProjectFocus,
-    /// First visible strip box, moved by `Ctrl-h` / `Ctrl-l`.
-    strip_scroll: usize,
-    /// Transcript lines scrolled back from the end.
-    scroll: usize,
-    /// The focused pane's own draft, parked while the composer is speaking to
-    /// the coordinator.
-    ///
-    /// The page reuses the session's composer instead of drawing a second input
-    /// box, so the draft already in it belongs to that session. Without this
-    /// swap, `Tab` would let the user accidentally send half-written work to the
-    /// coordinator, and `Enter` would then clear it from the pane's own store.
-    saved_draft: Option<String>,
-}
-
 /// State behind the `/stats` sidebar. It is not modal by design: the charts sit
 /// beside the panes, no key is intercepted while they are open, and the numbers
 /// track whichever pane has focus.
@@ -2802,11 +2736,6 @@ pub struct App {
     force_clear: bool,
     /// Cross-session approvals overlay.
     inbox: Option<InboxView>,
-    /// Project view: task board plus the coordinator's conversation.
-    project_view: Option<ProjectView>,
-    /// Strip boxes from the last project-view draw, so a click can open the
-    /// session under the pointer. Rebuilt every frame like `tab_areas`.
-    project_strip_areas: Vec<(Rect, String)>,
     /// Colors used by the transcript and approval cards.
     pub(crate) theme: Theme,
     /// `[theme]` as loaded from config, kept so `/colorscheme` can re-derive a
@@ -4305,7 +4234,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "/project",
-                description: "open the project board beside its coordinator",
+                description: "open this project's coordinator as a pane",
             },
             HelpEntry {
                 key: "/tasks",
@@ -5984,11 +5913,19 @@ fn is_openable_url(url: &str) -> bool {
         .any(|scheme| url.starts_with(scheme))
 }
 
-/// Picker marker column before the session id: `⑂` for worktrees.
-/// Subagent sessions are reached from their parent transcript and are not
-/// listed in the session picker.
+/// Glyph that marks a project coordinator wherever sessions are listed.
+///
+/// A coordinator is an ordinary session — listed, searchable and openable like
+/// any other — so the only thing that distinguishes it is this badge.
+const COORDINATOR_MARK: &str = "◆";
+
+/// Picker marker column before the session id: the coordinator badge first,
+/// then `⑂` for worktrees. Subagent sessions are reached from their parent
+/// transcript and are not listed at all.
 fn origin_marker(session: &Session) -> &'static str {
-    if session.has_worktree() {
+    if session.is_coordinator() {
+        COORDINATOR_MARK
+    } else if session.has_worktree() {
         "⑂"
     } else {
         ""
