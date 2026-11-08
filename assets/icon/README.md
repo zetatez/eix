@@ -1,15 +1,21 @@
 # eix icon
 
-The mark is the **vim logo in vim's own three decisions**, lettered `Eix`: the
-diamond silhouette, the green field with white lettering, and a wordmark that
-mixes sizes -- a capital `E` carrying the mark with a smaller `ix` after it.
+The mark is the **vim logo in the three decisions it is made of**, lettered
+`eix`: the diamond silhouette, the green field with white lettering, and a
+wordmark whose letters grow towards the last one.
 
 | Vim | eix |
 | --- | --- |
 | green diamond | `#019833`, vertices 112 in from each edge |
 | white lettering | `#FFFFFF` |
-| `VI` small, `M` large | `E` full size, `ix` at 58% of it |
-| slanted wordmark | 11°, all three letters on one baseline |
+| `VI` small, `M` large | `e` 55%, `i` 72%, `x` 100% |
+| each letter steps down the diagonal | baselines drop 0.20 em per letter |
+| slanted wordmark | 11° to the right |
+
+Vim sets its leading letters small in the upper left and its final letter large
+in the lower right, so the eye travels down the diamond to the mark. `eix` keeps
+that rising order rather than capitalising: the direction of travel is what
+reads, not the case.
 
 The letters are Noto Sans Bold outlined to paths, so no font is needed at render
 time. Every letter's box is kept clear of the diamond's edge individually: a
@@ -49,16 +55,16 @@ On the 1024 grid, centered at `(512, 512)`:
   the half-diagonal is `400` and the field leaves 11% of the tile empty on each
   side -- the mark reads as a tile inside the canvas rather than the canvas
   itself
-- `E` sets the size and `ix` follows at 58% of it, tracked +0.02 em so the pair
-  clears the capital's lower arm instead of colliding with it
+- letters are `e 0.55`, `i 0.72`, `x 1.00` of the big letter's em, and each
+  baseline drops `0.20 em`, so the word walks down the diamond's diagonal
 - the mark is frozen at the largest size where every letter's box stays
   `|dx| + |dy| <= 400 - 18`, an 18-unit clearance for the outline's antialiasing
-  (currently `E` at 428 units, giving a `459 x 305` wordmark)
+  (currently `x` at 395 units, giving a `468 x 296` wordmark)
 - the shear is `11°` about the baseline, and the outlines are flipped to SVG's
   y-down axis so the letters sit upright
 
 The regenerated `eix-1024.png` has zero white pixels outside `|dx| + |dy| = 400`.
-At 32 px the `E` still reads as an `E` and the `ix` as two letters; at 16 px the
-`ix` collapses into a dot pair, which is why the mark is drawn for 32 px and up
-even though the launcher set starts at 16 px. Vim's own logo loses its wordmark
-at that size too.
+At 32 px the `x` reads and the run-up reads as two letters; at 16 px the run-up
+collapses into dots, which is why the mark is drawn for 32 px and up even though
+the launcher set starts at 16 px. Vim's own logo loses its wordmark at that size
+too.
