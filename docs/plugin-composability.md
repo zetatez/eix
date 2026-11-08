@@ -205,6 +205,7 @@ discards every plugin's in-memory state and any turn waiting on a hook.
 | P3 | Entry `id` + per-field reconciliation for `/reload` | reload discards state | M |
 | P4 | `isolate` realms | test/multi-workspace substitution | M |
 | P5 | Per-key interception metadata for fs/net/secrets | defect 4 | L |
+| P6 | Group entries: a branch node that scopes its children | flat config cannot scope a set | S |
 
 P0 alone is worth doing on its own: it is a bug fix (detached job tickers
 outliving their plugin) that happens to be the paper's core primitive.
