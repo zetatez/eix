@@ -69,6 +69,9 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // A damaged value degrades to "no exclusions" rather than hiding the
         // task from the board entirely.
         excluded_sessions: serde_json::from_str::<Vec<String>>(&excluded).unwrap_or_default(),
+        result_summary: row.get(17)?,
+        blocked_reason: row.get(18)?,
+        auto_dispatch: row.get::<_, i64>(19)? != 0,
     })
 }
 
@@ -431,7 +434,13 @@ impl Store {
                 read_only      INTEGER NOT NULL DEFAULT 0,
                 -- JSON array of sessions this task already failed in, so a
                 -- requeued task is not handed back to the same wall.
-                excluded_sessions TEXT NOT NULL DEFAULT '[]'
+                excluded_sessions TEXT NOT NULL DEFAULT '[]',
+                -- The worker's final report for the last attempt.
+                result_summary TEXT,
+                -- Why routing cannot dispatch this task right now.
+                blocked_reason TEXT,
+                -- Daemon may dispatch this queued task when a worker frees up.
+                auto_dispatch  INTEGER NOT NULL DEFAULT 0
             );
 
             CREATE INDEX IF NOT EXISTS tasks_project_state
@@ -451,6 +460,15 @@ impl Store {
             );
 
             CREATE INDEX IF NOT EXISTS task_leases_task ON task_leases(task_id);
+
+            -- The coordinator's latest status note for the project. Kept apart
+            -- from the event log so it survives compaction and can be rendered
+            -- on the task board.
+            CREATE TABLE IF NOT EXISTS project_status (
+                project_id TEXT PRIMARY KEY,
+                text       TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
 
             -- Observation source for routing affinity: which session last
             -- applied a patch to which path. Never an input to the
@@ -498,6 +516,14 @@ impl Store {
             "tasks",
             "excluded_sessions",
             "TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        add_column(&conn, "tasks", "result_summary", "TEXT")?;
+        add_column(&conn, "tasks", "blocked_reason", "TEXT")?;
+        add_column(
+            &conn,
+            "tasks",
+            "auto_dispatch",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         // Sessions created before the column existed inherit their last write
         // time so retention does not instantly delete an established history.
@@ -630,7 +656,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
                  FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
                 row_to_task,
@@ -645,7 +671,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
              FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -664,7 +690,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
              FROM tasks WHERE state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -683,7 +709,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
              FROM tasks
              WHERE session_id = ?1 AND state IN ('queued', 'running')
              ORDER BY created_at, id",
@@ -743,7 +769,8 @@ impl Store {
                 turn_id = NULL,
                 started_at = CASE WHEN ?3 = 1 THEN started_at ELSE NULL END,
                 finished_at = CASE WHEN ?3 = 1 THEN ?4 ELSE NULL END,
-                excluded_sessions = ?5
+                excluded_sessions = ?5,
+                blocked_reason = NULL
              WHERE id = ?6",
             params![
                 attempts,
@@ -759,7 +786,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -913,8 +940,8 @@ impl Store {
             "INSERT INTO tasks
                 (id, project_id, title, body, state, session_id, write_set, read_set,
                  conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id,
-                 read_only, excluded_sessions)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 task.id,
                 task.project_id,
@@ -933,6 +960,9 @@ impl Store {
                 task.turn_id,
                 task.read_only as i64,
                 serde_json::to_string(&task.excluded_sessions)?,
+                task.result_summary,
+                task.blocked_reason,
+                task.auto_dispatch as i64,
             ],
         )?;
         Ok(())
@@ -945,7 +975,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
              FROM tasks WHERE project_id = ?1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -962,7 +992,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -987,7 +1017,8 @@ impl Store {
                 state = ?1,
                 session_id = COALESCE(?2, session_id),
                 started_at = CASE WHEN ?1 = 'running' AND started_at IS NULL THEN ?3 ELSE started_at END,
-                finished_at = CASE WHEN ?4 = 1 THEN ?3 ELSE finished_at END
+                finished_at = CASE WHEN ?4 = 1 THEN ?3 ELSE finished_at END,
+                blocked_reason = CASE WHEN ?1 = 'running' THEN NULL ELSE blocked_reason END
              WHERE id = ?5",
             params![state.as_str(), session_id, now, state.is_terminal() as i64, id],
         )?;
@@ -1000,7 +1031,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1008,6 +1039,132 @@ impl Store {
             .optional()?;
         tx.commit()?;
         Ok(task)
+    }
+
+    /// Replace the editable fields of a queued task.
+    ///
+    /// Only queued rows may change: editing a running task would desynchronize
+    /// its leases and the prompt its worker already received.
+    pub fn update_queued_task(&self, task: &Task) -> Result<bool> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE tasks SET
+                title = ?1,
+                body = ?2,
+                write_set = ?3,
+                read_set = ?4,
+                read_only = ?5,
+                conflict_group = ?6,
+                priority = ?7
+             WHERE id = ?8 AND state = 'queued'",
+            params![
+                task.title,
+                task.body,
+                serde_json::to_string(&task.write_set)?,
+                serde_json::to_string(&task.read_set)?,
+                task.read_only as i64,
+                task.conflict_group,
+                task.priority,
+                task.id,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
+    /// Record the worker's final report for the last attempt.
+    pub fn set_task_result(&self, id: &str, summary: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE tasks SET result_summary = ?1 WHERE id = ?2",
+            params![summary, id],
+        )?;
+        Ok(())
+    }
+
+    /// Record why routing cannot dispatch this task right now.
+    pub fn set_task_blocked(&self, id: &str, reason: Option<&str>) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE tasks SET blocked_reason = ?1 WHERE id = ?2",
+            params![reason, id],
+        )?;
+        Ok(())
+    }
+
+    /// The newest final assistant message of a session.
+    ///
+    /// Task completion has no dedicated result event; the worker's last answer
+    /// is the report the coordinator needs. Best effort: a missing row is an
+    /// empty report, never a reason to fail the turn.
+    pub fn last_assistant_text(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        let payload: Option<String> = conn
+            .query_row(
+                "SELECT payload FROM events
+                 WHERE session_id = ?1 AND kind = 'assistant_message'
+                 ORDER BY seq DESC LIMIT 1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(payload.and_then(|text| {
+            serde_json::from_str::<Value>(&text)
+                .ok()?
+                .get("text")?
+                .as_str()
+                .map(str::to_string)
+        }))
+    }
+
+    /// Paths a session applied a patch to at or after `since_ms`.
+    ///
+    /// Used after a task finishes to compare what the worker actually wrote
+    /// with the write set the coordinator declared. Best effort: a malformed
+    /// payload is skipped rather than failing the turn.
+    pub fn written_paths_since(&self, session_id: &str, since_ms: i64) -> Result<Vec<String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT payload FROM events
+             WHERE session_id = ?1 AND kind = 'patch_applied' AND ts >= ?2
+             ORDER BY seq",
+        )?;
+        let rows = stmt.query_map(params![session_id, since_ms], |row| row.get::<_, String>(0))?;
+        let mut paths: Vec<String> = Vec::new();
+        for row in rows {
+            let payload = row?;
+            let Ok(value) = serde_json::from_str::<Value>(&payload) else {
+                continue;
+            };
+            if let Some(path) = value.get("path").and_then(Value::as_str) {
+                if !paths.iter().any(|seen| seen == path) {
+                    paths.push(path.to_string());
+                }
+            }
+        }
+        Ok(paths)
+    }
+
+    /// Persist the coordinator's latest status note for one project.
+    pub fn set_project_status(&self, project_id: &str, text: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "INSERT INTO project_status (project_id, text, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(project_id) DO UPDATE SET text = excluded.text, updated_at = excluded.updated_at",
+            params![project_id, text, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// The coordinator's latest status note, if it has written one.
+    pub fn project_status(&self, project_id: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        Ok(conn
+            .query_row(
+                "SELECT text FROM project_status WHERE project_id = ?1",
+                params![project_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// Take leases for every path in `write_set`.
@@ -4384,8 +4541,11 @@ mod tests {
             read_only: false,
             conflict_group: None,
             priority: 0,
+            auto_dispatch: false,
             attempts: 0,
             excluded_sessions: Vec::new(),
+            result_summary: None,
+            blocked_reason: None,
             created_at: now_ms(),
             started_at: None,
             finished_at: None,
@@ -4454,6 +4614,62 @@ mod tests {
         assert_eq!(
             store.lease_write_set("prj", "low", "s2", &taken).unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn a_queued_task_can_be_edited_but_a_running_one_cannot() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-update-task", "dir", "eix-update")
+            .unwrap();
+        let mut queued = task("t1", "prj", vec![WriteIntent::whole("src/a.rs")]);
+        store.create_task(&queued).unwrap();
+
+        queued.title = "renamed".into();
+        queued.write_set = vec![WriteIntent::whole("src/b.rs")];
+        queued.priority = 9;
+        queued.conflict_group = Some("feat".into());
+        assert!(store.update_queued_task(&queued).unwrap());
+        let stored = store.get_task("t1").unwrap().unwrap();
+        assert_eq!(stored.title, "renamed");
+        assert_eq!(stored.priority, 9);
+        assert_eq!(stored.conflict_group.as_deref(), Some("feat"));
+        assert_eq!(stored.write_set[0].path, PathBuf::from("src/b.rs"));
+
+        store
+            .set_task_state("t1", TaskState::Running, Some("s1"))
+            .unwrap();
+        queued.title = "too late".into();
+        assert!(
+            !store.update_queued_task(&queued).unwrap(),
+            "a running task already handed its prompt to a worker"
+        );
+
+        store.set_task_blocked("t1", Some("no worker")).unwrap();
+        assert_eq!(
+            store
+                .get_task("t1")
+                .unwrap()
+                .unwrap()
+                .blocked_reason
+                .as_deref(),
+            Some("no worker")
+        );
+    }
+
+    #[test]
+    fn project_status_round_trips_and_survives_a_new_write() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-project-status", "dir", "eix-status")
+            .unwrap();
+        assert_eq!(store.project_status("prj").unwrap(), None);
+        store.set_project_status("prj", "first").unwrap();
+        store.set_project_status("prj", "second").unwrap();
+        assert_eq!(
+            store.project_status("prj").unwrap().as_deref(),
+            Some("second")
         );
     }
 

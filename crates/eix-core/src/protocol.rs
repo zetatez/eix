@@ -1127,6 +1127,32 @@ pub struct TaskCreateParams {
     pub conflict_group: Option<String>,
     #[serde(default)]
     pub priority: i64,
+    /// Let the daemon dispatch this task when a worker frees up. `spawn_task`
+    /// sets it; a manual `task.create` leaves it false.
+    #[serde(default)]
+    pub auto_dispatch: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskUpdateParams {
+    pub task_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Replace the write set. Whole files, like `spawn_task`.
+    #[serde(default)]
+    pub write_set: Option<Vec<crate::projects::WriteIntent>>,
+    #[serde(default)]
+    pub read_set: Option<Vec<std::path::PathBuf>>,
+    /// Replace the commands and re-derive `read_only`.
+    #[serde(default)]
+    pub commands: Option<Vec<String>>,
+    /// Replace the functional-change group. An empty string clears it.
+    #[serde(default)]
+    pub conflict_group: Option<String>,
+    #[serde(default)]
+    pub priority: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

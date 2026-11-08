@@ -244,6 +244,26 @@ const TOOL_SPECS: &[ToolSpec] = &[
         parallel_safe: false,
     },
     ToolSpec {
+        name: "cancel_task",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "list_tasks",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "update_task",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
+        name: "spawn_worker",
+        subagent_allowed: false,
+        parallel_safe: false,
+    },
+    ToolSpec {
         name: "report",
         subagent_allowed: false,
         parallel_safe: false,
@@ -349,6 +369,10 @@ pub fn is_optional(tool: &str) -> bool {
 const COORDINATOR_TOOLS: &[&str] = &[
     "spawn_task",
     "route_task",
+    "cancel_task",
+    "list_tasks",
+    "update_task",
+    "spawn_worker",
     "report",
     "update_plan",
     "get_context_remaining",
@@ -362,7 +386,16 @@ pub fn is_coordinator_tool(tool: &str) -> bool {
 /// Tools only a coordinator may call. The rest of `COORDINATOR_TOOLS` is shared
 /// with every session, so the list above cannot double as the guard.
 pub fn is_coordinator_only(tool: &str) -> bool {
-    matches!(tool, "spawn_task" | "route_task" | "report")
+    matches!(
+        tool,
+        "spawn_task"
+            | "route_task"
+            | "cancel_task"
+            | "list_tasks"
+            | "update_task"
+            | "spawn_worker"
+            | "report"
+    )
 }
 
 /// Schemas for a coordinator turn: routing and reporting only.
@@ -388,9 +421,12 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
             vec![
                 ToolDefinition::function(
                     "spawn_task",
-                    "Create a task in this project and dispatch it to a worker session. Say which \
-                     paths it writes so routing can run it beside unrelated work; tasks sharing \
-                     `conflict_group` never run at the same time.",
+                    "Create a task in this project and dispatch it to a worker session. Returns \
+                     `{task_id, state}`; the task id is what `route_task` and `cancel_task` take. \
+                     Creating a task with the same title and write set, or the same group and write \
+                     set, as unfinished work returns that task instead of adding a duplicate. Say \
+                     which paths it writes so routing can run it beside unrelated work; tasks \
+                     sharing `conflict_group` never run at the same time.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -422,8 +458,10 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                 ),
                 ToolDefinition::function(
                     "route_task",
-                    "Dispatch an already-created queued task. Returns `queued` when every worker is \
-                     busy with conflicting work; the task keeps its place and runs later.",
+                    "Dispatch an already-created queued task. Returns `{task_id, state}`. `queued` \
+                     means every worker is busy with conflicting work; the task keeps its place \
+                     and runs later. `no_worker` means the project has no worker session at all, \
+                     so retrying cannot help.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -433,9 +471,73 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                     }),
                 ),
                 ToolDefinition::function(
+                    "cancel_task",
+                    "Cancel a queued or running task and release its write leases. Use it to clear \
+                     a task that was dispatched by mistake or can never run. Returns \
+                     `{task_id, state}` with state `cancelled`.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "task_id": {"type": "string", "description": "Task id from `spawn_task` or the task board."}
+                        },
+                        "required": ["task_id"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "list_tasks",
+                    "Return this project's task board as JSON: id, title, state, attempts, session, \
+                     blocked reason, and the worker's final result. Use it when a board notice is \
+                     stale, for example after dispatching several tasks in one turn.",
+                    json!({"type": "object", "properties": {}}),
+                ),
+                ToolDefinition::function(
+                    "update_task",
+                    "Change a queued task before it runs: title, body, write set, read set, commands, \
+                     conflict group, or priority. Running and finished tasks cannot be edited; \
+                     cancel and spawn a replacement instead. Returns the updated task.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "task_id": {"type": "string", "description": "Task id from `spawn_task` or the task board."},
+                            "title": {"type": "string"},
+                            "body": {"type": "string"},
+                            "write_set": {
+                                "type": "array",
+                                "description": "Replacement repository-relative paths this task writes.",
+                                "items": {"type": "string"}
+                            },
+                            "read_set": {
+                                "type": "array",
+                                "description": "Replacement repository-relative paths it reads.",
+                                "items": {"type": "string"}
+                            },
+                            "commands": {
+                                "type": "array",
+                                "description": "Replacement commands; re-derives whether the task is a pure read.",
+                                "items": {"type": "string"}
+                            },
+                            "conflict_group": {"type": "string", "description": "Functional change name; empty clears it."},
+                            "priority": {"type": "integer"}
+                        },
+                        "required": ["task_id"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "spawn_worker",
+                    "Create an idle worker session in this project so queued tasks can run. Use it \
+                     when the board says no worker can take the work. Returns the session id.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "name": {"type": "string", "description": "Optional worker name."}
+                        }
+                    }),
+                ),
+                ToolDefinition::function(
                     "report",
-                    "Record a status note for this project. Use it to explain what is running, \
-                     blocked or finished; the user reads it on the task board.",
+                    "Record a status note for this project. The note is shown on the task board and \
+                     in this session's transcript. Use it to explain what is running, blocked or \
+                     finished.",
                     json!({
                         "type": "object",
                         "properties": {
@@ -940,6 +1042,19 @@ pub fn summarize(tool: &str, args: &Value) -> String {
         "route_task" => {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("route_task {}", truncate(id, 12))
+        }
+        "cancel_task" => {
+            let id = optional_string(args, "task_id").unwrap_or_default();
+            format!("cancel_task {}", truncate(id, 12))
+        }
+        "list_tasks" => "list_tasks".to_string(),
+        "update_task" => {
+            let id = optional_string(args, "task_id").unwrap_or_default();
+            format!("update_task {}", truncate(id, 12))
+        }
+        "spawn_worker" => {
+            let name = optional_string(args, "name").unwrap_or("worker");
+            format!("spawn_worker {name}")
         }
         "report" => {
             let text = optional_string(args, "text").unwrap_or_default();
@@ -3195,7 +3310,15 @@ mod tests {
             .into_iter()
             .map(|tool| tool.function.name)
             .collect();
-        for expected in ["spawn_task", "route_task", "report"] {
+        for expected in [
+            "spawn_task",
+            "route_task",
+            "cancel_task",
+            "list_tasks",
+            "update_task",
+            "spawn_worker",
+            "report",
+        ] {
             assert!(
                 names.iter().any(|name| name == expected),
                 "{expected}: {names:?}"
@@ -3215,9 +3338,17 @@ mod tests {
                 "{forbidden} must not reach a coordinator: {names:?}"
             );
         }
-        // The three routing tools are coordinator-only; the shared helpers are
+        // The routing tools are coordinator-only; the shared helpers are
         // not, so the guard list and the schema list cannot be confused.
-        for tool in ["spawn_task", "route_task", "report"] {
+        for tool in [
+            "spawn_task",
+            "route_task",
+            "cancel_task",
+            "list_tasks",
+            "update_task",
+            "spawn_worker",
+            "report",
+        ] {
             assert!(is_coordinator_only(tool), "{tool}");
         }
         for tool in ["update_plan", "get_context_remaining"] {

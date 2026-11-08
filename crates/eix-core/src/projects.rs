@@ -288,6 +288,11 @@ pub struct Task {
     pub conflict_group: Option<String>,
     #[serde(default)]
     pub priority: i64,
+    /// Queued work the daemon may dispatch on its own when a worker becomes
+    /// free. `spawn_task` sets it; `task.create` leaves it false so a client
+    /// that wants a manual queue keeps it.
+    #[serde(default)]
+    pub auto_dispatch: bool,
     #[serde(default)]
     pub attempts: i64,
     /// Sessions this task already failed in.
@@ -298,6 +303,14 @@ pub struct Task {
     /// explicit session, which is the user overriding that judgement.
     #[serde(default)]
     pub excluded_sessions: Vec<String>,
+    /// The worker's final report for the last attempt: what changed and what it
+    /// verified. `None` until a turn has finished the task.
+    #[serde(default)]
+    pub result_summary: Option<String>,
+    /// Why routing cannot dispatch this task right now (no worker, every
+    /// worker already failed it). Cleared on the next successful dispatch.
+    #[serde(default)]
+    pub blocked_reason: Option<String>,
     pub created_at: i64,
     #[serde(default)]
     pub started_at: Option<i64>,
@@ -430,8 +443,11 @@ mod tests {
             read_only: false,
             conflict_group: group.map(str::to_string),
             priority: 0,
+            auto_dispatch: false,
             attempts: 0,
             excluded_sessions: Vec::new(),
+            result_summary: None,
+            blocked_reason: None,
             created_at: 0,
             started_at: None,
             finished_at: None,

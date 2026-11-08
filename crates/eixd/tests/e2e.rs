@@ -13496,6 +13496,372 @@ async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> a
     Ok(())
 }
 
+/// Coordinator mock: asks for one `spawn_task`, then answers. Worker prompts
+/// (when `hang_worker`) stay unanswered so the routed task remains running and
+/// the test can observe the unfinished board.
+async fn coordinator_spawn_provider(listener: TcpListener, hang_worker: bool) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let coordinator = value["tools"].as_array().is_some_and(|tools| {
+                tools
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "spawn_task")
+            });
+            if !coordinator {
+                if hang_worker {
+                    tokio::time::sleep(Duration::from_secs(3600)).await;
+                } else {
+                    let chunk = json!({
+                        "model": "mock-tools",
+                        "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                    });
+                    write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+                }
+                return;
+            }
+            let after_tool = value["messages"]
+                .as_array()
+                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
+                .unwrap_or(false);
+            let events = if after_tool {
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{"delta": {"content": "dispatching"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else {
+                let arguments = json!({
+                    "title": "rename the coordinator session",
+                    "body": "Rename it.",
+                    "write_set": ["src/coordinator.rs"],
+                })
+                .to_string();
+                let chunk = json!({
+                    "model": "mock-tools",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_spawn",
+                                "type": "function",
+                                "function": {"name": "spawn_task", "arguments": arguments},
+                            }]
+                        },
+                        "finish_reason": "tool_calls",
+                    }],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board() -> anyhow::Result<()> {
+    let dir = temp_dir("project-spawn-dedupe");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(coordinator_spawn_provider(listener, true));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.projects.report_interval_secs = 0;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let coordinator_id = loop {
+        let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+        if let Some(id) = projects
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .and_then(|project| project.coordinator_id.clone())
+        {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Twice through the same coordinator tool call: the second submission is
+    // the same unfinished work, so it must return the first task's id.
+    for _ in 0..2 {
+        let submitted: SubmitResult = client
+            .request(
+                "prompt.submit",
+                json!({"session_id": coordinator_id, "text": "spawn the rename"}),
+            )
+            .await?;
+        loop {
+            let notification = client.next_notification().await?;
+            if notification.method == "turn.completed"
+                && notification.params["turn_id"] == submitted.turn_id.as_str()
+            {
+                assert!(
+                    notification.params["error"].is_null(),
+                    "{}",
+                    notification.params["error"]
+                );
+                break;
+            }
+        }
+    }
+
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    assert_eq!(listed.tasks.len(), 1, "{:?}", listed.tasks);
+    assert_eq!(listed.tasks[0].state, eix_core::TaskState::Running);
+    assert_eq!(listed.tasks[0].title, "rename the coordinator session");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn spawn_task_without_a_worker_does_not_persist_a_task() -> anyhow::Result<()> {
+    let dir = temp_dir("project-spawn-no-worker");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(coordinator_spawn_provider(listener, false));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.projects.report_interval_secs = 0;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let worker_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+    let coordinator_id = loop {
+        let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+        if let Some(id) = projects
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .and_then(|project| project.coordinator_id.clone())
+        {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    // Remove the only worker: the project now has a coordinator but nowhere to
+    // dispatch, which must be refused before anything is written.
+    client
+        .request::<Value>("session.delete", json!({"session_id": worker_id}))
+        .await?;
+
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": coordinator_id, "text": "spawn the rename"}),
+        )
+        .await?;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break;
+        }
+    }
+
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    assert!(listed.tasks.is_empty(), "{:?}", listed.tasks);
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 50}),
+        )
+        .await?;
+    let rejected = attached.events.iter().any(|event| {
+        event.kind == EventKind::ToolResult
+            && event
+                .payload
+                .get("output")
+                .and_then(Value::as_str)
+                .is_some_and(|output| output.contains("\"code\":\"no_worker\""))
+    });
+    assert!(
+        rejected,
+        "missing a coded no_worker result: {:?}",
+        attached.events
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// Answers every request with a short final message after a small delay, so
+/// two conflicting tasks overlap and the queue has to drain them in order.
+async fn finished_work_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(_body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let chunk = json!({
+                "model": "mock-tools",
+                "choices": [{"delta": {"content": "worker finished"}, "finish_reason": "stop"}],
+            });
+            write_sse(&mut socket, &format!("data: {chunk}\n\ndata: [DONE]\n\n")).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn the_dispatcher_drains_queued_work_without_a_report_interval() -> anyhow::Result<()> {
+    let dir = temp_dir("project-auto-dispatch");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(finished_work_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    // The point of the test: no periodic board report may be what advances the
+    // queue.
+    config.projects.report_interval_secs = 0;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let coordinator_id = loop {
+        let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+        if let Some(id) = projects
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .and_then(|project| project.coordinator_id.clone())
+        {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // Same write set: the second task must wait for the first lease, then run
+    // on its own once that lease is released.
+    for title in ["first write", "second write"] {
+        let _: eix_core::TaskResult = client
+            .request(
+                "task.create",
+                json!({
+                    "project_id": project_id,
+                    "title": title,
+                    "write_set": [{"path": "src/api.rs"}],
+                    "auto_dispatch": true,
+                }),
+            )
+            .await?;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let tasks = loop {
+        let listed: eix_core::TaskList = client
+            .request("task.list", json!({"project_id": project_id}))
+            .await?;
+        if listed
+            .tasks
+            .iter()
+            .all(|task| task.state == eix_core::TaskState::Done)
+            && listed.tasks.len() == 2
+        {
+            break listed;
+        }
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("queued task never drained: {:?}", listed.tasks);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    for task in &tasks.tasks {
+        assert!(
+            task.result_summary
+                .as_deref()
+                .is_some_and(|summary| summary.contains("worker finished")),
+            "missing worker result: {:?}",
+            task
+        );
+    }
+
+    // Completion must wake the coordinator even though the report loop is off.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let attached: AttachResult = client
+            .request(
+                "session.attach",
+                json!({"session_id": coordinator_id, "tail": 100}),
+            )
+            .await?;
+        let notified = attached.events.iter().any(|event| {
+            event.kind == EventKind::Integration
+                && event.payload["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("task finished:"))
+        });
+        if notified {
+            break;
+        }
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("coordinator was never told the task finished");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn tasks_lease_paths_and_conflicts_stay_queued() -> anyhow::Result<()> {
     let dir = temp_dir("project-tasks");

@@ -2890,8 +2890,11 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
                 read_only: true,
                 conflict_group: None,
                 priority: 0,
+                auto_dispatch: false,
                 attempts: 0,
                 excluded_sessions: Vec::new(),
+                result_summary: None,
+                blocked_reason: None,
                 created_at: 0,
                 started_at: None,
                 finished_at: None,
@@ -2930,7 +2933,7 @@ fn coordinators_are_listed_and_searchable_like_any_session() {
     let mut worker = Session::new("w1", "worker", "/tmp/eix-list");
     worker.project_id = Some("prj_l".into());
     worker.updated_at = eix_core::now_ms();
-    let mut coordinator = Session::new("coord", "eix-list · coordinator", "/tmp/eix-list");
+    let mut coordinator = Session::new("coord", "cordinator · eix-list", "/tmp/eix-list");
     coordinator.project_id = Some("prj_l".into());
     coordinator.role = eix_core::ProjectRole::Coordinator;
     coordinator.updated_at = eix_core::now_ms() - 1_000;
@@ -2949,7 +2952,7 @@ fn coordinators_are_listed_and_searchable_like_any_session() {
 
     // Typing its name finds it in the sessions picker.
     app.open_picker(PickerKind::Sessions, &tx);
-    app.picker.as_mut().unwrap().query = "coordinator".into();
+    app.picker.as_mut().unwrap().query = "cordinator".into();
     let filtered = app.picker_filtered();
     assert!(
         filtered

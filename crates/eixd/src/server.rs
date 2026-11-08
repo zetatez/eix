@@ -607,6 +607,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         crate::plugin::PluginManager::new(Arc::clone(&store), data_dir.clone(), bus.clone());
     plugins.load(&config).await;
     let asr = Arc::new(crate::asr::Manager::new(bus.clone()));
+    let (project_wake, project_wake_rx) = mpsc::unbounded_channel();
     let daemon = Arc::new(Daemon {
         store,
         data_dir: data_dir.clone(),
@@ -631,6 +632,9 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         asr,
         lsp: Mutex::new(crate::lsp::LspSet::new()),
         todos: Mutex::new(HashMap::new()),
+        task_dispatch: Mutex::new(()),
+        coordinator_lock: Mutex::new(()),
+        project_wake,
         turns: Mutex::new(HashMap::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
         idempotent: std::sync::Mutex::new(HashMap::new()),
@@ -687,6 +691,18 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
     let projects = Arc::clone(&daemon);
     tokio::spawn(async move {
         projects.project_report_loop().await;
+    });
+    // The queue is not owned by a coordinator turn: a conflicting task ending
+    // must release work immediately even when no report is due.
+    let dispatch = Arc::clone(&daemon);
+    tokio::spawn(async move {
+        dispatch.task_dispatch_loop().await;
+    });
+    // Terminal tasks and cancellations append a note; this turns that note into
+    // a coordinator turn instead of waiting for the next report interval.
+    let wake = Arc::clone(&daemon);
+    tokio::spawn(async move {
+        wake.coordinator_wake_loop(project_wake_rx).await;
     });
     if let Ok(report) = daemon.gc_blobs().await {
         if report.removed > 0 {
@@ -1051,6 +1067,17 @@ pub(crate) struct Daemon {
     /// Model-managed task lists, keyed by session. In-memory: a daemon
     /// restart clears them.
     todos: Mutex<HashMap<SessionId, Vec<eix_core::TodoItem>>>,
+    /// Serializes routing decisions. A manual `route_task` and the background
+    /// dispatcher can see the same queued row; without this both would hand it
+    /// to a worker.
+    task_dispatch: Mutex<()>,
+    /// Serializes coordinator creation so two sessions created at once cannot
+    /// create two coordinators for one project.
+    coordinator_lock: Mutex<()>,
+    /// Project ids whose coordinator should be woken with a fresh board. A
+    /// channel lets synchronous completion paths notify without holding an
+    /// `Arc<Daemon>`.
+    project_wake: mpsc::UnboundedSender<String>,
     /// In-flight turns, used for busy checks and cancellation.
     turns: Mutex<HashMap<SessionId, Arc<AtomicBool>>>,
     /// Last `turn.completed` payload per session. `session.wait` consults it so
@@ -1488,7 +1515,13 @@ impl Daemon {
     /// `execute` role.
     fn model_for_session(&self, session: &Session) -> String {
         let config = self.config.load();
-        let role = model_role_for(session.origin, self.session_mode(session));
+        let role = if session.is_coordinator() {
+            // A coordinator routes work; it is not a planning turn even though
+            // Plan mode supplies its read-only sandbox ceiling.
+            ModelRole::Execute
+        } else {
+            model_role_for(session.origin, self.session_mode(session))
+        };
         resolve_model(
             role,
             session.model.as_deref(),
@@ -1571,6 +1604,31 @@ impl Daemon {
                 .map(|turn_id| self.store.running_tasks_for_turn(session_id, turn_id))
                 .unwrap_or_else(|| Ok(Vec::new()))
             {
+                // The worker's last answer is its report. Capture it once and
+                // attach it to every task this turn carried.
+                let result = if failed {
+                    params
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                        .or_else(|| {
+                            params
+                                .get("cancelled")
+                                .and_then(Value::as_bool)
+                                .filter(|cancelled| *cancelled)
+                                .map(|_| "turn was cancelled".to_string())
+                        })
+                } else {
+                    self.store.last_assistant_text(session_id).ok().flatten()
+                };
+                let result = result.map(|text| {
+                    let text = text.trim();
+                    if text.chars().count() > 1_200 {
+                        format!("{}…", text.chars().take(1_200).collect::<String>())
+                    } else {
+                        text.to_string()
+                    }
+                });
                 for task in tasks {
                     // A task that did not finish goes back to the queue so
                     // routing can try another worker; only a task that has
@@ -1585,10 +1643,46 @@ impl Daemon {
                     let Ok(Some(updated)) = settled else {
                         continue;
                     };
+                    let mut result = result.clone();
+                    let extra = if updated.state == eix_core::TaskState::Done {
+                        self.task_scope_violations(&task)
+                    } else {
+                        Vec::new()
+                    };
+                    if !extra.is_empty() {
+                        let note = format!(
+                            "scope: wrote outside the declared write_set: {}",
+                            extra.join(", ")
+                        );
+                        match result.as_mut() {
+                            Some(result) => {
+                                result.push('\n');
+                                result.push_str(&note);
+                            }
+                            None => result = Some(note),
+                        }
+                    }
+                    if let Some(result) = result.as_deref() {
+                        let _ = self.store.set_task_result(&updated.id, result);
+                    }
                     if let Ok(value) = serde_json::to_value(&updated) {
                         self.emit_value("task.updated", value);
                     }
-                    if updated.state != eix_core::TaskState::Done {
+                    if updated.state == eix_core::TaskState::Done {
+                        // Success used to be silent: the board drops finished
+                        // tasks and the report loop stops when nothing is
+                        // unfinished, so the coordinator never learned the
+                        // outcome. Say it explicitly.
+                        let scope = if extra.is_empty() {
+                            String::new()
+                        } else {
+                            " with out-of-scope writes".to_string()
+                        };
+                        self.note_project_task(
+                            &task.project_id,
+                            &format!("task finished: {}{scope}", task.title),
+                        );
+                    } else {
                         self.note_project_task(
                             &task.project_id,
                             &format!(
@@ -2996,12 +3090,138 @@ impl Daemon {
         }
     }
 
+    /// Drain queued work without waiting for a coordinator turn.
+    ///
+    /// The queue previously advanced only when the periodic report happened to
+    /// wake a coordinator, so `report_interval_secs = 0` could strand it. This
+    /// loop owns the invariant "a queued task is retried while it can run".
+    async fn task_dispatch_loop(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            if let Err(err) = self.dispatch_queued_tasks().await {
+                eprintln!("eixd: task dispatcher: {}", redact(&format!("{err:#}")));
+            }
+        }
+    }
+
+    /// One pass of [`Self::task_dispatch_loop`].
+    async fn dispatch_queued_tasks(self: &Arc<Self>) -> Result<()> {
+        for project in self.store.list_projects()? {
+            let queued: Vec<eix_core::Task> = self
+                .store
+                .list_tasks(&project.id)?
+                .into_iter()
+                .filter(|task| task.state == eix_core::TaskState::Queued && task.auto_dispatch)
+                .collect();
+            for task in queued {
+                match self
+                    .assign_task(eix_core::TaskAssignParams {
+                        task_id: task.id.clone(),
+                        session_id: None,
+                    })
+                    .await
+                {
+                    Ok(updated) => {
+                        if updated.state == eix_core::TaskState::Queued
+                            && updated.blocked_reason.is_some()
+                        {
+                            // A worker exists again (or the conflict cleared):
+                            // the old "cannot dispatch" reason is stale.
+                            self.store.set_task_blocked(&updated.id, None)?;
+                        }
+                    }
+                    Err(err) => {
+                        let code = err.downcast_ref::<RpcError>().map(|err| err.code.as_str());
+                        if code == Some("no_worker") {
+                            let reason = err.to_string();
+                            if task.blocked_reason.as_deref() != Some(reason.as_str()) {
+                                self.store.set_task_blocked(&task.id, Some(&reason))?;
+                                if let Ok(Some(updated)) = self.store.get_task(&task.id) {
+                                    self.emit_value(
+                                        "task.updated",
+                                        serde_json::to_value(&updated)?,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Turn a project note into a coordinator turn.
+    ///
+    /// A note alone only lands in the transcript when something else starts a
+    /// turn. Completion, failure and cancellation must be actionable now, so
+    /// this wakes an idle coordinator with the current board.
+    async fn coordinator_wake_loop(self: Arc<Self>, mut rx: mpsc::UnboundedReceiver<String>) {
+        while let Some(project_id) = rx.recv().await {
+            // Several tasks can finish in one turn; one board is enough.
+            let mut projects: HashSet<String> = HashSet::new();
+            projects.insert(project_id);
+            while let Ok(more) = rx.try_recv() {
+                projects.insert(more);
+            }
+            for project_id in projects {
+                if let Err(err) = self.notify_project_coordinator(&project_id).await {
+                    eprintln!(
+                        "eixd: coordinator wake {}: {}",
+                        project_id,
+                        redact(&format!("{err:#}"))
+                    );
+                }
+            }
+        }
+    }
+
+    async fn notify_project_coordinator(self: &Arc<Self>, project_id: &str) -> Result<()> {
+        let Some(project) = self.store.get_project(project_id)? else {
+            return Ok(());
+        };
+        let Some(coordinator_id) = project.coordinator_id.clone() else {
+            self.ensure_coordinator(project_id).await?;
+            return Ok(());
+        };
+        let Ok(coordinator) = self.require_session(&coordinator_id) else {
+            self.ensure_coordinator(project_id).await?;
+            return Ok(());
+        };
+        if coordinator.status.is_busy() {
+            // Its current turn will read the note; a second prompt would only
+            // queue behind work already in flight.
+            return Ok(());
+        }
+        let tasks = self.store.list_tasks(project_id)?;
+        let snapshot = self.project_board_snapshot(&project.name, project_id, &tasks)?;
+        if let Err(err) = self
+            .submit_or_queue(SubmitParams {
+                session_id: coordinator.id.clone(),
+                text: snapshot,
+                images: Vec::new(),
+            })
+            .await
+        {
+            eprintln!(
+                "eixd: coordinator wake submit failed: {}",
+                redact(&format!("{err:#}"))
+            );
+        }
+        Ok(())
+    }
+
     /// One pass of [`Self::project_report_loop`].
     async fn report_project_boards(self: &Arc<Self>, interval_secs: u64) -> Result<()> {
         let now = now_ms();
         let interval_ms = (interval_secs.min(i64::MAX as u64) as i64).saturating_mul(1_000);
         for project in self.store.list_projects()? {
             let Some(coordinator_id) = project.coordinator_id.clone() else {
+                // A project with sessions must have a coordinator. Projects with
+                // none stay coordinator-less until their first session.
+                if !self.store.sessions_for_project(&project.id)?.is_empty() {
+                    let _ = self.ensure_coordinator(&project.id).await;
+                }
                 continue;
             };
             let tasks = self.store.list_tasks(&project.id)?;
@@ -3028,8 +3248,9 @@ impl Daemon {
                 reports.insert(project.id.clone(), now);
             }
             let Ok(coordinator) = self.require_session(&coordinator_id) else {
-                // Pointed at a deleted session; `ensure_coordinator` will make a
-                // new one the next time somebody opens the project.
+                // Pointed at a deleted session: replace it when the project
+                // still has work or sessions.
+                let _ = self.ensure_coordinator(&project.id).await;
                 continue;
             };
             if coordinator.status.is_busy() {
@@ -3069,38 +3290,102 @@ impl Daemon {
         let mut out = format!("Task board update for {project_name}:");
         let mut queued = 0usize;
         let mut running = 0usize;
-        let mut recent: Vec<&eix_core::Task> = Vec::new();
+        let mut done = 0usize;
+        let mut failed = 0usize;
+        let mut cancelled = 0usize;
+        let mut active: Vec<&eix_core::Task> = Vec::new();
+        let mut terminal: Vec<&eix_core::Task> = Vec::new();
         for task in tasks {
             match task.state {
-                eix_core::TaskState::Queued => queued += 1,
-                eix_core::TaskState::Running => running += 1,
-                _ => continue,
-            }
-            if recent.len() < 12 {
-                recent.push(task);
+                eix_core::TaskState::Queued => {
+                    queued += 1;
+                    active.push(task);
+                }
+                eix_core::TaskState::Running => {
+                    running += 1;
+                    active.push(task);
+                }
+                eix_core::TaskState::Done => {
+                    done += 1;
+                    terminal.push(task);
+                }
+                eix_core::TaskState::Failed => {
+                    failed += 1;
+                    terminal.push(task);
+                }
+                eix_core::TaskState::Cancelled => {
+                    cancelled += 1;
+                    terminal.push(task);
+                }
             }
         }
         out.push_str(&format!(
-            "\n{queued} queued · {running} running{}",
-            if recent.len() < queued + running {
-                format!(" (showing the first {})", recent.len())
-            } else {
-                String::new()
-            }
+            "\n{queued} queued · {running} running · {done} done · {failed} failed · \
+             {cancelled} cancelled"
         ));
-        for task in recent {
-            out.push_str(&format!("\n- [{}] {}", task.state.as_str(), task.title));
-            if let Some(group) = task.conflict_group.as_deref() {
-                out.push_str(&format!(" (group {group})"));
-            }
-            if task.attempts > 0 {
-                out.push_str(&format!(" · {} attempt(s)", task.attempts));
-            }
-            if let Some(session_id) = task.session_id.as_deref() {
+        if !active.is_empty() {
+            out.push_str("\n\nActive:");
+            for task in active.iter().take(20) {
                 out.push_str(&format!(
-                    " · session {}",
-                    &session_id[..session_id.len().min(8)]
+                    "\n- [{}] {} · id {}",
+                    task.state.as_str(),
+                    task.title,
+                    task.id
                 ));
+                if let Some(group) = task.conflict_group.as_deref() {
+                    out.push_str(&format!(" · group {group}"));
+                }
+                if task.attempts > 0 {
+                    out.push_str(&format!(" · {} attempt(s)", task.attempts));
+                }
+                if let Some(session_id) = task.session_id.as_deref() {
+                    out.push_str(&format!(
+                        " · session {}",
+                        &session_id[..session_id.len().min(8)]
+                    ));
+                }
+                if let Some(reason) = task.blocked_reason.as_deref() {
+                    out.push_str(&format!("\n  blocked: {reason}"));
+                }
+            }
+            if active.len() > 20 {
+                out.push_str(&format!("\n- ({} more active)", active.len() - 20));
+            }
+        }
+        if !terminal.is_empty() {
+            // Newest first: the coordinator needs the outcome of what just
+            // happened, not the oldest row in the table.
+            terminal.sort_by_key(|task| {
+                std::cmp::Reverse(
+                    task.finished_at
+                        .or(task.started_at)
+                        .unwrap_or(task.created_at),
+                )
+            });
+            out.push_str("\n\nRecent finished:");
+            for task in terminal.iter().take(8) {
+                out.push_str(&format!(
+                    "\n- [{}] {} · id {}",
+                    task.state.as_str(),
+                    task.title,
+                    task.id
+                ));
+                if task.attempts > 0 {
+                    out.push_str(&format!(" · {} attempt(s)", task.attempts));
+                }
+                if let Some(session_id) = task.session_id.as_deref() {
+                    out.push_str(&format!(
+                        " · session {}",
+                        &session_id[..session_id.len().min(8)]
+                    ));
+                }
+                if let Some(result) = task.result_summary.as_deref() {
+                    let line = result.lines().next().unwrap_or_default().trim();
+                    let line: String = line.chars().take(240).collect();
+                    if !line.is_empty() {
+                        out.push_str(&format!("\n  result: {line}"));
+                    }
+                }
             }
         }
         let leases = self.store.project_leases(project_id)?;
@@ -3111,6 +3396,9 @@ impl Daemon {
             }
         }
         let blocked = self.store.sessions_for_project(project_id)?;
+        let has_worker = blocked
+            .iter()
+            .any(|session| !session.is_coordinator() && !session.is_agent() && !session.archived);
         let waiting: Vec<&Session> = blocked
             .iter()
             .filter(|session| session.status.needs_attention())
@@ -3125,9 +3413,21 @@ impl Daemon {
                 ));
             }
         }
+        if let Ok(Some(status)) = self.store.project_status(project_id) {
+            if !status.trim().is_empty() {
+                out.push_str(&format!("\n\nCoordinator report:\n{}", status.trim()));
+            }
+        }
+        if queued > 0 && !has_worker {
+            out.push_str(
+                "\nNo worker session can take this work, so queued tasks cannot be dispatched. \
+                 Use `spawn_worker`, or cancel the tasks that should not run.",
+            );
+        }
         out.push_str(
-            "\n\nDecide what to do next: dispatch queued work with `route_task`, add a task with \
-             `spawn_task`, or record status with `report`. Do not edit files.",
+            "\n\nDecide what to do next: inspect with `list_tasks`, dispatch queued work with \
+             `route_task`, add a task with `spawn_task`, cancel a mistaken or stuck task with \
+             `cancel_task`, or record status with `report`. Do not edit files.",
         );
         Ok(out)
     }
@@ -6592,12 +6892,15 @@ impl Daemon {
 
     /// Return the project's coordinator, creating it on first use.
     ///
-    /// The coordinator is an ordinary session with `role = coordinator`. It is
-    /// created in Plan mode, which the permission layer already treats as
-    /// read-only, so "the coordinator never edits code" needs no new mechanism.
-    /// Its cwd is the project root, which is also where `.eix/PROJECT.md` is
-    /// injected from.
+    /// The coordinator is an ordinary session with `role = coordinator`. The
+    /// role decides the tool face; Plan mode is kept only as the read-only
+    /// sandbox ceiling, and the coordinator prompt replaces the generic Plan
+    /// instructions. Its cwd is the project root, which is also where
+    /// `.eix/PROJECT.md` is injected from.
     async fn ensure_coordinator(&self, project_id: &str) -> Result<Option<Session>> {
+        // Creation is check-then-insert. Serialize it, or two sessions created
+        // at once can each install a coordinator for the same project.
+        let _creating = self.coordinator_lock.lock().await;
         let Some(project) = self.store.get_project(project_id)? else {
             return Ok(None);
         };
@@ -6614,7 +6917,7 @@ impl Daemon {
         }
         let mut session = Session::new(
             Uuid::new_v4().to_string(),
-            format!("{} · coordinator", project.name),
+            format!("cordinator · {}", project.name),
             &root,
         );
         session.project_id = Some(project.id.clone());
@@ -6755,6 +7058,79 @@ impl Daemon {
         })
     }
 
+    /// Worker candidates a coordinator may dispatch to.
+    ///
+    /// Mirrors the filter in [`Self::assign_task`]: a coordinator routes but is
+    /// never a target, and an archived or sub-agent session takes no work.
+    fn project_worker_sessions(&self, project_id: &str) -> Result<Vec<Session>> {
+        let mut sessions = self.store.sessions_for_project(project_id)?;
+        sessions.retain(|session| {
+            !session.is_coordinator() && !session.is_agent() && !session.archived
+        });
+        Ok(sessions)
+    }
+
+    /// Paths a finished task wrote outside the write set it declared.
+    ///
+    /// Routing trusts the declared set, so an under-declared task can run beside
+    /// work it actually collides with. This cannot undo that, but it makes the
+    /// guess visible on the board instead of silent.
+    fn task_scope_violations(&self, task: &eix_core::Task) -> Vec<String> {
+        if task.write_set.is_empty() && !task.read_only {
+            // A writer with no declared paths is already treated as conflicting
+            // with everything, so it has no scope to violate.
+            return Vec::new();
+        }
+        let Some(session_id) = task.session_id.as_deref() else {
+            return Vec::new();
+        };
+        let Ok(Some(project)) = self.store.get_project(&task.project_id) else {
+            return Vec::new();
+        };
+        let root = PathBuf::from(project.root);
+        let since = task.started_at.unwrap_or(task.created_at);
+        let Ok(actual) = self.store.written_paths_since(session_id, since) else {
+            return Vec::new();
+        };
+        let declared: HashSet<PathBuf> = task
+            .write_set
+            .iter()
+            .map(|intent| intent.path.clone())
+            .collect();
+        actual
+            .into_iter()
+            .filter_map(|path| {
+                let relative = repo_relative(&root, std::path::Path::new(&path));
+                (!declared.contains(&relative)).then(|| relative.to_string_lossy().to_string())
+            })
+            .collect()
+    }
+
+    /// The unfinished task this submission repeats, if any.
+    ///
+    /// `conflict_group` only serializes; it does not make a submission
+    /// idempotent on its own, so a group is matched together with its write
+    /// set. The title match also requires the same write set: "fix the tests"
+    /// in two different areas is two units of work.
+    fn find_duplicate_task(
+        &self,
+        project_id: &str,
+        title: &str,
+        write_set: &[PathBuf],
+        conflict_group: Option<&str>,
+    ) -> Result<Option<eix_core::Task>> {
+        let title = normalize_task_title(title);
+        let mut paths: Vec<&PathBuf> = write_set.iter().collect();
+        paths.sort();
+        paths.dedup();
+        for task in self.store.list_tasks(project_id)? {
+            if task_is_duplicate(&task, &title, &paths, conflict_group) {
+                return Ok(Some(task));
+            }
+        }
+        Ok(None)
+    }
+
     /// Dispatch a queued task to a worker session.
     /// Create a queued task for a project.
     ///
@@ -6804,8 +7180,11 @@ impl Daemon {
             read_only,
             conflict_group,
             priority: params.priority,
+            auto_dispatch: params.auto_dispatch,
             attempts: 0,
             excluded_sessions: Vec::new(),
+            result_summary: None,
+            blocked_reason: None,
             created_at: now_ms(),
             started_at: None,
             finished_at: None,
@@ -6827,6 +7206,7 @@ impl Daemon {
         self: &Arc<Self>,
         params: eix_core::TaskAssignParams,
     ) -> Result<eix_core::Task> {
+        let _dispatch = self.task_dispatch.lock().await;
         let mut task = self
             .store
             .get_task(&params.task_id)?
@@ -7020,12 +7400,24 @@ impl Daemon {
             })
             .await;
         if let Err(err) = submitted {
-            // The lease and the running state must not outlive a turn that
-            // never started, or the path stays blocked for good.
-            let _ =
-                self.store
-                    .set_task_state(&task.id, eix_core::TaskState::Failed, Some(&session_id));
-            return Err(err);
+            // A prompt that never reached the worker is a failed attempt, not a
+            // finished task: requeue it so the dispatcher can try another
+            // session, and keep the failure side effect visible on the board.
+            let updated = self.store.retry_task(&task.id, MAX_TASK_ATTEMPTS)?;
+            if let Some(updated) = &updated {
+                if let Ok(value) = serde_json::to_value(updated) {
+                    self.emit_value("task.updated", value);
+                }
+                self.note_project_task(
+                    &task.project_id,
+                    &format!(
+                        "task dispatch failed: {} ({})",
+                        task.title,
+                        redact(&format!("{err:#}"))
+                    ),
+                );
+            }
+            return Ok(updated.unwrap_or(task));
         }
         Ok(task)
     }
@@ -7040,11 +7432,21 @@ impl Daemon {
             .store
             .get_task(id)?
             .ok_or_else(|| rpc("not_found", "unknown task"))?;
+        if before.state.is_terminal() {
+            return Err(rpc(
+                "invalid_state",
+                format!("task is already {}", before.state),
+            ));
+        }
         let task = self
             .store
             .set_task_state(id, eix_core::TaskState::Cancelled, None)?
             .ok_or_else(|| rpc("not_found", "unknown task"))?;
         self.emit_value("task.updated", serde_json::to_value(&task)?);
+        self.note_project_task(
+            &before.project_id,
+            &format!("task cancelled: {}", task.title),
+        );
         let running = before.state == eix_core::TaskState::Running;
         if let (true, Some(session_id), Some(turn_id)) = (
             running,
@@ -7126,6 +7528,9 @@ impl Daemon {
         ) {
             self.emit_event(&event);
         }
+        // The note alone is passive. Wake the coordinator when it is idle so a
+        // finished or failed task does not wait for the report interval.
+        let _ = self.project_wake.send(project_id.to_string());
     }
 
     /// Sessions that edited any path of the task before, best first. Routing
@@ -9606,7 +10011,7 @@ impl Daemon {
                 serde_json::from_value::<UserMessagePayload>(event.payload.clone()).ok()
             })
             .map(|payload| payload.text)
-            .is_some_and(|text| needs_planning_pass(mode, &text))
+            .is_some_and(|text| !session.is_coordinator() && needs_planning_pass(mode, &text))
         {
             match self.planning_model(&session, &model) {
                 Some(planner) => {
@@ -11404,8 +11809,8 @@ impl Daemon {
             return Ok(());
         }
 
-        // The coordinator routes work and reports; it never edits. These three
-        // tools are its whole tool face. A session that is not a coordinator can
+        // The coordinator routes work and reports; it never edits. These tools
+        // are its whole tool face. A session that is not a coordinator can
         // still name them from an older prompt, so refuse here as well as in the
         // schema list.
         if tools::is_coordinator_only(tool) {
@@ -11464,27 +11869,75 @@ impl Daemon {
                                 .and_then(Value::as_str)
                                 .map(str::to_string),
                             priority: args.get("priority").and_then(Value::as_i64).unwrap_or(0),
+                            auto_dispatch: true,
                         };
-                        let task = self.create_task(params).await?;
-                        let dispatched = self
-                            .assign_task(eix_core::TaskAssignParams {
-                                task_id: task.id.clone(),
-                                session_id: None,
-                            })
-                            .await?;
-                        match dispatched.state {
-                            eix_core::TaskState::Running => format!(
-                                "task {} dispatched to {}",
-                                dispatched.id,
-                                dispatched
-                                    .session_id
-                                    .as_deref()
-                                    .unwrap_or("a worker session")
-                            ),
-                            other => format!(
-                                "task {} is {other}; it runs when the conflicting work ends",
-                                dispatched.id
-                            ),
+                        // Repeating a submission must not grow the board. The
+                        // same write set plus the same title (or group) is
+                        // the same unit of work while it is unfinished.
+                        let root = self
+                            .store
+                            .get_project(&project_id)?
+                            .map(|project| PathBuf::from(project.root))
+                            .ok_or_else(|| rpc("not_found", "unknown project"))?;
+                        let dedupe_paths: Vec<PathBuf> = params
+                            .write_set
+                            .iter()
+                            .map(|intent| repo_relative(&root, &intent.path))
+                            .collect();
+                        if let Some(existing) = self.find_duplicate_task(
+                            &project_id,
+                            &params.title,
+                            &dedupe_paths,
+                            params.conflict_group.as_deref(),
+                        )? {
+                            serde_json::to_string(&json!({
+                                "task_id": existing.id,
+                                "state": existing.state.as_str(),
+                                "deduplicated": true,
+                            }))?
+                        } else if self.project_worker_sessions(&project_id)?.is_empty() {
+                            // Check capacity before inserting. A failure that
+                            // still left a row behind made "did it queue?" and
+                            // "did it fail?" indistinguishable, so the only
+                            // safe-looking reaction was a retry that added
+                            // another task every time.
+                            return Err(rpc(
+                                "no_worker",
+                                "the project has no worker session to assign the task to; \
+                                 create a worker session first",
+                            ));
+                        } else {
+                            let task = self.create_task(params).await?;
+                            let dispatched = match self
+                                .assign_task(eix_core::TaskAssignParams {
+                                    task_id: task.id.clone(),
+                                    session_id: None,
+                                })
+                                .await
+                            {
+                                Ok(task) => task,
+                                Err(err) => {
+                                    // Keep the failure side-effect free: a task
+                                    // the caller was told failed must not stay
+                                    // queued, or the retry duplicates it.
+                                    if let Ok(Some(cancelled)) = self.store.set_task_state(
+                                        &task.id,
+                                        eix_core::TaskState::Cancelled,
+                                        None,
+                                    ) {
+                                        self.emit_value(
+                                            "task.updated",
+                                            serde_json::to_value(&cancelled)?,
+                                        );
+                                    }
+                                    return Err(err);
+                                }
+                            };
+                            serde_json::to_string(&json!({
+                                "task_id": dispatched.id,
+                                "state": dispatched.state.as_str(),
+                                "session_id": dispatched.session_id,
+                            }))?
                         }
                     }
                     "route_task" => {
@@ -11498,26 +11951,175 @@ impl Daemon {
                                 session_id: None,
                             })
                             .await?;
-                        match dispatched.state {
-                            eix_core::TaskState::Running => format!(
-                                "task {} dispatched to {}",
-                                dispatched.id,
-                                dispatched
-                                    .session_id
-                                    .as_deref()
-                                    .unwrap_or("a worker session")
-                            ),
-                            other => {
-                                format!("task {} is {other}; it stays queued", dispatched.id)
-                            }
+                        serde_json::to_string(&json!({
+                            "task_id": dispatched.id,
+                            "state": dispatched.state.as_str(),
+                            "session_id": dispatched.session_id,
+                        }))?
+                    }
+                    "cancel_task" => {
+                        let task_id = args
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .context("cancel_task needs a task_id")?;
+                        let task = self.cancel_task_by_id(task_id).await?;
+                        serde_json::to_string(&json!({
+                            "task_id": task.id,
+                            "state": task.state.as_str(),
+                        }))?
+                    }
+                    "list_tasks" => {
+                        let tasks = self.store.list_tasks(&project_id)?;
+                        let rows: Vec<Value> = tasks
+                            .iter()
+                            .take(100)
+                            .map(|task| {
+                                json!({
+                                    "task_id": task.id,
+                                    "title": task.title,
+                                    "state": task.state.as_str(),
+                                    "attempts": task.attempts,
+                                    "session_id": task.session_id,
+                                    "conflict_group": task.conflict_group,
+                                    "blocked_reason": task.blocked_reason,
+                                    "result": task.result_summary,
+                                    "write_set": task
+                                        .write_set
+                                        .iter()
+                                        .map(|intent| intent.path.to_string_lossy().to_string())
+                                        .collect::<Vec<_>>(),
+                                })
+                            })
+                            .collect();
+                        serde_json::to_string(&json!({"tasks": rows}))?
+                    }
+                    "update_task" => {
+                        let task_id = args
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .context("update_task needs a task_id")?;
+                        let mut task = self
+                            .store
+                            .get_task(task_id)?
+                            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+                        if task.state != eix_core::TaskState::Queued {
+                            return Err(rpc(
+                                "invalid_state",
+                                format!("task is {}; only queued tasks can be edited", task.state),
+                            ));
                         }
+                        let root = self
+                            .store
+                            .get_project(&project_id)?
+                            .map(|project| PathBuf::from(project.root))
+                            .ok_or_else(|| rpc("not_found", "unknown project"))?;
+                        if let Some(title) = args.get("title").and_then(Value::as_str) {
+                            let title = title.trim();
+                            if title.is_empty() {
+                                return Err(rpc("invalid_params", "title must not be empty"));
+                            }
+                            task.title = title.to_string();
+                        }
+                        if let Some(body) = args.get("body").and_then(Value::as_str) {
+                            task.body = body.to_string();
+                        }
+                        if let Some(set) = args.get("write_set").and_then(Value::as_array) {
+                            task.write_set = set
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(|path| {
+                                    eix_core::WriteIntent::whole(repo_relative(
+                                        &root,
+                                        std::path::Path::new(path),
+                                    ))
+                                })
+                                .collect();
+                            // The old read-only proof belonged to the old set.
+                            task.read_only = false;
+                        }
+                        if let Some(set) = args.get("read_set").and_then(Value::as_array) {
+                            task.read_set = set
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(|path| repo_relative(&root, std::path::Path::new(path)))
+                                .collect();
+                        }
+                        if let Some(commands) = args.get("commands").and_then(Value::as_array) {
+                            let commands: Vec<String> = commands
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect();
+                            task.read_only = eix_core::Task::is_read_only_task(
+                                &task.write_set,
+                                &commands,
+                                &root,
+                            );
+                        }
+                        if args.get("conflict_group").is_some() {
+                            task.conflict_group = args
+                                .get("conflict_group")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|group| !group.is_empty())
+                                .map(str::to_string);
+                        }
+                        if let Some(priority) = args.get("priority").and_then(Value::as_i64) {
+                            task.priority = priority;
+                        }
+                        if !self.store.update_queued_task(&task)? {
+                            return Err(rpc(
+                                "invalid_state",
+                                "task was dispatched while it was being edited",
+                            ));
+                        }
+                        let updated = self
+                            .store
+                            .get_task(&task.id)?
+                            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+                        self.emit_value("task.updated", serde_json::to_value(&updated)?);
+                        serde_json::to_string(&json!({
+                            "task_id": updated.id,
+                            "state": updated.state.as_str(),
+                        }))?
+                    }
+                    "spawn_worker" => {
+                        let name = args
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|name| !name.is_empty())
+                            .unwrap_or("worker")
+                            .to_string();
+                        let root = self
+                            .store
+                            .get_project(&project_id)?
+                            .map(|project| PathBuf::from(project.root))
+                            .ok_or_else(|| rpc("not_found", "unknown project"))?;
+                        let session = self
+                            .create_session(
+                                eix_core::CreateSessionParams {
+                                    name: Some(name),
+                                    cwd: Some(root),
+                                    model: None,
+                                    worktree: Some(false),
+                                    mode: Some(eix_core::SessionMode::Build),
+                                    agent: None,
+                                },
+                                Origin::Local,
+                            )
+                            .await?;
+                        serde_json::to_string(&json!({
+                            "session_id": session.id,
+                            "name": session.name,
+                        }))?
                     }
                     _ => {
                         let text = args
                             .get("text")
                             .and_then(Value::as_str)
                             .context("report needs text")?;
-                        self.note_project_task(&project_id, text);
+                        self.store.set_project_status(&project_id, text)?;
                         format!("reported to project {project_id}")
                     }
                 })
@@ -11525,7 +12127,22 @@ impl Daemon {
             .await;
             let (ok, output) = match result {
                 Ok(output) => (true, output),
-                Err(err) => (false, format!("{err:#}")),
+                Err(err) => {
+                    // A bare prose error cannot tell the caller whether the
+                    // task was persisted, so the code travels in the result
+                    // and the model can branch on it instead of retrying.
+                    let output = match err.downcast_ref::<RpcError>() {
+                        Some(err) => json!({
+                            "error": {"code": err.code, "message": err.message}
+                        })
+                        .to_string(),
+                        None => json!({
+                            "error": {"code": "internal", "message": format!("{err:#}")}
+                        })
+                        .to_string(),
+                    };
+                    (false, output)
+                }
             };
             self.record_tool_result(session_id, call, ok, false, &output, 0)?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -16999,6 +17616,52 @@ async fn load_images(
     Ok(images)
 }
 
+/// Whether `task` is the unfinished work a new submission repeats.
+///
+/// `title` is already normalized. A group only identifies work together with
+/// the same write set: two different steps of one feature legitimately share a
+/// group and must still both exist.
+fn task_is_duplicate(
+    task: &eix_core::Task,
+    title: &str,
+    write_set: &[&PathBuf],
+    conflict_group: Option<&str>,
+) -> bool {
+    if !matches!(
+        task.state,
+        eix_core::TaskState::Queued | eix_core::TaskState::Running
+    ) {
+        return false;
+    }
+    // The same write set identifies the same unit of work. A generic title like
+    // "fix the tests" in two different areas must remain two tasks.
+    let mut existing: Vec<&PathBuf> = task.write_set.iter().map(|intent| &intent.path).collect();
+    existing.sort();
+    existing.dedup();
+    if existing != write_set {
+        return false;
+    }
+    if normalize_task_title(&task.title) == title {
+        return true;
+    }
+    match (conflict_group, task.conflict_group.as_deref()) {
+        (Some(mine), Some(theirs)) => {
+            !mine.trim().is_empty() && mine.trim().eq_ignore_ascii_case(theirs.trim())
+        }
+        _ => false,
+    }
+}
+
+/// Fold a task title to the form used for duplicate detection: case and
+/// whitespace are presentation, not identity.
+fn normalize_task_title(title: &str) -> String {
+    title
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// Name `path` relative to the checkout it lives in.
 ///
 /// A task's write set and the route affinity table must name a file the same way
@@ -17656,7 +18319,11 @@ fn session_directives(
     session_rules: &[PermissionRule],
 ) -> String {
     let mut out = String::new();
-    if session.origin != SessionOrigin::Agent {
+    if session.is_coordinator() {
+        // The generic Plan note tells the model to propose edits or ask the
+        // user to switch modes. A coordinator must instead route the work.
+        out.push_str(&coordinator_note(config));
+    } else if session.origin != SessionOrigin::Agent {
         out.push_str(&permissions_note(config, mode, session_rules));
     }
     out.push_str(&tool_note(tools));
@@ -17731,6 +18398,33 @@ fn system_prompt_warning(prompt_tokens: usize, threshold: usize) -> Option<Strin
              to free the space"
         )
     })
+}
+
+/// Working contract for a project coordinator.
+///
+/// It replaces the generic mode note: Plan mode's "propose the edit yourself"
+/// advice is the opposite of this role, which acts only by routing work.
+fn coordinator_note(config: &Config) -> String {
+    format!(
+        "\n\n## Coordinator\n\
+         You coordinate this project; you do not edit files. Your tools create, dispatch, cancel and \
+         inspect tasks, and record status. Every change happens in a worker session, so the task \
+         board is your source of truth: task ids, states, blocked reasons and the worker's final \
+         report are the evidence. `spawn_task` returns `{{task_id, state}}`; use that id with \
+         `route_task`, `cancel_task`, `list_tasks` and `report`. Give each task a precise body, its \
+         write set, and a `conflict_group` when steps belong to one functional change. Do not \
+         answer a change request with a plan or with \"switch mode\": either spawn the work or say \
+         why it cannot be routed. Use `spawn_worker` when the project has no worker. When work \
+         finishes, read the result and verify it against the task before declaring the project \
+         done.\n\
+         Sandbox: {}; network: {}.",
+        config.tools.sandbox.as_str(),
+        if network_allowed(config) {
+            "allowed"
+        } else {
+            "blocked"
+        }
+    )
 }
 
 /// Approval contract for the active mode. Mirrors codex's split between
@@ -19653,6 +20347,58 @@ mod tests {
         assert!(ledger.observe(&read("1,20p"), &dir).is_none());
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn task_duplicate_detection_is_idempotent_but_keeps_distinct_steps() {
+        let dir = [PathBuf::from("src/api.rs")];
+        let mut task = eix_core::Task {
+            id: "t".into(),
+            project_id: "p".into(),
+            title: "Rename the  Coordinator session".into(),
+            body: String::new(),
+            state: eix_core::TaskState::Queued,
+            session_id: None,
+            turn_id: None,
+            write_set: vec![eix_core::WriteIntent::whole("src/api.rs")],
+            read_set: Vec::new(),
+            read_only: false,
+            conflict_group: Some("coord-name".into()),
+            priority: 0,
+            auto_dispatch: false,
+            attempts: 0,
+            excluded_sessions: Vec::new(),
+            result_summary: None,
+            blocked_reason: None,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        };
+        let title = normalize_task_title("rename the coordinator SESSION");
+        let refs: Vec<&PathBuf> = dir.iter().collect();
+        assert!(task_is_duplicate(&task, &title, &refs, None));
+
+        // The same group with the same write set is the same unit of work even
+        // when the title is phrased differently.
+        assert!(task_is_duplicate(
+            &task,
+            "other words",
+            &refs,
+            Some("COORD-NAME")
+        ));
+        // A different step of the same feature writes somewhere else and must
+        // still be spawnable.
+        let elsewhere = [PathBuf::from("docs/coordinator.md")];
+        let other_refs: Vec<&PathBuf> = elsewhere.iter().collect();
+        assert!(!task_is_duplicate(
+            &task,
+            &title,
+            &other_refs,
+            Some("coord-name")
+        ));
+        // Finished work never absorbs a new submission.
+        task.state = eix_core::TaskState::Done;
+        assert!(!task_is_duplicate(&task, &title, &refs, None));
     }
 
     #[test]

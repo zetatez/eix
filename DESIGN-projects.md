@@ -5,7 +5,7 @@
 > `path_owners`、`task.*` 派发与租约、per-worktree `index_lock`、路由排序与自动 fork、
 > `task.assign` 真正提交 turn、`.eix/PROJECT.md` 按项目根注入、`.eix/project.toml` 的
 > `write_owners` / `test_command` / `shared_target`、非 git 目录的按文件并发、协调者工具面
-> `spawn_task` / `route_task` / `report`、`/tasks` 任务板、`project.*` 与 `task.*` 的 REST 路由）。
+> `spawn_task` / `route_task` / `cancel_task` / `report`、`/tasks` 任务板、`project.*` 与 `task.*` 的 REST 路由）。
 > 未实现见 §11 末尾。行号引用以写作时的 `master` 为准。
 
 ## 1. 目标
@@ -270,16 +270,32 @@ struct Task {
   两条路径幂等：`coordinator_id` 非空就直接复用。
 - **删除行为**：删掉协调者 session 只清空 `projects.coordinator_id`，不连带删项目；
   下一次建 session 或显式创建时再补一个。
-- **在全局 session 列表中默认隐藏**（沿用 agent session 的隐藏规则，`session.rs:143`），
-  但在该项目的 `/projects` 下钻列表中出现，所以用户仍可切过去对话。
-- **工具面收窄为三个**：`spawn_task` / `route_task` / `report`。
-  不给 `apply_patch`，不给 `exec_command`——从工具定义层杜绝它改代码。
+- **在全局 session 列表中可见**（与 §10 一致）：协调者是普通 session，带 `◆` 标记，
+  可搜索、可开 pane、可对话；不再按 agent 规则隐藏。
+- **工具面收窄**：`spawn_task` / `route_task` / `cancel_task` / `list_tasks` /
+  `update_task` / `spawn_worker` / `report`。不给 `apply_patch`，不给 `exec_command`——从工具定义层杜绝它改代码。
+  协调者还使用独立的 role prompt，而不是 Plan 模式的通用指令；Plan 仅作为只读沙箱上限，
+  不会触发 planning pass，也不会切到 `plan` 模型。
+- **提交契约可闭环**：`spawn_task` / `route_task` 返回 `{task_id, state, session_id?}`，
+  失败返回 `{error: {code, message}}`。容量检查（项目是否有 worker）在落盘之前完成，
+  `spawn_task` 失败不留下行；同一标题 + 同一 write set，或同一 `conflict_group` + 同一
+  write set 的未完成任务直接返回既有 id，重复提交不会让任务板单调增长。`cancel_task`
+  取消 queued/running 任务并释放租约。`list_tasks` 让板面可查询，`spawn_worker` 在没有
+  worker 时补一个空闲 session。
+- **终态与结果回流**：任务完成时把 worker 最后一条 assistant 消息记为 `result_summary`，
+  成功、失败、取消都写入项目事件并唤醒空闲协调者；任务板展示 queued/running 之外的
+  最近 Done/Failed/Cancelled 及结果。`Done` 仍表示「worker turn 正常结束」，结果文本是
+  验收证据，而不是 daemon 代做的验证。实际 `patch_applied` 路径超出声明的 write_set
+  （或只读任务发生写入）时，`result_summary` 追加 scope 警告并在完成通知中标记，避免
+  写集猜错后无声无息。
+- **队列自驱**：`spawn_task` 创建的任务带 `auto_dispatch`，由后台 dispatcher 在租约释放后
+  自动继续派发；不依赖 `report_interval_secs`。`task.create` 默认不开，保留手动派发语义。
 - **可随时切过去对话**：`/project` 页面 `Tab` 在「子会话条 → 收件箱 → 输入框」之间循环，
   `Enter` 或点击子会话框把那个 session 开到新 pane；底部输入框直接给它发 prompt。
 - **持续汇报**：两条互补的路径。`[projects] report_interval_secs`（默认 600，0 关闭）驱动
   `project_report_loop`，在项目有未完成任务且协调者空闲时投一条任务板快照；协调者每个 turn
   开始时再由 `coordinator_turn_notice` 注入一次瞬态任务板，覆盖「用户先开口」的顺序。
-  任务进入终态时另有 `note_project_task` 立即通知。
+  任务进入终态时 `note_project_task` 立即写入事件并通过 wake channel 启动协调者 turn。
 
 ## 9. 项目约定
 

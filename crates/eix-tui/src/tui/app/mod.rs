@@ -3549,6 +3549,9 @@ fn task_picker_items(board: &eix_core::TaskList) -> Vec<PickerItem> {
             if task.attempts > 0 {
                 detail.push_str(&format!(" · {} attempt(s)", task.attempts));
             }
+            if task.blocked_reason.is_some() {
+                detail.push_str(" · blocked");
+            }
             let mut preview = vec![task.title.clone()];
             if !task.body.trim().is_empty() {
                 preview.push(String::new());
@@ -3561,6 +3564,14 @@ fn task_picker_items(board: &eix_core::TaskList) -> Vec<PickerItem> {
             if task.read_only {
                 preview.push(String::new());
                 preview.push("read-only: runs beside writers".to_string());
+            }
+            if let Some(reason) = task.blocked_reason.as_deref() {
+                preview.push(String::new());
+                preview.push(format!("blocked: {reason}"));
+            }
+            if let Some(result) = task.result_summary.as_deref() {
+                preview.push(String::new());
+                preview.push(format!("result: {result}"));
             }
             let leased: Vec<&str> = board
                 .leases
