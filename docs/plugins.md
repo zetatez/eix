@@ -870,6 +870,7 @@ pub struct PluginConfig {
   pub id: Option<String>,             // reconciliation key; defaults to the plugin name
   pub isolate: PluginIsolate,         // false (root), true (own realm), or a shared realm name
   pub intercept: PluginIntercept,     // per-call narrowing: filesystem subtrees, hosts, secrets
+  pub children: Vec<String>,          // non-empty makes this entry a group
   pub command: String,
   pub args: Vec<String>,
   pub library: Option<PathBuf>,       // native dylib; exclusive with command
@@ -913,6 +914,12 @@ methods come back from `initialize`.
   subtrees), `network` (hosts) and `secrets` (variable names). It can only narrow what
   `capabilities` already granted, and an empty list means no narrowing. Because it is read per
   call, a reload updates it in place: no restart, no lost plugin state.
+- `children`: makes this entry a *group*. A group runs no component of its own and instead scopes
+  the entries it names, so it cannot also set `command`, `library` or `manifest`. `enabled` and
+  `isolate` are inherited by the children: disabling a group disables its whole subtree, and a
+  child that names no realm of its own joins its group's. An entry belongs to at most one group,
+  and a group cycle is a config error. Use it to give a set of plugins one realm, e.g.
+  `[plugins.test]` with `isolate = "test"` and `children = ["fake-linter", "caller"]`.
 - `lazy`: defer startup until the first `plugin.start` or `/plugins start`.
 - `require_signature`: refuse unsigned packages or packages without `[package]`; default false.
 - `sandbox`: enable no_new_privs, PDEATHSIG, rlimits, and Landlock on Linux; a no-op elsewhere.

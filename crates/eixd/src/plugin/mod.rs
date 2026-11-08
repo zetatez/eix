@@ -24,14 +24,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use eix_core::plugin::{
-    valid_hook_point, valid_plugin_name, valid_tool_name, valid_ui_surface, ManifestCommand,
-    PluginCapability, PluginCommand, PluginCommandInfo, PluginCommandList, PluginCommandRunResult,
-    PluginConfig, PluginDoctorCheck, PluginDoctorEntry, PluginDoctorResult, PluginHook, PluginInfo,
-    PluginInitializeResult, PluginIntercept, PluginListResult, PluginLogsParams, PluginLogsResult,
-    PluginManifest, PluginRpc, PluginSettingsResult, PluginState, PluginTool, PluginToolCallParams,
-    PluginToolCallResult, PluginUi, PluginUiActionParams, PluginUiActionResult, PluginUiListResult,
-    PluginUiPickParams, PluginUiPickResult, PluginUiRenderParams, PluginUiRenderResult,
-    PluginUiSurface, PLUGIN_COMMAND_PREFIX, PLUGIN_TOOL_PREFIX,
+    flatten_plugin_groups, valid_hook_point, valid_plugin_name, valid_tool_name, valid_ui_surface,
+    ManifestCommand, PluginCapability, PluginCommand, PluginCommandInfo, PluginCommandList,
+    PluginCommandRunResult, PluginConfig, PluginDoctorCheck, PluginDoctorEntry, PluginDoctorResult,
+    PluginHook, PluginInfo, PluginInitializeResult, PluginIntercept, PluginListResult,
+    PluginLogsParams, PluginLogsResult, PluginManifest, PluginRpc, PluginSettingsResult,
+    PluginState, PluginTool, PluginToolCallParams, PluginToolCallResult, PluginUi,
+    PluginUiActionParams, PluginUiActionResult, PluginUiListResult, PluginUiPickParams,
+    PluginUiPickResult, PluginUiRenderParams, PluginUiRenderResult, PluginUiSurface,
+    PLUGIN_COMMAND_PREFIX, PLUGIN_TOOL_PREFIX,
 };
 use eix_core::redact::redact;
 use eix_core::{Config, Notification, ToolDefinition};
@@ -404,7 +405,21 @@ impl PluginManager {
     /// changed since the previous load.
     pub async fn load(&self, config: &Config) {
         self.shutting_down.store(false, Ordering::Relaxed);
-        let desired: BTreeMap<String, PluginConfig> = config.plugins.clone();
+        // A group entry is a branch node: it instantiates nothing and scopes the
+        // entries it names. Resolving the tree here, once, keeps every registry
+        // below keyed by plugin name — the same reason `inject` is resolved to
+        // owners before anything starts.
+        let desired: BTreeMap<String, PluginConfig> = match flatten_plugin_groups(&config.plugins) {
+            Ok(flat) => flat,
+            Err(err) => {
+                // A malformed tree is a config error, not a plugin failure:
+                // report it once and leave whatever is running untouched.
+                let message = redact(&err);
+                self.logs.push("<plugins>", "error", &message);
+                eprintln!("eixd: {message}");
+                return;
+            }
+        };
 
         // Reconciliation key (§5.2.1) is the entry `id`, not its name, so a
         // rename stays one entry moving instead of an unrelated removal and
@@ -1755,10 +1770,18 @@ impl PluginManager {
     /// Start one configured plugin by name. Used by `plugin.start` and the
     /// TUI after `plugin.enable`.
     pub async fn start(&self, name: &str, config: &Config) -> Result<()> {
-        let plugin = config
-            .plugins
-            .get(name)
-            .with_context(|| format!("unknown plugin {name:?}"))?;
+        // Read the flattened entry, not the raw one: a group may disable this
+        // plugin or put it in a realm, and neither is visible in `config`.
+        let flat = flatten_plugin_groups(&config.plugins).map_err(|err| anyhow::anyhow!(err))?;
+        let plugin = flat.get(name).with_context(|| {
+            // A group is configured but has nothing to start, and saying
+            // "unknown" would send the reader looking for a typo.
+            if config.plugins.get(name).is_some_and(PluginConfig::is_group) {
+                format!("plugin {name:?} is a group; start one of its children")
+            } else {
+                format!("unknown plugin {name:?}")
+            }
+        })?;
         if !plugin.enabled {
             bail!("plugin {name:?} is disabled");
         }
@@ -2671,7 +2694,8 @@ impl PluginManager {
     }
 
     pub async fn restart(&self, name: &str, config: &Config) -> Result<()> {
-        let Some(plugin) = config.plugins.get(name) else {
+        let flat = flatten_plugin_groups(&config.plugins).map_err(|err| anyhow::anyhow!(err))?;
+        let Some(plugin) = flat.get(name) else {
             bail!("unknown plugin {name:?}");
         };
         // Whoever injects `name` cannot outlive it, so it goes down with it and
@@ -2681,12 +2705,7 @@ impl PluginManager {
             .dependents_of(name)
             .await
             .into_iter()
-            .filter(|dependent| {
-                config
-                    .plugins
-                    .get(dependent)
-                    .is_some_and(|plugin| plugin.enabled)
-            })
+            .filter(|dependent| flat.get(dependent).is_some_and(|plugin| plugin.enabled))
             .collect();
         self.withdraw(name, PluginState::Stopped).await;
         self.lifecycle.lock().await.remove(name);
@@ -2750,8 +2769,9 @@ impl PluginManager {
             // need a start, and they go through the same ordering so a chain
             // of them comes back provider-first.
             let restart: BTreeSet<String> = dependents.into_iter().collect();
-            self.start_in_dependency_order(&config.plugins, restart)
-                .await;
+            // `flat`, not `config.plugins`: the dependents may be inside a
+            // group, and it is the group that decides whether they are enabled.
+            self.start_in_dependency_order(&flat, restart).await;
         }
         Ok(())
     }

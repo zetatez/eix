@@ -66,15 +66,16 @@ pub use picker::{
     KIND_SESSION_PREVIEW, KIND_WORKTREES,
 };
 pub use plugin::{
-    ContentBlock, PluginCapability, PluginCommandInfo, PluginCommandList, PluginCommandRunParams,
-    PluginCommandRunResult, PluginConfig, PluginDoctorCheck, PluginDoctorEntry, PluginDoctorResult,
-    PluginInfo, PluginIntercept, PluginIsolate, PluginListResult, PluginLogEntry, PluginLogsParams,
-    PluginLogsResult, PluginManifest, PluginPackage, PluginSettingsResult, PluginState,
-    PluginToolCallParams, PluginToolCallResult, PluginUiActionParams, PluginUiActionResult,
-    PluginUiListResult, PluginUiPickParams, PluginUiPickResult, PluginUiRenderParams,
-    PluginUiRenderResult, PluginUiSurface, RpcError, RpcNotification, RpcRequest, RpcResponse,
-    UiAction, UiField, UiNode, UiOption, UiPickerItem, PLUGIN_API_VERSION, PLUGIN_COMMAND_PREFIX,
-    PLUGIN_TOOL_PREFIX, UI_MAX_DEPTH, UI_MAX_NODES, UI_MAX_TEXT,
+    flatten_plugin_groups, ContentBlock, PluginCapability, PluginCommandInfo, PluginCommandList,
+    PluginCommandRunParams, PluginCommandRunResult, PluginConfig, PluginDoctorCheck,
+    PluginDoctorEntry, PluginDoctorResult, PluginInfo, PluginIntercept, PluginIsolate,
+    PluginListResult, PluginLogEntry, PluginLogsParams, PluginLogsResult, PluginManifest,
+    PluginPackage, PluginSettingsResult, PluginState, PluginToolCallParams, PluginToolCallResult,
+    PluginUiActionParams, PluginUiActionResult, PluginUiListResult, PluginUiPickParams,
+    PluginUiPickResult, PluginUiRenderParams, PluginUiRenderResult, PluginUiSurface, RpcError,
+    RpcNotification, RpcRequest, RpcResponse, UiAction, UiField, UiNode, UiOption, UiPickerItem,
+    PLUGIN_API_VERSION, PLUGIN_COMMAND_PREFIX, PLUGIN_TOOL_PREFIX, UI_MAX_DEPTH, UI_MAX_NODES,
+    UI_MAX_TEXT,
 };
 pub use plugin_package::{
     forget_locked_plugin, install as install_plugin, lockfile_path, pack as pack_plugin,

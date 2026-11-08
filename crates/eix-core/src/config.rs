@@ -3781,7 +3781,22 @@ impl Config {
                     "plugins.{name}.timeout_secs must be > 0"
                 )));
             }
+            if plugin.is_group() {
+                // A group is a branch node: it scopes children instead of
+                // instantiating anything, so declaring a component would be
+                // silently ignored.
+                if !plugin.command.trim().is_empty()
+                    || plugin.library.is_some()
+                    || plugin.manifest.is_some()
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name} lists `children`, so it is a group and cannot also run a \
+                         component; remove `command`, `library` or `manifest`"
+                    )));
+                }
+            }
             if plugin.enabled
+                && !plugin.is_group()
                 && plugin.command.trim().is_empty()
                 && plugin.library.is_none()
                 && plugin.manifest.is_none()
@@ -3841,6 +3856,10 @@ impl Config {
                 }
             }
         }
+        // One check for the whole tree: membership, duplicate children, a child
+        // with two parents, and a cycle. The loader calls the same function, so
+        // a config that passes here cannot fail there.
+        crate::plugin::flatten_plugin_groups(&self.plugins).map_err(ConfigError::Invalid)?;
         for (index, formatter) in self.formatter.0.iter().enumerate() {
             if formatter
                 .command

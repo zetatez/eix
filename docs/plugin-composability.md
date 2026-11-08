@@ -340,8 +340,8 @@ restart, and a manual edit of the same key took the opposite path.
 Two things P3 deliberately left alone at the time have since landed: `isolate`
 (§5.5) and `intercept` (§5.6), and neither is mapped onto `rebuild` — both are
 their own entry in the dispatch table because the running fiber can absorb them.
-What is still missing is the group case: there is no nested entry tree for the
-recursion in §5.2.1 to walk, so a change never has to reconcile children.
+The group case has since landed too (§5.7), so the per-field dispatch now
+reaches children the way §5.2.1's recursion describes.
 
 ### 5.5 What P4 actually landed
 
@@ -404,6 +404,38 @@ What is deliberately absent: `intercept` cannot grant anything. There is no way
 to widen an allowlist through it, so adding one is a config error rather than a
 silent escalation — the capability gate still decides whether the key is
 available at all.
+
+### 5.7 What P6 actually landed
+
+§5.2.1 describes a configuration *tree* — a branch node whose config is its list
+of children, reconciling as a keyed diff over child ids that recurses into each
+surviving child. eix had only the leaf half: a flat map of `<name> →
+PluginConfig`.
+
+- `PluginConfig::children` makes an entry a group. A non-empty list means the
+  entry instantiates nothing and exists to scope what it names, so validation
+  rejects a group that also declares `command`, `library` or `manifest` —
+  otherwise that component would be silently ignored.
+- `flatten_plugin_groups` resolves the tree to the flat map the loader already
+  works with. Every registry in the daemon is keyed by plugin name, so resolving
+  once here is the same trade §5.5 made for `inject`: one resolution instead of
+  threading a tree through nine tables.
+- A group contributes `enabled` and `isolate`. `enabled` is conjoined down the
+  chain, so disabling a group disables its whole subtree. For `isolate`, the
+  nearest group wins, but only for a child that named no realm of its own; and a
+  group's `isolate = true` becomes a realm tagged by the *group's* id, because
+  children of one group are meant to share a realm — tagging each child with its
+  own id would leave the group unable to scope anything.
+- A child may belong to one group. Two parents would make "which realm am I in"
+  ambiguous, which is a shape §5.2.1's tree never has.
+- Cycles are checked over *every* entry that has a parent, not just the leaves.
+  A cycle made only of groups (`a` names `b` names `a`) has no leaf beneath it,
+  so a leaves-only walk never reaches it — the first version of this had exactly
+  that hole and the test caught it.
+- `load`, `start` and `restart` all read the flattened map. Reconciling by `id`
+  (§5.4) then applies unchanged: a group edit is a diff over its children, and
+  each child re-enters the same per-field dispatch, which is the recursion
+  §5.2.1 describes.
 
 ## 6. Open questions
 

@@ -619,6 +619,10 @@ pub struct PluginConfig {
     pub isolate: PluginIsolate,
     /// Fine-grained narrowing of the capability grant, applied per call.
     pub intercept: PluginIntercept,
+    /// Child entry names. A non-empty list makes this entry a *group*: it runs
+    /// no component of its own and instead scopes the entries it names, which
+    /// is how §5.2.1's branch node is expressed in a flat config map.
+    pub children: Vec<String>,
     /// Program to execute. When empty and `manifest` is set, the manifest's
     /// server component supplies it.
     pub command: String,
@@ -672,6 +676,7 @@ impl Default for PluginConfig {
             id: None,
             isolate: PluginIsolate::default(),
             intercept: PluginIntercept::default(),
+            children: Vec::new(),
             command: String::new(),
             args: Vec::new(),
             library: None,
@@ -695,6 +700,11 @@ impl Default for PluginConfig {
 }
 
 impl PluginConfig {
+    /// Whether this entry is a group rather than a component.
+    pub fn is_group(&self) -> bool {
+        !self.children.is_empty()
+    }
+
     /// The reconciliation key for this entry: `id` when set, the plugin name
     /// otherwise. A name is what most configs use, so the field stays optional.
     pub fn entry_id<'a>(&'a self, name: &'a str) -> &'a str {
@@ -1733,6 +1743,121 @@ pub fn valid_tool_name(name: &str) -> bool {
     valid_plugin_name(name) && !name.contains("__")
 }
 
+/// Expand group entries into the flat map the loader works with.
+///
+/// A `[plugins.<name>]` that lists `children` is the branch node from §5.2.1:
+/// it instantiates nothing and exists to scope the entries it names. Every
+/// registry in the daemon is keyed by plugin name, so the tree is resolved here
+/// once rather than threaded through each table — the same reason `inject` is
+/// resolved to owners before anything starts.
+///
+/// A group contributes two things to a child:
+///
+/// - `enabled` is conjoined down the chain, so disabling a group disables its
+///   whole subtree without the child declaring anything.
+/// - `isolate` names the realm. A child that declares its own keeps it; one in
+///   the root realm inherits the nearest group's. A group's `isolate = true`
+///   becomes a realm tagged by the *group's* id, not the child's, because
+///   children of one group are meant to share a realm — otherwise the group
+///   could not scope a substitution.
+///
+/// A child may belong to at most one group: two groups naming it would make
+/// "which realm am I in" ambiguous, and §5.2.1's tree never has that shape.
+pub fn flatten_plugin_groups(
+    plugins: &BTreeMap<String, PluginConfig>,
+) -> Result<BTreeMap<String, PluginConfig>, String> {
+    let mut parent: BTreeMap<&str, &str> = BTreeMap::new();
+    for (name, group) in plugins.iter().filter(|(_, plugin)| plugin.is_group()) {
+        for child in &group.children {
+            if !valid_plugin_name(child) {
+                return Err(format!(
+                    "plugins.{name}.children: {child:?} is not a valid plugin name"
+                ));
+            }
+            if child == name {
+                return Err(format!("plugins.{name}.children names itself"));
+            }
+            if !plugins.contains_key(child) {
+                return Err(format!(
+                    "plugins.{name}.children names {child:?}, which is not a configured plugin"
+                ));
+            }
+            if let Some(other) = parent.insert(child.as_str(), name.as_str()) {
+                if other == name {
+                    return Err(format!(
+                        "plugins.{name}.children lists {child:?} more than once"
+                    ));
+                }
+                return Err(format!(
+                    "plugins.{other}.children and plugins.{name}.children both name {child:?}; \
+                     an entry belongs to one group"
+                ));
+            }
+        }
+    }
+
+    let mut resolved: BTreeMap<String, PluginConfig> = BTreeMap::new();
+    // A cycle can be made of groups alone (`a` names `b` names `a`), so it has
+    // to be found by walking up from every entry that has a parent rather than
+    // only from the leaves: no leaf exists under such a cycle to reach it.
+    for name in parent.keys() {
+        let mut chain: Vec<&str> = vec![*name];
+        let mut current = *name;
+        while let Some(group) = parent.get(current) {
+            if chain.contains(group) {
+                let mut members = chain.clone();
+                members.push(group);
+                members.sort_unstable();
+                members.dedup();
+                return Err(format!("plugin group cycle: {}", members.join(", ")));
+            }
+            chain.push(group);
+            current = group;
+        }
+    }
+
+    for name in plugins.keys() {
+        if plugins[name].is_group() {
+            continue;
+        }
+        // Walk to the root. No loop can remain here: the pass above rejected
+        // them, so this terminates.
+        let mut chain: Vec<&str> = vec![name.as_str()];
+        let mut current = name.as_str();
+        while let Some(group) = parent.get(current) {
+            chain.push(group);
+            current = group;
+        }
+
+        let mut plugin = plugins[name].clone();
+        // Nearest group wins: iterate outward and keep the first realm seen.
+        let mut inherited: Option<PluginIsolate> = None;
+        for group_name in chain.iter().skip(1) {
+            let group = &plugins[*group_name];
+            if !group.enabled {
+                plugin.enabled = false;
+            }
+            if inherited.is_none() {
+                inherited = match &group.isolate {
+                    PluginIsolate::Flag(true) => {
+                        Some(PluginIsolate::Named(group.entry_id(group_name).to_string()))
+                    }
+                    PluginIsolate::Named(realm) => Some(PluginIsolate::Named(realm.clone())),
+                    PluginIsolate::Flag(false) => None,
+                };
+            }
+        }
+        // A child that named its own realm is more specific than its group.
+        if matches!(plugin.isolate, PluginIsolate::Flag(false)) {
+            if let Some(inherited) = inherited {
+                plugin.isolate = inherited;
+            }
+        }
+        resolved.insert(name.clone(), plugin);
+    }
+    Ok(resolved)
+}
+
 /// Hook points are a closed set; a typo would otherwise become a silent no-op.
 pub fn valid_hook_point(point: &str) -> bool {
     PLUGIN_HOOK_POINTS.contains(&point)
@@ -2108,6 +2233,134 @@ mod tests {
         assert_eq!(PluginIsolate::default().realm("my-id"), None);
         // An all-whitespace name is not a realm the user can reference.
         assert_eq!(PluginIsolate::Named("  ".into()).realm("my-id"), None);
+    }
+
+    /// A component entry: something that actually runs.
+    fn component(command: &str) -> PluginConfig {
+        PluginConfig {
+            command: command.into(),
+            ..PluginConfig::default()
+        }
+    }
+
+    fn group(children: &[&str]) -> PluginConfig {
+        PluginConfig {
+            children: children.iter().map(|name| name.to_string()).collect(),
+            ..PluginConfig::default()
+        }
+    }
+
+    fn tree(entries: &[(&str, PluginConfig)]) -> BTreeMap<String, PluginConfig> {
+        entries
+            .iter()
+            .map(|(name, plugin)| (name.to_string(), plugin.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn a_group_is_not_an_entry_but_scopes_its_children() {
+        let flat = flatten_plugin_groups(&tree(&[
+            ("web", group(&["lint", "fmt"])),
+            ("lint", component("lint")),
+            ("fmt", component("fmt")),
+        ]))
+        .unwrap();
+
+        // The group itself instantiates nothing: every registry is keyed by
+        // plugin name, and a group has no component to register.
+        assert!(!flat.contains_key("web"));
+        assert_eq!(flat.len(), 2);
+        assert_eq!(flat["lint"].command, "lint");
+    }
+
+    #[test]
+    fn a_disabled_group_disables_its_whole_subtree() {
+        let mut outer = group(&["mid"]);
+        outer.enabled = false;
+        let flat = flatten_plugin_groups(&tree(&[
+            ("outer", outer),
+            ("mid", group(&["leaf"])),
+            ("leaf", component("leaf")),
+        ]))
+        .unwrap();
+
+        // `mid` is enabled itself, but its parent is not, and neither level may
+        // start: a subtree is only as enabled as its chain.
+        assert!(!flat["leaf"].enabled);
+    }
+
+    #[test]
+    fn a_group_supplies_the_realm_its_children_share() {
+        let mut scoped = group(&["fake"]);
+        scoped.isolate = PluginIsolate::Named("test".into());
+        let flat = flatten_plugin_groups(&tree(&[
+            ("scoped", scoped),
+            ("fake", component("fake")),
+            ("real", component("real")),
+        ]))
+        .unwrap();
+
+        // Children of one group share a realm; that is what makes the group
+        // able to scope a substitution at all.
+        assert_eq!(flat["fake"].isolate.realm("fake"), Some("test".into()));
+        // An entry outside the group stays in root.
+        assert_eq!(flat["real"].isolate.realm("real"), None);
+    }
+
+    #[test]
+    fn a_child_that_names_its_own_realm_keeps_it() {
+        let mut scoped = group(&["fake"]);
+        scoped.isolate = PluginIsolate::Named("test".into());
+        let mut own = component("fake");
+        own.isolate = PluginIsolate::Named("private".into());
+        let flat = flatten_plugin_groups(&tree(&[("scoped", scoped), ("fake", own)])).unwrap();
+
+        assert_eq!(flat["fake"].isolate.realm("fake"), Some("private".into()));
+    }
+
+    #[test]
+    fn isolate_true_on_a_group_tags_the_realm_with_the_groups_id() {
+        let mut scoped = group(&["a", "b"]);
+        scoped.id = Some("shared-group".into());
+        scoped.isolate = PluginIsolate::Flag(true);
+        let flat = flatten_plugin_groups(&tree(&[
+            ("scoped", scoped),
+            ("a", component("a")),
+            ("b", component("b")),
+        ]))
+        .unwrap();
+
+        // `true` on the group must not give each child its own realm: the point
+        // of the group is that they share one.
+        assert_eq!(flat["a"].isolate.realm("a"), Some("shared-group".into()));
+        assert_eq!(flat["b"].isolate.realm("b"), Some("shared-group".into()));
+    }
+
+    #[test]
+    fn a_child_with_two_groups_is_rejected() {
+        let error = flatten_plugin_groups(&tree(&[
+            ("one", group(&["shared"])),
+            ("two", group(&["shared"])),
+            ("shared", component("shared")),
+        ]))
+        .unwrap_err();
+
+        assert!(error.contains("one group"), "{error}");
+    }
+
+    #[test]
+    fn a_group_cycle_is_reported_with_its_members() {
+        let error = flatten_plugin_groups(&tree(&[("a", group(&["b"])), ("b", group(&["a"]))]))
+            .unwrap_err();
+
+        assert!(error.contains("cycle"), "{error}");
+        assert!(error.contains('a') && error.contains('b'), "{error}");
+    }
+
+    #[test]
+    fn a_group_naming_an_unknown_child_is_rejected() {
+        let error = flatten_plugin_groups(&tree(&[("web", group(&["ghost"]))])).unwrap_err();
+        assert!(error.contains("ghost"), "{error}");
     }
 
     #[test]
