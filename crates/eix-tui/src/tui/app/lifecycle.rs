@@ -737,14 +737,28 @@ impl App {
     }
 
     /// Fallback for a workspace with no saved panes: the most recently updated
-    /// session bound to this directory. `list_sessions` is newest first, and a
-    /// coordinator is an ordinary session, so it qualifies too.
+    /// session bound to this directory. `list_sessions` is newest first.
+    ///
+    /// A coordinator is only chosen when the directory has nothing else. It is
+    /// an ordinary session, but the report loop keeps its `updated_at` fresh, so
+    /// preferring it would make a bare launch open the coordinator instead of
+    /// the work the user was last doing.
     pub(super) fn last_session_for_cwd(&self) -> Option<usize> {
         match std::env::current_dir() {
-            Ok(cwd) => self
-                .sessions
-                .iter()
-                .position(|session| !session.is_agent() && session.cwd_matches(&cwd)),
+            Ok(cwd) => {
+                let candidates: Vec<usize> = self
+                    .sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, session)| !session.is_agent() && session.cwd_matches(&cwd))
+                    .map(|(index, _)| index)
+                    .collect();
+                candidates
+                    .iter()
+                    .copied()
+                    .find(|&index| !self.sessions[index].is_coordinator())
+                    .or_else(|| candidates.first().copied())
+            }
             // Without a usable launch directory, preserve the previous
             // "most recent session" fallback.
             Err(_) => (!self.sessions.is_empty()).then_some(0),

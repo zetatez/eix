@@ -3353,11 +3353,19 @@ async fn resolve_session(
 
 /// Prefer the most recently updated session bound to this workspace.
 ///
-/// A coordinator qualifies like any other session: it is one.
+/// A coordinator is an ordinary session and can be opened like any other, but
+/// it must not be what a bare `eix` starts on: the report loop keeps bumping its
+/// `updated_at`, so it would usually win over the work the user was last doing.
+/// Fall back to one only when the directory has nothing else.
 fn session_for_cwd<'a>(sessions: &'a [Session], cwd: &Path) -> Option<&'a Session> {
-    sessions
-        .iter()
-        .find(|session| !session.is_agent() && session.cwd_matches(cwd))
+    let candidates = || {
+        sessions
+            .iter()
+            .filter(move |session| !session.is_agent() && session.cwd_matches(cwd))
+    };
+    candidates()
+        .find(|session| !session.is_coordinator())
+        .or_else(|| candidates().next())
 }
 
 async fn attach_events(client: &mut Client, session_id: &str) -> Result<Vec<Event>> {
@@ -4329,5 +4337,31 @@ mod tests {
             Some("user")
         );
         assert!(session_for_cwd(&sessions, Path::new("/tmp/eix-no-session")).is_none());
+    }
+
+    #[test]
+    fn a_bare_launch_prefers_work_over_the_coordinator() {
+        let cwd = std::env::current_dir().expect("cwd");
+        // The report loop keeps bumping the coordinator, so it is listed first
+        // and would win a plain "newest session" rule. A bare `eix` must still
+        // land on the work the user was last doing.
+        let mut coordinator = Session::new("coord", "coordinator", cwd.clone());
+        coordinator.role = eix_core::ProjectRole::Coordinator;
+        let user = Session::new("user", "user", cwd.clone());
+        let sessions = vec![coordinator, user];
+        assert_eq!(
+            session_for_cwd(&sessions, &cwd).map(|session| session.id.as_str()),
+            Some("user")
+        );
+
+        // With nothing else in the directory, the coordinator is still usable
+        // rather than the launch failing.
+        let mut coordinator = Session::new("coord", "coordinator", cwd.clone());
+        coordinator.role = eix_core::ProjectRole::Coordinator;
+        let sessions = vec![coordinator];
+        assert_eq!(
+            session_for_cwd(&sessions, &cwd).map(|session| session.id.as_str()),
+            Some("coord")
+        );
     }
 }
