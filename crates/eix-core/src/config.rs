@@ -2578,6 +2578,14 @@ pub struct ProjectsConfig {
     /// Cancel a task whose worker turn has run longer than this. 0 disables the
     /// guard; cancellation is reported and the coordinator decides what to do.
     pub task_timeout_secs: u64,
+    /// Give a task that cannot use an idle worker its own git worktree.
+    ///
+    /// Off by default. A worktree hides the result from the coordinator, which
+    /// has no tools to read it, and leaves a branch that needs a separate
+    /// merge. Tasks normally run as a sibling session in the project directory
+    /// instead, separated by write leases and per-file locks. Turn this on only
+    /// when parallel tasks need real branch isolation.
+    pub task_worktrees: bool,
 }
 
 /// Display-math rendering settings for the TUI.

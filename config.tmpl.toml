@@ -219,13 +219,22 @@ pause_after = 0                      # pause after N failures; 0 = never
 conflict_repair = true               # let the agent repair conflicts/test failures
 
 [worktree]
-auto = false                         # true: create one per new session
+# false (the default) shares the project directory and never creates a branch
+# or switches one as a side effect. true creates a branch + worktree per new
+# user/fork session; `/new-worktree` remains the explicit one-off path.
+auto = false
 base = "auto"                        # or "main"
 
 [projects]
 # Cancel a task whose worker turn runs longer than this. 0 (the default) leaves
 # long builds alone; the coordinator is told when a task is cancelled.
 task_timeout_secs = 0
+
+# Give a task that cannot use an idle worker its own git worktree. Off by
+# default: the result then stays on a side branch the coordinator cannot read,
+# and needs a separate merge. Without it, disjoint tasks run as sibling
+# sessions in the same directory, separated by write leases and file locks.
+task_worktrees = false
 
 # [integration.repos."/home/me/project"]
 # base = "main"

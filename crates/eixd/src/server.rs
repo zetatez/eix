@@ -7607,16 +7607,13 @@ impl Daemon {
                 break;
             }
         }
-        // Every worker is busy and the write sets do not overlap: forking the
-        // best one keeps the task parallel instead of queueing behind an
-        // unrelated turn. Only for git projects with worktrees enabled; a
-        // plain directory has no isolation to offer, so the task simply waits
-        // on the busy session.
-        // Every worker is busy. When the project can isolate the work, fork the
-        // best candidate so the task runs beside the unrelated turn; when it
-        // cannot (a plain directory, or a session outside a repository) the
-        // task queues on that session instead, which is still safe because the
-        // candidate filter already excluded every conflicting worker.
+        // Every worker is busy and the write sets do not overlap: give the
+        // best one a companion session so the task runs beside the unrelated
+        // turn instead of queueing. The companion shares the directory by
+        // default; only `[projects] task_worktrees` forks a git worktree.
+        // When no companion can be created, the task queues on the busy
+        // session, which is still safe because the candidate filter already
+        // excluded every conflicting worker.
         if chosen.is_none() {
             if let Some(source_id) = busy_fallback {
                 let source = self.require_session(&source_id)?;
@@ -7925,12 +7922,19 @@ impl Daemon {
         Ok(scores)
     }
 
-    /// Fork a busy session into its own worktree so a disjoint task can run
-    /// beside it instead of waiting.
+    /// Give a busy session a companion so a disjoint task can run beside it
+    /// instead of waiting.
+    ///
+    /// A git worktree is opt-in (`[projects] task_worktrees`). It isolates the
+    /// branch, but the coordinator cannot read the files inside it and the
+    /// result needs a separate merge, so the default is a sibling session in
+    /// the same directory, separated by per-file write locks. That keeps task
+    /// results visible where the user and coordinator expect them.
     ///
     /// Returns `None` when the project cannot offer isolation: not a git
-    /// project, or the session is not inside a repository. The caller then
-    /// keeps the task queued rather than pretending it can run.
+    /// project with worktrees enabled, or the session is not inside a
+    /// directory. The caller then keeps the task queued rather than pretending
+    /// it can run.
     async fn fork_worker_for_task(
         &self,
         source: &Session,
@@ -7939,12 +7943,12 @@ impl Daemon {
         let Some(project) = self.store.get_project(&task.project_id)? else {
             return Ok(None);
         };
-        if project.kind != "git" {
-            // A plain directory has no worktree to fork, but it does not need
-            // one: isolation comes from the per-file write locks, so a second
-            // session in the same directory can run a disjoint task now instead
-            // of queueing it. That is what makes file-level concurrency real for
-            // projects that are not repositories.
+        let worktree = project.kind == "git" && self.config.load().projects.task_worktrees;
+        if !worktree {
+            // No worktree to fork: isolation comes from the per-file write
+            // locks, so a second session in the same directory can run a
+            // disjoint task now instead of queueing it. This is also the only
+            // option for projects that are not repositories.
             return self.sibling_worker_for_task(source, task);
         }
         let Some(repo) = crate::worktree::main_repo(&source.cwd).await else {
@@ -7990,12 +7994,15 @@ impl Daemon {
 
     /// Run a disjoint task in a second session on the same directory.
     ///
-    /// A project that is not a repository has no worktree to fork, so waiting
-    /// was the only option before. It does not need a worktree: two sessions
+    /// This is the default for every project, not just non-git ones: a
+    /// worktree hides the result from the coordinator and needs a separate
+    /// merge, so tasks share the directory unless
+    /// `[projects] task_worktrees` asks for real branch isolation. Two sessions
     /// writing disjoint files in one directory are safe, because every mutating
     /// tool takes a per-file lock (`WriteLocks::acquire`). The directory-level
     /// gate is taken shared whenever paths are known, so these two sessions
-    /// overlap instead of serializing on the whole workspace.
+    /// overlap instead of serializing on the whole workspace. Git index
+    /// operations stay serialized by the per-worktree `index_lock`.
     fn sibling_worker_for_task(
         &self,
         source: &Session,

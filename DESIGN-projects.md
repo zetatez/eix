@@ -25,8 +25,8 @@
 Project  (root = git common dir 的父目录 / 目录自身)
 ├── Coordinator session   role = coordinator，只调度、只汇报
 ├── Session A ── task 1 ── 共享主 worktree
-├── Session B ── task 2 ── 共享主 worktree（写集不相交）
-└── Session C ── task 3 ── 独立 worktree（与 A 写集相交，fork 而来）
+├── Session B ── task 2 ── 共享主 worktree（写集不相交，靠租约 + 文件锁并行）
+└── Session C ── task 3 ── 独立 worktree（仅当 [projects] task_worktrees = true）
 ```
 
 | 概念 | 角色 |
@@ -157,11 +157,17 @@ route(task, project):
      ⓪ same_group                       -> 一律排队（同一功能需求的改动必须串行，见 5.5）
      ① affinity > 0 且空闲              -> 直接投递
      ② affinity > 0 且忙、写集重叠       -> 投该 session 的队列（保上下文，串行）
-     ③ affinity > 0 且忙、写集不重叠     -> fork 它到新 worktree，投给新 session
-     ④ affinity = 0 且有无冲突空闲 session -> 投递（P2 共享主 worktree）
-     ⑤ affinity = 0 且无空闲            -> 新建 session；git 项目且已有并发写者时开 worktree
+     ③ 全部候选忙、写集不重叠           -> 给最佳候选开 companion session 并行
+                                          （默认同目录 sibling；task_worktrees = true 时开新 worktree）
+     ④ affinity = 0 且有无冲突空闲 session -> 投递（共享主 worktree）
+     ⑤ 无可用/无不冲突候选              -> 留在 Queued；项目没有 worker 时由协调者 spawn_worker
      ⑥ coordinator 永不被投递
 ```
+
+默认**不给任务建 worktree**（`[projects] task_worktrees = false`）。worktree 隔离了分支，但
+协调者没有任何读文件工具，看不到里面的结果，任务完成后还会留下一条需要单独合并的分支——
+自动制造隔离的人应该自动拆除隔离，否则就不该默认制造。并行改为同目录 sibling session，
+靠 `task_leases` + per-file `WriteLocks` 保证写集不冲突；git 索引操作由 `index_lock` 串行化。
 
 ### 5.2 租约兜底
 
@@ -416,11 +422,15 @@ test_command  = "cargo test"
    同时保留显式创建入口作为兜底。见 §8。
 2. **写集相交时**：按冲突性质分派，不是全局二选一——
    - 同一功能需求（`conflict_group` 相同）→ **必须排队**，即使写的是不同文件；
-   - 只碰同一文件的不同区段（`ranges` 不相交）→ **fork** 到新 worktree 并行；
-   - 写不同文件 → **fork** 并行；
+   - 只碰同一文件的不同区段（`ranges` 不相交）→ 开 companion session 并行；
+   - 写不同文件 → 开 companion session 并行；
    - 区间未知或相交 → 排队。见 §5.5。
+   - companion 默认与原 session **同目录**（写锁隔离）；只有项目显式设置
+     `[projects] task_worktrees = true` 时才 fork 独立 worktree。理由见 §5.1。
 3. **只读判据**：`write_set` 为空且每条命令都被分类器判为读且无副作用
    （`grep`、`rg`、`nl`、`cat` 等）才算只读；判不出来按写任务处理。见 §5.4。
-4. **非 git 项目的并发**：没有 worktree 可开，隔离改由**按文件写锁**提供——写集不相交时在
-   同一目录开兄弟会话并行（`sibling_worker_for_task` + `command_lock_paths`），写集相交才排队。
+4. **同目录并发的隔离**：这是所有项目的默认路径，不再只适用于非 git 项目。隔离由
+   **按文件写锁**提供——写集不相交时在同一目录开兄弟会话并行
+   （`sibling_worker_for_task` + `command_lock_paths`），写集相交才排队；git 索引操作由
+   `index_lock` 串行化。结果是任务产出直接落在用户/协调者看得见的工作区，不需要合并。
    「复制整个目录」作为隔离手段**明确不做**：成本高，且文件锁已经给出了需要的保证。

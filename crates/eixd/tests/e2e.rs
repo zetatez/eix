@@ -4945,6 +4945,56 @@ async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()
 }
 
 #[tokio::test]
+async fn a_default_fork_shares_the_workspace_and_creates_no_branch() -> anyhow::Result<()> {
+    let dir = temp_dir("fork-shared-default");
+    std::fs::create_dir_all(&dir)?;
+    assert!(git(&dir, &["init", "-q"]).status.success());
+    assert!(git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"])
+        .status
+        .success());
+    let branch_before =
+        String::from_utf8_lossy(&git(&dir, &["symbolic-ref", "--short", "HEAD"]).stdout)
+            .trim()
+            .to_string();
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "source", "cwd": dir}))
+        .await?;
+    assert!(!created.session.has_worktree());
+
+    // With the default policy a fork shares the source workspace; it must not
+    // quietly create or check out a branch.
+    let forked: SessionResult = client
+        .request("session.fork", json!({"session_id": created.session.id}))
+        .await?;
+    assert!(!forked.session.has_worktree());
+    assert_eq!(forked.session.cwd, created.session.cwd);
+
+    let head = git(&dir, &["symbolic-ref", "--short", "HEAD"]);
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        branch_before,
+        "a default fork must not switch the current branch"
+    );
+    let branches = git(&dir, &["branch", "--list", "eix/*"]);
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "a default fork must not create a branch: {}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn worktree_create_moves_an_existing_session_once() -> anyhow::Result<()> {
     let dir = temp_dir("worktree-attach");
     std::fs::create_dir_all(&dir)?;
@@ -14305,14 +14355,25 @@ async fn routing_prefers_the_session_that_edited_the_path_before() -> anyhow::Re
     Ok(())
 }
 
-#[tokio::test]
-async fn a_disjoint_task_forks_a_busy_worker_instead_of_queueing() -> anyhow::Result<()> {
-    let dir = temp_dir("route-fork");
+/// Route a disjoint task while the only worker is busy, and return the
+/// companion session's worktree state.
+async fn disjoint_task_companion(
+    task_worktrees: bool,
+) -> anyhow::Result<(Option<PathBuf>, PathBuf, PathBuf)> {
+    let dir = temp_dir(if task_worktrees {
+        "route-worktree"
+    } else {
+        "route-sibling"
+    });
     std::fs::create_dir_all(&dir)?;
     assert!(git(&dir, &["init", "-q"]).status.success());
     assert!(git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"])
         .status
         .success());
+    let branch_before =
+        String::from_utf8_lossy(&git(&dir, &["symbolic-ref", "--short", "HEAD"]).stdout)
+            .trim()
+            .to_string();
 
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -14329,6 +14390,7 @@ async fn a_disjoint_task_forks_a_busy_worker_instead_of_queueing() -> anyhow::Re
     config.default_provider_mut().model = "mock-model".to_string();
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 60;
+    config.projects.task_worktrees = task_worktrees;
 
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
@@ -14371,31 +14433,71 @@ async fn a_disjoint_task_forks_a_busy_worker_instead_of_queueing() -> anyhow::Re
         .request("task.assign", json!({"task_id": task.task.id}))
         .await?;
 
-    // A git project can isolate the second task in its own worktree, so the
-    // dispatch goes to a fork rather than queueing behind the running turn.
-    let forked_id = assigned.task.session_id.expect("assigned session");
-    assert_ne!(forked_id, worker_id, "the busy worker was reused");
+    let companion_id = assigned.task.session_id.expect("assigned session");
+    assert_ne!(companion_id, worker_id, "the busy worker was reused");
 
     let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
-    let forked = list
+    let companion = list
         .sessions
         .iter()
-        .find(|session| session.id == forked_id)
-        .expect("forked session");
-    assert!(
-        forked.worktree.is_some(),
-        "a fork must run in its own worktree"
-    );
-    assert_eq!(forked.project_id.as_deref(), Some(project_id.as_str()));
-    assert_eq!(forked.role, eix_core::ProjectRole::Worker);
-    assert!(
-        forked.cwd.starts_with(dir.canonicalize()?),
-        "worktree lives under the repository: {}",
-        forked.cwd.display()
-    );
+        .find(|session| session.id == companion_id)
+        .expect("companion session");
+    assert_eq!(companion.project_id.as_deref(), Some(project_id.as_str()));
+    assert_eq!(companion.role, eix_core::ProjectRole::Worker);
 
+    if !task_worktrees {
+        // The default must not create a branch or move HEAD as a side effect of
+        // routing work.
+        let head = git(&dir, &["symbolic-ref", "--short", "HEAD"]);
+        assert_eq!(
+            String::from_utf8_lossy(&head.stdout).trim(),
+            branch_before,
+            "routing must not switch the current branch"
+        );
+        let branches = git(&dir, &["branch", "--list", "eix/*"]);
+        assert!(
+            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+            "routing must not create a branch: {}",
+            String::from_utf8_lossy(&branches.stdout)
+        );
+    }
+
+    let worktree = companion.worktree.clone();
+    let cwd = companion.cwd.clone();
     daemon.abort();
     mock.abort();
+    Ok((worktree, cwd, dir))
+}
+
+#[tokio::test]
+async fn a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory() -> anyhow::Result<()> {
+    // The default: no side branch, so the coordinator and the user can see the
+    // result where the project lives.
+    let (worktree, cwd, dir) = disjoint_task_companion(false).await?;
+    assert!(
+        worktree.is_none(),
+        "a task companion must not get an implicit worktree"
+    );
+    assert!(
+        !cwd.to_string_lossy().contains(".worktrees"),
+        "the companion must run in the project directory: {}",
+        cwd.display()
+    );
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn task_worktrees_opt_in_still_forks_a_busy_worker() -> anyhow::Result<()> {
+    let (worktree, cwd, dir) = disjoint_task_companion(true).await?;
+    let worktree = worktree.expect("an opted-in companion gets a worktree");
+    assert!(worktree.is_dir());
+    assert_eq!(cwd, worktree);
+    assert!(
+        worktree.to_string_lossy().contains(".worktrees"),
+        "the worktree lives under the repository: {}",
+        worktree.display()
+    );
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
