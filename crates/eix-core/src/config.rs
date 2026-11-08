@@ -3855,6 +3855,56 @@ impl Config {
                     )));
                 }
             }
+            // Interception narrows the grant, so a list that reaches outside it
+            // can never take effect: the coarse check denies first. Rejecting it
+            // turns a silent no-op into a load error.
+            for secret in &plugin.intercept.secrets {
+                if !plugin.secrets.iter().any(|allowed| allowed == secret) {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.intercept.secrets: {secret:?} is not in \
+                         plugins.{name}.secrets, so it can never be permitted"
+                    )));
+                }
+            }
+            // Same grammar the coarse list uses, so a typo is caught here rather
+            // than becoming a host that silently never matches.
+            for (key, pattern) in plugin
+                .intercept
+                .network
+                .iter()
+                .enumerate()
+                .map(|(index, pattern)| (format!("intercept.network[{index}]"), pattern))
+            {
+                let value = pattern.trim();
+                if value.is_empty()
+                    || value.contains('/')
+                    || value.contains(':')
+                    || value.contains('*') && !value.starts_with("*.")
+                    || value.matches('*').count() > 1
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.{key}: use a host name or a single leading `*.` wildcard"
+                    )));
+                }
+            }
+            // Subtree prefixes are matched lexically against a workspace-relative
+            // path, so `..` would make a tree match nothing at all.
+            for (index, tree) in plugin.intercept.filesystem.iter().enumerate() {
+                let value = tree.trim();
+                if value.is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.intercept.filesystem[{index}] is empty"
+                    )));
+                }
+                if std::path::Path::new(value)
+                    .components()
+                    .any(|part| matches!(part, std::path::Component::ParentDir))
+                {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.intercept.filesystem[{index}] must not contain `..`"
+                    )));
+                }
+            }
         }
         // One check for the whole tree: membership, duplicate children, a child
         // with two parents, and a cycle. The loader calls the same function, so
@@ -6372,6 +6422,72 @@ command = "python3"
         )
         .unwrap();
         assert!(Config::load_for(Some(&path), &dir).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn interception_cannot_ask_for_more_than_it_was_granted() {
+        let dir = config_temp_dir("plugin-intercept");
+        let path = dir.join("config.toml");
+        let load = |body: &str| -> Result<crate::Config, String> {
+            std::fs::write(&path, body).unwrap();
+            Config::load_for(Some(&path), &dir).map_err(|err| err.to_string())
+        };
+
+        // Listing a name the coarse grant already permits is the normal case.
+        assert!(load(
+            r#"
+[plugins.acme]
+command = "python3"
+secrets = ["TOKEN"]
+
+[plugins.acme.intercept]
+secrets = ["TOKEN"]
+"#
+        )
+        .is_ok());
+
+        // Naming a secret the coarse grant does not include can never take
+        // effect: the coarse check denies first. Saying so beats a silent no-op.
+        let error = load(
+            r#"
+[plugins.acme]
+command = "python3"
+secrets = ["TOKEN"]
+
+[plugins.acme.intercept]
+secrets = ["OTHER"]
+"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("never be permitted"), "{error}");
+
+        // Host patterns follow the same grammar as `network_allow`.
+        let error = load(
+            r#"
+[plugins.acme]
+command = "python3"
+
+[plugins.acme.intercept]
+network = ["https://api.example.com/"]
+"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("intercept.network"), "{error}");
+
+        // `..` can never match a workspace-relative path.
+        let error = load(
+            r#"
+[plugins.acme]
+command = "python3"
+
+[plugins.acme.intercept]
+filesystem = ["../etc"]
+"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("must not contain"), "{error}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

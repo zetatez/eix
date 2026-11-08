@@ -401,10 +401,17 @@ no restart and no second mechanism.
   cell and call the same `fs_intercept_allows`, so a process plugin and an
   in-process dylib cannot disagree about which path is allowed.
 
-What is deliberately absent: `intercept` cannot grant anything. There is no way
-to widen an allowlist through it, so adding one is a config error rather than a
-silent escalation — the capability gate still decides whether the key is
-available at all.
+What is deliberately absent: `intercept` cannot grant anything, and the
+capability gate still decides whether a method is available at all. Narrowing is
+enforced two ways, because the lists do not all fail the same way:
+
+- `secrets` must be a subset of `secrets`. Anything else can never be permitted
+  — the coarse check denies first — so it is a load error rather than a
+  fine-grained list that silently matches nothing.
+- `network` and `filesystem` are intersected at call time, which is the shape
+  that lets a reload narrow without a restart (§5.2.1). Their entries are still
+  validated at load for shape (`..`, a URL instead of a host), since those
+  mistakes would otherwise read as a policy that refuses everything.
 
 ### 5.7 What P6 actually landed
 
