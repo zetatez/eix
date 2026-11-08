@@ -236,6 +236,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
         ),
         builtin("approvals", "", "open the approval inbox"),
         builtin("project", "", "open the project board and its coordinator"),
+        builtin("tasks", "", "routed tasks of this project · r route · x cancel"),
         builtin("abort", "", "abort the focused session's running turn"),
         builtin("clear", "", "delete this session's history, context and memory"),
         builtin("compact", "", "summarize the history to free context"),
@@ -4280,6 +4281,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/project",
                 description: "open the project board beside its coordinator",
+            },
+            HelpEntry {
+                key: "/tasks",
+                description: "routed tasks · r dispatches, x cancels",
             },
             HelpEntry {
                 key: "/mcp",
