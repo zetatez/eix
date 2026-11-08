@@ -174,6 +174,10 @@ route(task, project):
 任务以失败或冲突终止时 `attempts + 1`，回队列，并把该 session 加入本任务的排除集，
 避免同一处反复撞墙；`attempts` 超过阈值时上报协调者等待人工决定。
 
+已实现：排除集落在 `tasks.excluded_sessions`（JSON 数组）。`retry_task` 在回队列前记下刚
+失败的 session，放弃时不计；`assign_task` 的候选过滤跳过它们。显式传 `session_id` 时忽略
+排除集——那是用户点名要的 worker。
+
 ### 5.4 只读判据
 
 一个任务算只读，当且仅当：`write_set` 为空，**并且**它要执行的每条命令都被现有分类器
@@ -253,6 +257,10 @@ struct Task {
   不进缓存前缀。
 - `interrupt` 策略不变：上浮只影响**可见性**，不改变是否抢占焦点。
 
+已实现：积压卡片逐条出现在 `project.inbox` 的 `items` 里并带 `queued = true`（不再只有总数）；
+协调者的每个 turn 由 `coordinator_turn_notice` 注入任务板与待处理卡片，作为 transient 消息
+进 provider 上下文、不写入事件日志。
+
 ## 8. 协调者
 
 - **自动创建**：项目里出现**第一个 session** 时，为该 project 建好协调者，写进
@@ -266,10 +274,12 @@ struct Task {
   但在该项目的 `/projects` 下钻列表中出现，所以用户仍可切过去对话。
 - **工具面收窄为三个**：`spawn_task` / `route_task` / `report`。
   不给 `apply_patch`，不给 `exec_command`——从工具定义层杜绝它改代码。
-- **可随时切过去对话**：项目视图内 `Tab` 在任务板与协调者之间切换；
-  在任务上 `Enter` 跳到执行它的 session。
-- **持续汇报**：复用现有 `session.goal` + 定时 turn。每个任务进入终态、或每隔 N 分钟，
-  注入一次「任务板快照」让它产出汇报。不需要新的流式机制。
+- **可随时切过去对话**：`/project` 页面 `Tab` 在「子会话条 → 收件箱 → 输入框」之间循环，
+  `Enter` 或点击子会话框把那个 session 开到新 pane；底部输入框直接给它发 prompt。
+- **持续汇报**：两条互补的路径。`[projects] report_interval_secs`（默认 600，0 关闭）驱动
+  `project_report_loop`，在项目有未完成任务且协调者空闲时投一条任务板快照；协调者每个 turn
+  开始时再由 `coordinator_turn_notice` 注入一次瞬态任务板，覆盖「用户先开口」的顺序。
+  任务进入终态时另有 `note_project_task` 立即通知。
 
 ## 9. 项目约定
 
@@ -349,5 +359,6 @@ interval 时，把任务板快照作为普通 user message 交回协调者；任
    - 区间未知或相交 → 排队。见 §5.5。
 3. **只读判据**：`write_set` 为空且每条命令都被分类器判为读且无副作用
    （`grep`、`rg`、`nl`、`cat` 等）才算只读；判不出来按写任务处理。见 §5.4。
-4. **非 git 项目的并发**（仍未定）：没有 worktree 可开，写集相交时只能排队。
-   是否允许「复制整个目录」作为隔离手段？成本高，默认不做。
+4. **非 git 项目的并发**：没有 worktree 可开，隔离改由**按文件写锁**提供——写集不相交时在
+   同一目录开兄弟会话并行（`sibling_worker_for_task` + `command_lock_paths`），写集相交才排队。
+   「复制整个目录」作为隔离手段**明确不做**：成本高，且文件锁已经给出了需要的保证。
