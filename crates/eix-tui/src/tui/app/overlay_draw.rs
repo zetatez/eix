@@ -635,7 +635,7 @@ impl App {
             .style(Style::default().bg(dialog_bg))
             .title(header)
             .title_bottom(Span::styled(
-                " j/k session · Ctrl-h/l strip · PgUp/PgDn history · Tab input · Enter open · Esc close ",
+                " j/k · Tab inbox/input · y/n answer · Ctrl-h/l strip · PgUp/PgDn history · Enter open · Esc close ",
                 Style::default().fg(muted).bg(dialog_bg),
             ));
         let inner = block.inner(rows[1]);
