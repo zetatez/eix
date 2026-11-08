@@ -165,7 +165,7 @@ impl DoctorReport {
         match row {
             Row::Summary => {
                 let (mark, code) = if self.warnings == 0 {
-                    ("✓", "32")
+                    (glyphs::pick("✓", "+"), "32")
                 } else {
                     ("!", "33")
                 };
@@ -196,7 +196,7 @@ impl DoctorReport {
             let line = match row {
                 Row::Summary => {
                     let (mark, color) = if self.warnings == 0 {
-                        ("✓ ", palette.ok)
+                        (glyphs::pick("✓ ", "+ "), palette.ok)
                     } else {
                         ("! ", palette.warn)
                     };
@@ -215,7 +215,10 @@ impl DoctorReport {
                 }
                 Row::Blank => Line::from(""),
                 Row::Section(name) => Line::from(vec![
-                    Span::styled("▍ ", Style::default().fg(palette.accent)),
+                    Span::styled(
+                        glyphs::pick("▍ ", "| "),
+                        Style::default().fg(palette.accent),
+                    ),
                     Span::styled(
                         name.to_string(),
                         Style::default()

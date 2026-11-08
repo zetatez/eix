@@ -375,7 +375,7 @@ impl Renderer {
                         list.next += 1;
                         format!("{number}. ")
                     }
-                    _ => "• ".to_string(),
+                    _ => format!("{} ", glyphs::current().bullet),
                 };
                 self.items.push(ItemState {
                     indent: depth * 2,
@@ -695,7 +695,7 @@ impl Renderer {
 
     fn ensure_blank(&mut self) {
         if let Some(last) = self.lines.last() {
-            if last.width() > 0 {
+            if glyphs::line_width(last) > 0 {
                 self.lines.push(Line::from(""));
             }
         }
@@ -707,7 +707,10 @@ impl Renderer {
             spans.push(Span::raw(self.indent.clone()));
         }
         for _ in 0..self.quote {
-            spans.push(Span::styled("│ ", dim(self.theme)));
+            spans.push(Span::styled(
+                format!("{} ", glyphs::current().vrule),
+                dim(self.theme),
+            ));
         }
         if let Some(item) = self.items.last() {
             if item.indent > 0 {
@@ -719,9 +722,7 @@ impl Renderer {
                     Style::default().fg(accent(self.theme)),
                 ));
             } else {
-                spans.push(Span::raw(
-                    " ".repeat(glyphs::width(item.marker.as_str())),
-                ));
+                spans.push(Span::raw(" ".repeat(glyphs::width(item.marker.as_str()))));
             }
         }
         if self.deflist > 0 {
@@ -836,7 +837,10 @@ impl Renderer {
             .saturating_sub(Self::prefix_width(&prefix))
             .clamp(1, 60);
         let mut spans = prefix;
-        spans.push(Span::styled("─".repeat(width), dim(self.theme)));
+        spans.push(Span::styled(
+            glyphs::repeat_to(glyphs::current().rule, width),
+            dim(self.theme),
+        ));
         self.lines.push(Line::from(spans));
         self.ensure_blank();
     }
@@ -1115,7 +1119,10 @@ impl Renderer {
 
     fn code_header(&self, lang: &str) -> Vec<Span<'static>> {
         vec![
-            Span::styled("╭─ ", dim(self.theme)),
+            Span::styled(
+                format!("{}{} ", glyphs::pick("╭", "+"), glyphs::current().rule),
+                dim(self.theme),
+            ),
             Span::styled(
                 lang.to_string(),
                 Style::default()
@@ -1131,7 +1138,10 @@ impl Renderer {
             spans.push(Span::raw(self.indent.clone()));
         }
         for _ in 0..self.quote {
-            spans.push(Span::styled("│ ", dim(self.theme)));
+            spans.push(Span::styled(
+                format!("{} ", glyphs::current().vrule),
+                dim(self.theme),
+            ));
         }
         if let Some(item) = self.items.last() {
             if item.indent > 0 {
@@ -1143,12 +1153,13 @@ impl Renderer {
                     Style::default().fg(accent(self.theme)),
                 ));
             } else {
-                spans.push(Span::raw(
-                    " ".repeat(glyphs::width(item.marker.as_str())),
-                ));
+                spans.push(Span::raw(" ".repeat(glyphs::width(item.marker.as_str()))));
             }
         }
-        spans.push(Span::styled("│ ", dim(self.theme)));
+        spans.push(Span::styled(
+            format!("{} ", glyphs::current().vrule),
+            dim(self.theme),
+        ));
         spans
     }
 
@@ -1236,7 +1247,11 @@ impl Renderer {
             self.render_code_line(&line);
         }
         // An empty fenced block still deserves a visible row.
-        if self.lines.last().is_some_and(|line| line.width() == 0) {
+        if self
+            .lines
+            .last()
+            .is_some_and(|line| glyphs::line_width(line) == 0)
+        {
             self.render_code_line("");
         }
         self.ensure_blank();
@@ -1257,7 +1272,7 @@ impl Renderer {
         }
         let prefix = self.prefix_spans(false);
         let prefix_width = Self::prefix_width(&prefix);
-        // "│" + per cell: " " + content + " │"
+        // glyphs::current().vrule + per cell: " " + content + " │"
         let borders = 1 + columns * 3;
         let available = self
             .width
@@ -1283,7 +1298,7 @@ impl Renderer {
 
         for (row_index, row) in table.rows.iter().enumerate() {
             let mut spans = prefix.clone();
-            spans.push(Span::styled("│", dim(self.theme)));
+            spans.push(Span::styled(glyphs::current().vrule, dim(self.theme)));
             for (index, width) in widths.iter().enumerate() {
                 let cell = row.get(index).map(String::as_str).unwrap_or("");
                 let align = table
@@ -1301,19 +1316,25 @@ impl Renderer {
                 };
                 spans.push(Span::styled(" ", dim(self.theme)));
                 spans.push(Span::styled(cell, style));
-                spans.push(Span::styled(" │", dim(self.theme)));
+                spans.push(Span::styled(
+                    format!(" {}", glyphs::current().vrule),
+                    dim(self.theme),
+                ));
             }
             self.lines.push(Line::from(spans));
             if row_index + 1 == table.header_rows {
                 let mut rule = prefix.clone();
-                rule.push(Span::styled("├", dim(self.theme)));
+                rule.push(Span::styled(glyphs::pick("├", "+"), dim(self.theme)));
                 for (index, width) in widths.iter().enumerate() {
-                    rule.push(Span::styled("─".repeat(width + 2), dim(self.theme)));
+                    rule.push(Span::styled(
+                        glyphs::repeat_to(glyphs::current().rule, width + 2),
+                        dim(self.theme),
+                    ));
                     if index + 1 < widths.len() {
-                        rule.push(Span::styled("┼", dim(self.theme)));
+                        rule.push(Span::styled(glyphs::pick("┼", "+"), dim(self.theme)));
                     }
                 }
-                rule.push(Span::styled("┤", dim(self.theme)));
+                rule.push(Span::styled(glyphs::pick("┤", "+"), dim(self.theme)));
                 self.lines.push(Line::from(rule));
             }
         }
@@ -1340,7 +1361,7 @@ impl Renderer {
         let mut len = self.lines.len();
         while self.lines[..len]
             .last()
-            .is_some_and(|line| line.width() == 0)
+            .is_some_and(|line| glyphs::line_width(line) == 0)
         {
             len -= 1;
         }
@@ -1699,10 +1720,7 @@ fn wrap_spans(spans: &[Span<'static>], width: usize) -> Vec<Vec<Span<'static>>> 
                         rest.remove(0);
                     }
                     current = rest;
-                    current_width = current
-                        .iter()
-                        .map(|(ch, _)| glyphs::char_width(*ch))
-                        .sum();
+                    current_width = current.iter().map(|(ch, _)| glyphs::char_width(*ch)).sum();
                 } else {
                     lines.push(std::mem::take(&mut current));
                     current_width = 0;
@@ -1934,7 +1952,7 @@ pub(super) fn symbol(command: &str) -> Option<&'static str> {
         "ast" => "∗",
         "star" => "⋆",
         "circ" => "∘",
-        "bullet" => "•",
+        "bullet" => glyphs::current().bullet,
         "le" | "leq" => "≤",
         "ge" | "geq" => "≥",
         "ne" | "neq" => "≠",
@@ -2065,7 +2083,7 @@ pub(super) fn symbol(command: &str) -> Option<&'static str> {
         "triangledown" => "▽",
         "triangleleft" => "◁",
         "triangleright" => "▷",
-        "square" => "□",
+        "square" => glyphs::current().idle,
         "blacksquare" => "■",
         "diamond" => "⋄",
         "lozenge" => "◊",
@@ -2507,7 +2525,10 @@ mod tests {
     fn math_off_keeps_display_math_literal() {
         assert_eq!(raw_math_lines(r"x^a+y^b=z^c", 80), vec![r"$$x^a+y^b=z^c$$"]);
         let wrapped = raw_math_lines(&"x+y".repeat(10), 12);
-        assert!(wrapped.iter().all(|line| line.width() <= 12), "{wrapped:?}");
+        assert!(
+            wrapped.iter().all(|line| glyphs::width(line) <= 12),
+            "{wrapped:?}"
+        );
         assert_eq!(wrapped.concat(), format!("$${}$$", "x+y".repeat(10)));
     }
 
@@ -2663,7 +2684,7 @@ mod tests {
         for (formula, needles) in cases {
             let rendered = render(&format!("$${formula}$$"), 80, Theme::default());
             assert!(
-                rendered.iter().all(|line| line.width() <= 80),
+                rendered.iter().all(|line| glyphs::line_width(line) <= 80),
                 "{formula} exceeded the pane"
             );
             let output = text(&rendered);

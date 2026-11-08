@@ -280,7 +280,11 @@ impl App {
                         detail.push_str(&format!(" · {} queued", counts.queued));
                     }
                     if counts.attention > 0 {
-                        detail.push_str(&format!(" · ⚠{}", counts.attention));
+                        detail.push_str(&format!(
+                            " · {}{}",
+                            glyphs::current().warning,
+                            counts.attention
+                        ));
                     }
                 }
                 let mut preview = vec![

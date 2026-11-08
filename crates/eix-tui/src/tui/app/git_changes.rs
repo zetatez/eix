@@ -416,7 +416,7 @@ fn band_header(
     for (index, panel) in section.panels().iter().enumerate() {
         if index > 0 {
             spans.push(Span::styled(
-                " · ",
+                glyphs::sep(),
                 Style::default().fg(composer_muted(theme)),
             ));
             column += 3;
@@ -447,7 +447,7 @@ fn band_header(
     if used < width {
         // A trailing space keeps the last label off the rule.
         spans.push(Span::styled(
-            "─".repeat(width - used),
+            glyphs::repeat_to(glyphs::current().rule, width - used),
             Style::default().fg(composer_inactive_border(theme)),
         ));
     }
@@ -804,9 +804,14 @@ fn branch_preview(cwd: &Path, row: &BranchRow) -> (String, String, Option<String
         (0, behind) => format!("{behind} behind"),
         (ahead, behind) => format!("{ahead} ahead, {behind} behind"),
     };
+    let arrow = glyphs::current().arrow;
+    let header = glyphs::file_header();
     match &row.upstream {
-        Some(upstream) => parts.push(format!("── {} → {upstream} ({position})", row.name)),
-        None => parts.push(format!("── {} (no upstream)", row.name)),
+        Some(upstream) => parts.push(format!(
+            "{header}{} {arrow} {upstream} ({position})",
+            row.name
+        )),
+        None => parts.push(format!("{header}{} (no upstream)", row.name)),
     }
     // The log is what makes a branch worth looking at: show what it adds over
     // its upstream, or over the current branch when it has none.
@@ -2050,7 +2055,7 @@ impl App {
         let rect = centered(area, width, height);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(composer_focus(theme)))
             .style(Style::default().bg(dialog_background(theme)))
             .title(Span::styled(
@@ -2117,7 +2122,7 @@ impl App {
         let rect = centered(area, width, 3);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(composer_warn(theme)))
             .style(Style::default().bg(dialog_background(theme)))
             .title(Span::styled(
@@ -2158,7 +2163,7 @@ impl App {
         let rect = centered(area, width, 3);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(composer_focus(theme)))
             .style(Style::default().bg(dialog_background(theme)))
             .title(Span::styled(
@@ -2216,7 +2221,7 @@ impl App {
         let rect = centered(area, width, height);
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(composer_focus(theme)))
             .style(Style::default().bg(dialog_background(theme)))
             .title(Span::styled(
@@ -2282,7 +2287,7 @@ impl App {
             .unwrap_or_default();
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(composer_focus(theme)).bg(background))
             .style(Style::default().bg(background))
             .title(Span::styled(format!(" {title} "), muted))
@@ -2375,7 +2380,7 @@ impl App {
         };
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(composer_focus(theme)).bg(background))
             .style(Style::default().bg(background))
             .title(Span::styled(
@@ -6495,7 +6500,7 @@ impl App {
         // The focused window borrows the panes' dashed focus ring: a weight and
         // rhythm change reads at a glance, where two border tones often do not.
         let (border, border_set) = if focused {
-            (composer_focus(theme), Some(PANE_FOCUS_BORDER))
+            (composer_focus(theme), Some(glyphs::focus_border_set()))
         } else {
             (composer_inactive_border(theme), None)
         };
@@ -6517,7 +6522,7 @@ impl App {
         };
         let mut block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(border))
             .title(Span::styled(
                 format!("{truncated}{filter} "),
@@ -6680,9 +6685,9 @@ impl App {
                 panel,
             });
         }
-        let mut top = vec![Span::styled("╭", edge)];
+        let mut top = vec![Span::styled(glyphs::pick("╭", "+"), edge)];
         top.extend(header.spans);
-        top.push(Span::styled("╮", edge));
+        top.push(Span::styled(glyphs::pick("╮", "+"), edge));
         lines.push(Line::from(top));
 
         // The box spends its first and last row on the border, so the content
@@ -6748,7 +6753,7 @@ impl App {
         // still draws a closed box instead of an open one.
         let drawn = rows.len();
         for line in rows {
-            let mut spans = vec![Span::styled("│", edge)];
+            let mut spans = vec![Span::styled(glyphs::current().vrule, edge)];
             spans.extend(truncate_line(line, inner_width).spans);
             let used: usize = spans
                 .iter()
@@ -6757,22 +6762,22 @@ impl App {
             if used < width - 1 {
                 spans.push(Span::raw(" ".repeat(width - 1 - used)));
             }
-            spans.push(Span::styled("│", edge));
+            spans.push(Span::styled(glyphs::current().vrule, edge));
             lines.push(Line::from(spans));
         }
         // Pad to the band's full height: the next band's border must land on a
         // fixed row whatever this panel holds.
         for _ in drawn..height {
-            let mut spans = vec![Span::styled("│", edge)];
+            let mut spans = vec![Span::styled(glyphs::current().vrule, edge)];
             spans.push(Span::raw(" ".repeat(inner_width)));
-            spans.push(Span::styled("│", edge));
+            spans.push(Span::styled(glyphs::current().vrule, edge));
             lines.push(Line::from(spans));
         }
         if band.height >= 2 {
             lines.push(Line::from(vec![
-                Span::styled("╰", edge),
-                Span::styled("─".repeat(inner_width), edge),
-                Span::styled("╯", edge),
+                Span::styled(glyphs::pick("╰", "+"), edge),
+                Span::styled(glyphs::repeat_to(glyphs::current().rule, inner_width), edge),
+                Span::styled(glyphs::pick("╯", "+"), edge),
             ]));
         }
     }
@@ -6823,7 +6828,11 @@ fn dir_line(
     let mut spans = vec![
         Span::raw("  ".repeat(depth)),
         Span::styled(
-            if folded { "▸ " } else { "▾ " },
+            if folded {
+                glyphs::pick("▸ ", "> ")
+            } else {
+                "▾ "
+            },
             Style::default().fg(composer_muted(theme)),
         ),
         // The directory takes the colour of the half it reports, so a staged
@@ -6911,7 +6920,11 @@ fn commit_line(
     theme: Theme,
 ) -> Line<'static> {
     // The date is the optional tail; drop it before the subject when narrow.
-    let marker = if yanked { "● " } else { "  " };
+    let marker = if yanked {
+        glyphs::pick("● ", "+ ")
+    } else {
+        "  "
+    };
     let date = truncate(&row.date, width / 3);
     let hash_width = glyphs::width(marker) + row.short.chars().count() + 1;
     let date_width = glyphs::width(date.as_str()) + usize::from(!date.is_empty());
@@ -7655,7 +7668,10 @@ fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'st
                     Style::default().fg(composer_text(theme)),
                 ),
                 Span::raw(pad),
-                Span::styled(" │ ", Style::default().fg(composer_muted(theme))),
+                Span::styled(
+                    glyphs::split_sep(),
+                    Style::default().fg(composer_muted(theme)),
+                ),
                 Span::styled(
                     truncate(text, half),
                     Style::default().fg(composer_text(theme)),
@@ -7674,7 +7690,10 @@ fn split_diff_rows(lines: &[String], width: usize, theme: Theme) -> Vec<Line<'st
                     Style::default().fg(composer_danger(theme)),
                 ),
                 Span::raw(pad),
-                Span::styled(" │ ", Style::default().fg(composer_muted(theme))),
+                Span::styled(
+                    glyphs::split_sep(),
+                    Style::default().fg(composer_muted(theme)),
+                ),
                 Span::styled(
                     truncate(right, half),
                     Style::default().fg(composer_success(theme)),
@@ -8002,7 +8021,8 @@ fn directory_diff_text(cwd: &Path, path: &str, stage: Stage, changes: &[FileChan
         .filter(|change| change.stage == stage && change.path.starts_with(&prefix))
     {
         parts.push(format!(
-            "── {} {}\n{}",
+            "{}{} {}\n{}",
+            glyphs::file_header(),
             change.code,
             change.path,
             untracked_text(cwd, &change.path)
@@ -9347,8 +9367,14 @@ mod tests {
                 .collect();
             assert!(top.starts_with('╭'), "top-left corner drawn: {top:?}");
             assert!(top.ends_with('╮'), "top-right corner drawn: {top:?}");
-            assert_eq!(buffer[(band.x, band.y + 1)].symbol(), "│");
-            assert_eq!(buffer[(band.x + band.width - 1, band.y + 1)].symbol(), "│");
+            assert_eq!(
+                buffer[(band.x, band.y + 1)].symbol(),
+                glyphs::current().vrule
+            );
+            assert_eq!(
+                buffer[(band.x + band.width - 1, band.y + 1)].symbol(),
+                glyphs::current().vrule
+            );
         }
     }
 
@@ -10837,7 +10863,11 @@ mod tests {
         let (live_border, live_edge, live_tab, live_backgrounds) = render(&mut app);
 
         assert_eq!(live_edge, "┊", "the focused window wears the dashed ring");
-        assert_eq!(quiet_edge, "│", "the unfocused window keeps its quiet edge");
+        assert_eq!(
+            quiet_edge,
+            glyphs::current().vrule,
+            "the unfocused window keeps its quiet edge"
+        );
         assert_ne!(
             live_border, quiet_border,
             "the border says which window is live"

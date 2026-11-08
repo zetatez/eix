@@ -38,22 +38,35 @@ const THINKING_WINDOW_ROWS: usize = 12;
 
 /// Left rule for the thinking timeline. The live window and the expanded
 /// transcript share it, so removing the box does not change the text layout.
-const THINKING_INDENT: &str = "    │ ";
+fn thinking_indent() -> String {
+    format!("    {} ", glyphs::current().vrule)
+}
 
 /// Timeline nodes for the first thought, a heading, a new paragraph and the
 /// truncated top of the live window. Keep them small and muted: the rule should
 /// guide the eye without competing with the reasoning text.
-const THINKING_START: &str = "    ◦ ";
-const THINKING_HEADING: &str = "    ▸ ";
-const THINKING_POINT: &str = "    · ";
-const THINKING_HIDDEN: &str = "    ⋮ ";
+fn thinking_start() -> String {
+    format!("    {} ", glyphs::pick("◦", "o"))
+}
 
-/// Marker before the Thinking header and activity rows. Unicode only ships a
-/// color brain emoji, so this is the Nerd Font `md-brain` glyph: an outlined
-/// brain whose folds stay visible, monochrome, and inherits the theme's dim
-/// color. Terminals without a Nerd Font show a placeholder, like any other
-/// private-use icon.
-pub(crate) const THINKING_ICON: &str = "\u{f09d1}";
+fn thinking_heading() -> String {
+    format!("    {} ", glyphs::current().thinking)
+}
+
+fn thinking_point() -> String {
+    format!("    {} ", glyphs::current().leader)
+}
+
+fn thinking_hidden() -> String {
+    format!("    {} ", glyphs::current().hidden)
+}
+
+/// Marker before the Thinking header and activity rows. The Nerd Font brain
+/// (U+EAB0/PUA) painted `.notdef` in any font without Nerd Fonts, so the
+/// marker now comes from the glyph set: a pointer in Unicode, `>` in ASCII.
+pub(crate) fn thinking_icon() -> &'static str {
+    glyphs::current().thinking
+}
 
 /// Opacity of the outermost, second and third rows of the live window. A
 /// terminal cannot blur glyphs, so the fade is a color blend toward the pane
@@ -490,8 +503,13 @@ fn append_piece_parts(
     piece: Transcript,
 ) {
     let skip = usize::from(
-        lines.last().is_some_and(|line| line.width() == 0)
-            && piece.lines.first().is_some_and(|line| line.width() == 0),
+        lines
+            .last()
+            .is_some_and(|line| glyphs::line_width(line) == 0)
+            && piece
+                .lines
+                .first()
+                .is_some_and(|line| glyphs::line_width(line) == 0),
     );
     let base = lines.len();
     lines.extend(piece.lines.into_iter().skip(skip));
@@ -1157,7 +1175,7 @@ fn collect_into(
                         push_block!(
                             event.seq,
                             Block::Note {
-                                text: format!("↩ {text}"),
+                                text: format!("{} {text}", glyphs::pick("↩", "<")),
                             }
                         );
                     }
@@ -1227,7 +1245,11 @@ impl Transcript {
 
     /// One blank separator, never two in a row.
     fn blank(&mut self) {
-        if self.lines.last().is_some_and(|line| line.width() == 0) {
+        if self
+            .lines
+            .last()
+            .is_some_and(|line| glyphs::line_width(line) == 0)
+        {
             return;
         }
         self.push(Line::from(""), None);
@@ -1267,7 +1289,7 @@ fn italic_dim(theme: Theme) -> Style {
 /// Prefix spaces so a line ends at the right edge. The padding stays in the
 /// spans so mouse selection and search use the same coordinates as the screen.
 fn right_align(mut line: Line<'static>, width: usize) -> Line<'static> {
-    let padding = width.saturating_sub(line.width());
+    let padding = width.saturating_sub(glyphs::line_width(&line));
     if padding > 0 {
         line.spans.insert(0, Span::raw(" ".repeat(padding)));
     }
@@ -1323,11 +1345,18 @@ fn push_bubble(
         })
     };
     let mut removed = 0;
-    while content.first().is_some_and(|line| line.width() == 0) && !image_covers(removed) {
+    while content
+        .first()
+        .is_some_and(|line| glyphs::line_width(line) == 0)
+        && !image_covers(removed)
+    {
         content.remove(0);
         removed += 1;
     }
-    while content.last().is_some_and(|line| line.width() == 0) {
+    while content
+        .last()
+        .is_some_and(|line| glyphs::line_width(line) == 0)
+    {
         let line = removed + content.len() - 1;
         if image_covers(line) {
             break;
@@ -1360,18 +1389,23 @@ fn push_bubble(
         top.push(Span::raw(" ".repeat(body_pad)));
     }
     top.push(Span::styled(
-        format!("╭{}╮", "─".repeat(content_width + 2 * BUBBLE_PAD)),
+        format!(
+            "{}{}{}",
+            glyphs::pick("╭", "+"),
+            glyphs::repeat_to(glyphs::current().rule, content_width + 2 * BUBBLE_PAD),
+            glyphs::pick("╮", "+"),
+        ),
         border,
     ));
     out.push(Line::from(top), None);
 
     for line in content {
-        let line_width = line.width();
+        let line_width = glyphs::line_width(&line);
         let mut spans = Vec::with_capacity(line.spans.len() + 3);
         if body_pad > 0 {
             spans.push(Span::raw(" ".repeat(body_pad)));
         }
-        spans.push(Span::styled("│", border));
+        spans.push(Span::styled(glyphs::current().vrule, border));
         spans.push(Span::styled(" ".repeat(BUBBLE_PAD), panel));
         for mut span in line.spans {
             span.style = with_panel(span.style, theme.panel);
@@ -1381,7 +1415,7 @@ fn push_bubble(
             spans.push(Span::styled(" ".repeat(content_width - line_width), panel));
         }
         spans.push(Span::styled(" ".repeat(BUBBLE_PAD), panel));
-        spans.push(Span::styled("│", border));
+        spans.push(Span::styled(glyphs::current().vrule, border));
         out.push(Line::from(spans), None);
     }
 
@@ -1416,7 +1450,12 @@ fn push_bubble(
         bottom.push(Span::raw(" ".repeat(body_pad)));
     }
     bottom.push(Span::styled(
-        format!("╰{}╯", "─".repeat(content_width + 2 * BUBBLE_PAD)),
+        format!(
+            "{}{}{}",
+            glyphs::pick("╰", "+"),
+            glyphs::repeat_to(glyphs::current().rule, content_width + 2 * BUBBLE_PAD),
+            glyphs::pick("╯", "+"),
+        ),
         border,
     ));
     out.push(Line::from(bottom), None);
@@ -1667,14 +1706,15 @@ fn thinking(
             .sum::<usize>()
             .max(1)
     };
+    let icon = thinking_icon();
     let header = if thinking {
-        format!("  {THINKING_ICON} Thinking…")
+        format!("  {icon} Thinking…")
     } else {
         let lines = closed_lines();
         if lines == 1 {
-            format!("  {THINKING_ICON} Thinking · 1 line")
+            format!("  {icon} Thinking · 1 line")
         } else {
-            format!("  {THINKING_ICON} Thinking · {lines} lines")
+            format!("  {icon} Thinking · {lines} lines")
         }
     };
     out.push(
@@ -1685,15 +1725,16 @@ fn thinking(
         if thinking {
             thinking_window(out, text.trim_end(), width, theme, fold);
         } else {
+            let indent = thinking_indent();
             let mut rich = rich_text(
                 text.trim_end(),
                 width,
                 theme,
-                THINKING_INDENT,
+                &indent,
                 italic_dim(theme),
                 images,
             );
-            decorate_thinking_timeline(&mut rich.lines, theme, false);
+            decorate_thinking_timeline(&mut rich.lines, theme, false, &indent);
             let base_line = out.lines.len();
             for line in rich.lines {
                 out.push(line, Some(fold));
@@ -1722,14 +1763,8 @@ fn thinking(
 /// box, with only the tail of the stream visible. A long reasoning stream never
 /// grows the transcript.
 fn thinking_window(out: &mut Transcript, text: &str, width: usize, theme: Theme, fold: Fold) {
-    let rich = rich_text(
-        text,
-        width,
-        theme,
-        THINKING_INDENT,
-        italic_dim(theme),
-        false,
-    );
+    let indent = thinking_indent();
+    let rich = rich_text(text, width, theme, &indent, italic_dim(theme), false);
     let start = rich.lines.len().saturating_sub(THINKING_WINDOW_ROWS);
     let mut rows = Vec::with_capacity(THINKING_WINDOW_ROWS);
     for index in 0..THINKING_WINDOW_ROWS {
@@ -1737,10 +1772,10 @@ fn thinking_window(out: &mut Transcript, text: &str, width: usize, theme: Theme,
             rich.lines
                 .get(start + index)
                 .cloned()
-                .unwrap_or_else(|| Line::from(Span::raw(THINKING_INDENT))),
+                .unwrap_or_else(|| Line::from(Span::raw(indent.clone()))),
         );
     }
-    decorate_thinking_timeline(&mut rows, theme, start > 0);
+    decorate_thinking_timeline(&mut rows, theme, start > 0, &indent);
     for (index, line) in rows.into_iter().enumerate() {
         let distance = index.min(THINKING_WINDOW_ROWS - 1 - index);
         let opacity = THINKING_FADE.get(distance).copied().unwrap_or(1.0);
@@ -1751,14 +1786,19 @@ fn thinking_window(out: &mut Transcript, text: &str, width: usize, theme: Theme,
 /// Replace the left rule with a node when a rendered line starts a new idea.
 /// The classifier only uses visible structure (heading, paragraph break), so it
 /// stays cheap and never second-guesses the model's prose.
-fn decorate_thinking_timeline(lines: &mut [Line<'static>], theme: Theme, truncated_above: bool) {
+fn decorate_thinking_timeline(
+    lines: &mut [Line<'static>],
+    theme: Theme,
+    truncated_above: bool,
+    indent: &str,
+) {
     let mut previous_blank = true;
     let mut seen_content = false;
     for (index, line) in lines.iter_mut().enumerate() {
         let Some(prefix) = line.spans.first() else {
             continue;
         };
-        if prefix.content.as_ref() != THINKING_INDENT {
+        if prefix.content.as_ref() != indent {
             continue;
         }
         let body: String = line
@@ -1769,21 +1809,21 @@ fn decorate_thinking_timeline(lines: &mut [Line<'static>], theme: Theme, truncat
             .collect();
         let blank = body.trim().is_empty();
         let node = if truncated_above && index == 0 {
-            Some(THINKING_HIDDEN)
+            Some(thinking_hidden())
         } else if blank {
             None
         } else if body.trim_start().starts_with('#') {
-            Some(THINKING_HEADING)
+            Some(thinking_heading())
         } else if !seen_content {
-            Some(THINKING_START)
+            Some(thinking_start())
         } else if previous_blank {
-            Some(THINKING_POINT)
+            Some(thinking_point())
         } else {
             None
         };
         line.spans[0] = match node {
             Some(glyph) => Span::styled(glyph, dim(theme)),
-            None => Span::styled(THINKING_INDENT, dim(theme)),
+            None => Span::styled(indent.to_string(), dim(theme)),
         };
         if !blank {
             seen_content = true;
@@ -2130,11 +2170,19 @@ fn subagent_block(
         || subagent.error.is_some()
         || block.result.as_ref().is_some_and(|result| !result.ok);
     let (label, dot, color) = if !finished {
-        ("running", "◐", accent(theme))
+        ("running", glyphs::current().running, accent(theme))
     } else if failed {
-        ("failed", "✗", theme.error.unwrap_or(DANGER))
+        (
+            "failed",
+            glyphs::current().failed,
+            theme.error.unwrap_or(DANGER),
+        )
     } else {
-        ("done", "●", theme.diff_add.unwrap_or(SUCCESS))
+        (
+            "done",
+            glyphs::current().ok,
+            theme.diff_add.unwrap_or(SUCCESS),
+        )
     };
 
     let name = if subagent.name.trim().is_empty() {
@@ -2147,9 +2195,9 @@ fn subagent_block(
     } else {
         subagent.name.as_str()
     };
-    let prefix = format!("  {dot} ↳ ");
+    let prefix = format!("  {dot} {} ", glyphs::pick("↳", "\\"));
     let prefix_width = glyphs::width(prefix.as_str());
-    let label_width = label.len() + 3; // " · " + label
+    let label_width = label.len() + 3; // glyphs::sep() + label
     let name = truncate(
         name,
         width.saturating_sub(prefix_width + label_width).max(4),
@@ -2196,7 +2244,7 @@ fn subagent_window(
         .map(|text| (text, false))
         .collect();
     if !subagent.reasoning.trim().is_empty() {
-        rows.push((format!("{THINKING_ICON} Thinking…"), true));
+        rows.push((format!("{} Thinking…", thinking_icon()), true));
         rows.extend(
             wrapped_tail(
                 &subagent.reasoning,
@@ -2218,7 +2266,12 @@ fn subagent_window(
 
     out.push(
         Line::from(Span::styled(
-            format!("{BODY_INDENT}╭{}╮", "─".repeat(box_width.saturating_sub(2))),
+            format!(
+                "{BODY_INDENT}{}{}{}",
+                glyphs::pick("╭", "+"),
+                glyphs::repeat_to(glyphs::current().rule, box_width.saturating_sub(2)),
+                glyphs::pick("╮", "+"),
+            ),
             dim(theme),
         )),
         Some(fold),
@@ -2240,17 +2293,22 @@ fn subagent_window(
         out.push(
             Line::from(vec![
                 Span::raw(BODY_INDENT),
-                Span::styled("│ ", dim(theme)),
+                Span::styled(format!("{} ", glyphs::current().vrule), dim(theme)),
                 Span::styled(text, style),
                 Span::raw(" ".repeat(padding)),
-                Span::styled(" │", dim(theme)),
+                Span::styled(format!(" {}", glyphs::current().vrule), dim(theme)),
             ]),
             Some(fold),
         );
     }
     out.push(
         Line::from(Span::styled(
-            format!("{BODY_INDENT}╰{}╯", "─".repeat(box_width.saturating_sub(2))),
+            format!(
+                "{BODY_INDENT}{}{}{}",
+                glyphs::pick("╰", "+"),
+                glyphs::repeat_to(glyphs::current().rule, box_width.saturating_sub(2)),
+                glyphs::pick("╯", "+"),
+            ),
             dim(theme),
         )),
         Some(fold),
@@ -2385,7 +2443,7 @@ fn activity_lines(event: &SessionEvent) -> Vec<String> {
             if let Ok(payload) = UserMessagePayload::deserialize(&event.payload) {
                 let text = first_line(&payload.text);
                 if !text.is_empty() {
-                    lines.push(format!("▶ {text}"));
+                    lines.push(format!("{} {text}", glyphs::pick("▶", ">")));
                 }
             }
         }
@@ -2396,11 +2454,11 @@ fn activity_lines(event: &SessionEvent) -> Vec<String> {
                     .as_deref()
                     .filter(|text| !text.trim().is_empty())
                 {
-                    lines.push(format!("{THINKING_ICON} {}", first_line(reasoning)));
+                    lines.push(format!("{} {}", thinking_icon(), first_line(reasoning)));
                 }
                 let text = first_line(&payload.text);
                 if !text.is_empty() {
-                    lines.push(format!("✎ {text}"));
+                    lines.push(format!("{} {text}", glyphs::pick("✎", "e")));
                 }
             }
         }
@@ -2416,9 +2474,9 @@ fn activity_lines(event: &SessionEvent) -> Vec<String> {
         EventKind::ToolResult => {
             if let Ok(payload) = ToolResultPayload::deserialize(&event.payload) {
                 let marker = if payload.ok && !payload.denied {
-                    "✓"
+                    glyphs::pick("✓", "+")
                 } else {
-                    "✗"
+                    glyphs::current().failed
                 };
                 let output = first_line(&payload.output);
                 if output.is_empty() {
@@ -2430,7 +2488,11 @@ fn activity_lines(event: &SessionEvent) -> Vec<String> {
         }
         EventKind::ApprovalRequired => {
             if let Ok(payload) = ApprovalRequiredPayload::deserialize(&event.payload) {
-                lines.push(format!("⚠ approval: {}", first_line(&payload.summary)));
+                lines.push(format!(
+                    "{} approval: {}",
+                    glyphs::current().warning,
+                    first_line(&payload.summary)
+                ));
             }
         }
         EventKind::InputRequired => {
@@ -2486,9 +2548,9 @@ fn queued_prompt(
     theme: Theme,
 ) {
     let prefix = if prompt.cancelled {
-        "  ⏳ cancelled  "
+        glyphs::pick("  ⏳ cancelled  ", "  ~ cancelled  ")
     } else {
-        "  ⏳ queued  "
+        glyphs::pick("  ⏳ queued  ", "  ~ queued  ")
     };
     let prefix_width = glyphs::width(prefix);
     let mut head = Style::default().fg(theme.function.unwrap_or(WARN));
@@ -2515,11 +2577,11 @@ fn queued_prompt(
 
 fn status_dot(block: &ToolBlock) -> &'static str {
     match status_label(block) {
-        "ok" | "applied" | "approved" => "●",
-        "failed" | "rejected" | "conflict" | "denied" => "✗",
-        "needs approval" | "staged" => "⚠",
-        "running" => "◐",
-        _ => "•",
+        "ok" | "applied" | "approved" => glyphs::current().ok,
+        "failed" | "rejected" | "conflict" | "denied" => glyphs::current().failed,
+        "needs approval" | "staged" => glyphs::current().warning,
+        "running" => glyphs::current().running,
+        _ => glyphs::current().bullet,
     }
 }
 
@@ -2554,23 +2616,23 @@ fn tool_icon(tool: &str, arguments: &Value) -> &'static str {
                 .and_then(Value::as_str)
                 .unwrap_or_default(),
         ),
-        "apply_patch" => "✎",
-        "write_stdin" => "↵",
-        "view_image" => "▣",
-        "use_skill" => "❏",
-        "update_plan" => "☑",
-        "get_context_remaining" => "◔",
-        "memory" => "▥",
-        "ready" => "✓",
-        "web_fetch" => "⇣",
-        "web_search" => "⌕",
-        "lsp_diagnostics" => "✚",
-        "spawn_agent" => "◈",
+        "apply_patch" => glyphs::pick("✎", "e"),
+        "write_stdin" => glyphs::pick("↵", "<"),
+        "view_image" => glyphs::pick("▣", "#"),
+        "use_skill" => glyphs::pick("❏", "["),
+        "update_plan" => glyphs::pick("☑", "+"),
+        "get_context_remaining" => glyphs::pick("◔", "o"),
+        "memory" => glyphs::pick("▥", "#"),
+        "ready" => glyphs::pick("✓", "+"),
+        "web_fetch" => glyphs::pick("⇣", "v"),
+        "web_search" => glyphs::pick("⌕", "f"),
+        "lsp_diagnostics" => glyphs::pick("✚", "+"),
+        "spawn_agent" => glyphs::pick("◈", "*"),
         "request_user_input" => "?",
-        "tool_search" => "⌗",
-        name if name.starts_with("mcp_") => "⊞",
-        name if name.starts_with(eix_core::PLUGIN_TOOL_PREFIX) => "❖",
-        _ => "◇",
+        "tool_search" => glyphs::pick("⌗", "#"),
+        name if name.starts_with("mcp_") => glyphs::pick("⊞", "#"),
+        name if name.starts_with(eix_core::PLUGIN_TOOL_PREFIX) => glyphs::pick("❖", "*"),
+        _ => glyphs::current().note,
     }
 }
 
@@ -2630,14 +2692,16 @@ fn command_icon(command: &str) -> &'static str {
 
 fn program_icon(program: &str) -> Option<&'static str> {
     match program {
-        "cat" | "bat" | "sed" | "head" | "tail" | "nl" | "less" | "more" | "awk" => Some("▤"),
-        "rg" | "grep" | "ag" | "ack" => Some("⌕"),
-        "find" | "fd" | "ls" | "tree" | "eza" | "exa" => Some("▦"),
-        "cargo" | "make" | "cmake" | "rustc" | "npm" | "pnpm" | "yarn" | "pytest" | "go" => {
-            Some("⚒")
+        "cat" | "bat" | "sed" | "head" | "tail" | "nl" | "less" | "more" | "awk" => {
+            Some(glyphs::pick("▤", "#"))
         }
-        "curl" | "wget" => Some("⇄"),
-        "git" => Some("⑂"),
+        "rg" | "grep" | "ag" | "ack" => Some(glyphs::pick("⌕", "f")),
+        "find" | "fd" | "ls" | "tree" | "eza" | "exa" => Some(glyphs::pick("▦", "#")),
+        "cargo" | "make" | "cmake" | "rustc" | "npm" | "pnpm" | "yarn" | "pytest" | "go" => {
+            Some(glyphs::pick("⚒", "w"))
+        }
+        "curl" | "wget" => Some(glyphs::pick("⇄", "~")),
+        "git" => Some(glyphs::current().worktree),
         _ => None,
     }
 }
@@ -3243,7 +3307,7 @@ mod tests {
         assert_eq!(command("ls -la"), "▦");
         assert_eq!(command("cargo test -p eix-tui"), "⚒");
         assert_eq!(command("curl https://example.com"), "⇄");
-        assert_eq!(command("/usr/bin/git status"), "⑂");
+        assert_eq!(command("/usr/bin/git status"), glyphs::current().worktree);
         assert_eq!(command("./scripts/deploy.sh"), ">_");
         assert_eq!(command(""), ">_");
         // Chains look past `cd` and wrappers to the program that does the work.
@@ -3251,7 +3315,7 @@ mod tests {
             command("cd /home/shiyi/git/eix && rg -n 'pub struct' -A 12 src"),
             "⌕"
         );
-        assert_eq!(command("sudo git status"), "⑂");
+        assert_eq!(command("sudo git status"), glyphs::current().worktree);
         assert_eq!(command("FOO=1 cargo test"), "⚒");
         // Compound commands: the header clause is skipped and the loop body
         // decides the icon.
@@ -3282,10 +3346,13 @@ mod tests {
 
     #[test]
     fn icon_cell_keeps_a_two_cell_column() {
-        assert_eq!(glyphs::width(THINKING_ICON), 1);
+        assert_eq!(glyphs::width(thinking_icon()), 1);
         assert_eq!(glyphs::width(icon_cell("▤").as_str()), 3);
         assert_eq!(glyphs::width(icon_cell(">_").as_str()), 3);
-        assert_eq!(glyphs::width(icon_cell("⑂").as_str()), 3);
+        assert_eq!(
+            glyphs::width(icon_cell(glyphs::current().worktree).as_str()),
+            3
+        );
     }
 
     #[test]
@@ -3407,7 +3474,7 @@ mod tests {
         );
         let text = all_text(&out);
         assert!(
-            text.contains(&format!("{THINKING_ICON} Thinking…")),
+            text.contains(&format!("{} Thinking…", thinking_icon())),
             "{text}"
         );
     }

@@ -151,7 +151,7 @@ fn subagent_card_shows_streamed_thinking() {
     assert!(
         running.contains(&format!(
             "{} Thinking…",
-            crate::tui::transcript::THINKING_ICON
+            crate::tui::transcript::thinking_icon()
         )),
         "{running}"
     );
@@ -184,14 +184,14 @@ fn subagent_card_shows_streamed_thinking() {
     assert!(
         !stored.contains(&format!(
             "{} Thinking…",
-            crate::tui::transcript::THINKING_ICON
+            crate::tui::transcript::thinking_icon()
         )),
         "{stored}"
     );
     assert!(
         stored.contains(&format!(
             "{} reading the parser, then the lexer",
-            crate::tui::transcript::THINKING_ICON
+            crate::tui::transcript::thinking_icon()
         )),
         "{stored}"
     );
@@ -2967,7 +2967,7 @@ fn a_coordinator_row_carries_its_badge() {
 
     // The only thing that distinguishes a coordinator is the badge; the rest of
     // the row is an ordinary session row.
-    assert_eq!(origin_marker(&coordinator), COORDINATOR_MARK);
+    assert_eq!(origin_marker(&coordinator), coordinator_mark());
     assert_eq!(origin_marker(&worker), "");
 }
 
@@ -3021,7 +3021,7 @@ fn a_coordinator_pane_is_titled_with_its_badge() {
 
     let rendered = render_text(&mut app, 80, 20);
     assert!(
-        rendered.contains(COORDINATOR_MARK),
+        rendered.contains(coordinator_mark()),
         "the pane title must say this session coordinates: {rendered}"
     );
 }

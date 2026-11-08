@@ -140,7 +140,14 @@ impl App {
             let gap = inner.saturating_sub(marker_width + name_width + desc_width);
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!(" {} ", if selected { "❯" } else { " " }),
+                    format!(
+                        " {} ",
+                        if selected {
+                            glyphs::current().selected
+                        } else {
+                            " "
+                        }
+                    ),
                     marker_style,
                 ),
                 Span::styled(name, name_style),
@@ -157,7 +164,7 @@ impl App {
         ));
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(accent).bg(panel))
             .style(Style::default().bg(panel))
             .title_style(Style::default().bg(panel))
@@ -288,7 +295,7 @@ impl App {
 
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(warn).bg(panel))
             .style(Style::default().bg(panel))
             .title(Span::styled(
@@ -460,7 +467,11 @@ impl App {
 
         let mut lines: Vec<Line> = Vec::new();
         for (index, item) in inbox.items.iter().enumerate() {
-            let marker = if index == inbox.cursor { "▸ " } else { "  " };
+            let marker = if index == inbox.cursor {
+                glyphs::pick("▸ ", "> ")
+            } else {
+                "  "
+            };
             let kind = match item.kind {
                 PendingKind::Tool => "tool",
                 PendingKind::Patch => "patch",
@@ -816,7 +827,7 @@ impl App {
                         .bg(composer_selection(theme))
                         .add_modifier(Modifier::BOLD),
                 )
-                .highlight_symbol("› ");
+                .highlight_symbol(glyphs::pick("› ", "> "));
             let mut state = ListState::default().with_selected(Some(selected - start));
             frame.render_stateful_widget(list, list_area, &mut state);
         }
@@ -886,15 +897,19 @@ impl App {
                     .filter_map(|&index| agents.get(index))
                     .map(|(_, agent)| {
                         let (dot, label, color) = match agent.status {
-                            transcript::SubagentStatus::Running => {
-                                ("◐", "running", composer_accent(self.theme))
-                            }
+                            transcript::SubagentStatus::Running => (
+                                glyphs::current().running,
+                                "running",
+                                composer_accent(self.theme),
+                            ),
                             transcript::SubagentStatus::Completed => {
-                                ("●", "done", composer_success(self.theme))
+                                (glyphs::current().ok, "done", composer_success(self.theme))
                             }
-                            transcript::SubagentStatus::Failed => {
-                                ("✗", "failed", composer_danger(self.theme))
-                            }
+                            transcript::SubagentStatus::Failed => (
+                                glyphs::current().failed,
+                                "failed",
+                                composer_danger(self.theme),
+                            ),
                         };
                         let mut detail = transcript::last_activity(agent).unwrap_or_default();
                         if detail.is_empty() {
@@ -947,9 +962,10 @@ impl App {
                                 format!("{} ", pane + 1),
                                 Style::default().fg(composer_accent(self.theme)),
                             ),
-                            None => {
-                                Span::styled("· ", Style::default().fg(composer_muted(self.theme)))
-                            }
+                            None => Span::styled(
+                                glyphs::pick("· ", "- "),
+                                Style::default().fg(composer_muted(self.theme)),
+                            ),
                         };
                         // A background pane that finished its turn is green
                         // here too, so the picker matches the tab strip.
@@ -1041,7 +1057,7 @@ impl App {
                     .map(|item| {
                         if kind == PickerKind::Commands && is_command_header(item) {
                             return ListItem::new(Line::from(Span::styled(
-                                format!("▍ {}", item.label),
+                                format!("{} {}", glyphs::current().caret, item.label),
                                 Style::default()
                                     .fg(composer_accent(self.theme))
                                     .add_modifier(Modifier::BOLD),
@@ -1071,7 +1087,7 @@ impl App {
                         // filtering: it belongs to the row, not the cursor.
                         if kind == PickerKind::Diff && picker.marks.contains(&item.value) {
                             spans.push(Span::styled(
-                                "✓ ",
+                                glyphs::pick("✓ ", "+ "),
                                 Style::default()
                                     .fg(composer_success(self.theme))
                                     .add_modifier(Modifier::BOLD),
@@ -1573,7 +1589,14 @@ fn draw_suggestion_panel(
         let gap = inner.saturating_sub(marker_width + name_width + desc_width);
         lines.push(Line::from(vec![
             Span::styled(
-                format!(" {} ", if selected { "❯" } else { " " }),
+                format!(
+                    " {} ",
+                    if selected {
+                        glyphs::current().selected
+                    } else {
+                        " "
+                    }
+                ),
                 marker_style,
             ),
             Span::styled(name, name_style),
@@ -1590,7 +1613,7 @@ fn draw_suggestion_panel(
     ));
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+        .border_set(glyphs::border_set())
         .border_style(Style::default().fg(accent).bg(panel))
         .style(Style::default().bg(panel))
         .title_style(Style::default().bg(panel))
@@ -1630,7 +1653,10 @@ fn subagent_preview(
         format!("call        {}", agent.call_id),
         format!("events      {}", agent.events.len()),
         String::new(),
-        "── live activity ──".to_string(),
+        format!(
+            "{rule} live activity {rule}",
+            rule = glyphs::repeat_to(glyphs::current().rule, 2)
+        ),
     ] {
         preview.lines.push(Line::from(line));
     }
@@ -1646,13 +1672,17 @@ fn subagent_preview(
         preview.lines.push(Line::from(""));
         preview.lines.push(Line::from(format!(
             "{} Thinking…",
-            crate::tui::transcript::THINKING_ICON
+            crate::tui::transcript::thinking_icon()
         )));
         append_markdown_preview(&mut preview, &agent.reasoning, width, theme, base);
     }
     if !agent.text.trim().is_empty() {
         preview.lines.push(Line::from(""));
-        preview.lines.push(Line::from("✎ Answer…"));
+        preview.lines.push(Line::from(format!(
+            "{} Answer{}",
+            glyphs::pick("✎", "e"),
+            glyphs::current().ellipsis
+        )));
         append_markdown_preview(&mut preview, &agent.text, width, theme, base);
     }
     if let Some(error) = agent
@@ -1819,7 +1849,11 @@ fn unified_review_body(
             let focused = index == cursor;
             for (line_index, line) in hunk.lines.iter().enumerate() {
                 if line_index == 0 {
-                    let marker = if focused { "▸ " } else { "  " };
+                    let marker = if focused {
+                        glyphs::pick("▸ ", "> ")
+                    } else {
+                        "  "
+                    };
                     let check = if selected { "[x] " } else { "[ ] " };
                     let style = if focused {
                         Style::default()

@@ -19,6 +19,113 @@ fn truncate_uses_cell_width() {
     assert_eq!(truncate("abc", 10), "abc");
 }
 
+/// A transcript like the one in the report: CJK prose, an emoji, a combining
+/// mark and a long unbroken tail. Every rendered row must fit the pane, because
+/// a row one cell too wide loses the tail of the line after it.
+#[test]
+fn a_cjk_transcript_fits_the_pane_in_both_glyph_sets() {
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::UserMessage,
+            serde_json::json!({
+                "text": "演进顺序需要新 worktree，自动保留为互斥的最近一次尝试"
+            }),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::AssistantMessage,
+            serde_json::json!({
+                "text": "会被自动保留为互斥的最近一次尝试，世界 🖼 e\u{301}cole 的图像需要新 work",
+                "model": "deepseek-v4.1-flash",
+                "reasoning": "先看 演进顺序 再决定 🖼 的宽度",
+            }),
+        ),
+    ];
+    for mode in [eix_core::GlyphMode::Ascii, eix_core::GlyphMode::Unicode] {
+        for ambiguous in [false, true] {
+            glyphs::with_set(mode, || {
+                glyphs::with_ambiguous_wide(ambiguous, || {
+                    for width in [24usize, 33, 40] {
+                        let rendered = crate::tui::transcript::render_events(
+                            &events,
+                            width,
+                            Theme::default(),
+                            None,
+                        );
+                        for line in &rendered.lines {
+                            let cells = glyphs::line_width(line);
+                            assert!(
+                                cells <= width,
+                                "{mode:?} ambiguous={ambiguous} width={width}: {cells} cells in {:?}",
+                                line_text(line)
+                            );
+                        }
+                    }
+                });
+            });
+        }
+    }
+}
+
+/// The chrome of a full frame, once per glyph set. The ASCII set must not leave
+/// a decorative rune behind, and neither set may paint a private-use scalar:
+/// those are the `.notdef` boxes the font could not draw.
+#[test]
+fn the_frame_chrome_matches_the_glyph_set() {
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::UserMessage,
+        serde_json::json!({"text": "演进顺序 需要新 worktree"}),
+    )];
+
+    let unicode = glyphs::with_set(eix_core::GlyphMode::Unicode, || {
+        let mut app = app_with_cjk_transcript(events.clone());
+        render_text(&mut app, 60, 20)
+    });
+    // The Unicode set keeps the pointer and the separator dot.
+    assert!(unicode.contains('▸') || unicode.contains('·'), "{unicode}");
+
+    let ascii = glyphs::with_set(eix_core::GlyphMode::Ascii, || {
+        let mut app = app_with_cjk_transcript(events);
+        render_text(&mut app, 60, 20)
+    });
+    for rune in [
+        '▸', '❯', '◆', '⑂', '▍', '⚠', '⏳', '◎', '─', '│', '╭', '·', '…',
+    ] {
+        assert!(
+            !ascii.contains(rune),
+            "ASCII frame still paints {rune:?}: {ascii}"
+        );
+    }
+    // The CJK content itself survives; only chrome is transliterated. A wide
+    // scalar owns two buffer cells, so the frame shows a gap between glyphs.
+    let compact: String = ascii.chars().filter(|ch| *ch != ' ').collect();
+    assert!(compact.contains("演进顺序"), "{ascii}");
+
+    for rendered in [&unicode, &ascii] {
+        for ch in rendered.chars() {
+            assert!(
+                !('\u{e000}'..='\u{f8ff}').contains(&ch),
+                "private-use glyph reached the frame: {rendered}"
+            );
+        }
+    }
+}
+
+fn app_with_cjk_transcript(events: Vec<SessionEvent>) -> App {
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(
+        Session::new("s1", "coordinator", "/tmp/eix-cjk"),
+        events,
+    ));
+    app.connected = true;
+    app
+}
+
 #[test]
 fn tabs_clipped_by_the_strip_have_no_hit_box() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -199,7 +306,7 @@ fn live_thinking_collapses_once_the_answer_starts() {
     });
     let rendered = render_transcript(&view, 40);
     assert!(
-        rendered.contains(crate::tui::transcript::THINKING_ICON) && rendered.contains("Thinking"),
+        rendered.contains(crate::tui::transcript::thinking_icon()) && rendered.contains("Thinking"),
         "{rendered}"
     );
     assert!(!rendered.contains("thinking out loud"), "{rendered}");

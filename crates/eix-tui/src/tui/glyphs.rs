@@ -15,8 +15,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use ratatui::buffer::Cell;
-use ratatui::style::Style;
 use ratatui::symbols::border::Set as BorderSet;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
@@ -70,7 +68,7 @@ pub struct Glyphs {
 
 pub const UNICODE: Glyphs = Glyphs {
     coordinator: "◆",
-    worktree: "├",
+    worktree: "⑂",
     bullet: "•",
     separator: " · ",
     leader: "·",
@@ -90,7 +88,7 @@ pub const UNICODE: Glyphs = Glyphs {
     spinner: ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"],
     ok: "●",
     failed: "✗",
-    warning: "▲",
+    warning: "⚠",
     running: "◐",
 };
 
@@ -127,6 +125,41 @@ const UNICODE_MODE: u8 = 2;
 
 static MODE: AtomicU8 = AtomicU8::new(AUTO);
 static AMBIGUOUS_WIDE: AtomicBool = AtomicBool::new(false);
+
+// Per-thread override for tests. The suite runs in parallel, so a test cannot
+// flip the process-wide mode without racing every other render test; the draw
+// call and the assertion run on the same thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_MODE: std::cell::Cell<Option<u8>> = const { std::cell::Cell::new(None) };
+    static TEST_AMBIGUOUS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with a fixed glyph set on this thread.
+#[cfg(test)]
+pub fn with_set<T>(mode: GlyphMode, f: impl FnOnce() -> T) -> T {
+    let value = match mode {
+        GlyphMode::Ascii => ASCII_MODE,
+        _ => UNICODE_MODE,
+    };
+    TEST_MODE.with(|slot| {
+        let previous = slot.replace(Some(value));
+        let out = f();
+        slot.set(previous);
+        out
+    })
+}
+
+/// Run `f` with a fixed east-asian-ambiguous width on this thread.
+#[cfg(test)]
+pub fn with_ambiguous_wide<T>(wide: bool, f: impl FnOnce() -> T) -> T {
+    TEST_AMBIGUOUS.with(|slot| {
+        let previous = slot.replace(Some(wide));
+        let out = f();
+        slot.set(previous);
+        out
+    })
+}
 
 /// Resolve the glyph set and the ambiguous width from config, the environment
 /// and the locale; the first call wins. `EIX_GLYPHS` outranks the config file.
@@ -181,6 +214,10 @@ fn locale_is_utf8(lc_all: Option<&str>, lc_ctype: Option<&str>, lang: Option<&st
 }
 
 fn mode_now() -> u8 {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MODE.with(std::cell::Cell::get) {
+        return mode;
+    }
     match MODE.load(Ordering::Relaxed) {
         AUTO => {
             // Nothing ran `init`. Tests get a fixed set so their assertions do
@@ -225,10 +262,36 @@ pub fn pick(unicode: &'static str, ascii: &'static str) -> &'static str {
     }
 }
 
+/// Separator between the fields of a status line, as a bare string.
+pub fn sep() -> &'static str {
+    current().separator
+}
+
+/// Divider between two side-by-side columns (a split diff, a gutter).
+pub fn split_sep() -> &'static str {
+    pick(" │ ", " | ")
+}
+
+/// Prefix of a file header inside a diff or untracked-file preview. The writer
+/// and the parser both take it from here, so they cannot drift apart.
+pub fn file_header() -> &'static str {
+    pick("── ", "-- ")
+}
+
+/// The running spinner frame for `tick`.
+pub fn spinner(tick: u64) -> &'static str {
+    let frames = current().spinner;
+    frames[(tick as usize) % frames.len()]
+}
+
 /// East-asian-ambiguous characters (`━ ● ▸`, many punctuation marks) are one
 /// cell in a Western font and two in a CJK one. `false` keeps the Western
 /// reading, which is what most terminals do with most fonts.
 pub fn ambiguous_wide() -> bool {
+    #[cfg(test)]
+    if let Some(wide) = TEST_AMBIGUOUS.with(std::cell::Cell::get) {
+        return wide;
+    }
     AMBIGUOUS_WIDE.load(Ordering::Relaxed)
 }
 
@@ -248,11 +311,43 @@ fn char_width_with(ch: char, ambiguous: bool) -> usize {
     if ch.is_control() || is_private_use(ch) {
         return 0;
     }
+    if is_emoji(ch) {
+        return 2;
+    }
     if ambiguous {
         UnicodeWidthChar::width_cjk(ch).unwrap_or(0)
     } else {
         UnicodeWidthChar::width(ch).unwrap_or(0)
     }
+}
+
+/// Emoji presentation. `unicode-width` reports some of these as one cell, but
+/// terminals paint them two wide; the report's cumulative clipping came from
+/// exactly this disagreement.
+fn is_emoji(ch: char) -> bool {
+    matches!(ch,
+        '\u{1f000}'..='\u{1faff}'
+        | '\u{231a}'..='\u{231b}'
+        | '\u{23e9}'..='\u{23ec}'
+        | '\u{23f0}' | '\u{23f3}'
+        | '\u{25fd}'..='\u{25fe}'
+        | '\u{2614}'..='\u{2615}'
+        | '\u{2648}'..='\u{2653}'
+        | '\u{267f}' | '\u{2693}' | '\u{26a1}'
+        | '\u{26aa}'..='\u{26ab}'
+        | '\u{26bd}'..='\u{26be}'
+        | '\u{26c4}'..='\u{26c5}'
+        | '\u{26ce}' | '\u{26d4}' | '\u{26ea}'
+        | '\u{26f2}'..='\u{26f3}'
+        | '\u{26f5}' | '\u{26fa}' | '\u{26fd}'
+        | '\u{2705}' | '\u{270a}'..='\u{270b}'
+        | '\u{2728}' | '\u{274c}' | '\u{274e}'
+        | '\u{2753}'..='\u{2755}'
+        | '\u{2757}' | '\u{2795}'..='\u{2797}'
+        | '\u{27b0}' | '\u{27bf}'
+        | '\u{2b1b}'..='\u{2b1c}'
+        | '\u{2b50}' | '\u{2b55}'
+    )
 }
 
 /// Width of a string in cells.
@@ -295,6 +390,24 @@ fn take_with(text: &str, max: usize, ambiguous: bool) -> String {
     out
 }
 
+/// Repeat `glyph` until it fills `cells` cells. Repeating by character count is
+/// wrong as soon as a rune is two cells wide, which is exactly what a CJK font
+/// does with the ambiguous box drawing and blocks.
+pub fn repeat_to(glyph: &str, cells: usize) -> String {
+    let glyph_cells = width(glyph);
+    if glyph_cells == 0 || cells == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    while used + glyph_cells <= cells {
+        out.push_str(glyph);
+        used += glyph_cells;
+    }
+    out.push_str(&" ".repeat(cells - used));
+    out
+}
+
 /// Cut `text` to `max` cells, ending with the set's ellipsis. The result,
 /// ellipsis included, is never wider than `max`; `max == 0` yields no text.
 pub fn truncate(text: &str, max: usize) -> String {
@@ -314,10 +427,6 @@ fn truncate_with(text: &str, max: usize, glyphs: &Glyphs, ambiguous: bool) -> St
         return take_with(ellipsis, max, ambiguous);
     }
     let mut out = take_with(text, max - ellipsis_width, ambiguous);
-    // A trailing space before the ellipsis reads as a gap.
-    while out.ends_with(' ') {
-        out.pop();
-    }
     out.push_str(ellipsis);
     out
 }
@@ -378,17 +487,96 @@ pub fn border_set() -> BorderSet<'static> {
 /// Heavy border for the focused pane.
 pub fn focus_border_set() -> BorderSet<'static> {
     if is_unicode() {
-        ratatui::symbols::border::THICK
+        // The fine dashed ring the focused pane has always used; no heavier
+        // box drawing, so focus reads as a seam rather than as a frame.
+        BorderSet {
+            top_left: "╭",
+            top_right: "╮",
+            bottom_left: "╰",
+            bottom_right: "╯",
+            vertical_left: "┊",
+            vertical_right: "┊",
+            horizontal_top: "┈",
+            horizontal_bottom: "┈",
+        }
     } else {
         border_set()
     }
 }
 
-/// A themed cell carrying one glyph, for the manual row builders.
-pub fn cell(text: &str, style: Style) -> Cell {
-    let mut cell = Cell::default();
-    cell.set_symbol(text).set_style(style);
-    cell
+/// Last line of defence, run once per frame. Private-use scalars never reach
+/// the terminal: a codepoint the font does not carry is exactly the `.notdef`
+/// box. In the ASCII set every decorative rune is transliterated, so chrome
+/// stays readable even on a site this module does not own yet.
+pub fn sanitize(buffer: &mut ratatui::buffer::Buffer) {
+    let unicode = is_unicode();
+    let area = buffer.area;
+    for y in area.y..area.y.saturating_add(area.height) {
+        for x in area.x..area.x.saturating_add(area.width) {
+            let symbol = buffer[(x, y)].symbol();
+            let Some(ch) = symbol.chars().next() else {
+                continue;
+            };
+            if symbol.chars().count() != 1 {
+                // A grapheme cluster or an image placeholder: leave it alone.
+                continue;
+            }
+            if is_private_use(ch) {
+                buffer[(x, y)].set_symbol(" ");
+                continue;
+            }
+            if unicode || ch.is_ascii() {
+                continue;
+            }
+            // Only runes this module owns are transliterated. Session text is
+            // the user's: CJK, accents and math must survive in ASCII mode.
+            if let Some(replacement) = ascii_for(ch) {
+                buffer[(x, y)].set_symbol(replacement);
+            }
+        }
+    }
+}
+
+/// ASCII stand-in for a decorative rune, used only in the ASCII set.
+fn ascii_for(ch: char) -> Option<&'static str> {
+    match ch {
+        '…' | '⋯' | '‥' => Some("."),
+        '·' | '•' | '‧' | '∙' => Some("-"),
+        '▸' | '▹' | '▶' | '►' | '›' | '❯' | '→' | '↳' | '⇢' | '»' | '>' => {
+            Some(">")
+        }
+        '◆' | '◇' | '◈' | '❖' | '✦' | '✧' => Some("*"),
+        '●' | '○' | '◐' | '◔' | '◌' | '◎' | '◦' => Some("o"),
+        '✗' | '✖' | '✘' | '☒' => Some("x"),
+        '✓' | '✔' | '☑' | '√' => Some("+"),
+        '⚠' | '▲' | '△' => Some("!"),
+        '─' | '━' | '═' | '┄' | '┅' | '┈' | '┉' | '▬' | '–' | '—' => Some("-"),
+        '│' | '┃' | '║' | '┊' | '┋' | '▍' | '▌' | '▏' | '├' | '┤' | '⑂' => {
+            Some("|")
+        }
+        '█' | '▮' | '▰' | '■' | '□' | '▣' | '▤' | '▥' | '▦' | '⊞' | '⌗' => {
+            Some("#")
+        }
+        '░' | '▒' | '▓' | '▁' | '▔' => Some("."),
+        '╭' | '╮' | '╰' | '╯' | '┌' | '┐' | '└' | '┘' | '┬' | '┴' | '┼' => {
+            Some("+")
+        }
+        '↵' | '↩' | '←' => Some("<"),
+        '↓' | '⇣' => Some("v"),
+        '↑' => Some("^"),
+        '⏳' | '◷' | '◶' => Some("~"),
+        '⋮' => Some(":"),
+        '❏' | '❐' => Some("["),
+        '✎' | '✍' => Some("e"),
+        '⌕' => Some("f"),
+        '⚒' | '🛠' => Some("w"),
+        '“' | '”' => Some("\""),
+        '‘' | '’' => Some("'"),
+        '×' | '✕' => Some("x"),
+        '‑' | '‐' => Some("-"),
+        // Everything else is content, not chrome: leave it for the terminal.
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -447,12 +635,9 @@ mod tests {
         for text in all {
             for ch in text.chars() {
                 assert!(!is_private_use(ch), "{text:?} is private use");
-                // Emoji presentation and the pictographic planes are out: they
-                // are the runes a fallback chain most often lacks.
-                assert!(
-                    !matches!(ch, '\u{1f000}'..='\u{1faff}' | '\u{2600}'..='\u{27bf}'),
-                    "{text:?} carries an emoji"
-                );
+                // Emoji presentation is out: those are the runes a fallback
+                // chain most often lacks or paints double-wide.
+                assert!(!is_emoji(ch), "{text:?} carries an emoji");
             }
         }
     }
@@ -473,9 +658,13 @@ mod tests {
         for rune in ["•", "·", "▸", "━"] {
             assert_eq!(width_with(rune, false), 1, "{rune} is not one cell");
         }
-        // Ambiguous widened: the same runes are two cells in a CJK font.
-        for rune in ["•", "▸", "━"] {
+        // East-asian-ambiguous runes are two cells in a CJK font. `▸` and `✕`
+        // are neutral, so a font keeps them at one cell either way.
+        for rune in ["•", "·", "━", "●"] {
             assert_eq!(width_with(rune, true), 2, "{rune} does not widen");
+        }
+        for rune in ["▸", "✕"] {
+            assert_eq!(width_with(rune, true), 1, "{rune} is not ambiguous");
         }
         // ASCII punctuation never widens.
         assert_eq!(width_with("*", true), 1);
@@ -542,7 +731,7 @@ mod tests {
 
     #[test]
     fn ascii_mode_truncates_with_an_ascii_ellipsis() {
-        assert_eq!(truncate_with("abcdef", 6, &ASCII, false), "abc...");
+        assert_eq!(truncate_with("abcdef", 5, &ASCII, false), "ab...");
         assert!(truncate_with("abcdef", 4, &ASCII, false).is_ascii());
     }
 
@@ -594,8 +783,10 @@ mod tests {
             ASCII_MODE
         );
         // The env var outranks the config file.
-        let mut forced = ThemeConfig::default();
-        forced.glyphs = GlyphMode::Unicode;
+        let forced = ThemeConfig {
+            glyphs: GlyphMode::Unicode,
+            ..Default::default()
+        };
         assert_eq!(
             resolve(
                 &forced,

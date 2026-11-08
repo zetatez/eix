@@ -356,10 +356,9 @@ fn transcript_renders_chat_turns_and_thinking() {
         user.starts_with(' ') && user.contains("│ hi there │"),
         "user turn should be a right-aligned bubble: {user:?}"
     );
-    assert!(lines
-        .iter()
-        .any(|line| line.contains(crate::tui::transcript::THINKING_ICON)
-            && line.contains("Thinking")));
+    assert!(lines.iter().any(
+        |line| line.contains(crate::tui::transcript::thinking_icon()) && line.contains("Thinking")
+    ));
     // Stored thinking is collapsed by default.
     assert!(!rendered.contains("pondering"));
     let mut view = view;
@@ -384,7 +383,7 @@ fn user_messages_render_in_a_bubble() {
     assert!(rendered.contains("│ hi there │"), "{rendered}");
     assert!(rendered.contains("╰"), "{rendered}");
     assert!(
-        lines.iter().all(|line| glyphs::width(*line) == 38),
+        lines.iter().all(|line| glyphs::width(line) == 38),
         "{rendered:?}"
     );
     assert!(!rendered.contains("you>"), "{rendered}");

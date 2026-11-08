@@ -13,7 +13,10 @@ use ratatui::text::{Line, Span};
 use super::syntax::{luminance, rgb, CodeHighlighter};
 use super::theme::Theme;
 
-const SEPARATOR: &str = " │ ";
+/// Column divider between the old and new side of a side-by-side diff.
+fn separator() -> &'static str {
+    glyphs::split_sep()
+}
 const MIN_TEXT_WIDTH: usize = 6;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +68,7 @@ pub(super) fn highlight_diff(
         let line = expanded.as_str();
         // File header for one untracked file, written by the git changes window
         // as `── ? src/a.rs`; the path is what the highlighter needs.
-        if let Some(rest) = line.strip_prefix("── ") {
+        if let Some(rest) = line.strip_prefix(glyphs::file_header()) {
             if let Some(path) = rest.split_whitespace().last() {
                 old = Some(CodeHighlighter::new(path, theme));
                 new = Some(CodeHighlighter::new(path, theme));
@@ -475,7 +478,7 @@ pub(super) fn diff_base(theme: Theme) -> Color {
 fn layout(rows: &[DiffRow], width: usize, indent: &str) -> Option<(usize, usize)> {
     let indent_width = glyphs::width(indent);
     let available = width.saturating_sub(indent_width);
-    let separator_width = glyphs::width(SEPARATOR);
+    let separator_width = glyphs::width(separator());
     let col_width = available.saturating_sub(separator_width) / 2;
     let max_no = rows
         .iter()
@@ -590,7 +593,11 @@ impl DiffRenderer {
             let checked = index
                 .and_then(|index| selected.get(index).copied())
                 .unwrap_or(true);
-            let marker = if focused { "▸ " } else { "  " };
+            let marker = if focused {
+                glyphs::pick("▸ ", "> ")
+            } else {
+                "  "
+            };
             let check = if checked { "[x] " } else { "[ ] " };
             let style = if focused {
                 Style::default()
@@ -613,7 +620,7 @@ impl DiffRenderer {
 
     fn file_line(&self, path: &str) -> Line<'static> {
         self.full_line(
-            &format!("── {path}"),
+            &format!("{}{path}", glyphs::file_header()),
             Style::default()
                 .fg(self.theme.function.unwrap_or(Color::Cyan))
                 .add_modifier(Modifier::BOLD),
@@ -671,7 +678,7 @@ impl DiffRenderer {
             self.theme,
         ));
         spans.push(Span::styled(
-            SEPARATOR,
+            separator(),
             Style::default()
                 .fg(self.theme.comment.unwrap_or(Color::DarkGray))
                 .bg(self.base_bg),

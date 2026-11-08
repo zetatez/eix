@@ -504,6 +504,15 @@ enabled = true
 [theme]
 preset = "light-eix"
 
+# Decorative glyphs: "auto" (default), "ascii" or "unicode". Auto picks ASCII
+# when the locale is not UTF-8 (LC_ALL > LC_CTYPE > LANG) or TERM=dumb, and
+# Unicode otherwise. `EIX_GLYPHS=ascii|unicode` overrides this key.
+# glyphs = "auto"
+
+# A CJK font renders east-asian-ambiguous characters (─ ● ▸) double-wide.
+# Set this when the UI's rules and bullets look one cell too narrow.
+# ambiguous_wide = false
+
 # Define your own named palettes under [theme.custom.<name>] and select one
 # with `preset`. Every slot takes a color name, `#rrggbb`, or a 0-255 ANSI
 # index; an omitted slot falls back to that element's built-in color. Custom

@@ -390,6 +390,18 @@ as the same swell under sun and at night.
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.
 
+`[theme] glyphs` picks the decorative rune set: `"auto"` (default), `"ascii"` or `"unicode"`.
+Auto uses Unicode when the locale is UTF-8 (`LC_ALL`, then `LC_CTYPE`, then `LANG`) and `TERM` is
+not `dumb`, and ASCII otherwise; `EIX_GLYPHS=ascii|unicode` overrides the key. Unicode is restricted
+to characters a plain monospace font carries (box drawing, `·`, `•`, `▸`, `…`), never Nerd Font
+private-use scalars or emoji, so a missing font no longer paints empty boxes. ASCII keeps every
+decorative rune under 0x7f (`| - + * > ...`).
+
+`[theme] ambiguous_wide` (default `false`) reads east-asian-ambiguous characters such as `─`, `●`
+and `▸` as two cells. Set it when a CJK font renders them double-wide and the UI's rules, bullets
+and borders look a cell too narrow; the TUI measures and truncates with the same table in either
+mode.
+
 `[layout] enabled` chooses which pane layouts are available and the order `Space l` cycles
 through them. The list is both the enabled set and the walk order; names are matched
 case-insensitively and `_` works in place of `-`. All eight layouts are enabled by default, in

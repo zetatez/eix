@@ -317,7 +317,10 @@ fn leader_row(
     let mut spans = vec![Span::styled(label, label_style)];
     if gap >= 3 {
         spans.push(Span::raw(" "));
-        spans.push(Span::styled("·".repeat(gap - 2), leader_style));
+        spans.push(Span::styled(
+            glyphs::repeat_to(glyphs::current().leader, gap - 2),
+            leader_style,
+        ));
         spans.push(Span::raw(" "));
     } else {
         // Too tight for a leader: the gap becomes plain padding, which still
@@ -541,8 +544,9 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         rows.push(metric_row(
             "trim",
             format!(
-                "{}→{}",
+                "{}{}{}",
                 human(data.untrimmed_tokens),
+                glyphs::current().arrow,
                 human(data.total_tokens)
             ),
             width,
@@ -565,7 +569,7 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
                 continue;
             }
             spans.push(Span::styled(
-                "█".repeat(count),
+                glyphs::repeat_to(glyphs::current().block_full, count),
                 style(SECTOR_COLORS[index % SECTOR_COLORS.len()]),
             ));
         }
@@ -579,7 +583,7 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         for (index, sector) in data.sectors.iter().enumerate() {
             let color = SECTOR_COLORS[index % SECTOR_COLORS.len()];
             rows.push(leader_row(
-                &format!("■ {}", sector.name),
+                &format!("{} {}", glyphs::pick("■", "#"), sector.name),
                 style(color),
                 human(sector.tokens),
                 style(text),
@@ -684,7 +688,11 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             let mut spans = vec![Span::styled(
                 format!(
                     "{}{:<name_col$} ",
-                    if roomy { "└ " } else { "" },
+                    if roomy {
+                        glyphs::pick("└ ", "` ")
+                    } else {
+                        ""
+                    },
                     truncate(&tool.label, name_col)
                 ),
                 style(text),
@@ -710,8 +718,9 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             .max()
             .unwrap_or(1)
             .max(1);
+        let removed_mark = glyphs::pick("−", "-");
         let totals = format!(
-            "+{} −{}",
+            "+{} {removed_mark} {}",
             data.files.iter().map(|file| file.added).sum::<usize>(),
             data.files.iter().map(|file| file.removed).sum::<usize>()
         );
@@ -744,7 +753,11 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             let mut spans = vec![Span::styled(
                 format!(
                     "{}{:<name_col$} ",
-                    if roomy { "└ " } else { "" },
+                    if roomy {
+                        glyphs::pick("└ ", "` ")
+                    } else {
+                        ""
+                    },
                     truncate(&file.path, name_col)
                 ),
                 style(text),
@@ -752,13 +765,19 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
             if bars > 0 {
                 let (added, removed) = diff_cells(file.added, file.removed, largest, bars);
                 spans.push(Span::styled("+".repeat(added), style(ok)));
-                spans.push(Span::styled("−".repeat(removed), style(danger)));
+                spans.push(Span::styled(
+                    glyphs::repeat_to(glyphs::pick("−", "-"), removed),
+                    style(danger),
+                ));
             }
             rows.push(append_right_spans(
                 spans,
                 vec![
                     Span::styled(format!("+{:>added_col$} ", file.added), style(ok)),
-                    Span::styled(format!("−{:>removed_col$}", file.removed), style(danger)),
+                    Span::styled(
+                        format!("{}{:>removed_col$}", glyphs::pick("−", "-"), file.removed),
+                        style(danger),
+                    ),
                 ],
                 width,
             ));
@@ -831,8 +850,10 @@ fn bar(value: f64, width: usize) -> String {
     }
     let exact = value.clamp(0.0, 1.0) * width as f64;
     let whole = (exact.floor() as usize).min(width);
-    let mut out = "█".repeat(whole);
-    if whole < width {
+    let mut out = glyphs::repeat_to(glyphs::current().block_full, whole);
+    // A partial cell only exists in the Unicode set; the ASCII meter stays
+    // whole-cell, which is the same reading at one eighth less resolution.
+    if whole < width && glyphs::is_unicode() {
         let index = ((exact - whole as f64) * 8.0).round() as usize;
         out.push_str(PARTIAL[index.min(7)]);
     }
@@ -1238,7 +1259,11 @@ mod tests {
         // their spacing: a tool label can carry a ` · cmd` suffix, which is still
         // one row with one figure on the end.
         let mut tails: Vec<String> = data.tools.iter().map(|tool| duration(tool.ms)).collect();
-        tails.extend(data.files.iter().map(|file| format!("−{}", file.removed)));
+        tails.extend(
+            data.files
+                .iter()
+                .map(|file| format!("{}{}", glyphs::pick("−", "-"), file.removed)),
+        );
         for width in [MIN_WIDTH, 14, 22, 40, DEFAULT_WIDTH] {
             let rows = report(&data, Theme::default(), width);
             let mut ends = Vec::new();

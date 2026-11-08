@@ -147,6 +147,10 @@ impl App {
         self.expire_toasts(now);
         self.sync_status_toast();
         self.draw_toasts(frame, area);
+        // One last pass so a private-use or emoji cell can never reach the
+        // terminal, and the ASCII set stays 7-bit even on chrome this module
+        // does not own yet.
+        glyphs::sanitize(frame.buffer_mut());
     }
 
     /// Compact status icon shared by the pane title and the prompt header.
@@ -154,10 +158,8 @@ impl App {
     /// marks the end of a proof.
     pub(super) fn status_icon(&self, status: SessionStatus) -> String {
         match status {
-            SessionStatus::Idle => "□".to_string(),
-            SessionStatus::Running => {
-                RUNNING_SPINNER[(self.spinner as usize) % RUNNING_SPINNER.len()].to_string()
-            }
+            SessionStatus::Idle => glyphs::current().idle.to_string(),
+            SessionStatus::Running => glyphs::spinner(self.spinner).to_string(),
             _ => status.symbol().to_string(),
         }
     }
@@ -278,7 +280,7 @@ impl App {
             let marker = if attention {
                 "!"
             } else if unread {
-                "•"
+                glyphs::current().bullet
             } else {
                 ""
             };
@@ -321,7 +323,7 @@ impl App {
             spans.push(Span::styled(rest, style));
             if index + 1 < self.views.len() {
                 spans.push(Span::styled(
-                    "│",
+                    glyphs::current().vrule,
                     Style::default().fg(composer_border(theme)),
                 ));
                 column = column.saturating_add(1);
@@ -625,7 +627,7 @@ impl App {
         let marker = if attention {
             "!"
         } else if unread {
-            "•"
+            glyphs::current().bullet
         } else {
             ""
         };
@@ -651,7 +653,7 @@ impl App {
         }
         let mut block = Block::default().borders(borders);
         if focused {
-            block = block.border_set(PANE_FOCUS_BORDER);
+            block = block.border_set(glyphs::focus_border_set());
         }
         if let Some(background) = theme.background {
             border_style = border_style.bg(background);
@@ -673,7 +675,7 @@ impl App {
         // The coordinator badge rides on the title, so a coordinator pane is
         // recognisable at a glance without being a different kind of pane.
         let role = if view.session.is_coordinator() {
-            format!("{COORDINATOR_MARK} ")
+            format!("{} ", coordinator_mark())
         } else {
             String::new()
         };
@@ -896,7 +898,7 @@ impl App {
         );
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(accent).bg(background))
             .style(Style::default().bg(background))
             .title(Span::styled(
@@ -1070,14 +1072,15 @@ fn draw_retry_banner(frame: &mut Frame, area: Rect, retry: &RetryBanner, theme: 
     let muted = composer_muted(theme);
     let text = composer_text(theme);
 
+    let wait_glyph = glyphs::pick("⏳", "~");
     let (label, glyph) = match retry.kind.as_str() {
-        "rate_limited" => ("rate limited", "⏳"),
-        "quota" => ("quota / credits", "⏳"),
-        "auth" => ("authentication", "✖"),
-        "context_length" => ("context too long", "✖"),
-        "empty_response" => ("empty response", "…"),
-        "transient" => ("upstream error", "⚠"),
-        _ => ("retrying", "⚠"),
+        "rate_limited" => ("rate limited", wait_glyph),
+        "quota" => ("quota / credits", wait_glyph),
+        "auth" => ("authentication", glyphs::current().failed),
+        "context_length" => ("context too long", glyphs::current().failed),
+        "empty_response" => ("empty response", glyphs::current().ellipsis),
+        "transient" => ("upstream error", glyphs::current().warning),
+        _ => ("retrying", glyphs::current().warning),
     };
     // Recovery has no fixed denominator, so show the attempt alone rather than
     // a fraction that would imply a limit the daemon is not enforcing.
@@ -1094,8 +1097,8 @@ fn draw_retry_banner(frame: &mut Frame, area: Rect, retry: &RetryBanner, theme: 
     let filled = (retry.progress() * cells as f32).round() as usize;
     let bar = format!(
         "{}{}",
-        "█".repeat(filled.min(cells)),
-        "░".repeat(cells.saturating_sub(filled))
+        glyphs::repeat_to(glyphs::current().block_full, filled.min(cells)),
+        glyphs::repeat_to(glyphs::current().block_empty, cells.saturating_sub(filled),)
     );
     // The reason takes its own row, so it gets the full width instead of the
     // handful of cells the status line leaves. The row is dropped rather than

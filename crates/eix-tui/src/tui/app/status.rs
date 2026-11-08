@@ -75,7 +75,11 @@ impl App {
                     let distance = row.abs_diff(middle);
                     distance <= bars
                 });
-                let text = if filled { "█" } else { " " };
+                let text = if filled {
+                    glyphs::current().block_full
+                } else {
+                    " "
+                };
                 let color = match sample {
                     // Louder samples brighten, so a hot input is obvious at a
                     // glance without a legend.
@@ -96,7 +100,7 @@ impl App {
         let percent = (level * 100.0).round().clamp(0.0, 100.0) as u32;
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(accent).bg(background))
             .style(Style::default().bg(background))
             .title(Span::styled(
@@ -225,7 +229,7 @@ impl App {
         // the two can never overlap.
         let block = Block::default()
             .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(border_color).bg(panel))
             .style(Style::default().bg(panel))
             .padding(Padding::new(1, 1, 0, 0));
@@ -385,7 +389,10 @@ impl App {
         let mode_color = session_mode_color(session_mode, theme);
         let mut spans = vec![
             Span::styled(format!(" {mode_label} "), mode_style),
-            Span::styled("· ", Style::default().fg(muted).bg(panel)),
+            Span::styled(
+                glyphs::pick("· ", "- "),
+                Style::default().fg(muted).bg(panel),
+            ),
             Span::styled(
                 format!("{session_mode_label:<width$}", width = SESSION_MODE_WIDTH),
                 Style::default()
@@ -393,7 +400,7 @@ impl App {
                     .bg(panel)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" · ", Style::default().fg(muted).bg(panel)),
+            Span::styled(glyphs::sep(), Style::default().fg(muted).bg(panel)),
         ];
         if let Some(session) = session {
             let (status, status_color) = if self.connected {
@@ -423,9 +430,12 @@ impl App {
                         warn,
                     )
                 };
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
                 spans.push(Span::styled(
-                    format!("⚠ {text}"),
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
+                spans.push(Span::styled(
+                    format!("{} {text}", glyphs::current().warning),
                     Style::default()
                         .fg(color)
                         .bg(panel)
@@ -436,13 +446,19 @@ impl App {
             let (model, provider, variant) = self.model_header_parts();
             let model = short_model(&model);
             if model != "-" && !model.is_empty() {
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                spans.push(Span::styled(
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
                 spans.push(Span::styled(
                     model.to_string(),
                     Style::default().fg(muted).bg(panel),
                 ));
                 if !provider.is_empty() {
-                    spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                    spans.push(Span::styled(
+                        glyphs::sep(),
+                        Style::default().fg(muted).bg(panel),
+                    ));
                     spans.push(Span::styled(
                         provider,
                         Style::default()
@@ -452,7 +468,10 @@ impl App {
                     ));
                 }
                 if let Some(variant) = variant {
-                    spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                    spans.push(Span::styled(
+                        glyphs::sep(),
+                        Style::default().fg(muted).bg(panel),
+                    ));
                     spans.push(Span::styled(variant, Style::default().fg(warn).bg(panel)));
                 }
             }
@@ -495,7 +514,10 @@ impl App {
                     IntegrationStatus::Pending | IntegrationStatus::Merged
                 ) {
                     if !spans.is_empty() {
-                        spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                        spans.push(Span::styled(
+                            glyphs::sep(),
+                            Style::default().fg(muted).bg(panel),
+                        ));
                     }
                     spans.push(Span::styled(
                         format!("{} {}", state.status.symbol(), state.status.as_str()),
@@ -519,7 +541,10 @@ impl App {
         // `/math status` reports the protocol or why images were not used.
         if !self.pending_images.is_empty() {
             if !spans.is_empty() {
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                spans.push(Span::styled(
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
             }
             spans.push(Span::styled(
                 format!("{} img", self.pending_images.len()),
@@ -530,18 +555,27 @@ impl App {
         // one-shot message: silence while the key is on is worth noticing.
         if let Some(level) = self.voice {
             if !spans.is_empty() {
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                spans.push(Span::styled(
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
             }
             let bars = ((level * 8.0).round() as usize).clamp(1, 8);
             spans.push(Span::styled(
-                format!("mic {}", "▮".repeat(bars)),
+                format!(
+                    "mic {}",
+                    glyphs::repeat_to(glyphs::current().block_full, bars)
+                ),
                 Style::default().fg(warn).bg(panel),
             ));
         }
         if spans.is_empty() {
             None
         } else {
-            spans.insert(0, Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+            spans.insert(
+                0,
+                Span::styled(glyphs::sep(), Style::default().fg(muted).bg(panel)),
+            );
             Some(Line::from(spans))
         }
     }
@@ -559,15 +593,21 @@ impl App {
         // An open goal is the reason the turn exists, so it rides next to the
         // workspace instead of scrolling away with a one-off status line.
         if let Some(goal) = self.goals.get(&session.id).filter(|goal| !goal.done) {
-            spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
             spans.push(Span::styled(
-                format!("◎ {}", truncate(&goal.text, 40)),
+                glyphs::sep(),
+                Style::default().fg(muted).bg(panel),
+            ));
+            spans.push(Span::styled(
+                format!("{}{}", glyphs::pick("◎ ", "o "), truncate(&goal.text, 40)),
                 Style::default().fg(accent).bg(panel),
             ));
         }
         if self.git_cwd.as_ref() == Some(&session.cwd) {
             if let Some(branch) = &self.git_branch {
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                spans.push(Span::styled(
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
                 spans.push(Span::styled(
                     branch.clone(),
                     Style::default().fg(accent).bg(panel),
@@ -585,7 +625,10 @@ impl App {
         let mut spans = Vec::new();
         let push = |spans: &mut Vec<Span<'static>>, text: String, color: Color| {
             if !spans.is_empty() {
-                spans.push(Span::styled(" · ", Style::default().fg(muted).bg(panel)));
+                spans.push(Span::styled(
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
             }
             spans.push(Span::styled(text, Style::default().fg(color).bg(panel)));
         };
@@ -599,12 +642,20 @@ impl App {
         if let Some(view) = self.focused_view() {
             let queued = self.queue_len(&view.session.id);
             if queued > 0 {
-                push(&mut spans, format!("⏳{queued}"), warn);
+                push(
+                    &mut spans,
+                    format!("{}{queued}", glyphs::pick("⏳", "~")),
+                    warn,
+                );
             }
         }
         let attention = self.attention_count();
         if attention > 0 {
-            push(&mut spans, format!("⚠{attention}"), warn);
+            push(
+                &mut spans,
+                format!("{}{attention}", glyphs::current().warning),
+                warn,
+            );
         }
         if !spans.is_empty() {
             spans.insert(0, Span::styled(" ", Style::default().bg(panel)));
@@ -627,8 +678,8 @@ impl App {
         let counters = self.status_bar_right();
         let workspace = self.status_bar_workspace();
 
-        let counters_width = counters.width();
-        let workspace_width = workspace.as_ref().map_or(0, |line| line.width());
+        let counters_width = glyphs::line_width(&counters);
+        let workspace_width = workspace.as_ref().map_or(0, glyphs::line_width);
         let workspace_with_padding = if workspace_width > 0 {
             workspace_width + 1
         } else {
@@ -644,8 +695,7 @@ impl App {
 
         // Keep cwd/branch visible when the left side grows; the counters are
         // dropped before the workspace on narrow terminals.
-        let left_width = left
-            .width()
+        let left_width = glyphs::line_width(&left)
             .min((area.width as usize).saturating_sub(workspace_with_padding))
             as u16;
         let right_available = area.width as usize - left_width as usize;
@@ -668,7 +718,7 @@ impl App {
                     right_spans.push(Span::styled(" ", background));
                 } else {
                     right_spans.push(Span::styled(
-                        " · ",
+                        glyphs::sep(),
                         Style::default().fg(composer_muted(self.theme)).bg(panel),
                     ));
                 }

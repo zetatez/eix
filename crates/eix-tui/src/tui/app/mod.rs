@@ -23,10 +23,9 @@ use eix_core::{
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::border::Set as BorderSet;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
+    Block, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 use ratatui::Frame;
 use serde::Deserialize;
@@ -99,11 +98,6 @@ const HELP_KEY_MAX: usize = 28;
 /// Picker value for "no preset" (keep the terminal palette). Shared
 /// with [`super::prefs`], which stores the picked scheme across restarts.
 const THEME_INHERIT_VALUE: &str = super::prefs::INHERIT_THEME;
-
-/// Running sessions rotate through the braille dots opencode uses; idle
-/// sessions show a hollow square, the mark that ends a proof. One full turn
-/// takes about a second.
-const RUNNING_SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 /// How long each spinner frame stays on screen. The event loop shortens its
 /// tick to this while a session is running so the rotation stays smooth.
@@ -506,7 +500,7 @@ pub(super) fn attachment_label(images: &[String], width: usize) -> String {
     };
     let mut label = format!("{tag} {name}");
     if let Ok(metadata) = std::fs::metadata(first) {
-        label.push_str(" · ");
+        label.push_str(glyphs::sep());
         label.push_str(&human_bytes(metadata.len()));
     }
     truncate(&label, width)
@@ -567,19 +561,6 @@ const COMPOSER_BADGE_TEXT_LIGHT: Color = Color::Rgb(248, 250, 252);
 /// their hue. Bold status text is checked against the WCAG large-text floor.
 const MIN_ACCENT_CONTRAST: f32 = 3.0;
 const COMPOSER_SELECTION: Color = Color::Rgb(58, 66, 84);
-
-/// Fine dashed focus ring. Quadruple-dash box drawing keeps the focused pane
-/// visible without the heavier look of the normal solid border.
-const PANE_FOCUS_BORDER: BorderSet = BorderSet {
-    top_left: "╭",
-    top_right: "╮",
-    bottom_left: "╰",
-    bottom_right: "╯",
-    vertical_left: "┊",
-    vertical_right: "┊",
-    horizontal_top: "┈",
-    horizontal_bottom: "┈",
-};
 
 /// A mouse text selection in transcript-line/cell coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -4751,16 +4732,19 @@ fn draw_help(
                         .take_while(|row| !matches!(row, HelpRow::Section(_)))
                         .filter(|row| matches!(row, HelpRow::Entry(_)))
                         .count();
-                    let used = 2 + glyphs::width(*title) + 2;
+                    let used = 2 + glyphs::width(title) + 2;
                     let rule = width.saturating_sub(used + count.to_string().len() + 1);
                     Line::from(vec![
-                        Span::styled("▍ ", Style::default().fg(accent)),
+                        Span::styled(glyphs::pick("▍ ", "| "), Style::default().fg(accent)),
                         Span::styled(
                             *title,
                             Style::default().fg(accent).add_modifier(Modifier::BOLD),
                         ),
                         Span::styled(format!("  {} ", count), Style::default().fg(muted)),
-                        Span::styled("─".repeat(rule), Style::default().fg(muted)),
+                        Span::styled(
+                            glyphs::repeat_to(glyphs::current().rule, rule),
+                            Style::default().fg(muted),
+                        ),
                     ])
                 }
                 HelpRow::Entry(entry) => {
@@ -4770,7 +4754,11 @@ fn draw_help(
                     let used = 2 + key_width + 1 + glyphs::width(entry.description);
                     let mut line = Line::from(vec![
                         Span::styled(
-                            if is_selected { "› " } else { "  " },
+                            if is_selected {
+                                glyphs::pick("› ", "> ")
+                            } else {
+                                "  "
+                            },
                             Style::default().fg(if is_selected { accent } else { muted }),
                         ),
                         Span::styled(
@@ -4808,7 +4796,11 @@ fn process_line(
     width: usize,
     theme: Theme,
 ) -> Line<'static> {
-    let marker = if selected { "▸" } else { " " };
+    let marker = if selected {
+        glyphs::current().pointer
+    } else {
+        " "
+    };
     let (tag, color) = match process.status {
         ProcessStatus::Running => ("run ", composer_success(theme)),
         ProcessStatus::Exited => ("exit", composer_muted(theme)),
@@ -5301,7 +5293,7 @@ impl App {
             }
         };
         let risk_label = format!("  [{risk}]");
-        let prefix_width = 2; // "⚠ "
+        let prefix_width = 2; // `⚠ ` or `! `
         let body_width = inner
             .saturating_sub(prefix_width + glyphs::width(risk_label.as_str()))
             .max(8);
@@ -5375,7 +5367,7 @@ impl App {
             let mut spans = Vec::new();
             if index == 0 {
                 spans.push(Span::styled(
-                    "⚠ ",
+                    glyphs::pick("⚠ ", "! "),
                     Style::default()
                         .fg(composer_warn(theme))
                         .add_modifier(Modifier::BOLD),
@@ -5441,7 +5433,8 @@ impl App {
             lines.push(Line::from(Span::styled(
                 truncate(
                     &format!(
-                        "✖ this patch introduces {count} error{}",
+                        "{} this patch introduces {count} error{}",
+                        glyphs::current().failed,
                         if count == 1 { "" } else { "s" }
                     ),
                     inner,
@@ -5639,7 +5632,7 @@ fn draw_input_card(frame: &mut Frame, area: Rect, pending: &PendingInput, theme:
             format!("- [ ] Other: {value}")
         };
         if editing {
-            text.push('▌');
+            text.push_str(glyphs::current().caret);
         }
         let text = truncate(&text, inner);
         let style = if other_index == cursor {
@@ -5716,15 +5709,18 @@ fn draw_search_field(
     .split(area);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(accent)),
+            Span::styled(glyphs::pick("❯ ", "> "), Style::default().fg(accent)),
             Span::styled(query.to_string(), Style::default().fg(text)),
         ]))
         .style(Style::default().bg(dialog_bg)),
         chunks[0],
     );
     frame.render_widget(
-        Paragraph::new("─".repeat(chunks[1].width as usize))
-            .style(Style::default().fg(muted).bg(dialog_bg)),
+        Paragraph::new(glyphs::repeat_to(
+            glyphs::current().rule,
+            chunks[1].width as usize,
+        ))
+        .style(Style::default().fg(muted).bg(dialog_bg)),
         chunks[1],
     );
     chunks[2]
@@ -5922,16 +5918,18 @@ fn is_openable_url(url: &str) -> bool {
 ///
 /// A coordinator is an ordinary session — listed, searchable and openable like
 /// any other — so the only thing that distinguishes it is this badge.
-const COORDINATOR_MARK: &str = "◆";
+fn coordinator_mark() -> &'static str {
+    glyphs::current().coordinator
+}
 
 /// Picker marker column before the session id: the coordinator badge first,
 /// then `⑂` for worktrees. Subagent sessions are reached from their parent
 /// transcript and are not listed at all.
 fn origin_marker(session: &Session) -> &'static str {
     if session.is_coordinator() {
-        COORDINATOR_MARK
+        coordinator_mark()
     } else if session.has_worktree() {
-        "⑂"
+        glyphs::current().worktree
     } else {
         ""
     }

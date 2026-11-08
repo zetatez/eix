@@ -66,13 +66,14 @@ fn append_node(out: &mut String, node: &eix_core::UiNode, plugin: &str, id: &str
         }
         eix_core::UiNode::Divider => {
             out.push_str(&pad);
-            out.push_str(&"─".repeat(40));
+            out.push_str(&glyphs::repeat_to(glyphs::current().rule, 40));
             out.push('\n');
         }
         eix_core::UiNode::List { items } => {
             for item in items {
                 out.push_str(&pad);
-                out.push_str("• ");
+                out.push_str(glyphs::current().bullet);
+                out.push(' ');
                 out.push_str(item);
                 out.push('\n');
             }
@@ -100,7 +101,11 @@ fn append_node(out: &mut String, node: &eix_core::UiNode, plugin: &str, id: &str
             };
             render_row(out, columns);
             out.push_str(&pad);
-            out.push_str(&"─".repeat(widths.iter().sum::<usize>() + 2 * widths.len()));
+            out.push_str(
+                &glyphs::current()
+                    .rule
+                    .repeat(widths.iter().sum::<usize>() + 2 * widths.len()),
+            );
             out.push('\n');
             for row in rows {
                 render_row(out, row);
