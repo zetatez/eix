@@ -748,6 +748,30 @@ impl PluginConfig {
             })
     }
 
+    /// Whether `network_allow` already reaches everything `pattern` matches.
+    ///
+    /// Interception can only narrow, so a finer pattern outside the coarse
+    /// grant is unreachable: the coarse check denies first and the narrowing
+    /// never gets a say. Answering that question needs its own relation —
+    /// `allows_host(pattern)` asks about a *host* and so rejects the pattern
+    /// text itself, which would flag an identical `*.example.com` as uncovered.
+    pub fn network_covers(&self, pattern: &str) -> bool {
+        let pattern = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+        match pattern.strip_prefix("*.") {
+            // A wildcard covers a subtree, so only a wildcard at the same or a
+            // broader suffix can contain it.
+            Some(suffix) => self.network_allow.iter().any(|allowed| {
+                let allowed = allowed.trim().trim_end_matches('.').to_ascii_lowercase();
+                match allowed.strip_prefix("*.") {
+                    Some(wide) => suffix == wide || suffix.ends_with(&format!(".{wide}")),
+                    None => false,
+                }
+            }),
+            // A concrete host is reachable exactly when the grant admits it.
+            None => !pattern.is_empty() && self.allows_host(&pattern),
+        }
+    }
+
     /// Whether the plugin may read this environment variable.
     pub fn allows_secret(&self, name: &str) -> bool {
         self.secrets.iter().any(|allowed| allowed == name)
@@ -2496,6 +2520,30 @@ mod tests {
         assert!(config.allows_secret("TOKEN"));
         assert!(config.allows_rpc_target("other-plugin"));
         assert!(!config.allows_rpc_target("acme"));
+    }
+
+    #[test]
+    fn a_narrowing_pattern_has_to_be_inside_the_coarse_grant() {
+        let granted = |patterns: &[&str]| PluginConfig {
+            network_allow: patterns.iter().map(|item| item.to_string()).collect(),
+            ..PluginConfig::default()
+        };
+
+        // A concrete host is covered exactly when the grant admits it.
+        let wildcard = granted(&["*.example.com"]);
+        assert!(wildcard.network_covers("api.example.com"));
+        assert!(wildcard.network_covers("API.example.com"));
+        assert!(!wildcard.network_covers("example.com"));
+        assert!(!wildcard.network_covers("evil.test"));
+
+        // A wildcard pattern covers a subtree, so it needs a wildcard grant at
+        // the same or a broader suffix. Asking `allows_host("*.example.com")`
+        // would compare the pattern as if it were a host and say no.
+        assert!(wildcard.network_covers("*.example.com"));
+        assert!(wildcard.network_covers("*.api.example.com"));
+        assert!(!wildcard.network_covers("*.other.test"));
+        // A concrete grant cannot contain a wildcard pattern.
+        assert!(!granted(&["api.example.com"]).network_covers("*.example.com"));
     }
 
     #[test]

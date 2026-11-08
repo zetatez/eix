@@ -3886,6 +3886,16 @@ impl Config {
                         "plugins.{name}.{key}: use a host name or a single leading `*.` wildcard"
                     )));
                 }
+                // Grammar alone is not enough: a well-formed host outside
+                // `network_allow` is denied before the interception is
+                // consulted, so the fine-grained list would read as a policy
+                // that refuses everything.
+                if !plugin.network_covers(value) {
+                    return Err(ConfigError::Invalid(format!(
+                        "plugins.{name}.{key}: {value:?} is not covered by \
+                         plugins.{name}.network_allow, so it can never be permitted"
+                    )));
+                }
             }
             // Subtree prefixes are matched lexically against a workspace-relative
             // path, so `..` would make a tree match nothing at all.
@@ -6474,6 +6484,34 @@ network = ["https://api.example.com/"]
         )
         .unwrap_err();
         assert!(error.contains("intercept.network"), "{error}");
+
+        // A well-formed host outside the coarse grant is denied before the
+        // interception is consulted, so it is rejected here too.
+        let error = load(
+            r#"
+[plugins.acme]
+command = "python3"
+network_allow = ["api.example.com"]
+
+[plugins.acme.intercept]
+network = ["other.example.com"]
+"#,
+        )
+        .unwrap_err();
+        assert!(error.contains("not covered"), "{error}");
+
+        // Narrowing inside the grant is the whole point, including a subtree.
+        assert!(load(
+            r#"
+[plugins.acme]
+command = "python3"
+network_allow = ["*.example.com"]
+
+[plugins.acme.intercept]
+network = ["api.example.com", "*.api.example.com"]
+"#
+        )
+        .is_ok());
 
         // `..` can never match a workspace-relative path.
         let error = load(

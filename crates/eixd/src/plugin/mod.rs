@@ -1426,6 +1426,20 @@ impl PluginManager {
             .is_some_and(|status| status.state == PluginState::Ready)
     }
 
+    /// The first declared dependency this spec needs that is not up yet.
+    ///
+    /// A declared dependency has to be running before the first call, not after
+    /// it fails, so `plugins start` and `plugins restart` name the gap instead
+    /// of starting a plugin whose first RPC would be refused.
+    async fn first_unready_dependency(&self, spec: &PluginSpec) -> Option<String> {
+        for dependency in &spec.inject {
+            if !self.is_running(dependency).await {
+                return Some(dependency.clone());
+            }
+        }
+        None
+    }
+
     /// Stop `name` and, before it runs any inverse, stop everything that
     /// depends on it.
     ///
@@ -1789,7 +1803,11 @@ impl PluginManager {
             return Ok(());
         }
         let spec = resolve_spec(name, plugin, &config.load_cwd, &self.data_dir)?;
-        self.specs
+        // Binding is computed across every spec, so this one has to be present
+        // for the realm resolution below; `previous` restores it if the checks
+        // that follow reject the start.
+        let previous = self
+            .specs
             .lock()
             .await
             .insert(name.to_string(), spec.clone());
@@ -1799,28 +1817,28 @@ impl PluginManager {
             self.logs.push("<plugins>", "error", &conflict);
         }
         let spec = self.specs.lock().await.get(name).cloned().unwrap_or(spec);
-        if let Some(reason) = spec.unresolved.first() {
-            bail!("plugin {name:?} {reason}");
-        }
-        // A declared dependency has to be up before the first call, not after
-        // it fails: check it here so `eix plugins start` names the gap.
-        for dependency in &spec.inject {
-            let running = {
-                let backends = self.backends.lock().await;
-                backends.contains_key(dependency)
-                    || self
-                        .statuses
-                        .lock()
-                        .await
-                        .get(dependency)
-                        .is_some_and(|status| status.state == PluginState::Ready)
-            };
-            if !running {
-                bail!(
-                    "plugin {name:?} needs {dependency:?}, which is not running; \
-                     start it first or enable it in the config"
-                );
+        // A declared dependency has to be up before the first call, not after it
+        // fails, and an unbound key has no owner to wait for at all. Both are
+        // reported the same way `load` reports them, and neither may leave a
+        // half-registered spec behind: another plugin could bind to it.
+        let refusal = match spec.unresolved.first() {
+            Some(reason) => Some(reason.clone()),
+            None => self
+                .first_unready_dependency(&spec)
+                .await
+                .map(|dependency| format!("needs {dependency:?}, which is not running")),
+        };
+        if let Some(reason) = refusal {
+            match previous {
+                Some(previous) => {
+                    self.specs.lock().await.insert(name.to_string(), previous);
+                }
+                None => {
+                    self.specs.lock().await.remove(name);
+                }
             }
+            self.insert_waiting_status(name, &reason).await;
+            bail!("plugin {name:?} {reason}");
         }
         // `plugins start` writes the entry down too, so the next reload sees it
         // as already reconciled rather than as a first-time appearance.
@@ -2696,6 +2714,11 @@ impl PluginManager {
     pub async fn restart(&self, name: &str, config: &Config) -> Result<()> {
         let flat = flatten_plugin_groups(&config.plugins).map_err(|err| anyhow::anyhow!(err))?;
         let Some(plugin) = flat.get(name) else {
+            // Same wording as `start`: a group is configured but has nothing to
+            // restart, and "unknown" would send the reader looking for a typo.
+            if config.plugins.get(name).is_some_and(PluginConfig::is_group) {
+                bail!("plugin {name:?} is a group; restart one of its children");
+            }
             bail!("unknown plugin {name:?}");
         };
         // Whoever injects `name` cannot outlive it, so it goes down with it and
