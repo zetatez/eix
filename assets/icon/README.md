@@ -1,15 +1,14 @@
 # eix icon
 
-The mark is the **vim logo in vim's own three decisions**, lettered `eix`:
-the diamond silhouette, the green field with white lettering, and the wordmark's
-size order -- the leading letters small, the last one large, the way vim sets
-`VI` small and `M` large.
+The mark is the **vim logo in vim's own three decisions**, lettered `Eix`: the
+diamond silhouette, the green field with white lettering, and a wordmark that
+mixes sizes -- a capital `E` carrying the mark with a smaller `ix` after it.
 
 | Vim | eix |
 | --- | --- |
 | green diamond | `#019833`, vertices 44 in from each edge |
 | white lettering | `#FFFFFF` |
-| `VI` small, `M` large | `ei` at 58% of the `x` |
+| `VI` small, `M` large | `E` full size, `ix` at 58% of it |
 | slanted wordmark | 11°, all three letters on one baseline |
 
 The letters are Noto Sans Bold outlined to paths, so no font is needed at render
@@ -24,7 +23,7 @@ centred: a centred box pushes its corners out through the diamond's edges.
 | `eix.icns` / `eix.ico` | macOS and Windows single-file bundles. |
 | `preview.png` | The 512 px tile above a 16/24/32/48/64/128 px strip. |
 
-The two SVGs are generated: `python3 scripts/icon-paths.py` outlines the letter
+The two SVGs are generated: `python3 scripts/icon-paths.py` outlines the word
 from the font and inscribes it in the diamond (needs `fontTools`).
 `scripts/icons.sh` (`make icons`) then renders the PNG/ICNS/ICO from them, and
 needs `rsvg-convert`, `python3`, and ImageMagick for the `.ico`.
@@ -49,13 +48,15 @@ On the 1024 grid, centered at `(512, 512)`:
 - diamond vertices at `(512, 44)`, `(980, 512)`, `(512, 980)`, `(44, 512)`, so
   the half-diagonal is `468` and the shape touches 4.3% in from each edge
 - the wordmark's upright bounding box is inscribed in that diamond:
-  `|dx| + |dy| <= 468 - 16`, which works out to `602 x 302` (half-diagonal
+  `|dx| + |dy| <= 468 - 16`, which works out to `543 x 361` (half-diagonal
   `452`), leaving a 16-unit margin that absorbs the outline's antialiasing
-- `ei` is set at 58% of the `x` and the three are tracked -0.02 em, so the run-up
-  reads as one cluster against the large last letter
-- the box is centered on the tile; the shear is `11°` about the baseline
+- `E` sets the size and `ix` follows at 58% of it, tracked +0.02 em so the pair
+  clears the capital's lower arm instead of colliding with it
+- the box is centered on the tile; the shear is `11°` about the baseline, and
+  the outlines are flipped to SVG's y-down axis so the letters sit upright
 
 The regenerated `eix-1024.png` has zero white pixels outside `|dx| + |dy| = 468`.
-Below 32 px the three letters merge into the field, which is why the launcher
-set starts at 16 px but the mark is designed to be read from 32 px up; vim's own
-logo behaves the same way at those sizes.
+At 32 px the `E` still reads as an `E` and the `ix` as two letters; at 16 px the
+`ix` collapses into a dot pair, which is why the mark is drawn for 32 px and up
+even though the launcher set starts at 16 px. Vim's own logo loses its wordmark
+at that size too.

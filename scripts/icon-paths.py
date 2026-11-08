@@ -1,8 +1,8 @@
 """One-off generator for assets/icon/eix.svg and eix-symbolic.svg.
 
-The mark follows vim's logo on all three axes: the diamond silhouette, the green
-field with a white wordmark, and the wordmark's size order -- the leading letters
-are small and the last one is large, the way vim sets VI small and M large.
+The mark follows vim's logo: a diamond silhouette, a green field with a white
+slanted wordmark. The word is `Eix` -- the capital E carries the mark and the
+`ix` run-up sits smaller on the same baseline.
 
 Outlines Noto Sans Bold into paths, so rendering needs no font. Needs
 fontTools; `scripts/icons.sh` turns the SVGs into PNG/ICNS/ICO.
@@ -18,11 +18,11 @@ from fontTools.pens.transformPen import TransformPen
 from fontTools.ttLib import TTFont
 
 FONT = "/usr/share/fonts/noto/NotoSans-Bold.ttf"
-WORD = "eix"
+WORD = "Eix"
+LEAD_RATIO = 0.58  # `ix`, relative to the capital E
 SLANT_DEG = 11.0
 SLANT = math.tan(math.radians(SLANT_DEG))
-SMALL_RATIO = 0.58  # the run-up letters, relative to the last one
-TRACK_EM = -0.02  # tracking, as a fraction of the big letter's em
+TRACK_EM = 0.02  # tracking, as a fraction of the following letter's em
 TILE = 1024.0
 INSET = 44.0  # diamond vertices, in from each edge
 HALF_DIAGONAL = TILE / 2 - INSET
@@ -41,18 +41,22 @@ UPEM = font["head"].unitsPerEm
 
 
 def transform(scale, dx, dy):
-    """Shear about the baseline (a forward italic lean), then translate."""
-    return Transform(scale, 0, SLANT * scale, scale, dx, dy)
+    """Shear about the baseline, flip to SVG's y-down, then translate.
+
+    Glyph outlines are y-up, so the negation on `scale` is not decoration:
+    without it the wordmark is rendered upside down inside the diamond.
+    """
+    return Transform(scale, 0, SLANT * scale, -scale, dx, dy)
 
 
 def layout(big):
-    """Place the word on one baseline, `big` being the last letter's em size.
+    """Place the word on one baseline, `big` being the capital's em size.
 
-    `big` is in tile units, so the glyph scale is `big / UPEM`; glyph outlines
-    are in font units. Returns (transforms, bbox) with no centring applied, so
-    the caller can measure the group before moving it.
+    `big` is in tile units, so the glyph scale is `big / UPEM`; outlines are in
+    font units. Returns (transforms, bbox) with no centring applied, so the
+    caller can measure the group before moving it.
     """
-    scales = [big * SMALL_RATIO / UPEM] * (len(WORD) - 1) + [big / UPEM]
+    scales = [big / UPEM] + [big * LEAD_RATIO / UPEM] * (len(WORD) - 1)
     track = TRACK_EM * big
     pen_x = 0.0
     transforms = []
@@ -74,7 +78,7 @@ def fit():
     """Largest wordmark whose upright box is inscribed in the diamond.
 
     The box corner sits at `(w/2, h/2)` from the diamond's centre, so the
-    constraint is `w/2 + h/2 <= HALF_DIAGONAL - PAD`. Bisect on the big letter's
+    constraint is `w/2 + h/2 <= HALF_DIAGONAL - PAD`. Bisect on the capital's
     scale: a fixed growth step overshoots and puts the corner through the edge.
     """
 
@@ -94,7 +98,7 @@ def fit():
     _, lo, hi = layout(big)
     dx = TILE / 2 - (lo[0] + hi[0]) / 2
     dy = TILE / 2 - (lo[1] + hi[1]) / 2
-    placed, lo, hi = layout(big)
+    placed, _, _ = layout(big)
     placed = [Transform(1, 0, 0, 1, dx, dy).transform(t) for t in placed]
     return big, placed
 
@@ -138,14 +142,15 @@ word = "".join(f'<path d="{d}"/>' for d in outline(transforms))
 master = f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" role="img" aria-label="eix">
   <title>eix</title>
   <desc>Vim's logo in vim's colours -- a green diamond with a slanted white
-    wordmark, the leading letters small and the last one large -- lettered eix.</desc>
+    wordmark, a capital E followed by a smaller ix on the same baseline.</desc>
 
   <!-- The diamond and the green are vim's own. -->
   <path d="{DIAMOND}" fill="{FIELD}"/>
 
-  <!-- Noto Sans Bold, outlined to paths. "ei" at {SMALL_RATIO:.2f} of the X, all three slanted
-       {SLANT_DEG:.0f} degrees on one baseline. The group's box is inscribed in the diamond:
-       {ink_w:.0f} x {ink_h:.0f}, half-diagonal {ink_w / 2 + ink_h / 2:.0f} of {HALF_DIAGONAL:.0f}. -->
+  <!-- Noto Sans Bold, outlined to paths. The capital E sets the size and "ix"
+       runs up to it at {LEAD_RATIO:.2f}, all three slanted {SLANT_DEG:.0f} degrees on one baseline. The
+       group's box is inscribed in the diamond: {ink_w:.0f} x {ink_h:.0f}, half-diagonal
+       {ink_w / 2 + ink_h / 2:.0f} of {HALF_DIAGONAL:.0f}. -->
   <g fill="{INK}">{word}
   </g>
 </svg>
@@ -167,6 +172,6 @@ symbolic = f"""<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" vi
 open("assets/icon/eix-symbolic.svg", "w").write(symbolic)
 
 print(
-    f"big letter {big:.1f} units, wordmark {ink_w:.0f}x{ink_h:.0f}, "
+    f"capital {big:.1f} units, wordmark {ink_w:.0f}x{ink_h:.0f}, "
     f"half-diagonal {ink_w / 2 + ink_h / 2:.0f}/{HALF_DIAGONAL:.0f}"
 )
