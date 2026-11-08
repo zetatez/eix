@@ -13,7 +13,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use eix_core::plugin::{
-    error_code, PluginCapability, RpcNotification, RpcRequest, RpcResponse, PLUGIN_API_VERSION,
+    error_code, PluginCapability, PluginIntercept, RpcNotification, RpcRequest, RpcResponse,
+    PLUGIN_API_VERSION,
 };
 use eix_core::redact::redact;
 use eix_core::Notification;
@@ -59,6 +60,9 @@ pub struct HostContext {
     data_dir: PathBuf,
     network_allow: Vec<String>,
     secrets: Vec<String>,
+    /// Interception metadata shared with the manager, so narrowing applies
+    /// without a restart (§5.2.1 updates `intercept` in place).
+    intercept: Arc<std::sync::RwLock<PluginIntercept>>,
     rpc_allow: Vec<String>,
     env: BTreeMap<String, String>,
     bus: broadcast::Sender<Notification>,
@@ -80,6 +84,7 @@ impl HostContext {
         data_dir: PathBuf,
         network_allow: Vec<String>,
         secrets: Vec<String>,
+        intercept: Arc<std::sync::RwLock<PluginIntercept>>,
         rpc_allow: Vec<String>,
         env: BTreeMap<String, String>,
         bus: broadcast::Sender<Notification>,
@@ -96,6 +101,7 @@ impl HostContext {
             data_dir,
             network_allow,
             secrets,
+            intercept,
             rpc_allow,
             env,
             bus,
@@ -276,15 +282,44 @@ impl HostContext {
     // ---- filesystem -----------------------------------------------------
 
     fn fs_read(&self, params: &Value) -> Result<Value> {
+        self.check_fs_intercept(params)?;
         WorkspaceFs::new(&self.workspace).read(params)
     }
 
     fn fs_write(&self, params: &Value) -> Result<Value> {
+        self.check_fs_intercept(params)?;
         WorkspaceFs::new(&self.workspace).write(params)
     }
 
     fn fs_list(&self, params: &Value) -> Result<Value> {
+        self.check_fs_intercept(params)?;
         WorkspaceFs::new(&self.workspace).list(params)
+    }
+
+    /// Current interception metadata, read per call.
+    ///
+    /// Never cached: §5.2.1 updates `intercept` in place precisely because it
+    /// is consulted at read time, so narrowing takes effect without a restart.
+    fn intercept(&self) -> PluginIntercept {
+        self.intercept
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn check_fs_intercept(&self, params: &Value) -> Result<()> {
+        let raw = params
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if !fs_intercept_allows(&self.intercept(), raw) {
+            bail!(
+                "path {raw:?} is outside plugins.{}.intercept.filesystem",
+                self.name
+            );
+        }
+        Ok(())
     }
 
     // ---- network --------------------------------------------------------
@@ -309,6 +344,20 @@ impl HostContext {
         {
             bail!(
                 "host {host:?} is not in plugins.{}.network_allow",
+                self.name
+            );
+        }
+        // Interception narrows the grant; it can never widen it, so both lists
+        // have to allow the host. Non-empty intercept means the fine-grained
+        // policy is in force.
+        let intercepted = self.intercept().network;
+        if !intercepted.is_empty()
+            && !intercepted
+                .iter()
+                .any(|pattern| host_matches(pattern, host))
+        {
+            bail!(
+                "host {host:?} is not in plugins.{}.intercept.network",
                 self.name
             );
         }
@@ -423,6 +472,13 @@ impl HostContext {
             .context("host.secrets.get needs a string `name`")?;
         if !self.secrets.iter().any(|allowed| allowed == name) {
             bail!("secret {name:?} is not in plugins.{}.secrets", self.name);
+        }
+        let intercepted = self.intercept().secrets;
+        if !intercepted.is_empty() && !intercepted.iter().any(|allowed| allowed == name) {
+            bail!(
+                "secret {name:?} is not in plugins.{}.intercept.secrets",
+                self.name
+            );
         }
         let value = self
             .env
@@ -917,6 +973,32 @@ impl WorkspaceFs {
     }
 }
 
+/// Whether `raw` falls inside one of the intercept's declared subtrees.
+///
+/// This narrows `host.fs.*`; it never replaces the workspace jail. Both run, so
+/// a path has to satisfy the jail and the interception. Empty means "no extra
+/// narrowing", which is the behaviour a plugin had before the field existed.
+///
+/// Comparison is lexical, which is enough here: `WorkspaceFs` rejects `..`
+/// outright, so all that is left is dropping `.` and picking a subtree.
+pub(super) fn fs_intercept_allows(intercept: &PluginIntercept, raw: &str) -> bool {
+    if intercept.filesystem.is_empty() {
+        return true;
+    }
+    let relative: PathBuf = Path::new(raw)
+        .components()
+        .filter(|part| !matches!(part, Component::CurDir))
+        .collect();
+    let relative = relative
+        .strip_prefix("/")
+        .unwrap_or(&relative)
+        .to_path_buf();
+    intercept.filesystem.iter().any(|tree| {
+        let tree = Path::new(tree.trim());
+        tree.as_os_str().is_empty() || relative.starts_with(tree)
+    })
+}
+
 /// Content-addressed blob storage shared by both backends.
 pub(super) fn blob_put(data_dir: &Path, params: &Value) -> Result<Value> {
     let content = params
@@ -1114,6 +1196,26 @@ mod tests {
     }
 
     #[test]
+    fn fs_interception_narrows_to_the_declared_subtrees() {
+        // Empty means "no extra narrowing": that is what every plugin had
+        // before the field existed, so it must keep behaving identically.
+        let open = PluginIntercept::default();
+        assert!(fs_intercept_allows(&open, "notes/a.txt"));
+        assert!(fs_intercept_allows(&open, "../escape"));
+
+        let narrowed = PluginIntercept {
+            filesystem: vec!["notes".into()],
+            ..PluginIntercept::default()
+        };
+        assert!(fs_intercept_allows(&narrowed, "notes/a.txt"));
+        assert!(fs_intercept_allows(&narrowed, "./notes/a.txt"));
+        assert!(fs_intercept_allows(&narrowed, "/notes/a.txt"));
+        // A sibling that merely shares a prefix is not inside the subtree.
+        assert!(!fs_intercept_allows(&narrowed, "notes-old/a.txt"));
+        assert!(!fs_intercept_allows(&narrowed, "src/main.rs"));
+    }
+
+    #[test]
     fn storage_keys_are_bounded() {
         assert!(storage_key(&json!({"key": "a"})).is_ok());
         assert!(storage_key(&json!({"key": ""})).is_err());
@@ -1147,6 +1249,7 @@ mod tests {
             PathBuf::from("/tmp/plugins/acme"),
             Vec::new(),
             Vec::new(),
+            Arc::new(std::sync::RwLock::new(PluginIntercept::default())),
             Vec::new(),
             BTreeMap::new(),
             bus,
@@ -1214,6 +1317,7 @@ mod tests {
             data_dir,
             Vec::new(),
             secrets,
+            Arc::new(std::sync::RwLock::new(PluginIntercept::default())),
             Vec::new(),
             env,
             bus,
@@ -1310,6 +1414,7 @@ mod tests {
             root.join("data"),
             Vec::new(),
             Vec::new(),
+            Arc::new(std::sync::RwLock::new(PluginIntercept::default())),
             Vec::new(),
             BTreeMap::new(),
             bus,

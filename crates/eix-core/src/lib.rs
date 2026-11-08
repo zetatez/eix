@@ -68,7 +68,7 @@ pub use picker::{
 pub use plugin::{
     ContentBlock, PluginCapability, PluginCommandInfo, PluginCommandList, PluginCommandRunParams,
     PluginCommandRunResult, PluginConfig, PluginDoctorCheck, PluginDoctorEntry, PluginDoctorResult,
-    PluginInfo, PluginIsolate, PluginListResult, PluginLogEntry, PluginLogsParams,
+    PluginInfo, PluginIntercept, PluginIsolate, PluginListResult, PluginLogEntry, PluginLogsParams,
     PluginLogsResult, PluginManifest, PluginPackage, PluginSettingsResult, PluginState,
     PluginToolCallParams, PluginToolCallResult, PluginUiActionParams, PluginUiActionResult,
     PluginUiListResult, PluginUiPickParams, PluginUiPickResult, PluginUiRenderParams,

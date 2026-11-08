@@ -34,7 +34,7 @@ use tokio::sync::broadcast;
 use crate::store::Store;
 
 use super::backend::{BackendFuture, ExtensionBackend};
-use super::host_api::{blob_get, blob_put, required_capability, WorkspaceFs};
+use super::host_api::{blob_get, blob_put, fs_intercept_allows, required_capability, WorkspaceFs};
 use super::PluginSpec;
 
 const MAX_LOG: usize = 4096;
@@ -70,6 +70,7 @@ impl DylibBackend {
             bus,
             network_allow: spec.network_allow.clone(),
             secrets: spec.secrets.clone(),
+            intercept: Arc::clone(&spec.intercept),
             env: spec.env.clone(),
             logs,
         });
@@ -455,6 +456,9 @@ struct DylibHost {
     bus: broadcast::Sender<Notification>,
     network_allow: Vec<String>,
     secrets: Vec<String>,
+    /// Interception metadata, shared with the manager so narrowing applies
+    /// without a restart.
+    intercept: Arc<std::sync::RwLock<eix_core::plugin::PluginIntercept>>,
     env: BTreeMap<String, String>,
     logs: Arc<super::logs::PluginLogs>,
 }
@@ -474,6 +478,42 @@ impl HostError {
 }
 
 impl DylibHost {
+    /// Interception metadata, read per call so narrowing needs no restart.
+    fn intercept(&self) -> eix_core::plugin::PluginIntercept {
+        self.intercept
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn check_fs_intercept(&self, params: &Value) -> std::result::Result<(), HostError> {
+        let raw = params
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        if fs_intercept_allows(&self.intercept(), raw) {
+            return Ok(());
+        }
+        Err(HostError::new(
+            abi::EIX_ERR_DENIED,
+            format!(
+                "path {raw:?} is outside plugins.{}.intercept.filesystem",
+                self.name
+            ),
+        ))
+    }
+
+    fn intercept_secret_denial(&self, name: &str) -> Option<String> {
+        let intercepted = self.intercept().secrets;
+        (!intercepted.is_empty() && !intercepted.iter().any(|allowed| allowed == name)).then(|| {
+            format!(
+                "secret {name:?} is not in plugins.{}.intercept.secrets",
+                self.name
+            )
+        })
+    }
+
     fn dispatch(&self, method: &str, params: &Value) -> std::result::Result<Value, HostError> {
         if let Some(capability) = required_capability(method) {
             if !self.capabilities.contains(&capability) {
@@ -555,15 +595,24 @@ impl DylibHost {
                 Ok(json!({"items": items}))
             }
             "host.secrets.get" => self.secret_get(params),
-            "host.fs.read" => WorkspaceFs::new(&self.workspace)
-                .read(params)
-                .map_err(invalid),
-            "host.fs.write" => WorkspaceFs::new(&self.workspace)
-                .write(params)
-                .map_err(invalid),
-            "host.fs.list" => WorkspaceFs::new(&self.workspace)
-                .list(params)
-                .map_err(invalid),
+            "host.fs.read" => {
+                self.check_fs_intercept(params)?;
+                WorkspaceFs::new(&self.workspace)
+                    .read(params)
+                    .map_err(invalid)
+            }
+            "host.fs.write" => {
+                self.check_fs_intercept(params)?;
+                WorkspaceFs::new(&self.workspace)
+                    .write(params)
+                    .map_err(invalid)
+            }
+            "host.fs.list" => {
+                self.check_fs_intercept(params)?;
+                WorkspaceFs::new(&self.workspace)
+                    .list(params)
+                    .map_err(invalid)
+            }
             "host.session.get" => self.session_get(params).map_err(invalid),
             "host.session.list" => self.session_list(params).map_err(invalid),
             "host.blob.put" => blob_put(&self.data_dir, params).map_err(invalid),
@@ -689,6 +738,9 @@ impl DylibHost {
                 abi::EIX_ERR_DENIED,
                 format!("secret {name:?} is not in plugins.{}.secrets", self.name),
             ));
+        }
+        if let Some(reason) = self.intercept_secret_denial(name) {
+            return Err(HostError::new(abi::EIX_ERR_DENIED, reason));
         }
         let value = self
             .env
@@ -913,6 +965,9 @@ mod tests {
             provides: Vec::new(),
             realm: None,
             rpc_allow_declared: Vec::new(),
+            intercept: Arc::new(std::sync::RwLock::new(
+                eix_core::plugin::PluginIntercept::default(),
+            )),
             has_server: true,
             declarative_commands: Vec::new(),
         }

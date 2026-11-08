@@ -364,6 +364,39 @@ one service" was not even a representable state.
 - A consumer that injects a key it provides itself binds to nothing rather than
   to itself; the alternative reports a cycle on a legal config.
 
+### 5.6 What P5 actually landed
+
+`PluginCapability` is a coarse gate: `network` says a plugin may reach the
+network, not where. Narrowing that meant editing the config field and
+restarting, because the allowlists were copied into the backend when it
+started. §3.2.3's interception is the same narrowing done per call, so it needs
+no restart and no second mechanism.
+
+- `PluginConfig::intercept` carries three lists: `filesystem` (workspace-relative
+  subtrees), `network` (hosts), `secrets` (variable names). Each is optional and
+  an empty list means "no extra narrowing", so every existing config behaves
+  exactly as before.
+- Interception only ever narrows. `host.net.request` still checks
+  `network_allow` and then the interception; `host.secrets.get` still checks
+  `secrets` and then the interception; `host.fs.*` still runs the workspace jail
+  and then the subtree check. A path has to satisfy both, which is why
+  `fs_intercept_allows` compares lexically — the jail already rejected `..`.
+- The metadata lives behind an `Arc<RwLock<_>>` shared by the spec and the
+  running backend, not copied into it. That is the whole reason interception can
+  be updated in place: it is read per call, so replacing the value is enough.
+- `entry_record` therefore keeps `intercept` out of `material` and compares it
+  separately, so a reload that only narrows produces
+  `Reconfigure { intercept: true }` rather than `Rebuild` — the fiber keeps
+  running, along with everything it holds in memory.
+- Both backends enforce it. `HostContext` and `DylibHost` hold the same shared
+  cell and call the same `fs_intercept_allows`, so a process plugin and an
+  in-process dylib cannot disagree about which path is allowed.
+
+What is deliberately absent: `intercept` cannot grant anything. There is no way
+to widen an allowlist through it, so adding one is a config error rather than a
+silent escalation — the capability gate still decides whether the key is
+available at all.
+
 ## 6. Open questions
 
 - **Key vocabulary.** `plugin.<name>.<service>` is a guess. The alternative is

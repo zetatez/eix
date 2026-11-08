@@ -27,8 +27,8 @@ use eix_core::plugin::{
     valid_hook_point, valid_plugin_name, valid_tool_name, valid_ui_surface, ManifestCommand,
     PluginCapability, PluginCommand, PluginCommandInfo, PluginCommandList, PluginCommandRunResult,
     PluginConfig, PluginDoctorCheck, PluginDoctorEntry, PluginDoctorResult, PluginHook, PluginInfo,
-    PluginInitializeResult, PluginListResult, PluginLogsParams, PluginLogsResult, PluginManifest,
-    PluginRpc, PluginSettingsResult, PluginState, PluginTool, PluginToolCallParams,
+    PluginInitializeResult, PluginIntercept, PluginListResult, PluginLogsParams, PluginLogsResult,
+    PluginManifest, PluginRpc, PluginSettingsResult, PluginState, PluginTool, PluginToolCallParams,
     PluginToolCallResult, PluginUi, PluginUiActionParams, PluginUiActionResult, PluginUiListResult,
     PluginUiPickParams, PluginUiPickResult, PluginUiRenderParams, PluginUiRenderResult,
     PluginUiSurface, PLUGIN_COMMAND_PREFIX, PLUGIN_TOOL_PREFIX,
@@ -147,6 +147,10 @@ struct PluginSpec {
     /// `rpc_allow` as the config wrote it. Binding adds the resolved owner to
     /// `rpc_allow`, so the base has to survive a rebind that changes owners.
     rpc_allow_declared: Vec<String>,
+    /// Interception metadata, shared with the running backend rather than
+    /// copied into it. §5.2.1 updates `intercept` in place because it is read
+    /// per call; a copy taken at spawn would need a restart to narrow.
+    intercept: Arc<std::sync::RwLock<PluginIntercept>>,
     has_server: bool,
     declarative_commands: Vec<ManifestCommand>,
 }
@@ -491,9 +495,18 @@ impl PluginManager {
                     }
                 }
                 // §5.2.1 hands `config` to the component rather than rebuilding
-                // it: the plugin decides what the new payload means.
-                EntryChange::Reconfigure => {
-                    self.apply_settings_in_place(name, &plugin.settings).await;
+                // it, and updates `intercept` in place because the metadata is
+                // consulted at read time. Neither needs a new fiber.
+                EntryChange::Reconfigure {
+                    settings,
+                    intercept,
+                } => {
+                    if settings {
+                        self.apply_settings_in_place(name, &plugin.settings).await;
+                    }
+                    if intercept {
+                        self.apply_intercept_in_place(name, &plugin.intercept).await;
+                    }
                     self.entries.lock().await.insert(id.clone(), next);
                 }
                 EntryChange::Rebuild => {
@@ -555,6 +568,29 @@ impl PluginManager {
         } else {
             self.logs.push(name, "info", "settings applied in place");
         }
+    }
+
+    /// Update interception metadata in place.
+    ///
+    /// The backend holds the same `Arc<RwLock<_>>` the spec does, so writing
+    /// through it reaches a running plugin immediately. That is what lets
+    /// narrowing take effect without a restart (§5.2.1): the metadata is read
+    /// per call, so replacing the value is enough.
+    async fn apply_intercept_in_place(&self, name: &str, intercept: &PluginIntercept) {
+        let shared = {
+            let specs = self.specs.lock().await;
+            specs.get(name).map(|spec| Arc::clone(&spec.intercept))
+        };
+        // No spec yet means the next load resolves a fresh one carrying this
+        // value, so there is nothing to update here.
+        let Some(shared) = shared else {
+            return;
+        };
+        *shared
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = intercept.clone();
+        self.logs
+            .push(name, "info", "interception updated in place");
     }
 
     /// Recompute every key→owner binding from the current specs.
@@ -2841,6 +2877,7 @@ fn resolve_spec(
         unresolved: Vec::new(),
         realm,
         provides,
+        intercept: Arc::new(std::sync::RwLock::new(plugin.intercept.clone())),
         has_server,
         declarative_commands,
     })
@@ -3295,10 +3332,13 @@ struct EntryRecord {
     /// Registry key the entry's rows live under. Differs from the id only while
     /// an entry is being renamed.
     name: String,
-    /// Every field except `id` and `settings`. The first is the key itself, and
-    /// settings have their own, less disruptive operation.
+    /// Every field except `id`, `settings` and `intercept`. The first is the key
+    /// itself; the other two have their own, less disruptive operation.
     material: String,
     settings: BTreeMap<String, Value>,
+    /// Kept apart from `material` because §5.2.1 updates it in place: the
+    /// metadata is read per call, so narrowing needs no new fiber.
+    intercept: PluginIntercept,
 }
 
 /// Which operation the least disruptive reload can apply to one entry.
@@ -3306,8 +3346,8 @@ struct EntryRecord {
 enum EntryChange {
     /// Nothing the running fiber can observe.
     Nothing,
-    /// Only `settings` changed: the plugin can apply them in place.
-    Reconfigure,
+    /// Fields the running fiber can absorb without a restart.
+    Reconfigure { settings: bool, intercept: bool },
     /// The entry point or an enforcement field changed: the fiber is rebuilt.
     Rebuild,
 }
@@ -3319,18 +3359,26 @@ fn entry_record(name: &str, plugin: &PluginConfig) -> EntryRecord {
     // The id is the key, not a field of the thing it keys.
     material.id = None;
     material.settings.clear();
+    material.intercept = PluginIntercept::default();
     EntryRecord {
         name: name.to_string(),
         material: serde_json::to_string(&material).unwrap_or_default(),
         settings: plugin.settings.clone(),
+        intercept: plugin.intercept.clone(),
     }
 }
 
 fn entry_change(previous: &EntryRecord, next: &EntryRecord) -> EntryChange {
     if previous.material != next.material {
-        EntryChange::Rebuild
-    } else if previous.settings != next.settings {
-        EntryChange::Reconfigure
+        return EntryChange::Rebuild;
+    }
+    let settings = previous.settings != next.settings;
+    let intercept = previous.intercept != next.intercept;
+    if settings || intercept {
+        EntryChange::Reconfigure {
+            settings,
+            intercept,
+        }
     } else {
         EntryChange::Nothing
     }
@@ -3460,6 +3508,7 @@ mod tests {
             provides: Vec::new(),
             realm: None,
             rpc_allow_declared: Vec::new(),
+            intercept: Arc::new(std::sync::RwLock::new(PluginIntercept::default())),
             has_server: false,
             declarative_commands: Vec::new(),
         }
@@ -3764,7 +3813,21 @@ mod tests {
             .insert("repo".into(), serde_json::json!("zeta"));
         assert_eq!(
             entry_change(&record, &entry_record("acme", &retuned)),
-            EntryChange::Reconfigure
+            EntryChange::Reconfigure {
+                settings: true,
+                intercept: false,
+            }
+        );
+
+        // Interception is consulted per call, so narrowing it needs no fiber.
+        let mut narrowed = base.clone();
+        narrowed.intercept.secrets = vec!["TOKEN".into()];
+        assert_eq!(
+            entry_change(&record, &entry_record("acme", &narrowed)),
+            EntryChange::Reconfigure {
+                settings: false,
+                intercept: true,
+            }
         );
 
         // An allowlist is read while the plugin runs, so it needs a new fiber.

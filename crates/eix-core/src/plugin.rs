@@ -578,6 +578,33 @@ impl PluginIsolate {
     }
 }
 
+/// Per-key interception metadata (§3.2.3, Definition 26).
+///
+/// Interception narrows how an already-granted capability may be used and can
+/// never widen one. Each list is consulted per call rather than baked into the
+/// process, so narrowing takes effect without a restart — which is why
+/// `intercept` is not a material field in the reload dispatch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginIntercept {
+    /// Workspace-relative subtrees `host.fs.*` may touch. Empty means the whole
+    /// workspace, which is what a plugin had before this existed.
+    pub filesystem: Vec<String>,
+    /// Hosts `host.net.request` may reach. Intersected with `network_allow`.
+    pub network: Vec<String>,
+    /// Secrets `host.secrets.get` may read. Intersected with `secrets`.
+    pub secrets: Vec<String>,
+}
+
+impl PluginIntercept {
+    /// True when nothing is narrowed, so the hot path can skip the checks.
+    pub fn is_empty(&self) -> bool {
+        self.filesystem.is_empty() && self.network.is_empty() && self.secrets.is_empty()
+    }
+}
+
+/// One configured plugin. Mirrors `[mcp.servers.<name>]` so users have one
+/// mental model for child-process extensions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PluginConfig {
@@ -590,6 +617,8 @@ pub struct PluginConfig {
     /// only distinguishable by realm, so this is what makes a substitute
     /// possible at all.
     pub isolate: PluginIsolate,
+    /// Fine-grained narrowing of the capability grant, applied per call.
+    pub intercept: PluginIntercept,
     /// Program to execute. When empty and `manifest` is set, the manifest's
     /// server component supplies it.
     pub command: String,
@@ -642,6 +671,7 @@ impl Default for PluginConfig {
         Self {
             id: None,
             isolate: PluginIsolate::default(),
+            intercept: PluginIntercept::default(),
             command: String::new(),
             args: Vec::new(),
             library: None,

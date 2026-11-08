@@ -121,6 +121,7 @@ impl PluginClient {
             plugin_data_dir,
             spec.network_allow.clone(),
             spec.secrets.clone(),
+            Arc::clone(&spec.intercept),
             spec.rpc_allow.clone(),
             spec.env.clone(),
             bus,

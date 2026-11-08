@@ -869,6 +869,7 @@ pub struct ManifestCommand {
 pub struct PluginConfig {
   pub id: Option<String>,             // reconciliation key; defaults to the plugin name
   pub isolate: PluginIsolate,         // false (root), true (own realm), or a shared realm name
+  pub intercept: PluginIntercept,     // per-call narrowing: filesystem subtrees, hosts, secrets
   pub command: String,
   pub args: Vec<String>,
   pub library: Option<PathBuf>,       // native dylib; exclusive with command
@@ -908,6 +909,10 @@ methods come back from `initialize`.
 - `isolate`: which realm this entry's bindings live in. `true` is a realm private to the entry and
   tagged by its `id`; a string is a realm every entry naming it shares. Absent means the root realm.
   See the isolation note below for what a realm actually decides.
+- `intercept`: fine-grained narrowing applied per call, as `filesystem` (workspace-relative
+  subtrees), `network` (hosts) and `secrets` (variable names). It can only narrow what
+  `capabilities` already granted, and an empty list means no narrowing. Because it is read per
+  call, a reload updates it in place: no restart, no lost plugin state.
 - `lazy`: defer startup until the first `plugin.start` or `/plugins start`.
 - `require_signature`: refuse unsigned packages or packages without `[package]`; default false.
 - `sandbox`: enable no_new_privs, PDEATHSIG, rlimits, and Landlock on Linux; a no-op elsewhere.
