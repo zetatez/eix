@@ -117,6 +117,9 @@ impl App {
         if self.process_view.is_some() {
             self.draw_processes(frame, area);
         }
+        if self.project_view.is_some() {
+            self.draw_project_view(frame, area);
+        }
         if let Some((_, rect)) = sidebar {
             self.draw_stats_sidebar(frame, rect);
         } else if self.text_view.is_some() {

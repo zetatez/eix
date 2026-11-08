@@ -1072,6 +1072,177 @@ fn projects_picker_groups_by_cwd_and_sorts_by_newest_session() {
 }
 
 #[test]
+fn project_view_lists_live_sessions_active_first() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_p".into(),
+        root: "/tmp/eix-view".into(),
+        kind: "dir".into(),
+        name: "eix-view".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let now = eix_core::now_ms();
+    // Idle and old enough to fall outside the one-day window.
+    let mut stale = Session::new("old", "stale", "/tmp/eix-view");
+    stale.project_id = Some("prj_p".into());
+    stale.updated_at = now - 3 * 24 * 60 * 60 * 1_000;
+    // Idle but recent: it stays, below the active work.
+    let mut recent = Session::new("recent", "recent", "/tmp/eix-view");
+    recent.project_id = Some("prj_p".into());
+    recent.updated_at = now - 60_000;
+    // Running: always first, whatever its age.
+    let mut busy = Session::new("busy", "busy", "/tmp/eix-view");
+    busy.project_id = Some("prj_p".into());
+    busy.status = eix_core::SessionStatus::Running;
+    busy.updated_at = now - 5 * 24 * 60 * 60 * 1_000;
+    let mut coordinator = Session::new("coord", "lead", "/tmp/eix-view");
+    coordinator.project_id = Some("prj_p".into());
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.updated_at = now - 120_000;
+    // Another project and a sub-agent must not appear.
+    let mut other = Session::new("other", "other", "/tmp/eix-other");
+    other.project_id = Some("prj_other".into());
+    let mut child = Session::new("kid", "kid", "/tmp/eix-view");
+    child.project_id = Some("prj_p".into());
+    child.origin = eix_core::SessionOrigin::Agent;
+    app.sessions = vec![stale, recent, busy, coordinator, other, child];
+    app.selected = 1;
+
+    app.open_project_view(&tx);
+    assert_eq!(
+        app.project_view.as_ref().unwrap().focus,
+        ProjectFocus::Sessions,
+        "the strip takes the keys"
+    );
+    // Opening is a read; the board loads in the background.
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::ListTasks { project_id }) if project_id == "prj_p")
+    );
+
+    let strip = app.project_strip_sessions("prj_p");
+    let ids: Vec<&str> = strip.iter().map(|session| session.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["busy", "recent", "coord"],
+        "active first, then the last day; the stale session, other projects and sub-agents stay out"
+    );
+}
+
+#[test]
+fn project_view_scrolls_the_strip_and_opens_the_session_under_the_cursor() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_s".into(),
+        root: "/tmp/eix-strip".into(),
+        kind: "dir".into(),
+        name: "eix-strip".into(),
+        coordinator_id: Some("c1".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let now = eix_core::now_ms();
+    let mut sessions = Vec::new();
+    for index in 0..4 {
+        let mut session = Session::new(format!("s{index}"), format!("s{index}"), "/tmp/eix-strip");
+        session.project_id = Some("prj_s".into());
+        session.updated_at = now - (index as i64) * 1_000;
+        sessions.push(session);
+    }
+    app.sessions = sessions;
+    app.selected = 0;
+
+    app.open_project_view(&tx);
+    let _ = rx.try_recv();
+
+    // `Ctrl-l` pages forward, `Ctrl-h` back; both clamp at zero.
+    let ctrl_l = KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL);
+    app.handle_project_view_key(ctrl_l, &tx);
+    assert_eq!(app.project_view.as_ref().unwrap().strip_scroll, 1);
+    let ctrl_h = KeyEvent::new(KeyCode::Char('h'), KeyModifiers::CONTROL);
+    app.handle_project_view_key(ctrl_h, &tx);
+    app.handle_project_view_key(ctrl_h, &tx);
+    assert_eq!(
+        app.project_view.as_ref().unwrap().strip_scroll,
+        0,
+        "the strip never scrolls past its first box"
+    );
+
+    // `j` moves the cursor, `Enter` opens that session in a pane.
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.project_view.as_ref().unwrap().cursor, 1);
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(
+        app.project_view.is_none(),
+        "opening a session closes the page"
+    );
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "s1"),
+        "Enter must open the session under the cursor"
+    );
+}
+
+#[test]
+fn project_view_draft_goes_to_the_coordinator() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_d".into(),
+        root: "/tmp/eix-draft".into(),
+        kind: "dir".into(),
+        name: "eix-draft".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut coordinator = Session::new("coord", "lead", "/tmp/eix-draft");
+    coordinator.project_id = Some("prj_d".into());
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.updated_at = eix_core::now_ms();
+    app.sessions = vec![coordinator];
+    app.selected = 0;
+
+    app.open_project_view(&tx);
+    let _ = rx.try_recv();
+
+    // `Tab` moves to the draft; printable keys type, Backspace erases.
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.project_view.as_ref().unwrap().focus,
+        ProjectFocus::Input
+    );
+    for ch in "ship it".chars() {
+        app.handle_project_view_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
+    }
+    assert_eq!(app.project_view.as_ref().unwrap().input, "ship it");
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
+    assert_eq!(app.project_view.as_ref().unwrap().input, "ship i");
+
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(Command::Submit { session_id, text, .. })
+                if session_id == "coord" && text == "ship i"
+        ),
+        "Enter must send the draft to the coordinator"
+    );
+    assert_eq!(
+        app.project_view.as_ref().unwrap().input,
+        "",
+        "the draft is cleared once it is sent"
+    );
+
+    // Esc closes the page and gives the prompt back.
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.project_view.is_none());
+    assert!(app.overlay_closed());
+}
+
+#[test]
 fn projects_picker_groups_by_project_root_not_by_cwd() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
@@ -2858,4 +3029,66 @@ fn rewind_picker_previews_the_snapshot_it_would_restore() {
     let lines = app.picker_preview_lines(&filtered, usize::MAX);
     assert_eq!(lines[0], "rewind to e7");
     assert!(lines[2].contains("1 file(s) removed"), "{lines:?}");
+}
+
+#[test]
+fn tasks_picker_dispatches_and_cancels_the_selected_task() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-task-board");
+    worker.project_id = Some("prj_t".into());
+    app.views.push(SessionView::new(worker, Vec::new()));
+    app.focused = 0;
+
+    app.open_picker(PickerKind::Tasks, &tx);
+    // Opening asks for the board; the daemon's answer is what fills the rows.
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::ListTasks { project_id }) if project_id == "prj_t")
+    );
+    app.handle_event(
+        Event::Tasks(eix_core::TaskList {
+            project_id: "prj_t".into(),
+            tasks: vec![eix_core::Task {
+                id: "t1".into(),
+                project_id: "prj_t".into(),
+                title: "write docs".into(),
+                body: String::new(),
+                state: eix_core::TaskState::Queued,
+                session_id: None,
+                turn_id: None,
+                write_set: Vec::new(),
+                read_set: Vec::new(),
+                read_only: true,
+                conflict_group: None,
+                priority: 0,
+                attempts: 0,
+                created_at: 0,
+                started_at: None,
+                finished_at: None,
+            }],
+            leases: Vec::new(),
+        }),
+        &tx,
+    );
+
+    // The project page is about sessions and the coordinator, so the board keeps
+    // its own dispatch keys.
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(Command::RouteTask { project_id, task_id })
+                if project_id == "prj_t" && task_id == "t1"
+        ),
+        "r must dispatch the selected task"
+    );
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(Command::CancelTask { project_id, task_id })
+                if project_id == "prj_t" && task_id == "t1"
+        ),
+        "x must cancel the selected task"
+    );
 }

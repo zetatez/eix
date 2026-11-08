@@ -163,6 +163,8 @@ impl App {
             git_changes: git_changes::GitChanges::default(),
             git_changes_scan: None,
             git_changes_scanned_at: None,
+            project_view: None,
+            project_strip_areas: Vec::new(),
         }
     }
 
@@ -273,6 +275,7 @@ impl App {
             && self.btw.is_none()
             && self.error.is_none()
             && self.reason_prompt.is_none()
+            && self.project_view.is_none()
     }
 
     /// Replace the prompt text without pulling a user who is in normal mode

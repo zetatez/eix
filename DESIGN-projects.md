@@ -299,10 +299,20 @@ test_command  = "cargo test"
 ## 10. 界面
 
 - `/projects` 从「按 cwd 分组」升级为真项目列表：行详情 `3 sessions · 2 running · 1 queued · ⚠1`。
-- 项目视图两栏：左任务板（queued / running / done），右协调者对话。
-  `Space a` 的审批收件箱在这个视图里等价于 `project.inbox`。
-- 现有 pane、布局、picker、快捷键完全不动。项目视图是新的 overlay，不是新的布局引擎。
-- 并发可见性：`/projects` 行详情 + 项目视图任务板 + 现有 `/ps` 三处一致。
+- `/project` 打开项目页，三段式：
+  1. **顶部子会话条**：每个框一个 session，只显示活跃（running / awaiting）
+     或最近 24 小时更新过的；活跃的排在前面，框边框与状态符号按状态着色
+     （⚠/error 危险色、运行中警告色）。框宽至少 18 列，装不下用
+     `Ctrl-h` / `Ctrl-l` 翻页。`Enter` 或**鼠标点击**框会在新 pane 打开该
+     session 并聚焦。
+  2. **中部协调者对话历史**：渲染协调者自己的事件流（不复制第二份 transcript），
+     `PgUp` / `PgDn` 或滚轮滚动。
+  3. **底部输入框**：`Tab` 在会话条与输入框之间切换，`Enter` 把草稿作为
+     prompt 发给协调者，发送后清空。
+- `/tasks` picker 保留，读同一份 `task.list`；任务板不再占用项目页的一半。
+  `Space a` 的审批收件箱在项目语境下等价于 `project.inbox`。
+- 现有 pane、布局、picker、快捷键完全不动。项目页是新的 overlay，不是新的布局引擎。
+- 并发可见性：`/projects` 行详情 + `/tasks` 看板 + 现有 `/ps` 三处一致。
 
 ## 11. 实施阶段
 
@@ -318,9 +328,14 @@ test_command  = "cargo test"
 （`command_lock_paths`）、协调者工具面收窄、`/tasks` 任务板、`/projects` 行计数、
 `project.*` / `task.*` 的 REST 路由。
 
-仍未实现：§10 描述的项目视图（两栏：左任务板 / 右协调者对话）尚未作为独立 overlay 存在，
-任务板目前是 `/tasks` picker；§8 的「每 N 分钟任务板快照汇报」未做（只有任务进入终态时
-通过 `note_project_task` 通知协调者）。
+§10 的项目视图已作为独立 overlay 落地：`/project` 打开左侧任务板 + 右侧协调者对话，
+`Tab` 切换列、`r` 派发、`x` 取消、`Enter` 跳到协调者 pane、`Esc` 关闭；
+`/tasks` picker 仍然保留，两者读同一份 `task.list`。
+
+§8 的周期汇报已落地：`[projects] report_interval_secs`（默认 600，0 关闭）控制节奏，
+daemon 的 `project_report_loop` 只在项目有未完成任务、协调者空闲、且距上次汇报超过一个
+interval 时，把任务板快照作为普通 user message 交回协调者；任务进入终态时仍通过
+`note_project_task` 另行通知。
 
 ## 12. 决策记录
 

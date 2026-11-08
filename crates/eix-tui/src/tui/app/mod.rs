@@ -235,6 +235,7 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "dictate with the microphone, or transcribe an audio file",
         ),
         builtin("approvals", "", "open the approval inbox"),
+        builtin("project", "", "open the project board and its coordinator"),
         builtin("abort", "", "abort the focused session's running turn"),
         builtin("clear", "", "delete this session's history, context and memory"),
         builtin("compact", "", "summarize the history to free context"),
@@ -2242,6 +2243,47 @@ struct TextView {
     diff: Option<DiffBody>,
 }
 
+/// Which row of the project view owns the keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectFocus {
+    /// The child-session strip along the top.
+    Sessions,
+    /// The draft for the coordinator.
+    Input,
+}
+
+/// Height of the child-session strip: the box plus a little breathing room, so
+/// the conversation below does not shift when a session starts or stops.
+const PROJECT_STRIP_HEIGHT: u16 = 5;
+
+/// Minimum width of one session box. The strip fits as many as the terminal
+/// allows and pages the rest with `Ctrl-h` / `Ctrl-l`.
+const PROJECT_STRIP_BOX_MIN: u16 = 18;
+
+/// The coordinator's page for one project.
+///
+/// It is a full-screen overlay rather than a layout change: the panes, pickers
+/// and key maps underneath keep working, and closing it leaves no trace. The
+/// strip on top is the project's live work, so a click there is the same as
+/// switching panes.
+struct ProjectView {
+    project_id: String,
+    project_name: String,
+    /// Session that coordinates this project, when one exists.
+    coordinator_id: Option<String>,
+    /// Task counts for the header; the board itself lives in `/tasks`.
+    board: eix_core::TaskList,
+    /// Index into the visible strip, not into `sessions`.
+    cursor: usize,
+    focus: ProjectFocus,
+    /// First visible strip box, moved by `Ctrl-h` / `Ctrl-l`.
+    strip_scroll: usize,
+    /// Transcript lines scrolled back from the end.
+    scroll: usize,
+    /// Draft for the coordinator, kept per view so it survives a close.
+    input: String,
+}
+
 /// State behind the `/stats` sidebar. It is not modal by design: the charts sit
 /// beside the panes, no key is intercepted while they are open, and the numbers
 /// track whichever pane has focus.
@@ -2734,6 +2776,11 @@ pub struct App {
     force_clear: bool,
     /// Cross-session approvals overlay.
     inbox: Option<InboxView>,
+    /// Project view: task board plus the coordinator's conversation.
+    project_view: Option<ProjectView>,
+    /// Strip boxes from the last project-view draw, so a click can open the
+    /// session under the pointer. Rebuilt every frame like `tab_areas`.
+    project_strip_areas: Vec<(Rect, String)>,
     /// Colors used by the transcript and approval cards.
     pub(crate) theme: Theme,
     /// `[theme]` as loaded from config, kept so `/colorscheme` can re-derive a
@@ -3659,7 +3706,7 @@ fn command_category(name: &str) -> CommandCategory {
             CommandCategory::Sessions
         }
         "processes" | "approvals" | "agents" | "mcp" | "plugins" | "skills" | "subagents"
-        | "todos" | "voice" => CommandCategory::Tools,
+        | "todos" | "voice" | "tasks" | "project" => CommandCategory::Tools,
         "code-review" | "security-review" | "simplify" | "verify" => CommandCategory::Review,
         "effort" | "colorscheme" | "config" | "doctor" | "math" | "model" | "model-plan"
         | "reload" | "share" | "interrupt" | "editor" => CommandCategory::Settings,
@@ -4229,6 +4276,10 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/approvals",
                 description: "open the pending-approval inbox",
+            },
+            HelpEntry {
+                key: "/project",
+                description: "open the project board beside its coordinator",
             },
             HelpEntry {
                 key: "/mcp",

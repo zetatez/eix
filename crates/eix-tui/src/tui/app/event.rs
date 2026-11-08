@@ -276,6 +276,59 @@ impl App {
             self.picker_mouse(mouse, tx);
             return;
         }
+        // The project view is a full-screen page. Its session strip is the only
+        // clickable row; the wheel scrolls the strip over that row and the
+        // conversation everywhere else. Nothing behind the page may take the
+        // click, or a stray press would move focus to a hidden pane.
+        if self.project_view.is_some() {
+            let strip = self
+                .project_strip_areas
+                .first()
+                .map(|(rect, _)| (rect.y, rect.y.saturating_add(rect.height)));
+            let over_strip = strip.is_some_and(|(top, bottom)| y >= top && y < bottom);
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) => {
+                    let hit = self
+                        .project_strip_areas
+                        .iter()
+                        .find(|(rect, _)| {
+                            x >= rect.x
+                                && x < rect.x.saturating_add(rect.width)
+                                && y >= rect.y
+                                && y < rect.y.saturating_add(rect.height)
+                        })
+                        .map(|(_, id)| id.clone());
+                    let Some(id) = hit else {
+                        return;
+                    };
+                    self.project_view = None;
+                    self.open_or_focus_session_id(id, tx);
+                    return;
+                }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                    let forward = mouse.kind == MouseEventKind::ScrollDown;
+                    if over_strip {
+                        if let Some(view) = self.project_view.as_mut() {
+                            view.strip_scroll = if forward {
+                                view.strip_scroll.saturating_add(1)
+                            } else {
+                                view.strip_scroll.saturating_sub(1)
+                            };
+                        }
+                    } else if let Some(view) = self.project_view.as_mut() {
+                        // Older messages are further up, so the wheel moves the
+                        // scroll-back offset the same way `PageUp` does.
+                        view.scroll = if forward {
+                            view.scroll.saturating_sub(1)
+                        } else {
+                            view.scroll.saturating_add(1)
+                        };
+                    }
+                    return;
+                }
+                _ => return,
+            }
+        }
         // The git window owns clicks and scrolls inside its own columns, so they
         // never reach the transcript selection or pane focus below. An open
         // overlay draws over it, so it keeps the mouse to itself.
@@ -1286,6 +1339,14 @@ impl App {
                         picker.loading = false;
                     }
                 }
+                // The project view holds one board at a time; a board for a
+                // different project is a stale answer to an earlier request.
+                if let Some(view) = self.project_view.as_mut() {
+                    if view.project_id == board.project_id {
+                        view.board = board.clone();
+                        view.cursor = view.cursor.min(view.board.tasks.len().saturating_sub(1));
+                    }
+                }
                 if board.tasks.is_empty() {
                     self.status = "tasks: the project has no tasks yet".into();
                 } else {
@@ -1855,6 +1916,11 @@ impl App {
 
         if self.process_view.is_some() {
             self.handle_process_key(key, tx);
+            return;
+        }
+
+        if self.project_view.is_some() {
+            self.handle_project_view_key(key, tx);
             return;
         }
 

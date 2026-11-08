@@ -222,6 +222,12 @@ conflict_repair = true               # let the agent repair conflicts/test failu
 auto = false                         # true: create one per new session
 base = "auto"                        # or "main"
 
+[projects]
+# How often a project coordinator is handed a task-board snapshot while its
+# project still has queued or running tasks. 0 disables the periodic report;
+# tasks still announce their own terminal state.
+report_interval_secs = 600
+
 # [integration.repos."/home/me/project"]
 # base = "main"
 # test = "cargo test"

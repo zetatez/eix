@@ -661,6 +661,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         pairing_failures: std::sync::Mutex::new(PairingFailures::default()),
         share_sessions: std::sync::Mutex::new(HashMap::new()),
         share_failures: std::sync::Mutex::new(HashMap::new()),
+        project_reports: std::sync::Mutex::new(HashMap::new()),
     });
     let restored = daemon.staging.load();
     if restored > 0 {
@@ -680,6 +681,12 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
     let scheduler = Arc::clone(&daemon);
     tokio::spawn(async move {
         scheduler.schedule_loop().await;
+    });
+    // Coordinators are ordinary sessions, so nothing inside a turn can promise
+    // "report again in ten minutes". This loop supplies that cadence.
+    let projects = Arc::clone(&daemon);
+    tokio::spawn(async move {
+        projects.project_report_loop().await;
     });
     if let Ok(report) = daemon.gc_blobs().await {
         if report.removed > 0 {
@@ -1138,6 +1145,10 @@ pub(crate) struct Daemon {
     share_sessions: std::sync::Mutex<HashMap<String, ShareSession>>,
     /// Failed share logins per share id, so guessing stays expensive.
     share_failures: std::sync::Mutex<HashMap<String, PairingFailures>>,
+    /// Last time each project's coordinator was handed a task-board snapshot.
+    /// In memory: a restart re-reports once, which is the honest thing to do
+    /// after an outage.
+    project_reports: std::sync::Mutex<HashMap<String, i64>>,
 }
 
 #[derive(Debug, Clone)]
@@ -2960,6 +2971,167 @@ impl Daemon {
         }
     }
 
+    /// Hand each active project's coordinator a task-board snapshot on a timer.
+    ///
+    /// A coordinator is an ordinary session: its turn ends when the model stops,
+    /// so nothing inside the turn can promise "report again in ten minutes".
+    /// This loop is that clock. It only speaks when there is unfinished work,
+    /// never while the coordinator is mid-turn, and at most once per interval
+    /// per project, so an idle project stays silent.
+    async fn project_report_loop(self: Arc<Self>) {
+        // Check often, report rarely: the interval is per project, and a short
+        // tick keeps the first report after a restart close to the restart. The
+        // tick follows the interval so a short one (a test, or a user who wants
+        // minute-by-minute updates) is honoured instead of waiting half a
+        // minute.
+        loop {
+            let interval = self.config.load().projects.report_interval_secs;
+            if interval > 0 {
+                if let Err(err) = self.report_project_boards(interval).await {
+                    eprintln!("eixd: project reports: {}", redact(&format!("{err:#}")));
+                }
+            }
+            let tick = interval.clamp(1, 30);
+            tokio::time::sleep(Duration::from_secs(tick)).await;
+        }
+    }
+
+    /// One pass of [`Self::project_report_loop`].
+    async fn report_project_boards(self: &Arc<Self>, interval_secs: u64) -> Result<()> {
+        let now = now_ms();
+        let interval_ms = (interval_secs.min(i64::MAX as u64) as i64).saturating_mul(1_000);
+        for project in self.store.list_projects()? {
+            let Some(coordinator_id) = project.coordinator_id.clone() else {
+                continue;
+            };
+            let tasks = self.store.list_tasks(&project.id)?;
+            let unfinished = tasks.iter().any(|task| {
+                matches!(
+                    task.state,
+                    eix_core::TaskState::Queued | eix_core::TaskState::Running
+                )
+            });
+            if !unfinished {
+                continue;
+            }
+            // Throttle per project, not globally: two projects reporting at the
+            // same moment must not starve each other.
+            {
+                let mut reports = self
+                    .project_reports
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let last = reports.get(&project.id).copied().unwrap_or(0);
+                if now.saturating_sub(last) < interval_ms {
+                    continue;
+                }
+                reports.insert(project.id.clone(), now);
+            }
+            let Ok(coordinator) = self.require_session(&coordinator_id) else {
+                // Pointed at a deleted session; `ensure_coordinator` will make a
+                // new one the next time somebody opens the project.
+                continue;
+            };
+            if coordinator.status.is_busy() {
+                // Its own turn is still running. The next tick tries again; the
+                // report would only queue behind work the coordinator is doing.
+                continue;
+            }
+            let snapshot = self.project_board_snapshot(&project.name, &project.id, &tasks)?;
+            if let Err(err) = self
+                .submit_or_queue(SubmitParams {
+                    session_id: coordinator.id.clone(),
+                    text: snapshot,
+                    images: Vec::new(),
+                })
+                .await
+            {
+                eprintln!(
+                    "eixd: project {} report failed: {}",
+                    project.id,
+                    redact(&format!("{err:#}"))
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Render what a coordinator needs to decide what to do next.
+    ///
+    /// Deliberately compact: this is a notice, not a transcript dump. It names
+    /// the unfinished work, what is leased, and what is waiting on the user.
+    fn project_board_snapshot(
+        &self,
+        project_name: &str,
+        project_id: &str,
+        tasks: &[eix_core::Task],
+    ) -> Result<String> {
+        let mut out = format!("Task board update for {project_name}:");
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        let mut recent: Vec<&eix_core::Task> = Vec::new();
+        for task in tasks {
+            match task.state {
+                eix_core::TaskState::Queued => queued += 1,
+                eix_core::TaskState::Running => running += 1,
+                _ => continue,
+            }
+            if recent.len() < 12 {
+                recent.push(task);
+            }
+        }
+        out.push_str(&format!(
+            "\n{queued} queued · {running} running{}",
+            if recent.len() < queued + running {
+                format!(" (showing the first {})", recent.len())
+            } else {
+                String::new()
+            }
+        ));
+        for task in recent {
+            out.push_str(&format!("\n- [{}] {}", task.state.as_str(), task.title));
+            if let Some(group) = task.conflict_group.as_deref() {
+                out.push_str(&format!(" (group {group})"));
+            }
+            if task.attempts > 0 {
+                out.push_str(&format!(" · {} attempt(s)", task.attempts));
+            }
+            if let Some(session_id) = task.session_id.as_deref() {
+                out.push_str(&format!(
+                    " · session {}",
+                    &session_id[..session_id.len().min(8)]
+                ));
+            }
+        }
+        let leases = self.store.project_leases(project_id)?;
+        if !leases.is_empty() {
+            out.push_str("\nLeased paths:");
+            for (path, _, _) in &leases {
+                out.push_str(&format!("\n- {path}"));
+            }
+        }
+        let blocked = self.store.sessions_for_project(project_id)?;
+        let waiting: Vec<&Session> = blocked
+            .iter()
+            .filter(|session| session.status.needs_attention())
+            .collect();
+        if !waiting.is_empty() {
+            out.push_str("\nWaiting on you:");
+            for session in waiting {
+                out.push_str(&format!(
+                    "\n- {} ({})",
+                    session.name,
+                    session.status.as_str()
+                ));
+            }
+        }
+        out.push_str(
+            "\n\nDecide what to do next: dispatch queued work with `route_task`, add a task with \
+             `spawn_task`, or record status with `report`. Do not edit files.",
+        );
+        Ok(out)
+    }
+
     async fn fire_due_schedules(self: &Arc<Self>) -> Result<()> {
         let now = now_ms();
         for schedule in self.store.due_schedules(now)? {
@@ -4293,7 +4465,11 @@ impl Daemon {
                         session_id,
                     })
                     .collect();
-                Ok(serde_json::to_value(eix_core::TaskList { tasks, leases })?)
+                Ok(serde_json::to_value(eix_core::TaskList {
+                    project_id: params.project_id,
+                    tasks,
+                    leases,
+                })?)
             }
             "task.assign" => {
                 let params: eix_core::TaskAssignParams = parse_params(request.params.clone())?;

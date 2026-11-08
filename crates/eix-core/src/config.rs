@@ -78,6 +78,9 @@ pub struct Config {
     pub images: ImagesConfig,
     /// How long idle sessions, their snapshots and their logs are kept.
     pub retention: RetentionConfig,
+    /// Project coordination: how often a coordinator is asked to report.
+    #[serde(default)]
+    pub projects: ProjectsConfig,
     /// Display-math image rendering. Values are TUI-side; the daemon ignores
     /// them.
     pub math: MathConfig,
@@ -140,6 +143,7 @@ impl Default for Config {
             plugins: BTreeMap::new(),
             images: ImagesConfig::default(),
             retention: RetentionConfig::default(),
+            projects: ProjectsConfig::default(),
             math: MathConfig::default(),
             mermaid: MermaidConfig::default(),
             lsp: LspConfig::default(),
@@ -2419,6 +2423,30 @@ impl Default for RetentionConfig {
             daemon_log_days: 7,
             process_log_days: 14,
             credential_days: 90,
+        }
+    }
+}
+
+/// Project coordination policy.
+///
+/// The coordinator is an ordinary session, so its reporting has to be driven
+/// from outside: a turn ends when the model stops, and nothing inside a turn
+/// can promise "tell me again in ten minutes".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProjectsConfig {
+    /// Seconds between task-board snapshots handed to a coordinator while its
+    /// project has unfinished work. 0 disables the periodic report; tasks still
+    /// announce their own terminal state.
+    pub report_interval_secs: u64,
+}
+
+impl Default for ProjectsConfig {
+    fn default() -> Self {
+        Self {
+            // Ten minutes: long enough not to interrupt a coordinator that is
+            // already working, short enough that a stalled project is noticed.
+            report_interval_secs: 600,
         }
     }
 }

@@ -34,11 +34,11 @@ pub use config::{
     ContextConfig, CustomTheme, FormatterConfig, FormattersConfig, GitChangesConfig,
     GitChangesPosition, ImagesConfig, IntegrationConfig, LspConfig, LspServerConfig, MathConfig,
     McpConfig, McpServerConfig, MermaidConfig, ModelConfig, ModelInfo, ModelRole, ModelRolesConfig,
-    ModelRoute, NotificationsConfig, PermissionAction, PermissionRule, PromptProfile,
-    ProviderConfig, ProviderKind, ProviderOAuthConfig, ProviderSource, RepoIntegrationConfig,
-    RuleSource, SandboxMode, ServerConfig, ThemeColor, ThemeConfig, ThemePreset, ThemeSource,
-    ToolsConfig, WorktreeConfig, DEFAULT_MAX_PARALLEL_SUBAGENTS, SUBAGENT_CONCURRENCY_OPTIONS,
-    THEME_INHERIT, THEME_PRESETS,
+    ModelRoute, NotificationsConfig, PermissionAction, PermissionRule, ProjectsConfig,
+    PromptProfile, ProviderConfig, ProviderKind, ProviderOAuthConfig, ProviderSource,
+    RepoIntegrationConfig, RuleSource, SandboxMode, ServerConfig, ThemeColor, ThemeConfig,
+    ThemePreset, ThemeSource, ToolsConfig, WorktreeConfig, DEFAULT_MAX_PARALLEL_SUBAGENTS,
+    SUBAGENT_CONCURRENCY_OPTIONS, THEME_INHERIT, THEME_PRESETS,
 };
 pub use context::{
     BudgetPlan, ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,

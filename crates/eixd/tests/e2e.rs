@@ -14047,3 +14047,97 @@ async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> an
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+#[tokio::test]
+async fn a_coordinator_receives_its_task_board_on_a_timer() -> anyhow::Result<()> {
+    let dir = temp_dir("project-report");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    // A coordinator is an ordinary session, so the cadence comes from here.
+    config.projects.report_interval_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+
+    // A queued task is unfinished work, which is exactly when a board matters.
+    let _: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "write the docs",
+                "body": "Cover the routing rules.",
+                "write_set": [{"path": "docs/notes.md"}],
+            }),
+        )
+        .await?;
+
+    let coordinator_id = loop {
+        let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+        let found = projects
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .and_then(|project| project.coordinator_id.clone());
+        if let Some(id) = found {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+
+    // The snapshot arrives as a normal user message in the coordinator's log,
+    // so it is visible in its pane rather than hidden in a daemon field.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let snapshot = loop {
+        if tokio::time::Instant::now() > deadline {
+            anyhow::bail!("coordinator never received a task-board snapshot");
+        }
+        let attached: AttachResult = client
+            .request(
+                "session.attach",
+                json!({"session_id": coordinator_id, "tail": 50}),
+            )
+            .await?;
+        let found = attached.events.iter().rev().find_map(|event| {
+            if event.kind != EventKind::UserMessage {
+                return None;
+            }
+            let payload: eix_core::UserMessagePayload =
+                serde_json::from_value(event.payload.clone()).ok()?;
+            payload
+                .text
+                .contains("Task board update")
+                .then_some(payload.text)
+        });
+        if let Some(text) = found {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+
+    // The snapshot has to be actionable, not just a heartbeat.
+    assert!(snapshot.contains("1 queued"), "{snapshot}");
+    assert!(snapshot.contains("write the docs"), "{snapshot}");
+    assert!(snapshot.contains("route_task"), "{snapshot}");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

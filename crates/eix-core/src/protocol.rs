@@ -1136,6 +1136,11 @@ pub struct TaskLease {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TaskList {
+    /// Project the board belongs to. A frontend can hold boards for more than
+    /// one project (a coordinator view and a picker), so the answer says which
+    /// one it describes.
+    #[serde(default)]
+    pub project_id: String,
     pub tasks: Vec<crate::projects::Task>,
     #[serde(default)]
     pub leases: Vec<TaskLease>,

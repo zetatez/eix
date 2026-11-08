@@ -214,6 +214,16 @@ pub enum Command {
     ListTasks {
         project_id: String,
     },
+    /// Dispatch one queued task, then refresh the board.
+    RouteTask {
+        project_id: String,
+        task_id: String,
+    },
+    /// Cancel one task, then refresh the board.
+    CancelTask {
+        project_id: String,
+        task_id: String,
+    },
     /// Hide or restore the newest turn.
     Undo {
         session_id: String,
@@ -420,6 +430,8 @@ impl Command {
             Self::DeleteSessionIfEmpty { .. } => "delete",
             Self::ListTodos { .. } => "todos",
             Self::ListTasks { .. } => "tasks",
+            Self::RouteTask { .. } => "route task",
+            Self::CancelTask { .. } => "cancel task",
             Self::RunShell { .. } => "shell",
             Self::Undo { redo: false, .. } => "undo",
             Self::Undo { redo: true, .. } => "redo",
@@ -1336,6 +1348,35 @@ async fn dispatch(
             send(events, Event::Todos(result.items))
         }
         Command::ListTasks { project_id } => {
+            let value = requester
+                .request("task.list", json!({ "project_id": project_id }))
+                .await?;
+            let result: eix_core::TaskList = decode(value)?;
+            send(events, Event::Tasks(result))
+        }
+        Command::RouteTask {
+            project_id,
+            task_id,
+        } => {
+            // Assigning can legitimately leave the task queued (a conflicting
+            // task holds a lease). The board is the answer either way, so
+            // refresh it instead of reporting success or failure here.
+            requester
+                .request("task.assign", json!({ "task_id": task_id }))
+                .await?;
+            let value = requester
+                .request("task.list", json!({ "project_id": project_id }))
+                .await?;
+            let result: eix_core::TaskList = decode(value)?;
+            send(events, Event::Tasks(result))
+        }
+        Command::CancelTask {
+            project_id,
+            task_id,
+        } => {
+            requester
+                .request("task.cancel", json!({ "task_id": task_id }))
+                .await?;
             let value = requester
                 .request("task.list", json!({ "project_id": project_id }))
                 .await?;

@@ -501,6 +501,266 @@ impl App {
         repaint_overlay(frame, rect);
     }
 
+    /// The coordinator's page for one project: its live sessions across the
+    /// top, the conversation below, and a draft at the bottom.
+    ///
+    /// An overlay, not a layout change: panes, pickers and the key maps
+    /// underneath keep working, and closing it leaves no trace.
+    pub(super) fn draw_project_view(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
+        let dialog_bg = dialog_background(theme);
+        let accent = composer_accent(theme);
+        let muted = composer_muted(theme);
+        let body = composer_text(theme);
+        let warn = composer_warn(theme);
+        let danger = composer_danger(theme);
+        let success = composer_success(theme);
+        let Some(view) = &self.project_view else {
+            return;
+        };
+        let project_id = view.project_id.clone();
+        let project_name = view.project_name.clone();
+        let coordinator_id = view.coordinator_id.clone();
+        let cursor = view.cursor;
+        let focus = view.focus;
+        let strip_scroll = view.strip_scroll;
+        let scroll = view.scroll;
+        let draft = view.input.clone();
+
+        let mut queued = 0usize;
+        let mut running = 0usize;
+        for task in &view.board.tasks {
+            match task.state {
+                eix_core::TaskState::Queued => queued += 1,
+                eix_core::TaskState::Running => running += 1,
+                _ => {}
+            }
+        }
+
+        frame.render_widget(Clear, area);
+        frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), area);
+        // The input keeps one row plus its rule; the strip owns a fixed band so
+        // the conversation does not jump every time a session starts or stops.
+        let rows = Layout::vertical([
+            Constraint::Length(PROJECT_STRIP_HEIGHT),
+            Constraint::Min(3),
+            Constraint::Length(3),
+        ])
+        .split(area);
+
+        // ---- session strip -------------------------------------------------
+        let strip = self.project_strip_sessions(&project_id);
+        let box_width = PROJECT_STRIP_BOX_MIN;
+        let per_page = (rows[0].width / box_width).max(1) as usize;
+        let first = strip_scroll.min(strip.len().saturating_sub(1));
+        self.project_strip_areas.clear();
+        for (offset, session) in strip.iter().skip(first).take(per_page).enumerate() {
+            let index = first + offset;
+            let x = rows[0].x + (offset as u16) * box_width;
+            if x + box_width > rows[0].x + rows[0].width {
+                break;
+            }
+            let rect = Rect {
+                x,
+                y: rows[0].y,
+                width: box_width,
+                height: rows[0].height,
+            };
+            self.project_strip_areas.push((rect, session.id.clone()));
+            let selected = index == cursor && focus == ProjectFocus::Sessions;
+            // Colour is the "this one is doing something" signal; the glyph
+            // alone is too subtle at this size.
+            let status_color = if session.status.needs_attention() {
+                danger
+            } else if session.status.is_busy() {
+                warn
+            } else if session.status == eix_core::SessionStatus::Error {
+                danger
+            } else {
+                muted
+            };
+            let border = if selected { accent } else { status_color };
+            let name = truncate(&session.name, (box_width as usize).saturating_sub(4));
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border))
+                .style(Style::default().bg(dialog_bg))
+                .title(Span::styled(
+                    format!(" {} ", session.status.symbol()),
+                    Style::default().fg(status_color).bg(dialog_bg),
+                ));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let label = Line::from(Span::styled(
+                name,
+                Style::default()
+                    .fg(if selected { accent } else { body })
+                    .add_modifier(if selected {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ));
+            frame.render_widget(Paragraph::new(label), inner);
+        }
+        if strip.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    " no live sessions in this project · /projects to create one ",
+                    Style::default().fg(muted).bg(dialog_bg),
+                )),
+                rows[0],
+            );
+        } else if strip.len() > per_page {
+            let hint = format!(" {}/{} · Ctrl-h/l ", first + 1, strip.len());
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    truncate(&hint, rows[0].width as usize),
+                    Style::default().fg(muted).bg(dialog_bg),
+                ))
+                .alignment(Alignment::Right),
+                rows[0],
+            );
+        }
+
+        // ---- conversation --------------------------------------------------
+        let header = format!(" {} · {queued} queued · {running} running ", project_name);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(muted))
+            .title_style(Style::default().fg(accent).bg(dialog_bg))
+            .style(Style::default().bg(dialog_bg))
+            .title(header)
+            .title_bottom(Span::styled(
+                " j/k session · Ctrl-h/l strip · PgUp/PgDn history · Tab input · Enter open · Esc close ",
+                Style::default().fg(muted).bg(dialog_bg),
+            ));
+        let inner = block.inner(rows[1]);
+        frame.render_widget(block, rows[1]);
+        let width = inner.width.max(1) as usize;
+        let height = inner.height as usize;
+
+        let mut lines: Vec<(bool, String)> = Vec::new();
+        if let Some(pane) = coordinator_id
+            .as_deref()
+            .and_then(|id| self.views.iter().find(|pane| pane.session.id == id))
+        {
+            for event in &pane.events {
+                let text = match event.kind {
+                    EventKind::UserMessage => {
+                        serde_json::from_value::<eix_core::UserMessagePayload>(
+                            event.payload.clone(),
+                        )
+                        .ok()
+                        .map(|payload| payload.text)
+                    }
+                    EventKind::AssistantMessage => serde_json::from_value::<
+                        eix_core::AssistantMessagePayload,
+                    >(event.payload.clone())
+                    .ok()
+                    .map(|payload| payload.text),
+                    _ => None,
+                };
+                let Some(text) = text else { continue };
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                for (nth, paragraph) in trimmed.split('\n').enumerate() {
+                    if paragraph.trim().is_empty() && nth > 0 {
+                        continue;
+                    }
+                    lines.push((event.kind == EventKind::UserMessage, paragraph.to_string()));
+                }
+            }
+        }
+        let total = lines.len();
+        let max_scroll = total.saturating_sub(height);
+        let scroll = scroll.min(max_scroll);
+        let mut rendered: Vec<Line> = Vec::new();
+        if total == 0 {
+            let note = match coordinator_id {
+                Some(_) => " the coordinator has not said anything yet ",
+                None => " this project has no coordinator yet ",
+            };
+            rendered.push(Line::from(Span::styled(
+                truncate(note, width),
+                Style::default().fg(muted),
+            )));
+        } else {
+            let start = max_scroll.saturating_sub(scroll);
+            for (from_user, text) in lines.into_iter().skip(start).take(height) {
+                let (who, color) = if from_user {
+                    ("you   ", muted)
+                } else {
+                    ("coord ", body)
+                };
+                rendered.push(Line::from(vec![
+                    Span::styled(who, Style::default().fg(accent)),
+                    Span::styled(
+                        truncate(&text, width.saturating_sub(6)),
+                        Style::default().fg(color),
+                    ),
+                ]));
+            }
+        }
+        frame.render_widget(
+            Paragraph::new(rendered).style(Style::default().fg(body).bg(dialog_bg)),
+            inner,
+        );
+
+        // ---- draft ---------------------------------------------------------
+        let input_border = if focus == ProjectFocus::Input {
+            accent
+        } else {
+            muted
+        };
+        let input_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(input_border))
+            .style(Style::default().bg(dialog_bg))
+            .title(Span::styled(
+                " message the coordinator ",
+                Style::default().fg(muted).bg(dialog_bg),
+            ))
+            .title_bottom(Span::styled(
+                format!(
+                    " Enter send · Tab sessions · {} ",
+                    if coordinator_id.is_some() {
+                        "Esc close"
+                    } else {
+                        "no coordinator"
+                    }
+                ),
+                Style::default().fg(muted).bg(dialog_bg),
+            ));
+        let input_inner = input_block.inner(rows[2]);
+        frame.render_widget(input_block, rows[2]);
+        let prompt = if draft.is_empty() {
+            Line::from(Span::styled(
+                "type a message for the coordinator",
+                Style::default().fg(muted).add_modifier(Modifier::ITALIC),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled("❯ ", Style::default().fg(success)),
+                Span::styled(
+                    truncate(&draft, input_inner.width.saturating_sub(2) as usize),
+                    Style::default().fg(body),
+                ),
+            ])
+        };
+        frame.render_widget(Paragraph::new(prompt), input_inner);
+        if focus == ProjectFocus::Input {
+            let cursor_x = input_inner.x
+                + 2
+                + UnicodeWidthStr::width(draft.as_str())
+                    .min(input_inner.width.saturating_sub(3) as usize) as u16;
+            frame.set_cursor_position((cursor_x, input_inner.y));
+        }
+        repaint_overlay(frame, area);
+    }
+
     pub(super) fn draw_processes(&mut self, frame: &mut Frame, area: Rect) {
         let dialog_bg = dialog_background(self.theme);
         let Some(view) = &mut self.process_view else {

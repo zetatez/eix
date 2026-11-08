@@ -191,6 +191,211 @@ impl App {
         self.text_view = Some(view);
     }
 
+    /// Open the project view for the focused session's project.
+    ///
+    /// The page is the project's own: a strip of its live sessions on top, the
+    /// coordinator's conversation below, and a draft for the coordinator at the
+    /// bottom.
+    pub(super) fn open_project_view(&mut self, tx: &UnboundedSender<Command>) {
+        // The focused pane wins, because that is what the user is looking at.
+        // A session selected in a picker but never opened still belongs to a
+        // project, so fall back to it instead of refusing.
+        let session = self
+            .focused_view()
+            .map(|view| view.session.clone())
+            .or_else(|| self.sessions.get(self.selected).cloned());
+        let Some(session) = session else {
+            self.status = "attach a session first".into();
+            return;
+        };
+        let Some(project_id) = session.project_id.clone() else {
+            self.status = "this session belongs to no project".into();
+            return;
+        };
+        let project = self
+            .projects
+            .iter()
+            .find(|project| project.id == project_id)
+            .cloned();
+        let project_name = project
+            .as_ref()
+            .map(|project| project.name.clone())
+            .unwrap_or_else(|| project_id.chars().take(8).collect());
+        self.project_view = Some(ProjectView {
+            project_id: project_id.clone(),
+            project_name,
+            coordinator_id: project.and_then(|project| project.coordinator_id),
+            board: eix_core::TaskList {
+                project_id: project_id.clone(),
+                tasks: Vec::new(),
+                leases: Vec::new(),
+            },
+            cursor: 0,
+            focus: ProjectFocus::Sessions,
+            strip_scroll: 0,
+            scroll: 0,
+            input: String::new(),
+        });
+        self.status = "project: loading board…".into();
+        let _ = tx.send(Command::ListTasks { project_id });
+    }
+
+    /// Sessions the strip shows, in display order.
+    ///
+    /// Active work first, then the last day's sessions, newest first inside each
+    /// group. A project accumulates sessions over weeks; the strip is for what
+    /// is happening now, not for the archive.
+    pub(super) fn project_strip_sessions(&self, project_id: &str) -> Vec<Session> {
+        let now = eix_core::now_ms();
+        let recently = 24 * 60 * 60 * 1_000;
+        let mut sessions: Vec<Session> = self
+            .sessions
+            .iter()
+            .filter(|session| !session.is_agent() && !session.archived)
+            .filter(|session| session.project_id.as_deref() == Some(project_id))
+            .filter(|session| {
+                session.status.is_busy()
+                    || session.status.needs_attention()
+                    || now.saturating_sub(session.updated_at) < recently
+            })
+            .cloned()
+            .collect();
+        // Active first; inside each group the newest work leads.
+        sessions.sort_by(|a, b| {
+            let active =
+                |session: &Session| session.status.is_busy() || session.status.needs_attention();
+            active(b)
+                .cmp(&active(a))
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        sessions
+    }
+
+    /// Keys for the project view.
+    ///
+    /// `Ctrl-h` / `Ctrl-l` slide the session strip, `j`/`k` (or `Ctrl-n`/`Ctrl-p`)
+    /// move inside it, `Enter` opens the session under the cursor in a pane,
+    /// `Tab` moves between the strip and the draft, `Esc` closes.
+    pub(super) fn handle_project_view_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
+        let Some(view) = self.project_view.as_ref() else {
+            return;
+        };
+        let focus = view.focus;
+        let project_id = view.project_id.clone();
+        let coordinator_id = view.coordinator_id.clone();
+        let cursor = view.cursor;
+        let strip = self.project_strip_sessions(&project_id);
+        let len = strip.len();
+
+        // Scrolling the strip is a page gesture, so it works from either focus
+        // and never types a control character into the draft.
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('h') => {
+                    if let Some(view) = self.project_view.as_mut() {
+                        view.strip_scroll = view.strip_scroll.saturating_sub(1);
+                    }
+                    return;
+                }
+                KeyCode::Char('l') => {
+                    if let Some(view) = self.project_view.as_mut() {
+                        // Clamped at draw time against the boxes that fit.
+                        view.strip_scroll = view.strip_scroll.saturating_add(1);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let nav = next_prev_key(key);
+
+        match (focus, key.code) {
+            (_, KeyCode::Esc) => {
+                self.project_view = None;
+                self.status = "project closed".into();
+            }
+            (_, KeyCode::Tab) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.focus = match view.focus {
+                        ProjectFocus::Sessions => ProjectFocus::Input,
+                        ProjectFocus::Input => ProjectFocus::Sessions,
+                    };
+                }
+            }
+            (ProjectFocus::Sessions, KeyCode::Char('j'))
+            | (ProjectFocus::Sessions, KeyCode::Down) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.cursor = wrap_step(cursor, len, 1);
+                }
+            }
+            (ProjectFocus::Sessions, KeyCode::Char('k'))
+            | (ProjectFocus::Sessions, KeyCode::Up) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.cursor = wrap_step(cursor, len, -1);
+                }
+            }
+            // The conversation scrolls independently of the strip cursor: the
+            // strip picks what to open, the history is only read.
+            (_, KeyCode::PageUp) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.scroll = view.scroll.saturating_add(10);
+                }
+            }
+            (_, KeyCode::PageDown) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.scroll = view.scroll.saturating_sub(10);
+                }
+            }
+            (ProjectFocus::Sessions, KeyCode::Enter) => {
+                let Some(session) = strip.get(cursor.min(len.saturating_sub(1))) else {
+                    self.status = "no session in this project yet".into();
+                    return;
+                };
+                let id = session.id.clone();
+                self.project_view = None;
+                self.open_or_focus_session_id(id, tx);
+            }
+            // A draft for the coordinator: printable text and editing keys.
+            (ProjectFocus::Input, KeyCode::Enter) => {
+                let draft = self
+                    .project_view
+                    .as_ref()
+                    .map(|view| view.input.trim().to_string())
+                    .unwrap_or_default();
+                if draft.is_empty() {
+                    self.status = "nothing to send".into();
+                    return;
+                }
+                let Some(coordinator) = coordinator_id else {
+                    self.status = "this project has no coordinator yet".into();
+                    return;
+                };
+                if let Some(view) = self.project_view.as_mut() {
+                    view.input.clear();
+                }
+                self.send_prompt(&coordinator, &draft, tx, true, Vec::new());
+            }
+            (ProjectFocus::Input, KeyCode::Backspace) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.input.pop();
+                }
+            }
+            (ProjectFocus::Input, KeyCode::Char(ch))
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(view) = self.project_view.as_mut() {
+                    view.input.push(ch);
+                }
+            }
+            _ => {
+                let _ = nav;
+            }
+        }
+    }
+
     pub(super) fn open_processes(&mut self, tx: &UnboundedSender<Command>) {
         let Some(session_id) = self.focused_view().map(|view| view.session.id.clone()) else {
             self.status = "no session to inspect".into();
@@ -466,6 +671,37 @@ impl App {
                 // Space picks hunks; typing still filters. Without this the
                 // space would land in the query and hide every row.
                 self.toggle_diff_pick();
+            }
+            // The board is where work is dispatched now that the project page
+            // is about sessions and the coordinator's conversation.
+            KeyCode::Char('r') | KeyCode::Char('x')
+                if kind == PickerKind::Tasks
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.contains(KeyModifiers::ALT) =>
+            {
+                let Some(task_id) = self.selected_picker_value() else {
+                    return;
+                };
+                let Some(project_id) = self
+                    .focused_view()
+                    .and_then(|view| view.session.project_id.clone())
+                else {
+                    self.status = "tasks: this session belongs to no project".into();
+                    return;
+                };
+                if key.code == KeyCode::Char('r') {
+                    self.status = "routing task…".into();
+                    let _ = tx.send(Command::RouteTask {
+                        project_id,
+                        task_id,
+                    });
+                } else {
+                    self.status = "cancelling task…".into();
+                    let _ = tx.send(Command::CancelTask {
+                        project_id,
+                        task_id,
+                    });
+                }
             }
             KeyCode::Backspace => {
                 if let Some(picker) = &mut self.picker {
@@ -1656,6 +1892,7 @@ impl App {
             "mcp" => self.open_picker(PickerKind::Mcp, tx),
             "todos" => self.open_picker(PickerKind::Todos, tx),
             "tasks" => self.open_picker(PickerKind::Tasks, tx),
+            "project" => self.open_project_view(tx),
             "new-session" => self.new_session(tx),
             "new-worktree" => self.new_worktree(tx, None),
             "fork" => self.fork_focused(tx, None),
