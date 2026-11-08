@@ -501,20 +501,22 @@ impl App {
         repaint_overlay(frame, rect);
     }
 
-    /// The coordinator's page for one project: its live sessions across the
-    /// top, the conversation below, and a draft at the bottom.
+    /// The project page for one project, drawn inside the focused session box.
     ///
-    /// An overlay, not a layout change: panes, pickers and the key maps
-    /// underneath keep working, and closing it leaves no trace.
-    pub(super) fn draw_project_view(&mut self, frame: &mut Frame, area: Rect) {
+    /// It reuses the session layout rather than replacing the screen: the panes,
+    /// the composer and the status bar are the ones the session mode already
+    /// drew, and this pass only fills the focused pane's inner area with the
+    /// project's band. That keeps `/project` looking like the mode the user was
+    /// already in, and puts the child sessions inside a session box instead of a
+    /// second frame around the whole terminal.
+    pub(super) fn draw_project_view(&mut self, frame: &mut Frame, _area: Rect) {
         let theme = self.theme;
-        let dialog_bg = dialog_background(theme);
+        let dialog_bg = composer_background(theme);
         let accent = composer_accent(theme);
         let muted = composer_muted(theme);
         let body = composer_text(theme);
         let warn = composer_warn(theme);
         let danger = composer_danger(theme);
-        let success = composer_success(theme);
         let Some(view) = &self.project_view else {
             return;
         };
@@ -525,7 +527,6 @@ impl App {
         let focus = view.focus;
         let strip_scroll = view.strip_scroll;
         let scroll = view.scroll;
-        let draft = view.input.clone();
         let inbox_cursor = view.inbox_cursor;
         let inbox_items = view.inbox.items.clone();
         let inbox_queued = view.inbox.queued;
@@ -540,34 +541,60 @@ impl App {
             }
         }
 
-        frame.render_widget(Clear, area);
-        frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), area);
-        // The input keeps one row plus its rule; the strip owns a fixed band so
-        // the conversation does not jump every time a session starts or stops.
+        // Inside the box the session layout already drew for this pane.
+        let Some(pane) = self.pane_areas.get(self.focused).copied() else {
+            return;
+        };
+        if pane.width < 12 || pane.height < 6 {
+            return;
+        }
+        let inner = Rect {
+            x: pane.x.saturating_add(1),
+            y: pane.y.saturating_add(1),
+            width: pane.width.saturating_sub(2),
+            height: pane.height.saturating_sub(2),
+        };
+        frame.render_widget(
+            Block::default().style(Style::default().bg(dialog_bg)),
+            inner,
+        );
+        // A header names the project; the strip keeps a fixed band so the
+        // conversation below does not jump when a session starts or stops.
+        let strip_height = PROJECT_STRIP_HEIGHT
+            .min(inner.height.saturating_sub(3))
+            .max(1);
         let rows = Layout::vertical([
-            Constraint::Length(PROJECT_STRIP_HEIGHT),
-            Constraint::Min(3),
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Length(strip_height),
+            Constraint::Min(1),
         ])
-        .split(area);
+        .split(inner);
+        let header = format!(" {project_name} · {queued} queued · {running} running ");
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate(&header, rows[0].width as usize),
+                Style::default().fg(accent).bg(dialog_bg),
+            )),
+            rows[0],
+        );
 
-        // ---- session strip -------------------------------------------------
+        // ---- child sessions, inside the session box -------------------------
         let strip = self.project_strip_sessions(&project_id);
         let box_width = PROJECT_STRIP_BOX_MIN;
-        let per_page = (rows[0].width / box_width).max(1) as usize;
+        let per_page = (rows[1].width / box_width).max(1) as usize;
         let first = strip_scroll.min(strip.len().saturating_sub(1));
         self.project_strip_areas.clear();
         for (offset, session) in strip.iter().skip(first).take(per_page).enumerate() {
             let index = first + offset;
-            let x = rows[0].x + (offset as u16) * box_width;
-            if x + box_width > rows[0].x + rows[0].width {
+            let x = rows[1].x + (offset as u16) * box_width;
+            if x + box_width > rows[1].x + rows[1].width {
                 break;
             }
             let rect = Rect {
                 x,
-                y: rows[0].y,
+                y: rows[1].y,
                 width: box_width,
-                height: rows[0].height,
+                height: rows[1].height,
             };
             self.project_strip_areas.push((rect, session.id.clone()));
             let selected = index == cursor && focus == ProjectFocus::Sessions;
@@ -612,46 +639,40 @@ impl App {
                     " no live sessions in this project · /projects to create one ",
                     Style::default().fg(muted).bg(dialog_bg),
                 )),
-                rows[0],
+                rows[1],
             );
         } else if strip.len() > per_page {
             let hint = format!(" {}/{} · Ctrl-h/l ", first + 1, strip.len());
             frame.render_widget(
                 Paragraph::new(Span::styled(
-                    truncate(&hint, rows[0].width as usize),
+                    truncate(&hint, rows[1].width as usize),
                     Style::default().fg(muted).bg(dialog_bg),
                 ))
                 .alignment(Alignment::Right),
-                rows[0],
+                rows[1],
             );
         }
 
-        // ---- conversation --------------------------------------------------
-        let header = format!(" {} · {queued} queued · {running} running ", project_name);
-        let block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(muted))
-            .title_style(Style::default().fg(accent).bg(dialog_bg))
-            .style(Style::default().bg(dialog_bg))
-            .title(header)
-            .title_bottom(Span::styled(
-                " j/k · Tab inbox/input · y/n answer · Ctrl-h/l strip · PgUp/PgDn history · Enter open · Esc close ",
-                Style::default().fg(muted).bg(dialog_bg),
-            ));
-        let inner = block.inner(rows[1]);
-        frame.render_widget(block, rows[1]);
-        let width = inner.width.max(1) as usize;
+        // ---- cards, then the coordinator's conversation --------------------
+        let width = rows[2].width.max(1) as usize;
+        // The band's last row is the key hint, so the transcript can never
+        // scroll it out of sight.
+        let content = Rect {
+            height: rows[2].height.saturating_sub(1),
+            ..rows[2]
+        };
+        let content_height = content.height as usize;
         // Cards come first: a worker blocked on one is stalled work, and the
         // page is where the user is already looking.
         let mut rendered: Vec<Line> = Vec::new();
         let mut card_rows = 0usize;
         if !inbox_items.is_empty() {
             for (index, item) in inbox_items.iter().enumerate() {
-                if card_rows + 2 >= inner.height as usize {
+                if card_rows + 2 >= content_height {
                     break;
                 }
                 let marker = if index == inbox_cursor && focus == ProjectFocus::Inbox {
-                    "▸ "
+                    "> "
                 } else {
                     "  "
                 };
@@ -680,17 +701,8 @@ impl App {
                 )));
                 card_rows += 1;
             }
-            rendered.push(Line::from(Span::styled(
-                truncate("  y approve · n deny · Enter open · j/k select", width),
-                Style::default().fg(muted),
-            )));
-            card_rows += 1;
-            if card_rows < inner.height as usize {
-                rendered.push(Line::default());
-                card_rows += 1;
-            }
         }
-        let height = (inner.height as usize).saturating_sub(card_rows);
+        let height = content_height.saturating_sub(card_rows);
 
         let mut lines: Vec<(bool, String)> = Vec::new();
         if let Some(pane) = coordinator_id
@@ -757,59 +769,26 @@ impl App {
         }
         frame.render_widget(
             Paragraph::new(rendered).style(Style::default().fg(body).bg(dialog_bg)),
-            inner,
+            content,
         );
-
-        // ---- draft ---------------------------------------------------------
-        let input_border = if focus == ProjectFocus::Input {
-            accent
+        // The composer under this band is the session's own, so the hint says
+        // what typing there does right now.
+        let hint = if self.focus == Focus::Input {
+            " typing goes to the coordinator · Enter send · Esc back · Tab sessions "
         } else {
-            muted
+            " Tab sessions/inbox · j/k · Enter open · y/n answer · Ctrl-h/l strip · PgUp/PgDn · i message · Esc close "
         };
-        let input_block = Block::default()
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(input_border))
-            .style(Style::default().bg(dialog_bg))
-            .title(Span::styled(
-                " message the coordinator ",
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate(hint, rows[2].width as usize),
                 Style::default().fg(muted).bg(dialog_bg),
-            ))
-            .title_bottom(Span::styled(
-                format!(
-                    " Enter send · Tab sessions · {} ",
-                    if coordinator_id.is_some() {
-                        "Esc close"
-                    } else {
-                        "no coordinator"
-                    }
-                ),
-                Style::default().fg(muted).bg(dialog_bg),
-            ));
-        let input_inner = input_block.inner(rows[2]);
-        frame.render_widget(input_block, rows[2]);
-        let prompt = if draft.is_empty() {
-            Line::from(Span::styled(
-                "type a message for the coordinator",
-                Style::default().fg(muted).add_modifier(Modifier::ITALIC),
-            ))
-        } else {
-            Line::from(vec![
-                Span::styled("❯ ", Style::default().fg(success)),
-                Span::styled(
-                    truncate(&draft, input_inner.width.saturating_sub(2) as usize),
-                    Style::default().fg(body),
-                ),
-            ])
-        };
-        frame.render_widget(Paragraph::new(prompt), input_inner);
-        if focus == ProjectFocus::Input {
-            let cursor_x = input_inner.x
-                + 2
-                + UnicodeWidthStr::width(draft.as_str())
-                    .min(input_inner.width.saturating_sub(3) as usize) as u16;
-            frame.set_cursor_position((cursor_x, input_inner.y));
-        }
-        repaint_overlay(frame, area);
+            )),
+            Rect {
+                y: rows[2].y + rows[2].height.saturating_sub(1),
+                height: 1,
+                ..rows[2]
+            },
+        );
     }
 
     pub(super) fn draw_processes(&mut self, frame: &mut Frame, area: Rect) {

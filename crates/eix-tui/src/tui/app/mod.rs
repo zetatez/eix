@@ -2263,12 +2263,13 @@ const PROJECT_STRIP_HEIGHT: u16 = 5;
 /// allows and pages the rest with `Ctrl-h` / `Ctrl-l`.
 const PROJECT_STRIP_BOX_MIN: u16 = 18;
 
-/// The coordinator's page for one project.
+/// The project page for one project, layered into the session layout.
 ///
-/// It is a full-screen overlay rather than a layout change: the panes, pickers
-/// and key maps underneath keep working, and closing it leaves no trace. The
-/// strip on top is the project's live work, so a click there is the same as
-/// switching panes.
+/// It does not replace the screen: the panes, the composer and the status bar
+/// stay exactly as the session mode drew them, and the page only fills the
+/// focused pane's inner area. The child sessions therefore sit inside a session
+/// box, and the composer at the bottom is the session's own — it speaks to the
+/// coordinator while the page is open.
 struct ProjectView {
     project_id: String,
     project_name: String,
@@ -2288,8 +2289,14 @@ struct ProjectView {
     strip_scroll: usize,
     /// Transcript lines scrolled back from the end.
     scroll: usize,
-    /// Draft for the coordinator, kept per view so it survives a close.
-    input: String,
+    /// The focused pane's own draft, parked while the composer is speaking to
+    /// the coordinator.
+    ///
+    /// The page reuses the session's composer instead of drawing a second input
+    /// box, so the draft already in it belongs to that session. Without this
+    /// swap, `Tab` would let the user accidentally send half-written work to the
+    /// coordinator, and `Enter` would then clear it from the pane's own store.
+    saved_draft: Option<String>,
 }
 
 /// State behind the `/stats` sidebar. It is not modal by design: the charts sit

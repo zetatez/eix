@@ -58,6 +58,21 @@ impl App {
         });
     }
 
+    /// Put the focused pane's draft back into the composer.
+    ///
+    /// Called whenever the page stops owning the composer: leaving the input
+    /// focus, closing the page, or opening another session from the strip.
+    fn restore_project_draft(&mut self) {
+        let saved = self
+            .project_view
+            .as_mut()
+            .and_then(|view| view.saved_draft.take());
+        if let Some(text) = saved {
+            self.input.set_text(&text);
+            self.input.enter_normal();
+        }
+    }
+
     /// Space in the diff picker: add or remove the row under the cursor. Only
     /// hunk rows take marks, because only they carry a patch that `git apply`
     /// can take on its own; a file row is a whole file the user did not ask to
@@ -240,7 +255,7 @@ impl App {
             focus: ProjectFocus::Sessions,
             strip_scroll: 0,
             scroll: 0,
-            input: String::new(),
+            saved_draft: None,
         });
         self.status = "project: loading board…".into();
         let _ = tx.send(Command::ListTasks {
@@ -320,8 +335,13 @@ impl App {
         let nav = next_prev_key(key);
 
         match (focus, key.code) {
+            // Esc closes the page from any focus. The draft is the session's
+            // own, so nothing is lost when the page goes away.
             (_, KeyCode::Esc) => {
                 self.project_view = None;
+                self.focus = Focus::Transcript;
+                self.input.enter_normal();
+                self.restore_project_draft();
                 self.status = "project closed".into();
             }
             (_, KeyCode::Tab) => {
@@ -335,6 +355,24 @@ impl App {
                         ProjectFocus::Inbox => ProjectFocus::Input,
                         ProjectFocus::Input => ProjectFocus::Sessions,
                     };
+                    // The composer at the bottom is the session's own editor,
+                    // so the page only has to move keyboard focus to it. Typing
+                    // starts in insert mode: pressing Tab to write to the
+                    // coordinator should not first require `i`.
+                    if view.focus == ProjectFocus::Input {
+                        // Park the session's draft before the composer becomes
+                        // the coordinator's mailbox.
+                        if view.saved_draft.is_none() {
+                            view.saved_draft = Some(self.input.text());
+                            self.input.clear();
+                        }
+                        self.focus = Focus::Input;
+                        self.input.enter_insert();
+                    } else {
+                        self.focus = Focus::Transcript;
+                        self.input.enter_normal();
+                        self.restore_project_draft();
+                    }
                 }
             }
             (ProjectFocus::Sessions, KeyCode::Char('j'))
@@ -368,15 +406,18 @@ impl App {
                 };
                 let id = session.id.clone();
                 self.project_view = None;
+                self.restore_project_draft();
                 self.open_or_focus_session_id(id, tx);
             }
-            // A draft for the coordinator: printable text and editing keys.
-            (ProjectFocus::Input, KeyCode::Enter) => {
-                let draft = self
-                    .project_view
-                    .as_ref()
-                    .map(|view| view.input.trim().to_string())
-                    .unwrap_or_default();
+            // Typing goes to the session's composer, which the page reuses
+            // instead of drawing a second input box. Enter sends that draft to
+            // the coordinator; every other key is the editor's.
+            (ProjectFocus::Input, KeyCode::Enter)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT,
+                ) =>
+            {
+                let draft = self.input.text().trim().to_string();
                 if draft.is_empty() {
                     self.status = "nothing to send".into();
                     return;
@@ -385,25 +426,14 @@ impl App {
                     self.status = "this project has no coordinator yet".into();
                     return;
                 };
-                if let Some(view) = self.project_view.as_mut() {
-                    view.input.clear();
-                }
+                self.input.clear();
+                self.last_saved_draft.clear();
+                self.reset_history();
                 self.send_prompt(&coordinator, &draft, tx, true, Vec::new());
             }
-            (ProjectFocus::Input, KeyCode::Backspace) => {
-                if let Some(view) = self.project_view.as_mut() {
-                    view.input.pop();
-                }
-            }
-            (ProjectFocus::Input, KeyCode::Char(ch))
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                if let Some(view) = self.project_view.as_mut() {
-                    view.input.push(ch);
-                }
-            }
+            // Editing keys, motion and pastes belong to the real editor, so the
+            // page never grows a second, weaker one.
+            (ProjectFocus::Input, _) => self.handle_input_key(key, tx),
             // Cards: `j`/`k` move, `y`/`n` answer in place, `Enter` opens the
             // session that is blocked. Answering goes through the existing
             // `approval.respond` with the owning session id, so the session's

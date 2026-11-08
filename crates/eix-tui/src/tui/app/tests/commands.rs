@@ -1211,18 +1211,20 @@ fn project_view_draft_goes_to_the_coordinator() {
     let _ = rx.try_recv();
     let _ = rx.try_recv();
 
-    // `Tab` moves to the draft; printable keys type, Backspace erases.
+    // `Tab` moves to the composer, which is the session's own editor: printable
+    // keys type into it and Backspace erases, with the real editor's semantics.
     app.handle_project_view_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
     assert_eq!(
         app.project_view.as_ref().unwrap().focus,
         ProjectFocus::Input
     );
+    assert_eq!(app.focus, Focus::Input, "the composer takes the keys");
     for ch in "ship it".chars() {
         app.handle_project_view_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
     }
-    assert_eq!(app.project_view.as_ref().unwrap().input, "ship it");
+    assert_eq!(app.input.text(), "ship it");
     app.handle_project_view_key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE), &tx);
-    assert_eq!(app.project_view.as_ref().unwrap().input, "ship i");
+    assert_eq!(app.input.text(), "ship i");
 
     app.handle_project_view_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(
@@ -1233,11 +1235,7 @@ fn project_view_draft_goes_to_the_coordinator() {
         ),
         "Enter must send the draft to the coordinator"
     );
-    assert_eq!(
-        app.project_view.as_ref().unwrap().input,
-        "",
-        "the draft is cleared once it is sent"
-    );
+    assert_eq!(app.input.text(), "", "the draft is cleared once it is sent");
 
     // Esc closes the page and gives the prompt back.
     app.handle_project_view_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
@@ -3235,4 +3233,50 @@ fn the_project_slash_command_opens_the_page_instead_of_erroring() {
         "`/project` must open the project page"
     );
     assert_eq!(app.project_view.as_ref().unwrap().project_id, "prj_c");
+}
+
+#[test]
+fn the_project_strip_is_drawn_inside_the_session_box() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_box".into(),
+        root: "/tmp/eix-box".into(),
+        kind: "dir".into(),
+        name: "eix-box".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let now = eix_core::now_ms();
+    let mut focus = Session::new("w1", "worker", "/tmp/eix-box");
+    focus.project_id = Some("prj_box".into());
+    focus.updated_at = now;
+    app.views.push(SessionView::new(focus, Vec::new()));
+    app.focused = 0;
+    let mut second = Session::new("w2", "sibling", "/tmp/eix-box");
+    second.project_id = Some("prj_box".into());
+    second.updated_at = now - 1_000;
+    app.sessions = vec![second];
+    app.connected = true;
+
+    app.open_project_view(&tx);
+    let _ = render_text(&mut app, 100, 30);
+
+    let pane = app.pane_areas[0];
+    assert!(
+        !app.project_strip_areas.is_empty(),
+        "the strip drew nothing"
+    );
+    for (rect, _) in &app.project_strip_areas {
+        // One cell of border on each side is the session box itself; the page
+        // must not paint over it or start outside it.
+        assert!(
+            rect.x > pane.x
+                && rect.y > pane.y
+                && rect.right() <= pane.right().saturating_sub(1)
+                && rect.bottom() <= pane.bottom().saturating_sub(1),
+            "strip box {rect:?} is not inside the session box {pane:?}"
+        );
+    }
 }

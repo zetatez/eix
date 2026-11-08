@@ -1927,11 +1927,9 @@ impl App {
             return;
         }
 
-        if self.project_view.is_some() {
-            self.handle_project_view_key(key, tx);
-            return;
-        }
-
+        // Real overlays sit above the project page: its composer is the session's
+        // own editor, so `/tasks`, `/help` or the approval inbox opened from it
+        // are the thing the next key belongs to.
         if self.inbox.is_some() {
             self.handle_inbox_key(key, tx);
             return;
@@ -1939,6 +1937,11 @@ impl App {
 
         if self.picker.is_some() {
             self.handle_picker_key(key, tx);
+            return;
+        }
+
+        if self.project_view.is_some() {
+            self.handle_project_view_key(key, tx);
             return;
         }
 

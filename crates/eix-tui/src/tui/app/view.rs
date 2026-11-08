@@ -97,6 +97,12 @@ impl App {
         if self.btw.is_some() {
             self.draw_btw(frame, chunks[0]);
         }
+        // The project page fills the focused pane inside the session layout, so
+        // it has to be drawn before every real overlay: `/tasks`, `/help` and a
+        // diff opened from its composer must appear above the band, not under it.
+        if self.project_view.is_some() {
+            self.draw_project_view(frame, area);
+        }
 
         if self.picker.is_some() {
             self.draw_picker(frame, area);
@@ -116,9 +122,6 @@ impl App {
         }
         if self.process_view.is_some() {
             self.draw_processes(frame, area);
-        }
-        if self.project_view.is_some() {
-            self.draw_project_view(frame, area);
         }
         if let Some((_, rect)) = sidebar {
             self.draw_stats_sidebar(frame, rect);

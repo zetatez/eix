@@ -191,13 +191,15 @@ Set `[server] public_url` when guests reach the daemon through a hostname or TLS
 
 The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
 
-`/project` opens this session's project page: a strip of the project's live sessions across the
-top (`Ctrl-h`/`Ctrl-l` pages it, `Enter` or a click opens one in its own pane), pending approval
-and question cards below it (`y`/`n` answer, `Enter` opens the blocked session), the coordinator's
-conversation, and a draft that `Enter` sends to the coordinator. `/tasks` is the routed task board:
-`r` dispatches the selected task, `x` cancels it. Which sessions and tasks belong to a project is
-decided by its root directory — a git repository's main work tree, or the directory itself when it
-is not a repository. `DESIGN-projects.md` explains the model.
+`/project` turns the focused pane into the project page without leaving the session layout: the
+composer, the status bar and the pane frames stay as they are. Inside that pane, top to bottom: a
+strip of the project's live sessions (`Ctrl-h`/`Ctrl-l` pages it, `Enter` or a click opens one in
+its own pane), pending approval and question cards (`y`/`n` answer, `Enter` opens the blocked
+session), and the coordinator's conversation. `Tab` cycles the strip, the cards and the composer;
+while the composer has the keys, `Enter` sends the draft to the coordinator instead of the session.
+`/tasks` is the routed task board: `r` dispatches the selected task, `x` cancels it. Which sessions
+and tasks belong to a project is decided by its root directory — a git repository's main work tree,
+or the directory itself when it is not a repository. `DESIGN-projects.md` explains the model.
 
 ### Approvals and diffs
 
