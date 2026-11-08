@@ -526,6 +526,9 @@ impl App {
         let strip_scroll = view.strip_scroll;
         let scroll = view.scroll;
         let draft = view.input.clone();
+        let inbox_cursor = view.inbox_cursor;
+        let inbox_items = view.inbox.items.clone();
+        let inbox_queued = view.inbox.queued;
 
         let mut queued = 0usize;
         let mut running = 0usize;
@@ -638,7 +641,56 @@ impl App {
         let inner = block.inner(rows[1]);
         frame.render_widget(block, rows[1]);
         let width = inner.width.max(1) as usize;
-        let height = inner.height as usize;
+        // Cards come first: a worker blocked on one is stalled work, and the
+        // page is where the user is already looking.
+        let mut rendered: Vec<Line> = Vec::new();
+        let mut card_rows = 0usize;
+        if !inbox_items.is_empty() {
+            for (index, item) in inbox_items.iter().enumerate() {
+                if card_rows + 2 >= inner.height as usize {
+                    break;
+                }
+                let marker = if index == inbox_cursor && focus == ProjectFocus::Inbox {
+                    "▸ "
+                } else {
+                    "  "
+                };
+                let state = if item.queued { "queued" } else { "waiting" };
+                let label = format!(
+                    "{marker}{:<8} {} · {} · {}",
+                    state, item.session_name, item.kind, item.summary
+                );
+                let style = if index == inbox_cursor && focus == ProjectFocus::Inbox {
+                    Style::default().fg(warn).add_modifier(Modifier::BOLD)
+                } else if item.queued {
+                    Style::default().fg(muted)
+                } else {
+                    Style::default().fg(danger)
+                };
+                rendered.push(Line::from(Span::styled(truncate(&label, width), style)));
+                card_rows += 1;
+            }
+            if inbox_queued > 0 {
+                rendered.push(Line::from(Span::styled(
+                    truncate(
+                        &format!("  {inbox_queued} more queued behind the cards above"),
+                        width,
+                    ),
+                    Style::default().fg(muted),
+                )));
+                card_rows += 1;
+            }
+            rendered.push(Line::from(Span::styled(
+                truncate("  y approve · n deny · Enter open · j/k select", width),
+                Style::default().fg(muted),
+            )));
+            card_rows += 1;
+            if card_rows < inner.height as usize {
+                rendered.push(Line::default());
+                card_rows += 1;
+            }
+        }
+        let height = (inner.height as usize).saturating_sub(card_rows);
 
         let mut lines: Vec<(bool, String)> = Vec::new();
         if let Some(pane) = coordinator_id
@@ -677,7 +729,6 @@ impl App {
         let total = lines.len();
         let max_scroll = total.saturating_sub(height);
         let scroll = scroll.min(max_scroll);
-        let mut rendered: Vec<Line> = Vec::new();
         if total == 0 {
             let note = match coordinator_id {
                 Some(_) => " the coordinator has not said anything yet ",

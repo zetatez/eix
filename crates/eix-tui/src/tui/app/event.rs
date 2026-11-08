@@ -1367,6 +1367,14 @@ impl App {
                     );
                 }
             }
+            Event::ProjectInbox(inbox) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    if view.project_id == inbox.project_id {
+                        view.inbox = inbox;
+                        view.inbox_cursor = 0;
+                    }
+                }
+            }
             Event::Rewritten { session_id, note } => {
                 if let Some(index) = self
                     .views

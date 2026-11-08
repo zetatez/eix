@@ -3132,6 +3132,44 @@ impl Daemon {
         Ok(out)
     }
 
+    /// The board a coordinator sees at the start of every turn.
+    ///
+    /// The periodic report (see `project_report_loop`) only fires when a turn is
+    /// already idle; this covers the other order — the user speaks first, and
+    /// the coordinator would otherwise answer about a board it has not read.
+    /// Returns `None` for every non-coordinator, so no other session pays for
+    /// it.
+    async fn coordinator_turn_notice(&self, session: &Session) -> Option<String> {
+        if !session.is_coordinator() {
+            return None;
+        }
+        let project_id = session.project_id.as_deref()?;
+        let project = self.store.get_project(project_id).ok().flatten()?;
+        let tasks = self.store.list_tasks(project_id).ok()?;
+        let mut notice = self
+            .project_board_snapshot(&project.name, project_id, &tasks)
+            .ok()?;
+        // Cards matter as much as tasks: a worker blocked on a card is stalled
+        // work, and the coordinator is the one who can unblock it.
+        match self.project_inbox(project_id).await {
+            Ok(inbox) if !inbox.items.is_empty() => {
+                let waiting = inbox.items.iter().filter(|item| !item.queued).count();
+                let queued = inbox.queued;
+                notice.push_str(&format!(
+                    "\n\nPending cards: {waiting} on screen, {queued} queued behind them."
+                ));
+                for item in inbox.items.iter().filter(|item| !item.queued).take(6) {
+                    notice.push_str(&format!(
+                        "\n- {} ({}): {}",
+                        item.session_name, item.kind, item.summary
+                    ));
+                }
+            }
+            _ => {}
+        }
+        Some(notice)
+    }
+
     async fn fire_due_schedules(self: &Arc<Self>) -> Result<()> {
         let now = now_ms();
         for schedule in self.store.due_schedules(now)? {
@@ -5112,9 +5150,10 @@ impl Daemon {
                     .and_then(Value::as_str)
                     .ok_or_else(|| rpc("invalid_params", "plugin.enable needs `name`"))?;
                 let config = self.config.load_full();
-                if !config.plugins.contains_key(name) {
+                let Some(entry) = config.plugins.get(name) else {
                     return Err(rpc("invalid_params", format!("unknown plugin {name:?}")));
-                }
+                };
+                let is_group = entry.is_group();
                 config.write_plugin_enabled(name, true)?;
                 self.self_config_write.store(true, Ordering::SeqCst);
                 let mut next = (*config).clone();
@@ -5123,7 +5162,13 @@ impl Daemon {
                 }
                 self.config.store(Arc::new(next));
                 let next = self.config.load_full();
-                self.plugins.start(name, &next).await?;
+                if is_group {
+                    // A group is a child list, so enabling it re-scopes a
+                    // subtree: that is a reconciliation, not a single start.
+                    self.plugins.load(&next).await;
+                } else {
+                    self.plugins.start(name, &next).await?;
+                }
                 Ok(json!({"enabled": name}))
             }
             "plugin.disable" => {
@@ -5138,6 +5183,7 @@ impl Daemon {
                     .get(name)
                     .cloned()
                     .ok_or_else(|| rpc("invalid_params", format!("unknown plugin {name:?}")))?;
+                let is_group = plugin.is_group();
                 config.write_plugin_enabled(name, false)?;
                 self.self_config_write.store(true, Ordering::SeqCst);
                 let mut next = (*config).clone();
@@ -5145,7 +5191,14 @@ impl Daemon {
                     entry.enabled = false;
                 }
                 self.config.store(Arc::new(next));
-                self.plugins.disable(name, &plugin).await;
+                if is_group {
+                    // Otherwise the children keep running while the group that
+                    // scopes them is marked disabled, which is the one state the
+                    // tree is not allowed to be in.
+                    self.plugins.load(&next).await;
+                } else {
+                    self.plugins.disable(name, &plugin).await;
+                }
                 Ok(json!({"disabled": name}))
             }
             "plugin.uninstall" => {
@@ -6533,6 +6586,7 @@ impl Daemon {
                 tool,
                 summary,
                 created_ms,
+                queued: false,
             });
         }
         // Staged writes survive across turns, so a project view must show them
@@ -6549,6 +6603,7 @@ impl Daemon {
                 tool: patch.tool,
                 summary: patch.label,
                 created_ms: patch.created_ms,
+                queued: false,
             });
         }
         for session in &sessions {
@@ -6575,17 +6630,35 @@ impl Daemon {
                 tool: "input".to_string(),
                 summary,
                 created_ms: 0,
+                queued: false,
             });
         }
-        // Cards behind the visible one still need to be counted, otherwise the
-        // coordinator cannot tell "one thing to do" from "a backlog".
-        let queued = {
+        // One session shows one card at a time, so a backlog behind it is
+        // invisible unless it is listed. List it, marked `queued`: answering
+        // the head card promotes the next, and an item behind the head cannot
+        // be answered in place.
+        let mut queued = 0usize;
+        {
             let queues = self.approval_queue.lock().await;
-            sessions
-                .iter()
-                .filter_map(|session| queues.get(&session.id).map(VecDeque::len))
-                .sum()
-        };
+            for session in &sessions {
+                let Some(entries) = queues.get(&session.id) else {
+                    continue;
+                };
+                for request in entries {
+                    queued += 1;
+                    items.push(eix_core::ProjectInboxItem {
+                        session_id: session.id.clone(),
+                        session_name: session.name.clone(),
+                        kind: "tool".to_string(),
+                        id: request.payload.approval_id.clone(),
+                        tool: request.payload.tool.clone(),
+                        summary: request.payload.summary.clone(),
+                        created_ms: request.payload.created_ms,
+                        queued: true,
+                    });
+                }
+            }
+        }
         items.sort_by(|a, b| {
             a.created_ms
                 .cmp(&b.created_ms)
@@ -6648,6 +6721,7 @@ impl Daemon {
             conflict_group,
             priority: params.priority,
             attempts: 0,
+            excluded_sessions: Vec::new(),
             created_at: now_ms(),
             started_at: None,
             finished_at: None,
@@ -6704,6 +6778,21 @@ impl Daemon {
             sessions.retain(|session| session.id == explicit);
             if sessions.is_empty() {
                 return Err(rpc("not_found", "session does not belong to this project"));
+            }
+        } else {
+            // Routing, not an explicit pick: skip the sessions this task
+            // already failed in, so a requeue does not walk into the same wall
+            // with the same context. An explicit `session_id` overrides this —
+            // the user asked for that one on purpose.
+            sessions.retain(|session| !task.excluded_sessions.contains(&session.id));
+            if sessions.is_empty() {
+                return Err(rpc(
+                    "no_worker",
+                    format!(
+                        "every worker this task could use already failed it ({} attempt(s))",
+                        task.attempts
+                    ),
+                ));
             }
         }
         // Affinity and locality are properties of the task, not of a
@@ -9503,6 +9592,12 @@ impl Daemon {
         // Pushed once here, drained before the first request.
         if let Some(notice) = session.ask.self_directed_notice() {
             notices.push(notice.to_string());
+        }
+        // A coordinator starts each turn knowing the board, so it does not have
+        // to ask. Transient: the next round replaces it instead of growing the
+        // history, and it never enters the cached system prefix.
+        if let Some(notice) = self.coordinator_turn_notice(&session).await {
+            notices.push(notice);
         }
         // Cumulative provider tokens for this turn, used in failure
         // diagnostics.

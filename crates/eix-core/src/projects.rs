@@ -290,6 +290,14 @@ pub struct Task {
     pub priority: i64,
     #[serde(default)]
     pub attempts: i64,
+    /// Sessions this task already failed in.
+    ///
+    /// A requeued task must not return to the session that just failed it:
+    /// otherwise routing retries the same wall with the same context and burns
+    /// every attempt the same way. Cleared when the task is dispatched with an
+    /// explicit session, which is the user overriding that judgement.
+    #[serde(default)]
+    pub excluded_sessions: Vec<String>,
     pub created_at: i64,
     #[serde(default)]
     pub started_at: Option<i64>,
@@ -423,6 +431,7 @@ mod tests {
             conflict_group: group.map(str::to_string),
             priority: 0,
             attempts: 0,
+            excluded_sessions: Vec::new(),
             created_at: 0,
             started_at: None,
             finished_at: None,

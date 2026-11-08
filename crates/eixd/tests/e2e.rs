@@ -6450,6 +6450,28 @@ async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card() -> anyhow::
     );
     assert_ne!(queued["summary"], card["summary"]);
 
+    // The inbox must list the backlog, not just count it: a session shows one
+    // card at a time, so the queued request is otherwise invisible until the
+    // visible one is answered.
+    let project_id = parent.project_id.clone().expect("project");
+    let inbox: eix_core::ProjectInboxResult = client
+        .request("project.inbox", json!({ "project_id": project_id }))
+        .await?;
+    assert_eq!(inbox.queued, 1, "{:?}", inbox.items);
+    let visible = inbox
+        .items
+        .iter()
+        .find(|item| !item.queued)
+        .expect("the card on screen");
+    assert_eq!(visible.id, card["approval_id"].as_str().unwrap());
+    let backlog = inbox
+        .items
+        .iter()
+        .find(|item| item.queued)
+        .expect("the card waiting behind it");
+    assert_eq!(backlog.id, queued["approval_id"].as_str().unwrap());
+    assert_eq!(backlog.summary, queued["summary"].as_str().unwrap());
+
     let answered: ApprovalResult = client
         .request(
             "approval.respond",
@@ -14135,6 +14157,99 @@ async fn a_coordinator_receives_its_task_board_on_a_timer() -> anyhow::Result<()
     assert!(snapshot.contains("1 queued"), "{snapshot}");
     assert!(snapshot.contains("write the docs"), "{snapshot}");
     assert!(snapshot.contains("route_task"), "{snapshot}");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_coordinator_sees_the_board_at_turn_start_not_only_on_a_timer() -> anyhow::Result<()> {
+    let dir = temp_dir("project-turn-board");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    // The timer must stay out of the way: this test is about the turn itself.
+    config.projects.report_interval_secs = 0;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let _: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "wire the retry path",
+                "body": "Keep the exclusion set in mind.",
+                "write_set": [{"path": "src/retry.rs"}],
+            }),
+        )
+        .await?;
+
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    // The user speaks first. The coordinator must answer knowing the board,
+    // because the timer is disabled and it has never seen a snapshot.
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": coordinator_id, "text": "what should happen next?"}),
+        )
+        .await?;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(notification.params["error"].is_null());
+            break;
+        }
+    }
+
+    // The notice is transient provider context, so it must reach the request
+    // while staying out of the coordinator's own event log.
+    let sent = bodies.lock().await.join("\n");
+    assert!(
+        sent.contains("Task board update"),
+        "board missing from the turn"
+    );
+    assert!(sent.contains("wire the retry path"), "{sent}");
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 50}),
+        )
+        .await?;
+    assert!(
+        !attached.events.iter().any(|event| {
+            event.kind == EventKind::UserMessage
+                && serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
+                    .is_ok_and(|payload| payload.text.contains("Task board update"))
+        }),
+        "the board notice is transient; it must not be persisted as a user message"
+    );
 
     daemon.abort();
     mock.abort();

@@ -177,6 +177,8 @@ references one still resolves.
 | `/branch`  `/diff`  `/goal`  `/loop`  `/schedule`          | Branch, show the diff, long-running goals, loops, schedules           |
 | `/ready`  `/integrate`                                     | Queue for integration / show integration status                       |
 | `/new-worktree`                                            | Move the current session into a new worktree                          |
+| `/projects`  `/project`                                    | Projects overview / this project's page: sessions, coordinator, cards |
+| `/tasks`                                                   | Routed tasks of this project · `r` dispatches, `x` cancels             |
 | `/doctor`  `/voice`                                        | Self-check / voice input                                              |
 | `/config`                                                  | Edit the config in `$EDITOR`, in a window of the terminal eix runs in |
 | `/share`  `/share stop`                                    | Create a password-protected web link for this session / revoke it     |
@@ -188,6 +190,14 @@ context stay private.
 Set `[server] public_url` when guests reach the daemon through a hostname or TLS proxy.
 
 The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
+
+`/project` opens this session's project page: a strip of the project's live sessions across the
+top (`Ctrl-h`/`Ctrl-l` pages it, `Enter` or a click opens one in its own pane), pending approval
+and question cards below it (`y`/`n` answer, `Enter` opens the blocked session), the coordinator's
+conversation, and a draft that `Enter` sends to the coordinator. `/tasks` is the routed task board:
+`r` dispatches the selected task, `x` cancels it. Which sessions and tasks belong to a project is
+decided by its root directory — a git repository's main work tree, or the directory itself when it
+is not a repository. `DESIGN-projects.md` explains the model.
 
 ### Approvals and diffs
 

@@ -20,8 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use eix_core::{
     ApprovalRespondParams, ApprovalResult, CancelResult, CreateSessionParams, Notification,
-    Request, Response, SessionList, SessionRef, SessionResult, SessionWaitParams,
-    SessionWaitResult, StatsResult, SubmitParams, SubmitResult,
+    ProjectCoordinatorResult, ProjectInboxResult, ProjectList, ProjectRef, Request, Response,
+    SessionList, SessionRef, SessionResult, SessionWaitParams, SessionWaitResult, StatsResult,
+    SubmitParams, SubmitResult, TaskAssignParams, TaskCreateParams, TaskList, TaskListParams,
+    TaskResult,
 };
 use futures_util::{stream, Stream, StreamExt};
 use serde::de::DeserializeOwned;
@@ -181,6 +183,66 @@ impl Client {
 
     pub async fn approve(&self, params: &ApprovalRespondParams) -> Result<ApprovalResult> {
         self.request_typed("approval.respond", params).await
+    }
+
+    /// Projects and their workload.
+    pub async fn projects(&self) -> Result<ProjectList> {
+        self.request_typed("project.list", serde_json::json!({}))
+            .await
+    }
+
+    /// The project's coordinator session, created on first call.
+    pub async fn project_coordinator(&self, project_id: &str) -> Result<ProjectCoordinatorResult> {
+        self.request_typed(
+            "project.coordinator",
+            ProjectRef {
+                project_id: project_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Pending approvals, staged writes and questions across a project.
+    ///
+    /// Items carry the owning `session_id`; answering goes through
+    /// [`approve`](Self::approve) with that id, so this view and the session's
+    /// own pane never disagree.
+    pub async fn project_inbox(&self, project_id: &str) -> Result<ProjectInboxResult> {
+        self.request_typed(
+            "project.inbox",
+            ProjectRef {
+                project_id: project_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Queue a unit of routed work.
+    pub async fn create_task(&self, params: &TaskCreateParams) -> Result<TaskResult> {
+        self.request_typed("task.create", params).await
+    }
+
+    /// The project's task board and the write leases currently held.
+    pub async fn tasks(&self, project_id: &str) -> Result<TaskList> {
+        self.request_typed(
+            "task.list",
+            TaskListParams {
+                project_id: project_id.to_string(),
+            },
+        )
+        .await
+    }
+
+    /// Dispatch a queued task. It stays `queued` when every worker is busy with
+    /// conflicting work, which is the queue rather than an error.
+    pub async fn assign_task(&self, params: &TaskAssignParams) -> Result<TaskResult> {
+        self.request_typed("task.assign", params).await
+    }
+
+    /// Cancel a task and release its leases.
+    pub async fn cancel_task(&self, task_id: &str) -> Result<TaskResult> {
+        self.request_typed("task.cancel", serde_json::json!({ "task_id": task_id }))
+            .await
     }
 
     /// Send one JSON-RPC request and return the raw result value.

@@ -230,6 +230,12 @@ impl App {
                 tasks: Vec::new(),
                 leases: Vec::new(),
             },
+            inbox: eix_core::ProjectInboxResult {
+                project_id: project_id.clone(),
+                items: Vec::new(),
+                queued: 0,
+            },
+            inbox_cursor: 0,
             cursor: 0,
             focus: ProjectFocus::Sessions,
             strip_scroll: 0,
@@ -237,7 +243,10 @@ impl App {
             input: String::new(),
         });
         self.status = "project: loading board…".into();
-        let _ = tx.send(Command::ListTasks { project_id });
+        let _ = tx.send(Command::ListTasks {
+            project_id: project_id.clone(),
+        });
+        let _ = tx.send(Command::ListProjectInbox { project_id });
     }
 
     /// Sessions the strip shows, in display order.
@@ -317,8 +326,13 @@ impl App {
             }
             (_, KeyCode::Tab) => {
                 if let Some(view) = self.project_view.as_mut() {
+                    // Skip the inbox when it holds nothing: landing on an empty
+                    // pane would make one Tab look like a no-op.
+                    let has_inbox = !view.inbox.items.is_empty();
                     view.focus = match view.focus {
+                        ProjectFocus::Sessions if has_inbox => ProjectFocus::Inbox,
                         ProjectFocus::Sessions => ProjectFocus::Input,
+                        ProjectFocus::Inbox => ProjectFocus::Input,
                         ProjectFocus::Input => ProjectFocus::Sessions,
                     };
                 }
@@ -389,6 +403,63 @@ impl App {
                 if let Some(view) = self.project_view.as_mut() {
                     view.input.push(ch);
                 }
+            }
+            // Cards: `j`/`k` move, `y`/`n` answer in place, `Enter` opens the
+            // session that is blocked. Answering goes through the existing
+            // `approval.respond` with the owning session id, so the session's
+            // own pane sees the card disappear too.
+            (ProjectFocus::Inbox, KeyCode::Char('j')) | (ProjectFocus::Inbox, KeyCode::Down) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    let len = view.inbox.items.len();
+                    view.inbox_cursor = wrap_step(view.inbox_cursor, len, 1);
+                }
+            }
+            (ProjectFocus::Inbox, KeyCode::Char('k')) | (ProjectFocus::Inbox, KeyCode::Up) => {
+                if let Some(view) = self.project_view.as_mut() {
+                    let len = view.inbox.items.len();
+                    view.inbox_cursor = wrap_step(view.inbox_cursor, len, -1);
+                }
+            }
+            (ProjectFocus::Inbox, KeyCode::Char('y'))
+            | (ProjectFocus::Inbox, KeyCode::Char('n')) => {
+                let Some(view) = self.project_view.as_ref() else {
+                    return;
+                };
+                let Some(item) = view.inbox.items.get(view.inbox_cursor) else {
+                    self.status = "no card selected".into();
+                    return;
+                };
+                if item.queued {
+                    self.status =
+                        "that card is queued behind another; answer the one on screen".into();
+                    return;
+                }
+                if item.kind == "input" {
+                    self.status = "that is a question; open the session to answer it".into();
+                    return;
+                }
+                let session_id = item.session_id.clone();
+                let decision = if key.code == KeyCode::Char('y') {
+                    ApprovalDecision::Approve
+                } else {
+                    ApprovalDecision::Deny
+                };
+                self.respond_approval_for(&session_id, decision, None, None, tx);
+                let _ = tx.send(Command::ListProjectInbox {
+                    project_id: project_id.clone(),
+                });
+            }
+            (ProjectFocus::Inbox, KeyCode::Enter) => {
+                let Some(view) = self.project_view.as_ref() else {
+                    return;
+                };
+                let Some(item) = view.inbox.items.get(view.inbox_cursor) else {
+                    self.status = "no card selected".into();
+                    return;
+                };
+                let id = item.session_id.clone();
+                self.project_view = None;
+                self.open_or_focus_session_id(id, tx);
             }
             _ => {
                 let _ = nav;

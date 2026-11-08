@@ -1156,6 +1156,8 @@ fn project_view_scrolls_the_strip_and_opens_the_session_under_the_cursor() {
     app.selected = 0;
 
     app.open_project_view(&tx);
+    // Opening the page asks for the board and the inbox.
+    let _ = rx.try_recv();
     let _ = rx.try_recv();
 
     // `Ctrl-l` pages forward, `Ctrl-h` back; both clamp at zero.
@@ -1206,6 +1208,7 @@ fn project_view_draft_goes_to_the_coordinator() {
     app.selected = 0;
 
     app.open_project_view(&tx);
+    let _ = rx.try_recv();
     let _ = rx.try_recv();
 
     // `Tab` moves to the draft; printable keys type, Backspace erases.
@@ -3062,6 +3065,7 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
                 conflict_group: None,
                 priority: 0,
                 attempts: 0,
+                excluded_sessions: Vec::new(),
                 created_at: 0,
                 started_at: None,
                 finished_at: None,
@@ -3090,5 +3094,111 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
                 if project_id == "prj_t" && task_id == "t1"
         ),
         "x must cancel the selected task"
+    );
+}
+
+#[test]
+fn project_view_lists_inbox_cards_and_answers_them_in_place() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_i".into(),
+        root: "/tmp/eix-inbox".into(),
+        kind: "dir".into(),
+        name: "eix-inbox".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-inbox");
+    worker.project_id = Some("prj_i".into());
+    worker.updated_at = eix_core::now_ms();
+    app.sessions = vec![worker];
+    app.selected = 0;
+    // The card the daemon is showing for the worker, so answering in place can
+    // resolve it through the same path the session pane uses.
+    app.approvals.insert(
+        "w1".into(),
+        PendingApproval {
+            kind: PendingKind::Tool,
+            approval_id: "a1".into(),
+            call_id: "c1".into(),
+            tool: "exec_command".into(),
+            summary: "blocked write".into(),
+            diff: None,
+            path: None,
+            hunks: Vec::new(),
+            selected: Vec::new(),
+            cursor: 0,
+            diagnostics: Vec::new(),
+        },
+    );
+
+    app.open_project_view(&tx);
+    let _ = rx.try_recv();
+    let _ = rx.try_recv();
+    app.handle_event(
+        Event::ProjectInbox(eix_core::ProjectInboxResult {
+            project_id: "prj_i".into(),
+            items: vec![
+                eix_core::ProjectInboxItem {
+                    session_id: "w1".into(),
+                    session_name: "worker".into(),
+                    kind: "tool".into(),
+                    id: "a1".into(),
+                    tool: "exec_command".into(),
+                    summary: "blocked write".into(),
+                    created_ms: 1,
+                    queued: false,
+                },
+                // Behind the visible card: listed, but not answerable in place.
+                eix_core::ProjectInboxItem {
+                    session_id: "w1".into(),
+                    session_name: "worker".into(),
+                    kind: "tool".into(),
+                    id: "a2".into(),
+                    tool: "exec_command".into(),
+                    summary: "second blocked write".into(),
+                    created_ms: 2,
+                    queued: true,
+                },
+            ],
+            queued: 1,
+        }),
+        &tx,
+    );
+    assert_eq!(app.project_view.as_ref().unwrap().inbox.items.len(), 2);
+
+    // Tab reaches the inbox from the strip.
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.project_view.as_ref().unwrap().focus,
+        ProjectFocus::Inbox
+    );
+
+    // A queued card cannot be answered before the one on screen.
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.project_view.as_ref().unwrap().inbox_cursor, 1);
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(
+        !matches!(rx.try_recv(), Ok(Command::Approval { .. })),
+        "a queued card must not be approved in place"
+    );
+
+    // The visible card is approved with the owning session id.
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
+    app.handle_project_view_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(
+        matches!(
+            rx.try_recv(),
+            Ok(Command::Approval { session_id, approval_id, .. })
+                if session_id == "w1" && approval_id == "a1"
+        ),
+        "y must answer the card through its owning session"
+    );
+    // ...and then refresh the projection, since the daemon promotes the next.
+    assert!(
+        matches!(rx.try_recv(), Ok(Command::ListProjectInbox { project_id }) if project_id == "prj_i"),
+        "answering refreshes the project inbox"
     );
 }

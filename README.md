@@ -45,6 +45,11 @@ replaceable frontends. Closing the terminal does not stop a running turn.
 - **Context and tools that scale.** `AGENTS.md`, workspace summaries, per-sector token budgets,
   automatic compaction, cross-session memory, and on-demand `tool_search`. Built-in tools cover
   patches, shell, plans, web, LSP, images, and sub-agents.
+- **Projects, not just sessions.** Sessions belong to a project (a repository's main work tree, or
+  a plain directory), get a read-only coordinator that routes work to other sessions, and share one
+  task board. Disjoint work runs in parallel — separate worktrees inside git, per-file write locks
+  outside it — while a functional change or an overlapping file is serialized. `Space`/`/project`
+  opens the project page; see [DESIGN-projects.md](./DESIGN-projects.md).
 - **Composable from top to bottom.** OpenAI-compatible, Anthropic, Gemini, and DeepSeek providers
   (API key or OAuth); Skills, commands, agents, MCP, and out-of-process plugins; TUI, CLI,
   HTTP/SSE, Rust SDK, TCP, Neovim, and ACP frontends. Worktrees plus `ready` run the

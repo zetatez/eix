@@ -214,6 +214,10 @@ pub enum Command {
     ListTasks {
         project_id: String,
     },
+    /// Read the pending cards across a project's sessions.
+    ListProjectInbox {
+        project_id: String,
+    },
     /// Dispatch one queued task, then refresh the board.
     RouteTask {
         project_id: String,
@@ -430,6 +434,7 @@ impl Command {
             Self::DeleteSessionIfEmpty { .. } => "delete",
             Self::ListTodos { .. } => "todos",
             Self::ListTasks { .. } => "tasks",
+            Self::ListProjectInbox { .. } => "project inbox",
             Self::RouteTask { .. } => "route task",
             Self::CancelTask { .. } => "cancel task",
             Self::RunShell { .. } => "shell",
@@ -657,6 +662,7 @@ pub enum Event {
     },
     Todos(Vec<eix_core::TodoItem>),
     Tasks(eix_core::TaskList),
+    ProjectInbox(eix_core::ProjectInboxResult),
     ShellRan {
         ok: bool,
         output: String,
@@ -1353,6 +1359,13 @@ async fn dispatch(
                 .await?;
             let result: eix_core::TaskList = decode(value)?;
             send(events, Event::Tasks(result))
+        }
+        Command::ListProjectInbox { project_id } => {
+            let value = requester
+                .request("project.inbox", json!({ "project_id": project_id }))
+                .await?;
+            let result: eix_core::ProjectInboxResult = decode(value)?;
+            send(events, Event::ProjectInbox(result))
         }
         Command::RouteTask {
             project_id,

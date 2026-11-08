@@ -1085,13 +1085,21 @@ pub struct ProjectInboxItem {
     pub summary: String,
     #[serde(default)]
     pub created_ms: i64,
+    /// Waiting behind the card shown for its session.
+    ///
+    /// One session shows one card at a time, so a backlog is invisible unless
+    /// the projection lists it. Answering the head card promotes the next one;
+    /// a queued item cannot be answered in place.
+    #[serde(default)]
+    pub queued: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectInboxResult {
     pub project_id: String,
     pub items: Vec<ProjectInboxItem>,
-    /// Cards still queued behind the one shown for their session.
+    /// Cards still queued behind the one shown for their session, also present in
+    /// `items` with `queued = true`.
     #[serde(default)]
     pub queued: usize,
 }

@@ -2249,6 +2249,8 @@ struct TextView {
 enum ProjectFocus {
     /// The child-session strip along the top.
     Sessions,
+    /// Cards waiting on the user across the project.
+    Inbox,
     /// The draft for the coordinator.
     Input,
 }
@@ -2274,6 +2276,11 @@ struct ProjectView {
     coordinator_id: Option<String>,
     /// Task counts for the header; the board itself lives in `/tasks`.
     board: eix_core::TaskList,
+    /// Pending cards across the project, so the page can unblock a worker
+    /// without switching panes.
+    inbox: eix_core::ProjectInboxResult,
+    /// Index into `inbox.items`, which is sorted oldest first by the daemon.
+    inbox_cursor: usize,
     /// Index into the visible strip, not into `sessions`.
     cursor: usize,
     focus: ProjectFocus,

@@ -47,6 +47,7 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     })?;
     let write_set: String = row.get(6)?;
     let read_set: String = row.get(7)?;
+    let excluded: String = row.get(16)?;
     Ok(Task {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -65,6 +66,9 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         finished_at: row.get(13)?,
         turn_id: row.get(14)?,
         read_only: row.get::<_, i64>(15)? != 0,
+        // A damaged value degrades to "no exclusions" rather than hiding the
+        // task from the board entirely.
+        excluded_sessions: serde_json::from_str::<Vec<String>>(&excluded).unwrap_or_default(),
     })
 }
 
@@ -424,7 +428,10 @@ impl Store {
                 -- turn, so that turn cannot finish this task by mistake.
                 turn_id        TEXT,
                 -- Proven by the command classifier, not declared by the model.
-                read_only      INTEGER NOT NULL DEFAULT 0
+                read_only      INTEGER NOT NULL DEFAULT 0,
+                -- JSON array of sessions this task already failed in, so a
+                -- requeued task is not handed back to the same wall.
+                excluded_sessions TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS tasks_project_state
@@ -486,6 +493,12 @@ impl Store {
         add_column(&conn, "sessions", "role", "TEXT NOT NULL DEFAULT 'worker'")?;
         add_column(&conn, "tasks", "turn_id", "TEXT")?;
         add_column(&conn, "tasks", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(
+            &conn,
+            "tasks",
+            "excluded_sessions",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )?;
         // Sessions created before the column existed inherit their last write
         // time so retention does not instantly delete an established history.
         conn.execute(
@@ -617,7 +630,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
                  FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
                 row_to_task,
@@ -632,7 +645,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
              FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -651,7 +664,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
              FROM tasks WHERE state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -670,7 +683,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
              FROM tasks
              WHERE session_id = ?1 AND state IN ('queued', 'running')
              ORDER BY created_at, id",
@@ -690,17 +703,21 @@ impl Store {
     /// transaction: a path rented by a task that is not running would block
     /// every later task for good. After `max_attempts` the task fails and keeps
     /// its `session_id` so the reason is visible.
+    ///
+    /// The session it just failed in joins `excluded_sessions` (unless the task
+    /// is giving up): re-dispatching there would retry the same wall with the
+    /// same context and spend every remaining attempt the same way.
     pub fn retry_task(&self, id: &str, max_attempts: i64) -> Result<Option<Task>> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let attempts: Option<i64> = tx
+        let row: Option<(i64, Option<String>, String)> = tx
             .query_row(
-                "SELECT attempts FROM tasks WHERE id = ?1",
+                "SELECT attempts, session_id, excluded_sessions FROM tasks WHERE id = ?1",
                 params![id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
-        let Some(attempts) = attempts else {
+        let Some((attempts, session_id, excluded)) = row else {
             return Ok(None);
         };
         let attempts = attempts + 1;
@@ -710,6 +727,14 @@ impl Store {
         } else {
             TaskState::Queued
         };
+        let mut excluded: Vec<String> = serde_json::from_str(&excluded).unwrap_or_default();
+        if !exhausted {
+            if let Some(session_id) = session_id {
+                if !excluded.contains(&session_id) {
+                    excluded.push(session_id);
+                }
+            }
+        }
         tx.execute(
             "UPDATE tasks SET
                 attempts = ?1,
@@ -717,16 +742,24 @@ impl Store {
                 session_id = CASE WHEN ?3 = 1 THEN session_id ELSE NULL END,
                 turn_id = NULL,
                 started_at = CASE WHEN ?3 = 1 THEN started_at ELSE NULL END,
-                finished_at = CASE WHEN ?3 = 1 THEN ?4 ELSE NULL END
-             WHERE id = ?5",
-            params![attempts, state.as_str(), exhausted as i64, now_ms(), id],
+                finished_at = CASE WHEN ?3 = 1 THEN ?4 ELSE NULL END,
+                excluded_sessions = ?5
+             WHERE id = ?6",
+            params![
+                attempts,
+                state.as_str(),
+                exhausted as i64,
+                now_ms(),
+                serde_json::to_string(&excluded)?,
+                id
+            ],
         )?;
         // A task that is not running must not rent anything.
         tx.execute("DELETE FROM task_leases WHERE task_id = ?1", params![id])?;
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -880,8 +913,8 @@ impl Store {
             "INSERT INTO tasks
                 (id, project_id, title, body, state, session_id, write_set, read_set,
                  conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id,
-                 read_only)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                 read_only, excluded_sessions)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 task.id,
                 task.project_id,
@@ -899,6 +932,7 @@ impl Store {
                 task.finished_at,
                 task.turn_id,
                 task.read_only as i64,
+                serde_json::to_string(&task.excluded_sessions)?,
             ],
         )?;
         Ok(())
@@ -911,7 +945,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
              FROM tasks WHERE project_id = ?1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -928,7 +962,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -966,7 +1000,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -4351,6 +4385,7 @@ mod tests {
             conflict_group: None,
             priority: 0,
             attempts: 0,
+            excluded_sessions: Vec::new(),
             created_at: now_ms(),
             started_at: None,
             finished_at: None,
@@ -4419,6 +4454,49 @@ mod tests {
         assert_eq!(
             store.lease_write_set("prj", "low", "s2", &taken).unwrap(),
             0
+        );
+    }
+
+    #[test]
+    fn a_requeued_task_remembers_the_session_that_failed_it() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-retry", "dir", "eix-retry")
+            .unwrap();
+        store.create_task(&task("t1", "prj", Vec::new())).unwrap();
+        store
+            .set_task_state("t1", TaskState::Running, Some("s1"))
+            .unwrap();
+
+        // A failed turn requeues the task and remembers where it failed.
+        let retried = store.retry_task("t1", 3).unwrap().expect("task row");
+        assert_eq!(retried.state, TaskState::Queued);
+        assert_eq!(retried.attempts, 1);
+        assert_eq!(retried.session_id, None, "a queued task has no owner");
+        assert_eq!(retried.excluded_sessions, vec!["s1".to_string()]);
+
+        // A second failure elsewhere accumulates instead of replacing.
+        store
+            .set_task_state("t1", TaskState::Running, Some("s2"))
+            .unwrap();
+        let retried = store.retry_task("t1", 3).unwrap().unwrap();
+        assert_eq!(retried.attempts, 2);
+        assert_eq!(
+            retried.excluded_sessions,
+            vec!["s1".to_string(), "s2".to_string()]
+        );
+
+        // Giving up keeps the last session for the report, and adds nothing.
+        store
+            .set_task_state("t1", TaskState::Running, Some("s3"))
+            .unwrap();
+        let failed = store.retry_task("t1", 3).unwrap().unwrap();
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.session_id.as_deref(), Some("s3"));
+        assert_eq!(
+            failed.excluded_sessions,
+            vec!["s1".to_string(), "s2".to_string()],
+            "a task that gave up is not routed again, so s3 is not excluded"
         );
     }
 
