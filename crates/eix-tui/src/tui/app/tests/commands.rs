@@ -3202,3 +3202,37 @@ fn project_view_lists_inbox_cards_and_answers_them_in_place() {
         "answering refreshes the project inbox"
     );
 }
+
+#[test]
+fn the_project_slash_command_opens_the_page_instead_of_erroring() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.projects = vec![eix_core::Project {
+        id: "prj_c".into(),
+        root: "/tmp/eix-cmd".into(),
+        kind: "dir".into(),
+        name: "eix-cmd".into(),
+        coordinator_id: Some("coord".into()),
+        created_at: 0,
+        updated_at: 0,
+    }];
+    let mut worker = Session::new("w1", "worker", "/tmp/eix-cmd");
+    worker.project_id = Some("prj_c".into());
+    worker.updated_at = eix_core::now_ms();
+    app.sessions = vec![worker];
+    app.selected = 0;
+
+    // `project` is in `builtin_commands`, so typing it must reach the same
+    // handler the palette uses. A registered command without a match arm here
+    // falls through to the plugin branch and reports "unknown command".
+    assert!(app.handle_command_text("/project", &tx, true));
+    assert_eq!(
+        app.error, None,
+        "`/project` must not report an unknown command"
+    );
+    assert!(
+        app.project_view.is_some(),
+        "`/project` must open the project page"
+    );
+    assert_eq!(app.project_view.as_ref().unwrap().project_id, "prj_c");
+}

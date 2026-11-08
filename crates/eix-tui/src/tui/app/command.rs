@@ -304,6 +304,10 @@ impl App {
                 self.open_inbox();
                 true
             }
+            "project" => {
+                self.open_project_view(tx);
+                true
+            }
             "abort" => {
                 self.abort(tx);
                 true
