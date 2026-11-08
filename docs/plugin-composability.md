@@ -329,11 +329,11 @@ restart, and a manual edit of the same key took the opposite path.
   a host context and every registry key capture the plugin name — but the move
   is logged as a rename instead of showing up as two entries.
 
-Two things P3 deliberately left alone at the time: `isolate` (since landed as
-§5.5) and `intercept` (still absent from the table rather than mapped onto
-`rebuild`). And this is still per-entry, not a group: there is no nested entry
-tree for the recursion in §5.2.1 to walk, so a change never has to reconcile
-children.
+Two things P3 deliberately left alone at the time have since landed: `isolate`
+(§5.5) and `intercept` (§5.6), and neither is mapped onto `rebuild` — both are
+their own entry in the dispatch table because the running fiber can absorb them.
+What is still missing is the group case: there is no nested entry tree for the
+recursion in §5.2.1 to walk, so a change never has to reconcile children.
 
 ### 5.5 What P4 actually landed
 
