@@ -2,7 +2,7 @@
   "name": "eix-plugin",
   "version": "0.1.0",
   "private": true,
-  "description": "Dependency-free SDK for eix server plugins (API v2)",
+  "description": "Dependency-free SDK for eix server plugins (API v1)",
   "type": "module",
   "main": "./index.js",
   "types": "./index.d.ts",

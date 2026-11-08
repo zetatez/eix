@@ -74,8 +74,8 @@ pub use plugin::{
     PluginUiActionParams, PluginUiActionResult, PluginUiListResult, PluginUiPickParams,
     PluginUiPickResult, PluginUiRenderParams, PluginUiRenderResult, PluginUiSurface, RpcError,
     RpcNotification, RpcRequest, RpcResponse, UiAction, UiField, UiNode, UiOption, UiPickerItem,
-    PLUGIN_API_VERSION, PLUGIN_COMMAND_PREFIX, PLUGIN_TOOL_PREFIX, UI_MAX_DEPTH, UI_MAX_NODES,
-    UI_MAX_TEXT,
+    PLUGIN_API_VERSION, PLUGIN_COMMAND_PREFIX, PLUGIN_MANIFEST_SCHEMA, PLUGIN_TOOL_PREFIX,
+    UI_MAX_DEPTH, UI_MAX_NODES, UI_MAX_TEXT,
 };
 pub use plugin_package::{
     forget_locked_plugin, install as install_plugin, lockfile_path, pack as pack_plugin,

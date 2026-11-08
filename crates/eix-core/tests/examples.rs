@@ -408,7 +408,7 @@ fn plugin_manifest_and_runtime_agree() {
     command.args(&args).current_dir(&directory);
     let mut peer = Peer::spawn(command);
     let init = peer.request(1, "initialize", protocol_version(&manifest));
-    assert_eq!(init["api_version"], 2);
+    assert_eq!(init["api_version"], eix_core::PLUGIN_API_VERSION);
     assert_eq!(init["tools"][0]["name"], "secret_scan");
     assert_eq!(init["hooks"][0]["point"], "tool.before");
 

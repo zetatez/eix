@@ -1,8 +1,8 @@
-schema = 2
+schema = 1
 name = "repo-guard"
 version = "1.0.0"
 description = "Scan a tree for committed secrets and block patches that add credential files."
-api_version = 2
+api_version = 1
 capabilities = ["tools", "hooks", "commands"]
 
 [components.server]

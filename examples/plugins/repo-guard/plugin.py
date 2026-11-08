@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""repo-guard: a working eix plugin (API v2) for secret scanning.
+"""repo-guard: a working eix plugin (API v1) for secret scanning.
 
 Contributes:
 
@@ -21,8 +21,8 @@ import sys
 
 PLUGIN_NAME = "repo-guard"
 PLUGIN_VERSION = "1.0.0"
-API_VERSION = 2
-PROTOCOL_VERSION = 2
+API_VERSION = 1
+PROTOCOL_VERSION = 1
 
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602

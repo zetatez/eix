@@ -17,7 +17,7 @@ This document describes how to build a deeper, faster, more native extension sys
 evolvable. It currently covers `describe`, `tool.call`, `command.run`, `hook.run`, `rpc.call`,
 `event.notify`, and `config.changed`, plus the synchronous-safe host API (log, storage, secrets, fs,
 session read, blob). `net`, `ui`, `job`, and `host.rpc.call` need an async bridge and remain a later phase.
-This document does not replace the landed v2 protocol in [`plugins.md`](plugins.md).
+This document does not replace the current protocol in [`plugins.md`](plugins.md).
 
 ### 1.0 Using P1
 
@@ -35,7 +35,7 @@ Or declare it in a manifest (relative paths resolve against the manifest directo
 
 ```toml
 # eix-plugin.toml
-schema = 2
+schema = 1
 name = "hello-dylib"
 version = "0.1.0"
 abi = 1
@@ -251,12 +251,12 @@ Even when the status code is non-zero, the host must read `out` (when present) a
 
 ### 4.6 Memory ownership
 
-| Direction | Allocated by | Freed by |
-| --- | --- | --- |
-| host → plugin input `EixStr` | host | host, after the call returns |
-| plugin → host return `EixBuf` | plugin | host calls `eix_plugin_free` |
-| plugin → host input `EixStr` | plugin | plugin, after the call returns |
-| host → plugin return `EixBuf` | host | plugin calls `HostApiV1::free` |
+ | Direction                     | Allocated by | Freed by                       |
+ | ---                           | ---          | ---                            |
+ | host → plugin input `EixStr`  | host         | host, after the call returns   |
+ | plugin → host return `EixBuf` | plugin       | host calls `eix_plugin_free`   |
+ | plugin → host input `EixStr`  | plugin       | plugin, after the call returns |
+ | host → plugin return `EixBuf` | host         | plugin calls `HostApiV1::free` |
 
 Rules:
 
@@ -287,47 +287,47 @@ Rules:
 
 ### 5.1 host → plugin
 
-| Method | Parameters | Returns |
-| --- | --- | --- |
-| `describe` | `{}` | `Descriptor` |
-| `tool.call` | `{name, arguments, session_id, workspace, cwd}` | Tool result |
-| `command.run` | `{command, arguments, session_id, workspace, cwd}` | `{ok, prompt?, output?}` |
-| `hook.run` | `{point, session_id, turn_id, …}` | Hook result |
-| `ui.render` | `{view_id, revision, surface}` | `UiNode` |
-| `ui.action` | `{view_id, action_id, payload}` | Arbitrary JSON |
-| `event.notify` | `{method, …}` | `{}` |
-| `config.changed` | New settings | `{}` |
-| `provider.list` | `{}` | Model list |
-| `provider.stream` | `{model, messages, …}` | `{handle}` |
-| `provider.next` | `{handle}` | `{chunk?, done}` |
-| `rpc.call` | `{method, arguments, caller, depth}` | Arbitrary JSON |
-| `job.run` | `{job_id}` | `{}` |
-| `lifecycle.start` | `{}` | `{}` |
-| `lifecycle.stop` | `{}` | `{}` |
-| `health` | `{}` | `{ok}` |
+ | Method            | Parameters                                         | Returns                  |
+ | ---               | ---                                                | ---                      |
+ | `describe`        | `{}`                                               | `Descriptor`             |
+ | `tool.call`       | `{name, arguments, session_id, workspace, cwd}`    | Tool result              |
+ | `command.run`     | `{command, arguments, session_id, workspace, cwd}` | `{ok, prompt?, output?}` |
+ | `hook.run`        | `{point, session_id, turn_id, …}`                  | Hook result              |
+ | `ui.render`       | `{view_id, revision, surface}`                     | `UiNode`                 |
+ | `ui.action`       | `{view_id, action_id, payload}`                    | Arbitrary JSON           |
+ | `event.notify`    | `{method, …}`                                      | `{}`                     |
+ | `config.changed`  | New settings                                       | `{}`                     |
+ | `provider.list`   | `{}`                                               | Model list               |
+ | `provider.stream` | `{model, messages, …}`                             | `{handle}`               |
+ | `provider.next`   | `{handle}`                                         | `{chunk?, done}`         |
+ | `rpc.call`        | `{method, arguments, caller, depth}`               | Arbitrary JSON           |
+ | `job.run`         | `{job_id}`                                         | `{}`                     |
+ | `lifecycle.start` | `{}`                                               | `{}`                     |
+ | `lifecycle.stop`  | `{}`                                               | `{}`                     |
+ | `health`          | `{}`                                               | `{ok}`                   |
 
 Unrecognised methods fall through to the default `Plugin::dispatch`, which returns
 `unknown_method`; a plugin may override it to support newer host methods.
 
 ### 5.2 plugin → host
 
-| Method | P1 | Notes |
-| --- | --- | --- |
-| `host.log` | Supported | Writes to the daemon log |
-| `host.info` | Supported | Returns plugin name, backend type, capabilities, and paths |
-| `host.ping` | Supported | Health check |
-| `host.notify` | Supported | Toast / `plugin.notify` event |
-| `host.storage.get/set/delete/list` | Supported | KV with `global` and `workspace` scopes |
-| `host.secrets.get` | Supported | Environment-variable allowlist; only `plugins.<name>.secrets` |
-| `host.fs.read/list/write` | Supported | Shares `WorkspaceFs` with the process backend: canonicalise, reject `..` and symlinks, single file <=1 MiB |
-| `host.net.request` | Not yet | Requires an async bridge |
-| `host.session.get/list` | Supported | Read-only; needs the `sessions_read` capability |
-| `host.ui.open/update/close` | Not yet | Requires a UI event bridge |
-| `host.rpc.call` | Not yet | Requires an async bridge |
-| `host.blob.put/get` | Supported | Shares the content-addressed store with the process backend, <=8 MiB each |
-| `host.job.register/trigger/unregister` | Not yet | Requires an async bridge |
-| `host.register/unregister` | Design goal | Dynamic contributions |
-| `host.config.get` | Design goal | Current settings |
+ | Method                                 | P1          | Notes                                                                                                      |
+ | ---                                    | ---         | ---                                                                                                        |
+ | `host.log`                             | Supported   | Writes to the daemon log                                                                                   |
+ | `host.info`                            | Supported   | Returns plugin name, backend type, capabilities, and paths                                                 |
+ | `host.ping`                            | Supported   | Health check                                                                                               |
+ | `host.notify`                          | Supported   | Toast / `plugin.notify` event                                                                              |
+ | `host.storage.get/set/delete/list`     | Supported   | KV with `global` and `workspace` scopes                                                                    |
+ | `host.secrets.get`                     | Supported   | Environment-variable allowlist; only `plugins.<name>.secrets`                                              |
+ | `host.fs.read/list/write`              | Supported   | Shares `WorkspaceFs` with the process backend: canonicalise, reject `..` and symlinks, single file <=1 MiB |
+ | `host.net.request`                     | Not yet     | Requires an async bridge                                                                                   |
+ | `host.session.get/list`                | Supported   | Read-only; needs the `sessions_read` capability                                                            |
+ | `host.ui.open/update/close`            | Not yet     | Requires a UI event bridge                                                                                 |
+ | `host.rpc.call`                        | Not yet     | Requires an async bridge                                                                                   |
+ | `host.blob.put/get`                    | Supported   | Shares the content-addressed store with the process backend, <=8 MiB each                                  |
+ | `host.job.register/trigger/unregister` | Not yet     | Requires an async bridge                                                                                   |
+ | `host.register/unregister`             | Design goal | Dynamic contributions                                                                                      |
+ | `host.config.get`                      | Design goal | Current settings                                                                                           |
 
 The synchronous-safe methods (log, storage, secrets, fs, session read, blob) are implemented
 directly. net, ui, rpc, and job need an await or a return to the daemon event loop, so before P2
@@ -403,26 +403,26 @@ For example, tools can be exposed per workspace without a restart.
 
 ## 7. Deep extension points
 
-| Pipeline | How it extends |
-| --- | --- |
-| Model tools | `tools` plus `tool.call`, with streaming output, `read_only`, and an approval policy |
-| Commands | `commands` plus `command.run`; prompt or action, never both |
-| Prompt | `prompt.build` hook; may append context blocks and rewrite the system prompt |
-| Model request | `model.request` hook; may change temperature, the tool allowlist, and injected messages |
-| Model response | `model.response` hook; may redact and annotate |
-| Provider | `providers` plus `provider.*`; a plugin can contribute an OpenAI-compatible provider |
-| Agent | `agents`; declares prompt, tool set, and model preference |
-| Skill | `skills`; provides `SKILL.md` |
-| Hook | `tool.before/after`, `approval.before`, `file.before_write/after_write`, `session.*`, `compact.*`, `turn.*` |
-| UI | `ui.render` returns a node tree that the host renders; `ui.action` carries interactions back |
-| Keymap | `keymaps`, namespaced `plugin.<name>.*` |
-| Theme | `themes`; may reference or add tokens, never override a built-in theme |
-| Settings | `settings_schema` plus `config.changed` |
-| Event | `events`, with filtering and a backpressure policy |
-| Storage | `host.storage.*` / `host.blob.*` |
-| Background jobs | `host.job.*` |
-| Inter-plugin calls | `host.rpc.call` |
-| MCP | Declare `mcp_servers`; reuses the existing MCP client |
+ | Pipeline           | How it extends                                                                                              |
+ | ---                | ---                                                                                                         |
+ | Model tools        | `tools` plus `tool.call`, with streaming output, `read_only`, and an approval policy                        |
+ | Commands           | `commands` plus `command.run`; prompt or action, never both                                                 |
+ | Prompt             | `prompt.build` hook; may append context blocks and rewrite the system prompt                                |
+ | Model request      | `model.request` hook; may change temperature, the tool allowlist, and injected messages                     |
+ | Model response     | `model.response` hook; may redact and annotate                                                              |
+ | Provider           | `providers` plus `provider.*`; a plugin can contribute an OpenAI-compatible provider                        |
+ | Agent              | `agents`; declares prompt, tool set, and model preference                                                   |
+ | Skill              | `skills`; provides `SKILL.md`                                                                               |
+ | Hook               | `tool.before/after`, `approval.before`, `file.before_write/after_write`, `session.*`, `compact.*`, `turn.*` |
+ | UI                 | `ui.render` returns a node tree that the host renders; `ui.action` carries interactions back                |
+ | Keymap             | `keymaps`, namespaced `plugin.<name>.*`                                                                     |
+ | Theme              | `themes`; may reference or add tokens, never override a built-in theme                                      |
+ | Settings           | `settings_schema` plus `config.changed`                                                                     |
+ | Event              | `events`, with filtering and a backpressure policy                                                          |
+ | Storage            | `host.storage.*` / `host.blob.*`                                                                            |
+ | Background jobs    | `host.job.*`                                                                                                |
+ | Inter-plugin calls | `host.rpc.call`                                                                                             |
+ | MCP                | Declare `mcp_servers`; reuses the existing MCP client                                                       |
 
 ### UI node tree
 
@@ -625,7 +625,7 @@ impl DylibBackend {
     let code = unsafe { create(host, abi::EixStr::EMPTY, &mut instance) };
     anyhow::ensure!(code == abi::EIX_OK, "create failed: {}", abi::status_name(code));
     // resolve and store dispatch, free, and destroy here.
-    // 
+    //
   }
 }
 ```
@@ -656,7 +656,7 @@ target/release/eix_plugin_hello_dylib.dll      # Windows
 P1 supports `abi` and `components.dylib`:
 
 ```toml
-schema = 2
+schema = 1
 name = "acme"
 version = "2.1.0"
 abi = 1
@@ -724,7 +724,7 @@ pub trait ExtensionBackend: Send + Sync {
 }
 ```
 
-Backend methods keep the v2 protocol names (`tools/call`, `commands/run`, `hooks/run`, `rpc.call`);
+Backend methods keep the protocol method names (`tools/call`, `commands/run`, `hooks/run`, `rpc.call`);
 `DylibBackend` translates them to `tool.call`, `command.run`, and `hook.run`, and renames the
 `tools/call` parameter `tool` to `name`.
 
@@ -796,7 +796,7 @@ So the dylib is an incremental capability, not a rewrite.
 | `crates/eixd/src/plugin/mod.rs` | `PluginManager` selects the backend from `spec.library`; the registry and hook/tool/command/RPC/event routing are shared; failure counts and `degraded` |
 | `crates/eix-core/src/plugin.rs` | `components.dylib`, `abi`, `library`, `PLUGIN_DYLIB_ABI_VERSION`, settings schema validation, and UI surface types |
 | `examples/plugins/hello-dylib/` | The minimal cdylib example (an `echo` tool plus a `sync` command) and its `eix-plugin.toml` |
-| `docs/plugins.md` | The landed v2 out-of-process plugin system |
+| `docs/plugins.md` | The out-of-process plugin system |
 
 P1 is wired: `PluginManager::start_backend` picks `DylibBackend` when `spec.library` is set,
 `describe` registers tools and commands, `tools/call`, `commands/run`, `hooks/run`, and `rpc.call` are

@@ -1,7 +1,7 @@
 # echo plugin
 
 A tiny eix server plugin written with the Python standard library. It shows the
-complete plugin API v2 lifecycle: JSON-RPC 2.0 `initialize`, model tools with
+complete plugin API v1 lifecycle: JSON-RPC 2.0 `initialize`, model tools with
 content blocks, runtime, declarative prompt and action commands, event
 subscriptions and host-managed storage.
 

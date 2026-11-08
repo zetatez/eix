@@ -88,7 +88,7 @@ The body is the prompt template. `$ARGUMENTS` expands to everything typed after 
 
 ## Plugin (`plugins/repo-guard/` → `~/.config/eix/plugins/repo-guard/`)
 
-Standard-library Python, plugin API v2:
+Standard-library Python, plugin API v1:
 
 - tool `secret_scan`: read-only credential scan that reports `path:line` and the rule, never the
   matched value.

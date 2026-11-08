@@ -1,6 +1,6 @@
 # eix Python plugin SDK
 
-Dependency-free Python binding for eix server plugins (API v2). It uses only the
+Dependency-free Python binding for eix server plugins (API v1). It uses only the
 standard library and runs on Python 3.9+.
 
 ```python

@@ -681,7 +681,7 @@ mod tests {
         std::fs::write(
             root.join("eix-plugin.toml"),
             format!(
-                "schema = 2\nname = \"{name}\"\napi_version = 2\n[package]\n\n[components.server]\ncommand = \"python3\"\nentry = \"plugin.py\"\n"
+                "schema = 1\nname = \"{name}\"\napi_version = 1\n[package]\n\n[components.server]\ncommand = \"python3\"\nentry = \"plugin.py\"\n"
             ),
         )
         .unwrap();
@@ -766,7 +766,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("eix-plugin.toml"),
-            "schema = 2\nname = \"signed\"\napi_version = 2\n[package]\npublisher = \"acme\"\n\n[components.server]\ncommand = \"python3\"\nentry = \"plugin.py\"\n",
+            "schema = 1\nname = \"signed\"\napi_version = 1\n[package]\npublisher = \"acme\"\n\n[components.server]\ncommand = \"python3\"\nentry = \"plugin.py\"\n",
         )
         .unwrap();
         std::fs::write(root.join("plugin.py"), "print('hi')\n").unwrap();

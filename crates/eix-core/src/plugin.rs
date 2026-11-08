@@ -18,7 +18,11 @@ use serde_json::Value;
 
 /// Bumped when the handshake or wire messages become incompatible. The host
 /// only starts plugins that advertise the same major version.
-pub const PLUGIN_API_VERSION: u32 = 2;
+pub const PLUGIN_API_VERSION: u32 = 1;
+
+/// Manifest format version. The manifest and the wire protocol version
+/// independently, so a package can change one without the other.
+pub const PLUGIN_MANIFEST_SCHEMA: u32 = 1;
 
 /// Host version reported to manifests through `min_host_version`.
 pub const PLUGIN_HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -160,7 +164,7 @@ pub struct PluginContributions {
 /// `eix-plugin.toml` next to a plugin's entry point.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PluginManifest {
-    /// Manifest schema. Only `2` is supported; v1 manifests are rejected.
+    /// Manifest format version. Must equal [`PLUGIN_MANIFEST_SCHEMA`].
     #[serde(default = "default_schema")]
     pub schema: u32,
     pub name: String,
@@ -227,7 +231,7 @@ pub struct PluginPackage {
 }
 
 fn default_schema() -> u32 {
-    2
+    PLUGIN_MANIFEST_SCHEMA
 }
 
 fn default_api_version() -> u32 {
@@ -274,10 +278,10 @@ impl PluginManifest {
     }
 
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != 2 {
+        if self.schema != PLUGIN_MANIFEST_SCHEMA {
             return Err(format!(
-                "unsupported manifest schema {}; only schema 2 is supported",
-                self.schema
+                "unsupported manifest schema {}; only schema {PLUGIN_MANIFEST_SCHEMA} is supported",
+                self.schema,
             ));
         }
         if let Some(minimum) = &self.min_host_version {
@@ -2062,10 +2066,10 @@ mod tests {
     fn manifest_v2_parses_and_resolves_components() {
         let manifest: PluginManifest = toml::from_str(
             r#"
-            schema = 2
+            schema = 1
             name = "acme"
             version = "0.1.0"
-            api_version = 2
+            api_version = 1
             capabilities = ["tools", "commands"]
 
             [components.server]
@@ -2091,9 +2095,9 @@ mod tests {
     fn declarative_only_manifest_is_valid() {
         let manifest: PluginManifest = toml::from_str(
             r#"
-            schema = 2
+            schema = 1
             name = "prompts"
-            api_version = 2
+            api_version = 1
 
             [[contributes.commands]]
             name = "triage"
@@ -2109,9 +2113,9 @@ mod tests {
         let parse = |extra: &str| -> Result<(), String> {
             let document = format!(
                 r#"
-                schema = 2
+                schema = 1
                 name = "consumer"
-                api_version = 2
+                api_version = 1
                 inject = [{extra}]
 
                 [[contributes.commands]]
@@ -2134,7 +2138,7 @@ mod tests {
     fn dylib_manifest_resolves_and_validates() {
         let manifest: PluginManifest = toml::from_str(
             r#"
-            schema = 2
+            schema = 1
             name = "hello"
             abi = 1
             capabilities = ["tools"]
@@ -2167,17 +2171,19 @@ mod tests {
     }
 
     #[test]
-    fn v1_manifest_is_rejected() {
+    fn an_unknown_manifest_schema_is_rejected() {
         let manifest: PluginManifest = toml::from_str(
             r#"
-            name = "old"
+            schema = 99
+            name = "future"
             api_version = 1
-            [server]
+            [components.server]
             command = "true"
             "#,
         )
         .unwrap();
-        assert!(manifest.validate().is_err());
+        let error = manifest.validate().unwrap_err();
+        assert!(error.contains("unsupported manifest schema"), "{error}");
     }
 
     #[test]
@@ -2216,9 +2222,9 @@ mod tests {
         let parse = |extra: &str| -> Result<(), String> {
             let document = format!(
                 r#"
-                schema = 2
+                schema = 1
                 name = "fake-linter"
-                api_version = 2
+                api_version = 1
                 provides = [{extra}]
 
                 [[contributes.commands]]
@@ -2414,7 +2420,9 @@ mod tests {
     fn manifest_rejects_wrong_api_version() {
         let manifest = PluginManifest {
             name: "old".into(),
-            api_version: 1,
+            // Anything but the supported version; `2` is the value that used to
+            // be current, so it is the realistic mismatch.
+            api_version: 2,
             components: PluginComponents {
                 server: Some(PluginComponent {
                     command: "true".into(),
@@ -2474,9 +2482,9 @@ mod tests {
     fn action_commands_need_a_server_and_exactly_one_body() {
         let mut manifest: PluginManifest = toml::from_str(
             r#"
-            schema = 2
+            schema = 1
             name = "acme"
-            api_version = 2
+            api_version = 1
 
             [[contributes.commands]]
             name = "sync"

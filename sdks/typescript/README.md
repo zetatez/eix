@@ -1,6 +1,6 @@
 # eix TypeScript / JavaScript plugin SDK
 
-Dependency-free ESM binding for eix server plugins (API v2). `index.d.ts`
+Dependency-free ESM binding for eix server plugins (API v1). `index.d.ts`
 provides the TypeScript types; `index.js` is the runtime, so there is no build
 step for the SDK itself.
 

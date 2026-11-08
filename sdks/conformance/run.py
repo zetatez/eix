@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Protocol conformance harness for eix process plugins (API v2).
+"""Protocol conformance harness for eix process plugins (API v1).
 
 It spawns a plugin command, performs the handshake and exercises every
 advertised surface it can drive without a live model turn:
@@ -31,8 +31,8 @@ import threading
 import time
 from typing import Any, Optional
 
-API_VERSION = 2
-PROTOCOL_VERSION = 2
+API_VERSION = 1
+PROTOCOL_VERSION = 1
 TIMEOUT = 10.0
 
 

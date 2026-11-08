@@ -2334,7 +2334,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": msg["id"], "result": {
             "name": "mock",
             "version": "0.1.0",
-            "api_version": 2,
+            "api_version": 1,
             "features": ["content_blocks", "cancel"],
             "tools": [{
                 "name": "echo",
@@ -2375,10 +2375,10 @@ for line in sys.stdin:
     )?;
     std::fs::write(
         dir.join("eix-plugin.toml"),
-        r#"schema = 2
+        r#"schema = 1
 name = "mock"
 version = "0.1.0"
-api_version = 2
+api_version = 1
 description = "Mock plugin"
 capabilities = ["tools", "commands", "hooks"]
 settings = "settings.schema.json"
@@ -2413,10 +2413,10 @@ action = "count"
     std::fs::create_dir_all(dir.join("prompts"))?;
     std::fs::write(
         dir.join("prompts/eix-plugin.toml"),
-        r#"schema = 2
+        r#"schema = 1
 name = "prompts"
 version = "0.2.0"
-api_version = 2
+api_version = 1
 description = "Declarative commands only"
 capabilities = ["commands"]
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal eix server plugin (plugin API v2).
+"""Minimal eix server plugin (plugin API v1).
 
 Wire format: JSON-RPC 2.0, one object per line on stdin/stdout. The daemon can
 send several requests at once, so responses are matched by ``id`` rather than
@@ -15,8 +15,8 @@ import json
 import sys
 
 PLUGIN_NAME = "echo"
-API_VERSION = 2
-PROTOCOL_VERSION = 2
+API_VERSION = 1
+PROTOCOL_VERSION = 1
 _next_host_id = 1000
 
 # JSON-RPC 2.0 error codes used by this example.

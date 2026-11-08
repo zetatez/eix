@@ -1,8 +1,8 @@
-schema = 2
+schema = 1
 name = "echo"
 version = "0.1.0"
 description = "Example eix server plugin: tools, commands, events and storage."
-api_version = 2
+api_version = 1
 capabilities = ["tools", "commands", "events", "storage"]
 
 [components.server]

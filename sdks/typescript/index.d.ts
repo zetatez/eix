@@ -5,8 +5,8 @@
  * plugins the same surface without requiring a build step for the SDK itself.
  */
 
-export const API_VERSION: 2;
-export const PROTOCOL_VERSION: 2;
+export const API_VERSION: 1;
+export const PROTOCOL_VERSION: 1;
 export const METHOD_NOT_FOUND: -32601;
 export const INVALID_PARAMS: -32602;
 export const INTERNAL: -32603;

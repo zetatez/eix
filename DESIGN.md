@@ -1517,7 +1517,7 @@ resource 只报告 MIME 和大小，不会把 base64 塞进上下文。server �
 
 插件是独立子进程，不是 Rust `dylib`，因此崩溃或死循环不会拖垮 daemon。`eixd` 通过
 stdin/stdout 的 newline-delimited JSON-RPC 2.0 与插件通信，协议版本是独立的
-`PLUGIN_API_VERSION = 2`。每个 `[plugins.<name>]` 条目最多启动一个 server 进程；
+`PLUGIN_API_VERSION = 1`。每个 `[plugins.<name>]` 条目最多启动一个 server 进程；
 只有 `[[contributes.commands]]` 的声明式包不启动进程。
 
 ```toml
@@ -1527,12 +1527,12 @@ manifest = "examples/plugins/echo/eix-plugin.toml"
 timeout_secs = 30
 ```
 
-`manifest` 指向 `eix-plugin.toml`，其中声明 `schema = 2`、`name`、`version`、
-`api_version = 2`、`capabilities`、`[components.server]` 入口和可选的声明式命令。
+`manifest` 指向 `eix-plugin.toml`，其中声明 `schema = 1`、`name`、`version`、
+`api_version = 1`、`capabilities`、`[components.server]` 入口和可选的声明式命令。
 也可以直接写 `command` / `args` 跳过 manifest。manifest 的 capability 是“申请”，
 配置里的 `capabilities` 是“授权”；配置可以收窄，不能扩大 manifest 的申请。没有
-manifest 且未写 `capabilities` 时默认只授予 `tools` + `commands`。schema / API v1
-不再兼容。
+manifest 且未写 `capabilities` 时默认只授予 `tools` + `commands`。`schema`、
+`api_version`、`abi` 三个版本号互相独立，各自校验，不匹配即拒绝，没有回退路径。
 
 启动握手：
 

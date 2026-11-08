@@ -43,16 +43,16 @@ sandboxing (§6.3 — language-level control is not a security boundary).
 
 ## 2. Where eix stands
 
-| Paper concept | eix today | Verdict |
-| --- | --- | --- |
-| `ctx.effect` / `dispose` (LIFO inverses) | `clear_contributions` (`plugin/mod.rs:928`) — a hand-written `retain` per registry | **missing**: teardown is a list, not a mechanism |
-| Coeffect `inject` / `provide` | none; `host.rpc.call` + `plugins.<name>.rpc_allow` (`host_api.rs:589`) | **missing**: dependency is discovered at call time |
-| `notify` → activating / deactivating | none; a stopped provider's RPC simply starts failing | **missing** |
-| Fiber `target` + inertial transitions | `degraded` after 3 failures (`plugin/mod.rs:56`), backoff restart | **partial**: crash recovery, no dependency-driven activation |
-| Entry tree + reconciliation | flat `[plugins.<name>]`, diff reload | **partial**: no tree, no stable id, no per-field dispatch |
-| `isolate` (realms) | none | **missing** |
-| `intercept` (per-key metadata) | `PluginCapability` enum (`plugin.rs:45`) + config allowlist | **coarser substitute** |
-| Out-of-process components | process / dylib backends | **eix is stronger** than the paper here |
+ | Paper concept                            | eix today                                                                          | Verdict                                                      |
+ | ---                                      | ---                                                                                | ---                                                          |
+ | `ctx.effect` / `dispose` (LIFO inverses) | `clear_contributions` (`plugin/mod.rs:928`) — a hand-written `retain` per registry | **missing**: teardown is a list, not a mechanism             |
+ | Coeffect `inject` / `provide`            | none; `host.rpc.call` + `plugins.<name>.rpc_allow` (`host_api.rs:589`)             | **missing**: dependency is discovered at call time           |
+ | `notify` → activating / deactivating     | none; a stopped provider's RPC simply starts failing                               | **missing**                                                  |
+ | Fiber `target` + inertial transitions    | `degraded` after 3 failures (`plugin/mod.rs:56`), backoff restart                  | **partial**: crash recovery, no dependency-driven activation |
+ | Entry tree + reconciliation              | flat `[plugins.<name>]`, diff reload                                               | **partial**: no tree, no stable id, no per-field dispatch    |
+ | `isolate` (realms)                       | none                                                                               | **missing**                                                  |
+ | `intercept` (per-key metadata)           | `PluginCapability` enum (`plugin.rs:45`) + config allowlist                        | **coarser substitute**                                       |
+ | Out-of-process components                | process / dylib backends                                                           | **eix is stronger** than the paper here                      |
 
 ### 2.1 The four defects this exposes
 
@@ -109,14 +109,14 @@ impl Disposal {
 Every host acquisition pushes its inverse at the point it is made, and nothing
 is cleaned anywhere else:
 
-| Acquisition | Inverse |
-| --- | --- |
-| `job.register` | `handle.abort()` — **fixes defect 2** |
-| `plugins.*.events` subscription | remove the subscription |
-| `storage.set` with `scope = "plugin"` | delete the key (opt-in per call) |
-| `ui.render` panel | drop the panel |
-| `net.request` stream | close the stream |
-| tools / commands / hooks / rpc / ui registry entry | remove the entry |
+ | Acquisition                                        | Inverse                               |
+ | ---                                                | ---                                   |
+ | `job.register`                                     | `handle.abort()` — **fixes defect 2** |
+ | `plugins.*.events` subscription                    | remove the subscription               |
+ | `storage.set` with `scope = "plugin"`              | delete the key (opt-in per call)      |
+ | `ui.render` panel                                  | drop the panel                        |
+ | `net.request` stream                               | close the stream                      |
+ | tools / commands / hooks / rpc / ui registry entry | remove the entry                      |
 
 `clear_contributions` then becomes one `disposal.run()` in `stop_one`, and the
 registry removals become pushes rather than a separate list. New contribution
@@ -130,7 +130,7 @@ cover the common case.
 
 ### 3.2 Spatial: declared keys, then activation
 
-Manifest additions (schema 3, or `schema = 2` with new optional tables —
+Manifest additions (new optional tables under the current `schema = 1` —
 decide when implementing):
 
 ```toml
@@ -157,12 +157,12 @@ from `inject`: a plugin may call exactly the plugins whose keys it declares.
 `[plugins.<name>]` gains `id` (stable across renames) and optionally nests under
 a group table. Reconciliation dispatches per field, as §5.2.1 prescribes:
 
-| Field changed | Operation |
-| --- | --- |
-| `id`, `manifest` | rebuild the fiber |
-| `config` | hand to the plugin; it decides (today: restart) |
-| `provides` / `inject` | recompute target, activate or deactivate |
-| `enabled` | unload / load |
+ | Field changed         | Operation                                       |
+ | ---                   | ---                                             |
+ | `id`, `manifest`      | rebuild the fiber                               |
+ | `config`              | hand to the plugin; it decides (today: restart) |
+ | `provides` / `inject` | recompute target, activate or deactivate        |
+ | `enabled`             | unload / load                                   |
 
 This is what makes `/reload` answerable: today it restarts everything, which
 discards every plugin's in-memory state and any turn waiting on a hook.
@@ -197,15 +197,15 @@ discards every plugin's in-memory state and any turn waiting on a hook.
 
 ## 5. Migration, smallest first
 
-| Phase | Change | Fixes | Cost |
-| --- | --- | --- | --- |
-| P0 | `Disposal` registry; jobs (and future host resources) tracked at acquisition | defect 2 | S |
-| P1 | `inject` in the manifest; activation gate; cycle check at load; registry pruning through `Disposal` | defect 1, defect 3 | M |
-| P2 | Ordered withdrawal (mark unload → notify → dispose) | partial P1 | S |
-| P3 | Entry `id` + per-field reconciliation for `/reload` | reload discards state | M |
-| P4 | `isolate` realms | test/multi-workspace substitution | M |
-| P5 | Per-key interception metadata for fs/net/secrets | defect 4 | L |
-| P6 | Group entries: a branch node that scopes its children | flat config cannot scope a set | S |
+ | Phase | Change                                                                                              | Fixes                             | Cost |
+ | ---   | ---                                                                                                 | ---                               | ---  |
+ | P0    | `Disposal` registry; jobs (and future host resources) tracked at acquisition                        | defect 2                          | S    |
+ | P1    | `inject` in the manifest; activation gate; cycle check at load; registry pruning through `Disposal` | defect 1, defect 3                | M    |
+ | P2    | Ordered withdrawal (mark unload → notify → dispose)                                                 | partial P1                        | S    |
+ | P3    | Entry `id` + per-field reconciliation for `/reload`                                                 | reload discards state             | M    |
+ | P4    | `isolate` realms                                                                                    | test/multi-workspace substitution | M    |
+ | P5    | Per-key interception metadata for fs/net/secrets                                                    | defect 4                          | L    |
+ | P6    | Group entries: a branch node that scopes its children                                               | flat config cannot scope a set    | S    |
 
 P0 alone is worth doing on its own: it is a bug fix (detached job tickers
 outliving their plugin) that happens to be the paper's core primitive.
@@ -324,12 +324,12 @@ restart, and a manual edit of the same key took the opposite path.
   compares them and answers with the least disruptive operation.
 - `load` dispatches on that answer:
 
-| Change | Operation |
-| --- | --- |
-| nothing | leave the fiber exactly as it is, including a failed or lazy one |
-| `settings` | update the spec, then `config.changed` to the running backend |
-| `material` | withdraw (dependents first, §5.3) and rebuild |
-| `id` | the entry moved: retire the old name's rows, rebuild under the new one |
+ | Change     | Operation                                                              |
+ | ---        | ---                                                                    |
+ | nothing    | leave the fiber exactly as it is, including a failed or lazy one       |
+ | `settings` | update the spec, then `config.changed` to the running backend          |
+ | `material` | withdraw (dependents first, §5.3) and rebuild                          |
+ | `id`       | the entry moved: retire the old name's rows, rebuild under the new one |
 
   A settings edit reaches a stopped plugin through the spec, so its next
   `initialize` carries the new values either way.

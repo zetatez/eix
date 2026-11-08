@@ -11,18 +11,17 @@
 一个插件是一个**贡献点集合**，宿主把它们并入自己已有的注册表，之后内置功能与插件走完全相同的
 权限检查、钩子路由和 UI 模型。
 
-| 形态 | 需要独立进程 | 适合 |
-| --- | --- | --- |
-| 服务型（进程） | 是 | 工具、钩子、事件、RPC、网络、文件、密钥、后台任务 |
-| 原生（dylib） | 否，载入 `eixd` 地址空间 | 追求性能的工具/命令、深度扩展 |
-| UI 型（进程） | 是 | 面板、状态、选择器、通知、视图树 |
-| 声明式 | 否 | 命令、技能、子代理、主题、键位、MCP、权限规则 |
+| 形态           | 需要独立进程             | 适合                                              |
+| ---            | ---                      | ---                                               |
+| 服务型（进程） | 是                       | 工具、钩子、事件、RPC、网络、文件、密钥、后台任务 |
+| 原生（dylib）  | 否，载入 `eixd` 地址空间 | 追求性能的工具/命令、深度扩展                     |
+| UI 型（进程）  | 是                       | 面板、状态、选择器、通知、视图树                  |
+| 声明式         | 否                       | 命令、技能、子代理、主题、键位、MCP、权限规则     |
 
 一个包可以同时包含声明式与服务型贡献，共用一个 manifest、一套授权。`components.server` 与
 `components.dylib` 互斥。
 
-可贡献的六类：**tools**（模型工具）、**commands**（斜杠命令）、**hooks**（管线拦截）、
-**events**（订阅守护进程通知）、**ui**（TUI 表面）、**rpc**（供其他插件调用的方法）。
+可贡献的六类：**tools**（模型工具）、**commands**（斜杠命令）、**hooks**（管线拦截）、 **events**（订阅守护进程通知）、**ui**（TUI 表面）、**rpc**（供其他插件调用的方法）。
 
 ---
 
@@ -103,11 +102,11 @@ examples/plugins/echo/
 ```
 
 ```toml
-schema = 2
+schema = 1
 name = "echo"                    # 必须与 config 里的 [plugins.<name>] 一致
 version = "0.1.0"
 description = "Example eix server plugin."
-api_version = 2                  # 宿主只接受 2
+api_version = 1                  # 宿主只接受 1
 capabilities = ["tools", "commands", "events", "storage"]
 
 [components.server]
@@ -128,20 +127,20 @@ action = "count"
 
 清单字段一览：
 
-| 字段 | 说明 |
-| --- | --- |
-| `schema` / `api_version` | 均为 `2` |
-| `name` | 必须等于配置键 |
-| `capabilities` | 请求的能力；配置只能收窄，不能放宽 |
-| `components.server` | `command` + 可选 `entry`/`args` |
-| `components.dylib` | `path` 或 `artifact`，与 server 互斥 |
-| `components.ui` | 打包声明；文本表面仍由服务端 `initialize.ui` 提供 |
-| `contributes.commands` | `prompt`（本地展开）或 `action`（回调），二者恰有其一 |
-| `inject` | 声明的依赖 key，见 §9 |
-| `provides` | 额外安装的 key，自身名字始终隐式 |
-| `settings` | 设置 JSON Schema 的相对路径 |
-| `abi` | dylib ABI 版本 |
-| `package` | 发布者、签名、校验和；有 `[package]` 的包会被强制验签 |
+| 字段                     | 说明                                                  |
+| ---                      | ---                                                   |
+| `schema` / `api_version` | 均为 `1`                                              |
+| `name`                   | 必须等于配置键                                        |
+| `capabilities`           | 请求的能力；配置只能收窄，不能放宽                    |
+| `components.server`      | `command` + 可选 `entry`/`args`                       |
+| `components.dylib`       | `path` 或 `artifact`，与 server 互斥                  |
+| `components.ui`          | 打包声明；文本表面仍由服务端 `initialize.ui` 提供     |
+| `contributes.commands`   | `prompt`（本地展开）或 `action`（回调），二者恰有其一 |
+| `inject`                 | 声明的依赖 key，见 §9                                 |
+| `provides`               | 额外安装的 key，自身名字始终隐式                      |
+| `settings`               | 设置 JSON Schema 的相对路径                           |
+| `abi`                    | dylib ABI 版本                                        |
+| `package`                | 发布者、签名、校验和；有 `[package]` 的包会被强制验签 |
 
 ### 4.2 传输协议
 
@@ -150,14 +149,14 @@ JSON-RPC 2.0，**NDJSON**：stdin/stdout 每行一个 JSON 对象。宿主可能
 
 宿主 → 插件：
 
-| 方法 | 用途 |
-| --- | --- |
-| `initialize` | 握手，返回贡献；`params.protocol_version` 必须为 `2` |
-| `tools/call` | 调用工具，`{tool, arguments}` |
-| `commands/run` | 运行 action 命令 |
-| `hooks/run` | 运行一个钩子点 |
-| `rpc.call` | 另一个插件调用你，附带 `caller` 与 `depth` |
-| `config.changed` | 设置被就地更新（见 §9） |
+| 方法             | 用途                                                 |
+| ---              | ---                                                  |
+| `initialize`     | 握手，返回贡献；`params.protocol_version` 必须为 `1` |
+| `tools/call`     | 调用工具，`{tool, arguments}`                        |
+| `commands/run`   | 运行 action 命令                                     |
+| `hooks/run`      | 运行一个钩子点                                       |
+| `rpc.call`       | 另一个插件调用你，附带 `caller` 与 `depth`           |
+| `config.changed` | 设置被就地更新（见 §9）                              |
 
 插件 → 宿主：`host.*`，见 §5。
 
@@ -186,7 +185,7 @@ def main():
             continue
         if method == "initialize":
             send({"jsonrpc": "2.0", "id": rid, "result": {
-                "name": "echo", "version": "0.1.0", "api_version": 2,
+                "name": "echo", "version": "0.1.0", "api_version": 1,
                 "features": ["content_blocks", "cancel", "command_actions"],
                 "tools": [{
                     "name": "word_count",
@@ -222,20 +221,20 @@ main()
 
 单一 `host.*` 命名空间，每个方法先过能力检查。
 
-| 方法 | 能力 | 说明 |
-| --- | --- | --- |
-| `host.log` / `info` / `ping` | — | 日志、自述、探活 |
-| `host.storage.get/set/delete/list` | `storage` | 按 global/workspace 分区，键 ≤512 B，值 ≤1 MB |
-| `host.fs.read` / `list` | `workspace_read` | 仅工作区，拒 `..`、越界与符号链接，单文件 ≤1 MiB |
-| `host.fs.write` | `workspace_write` | 同上，父目录必须存在 |
-| `host.net.request` | `network` | 仅 https，域名白名单，不跟随重定向，禁 URL 凭据 |
-| `host.secrets.get` | `secrets` | 只能读 `plugins.<name>.secrets` 列出的环境变量 |
-| `host.session.get` / `list` | `sessions_read` | 只读会话元数据 |
-| `host.notify` | `ui` | 发 `plugin.notify`，TUI 弹提示 |
-| `host.ui.open/update/close` | `ui` | 面板与状态事件，可带文本或视图树 |
-| `host.rpc.call` | `rpc` | 调另一个插件，目标须在 `rpc_allow` |
-| `host.blob.put/get` | `storage` | 内容寻址（SHA-256），≤8 MiB |
-| `host.job.register/trigger/unregister` | `jobs` | ≤32 个任务，间隔 1..=86400 s |
+| 方法                                   | 能力              | 说明                                             |
+| ---                                    | ---               | ---                                              |
+| `host.log` / `info` / `ping`           | —                 | 日志、自述、探活                                 |
+| `host.storage.get/set/delete/list`     | `storage`         | 按 global/workspace 分区，键 ≤512 B，值 ≤1 MB    |
+| `host.fs.read` / `list`                | `workspace_read`  | 仅工作区，拒 `..`、越界与符号链接，单文件 ≤1 MiB |
+| `host.fs.write`                        | `workspace_write` | 同上，父目录必须存在                             |
+| `host.net.request`                     | `network`         | 仅 https，域名白名单，不跟随重定向，禁 URL 凭据  |
+| `host.secrets.get`                     | `secrets`         | 只能读 `plugins.<name>.secrets` 列出的环境变量   |
+| `host.session.get` / `list`            | `sessions_read`   | 只读会话元数据                                   |
+| `host.notify`                          | `ui`              | 发 `plugin.notify`，TUI 弹提示                   |
+| `host.ui.open/update/close`            | `ui`              | 面板与状态事件，可带文本或视图树                 |
+| `host.rpc.call`                        | `rpc`             | 调另一个插件，目标须在 `rpc_allow`               |
+| `host.blob.put/get`                    | `storage`         | 内容寻址（SHA-256），≤8 MiB                      |
+| `host.job.register/trigger/unregister` | `jobs`            | ≤32 个任务，间隔 1..=86400 s                     |
 
 能力清单：`tools`、`commands`、`events`、`storage`、`hooks`、`rpc`、`ui`、`network`、
 `workspace_read`、`workspace_write`、`secrets`、`jobs`、`sessions_read`。
@@ -429,15 +428,15 @@ fiber。
 
 ## 11. 排查
 
-| 现象 | 先看 |
-| --- | --- |
-| 状态 `stopped` + `waiting on …` | 依赖没起来、key 没人提供，或同一 realm 内有两个 provider |
-| 状态 `failed` | `/plugins logs <name>`；通常是 `initialize` 返回错误或握手版本不符 |
-| 状态 `degraded` | 连续三次调用失败，错误写在状态行 |
-| 工具没出现在模型里 | 能力没给 `tools`、`allowed_tools` 过滤掉了，或 `read_only` 之外的审批策略拦了 |
-| RPC 被拒 | 目标不在 `rpc_allow`，或目标没在 `initialize.rpc` 里导出该方法 |
-| 网络请求被拒 | `network_allow` 为空（空即拒绝），或路径不在 `intercept.network` 内 |
-| 改了配置没生效 | `settings`/`intercept` 就地生效；入口或 allowlist 改动需 reload |
+| 现象                            | 先看                                                                          |
+| ---                             | ---                                                                           |
+| 状态 `stopped` + `waiting on …` | 依赖没起来、key 没人提供，或同一 realm 内有两个 provider                      |
+| 状态 `failed`                   | `/plugins logs <name>`；通常是 `initialize` 返回错误或握手版本不符            |
+| 状态 `degraded`                 | 连续三次调用失败，错误写在状态行                                              |
+| 工具没出现在模型里              | 能力没给 `tools`、`allowed_tools` 过滤掉了，或 `read_only` 之外的审批策略拦了 |
+| RPC 被拒                        | 目标不在 `rpc_allow`，或目标没在 `initialize.rpc` 里导出该方法                |
+| 网络请求被拒                    | `network_allow` 为空（空即拒绝），或路径不在 `intercept.network` 内           |
+| 改了配置没生效                  | `settings`/`intercept` 就地生效；入口或 allowlist 改动需 reload               |
 
 ---
 
@@ -457,11 +456,11 @@ fiber。
 
 ## 13. 相关文档
 
-| 文档 | 内容 |
-| --- | --- |
-| [`plugins.md`](plugins.md) | 协议、清单、Host API、钩子、UI、生命周期的逐字段规范 |
-| [`plugin-dylib.md`](plugin-dylib.md) | ABI v1、SDK 映射、同步 host API |
-| [`plugin-composability.md`](plugin-composability.md) | 论文对照：逆操作、依赖、协调、隔离、拦截 |
-| [`examples/plugins/echo`](../examples/plugins/echo) | 进程插件完整示例（Python） |
-| [`examples/plugins/hello-dylib`](../examples/plugins/hello-dylib) | dylib 插件完整示例（Rust） |
-| [`examples/plugins/repo-guard`](../examples/plugins/repo-guard) | 声明式命令 + 钩子示例 |
+| 文档                                                              | 内容                                                 |
+| ---                                                               | ---                                                  |
+| [`plugins.md`](plugins.md)                                        | 协议、清单、Host API、钩子、UI、生命周期的逐字段规范 |
+| [`plugin-dylib.md`](plugin-dylib.md)                              | ABI v1、SDK 映射、同步 host API                      |
+| [`plugin-composability.md`](plugin-composability.md)              | 论文对照：逆操作、依赖、协调、隔离、拦截             |
+| [`examples/plugins/echo`](../examples/plugins/echo)               | 进程插件完整示例（Python）                           |
+| [`examples/plugins/hello-dylib`](../examples/plugins/hello-dylib) | dylib 插件完整示例（Rust）                           |
+| [`examples/plugins/repo-guard`](../examples/plugins/repo-guard)   | 声明式命令 + 钩子示例                                |

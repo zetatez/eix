@@ -2032,7 +2032,7 @@ async fn plugin_command(_cli: &Cli, cmd: PluginCmd) -> Result<()> {
                 .with_context(|| format!("cannot create {}", directory.display()))?;
             let manifest = if dylib {
                 format!(
-                    "schema = 2\nname = {name:?}\nversion = \"0.1.0\"\ndescription = \"\"\n\
+                    "schema = 1\nname = {name:?}\nversion = \"0.1.0\"\ndescription = \"\"\n\
                      api_version = {}\nabi = {}\ncapabilities = [\"tools\"]\n\n\
                      [components.dylib]\npath = \"lib{name}.so\"\n",
                     eix_core::plugin::PLUGIN_API_VERSION,
@@ -2040,7 +2040,7 @@ async fn plugin_command(_cli: &Cli, cmd: PluginCmd) -> Result<()> {
                 )
             } else {
                 format!(
-                    "schema = 2\nname = {name:?}\nversion = \"0.1.0\"\ndescription = \"\"\n\
+                    "schema = 1\nname = {name:?}\nversion = \"0.1.0\"\ndescription = \"\"\n\
                      api_version = {}\ncapabilities = [\"tools\"]\n\n\
                      [components.server]\ncommand = \"python3\"\nentry = \"plugin.py\"\n",
                     eix_core::plugin::PLUGIN_API_VERSION,
@@ -2372,7 +2372,7 @@ fn python_plugin_template(name: &str) -> String {
 }
 
 const PYTHON_PLUGIN_TEMPLATE: &str = r#"#!/usr/bin/env python3
-"""Minimal eix server plugin (plugin API v2).
+"""Minimal eix server plugin (plugin API v1).
 
 Wire format: JSON-RPC 2.0, one object per line on stdin/stdout. Responses must
 carry the request ``id``; notifications such as ``shutdown`` have no id.
@@ -2382,7 +2382,7 @@ import json
 import sys
 
 NAME = "__PLUGIN_NAME__"
-API_VERSION = 2
+API_VERSION = 1
 
 TOOLS = [
     {

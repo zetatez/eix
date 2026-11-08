@@ -1,5 +1,5 @@
 /**
- * Dependency-free TypeScript/JavaScript SDK for eix server plugins (API v2).
+ * Dependency-free TypeScript/JavaScript SDK for eix server plugins (API v1).
  *
  * The daemon frames JSON-RPC 2.0 as one JSON object per line on stdin/stdout.
  * `Plugin` owns framing, dispatch and host calls; handlers may be sync or async.
@@ -18,8 +18,8 @@
 
 import readline from "node:readline";
 
-export const API_VERSION = 2;
-export const PROTOCOL_VERSION = 2;
+export const API_VERSION = 1;
+export const PROTOCOL_VERSION = 1;
 
 export const METHOD_NOT_FOUND = -32601;
 export const INVALID_PARAMS = -32602;

@@ -1,4 +1,4 @@
-"""Dependency-free Python SDK for eix server plugins (plugin API v2).
+"""Dependency-free Python SDK for eix server plugins (plugin API v1).
 
 The host speaks JSON-RPC 2.0 over NDJSON on stdin/stdout. This module hides the
 framing, request dispatch and host calls; a plugin only registers handlers and
@@ -39,8 +39,8 @@ import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Optional
 
-API_VERSION = 2
-PROTOCOL_VERSION = 2
+API_VERSION = 1
+PROTOCOL_VERSION = 1
 
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602

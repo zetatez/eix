@@ -1,6 +1,6 @@
 # eix plugin SDKs
 
-Language bindings for [eix server plugins](../docs/plugins.md) (plugin API v2).
+Language bindings for [eix server plugins](../docs/plugins.md) (plugin API v1).
 All SDKs are dependency-free relative to their language and speak JSON-RPC 2.0
 over NDJSON on stdin/stdout.
 
@@ -24,7 +24,7 @@ plugin written by hand.
 
 ## ABI / protocol notes
 
-- Handshake: `initialize` with `protocol_version` and `api_version` both `2`;
+- Handshake: `initialize` with `protocol_version` and `api_version` both `1`;
   the result advertises tools, commands, events, hooks, UI surfaces and RPC
   methods.
 - Request ids are matched per direction. The daemon allocates from `1`; the

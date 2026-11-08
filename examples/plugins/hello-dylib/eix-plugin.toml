@@ -1,4 +1,4 @@
-schema = 2
+schema = 1
 name = "hello-dylib"
 version = "0.1.0"
 description = "Minimal native dylib plugin"

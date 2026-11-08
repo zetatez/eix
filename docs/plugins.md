@@ -1,6 +1,6 @@
-# eix plugin system design (v2)
+# eix plugin system design
 
-- Status: the v2 kernel, hooks, UI view tree, inter-plugin RPC, fine-grained allowlists,
+- Status: the kernel, hooks, UI view tree, inter-plugin RPC, fine-grained allowlists,
   lifecycle management, pack/verify/lockfile, and the Python and TypeScript SDKs are implemented. WASM and a
   hosted runtime remain future milestones.
 - Native dylib extensions: see [`plugin-dylib.md`](plugin-dylib.md). P1 has landed: the `DylibBackend`
@@ -11,10 +11,8 @@
  `crates/eixd/src/plugin/`, `crates/eixd/src/server.rs`, `crates/eix-tui/src/tui/app/`, and
  `crates/eix-tui/src/main.rs`.
 
-This document describes how the eix plugin system moved from v1 (sidecar tools plus prompt
-commands) to v2 (contribution points, hooks, UI, and fine-grained authorization): architecture,
-protocol, security boundaries, and implementation status. The v1 protocol and manifest are gone,
-with no compatibility layer.
+This document describes the eix plugin system: contribution points, hooks, UI, and fine-grained
+authorization, then the architecture, protocol, security boundaries, and implementation status.
 
 ## 0. Current implementation status
 
@@ -22,7 +20,7 @@ Implemented:
 
 | Capability | Implementation |
 | --- | --- |
-| Manifest | `schema = 2`, `api_version = 2`, `[components.server]` / `[components.ui]` / `[components.dylib]`, `abi`, `inject`, `provides`, `[[contributes.commands]]`, `[package]` |
+| Manifest | `schema = 1`, `api_version = 1`, `[components.server]` / `[components.ui]` / `[components.dylib]`, `abi`, `inject`, `provides`, `[[contributes.commands]]`, `[package]` |
 | Native dylib | `ExtensionBackend` plus `DylibBackend`; `describe`, `tool.call`, `command.run`, `hook.run`, and `rpc.call` are wired in and share the registry with process plugins |
 | Protocol | JSON-RPC 2.0 over NDJSON; `initialize`, `tools/call`, `commands/run`, `hooks/run`, `rpc.call`, host reverse requests, notifications |
 | Multiplexing | Writer task, reader task, one oneshot per request; `$/cancel` on timeout |
@@ -39,7 +37,7 @@ Implemented:
 | Observability | 500-line ring buffer per plugin, `plugin.logs {name, since, limit}`, `plugin.logs.clear`, `plugin.doctor`; TUI `/plugins logs|doctor` and a statusline health marker |
 | Distribution | `eix plugin pack/verify/install/update/uninstall/trust/untrust`; detached Ed25519 plus SHA-256 checksums, `plugins.lock`, `require_signature`, `min_host_version`, `target`/`artifact` |
 | SDKs | `eix-plugin-sdk` (Rust), `sdks/python`, `sdks/typescript`; `sdks/conformance/run.py` runs the protocol conformance suite |
-| Example | `examples/plugins/echo/` has been migrated to v2 and demonstrates an action command |
+| Example | `examples/plugins/echo/` demonstrates tools, an action command, events, and storage |
 
 Not yet implemented:
 
@@ -53,13 +51,7 @@ Not yet implemented:
 
 ## 1. Background
 
-### 1.1 The old system (removed)
-
-v1 used `schema = 1`, `PLUGIN_API_VERSION = 1`, a top-level `[server]` table, and tool results of the form
-`{ok, output: String}`. Those fields and the old JSON shapes have been deleted from the code; the
-repository accepts schema 2 / API v2 only, and an old manifest is rejected at load time.
-
-### 1.2 Problems v2 solves
+### 1.1 Problems this design solves
 
 Solved in this kernel:
 
@@ -152,12 +144,12 @@ eixd
 
 ### 3.1 Four plugin forms
 
-| Form | Needs a process | Good for | Capabilities |
-| --- | --- | --- | --- |
-| Service | yes | Tools, hooks, events, RPC, network, files, secrets, background work | Host API |
-| Native (dylib) | no (loaded into `eixd`) | Performance-sensitive tools and commands, first-party deep extensions | ABI v1 plus the synchronous host API |
-| UI | yes | Text panels, status, pickers, notifications, view trees | Declarative surfaces plus `UiNode` |
-| Declarative | no | Commands, skills, agents, themes, keybindings, MCP servers, permission rules | Static contributions |
+| Form           | Needs a process         | Good for                                                                     | Capabilities                         |
+| ---            | ---                     | ---                                                                          | ---                                  |
+| Service        | yes                     | Tools, hooks, events, RPC, network, files, secrets, background work          | Host API                             |
+| Native (dylib) | no (loaded into `eixd`) | Performance-sensitive tools and commands, first-party deep extensions        | ABI v1 plus the synchronous host API |
+| UI             | yes                     | Text panels, status, pickers, notifications, view trees                      | Declarative surfaces plus `UiNode`   |
+| Declarative    | no                      | Commands, skills, agents, themes, keybindings, MCP servers, permission rules | Static contributions                 |
 
 A single package may contain declarative, server/dylib, and UI contributions, all sharing one
 manifest and one authorization. `components.server` and `components.dylib` are mutually exclusive.
@@ -190,14 +182,14 @@ plugins/acme/
    libacme.so
 ```
 
-### 4.2 Manifest v2
+### 4.2 Manifest
 
 ```toml
-schema = 2
+schema = 1
 name = "acme"
 version = "2.1.0"
 description = "Issue cache integration"
-api_version = 2
+api_version = 1
 capabilities = ["tools", "commands", "hooks", "storage"]
 
 # Optional: a settings form schema; must be an in-package relative path, a JSON object, <=256 KiB.
@@ -233,7 +225,7 @@ action = "sync"
 
 ### 4.3 Compatibility policy
 
-- Only `schema = 2` is accepted; a v1 manifest without `schema` or `api_version` is refused.
+- `schema` and `api_version` must both equal `1`; a manifest that omits either is refused.
 - Only `[components.server]`, `[components.ui]`, and `[components.dylib]` are recognised; a top-level
   `[server]` is not.
 - `components.dylib` and `components.server` are mutually exclusive; a dylib package declares `abi`
@@ -244,39 +236,28 @@ action = "sync"
 - A purely declarative package (only `contributes.commands`) may omit server, UI, and dylib
   components. Action commands are the exception and require a server or dylib.
 
-### 4.4 Migrating from v1
-
-| v1 | v2 |
-| --- | --- |
-| Top-level `[server]` | `[components.server]` |
-| No `schema` / `api_version = 1` | `schema = 2` / `api_version = 2` |
-| `{id, result}` / `{id, error: {code: "..."}}` | Add `"jsonrpc": "2.0"`; error codes are integers |
-| `tools/call` returning `{ok, output}` | Returns `{ok, content: [{"type":"text","text":"..."}], is_error?}` |
-| Commands only from the handshake | Also statically declared in `[[contributes.commands]]` |
-| Serial requests | Responses are correlated by `id` and may be concurrent |
-
 ---
 
 ## 5. Contribution points
 
-| Point | Form | Capability | Notes |
-| --- | --- | --- | --- |
-| `tools` | Service | `tools` | Model tools, exposed as `plugin__<plugin>__<tool>` |
-| `commands` | Declarative/service | `commands` | Prompt templates and action commands |
-| `hooks` | Service | `hooks` | Pipeline interception, see section 8 |
-| `events` | Service | `events` | Read-only notification subscription |
-| `ui.views` | Service | `ui` | Custom panes and overlays |
-| `ui.pickers` | Service/declarative | `ui` | Providers for the unified picker |
-| `ui.status` | Service | `ui` | Statusline fragments |
-| `ui.settings` | Declarative | — | Form generated from JSON Schema |
-| `themes` | Declarative | — | Colour tokens; built-in names cannot be overridden |
-| `keymaps` | Declarative | — | Namespaced actions `plugin.<name>.*` |
-| `agents` | Declarative | `agents` | Prompt, tool set, model preference |
-| `skills` | Declarative | `skills` | `SKILL.md` |
-| `mcp_servers` | Declarative | — | Reuses the existing MCP client |
-| `providers` | Declarative/service | `network`/`secrets` | Declarative OpenAI-compatible first, adapters later |
-| `jobs` | Service | `jobs` | Scheduled and background work |
-| `rpc` | Service | `rpc` | RPC methods exposed to other plugins |
+ | Point         | Form                | Capability          | Notes                                               |
+ | ---           | ---                 | ---                 | ---                                                 |
+ | `tools`       | Service             | `tools`             | Model tools, exposed as `plugin__<plugin>__<tool>`  |
+ | `commands`    | Declarative/service | `commands`          | Prompt templates and action commands                |
+ | `hooks`       | Service             | `hooks`             | Pipeline interception, see section 8                |
+ | `events`      | Service             | `events`            | Read-only notification subscription                 |
+ | `ui.views`    | Service             | `ui`                | Custom panes and overlays                           |
+ | `ui.pickers`  | Service/declarative | `ui`                | Providers for the unified picker                    |
+ | `ui.status`   | Service             | `ui`                | Statusline fragments                                |
+ | `ui.settings` | Declarative         | —                   | Form generated from JSON Schema                     |
+ | `themes`      | Declarative         | —                   | Colour tokens; built-in names cannot be overridden  |
+ | `keymaps`     | Declarative         | —                   | Namespaced actions `plugin.<name>.*`                |
+ | `agents`      | Declarative         | `agents`            | Prompt, tool set, model preference                  |
+ | `skills`      | Declarative         | `skills`            | `SKILL.md`                                          |
+ | `mcp_servers` | Declarative         | —                   | Reuses the existing MCP client                      |
+ | `providers`   | Declarative/service | `network`/`secrets` | Declarative OpenAI-compatible first, adapters later |
+ | `jobs`        | Service             | `jobs`              | Scheduled and background work                       |
+ | `rpc`         | Service             | `rpc`               | RPC methods exposed to other plugins                |
 
 This version implements `tools`, `commands`, `events`, `hooks`, text `ui`, and `rpc`. The declarations for
 `themes`, `keymaps`, `agents`, `skills`, `mcp_servers`, `providers`, and `jobs` remain design-only; `jobs`
@@ -399,7 +380,7 @@ equivalent to configuring `library`.
 
 ---
 
-## 7. Protocol v2
+## 7. Protocol
 
 ### 7.1 Transport
 
@@ -414,8 +395,8 @@ NDJSON over stdio, with explicit constraints:
 
 ```json
 {"jsonrpc":"2.0","id":1,"method":"initialize","params":{
-  "protocol_version": 2,
-  "api_version": 2,
+  "protocol_version": 1,
+  "api_version": 1,
   "plugin": {"name":"acme","version":"2.1.0"},
   "host": {"name":"eixd","version":"0.9.0"},
   "features": [
@@ -430,7 +411,7 @@ NDJSON over stdio, with explicit constraints:
 
 ```json
 {"jsonrpc":"2.0","id":1,"result":{
-  "name":"acme","version":"2.1.0","api_version":2,
+  "name":"acme","version":"2.1.0","api_version":1,
   "features":["content_blocks","cancel","hooks"],
   "tools":[],
   "commands":[{"name":"sync","action":"sync"}],
@@ -482,28 +463,29 @@ Limits:
   per-item caps and an image MIME allowlist remain future work.
 - `structured` is currently used only as a text fallback when `content` is empty.
 - The TUI renders text only: image, resource, diff, and json become short placeholder text.
-- The v1 `output: String` field is gone and is no longer wrapped automatically.
+- A text-only result is never wrapped: `content` is the only carrier, so a plugin that wants
+  plain output returns one text block.
 
 ### 7.5 Host API
 
 A single `host.*` namespace, with a capability check before every method:
 
-| Method | Capability | Notes |
-| --- | --- | --- |
-| `host.log` | — | Writes to stderr; supports both requests and notifications |
-| `host.info` | — | Returns plugin name, API version, capabilities, workspace, and allowlists |
-| `host.ping` | — | Returns `{"pong":true}` |
-| `host.storage.get/set/delete/list` | `storage` | Reuses the KV store, partitioned by global/workspace; key <=512 B, value <=1 MB |
-| `host.fs.read` / `list` | `workspace_read` | Workspace only; rejects `..`, escapes, and symlinks; single file <=1 MiB |
-| `host.fs.write` | `workspace_write` | Same rules; the parent directory must exist |
-| `host.net.request` | `network` | `https` only, domain allowlist, no redirects or URL credentials; request <=1 MiB, response <=4 MiB |
-| `host.secrets.get` | `secrets` | Reads only the environment variables listed in `plugins.<name>.secrets` |
-| `host.session.get` / `list` | `sessions_read` | Read-only session metadata |
-| `host.notify` | `ui` | Emits `plugin.notify`; the TUI shows a toast |
-| `host.ui.open` / `update` / `close` | `ui` | Panel and status events; may carry `body` text or a `node` view tree, body <=256 KiB |
-| `host.rpc.call` | `rpc` | Calls a method exported by another plugin in the allowlist |
-| `host.blob.put` / `get` | `storage` | Content-addressed (SHA-256) in the plugin data directory, <=8 MiB each |
-| `host.job.register/trigger/unregister` | `jobs` | At most 32 jobs, interval 1..=86400 s, delivered as a `job.run` notification |
+ | Method                                 | Capability        | Notes                                                                                              |
+ | ---                                    | ---               | ---                                                                                                |
+ | `host.log`                             | —                 | Writes to stderr; supports both requests and notifications                                         |
+ | `host.info`                            | —                 | Returns plugin name, API version, capabilities, workspace, and allowlists                          |
+ | `host.ping`                            | —                 | Returns `{"pong":true}`                                                                            |
+ | `host.storage.get/set/delete/list`     | `storage`         | Reuses the KV store, partitioned by global/workspace; key <=512 B, value <=1 MB                    |
+ | `host.fs.read` / `list`                | `workspace_read`  | Workspace only; rejects `..`, escapes, and symlinks; single file <=1 MiB                           |
+ | `host.fs.write`                        | `workspace_write` | Same rules; the parent directory must exist                                                        |
+ | `host.net.request`                     | `network`         | `https` only, domain allowlist, no redirects or URL credentials; request <=1 MiB, response <=4 MiB |
+ | `host.secrets.get`                     | `secrets`         | Reads only the environment variables listed in `plugins.<name>.secrets`                            |
+ | `host.session.get` / `list`            | `sessions_read`   | Read-only session metadata                                                                         |
+ | `host.notify`                          | `ui`              | Emits `plugin.notify`; the TUI shows a toast                                                       |
+ | `host.ui.open` / `update` / `close`    | `ui`              | Panel and status events; may carry `body` text or a `node` view tree, body <=256 KiB               |
+ | `host.rpc.call`                        | `rpc`             | Calls a method exported by another plugin in the allowlist                                         |
+ | `host.blob.put` / `get`                | `storage`         | Content-addressed (SHA-256) in the plugin data directory, <=8 MiB each                             |
+ | `host.job.register/trigger/unregister` | `jobs`            | At most 32 jobs, interval 1..=86400 s, delivered as a `job.run` notification                       |
 
 Error codes are shared: `-32601 method_not_found`, `-32602 invalid_params`, `-32001 unauthorized`. Timeouts and
 cancellation are handled by the client layer, with `-32003 timeout` / `-32004 cancelled` reserved in the
@@ -606,12 +588,12 @@ renders `node` and falls back to `body` when no node renderer applies. A whole f
 
 ### 9.2 Surfaces
 
-| Surface | Status | Notes |
-| --- | --- | --- |
-| `panel` | Implemented | Full-screen text overlay, closed with Esc |
-| `status` | Implemented | Opens as a panel rather than living in the statusline |
-| `picker` | Implemented | `ui/render` returns a `picker` node or declares a picker surface; `ui/pick` serves the search line and the TUI opens the plugin picker |
-| `notification` | Implemented | `host.notify` toast |
+ | Surface        | Status      | Notes                                                                                                                                  |
+ | ---            | ---         | ---                                                                                                                                    |
+ | `panel`        | Implemented | Full-screen text overlay, closed with Esc                                                                                              |
+ | `status`       | Implemented | Opens as a panel rather than living in the statusline                                                                                  |
+ | `picker`       | Implemented | `ui/render` returns a `picker` node or declares a picker surface; `ui/pick` serves the search line and the TUI opens the plugin picker |
+ | `notification` | Implemented | `host.notify` toast                                                                                                                    |
 
 `plugin.ui.list` returns `{surfaces: [{plugin, surface, id, title}]}`. The TUI `/plugins [name]`
 shows declarations and supports:
@@ -694,14 +676,14 @@ A plugin declares `settings = "settings.schema.json"` in its manifest:
 
 ### 10.1 Trust tiers
 
-| Tier | Default | Notes |
-| --- | --- | --- |
-| Built-in tools | Trusted | Existing risk classification |
-| dylib plugins | Fully trusted | Run in the `eixd` address space; only signed or explicitly trusted libraries are loaded |
-| Declarative plugins | Trusted but path-constrained | Static content only |
-| Service plugins | Untrusted | Tools need approval by default; hooks cannot approve |
-| UI plugins | Untrusted | Host-rendered, bounded nodes |
-| Project-level plugins | Forbidden | Require explicit trust or a signature |
+ | Tier                  | Default                      | Notes                                                                                   |
+ | ---                   | ---                          | ---                                                                                     |
+ | Built-in tools        | Trusted                      | Existing risk classification                                                            |
+ | dylib plugins         | Fully trusted                | Run in the `eixd` address space; only signed or explicitly trusted libraries are loaded |
+ | Declarative plugins   | Trusted but path-constrained | Static content only                                                                     |
+ | Service plugins       | Untrusted                    | Tools need approval by default; hooks cannot approve                                    |
+ | UI plugins            | Untrusted                    | Host-rendered, bounded nodes                                                            |
+ | Project-level plugins | Forbidden                    | Require explicit trust or a signature                                                   |
 
 ### 10.2 Capability boundaries
 
@@ -989,11 +971,14 @@ Project-level configuration still cannot add or modify plugins.
 
 ## 14. Compatibility and versioning
 
-1. `PLUGIN_API_VERSION = 2` is an integer, and both sides of the handshake must match exactly.
+1. `PLUGIN_API_VERSION = 1` and `PLUGIN_MANIFEST_SCHEMA = 1` are integers, and both sides of the
+  handshake must match exactly. They version independently: a manifest can change without the
+  wire protocol changing, and vice versa.
 2. Each contribution point may later carry its own schema version, with a separate `ui_schema` for
   the view tree.
-3. v1 manifests and the old JSON protocol are removed with no compatibility layer; migrate by
-  rewriting the manifest and responses per sections 4 and 7.
+3. There is no second format to be compatible with: `schema` names the manifest layout,
+  `api_version` the wire protocol, and `abi` the dylib ABI. All three are checked, and a mismatch
+  is an error rather than a fallback.
 4. Unknown contribution points and unknown host methods fail explicitly or report `unsupported`;
   there is no silent degradation.
 5. Future upgrades: document the change, keep it in a warning period, then bump
@@ -1010,7 +995,7 @@ Project-level configuration still cannot add or modify plugins.
 - Add state enums, declarative commands, tool-name filtering, and event subscriptions.
 - Acceptance: `cargo test -p eixd plugin` and the plugin e2e suite cover the new protocol.
 
-### Phase 1: protocol v2 and SDKs (done)
+### Phase 1: protocol and SDKs (done)
 
 - JSON-RPC 2.0 frames, multiplexing, cancellation, and content blocks have landed.
 - The Python and TypeScript SDKs plus the shared conformance harness have landed; Rust uses
@@ -1052,14 +1037,14 @@ Project-level configuration still cannot add or modify plugins.
 
 ## 16. Key decisions
 
-| Decision | Outcome | Rationale |
-| --- | --- | --- |
-| In-process dylib | Trusted opt-in | A C boundary with five symbols and JSON dispatch keeps it evolvable; only trusted libraries load, and the process backend stays the default |
-| Out-of-process JSON-RPC | Default | Language-agnostic, easy to debug, isolates crashes |
-| Capability gateway | Every host call | The capability model is the enforcement point, independent of the backend |
-| Host-rendered UI | Always | Plugins never drive the terminal, so rendering stays safe and themeable |
-| Two-tier manifests | Declarative first | Most extensions need no code, and code is opt-in |
-| Integer API version | Exact match | A mismatch fails loudly rather than half-working |
+ | Decision                | Outcome           | Rationale                                                                                                                                   |
+ | ---                     | ---               | ---                                                                                                                                         |
+ | In-process dylib        | Trusted opt-in    | A C boundary with five symbols and JSON dispatch keeps it evolvable; only trusted libraries load, and the process backend stays the default |
+ | Out-of-process JSON-RPC | Default           | Language-agnostic, easy to debug, isolates crashes                                                                                          |
+ | Capability gateway      | Every host call   | The capability model is the enforcement point, independent of the backend                                                                   |
+ | Host-rendered UI        | Always            | Plugins never drive the terminal, so rendering stays safe and themeable                                                                     |
+ | Two-tier manifests      | Declarative first | Most extensions need no code, and code is opt-in                                                                                            |
+ | Integer API version     | Exact match       | A mismatch fails loudly rather than half-working                                                                                            |
 
 ---
 
@@ -1079,7 +1064,7 @@ Project-level configuration still cannot add or modify plugins.
 
 | Location | Status |
 | --- | --- |
-| `crates/eix-core/src/plugin.rs` | Manifest v2, config, JSON-RPC, content blocks, hooks/ui/rpc, `UiNode`, action and settings types |
+| `crates/eix-core/src/plugin.rs` | Manifest, config, JSON-RPC, content blocks, hooks/ui/rpc, `UiNode`, action and settings types |
 | `crates/eix-core/src/plugin_package.rs` | `pack` / `verify` / `install` / `update`, checksums, Ed25519, trust store, `plugins.lock` / `verify_lock` |
 | `crates/eixd/src/plugin/mod.rs` | `PluginManager`, registry, lifecycle and supervisor, logs/doctor, hook pipeline, RPC routing, declarative and action commands, UI rendering, backend selection, `degraded` counters, settings writes |
 | `crates/eixd/src/plugin/logs.rs` | 500-line ring buffer per plugin, seq paging, redaction, error_count and last |
@@ -1096,7 +1081,7 @@ Project-level configuration still cannot add or modify plugins.
 | `crates/eix-plugin-sdk/` | The Rust plugin SDK |
 | `sdks/python/`, `sdks/typescript/` | Python and TS/JS plugin SDKs, examples, and tests |
 | `sdks/conformance/` | The shared protocol conformance harness |
-| `examples/plugins/echo/` | A v2 example covering JSON-RPC 2.0, content blocks, storage, events, and an action |
+| `examples/plugins/echo/` | An example covering JSON-RPC 2.0, content blocks, storage, events, and an action |
 | `examples/plugins/hello-dylib/` | A dylib example: ABI v1, an `echo` tool, and a `sync` action command |
 
 The hook, UI, and RPC wiring points are covered in sections 7, 8, and 9. The only pieces still
