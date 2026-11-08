@@ -1,7 +1,7 @@
 # Reconsidering the plugin system against spatiotemporal composability
 
-Source: `refs/A-Programming-Paradigm-for-Spatiotemporal-Composability.pdf`
-(Shi, Zhang, Cui — Cordis).
+Source: *A Programming Paradigm for Spatiotemporal Composability* (Shi, Zhang,
+Cui — Cordis). The paper is kept locally under `refs/`, which is not tracked.
 
 This is an analysis, not a shipped design. It reads the paper's two dimensions
 against what `crates/eixd/src/plugin/` does today, names the four places the
