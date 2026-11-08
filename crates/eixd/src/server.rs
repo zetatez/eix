@@ -5191,6 +5191,7 @@ impl Daemon {
                     entry.enabled = false;
                 }
                 self.config.store(Arc::new(next));
+                let next = self.config.load_full();
                 if is_group {
                     // Otherwise the children keep running while the group that
                     // scopes them is marked disabled, which is the one state the
