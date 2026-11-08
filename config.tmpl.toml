@@ -496,10 +496,11 @@ enabled = true
 # --- Theme ------------------------------------------------------------------
 # Presets: light-ayu, dark-ayu, light-catppuccin, light-cornell, dark-cornell,
 # light-delek, dark-desert, dark-dracula, light-eink, light-eix, dark-eix,
-# light-everforest, dark-everforest, light-github, dark-github, dark-gruvbox,
-# dark-kanagawa, light-modus, dark-modus, dark-monokai, light-one, dark-one,
-# light-ocean, dark-ocean, light-papercolor, dark-ron, light-rose-pine,
-# light-sixteen, dark-solarized, dark-vesper, dark-zenwritten.
+# light-everforest, dark-everforest, light-github, dark-github, light-gruvbox,
+# dark-gruvbox, dark-kanagawa, light-modus, dark-modus, dark-molokai,
+# dark-monokai, light-nord, dark-nord, light-one, dark-one, light-ocean,
+# dark-ocean, light-papercolor, light-peachpuff, dark-ron, light-rose-pine,
+# light-sixteen, light-solarized, dark-solarized, dark-vesper, dark-zenwritten.
 # `inherit` keeps the terminal's own colors and a transparent background.
 [theme]
 preset = "light-eix"

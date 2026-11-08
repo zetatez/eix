@@ -1057,7 +1057,7 @@ impl ThemePreset {
 /// through [`theme_preset`]. This array keeps each scheme's light and dark
 /// variants adjacent; the `/colorscheme` picker groups all light palettes
 /// before dark ones and sorts each group by scheme name.
-pub const THEME_PRESETS: [ThemePreset; 31] = [
+pub const THEME_PRESETS: [ThemePreset; 37] = [
     ThemePreset {
         name: "light-ayu",
         description: "Ayu Light (readability adapted)",
@@ -1295,6 +1295,24 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         stripe: None,
     },
     ThemePreset {
+        name: "light-gruvbox",
+        description: "Gruvbox Light (readability adapted)",
+        // morhetz/gruvbox colors/gruvbox.vim: bg0 #fbf1c7, fg1 #3c3836,
+        // gray #928374, green #79740e, blue #076678, red #9d0006.
+        // Comments and green sit just under 4.5:1 on the cream page, so both
+        // are darkened by one step; blue and red already pass.
+        background: Some("#fbf1c7"),
+        normal: Some("#3c3836"),
+        comment: Some("#73675b"),
+        string: Some("#706b0d"),
+        function: Some("#076678"),
+        error: Some("#9d0006"),
+        diff_add: Some("#706b0d"),
+        diff_delete: Some("#9d0006"),
+        panel: Some("#ebdbb2"),
+        stripe: None,
+    },
+    ThemePreset {
         name: "dark-gruvbox",
         description: "Gruvbox Dark",
         background: Some("#282828"),
@@ -1354,6 +1372,26 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         stripe: None,
     },
     ThemePreset {
+        name: "dark-molokai",
+        description: "Vim Molokai (readability adapted)",
+        // tomasr/molokai colors/molokai.vim: Black #1b1d1e page, OffWhite
+        // #f8f8f2 ink, Grey #75715e comments, Yellow #e6db74 strings,
+        // Cyan #66d9ef functions, Green #a6e22e identifiers, orange #fd971f
+        // operators and Pink #f92672 statements.
+        // Grey is only 3.5:1 on the page and Pink sits at 4.5:1, so both are
+        // lifted one step; the other hues already clear 4.5:1 unchanged.
+        background: Some("#1b1d1e"),
+        normal: Some("#f8f8f2"),
+        comment: Some("#98937c"),
+        string: Some("#e6db74"),
+        function: Some("#66d9ef"),
+        error: Some("#fb3f7e"),
+        diff_add: Some("#a6e22e"),
+        diff_delete: Some("#fb3f7e"),
+        panel: Some("#293739"),
+        stripe: None,
+    },
+    ThemePreset {
         name: "dark-monokai",
         description: "Sublime Text Monokai",
         background: Some("#272822"),
@@ -1365,6 +1403,42 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         diff_add: Some("#a6e22e"),
         diff_delete: Some("#f92672"),
         panel: Some("#3e3d32"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-nord",
+        description: "Nord Light (readability adapted)",
+        // nordtheme/nord: nord6 #eceff4 page, nord0 #2e3440 ink,
+        // nord3 #4c566a comments, nord14 #a3be8c green, nord10 #5e81ac blue,
+        // nord11 #bf616a red. The accent trio is tuned for dark pages, so on
+        // nord6 the green, blue and red are darkened until they clear 4.5:1.
+        background: Some("#eceff4"),
+        normal: Some("#2e3440"),
+        comment: Some("#4c566a"),
+        string: Some("#5d6c50"),
+        function: Some("#4d6a8d"),
+        error: Some("#9e5057"),
+        diff_add: Some("#5d6c50"),
+        diff_delete: Some("#9e5057"),
+        panel: Some("#e5e9f0"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-nord",
+        description: "Nord Dark (readability adapted)",
+        // The same Nord roles on nord0 #2e3440: nord4 #d8dee9 ink,
+        // nord8 #88c0d0 functions, nord14 #a3be8c strings, nord1 #3b4252
+        // panels. nord3 #4c566a is only 1.7:1 here, so comments are lifted to
+        // a readable grey and the red accent is softened until it clears 4.5:1.
+        background: Some("#2e3440"),
+        normal: Some("#d8dee9"),
+        comment: Some("#9da2ad"),
+        string: Some("#a3be8c"),
+        function: Some("#88c0d0"),
+        error: Some("#d29097"),
+        diff_add: Some("#a3be8c"),
+        diff_delete: Some("#d29097"),
+        panel: Some("#3b4252"),
         stripe: None,
     },
     ThemePreset {
@@ -1448,6 +1522,27 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         stripe: None,
     },
     ThemePreset {
+        name: "light-peachpuff",
+        description: "Vim PeachPuff (readability adapted)",
+        // Vim's $VIMRUNTIME/colors/peachpuff.vim with X11 names: Normal is
+        // Black on PeachPuff #ffdab9, Comment #406090, Constant #c00058,
+        // Identifier #2e8b57, Statement #a52a2a, Visual Wheat #f5deb3.
+        // SeaGreen is only 3.2:1 on the peach page, so it is darkened one step
+        // to #23704a; the other accents already clear 4.5:1 unchanged.
+        background: Some("#ffdab9"),
+        normal: Some("#000000"),
+        comment: Some("#406090"),
+        string: Some("#c00058"),
+        function: Some("#23704a"),
+        error: Some("#a52a2a"),
+        diff_add: Some("#23704a"),
+        diff_delete: Some("#a52a2a"),
+        panel: Some("#ffe4c4"),
+        // Visual's Wheat #f5deb3 is the same lightness as the page (1.00:1),
+        // so the rule keeps its tint but is lifted until it reads as a row.
+        stripe: Some("#fbe9cd"),
+    },
+    ThemePreset {
         name: "dark-ron",
         description: "Vim Ron",
         background: Some("#000000"),
@@ -1490,6 +1585,25 @@ pub const THEME_PRESETS: [ThemePreset; 31] = [
         diff_add: Some("#9dbf40"),
         diff_delete: Some("#d2322d"),
         panel: Some("#ededed"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-solarized",
+        description: "Solarized Light (readability adapted)",
+        // ethanschoonover/solarized: base3 #fdf6e3 page, base01 #586e75 ink,
+        // base1 #93a1a1 comments, green #859900, blue #268bd2, red #dc322f,
+        // base2 #eee8d5 panels. Solarized's own ratios are tuned for base00
+        // text; on base3 the comment and accent hues fall short, so each is
+        // darkened just enough to reach 4.5:1 while keeping its hue.
+        background: Some("#fdf6e3"),
+        normal: Some("#586e75"),
+        comment: Some("#646d6d"),
+        string: Some("#647300"),
+        function: Some("#1f71aa"),
+        error: Some("#cc2e2b"),
+        diff_add: Some("#647300"),
+        diff_delete: Some("#cc2e2b"),
+        panel: Some("#eee8d5"),
         stripe: None,
     },
     ThemePreset {
@@ -5652,14 +5766,10 @@ persistent_mode = true
             "ron",
             "zellner",
             "desert",
-            "dark-nord",
             "dark-catppuccin",
             "light-eink-mono",
             "dark-tokyo",
-            "light-peachpuff",
-            "light-solarized",
             "light-breakers",
-            "light-gruvbox",
         ] {
             assert!(theme_preset(old).is_none(), "{old} should be gone");
         }
@@ -5669,6 +5779,33 @@ persistent_mode = true
             Some("dark-github")
         );
         assert!(Config::default().theme.preset.is_none());
+    }
+
+    #[test]
+    fn the_new_light_and_dark_pairs_resolve_to_their_palette() {
+        // The two gruvbox/solarized light halves complete pairs whose dark
+        // half already shipped; Nord joins as a full pair.
+        for name in [
+            "light-solarized",
+            "light-gruvbox",
+            "light-nord",
+            "dark-nord",
+            "light-peachpuff",
+            "dark-molokai",
+        ] {
+            let preset = theme_preset(name).unwrap_or_else(|| panic!("{name} is missing"));
+            assert_eq!(preset.name, name);
+            assert!(
+                !theme_name_is_inherit(name),
+                "{name} must be a palette, not the inherit marker"
+            );
+            assert!(
+                !preset.description.trim().is_empty(),
+                "{name} needs a description"
+            );
+        }
+        assert!(theme_preset("dark-solarized").is_some());
+        assert!(theme_preset("dark-gruvbox").is_some());
     }
 
     #[test]
@@ -5774,6 +5911,12 @@ persistent_mode = true
             "dark-cornell",
             "light-ocean",
             "dark-ocean",
+            "light-solarized",
+            "light-gruvbox",
+            "light-nord",
+            "dark-nord",
+            "light-peachpuff",
+            "dark-molokai",
         ] {
             let preset = theme_preset(name).expect("new preset resolves");
             let mut config = Config::default();

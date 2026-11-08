@@ -369,7 +369,8 @@ end of the `/colorscheme` picker.
 
 `stripe` tints every other row of the pane area, so a palette can stand for ruled paper. It needs a
 `background` to sit on, only recolours cells still showing that background, and leaves the prompt,
-status bar and dialogs flat. The two Cornell presets (`light-cornell`, `dark-cornell`) set it.
+status bar and dialogs flat. The two Cornell presets (`light-cornell`, `dark-cornell`) set it, and
+`light-peachpuff` takes Vim's Wheat selection tone as its rule, lifted enough to separate rows.
 
 The authoritative list of built-in presets is the comment block above `[theme]` in
 [`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.
@@ -381,11 +382,14 @@ Kanagawa uses [Wave](https://github.com/rebelot/kanagawa.nvim), and PaperColor u
 [Vesper](https://github.com/raunofreiberg/vesper) uses a neutral black background with warm peach
 and mint accents. [Zenwritten Dark](https://github.com/mcchrish/zenbones.nvim) keeps syntax
 monochrome and reserves red/green for errors and diffs.
-Modus, Ayu, Everforest, Kanagawa, PaperColor, Vesper, Zenwritten, Cornell and Ocean adapt some text
-colors for readability; all seven text slots in these fourteen presets have at least 4.5:1 contrast
-against their background. The two Ocean presets are the other way round from Cornell: the light page
-is sea foam with deep-water ink, the dark page is deep water with foam-bright ink, so the pair reads
-as the same swell under sun and at night.
+Modus, Ayu, Everforest, Kanagawa, PaperColor, Vesper, Zenwritten, Cornell, Ocean, Solarized,
+Gruvbox, Nord, PeachPuff and Molokai adapt some text colors for readability; all seven text slots in
+each of these presets have at least 4.5:1 contrast against their background. Molokai
+([tomasr/molokai](https://github.com/tomasr/molokai)) keeps the scheme's near-black `#1b1d1e` page
+and off-white `#f8f8f2` ink with its yellow, cyan and green accents; the grey comment and the pink
+statement are lifted one step so both clear 4.5:1. The two Ocean presets are the other way round
+from Cornell: the light page is sea foam with deep-water ink, the dark page is deep water with
+foam-bright ink, so the pair reads as the same swell under sun and at night.
 `preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.
