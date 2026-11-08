@@ -451,6 +451,11 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                                 "type": "string",
                                 "description": "Name of the functional change; tasks in one group are serialized."
                             },
+                            "depends_on": {
+                                "type": "array",
+                                "description": "Task ids that must reach done before this one runs.",
+                                "items": {"type": "string"}
+                            },
                             "priority": {"type": "integer", "description": "Higher runs first (default 0)."}
                         },
                         "required": ["title", "body"]
@@ -517,6 +522,11 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                                 "items": {"type": "string"}
                             },
                             "conflict_group": {"type": "string", "description": "Functional change name; empty clears it."},
+                            "depends_on": {
+                                "type": "array",
+                                "description": "Replacement task ids that must reach done first.",
+                                "items": {"type": "string"}
+                            },
                             "priority": {"type": "integer"}
                         },
                         "required": ["task_id"]

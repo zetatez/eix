@@ -13578,7 +13578,6 @@ async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board() -> 
     config.default_provider_mut().model = "mock-model".to_string();
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 30;
-    config.projects.report_interval_secs = 0;
 
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
@@ -13652,7 +13651,6 @@ async fn spawn_task_without_a_worker_does_not_persist_a_task() -> anyhow::Result
     config.default_provider_mut().model = "mock-model".to_string();
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 30;
-    config.projects.report_interval_secs = 0;
 
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
@@ -13749,7 +13747,7 @@ async fn finished_work_provider(listener: TcpListener) {
 }
 
 #[tokio::test]
-async fn the_dispatcher_drains_queued_work_without_a_report_interval() -> anyhow::Result<()> {
+async fn the_dispatcher_drains_queued_work_without_a_coordinator_turn() -> anyhow::Result<()> {
     let dir = temp_dir("project-auto-dispatch");
     std::fs::create_dir_all(&dir)?;
 
@@ -13764,7 +13762,6 @@ async fn the_dispatcher_drains_queued_work_without_a_report_interval() -> anyhow
     config.provider_runtime.timeout_secs = 30;
     // The point of the test: no periodic board report may be what advances the
     // queue.
-    config.projects.report_interval_secs = 0;
 
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
@@ -14201,6 +14198,7 @@ async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
                 "title": "write the greeting",
                 "body": "Change the greeting to hello.",
                 "write_set": [{"path": "greeting.txt"}],
+                "commands": ["cargo test -p eixd"],
             }),
         )
         .await?;
@@ -14250,9 +14248,280 @@ async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
     );
     assert!(prompt.contains("greeting.txt"), "write set missing");
     assert!(
+        prompt.contains("Verification commands:")
+            && prompt.contains("cargo test -p eixd")
+            && prompt.contains("exit status"),
+        "verification contract missing: {prompt}"
+    );
+    assert!(
         prompt.contains("Project task: write the greeting"),
         "task prompt missing"
     );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// Wait until `task.list` reports `task_id` in `state`.
+async fn wait_for_task_state(
+    client: &mut TestClient,
+    project_id: &str,
+    task_id: &str,
+    state: eix_core::TaskState,
+) -> anyhow::Result<eix_core::Task> {
+    for _ in 0..200 {
+        let listed: eix_core::TaskList = client
+            .request("task.list", json!({"project_id": project_id}))
+            .await?;
+        if let Some(task) = listed.tasks.into_iter().find(|task| task.id == task_id) {
+            if task.state == state {
+                return Ok(task);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    anyhow::bail!("task {task_id} never reached {state}");
+}
+
+#[tokio::test]
+async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done() -> anyhow::Result<()> {
+    let dir = temp_dir("task-depends-on");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let first: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "add the base",
+                "body": "Create a.txt.",
+                "write_set": [{"path": "a.txt"}],
+            }),
+        )
+        .await?;
+    let second: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "build on the base",
+                "body": "Create b.txt after a.txt exists.",
+                "write_set": [{"path": "b.txt"}],
+                "depends_on": [first.task.id],
+            }),
+        )
+        .await?;
+
+    // The dependency is a hard gate even though a worker and the paths are free.
+    let blocked: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": second.task.id}))
+        .await?;
+    assert_eq!(blocked.task.state, eix_core::TaskState::Queued);
+    assert!(
+        blocked
+            .task
+            .blocked_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("waiting on")),
+        "{:?}",
+        blocked.task.blocked_reason
+    );
+
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": first.task.id}))
+        .await?;
+    assert_eq!(assigned.task.state, eix_core::TaskState::Running);
+    wait_for_task_state(
+        &mut client,
+        &project_id,
+        &first.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    // The gate now opens and the waiting task dispatches.
+    let opened: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": second.task.id}))
+        .await?;
+    assert_eq!(
+        opened.task.state,
+        eix_core::TaskState::Running,
+        "{opened:?}"
+    );
+    let done = wait_for_task_state(
+        &mut client,
+        &project_id,
+        &second.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+    assert!(
+        done.blocked_reason.is_none(),
+        "the stale wait note must clear when the gate opens: {done:?}"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_patch_outside_the_declared_write_set_is_refused() -> anyhow::Result<()> {
+    let dir = temp_dir("task-out-of-scope");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("other.txt"), "before")?;
+    let target = dir.join("other.txt");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(external_patch_provider(
+        listener,
+        target.to_string_lossy().to_string(),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let worker_id = created.session.id.clone();
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "edit inside the declared set",
+                "body": "Only allowed.txt is in scope.",
+                "write_set": [{"path": "allowed.txt"}],
+            }),
+        )
+        .await?;
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": task.task.id}))
+        .await?;
+    assert_eq!(assigned.task.state, eix_core::TaskState::Running);
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == worker_id.as_str()
+        {
+            // The guard runs at apply time, so the write never reaches the
+            // file and the worker's turn surfaces the refusal instead.
+            let error = notification.params["error"].as_str().unwrap_or_default();
+            assert!(
+                error.contains("declared a write set"),
+                "turn error was: {}",
+                notification.params["error"]
+            );
+            break;
+        }
+    }
+
+    assert_eq!(
+        std::fs::read_to_string(&target)?,
+        "before",
+        "an out-of-scope patch must not reach the file"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_running_task_that_outlives_the_timeout_is_cancelled() -> anyhow::Result<()> {
+    let dir = temp_dir("task-timeout");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // Long enough that only the stall guard can end the turn.
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_secs(60),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 120;
+    config.projects.task_timeout_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+
+    let task: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "stall",
+                "body": "This worker never answers.",
+                "write_set": [{"path": "a.txt"}],
+            }),
+        )
+        .await?;
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": task.task.id}))
+        .await?;
+    assert_eq!(assigned.task.state, eix_core::TaskState::Running);
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_secs(15),
+        wait_for_task_state(
+            &mut client,
+            &project_id,
+            &task.task.id,
+            eix_core::TaskState::Cancelled,
+        ),
+    )
+    .await
+    .expect("the timeout guard must cancel the stalled task")?;
+    assert!(cancelled.finished_at.is_some(), "{cancelled:?}");
 
     daemon.abort();
     mock.abort();
@@ -14437,101 +14706,7 @@ async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> an
 }
 
 #[tokio::test]
-async fn a_coordinator_receives_its_task_board_on_a_timer() -> anyhow::Result<()> {
-    let dir = temp_dir("project-report");
-    std::fs::create_dir_all(&dir)?;
-
-    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
-
-    let mut config = Config::default();
-    config.default_provider_mut().base_url = format!("http://{addr}/v1");
-    config.default_provider_mut().model = "mock-model".to_string();
-    config.default_provider_mut().api_key = None;
-    config.provider_runtime.timeout_secs = 30;
-    // A coordinator is an ordinary session, so the cadence comes from here.
-    config.projects.report_interval_secs = 1;
-
-    let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
-    let mut client = connect(&socket).await?;
-
-    let created: SessionResult = client
-        .request("session.create", json!({"name": "worker", "cwd": dir}))
-        .await?;
-    let project_id = created.session.project_id.clone().expect("project");
-
-    // A queued task is unfinished work, which is exactly when a board matters.
-    let _: eix_core::TaskResult = client
-        .request(
-            "task.create",
-            json!({
-                "project_id": project_id,
-                "title": "write the docs",
-                "body": "Cover the routing rules.",
-                "write_set": [{"path": "docs/notes.md"}],
-            }),
-        )
-        .await?;
-
-    let coordinator_id = loop {
-        let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
-        let found = projects
-            .projects
-            .iter()
-            .find(|project| project.id == project_id)
-            .and_then(|project| project.coordinator_id.clone());
-        if let Some(id) = found {
-            break id;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    };
-
-    // The snapshot arrives as a normal user message in the coordinator's log,
-    // so it is visible in its pane rather than hidden in a daemon field.
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    let snapshot = loop {
-        if tokio::time::Instant::now() > deadline {
-            anyhow::bail!("coordinator never received a task-board snapshot");
-        }
-        let attached: AttachResult = client
-            .request(
-                "session.attach",
-                json!({"session_id": coordinator_id, "tail": 50}),
-            )
-            .await?;
-        let found = attached.events.iter().rev().find_map(|event| {
-            if event.kind != EventKind::UserMessage {
-                return None;
-            }
-            let payload: eix_core::UserMessagePayload =
-                serde_json::from_value(event.payload.clone()).ok()?;
-            payload
-                .text
-                .contains("Task board update")
-                .then_some(payload.text)
-        });
-        if let Some(text) = found {
-            break text;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-
-    // The snapshot has to be actionable, not just a heartbeat.
-    assert!(snapshot.contains("1 queued"), "{snapshot}");
-    assert!(snapshot.contains("write the docs"), "{snapshot}");
-    assert!(snapshot.contains("route_task"), "{snapshot}");
-
-    daemon.abort();
-    mock.abort();
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_coordinator_sees_the_board_at_turn_start_not_only_on_a_timer() -> anyhow::Result<()> {
+async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
     let dir = temp_dir("project-turn-board");
     std::fs::create_dir_all(&dir)?;
 
@@ -14545,8 +14720,6 @@ async fn a_coordinator_sees_the_board_at_turn_start_not_only_on_a_timer() -> any
     config.default_provider_mut().model = "mock-model".to_string();
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 30;
-    // The timer must stay out of the way: this test is about the turn itself.
-    config.projects.report_interval_secs = 0;
 
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));

@@ -275,6 +275,15 @@ pub struct Task {
     pub write_set: Vec<WriteIntent>,
     #[serde(default)]
     pub read_set: Vec<PathBuf>,
+    /// Commands that prove the work: tests, linters, builds. The worker is told
+    /// to run them and report their exit status; routing uses them to decide
+    /// whether the task is a pure read.
+    #[serde(default)]
+    pub commands: Vec<String>,
+    /// Tasks that must finish before this one may start. A dependency that
+    /// never reaches `Done` keeps the task queued rather than guessing.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     /// Reads and never writes.
     ///
     /// Derived from the declared commands rather than taken on trust: a task
@@ -440,6 +449,8 @@ mod tests {
             turn_id: None,
             write_set,
             read_set: Vec::new(),
+            commands: Vec::new(),
+            depends_on: Vec::new(),
             read_only: false,
             conflict_group: group.map(str::to_string),
             priority: 0,

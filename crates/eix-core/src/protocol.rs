@@ -1131,6 +1131,9 @@ pub struct TaskCreateParams {
     /// sets it; a manual `task.create` leaves it false.
     #[serde(default)]
     pub auto_dispatch: bool,
+    /// Tasks that must reach `Done` first. Ids from `spawn_task` or the board.
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1151,6 +1154,9 @@ pub struct TaskUpdateParams {
     /// Replace the functional-change group. An empty string clears it.
     #[serde(default)]
     pub conflict_group: Option<String>,
+    /// Replace the task ids that must finish first.
+    #[serde(default)]
+    pub depends_on: Option<Vec<String>>,
     #[serde(default)]
     pub priority: Option<i64>,
 }

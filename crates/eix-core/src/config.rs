@@ -2427,28 +2427,17 @@ impl Default for RetentionConfig {
     }
 }
 
-/// Project coordination policy.
+/// Project coordination.
 ///
-/// The coordinator is an ordinary session, so its reporting has to be driven
-/// from outside: a turn ends when the model stops, and nothing inside a turn
-/// can promise "tell me again in ten minutes".
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// The daemon never polls the board on its own: a task reports when it ends,
+/// and the coordinator reads the board at the start of any turn the user
+/// starts. The only clock left here is an optional stall guard.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectsConfig {
-    /// Seconds between task-board snapshots handed to a coordinator while its
-    /// project has unfinished work. 0 disables the periodic report; tasks still
-    /// announce their own terminal state.
-    pub report_interval_secs: u64,
-}
-
-impl Default for ProjectsConfig {
-    fn default() -> Self {
-        Self {
-            // Ten minutes: long enough not to interrupt a coordinator that is
-            // already working, short enough that a stalled project is noticed.
-            report_interval_secs: 600,
-        }
-    }
+    /// Cancel a task whose worker turn has run longer than this. 0 disables the
+    /// guard; cancellation is reported and the coordinator decides what to do.
+    pub task_timeout_secs: u64,
 }
 
 /// Display-math rendering settings for the TUI.

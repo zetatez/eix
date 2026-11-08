@@ -2895,6 +2895,8 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
                 excluded_sessions: Vec::new(),
                 result_summary: None,
                 blocked_reason: None,
+                commands: Vec::new(),
+                depends_on: Vec::new(),
                 created_at: 0,
                 started_at: None,
                 finished_at: None,

@@ -48,6 +48,8 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     let write_set: String = row.get(6)?;
     let read_set: String = row.get(7)?;
     let excluded: String = row.get(16)?;
+    let commands: String = row.get(20)?;
+    let depends_on: String = row.get(21)?;
     Ok(Task {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -58,6 +60,8 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         // A hand-edited row must not make the daemon fail to list tasks.
         write_set: serde_json::from_str::<Vec<WriteIntent>>(&write_set).unwrap_or_default(),
         read_set: serde_json::from_str::<Vec<PathBuf>>(&read_set).unwrap_or_default(),
+        commands: serde_json::from_str::<Vec<String>>(&commands).unwrap_or_default(),
+        depends_on: serde_json::from_str::<Vec<String>>(&depends_on).unwrap_or_default(),
         conflict_group: row.get(8)?,
         priority: row.get(9)?,
         attempts: row.get(10)?,
@@ -440,7 +444,11 @@ impl Store {
                 -- Why routing cannot dispatch this task right now.
                 blocked_reason TEXT,
                 -- Daemon may dispatch this queued task when a worker frees up.
-                auto_dispatch  INTEGER NOT NULL DEFAULT 0
+                auto_dispatch  INTEGER NOT NULL DEFAULT 0,
+                -- JSON array of commands the worker must run to prove the work.
+                commands       TEXT NOT NULL DEFAULT '[]',
+                -- JSON array of task ids that must reach `done` first.
+                depends_on     TEXT NOT NULL DEFAULT '[]'
             );
 
             CREATE INDEX IF NOT EXISTS tasks_project_state
@@ -525,6 +533,8 @@ impl Store {
             "auto_dispatch",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
+        add_column(&conn, "tasks", "commands", "TEXT NOT NULL DEFAULT '[]'")?;
+        add_column(&conn, "tasks", "depends_on", "TEXT NOT NULL DEFAULT '[]'")?;
         // Sessions created before the column existed inherit their last write
         // time so retention does not instantly delete an established history.
         conn.execute(
@@ -656,7 +666,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
                  FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
                 row_to_task,
@@ -671,7 +681,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
              FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -690,7 +700,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
              FROM tasks WHERE state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -709,7 +719,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
              FROM tasks
              WHERE session_id = ?1 AND state IN ('queued', 'running')
              ORDER BY created_at, id",
@@ -786,7 +796,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -940,8 +950,8 @@ impl Store {
             "INSERT INTO tasks
                 (id, project_id, title, body, state, session_id, write_set, read_set,
                  conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id,
-                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 task.id,
                 task.project_id,
@@ -963,6 +973,8 @@ impl Store {
                 task.result_summary,
                 task.blocked_reason,
                 task.auto_dispatch as i64,
+                serde_json::to_string(&task.commands)?,
+                serde_json::to_string(&task.depends_on)?,
             ],
         )?;
         Ok(())
@@ -975,7 +987,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
              FROM tasks WHERE project_id = ?1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -992,7 +1004,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1031,7 +1043,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1055,8 +1067,10 @@ impl Store {
                 read_set = ?4,
                 read_only = ?5,
                 conflict_group = ?6,
-                priority = ?7
-             WHERE id = ?8 AND state = 'queued'",
+                priority = ?7,
+                commands = ?8,
+                depends_on = ?9
+             WHERE id = ?10 AND state = 'queued'",
             params![
                 task.title,
                 task.body,
@@ -1065,6 +1079,8 @@ impl Store {
                 task.read_only as i64,
                 task.conflict_group,
                 task.priority,
+                serde_json::to_string(&task.commands)?,
+                serde_json::to_string(&task.depends_on)?,
                 task.id,
             ],
         )?;
@@ -4538,6 +4554,8 @@ mod tests {
             turn_id: None,
             write_set,
             read_set: Vec::new(),
+            commands: Vec::new(),
+            depends_on: Vec::new(),
             read_only: false,
             conflict_group: None,
             priority: 0,

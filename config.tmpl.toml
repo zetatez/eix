@@ -223,10 +223,9 @@ auto = false                         # true: create one per new session
 base = "auto"                        # or "main"
 
 [projects]
-# How often a project coordinator is handed a task-board snapshot while its
-# project still has queued or running tasks. 0 disables the periodic report;
-# tasks still announce their own terminal state.
-report_interval_secs = 600
+# Cancel a task whose worker turn runs longer than this. 0 (the default) leaves
+# long builds alone; the coordinator is told when a task is cancelled.
+task_timeout_secs = 0
 
 # [integration.repos."/home/me/project"]
 # base = "main"
