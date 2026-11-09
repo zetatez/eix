@@ -14656,11 +14656,11 @@ async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A task that finishes while another is still queued is relayed on its own:
-/// the coordinator no longer waits for the whole batch to drain.
+/// A task that finishes while another is still queued is parked; the task that
+/// drains the board relays both reports in one wake, each as its own item.
 #[tokio::test]
-async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::Result<()> {
-    let dir = temp_dir("coordinator-relay-while-queued");
+async fn a_finished_task_waits_for_the_board_to_drain() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-relay-when-drained");
     std::fs::create_dir_all(&dir)?;
 
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -14690,23 +14690,22 @@ async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::R
         .and_then(|project| project.coordinator_id.clone())
         .expect("coordinator");
 
-    // Park a task on the board before the working task is dispatched, so the
-    // board is never empty while the relay is built. `auto_dispatch: false`
-    // leaves it Queued: only the dispatcher would pick it up.
-    let parked: eix_core::TaskResult = client
+    // A task parked on the board keeps it from draining while the first task
+    // finishes. `auto_dispatch: false` leaves it Queued until it is assigned.
+    let second: eix_core::TaskResult = client
         .request(
             "task.create",
             json!({
                 "project_id": project_id,
-                "title": "stays queued",
-                "body": "Never dispatched in this test.",
+                "title": "finishes second",
+                "body": "Write the file.",
                 "write_set": [{"path": "b.txt"}],
                 "auto_dispatch": false,
             }),
         )
         .await?;
 
-    let finishing: eix_core::TaskResult = client
+    let first: eix_core::TaskResult = client
         .request(
             "task.create",
             json!({
@@ -14721,38 +14720,47 @@ async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::R
     wait_for_task_state(
         &mut client,
         &project_id,
-        &finishing.task.id,
+        &first.task.id,
         eix_core::TaskState::Done,
     )
     .await?;
 
-    // The other task is still queued, so a relay here cannot have waited for
-    // an empty board.
-    let listed: eix_core::TaskList = client
-        .request("task.list", json!({"project_id": project_id}))
+    // The board still holds a queued task, so nothing may be relayed yet. Wait
+    // out the wake coalescer before looking for a turn.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let early: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 200}),
+        )
         .await?;
-    let parked_state = listed
-        .tasks
-        .iter()
-        .find(|task| task.id == parked.task.id)
-        .map(|task| task.state);
-    assert_eq!(
-        parked_state,
-        Some(eix_core::TaskState::Queued),
-        "the parked task must still be queued when the finished one is relayed"
+    assert!(
+        !early.events.iter().any(|event| {
+            event.kind == EventKind::UserMessage
+                && serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
+                    .is_ok_and(|payload| payload.text.contains("Finished work follows"))
+        }),
+        "no report may be relayed while a task is still queued: {:#?}",
+        early.events
     );
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-    loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        assert!(!remaining.is_zero(), "the finished task was never relayed");
-        let notification = tokio::time::timeout(remaining, client.next_notification()).await??;
-        if notification.method == "turn.completed"
-            && notification.params["session_id"] == coordinator_id.as_str()
-        {
-            break;
-        }
-    }
+    // Draining the board relays both finished tasks in one wake.
+    let assigned: eix_core::TaskResult = client
+        .request("task.assign", json!({"task_id": second.task.id}))
+        .await?;
+    assert_eq!(
+        assigned.task.state,
+        eix_core::TaskState::Running,
+        "{assigned:?}"
+    );
+    wait_for_task_state(
+        &mut client,
+        &project_id,
+        &second.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+    wait_for_turn_completed(&mut client, &coordinator_id).await?;
 
     let attached: AttachResult = client
         .request(
@@ -14771,15 +14779,20 @@ async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::R
         })
         .filter(|text| text.contains("Finished work follows"))
         .collect();
-    assert!(
-        wakes.iter().any(|wake| wake.contains("finishes first")),
-        "the relay must carry the finished task's report: {wakes:?}"
+    assert_eq!(
+        wakes.len(),
+        1,
+        "draining the board must relay exactly once: {wakes:?}"
     );
     assert!(
-        wakes
-            .iter()
-            .any(|wake| wake.contains("one summary per task")),
-        "the relay must ask for one summary per task: {wakes:?}"
+        wakes[0].contains("finishes first") && wakes[0].contains("finishes second"),
+        "the wake must carry both reports as separate items: {}",
+        wakes[0]
+    );
+    assert!(
+        wakes[0].contains("one summary per task"),
+        "the wake must ask for one summary per task: {}",
+        wakes[0]
     );
 
     daemon.abort();
@@ -14894,7 +14907,8 @@ async fn a_finished_report_turn_cannot_spawn_a_verification_task() -> anyhow::Re
 }
 
 #[tokio::test]
-async fn a_report_that_arrives_during_a_user_turn_is_delivered_after_it() -> anyhow::Result<()> {
+async fn a_report_finishing_during_the_coordinator_turn_is_replayed_after_it() -> anyhow::Result<()>
+{
     let dir = temp_dir("coordinator-pending-report");
     std::fs::create_dir_all(&dir)?;
 
@@ -14952,7 +14966,7 @@ async fn a_report_that_arrives_during_a_user_turn_is_delivered_after_it() -> any
     )
     .await?;
 
-    // The user turn ends, then the parked report must start its own turn.
+    // The user turn ends; the parked report is then replayed, not dropped.
     wait_for_turn_completed(&mut client, &coordinator_id).await?;
     wait_for_turn_completed(&mut client, &coordinator_id).await?;
 

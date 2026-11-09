@@ -1713,17 +1713,34 @@ impl Daemon {
             }
             // A report that arrived while this coordinator turn was running
             // was parked instead of dropped. Replay it now that the turn is
-            // over, so a batch does not wait for the user's next message.
+            // over, so a batch does not wait for the user's next message, but
+            // only once the board has drained: a report parked mid-batch must
+            // wait for the task that finishes it.
             if let Ok(Some(session)) = self.store.get_session(session_id) {
                 if session.is_coordinator() {
                     if let Some(project_id) = session.project_id.as_deref() {
-                        let pending = self
-                            .pending_wakes
-                            .lock()
-                            .ok()
-                            .and_then(|mut pending| pending.remove(project_id));
-                        if let Some(reason) = pending {
-                            let _ = self.project_wake.send((project_id.to_string(), reason));
+                        let drained = self
+                            .store
+                            .list_tasks(project_id)
+                            .map(|tasks| {
+                                !tasks.iter().any(|task| {
+                                    matches!(
+                                        task.state,
+                                        eix_core::TaskState::Queued | eix_core::TaskState::Running
+                                    )
+                                })
+                            })
+                            // An unreadable board must not strand the report.
+                            .unwrap_or(true);
+                        if drained {
+                            let pending = self
+                                .pending_wakes
+                                .lock()
+                                .ok()
+                                .and_then(|mut pending| pending.remove(project_id));
+                            if let Some(reason) = pending {
+                                let _ = self.project_wake.send((project_id.to_string(), reason));
+                            }
                         }
                     }
                 }
@@ -3484,10 +3501,11 @@ impl Daemon {
             "\n\nDo not poll: a queued or running task will wake you when it reaches a terminal \
              state, so end the turn instead of calling `list_tasks` again or spawning a task that \
              waits or polls. Answer a progress question from this board; use `list_tasks` only \
-             when the user asks for detail that is not shown here. Summarize each finished result \
-             as it arrives, one summary per task, then stop: do not open another verification \
-             round for work that is already Done, and do not wait for the other dispatched tasks \
-             before reporting this one. Otherwise dispatch queued work with `route_task`, add a \
+             when the user asks for detail that is not shown here. Finished work is relayed only \
+             once you are idle and nothing is queued or running; when a wake carries one or more \
+             reports, summarize each separately, one summary per task, then stop. Do not open \
+             another verification round for work that is already Done. Otherwise dispatch queued \
+             work with `route_task`, add a \
              task with `spawn_task`, cancel a mistaken or stuck task with `cancel_task`, or record \
              status with `report`. Do not edit files.",
         );
@@ -7697,14 +7715,43 @@ impl Daemon {
             .send((project_id.to_string(), WakeReason::Act));
     }
 
-    /// Record a finished task and relay it to the coordinator right away.
+    /// Record a finished task, and relay it once the board has drained.
     ///
-    /// Each task is relayed the moment it reaches a terminal state, even while
-    /// other dispatched tasks are still queued or running: the user wants that
-    /// one outcome summarized now, not a single summary once the batch drains.
+    /// A report is only worth a coordinator turn when nothing else is queued or
+    /// running: the wake then carries every report finished since the last
+    /// relay, each one separately. A task that finishes mid-batch parks the
+    /// marker instead, and the task that drains the board sends the wake that
+    /// includes both reports.
     fn note_project_task_settled(&self, project_id: &str, text: &str) {
         self.append_project_note(project_id, text);
-        // Always wake: an unreadable board must not strand the result either.
+        let open = self
+            .store
+            .list_tasks(project_id)
+            .map(|tasks| {
+                tasks.iter().any(|task| {
+                    matches!(
+                        task.state,
+                        eix_core::TaskState::Queued | eix_core::TaskState::Running
+                    )
+                })
+            })
+            // An unreadable board must not strand the result.
+            .unwrap_or(false);
+        if open {
+            if let Ok(mut pending) = self.pending_wakes.lock() {
+                pending
+                    .entry(project_id.to_string())
+                    .or_insert(WakeReason::Report);
+            }
+            return;
+        }
+        // This wake carries any report parked before the board drained, so the
+        // marker must go: otherwise `turn.completed` would replay an empty one.
+        if let Ok(mut pending) = self.pending_wakes.lock() {
+            if pending.get(project_id) == Some(&WakeReason::Report) {
+                pending.remove(project_id);
+            }
+        }
         let _ = self
             .project_wake
             .send((project_id.to_string(), WakeReason::Report));
@@ -18844,9 +18891,10 @@ fn coordinator_note(config: &Config) -> String {
          work, and do not spawn a second verification task when the worker already ran the commands \
          and reported their exit status. Only create a follow-up when the result reveals a genuinely \
          new decision or when verification failed; include that failure in the new body. A Done \
-         task with a report and exit status is finished: do not re-check it. Summarize each \
-         finished task as soon as it is relayed, one summary per task, and end the turn: never \
-         wait for the remaining dispatched tasks before reporting the one that just finished.\n\
+         task with a report and exit status is finished: do not re-check it. Finished work is \
+         relayed once you are idle and nothing is queued or running, so a wake does not arrive \
+         mid-batch: when one does, summarize each report it carries separately and end the \
+         turn.\n\
          After dispatching, stop. A queued or running task wakes you when it reaches a terminal \
          state, so do not poll: never call `list_tasks` repeatedly in one turn, and never spawn a \
          task whose job is to wait, sleep, or poll another task. If the user asks for progress, \
