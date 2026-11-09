@@ -956,16 +956,111 @@ enum SnapshotTargets<'a> {
 struct WriteLocks {
     gates: std::sync::Mutex<HashMap<PathBuf, Arc<RwLock<()>>>>,
     files: std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>,
+    /// Files a live permit holds right now, with the owner that took them. This
+    /// is what the board shows: a lock lives for one write, not a whole task.
+    held: std::sync::Mutex<HashMap<PathBuf, LockOwner>>,
+    /// Live permits holding the whole-directory gate, shown as `*`.
+    directory: std::sync::Mutex<usize>,
 }
 
-struct WritePermit {
+/// Who holds a lock. The board and `task.list` report these, so the owner is
+/// the real task and session rather than a display string.
+#[derive(Clone)]
+struct LockOwner {
+    /// Short label used in contention errors, e.g. the task id.
+    label: String,
+    task_id: String,
+    session_id: String,
+}
+
+#[cfg(test)]
+impl LockOwner {
+    /// Owner for a write made outside a task, e.g. a plain user turn.
+    fn anonymous() -> Self {
+        Self {
+            label: "write".to_string(),
+            task_id: String::new(),
+            session_id: String::new(),
+        }
+    }
+}
+
+/// One write's file locks. Dropping it releases them, on every exit path.
+struct WritePermit<'a> {
     _shared: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     _exclusive: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     _files: Vec<tokio::sync::OwnedMutexGuard<()>>,
+    locks: &'a WriteLocks,
+    paths: Vec<PathBuf>,
+    whole_directory: bool,
+}
+
+impl Drop for WritePermit<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut held) = self.locks.held.lock() {
+            for path in &self.paths {
+                held.remove(path);
+            }
+        }
+        if self.whole_directory {
+            if let Ok(mut directory) = self.locks.directory.lock() {
+                *directory = directory.saturating_sub(1);
+            }
+        }
+    }
 }
 
 impl WriteLocks {
-    async fn acquire(&self, cwd: &Path, paths: &[PathBuf]) -> WritePermit {
+    /// Files currently locked, with their owner, for the task board.
+    fn held_paths(&self) -> Vec<(PathBuf, LockOwner)> {
+        let mut held: Vec<(PathBuf, LockOwner)> = self
+            .held
+            .lock()
+            .map(|held| {
+                held.iter()
+                    .map(|(path, owner)| (path.clone(), owner.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        held.sort_by(|left, right| left.0.cmp(&right.0));
+        held
+    }
+
+    /// Whether a whole-directory lock is outstanding, so a per-file write must
+    /// wait for it.
+    fn holds_directory(&self) -> bool {
+        self.directory
+            .lock()
+            .map(|count| *count > 0)
+            .unwrap_or(false)
+    }
+
+    /// The label of whoever holds one of `paths`, if anyone does.
+    fn holder_of(&self, paths: &[PathBuf]) -> Option<String> {
+        let held = self.held.lock().ok()?;
+        paths
+            .iter()
+            .find_map(|path| held.get(path).map(|owner| owner.label.clone()))
+    }
+
+    /// Block until the files are free. The write path uses `try_acquire`, which
+    /// reports a busy file instead of waiting; this is the waiting primitive the
+    /// blocking tests exercise.
+    #[cfg(test)]
+    async fn acquire(&self, cwd: &Path, paths: &[PathBuf]) -> WritePermit<'_> {
+        self.acquire_as(cwd, paths, &LockOwner::anonymous()).await
+    }
+
+    /// Take the per-file locks a write needs, naming the owner for the board.
+    ///
+    /// Paths are sorted and deduped before locking, so two callers naming the
+    /// same set in a different order cannot deadlock on each other.
+    async fn acquire_as<'a>(
+        &'a self,
+        cwd: &Path,
+        paths: &[PathBuf],
+        owner: &LockOwner,
+    ) -> WritePermit<'a> {
         let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
         let gate = {
             let mut gates = self.gates.lock().unwrap_or_else(|err| err.into_inner());
@@ -976,10 +1071,16 @@ impl WriteLocks {
             )
         };
         if paths.is_empty() {
+            if let Ok(mut directory) = self.directory.lock() {
+                *directory += 1;
+            }
             return WritePermit {
                 _shared: None,
                 _exclusive: Some(gate.write_owned().await),
                 _files: Vec::new(),
+                locks: self,
+                paths: Vec::new(),
+                whole_directory: true,
             };
         }
         let shared = gate.read_owned().await;
@@ -990,9 +1091,9 @@ impl WriteLocks {
             let mut files = self.files.lock().unwrap_or_else(|err| err.into_inner());
             files.retain(|_, lock| lock.strong_count() > 0);
             paths
-                .into_iter()
+                .iter()
                 .map(|path| {
-                    let slot = files.entry(path).or_default();
+                    let slot = files.entry(path.clone()).or_default();
                     let lock = slot.upgrade().unwrap_or_else(|| Arc::new(Mutex::new(())));
                     *slot = Arc::downgrade(&lock);
                     lock
@@ -1003,10 +1104,55 @@ impl WriteLocks {
         for lock in locks {
             permits.push(lock.lock_owned().await);
         }
+        if let Ok(mut held) = self.held.lock() {
+            for path in &paths {
+                held.insert(path.clone(), owner.clone());
+            }
+        }
         WritePermit {
             _shared: Some(shared),
             _exclusive: None,
             _files: permits,
+            locks: self,
+            paths,
+            whole_directory: false,
+        }
+    }
+
+    /// Take the locks a write needs, giving up after `wait`.
+    ///
+    /// A busy file is retried with backoff, so a formatter that finishes in a
+    /// few milliseconds does not surface an error. After the deadline the
+    /// caller gets a retryable message naming the current holder, which is far
+    /// more actionable than waiting forever behind a stuck write.
+    async fn try_acquire<'a>(
+        &'a self,
+        cwd: &Path,
+        paths: &[PathBuf],
+        owner: &LockOwner,
+        wait: Duration,
+    ) -> Result<WritePermit<'a>> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let mut backoff = Duration::from_millis(20);
+        loop {
+            let blocked = self.holds_directory() || self.holder_of(paths).is_some();
+            if !blocked {
+                return Ok(self.acquire_as(cwd, paths, owner).await);
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let holder = self
+                    .holder_of(paths)
+                    .unwrap_or_else(|| "another worker".to_string());
+                let path = paths
+                    .first()
+                    .map(|path| path.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                anyhow::bail!(
+                    "{path} is being written by {holder} right now; retry this write in a moment"
+                );
+            }
+            tokio::time::sleep(backoff).await;
+            backoff = (backoff * 2).min(Duration::from_millis(250));
         }
     }
 }
@@ -3461,12 +3607,41 @@ impl Daemon {
                 }
             }
         }
-        let leases = self.store.project_leases(project_id)?;
-        if !leases.is_empty() {
-            out.push_str("\nLeased paths:");
-            for (path, _, _) in &leases {
-                out.push_str(&format!("\n- {path}"));
+        // A task's write set is what it may touch; a lock is a file being
+        // written at this instant. They are different facts, so they are
+        // reported separately instead of one "leased paths" block that outlived
+        // the write.
+        if !active.is_empty() {
+            out.push_str("\n\nWrite sets:");
+            for task in active.iter().take(20) {
+                if task.write_set.is_empty() {
+                    continue;
+                }
+                let paths: Vec<String> = task
+                    .write_set
+                    .iter()
+                    .map(|intent| intent.path.to_string_lossy().to_string())
+                    .collect();
+                out.push_str(&format!(
+                    "\n- {}: {}",
+                    &task.id[..task.id.len().min(8)],
+                    paths.join(", ")
+                ));
             }
+        }
+        let held = self.write_locks.held_paths();
+        if !held.is_empty() {
+            out.push_str("\n\nWriting right now:");
+            for (path, owner) in &held {
+                out.push_str(&format!(
+                    "\n- {} · task {}",
+                    path.display(),
+                    &owner.task_id[..owner.task_id.len().min(8)]
+                ));
+            }
+        }
+        if self.write_locks.holds_directory() {
+            out.push_str("\n- * · a whole-directory write is in progress");
         }
         let blocked = self.store.sessions_for_project(project_id)?;
         let has_worker = blocked
@@ -4965,14 +5140,23 @@ impl Daemon {
             "task.list" => {
                 let params: eix_core::TaskListParams = parse_params(request.params.clone())?;
                 let tasks = self.store.list_tasks(&params.project_id)?;
+                // Locks are short-lived: report the ones held at this instant.
+                // A task's full write set travels on `tasks[].write_set`.
                 let leases = self
-                    .store
-                    .project_leases(&params.project_id)?
+                    .write_locks
+                    .held_paths()
                     .into_iter()
-                    .map(|(path, task_id, session_id)| eix_core::TaskLease {
-                        path,
-                        task_id,
-                        session_id,
+                    .filter(|(_, owner)| {
+                        self.store
+                            .get_task(&owner.task_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|task| task.project_id == params.project_id)
+                    })
+                    .map(|(path, owner)| eix_core::TaskLease {
+                        path: path.to_string_lossy().to_string(),
+                        task_id: owner.task_id,
+                        session_id: owner.session_id,
                     })
                     .collect();
                 Ok(serde_json::to_value(eix_core::TaskList {
@@ -7451,12 +7635,6 @@ impl Daemon {
         let locality = self.project_locality(&task)?;
         let mut candidates = Vec::new();
         for session in &sessions {
-            if running.iter().any(|other| {
-                other.session_id.as_deref() == Some(session.id.as_str())
-                    && other.conflicts_with(&task)
-            }) {
-                continue;
-            }
             let busy = session.status.is_busy()
                 || running
                     .iter()
@@ -7487,31 +7665,39 @@ impl Daemon {
         // Idle first, then affinity desc, locality desc, load asc, id asc.
         let ranked = eix_core::rank_candidates(candidates);
 
-        let paths: Vec<String> = task
-            .write_set
-            .iter()
-            .map(|intent| intent.path.to_string_lossy().to_string())
-            .collect();
-        // Prefer an idle worker: handing work to a busy session only delays it
-        // behind an unrelated turn.
+        // Placement only steers; it does not reserve files. The rule, in order:
+        //
+        // 1. A worker already running a task this one overlaps is the queue
+        //    target. The prompt lands behind that turn, so the pair runs one
+        //    after the other on the same session, and the file is never written
+        //    by two workers at once. This is why an overlap no longer blocks the
+        //    project: only this task waits, and only for the work it touches.
+        // 2. Otherwise an idle worker takes it, so disjoint tasks run in
+        //    parallel on different sessions.
+        // 3. Otherwise a busy worker running disjoint work gets a companion
+        //    session, which is the same parallelism with one more worker.
+        // 4. Otherwise the task stays queued. Placement never errors.
+        //
+        // Overlap is `placement_conflict`, which compares write-set entries as
+        // paths with the same whole-component rules the permission check uses.
+        let mut queue_behind = None;
         let mut chosen = None;
         let mut busy_fallback = None;
         for candidate in &ranked {
+            let overlapping = running.iter().any(|other| {
+                other.session_id.as_deref() == Some(candidate.session_id.as_str())
+                    && placement_conflict(other, &task)
+            });
+            if overlapping {
+                queue_behind.get_or_insert(candidate.session_id.clone());
+                continue;
+            }
             if candidate.busy {
                 busy_fallback.get_or_insert(candidate.session_id.clone());
                 continue;
             }
-            if paths.is_empty()
-                || self.store.lease_write_set(
-                    &task.project_id,
-                    &task.id,
-                    &candidate.session_id,
-                    &paths,
-                )? == 0
-            {
-                chosen = Some(candidate.session_id.clone());
-                break;
-            }
+            chosen = Some(candidate.session_id.clone());
+            break;
         }
         // Every worker is busy and the write sets do not overlap: give the
         // best one a companion session so the task runs beside the unrelated
@@ -7520,49 +7706,31 @@ impl Daemon {
         // created, the task queues on the busy session, which is still safe
         // because the candidate filter already excluded every conflicting
         // worker.
-        if chosen.is_none() {
+        if chosen.is_none() && queue_behind.is_none() {
             if let Some(source_id) = busy_fallback {
                 let source = self.require_session(&source_id)?;
                 match self.sibling_worker_for_task(&source, &task)? {
-                    Some(companion) => {
-                        match self.store.lease_write_set(
-                            &task.project_id,
-                            &task.id,
-                            &companion.id,
-                            &paths,
-                        ) {
-                            Ok(0) => chosen = Some(companion.id),
-                            Ok(_) => {
-                                // Lost the lease race after creating the
-                                // companion; undo it rather than leave an
-                                // idle session behind.
-                                self.store.delete_session(&companion.id)?;
-                            }
-                            Err(err) => {
-                                self.store.delete_session(&companion.id)?;
-                                return Err(err);
-                            }
-                        }
-                    }
-                    None => {
-                        if paths.is_empty()
-                            || self.store.lease_write_set(
-                                &task.project_id,
-                                &task.id,
-                                &source_id,
-                                &paths,
-                            )? == 0
-                        {
-                            chosen = Some(source_id);
-                        }
-                    }
+                    Some(companion) => chosen = Some(companion.id),
+                    None => chosen = Some(source_id),
                 }
             }
         }
         let Some(session_id) = chosen else {
-            // Same here: a lease is held by a live task, so waiting is correct.
-            // The task stays queued instead of surfacing a transient conflict
-            // the caller would have to poll for.
+            // Nothing idle and nothing disjoint. If a worker is running work
+            // this task overlaps, record that worker as the queue target so the
+            // dispatcher hands the task to it when its turn ends. The row stays
+            // `queued`: a `running` task with no turn would never finish, and
+            // the prompt would sit in the session queue behind a turn that has
+            // already reported its own task done.
+            if let Some(target) = queue_behind {
+                let queued = self
+                    .store
+                    .set_task_state(&task.id, eix_core::TaskState::Queued, Some(&target))?
+                    .unwrap_or(task);
+                self.emit_value("task.updated", serde_json::to_value(&queued)?);
+                return Ok(queued);
+            }
+            // Nothing free and nothing conflicting: keep the place in line.
             return Ok(task);
         };
         task = self
@@ -12806,24 +12974,6 @@ impl Daemon {
         } else {
             None
         };
-        let mut write_permit = if let Some(paths) = known_paths {
-            let acquire = self.write_locks.acquire(&session.cwd, &paths);
-            tokio::pin!(acquire);
-            let permit = loop {
-                tokio::select! {
-                    permit = &mut acquire => break permit,
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if cancel.load(Ordering::SeqCst) {
-                            bail!("cancelled while waiting for write locks");
-                        }
-                    }
-                }
-            };
-            self.report_agent_lock(&session, tool, true);
-            Some(permit)
-        } else {
-            None
-        };
         let mut denial: Option<String> = None;
         if self.session_mode(&session) != mode {
             denial = Some(
@@ -12841,24 +12991,6 @@ impl Daemon {
             }
         }
 
-        if denial.is_none()
-            && write_permit.is_none()
-            && decision.risk.mutates_workspace()
-            && tool != "write_stdin"
-        {
-            let acquire = self.write_locks.acquire(&session.cwd, &[]);
-            tokio::pin!(acquire);
-            let permit = loop {
-                tokio::select! {
-                    permit = &mut acquire => break permit,
-                    _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                        if cancel.load(Ordering::SeqCst) { bail!("cancelled while waiting for write locks"); }
-                    }
-                }
-            };
-            self.report_agent_lock(&session, tool, true);
-            write_permit = Some(permit);
-        }
         if self.session_mode(&session) != mode {
             denial = Some(
                 "permission mode changed while waiting; retry under the current mode".to_string(),
@@ -12894,6 +13026,30 @@ impl Daemon {
             self.capture_snapshot(session_id, tool, call, &decision.risk, snapshot_targets)
                 .await?
         };
+        // Take the file locks only for the write itself: not while the user is
+        // approving, not while a snapshot is taken, and not while the worker
+        // thinks. Disjoint writes overlap; a busy file is retried briefly and
+        // then reported as retryable, naming the holder.
+        let mut write_permit = None;
+        if denial.is_none() && decision.risk.mutates_workspace() && tool != "write_stdin" {
+            let task_id = self
+                .store
+                .running_tasks_for_turn(session_id, turn_id)
+                .ok()
+                .and_then(|tasks| tasks.first().map(|task| task.id.clone()));
+            let owner = LockOwner {
+                label: task_id.clone().unwrap_or_else(|| session.name.clone()),
+                task_id: task_id.unwrap_or_default(),
+                session_id: session.id.clone(),
+            };
+            let paths = known_paths.clone().unwrap_or_default();
+            let permit = self
+                .write_locks
+                .try_acquire(&session.cwd, &paths, &owner, Duration::from_secs(2))
+                .await?;
+            self.report_agent_lock(&session, tool, true);
+            write_permit = Some(permit);
+        }
         let mut sandboxed = false;
         let (mut ok, mut output, mut duration_ms) = match denial {
             Some(reason) => (false, reason, 0),
@@ -17160,6 +17316,50 @@ fn share_images(share_id: &str, images: &[ImageAttachment]) -> Vec<ShareImage> {
         .collect()
 }
 
+/// Whether two write-set entries name the same file or one contains the other.
+///
+/// A directory entry covers everything beneath it, exactly like the permission
+/// check: `crates/eixd/src/` overlaps `crates/eixd/src/server.rs`, never the
+/// sibling `crates/eixd/src2/foo.rs`.
+fn paths_overlap(left: &Path, right: &Path) -> bool {
+    left == right || left.starts_with(right) || right.starts_with(left)
+}
+
+/// Whether two declared line ranges intersect. `None` means the whole file, so
+/// an unknown range overlaps everything.
+fn ranges_overlap(mine: &Option<Vec<(u32, u32)>>, theirs: &Option<Vec<(u32, u32)>>) -> bool {
+    match (mine, theirs) {
+        (Some(mine), Some(theirs)) => mine
+            .iter()
+            .any(|a| theirs.iter().any(|b| a.0 <= b.1 && b.0 <= a.1)),
+        _ => true,
+    }
+}
+
+/// Whether `task` and `other` would write the same bytes.
+///
+/// Mirrors [`eix_core::Task::conflicts_with`], with the one difference that
+/// matters for placement: entries are compared as paths, so a directory entry
+/// overlaps the files beneath it instead of only an identical string.
+fn placement_conflict(task: &eix_core::Task, other: &eix_core::Task) -> bool {
+    if let (Some(mine), Some(theirs)) = (&task.conflict_group, &other.conflict_group) {
+        if mine == theirs {
+            return true;
+        }
+    }
+    if task.read_only || other.read_only {
+        return false;
+    }
+    if task.write_set.is_empty() || other.write_set.is_empty() {
+        return true;
+    }
+    task.write_set.iter().any(|mine| {
+        other.write_set.iter().any(|theirs| {
+            paths_overlap(&mine.path, &theirs.path) && ranges_overlap(&mine.ranges, &theirs.ranges)
+        })
+    })
+}
+
 /// Whether a task's declared write set covers `path`.
 ///
 /// An entry is either a file or a directory. A directory covers everything
@@ -19151,6 +19351,167 @@ mod tests {
         // Sorted multi-file acquisition also accepts the opposite order.
         let permit = locks.acquire(cwd, &[cwd.join("a"), cwd.join("b")]).await;
         drop(permit);
+    }
+
+    fn owner(label: &str) -> LockOwner {
+        LockOwner {
+            label: label.to_string(),
+            task_id: label.to_string(),
+            session_id: format!("session-{label}"),
+        }
+    }
+
+    fn task_with(paths: &[&str]) -> eix_core::Task {
+        eix_core::Task {
+            id: "t".into(),
+            project_id: "p".into(),
+            title: "t".into(),
+            body: String::new(),
+            state: eix_core::TaskState::Running,
+            session_id: None,
+            turn_id: None,
+            write_set: paths
+                .iter()
+                .map(|path| eix_core::WriteIntent::whole(*path))
+                .collect(),
+            read_set: Vec::new(),
+            commands: Vec::new(),
+            depends_on: Vec::new(),
+            read_only: false,
+            conflict_group: None,
+            priority: 0,
+            auto_dispatch: false,
+            attempts: 0,
+            excluded_sessions: Vec::new(),
+            result_summary: None,
+            blocked_reason: None,
+            created_at: 0,
+            started_at: None,
+            finished_at: None,
+        }
+    }
+
+    #[test]
+    fn placement_calls_disjoint_write_sets_parallel_and_overlapping_ones_serial() {
+        // Disjoint files run side by side.
+        assert!(!placement_conflict(
+            &task_with(&["src/a.rs"]),
+            &task_with(&["src/b.rs"])
+        ));
+        // The same file must queue on one worker.
+        assert!(placement_conflict(
+            &task_with(&["src/a.rs"]),
+            &task_with(&["src/a.rs"])
+        ));
+        // A directory covers the files beneath it when deciding placement too,
+        // with the same separator rules as the permission check.
+        assert!(placement_conflict(
+            &task_with(&["crates/eixd/src/"]),
+            &task_with(&["crates/eixd/src/server.rs"])
+        ));
+        assert!(!placement_conflict(
+            &task_with(&["crates/eixd/src/"]),
+            &task_with(&["crates/eixd/src2/foo.rs"])
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_file_lock_is_released_as_soon_as_the_write_ends() {
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let path = cwd.join("a.rs");
+
+        {
+            let permit = locks
+                .try_acquire(
+                    cwd,
+                    std::slice::from_ref(&path),
+                    &owner("t1"),
+                    Duration::from_millis(50),
+                )
+                .await
+                .expect("the file is free");
+            assert_eq!(locks.held_paths().len(), 1, "the write holds one file");
+            drop(permit);
+        }
+        // Released on drop, so the very next write takes it: a successful write
+        // and a write that returned early on error release the same way.
+        assert!(locks.held_paths().is_empty(), "no lock outlives the write");
+        let permit = locks
+            .try_acquire(cwd, &[path], &owner("t2"), Duration::from_millis(50))
+            .await
+            .expect("a second worker takes the same file at once");
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn a_write_on_a_busy_file_reports_the_holder_instead_of_waiting_forever() {
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let path = cwd.join("a.rs");
+
+        let held = locks
+            .try_acquire(
+                cwd,
+                std::slice::from_ref(&path),
+                &owner("t1"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("the file is free");
+        let err = match locks
+            .try_acquire(
+                cwd,
+                std::slice::from_ref(&path),
+                &owner("t2"),
+                Duration::from_millis(30),
+            )
+            .await
+        {
+            Ok(_) => panic!("exactly one writer proceeds"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(message.contains("t1"), "names the holder: {message}");
+        assert!(message.contains("retry"), "is retryable: {message}");
+        assert!(message.contains("a.rs"), "names the file: {message}");
+        drop(held);
+        // Once the holder finishes, the retry succeeds.
+        let permit = locks
+            .try_acquire(cwd, &[path], &owner("t2"), Duration::from_millis(50))
+            .await
+            .expect("the file is free again");
+        drop(permit);
+    }
+
+    #[tokio::test]
+    async fn disjoint_files_are_held_at_the_same_time() {
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let first = locks
+            .try_acquire(
+                cwd,
+                &[cwd.join("a.rs")],
+                &owner("t1"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("a.rs is free");
+        // A different file never waits on the first write.
+        let second = locks
+            .try_acquire(
+                cwd,
+                &[cwd.join("b.rs")],
+                &owner("t2"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("b.rs is free while a.rs is locked");
+        assert_eq!(locks.held_paths().len(), 2);
+        drop(first);
+        assert_eq!(locks.held_paths().len(), 1);
+        drop(second);
+        assert!(locks.held_paths().is_empty());
     }
 
     #[tokio::test]

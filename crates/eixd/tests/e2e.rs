@@ -13990,8 +13990,12 @@ async fn the_dispatcher_drains_queued_work_without_a_coordinator_turn() -> anyho
     Ok(())
 }
 
+/// Placement steers, it does not reserve: disjoint work runs on a second
+/// worker, and overlapping work queues on the worker that already holds the
+/// conflict instead of blocking the project.
 #[tokio::test]
-async fn tasks_lease_paths_and_conflicts_stay_queued() -> anyhow::Result<()> {
+async fn disjoint_tasks_take_different_workers_and_overlapping_ones_queue_together(
+) -> anyhow::Result<()> {
     let dir = temp_dir("project-tasks");
     std::fs::create_dir_all(&dir)?;
 
@@ -14066,50 +14070,68 @@ async fn tasks_lease_paths_and_conflicts_stay_queued() -> anyhow::Result<()> {
         .request("task.list", json!({"project_id": project_id}))
         .await?;
     assert_eq!(listed.tasks.len(), 3);
-    let leased: Vec<&str> = listed
-        .leases
-        .iter()
-        .map(|lease| lease.path.as_str())
-        .collect();
-    assert_eq!(leased, vec!["src/api.rs"]);
+    // No whole-task reservation: a lock exists only while a file is written.
+    assert!(
+        listed.leases.is_empty(),
+        "dispatch must not reserve paths for the task's lifetime: {:?}",
+        listed.leases
+    );
 
-    // The overlapping task stays queued instead of being refused: a conflict
-    // with a live task is the queue, and the dispatch succeeds as soon as the
-    // lease is free again.
+    // Overlapping work queues on the worker that runs the conflicting task, so
+    // the pair executes in order on one session instead of blocking the project.
     let waiting: eix_core::TaskResult = client
         .request("task.assign", json!({"task_id": second.task.id}))
         .await?;
-    assert_eq!(waiting.task.state, eix_core::TaskState::Queued);
-    assert!(waiting.task.session_id.is_none(), "{:?}", waiting.task);
+    assert_eq!(
+        waiting.task.session_id.as_deref(),
+        Some(worker_id.as_str()),
+        "an overlapping task must queue on the conflicting worker: {:?}",
+        waiting.task
+    );
 
+    // Disjoint work goes to a different worker and runs beside it.
     let parallel: eix_core::TaskResult = client
         .request("task.assign", json!({"task_id": third.task.id}))
         .await?;
     assert_eq!(parallel.task.state, eix_core::TaskState::Running);
-    let listed: eix_core::TaskList = client
-        .request("task.list", json!({"project_id": project_id}))
-        .await?;
-    assert_eq!(
-        listed.leases.len(),
-        2,
-        "two disjoint paths may be leased at once: {:?}",
-        listed.leases
+    assert_ne!(
+        parallel.task.session_id.as_deref(),
+        Some(worker_id.as_str()),
+        "a disjoint task must run on a different worker: {:?}",
+        parallel.task
     );
 
-    // Cancelling the first task frees its path, so the waiting task can run.
+    // Cancelling the first task clears the conflict it held for the queued one.
     let cancelled: eix_core::TaskResult = client
         .request("task.cancel", json!({"task_id": first.task.id}))
         .await?;
     assert_eq!(cancelled.task.state, eix_core::TaskState::Cancelled);
-    let retried: eix_core::TaskResult = client
-        .request("task.assign", json!({"task_id": second.task.id}))
-        .await?;
-    assert_eq!(retried.task.state, eix_core::TaskState::Running);
 
-    // A task can only be assigned once.
+    // The overlapping task never became `running` without a turn to finish it:
+    // it waits as `queued`, already pointing at the worker that must run it.
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    let waiting_row = listed
+        .tasks
+        .iter()
+        .find(|row| row.id == second.task.id)
+        .expect("the queued task is still on the board");
+    assert_eq!(
+        waiting_row.state,
+        eix_core::TaskState::Queued,
+        "an overlapping task waits as queued, never as a turn-less running row: {waiting_row:?}"
+    );
+    assert_eq!(
+        waiting_row.session_id.as_deref(),
+        Some(worker_id.as_str()),
+        "the queued task still points at the worker it must follow: {waiting_row:?}"
+    );
+
+    // A finished task cannot be assigned again.
     assert_eq!(
         client
-            .request_error("task.assign", json!({"task_id": second.task.id}))
+            .request_error("task.assign", json!({"task_id": cancelled.task.id}))
             .await?,
         "invalid_state"
     );
@@ -15658,17 +15680,16 @@ async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> an
     assert_eq!(sibling.project_id.as_deref(), Some(project_id.as_str()));
     assert_eq!(sibling.role, eix_core::ProjectRole::Worker);
 
-    // Two sessions now hold disjoint leases, which is the guarantee the router
-    // made: no path is promised twice.
+    // Placement, not reservation: the disjoint task got its own session and
+    // no path is promised for a task's lifetime, so nothing is leased here.
     let board: eix_core::TaskList = client
         .request("task.list", json!({"project_id": project_id}))
         .await?;
-    let leased: Vec<&str> = board
-        .leases
-        .iter()
-        .map(|lease| lease.path.as_str())
-        .collect();
-    assert_eq!(leased, vec!["b.txt"]);
+    assert!(
+        board.leases.is_empty(),
+        "dispatching must not hold a file for the task's lifetime: {:?}",
+        board.leases
+    );
 
     daemon.abort();
     mock.abort();
