@@ -141,7 +141,7 @@ struct Renderer {
     /// finished diagram and must stay source.
     truncated_mermaid: bool,
     table: Option<TableState>,
-    cell: Option<String>,
+    cell: Option<Cell>,
     caps: Vec<Capture>,
     /// Destinations of clickable links, in the order their start markers were
     /// emitted into `inline`. `finish` consumes them while stripping markers.
@@ -177,8 +177,40 @@ struct CodeState {
 
 struct TableState {
     alignments: Vec<Alignment>,
-    rows: Vec<Vec<String>>,
+    rows: Vec<Vec<Cell>>,
     header_rows: usize,
+}
+
+/// A table cell before column widths are known. Math stays as segments so the
+/// table can try to paint an inline image once it knows how much room a column
+/// has; otherwise the literal `$...$` source is shown.
+#[derive(Default)]
+struct Cell {
+    pieces: Vec<CellPiece>,
+}
+
+enum CellPiece {
+    Text(String),
+    Math { source: String, display: bool },
+}
+
+impl Cell {
+    fn push_text(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        match self.pieces.last_mut() {
+            Some(CellPiece::Text(existing)) => existing.push_str(text),
+            _ => self.pieces.push(CellPiece::Text(text.to_string())),
+        }
+    }
+
+    fn push_math(&mut self, source: &str, display: bool) {
+        self.pieces.push(CellPiece::Math {
+            source: source.to_string(),
+            display,
+        });
+    }
 }
 
 struct Capture {
@@ -433,7 +465,7 @@ impl Renderer {
                     table.rows.push(Vec::new());
                 }
             }
-            Tag::TableCell => self.cell = Some(String::new()),
+            Tag::TableCell => self.cell = Some(Cell::default()),
             Tag::Emphasis => self.push_style(Modifier::ITALIC),
             Tag::Strong => self.push_style(Modifier::BOLD),
             Tag::Strikethrough => self.push_style(Modifier::CROSSED_OUT),
@@ -461,7 +493,7 @@ impl Renderer {
             }
             Tag::Image { dest_url, .. } => {
                 if let Some(cell) = &mut self.cell {
-                    cell.push_str("🖼 ");
+                    cell.push_text("🖼 ");
                 } else {
                     self.style_stack.push(self.style);
                     self.style = self
@@ -605,7 +637,7 @@ impl Renderer {
             return;
         }
         if let Some(cell) = self.cell.as_mut() {
-            cell.push_str(text);
+            cell.push_text(text);
             return;
         }
         let style = self.style;
@@ -655,7 +687,7 @@ impl Renderer {
             return;
         }
         if let Some(cell) = &mut self.cell {
-            cell.push_str(text);
+            cell.push_text(text);
         } else {
             self.inline.push(Span::styled(text.to_string(), style));
         }
@@ -970,6 +1002,16 @@ impl Renderer {
     }
 
     fn display_math(&mut self, source: &str) {
+        // A GFM table has no block context: `$$...$$` inside a cell must stay
+        // in the row instead of emitting formula lines above the table.
+        if self.cell.is_some() {
+            if self.raw {
+                self.append_styled(&format!("$${source}$$"), self.style);
+            } else if let Some(cell) = &mut self.cell {
+                cell.push_math(source, true);
+            }
+            return;
+        }
         self.flush();
         self.ensure_blank();
         let first_prefix = self.prefix_spans(true);
@@ -1066,8 +1108,14 @@ impl Renderer {
     /// `/math off` keeps the literal `$...$` source instead.
     fn inline_math(&mut self, source: &str) {
         let real_math = looks_like_math(source);
-        if self.cell.is_some() || !real_math || self.raw {
+        if !real_math || self.raw {
             self.append_styled(&format!("${source}$"), self.style);
+            return;
+        }
+        // A table cell keeps the formula as a segment: `finish_table` paints it
+        // once column widths are known, or keeps the literal `$...$` source.
+        if let Some(cell) = &mut self.cell {
+            cell.push_math(source, false);
             return;
         }
         let color = math_text_color(self.theme);
@@ -1272,6 +1320,11 @@ impl Renderer {
         if columns == 0 {
             return;
         }
+        let TableState {
+            alignments,
+            rows,
+            header_rows,
+        } = table;
         let prefix = self.prefix_spans(false);
         let prefix_width = Self::prefix_width(&prefix);
         // glyphs::current().vrule + per cell: " " + content + " │"
@@ -1280,10 +1333,29 @@ impl Renderer {
             .width
             .saturating_sub(prefix_width + borders)
             .max(columns * 3);
+
+        // Try a formula image at the full table width. A column that ends up
+        // narrower than the picture falls back to the literal `$...$` source,
+        // so a cramped table never reserves cells for an image it cannot draw.
+        let mut prepared: Vec<Vec<PreparedCell>> = Vec::with_capacity(rows.len());
+        for (row_index, row) in rows.iter().enumerate() {
+            // The separator rule is inserted after the header, shifting every
+            // following row by one line.
+            let after_header = header_rows > 0 && row_index >= header_rows;
+            let line = self.lines.len() + row_index + usize::from(after_header);
+            let cells = (0..columns)
+                .map(|index| match row.get(index) {
+                    Some(cell) => self.prepare_cell(cell, available, line),
+                    None => PreparedCell::default(),
+                })
+                .collect();
+            prepared.push(cells);
+        }
+
         let mut widths = vec![3usize; columns];
-        for row in &table.rows {
+        for row in &prepared {
             for (index, cell) in row.iter().enumerate() {
-                widths[index] = widths[index].max(glyphs::width(cell.as_str()));
+                widths[index] = widths[index].max(cell.width);
             }
         }
         // Shrink the widest columns until the table fits the pane.
@@ -1298,18 +1370,31 @@ impl Renderer {
             widths[widest] -= 1;
         }
 
-        for (row_index, row) in table.rows.iter().enumerate() {
+        for (row_index, row) in prepared.iter().enumerate() {
+            let line = self.lines.len();
             let mut spans = prefix.clone();
             spans.push(Span::styled(glyphs::current().vrule, dim(self.theme)));
             for (index, width) in widths.iter().enumerate() {
-                let cell = row.get(index).map(String::as_str).unwrap_or("");
-                let align = table
-                    .alignments
-                    .get(index)
-                    .copied()
-                    .unwrap_or(Alignment::None);
-                let cell = truncate_cell(cell, *width, align);
-                let style = if row_index < table.header_rows {
+                let cell = &row[index];
+                let align = alignments.get(index).copied().unwrap_or(Alignment::None);
+                let (content, images) = if cell.width <= *width {
+                    (truncate_cell(&cell.text, *width, align), true)
+                } else {
+                    // The image does not fit this column; show the source.
+                    (truncate_cell(&cell.literal, *width, align), false)
+                };
+                if images && !cell.images.is_empty() {
+                    let pad = cell_pad(width.saturating_sub(cell.width), align);
+                    for (offset, image) in &cell.images {
+                        let column = prefix_width + 2 + pad + offset;
+                        self.placements.push(math_image::Placement {
+                            line,
+                            column: column.min(u16::MAX as usize) as u16,
+                            image: image.clone(),
+                        });
+                    }
+                }
+                let style = if row_index < header_rows {
                     Style::default()
                         .fg(accent(self.theme))
                         .add_modifier(Modifier::BOLD)
@@ -1317,14 +1402,14 @@ impl Renderer {
                     Style::default().fg(text_color(self.theme))
                 };
                 spans.push(Span::styled(" ", dim(self.theme)));
-                spans.push(Span::styled(cell, style));
+                spans.push(Span::styled(content, style));
                 spans.push(Span::styled(
                     format!(" {}", glyphs::current().vrule),
                     dim(self.theme),
                 ));
             }
             self.lines.push(Line::from(spans));
-            if row_index + 1 == table.header_rows {
+            if row_index + 1 == header_rows {
                 let mut rule = prefix.clone();
                 rule.push(Span::styled(glyphs::pick("├", "+"), dim(self.theme)));
                 for (index, width) in widths.iter().enumerate() {
@@ -1341,6 +1426,68 @@ impl Renderer {
             }
         }
         self.ensure_blank();
+    }
+
+    /// Build the text a cell will show, painting formulas as inline images when
+    /// the protocol has one ready and keeping the literal source otherwise.
+    fn prepare_cell(&mut self, cell: &Cell, cap: usize, line: usize) -> PreparedCell {
+        let color = math_text_color(self.theme);
+        let mut text = String::new();
+        let mut literal = String::new();
+        let mut images = Vec::new();
+        for piece in &cell.pieces {
+            match piece {
+                CellPiece::Text(body) => {
+                    text.push_str(body);
+                    literal.push_str(body);
+                }
+                CellPiece::Math { source, display } => {
+                    let delimiter = if *display { "$$" } else { "$" };
+                    let source_text = format!("{delimiter}{source}{delimiter}");
+                    literal.push_str(&source_text);
+                    let image = if self.images && !self.raw {
+                        math_image::render_inline(source, cap, color)
+                    } else {
+                        None
+                    };
+                    match image {
+                        Some(image) if image.rows == 1 && usize::from(image.cols) <= cap => {
+                            let offset = glyphs::width(text.as_str());
+                            text.push_str(&" ".repeat(usize::from(image.cols.max(1))));
+                            images.push((offset, image));
+                        }
+                        _ => {
+                            if self.images
+                                && !self.raw
+                                && math_image::pending(
+                                    math_image::Kind::Latex,
+                                    source,
+                                    cap,
+                                    color,
+                                    true,
+                                )
+                            {
+                                self.pending.push(math_image::Pending {
+                                    kind: math_image::Kind::Latex,
+                                    line,
+                                    source: source.clone(),
+                                    width: cap,
+                                    color,
+                                    inline: true,
+                                });
+                            }
+                            text.push_str(&source_text);
+                        }
+                    }
+                }
+            }
+        }
+        PreparedCell {
+            width: glyphs::width(text.as_str()),
+            text,
+            literal,
+            images,
+        }
     }
 
     fn finish(mut self) -> Rendered {
@@ -1760,6 +1907,29 @@ fn chars_to_spans(chars: Vec<(char, Style)>) -> Vec<Span<'static>> {
         spans.push(Span::styled(run, style.unwrap_or_default()));
     }
     spans
+}
+
+/// A cell resolved for one table layout: the text to draw and any inline
+/// formula images it reserved cells for.
+#[derive(Default)]
+struct PreparedCell {
+    /// Text with blank placeholders where an image will be painted.
+    text: String,
+    /// The same content with literal `$...$` / `$$...$$` sources, used when a
+    /// column is too narrow for the picture.
+    literal: String,
+    width: usize,
+    /// Image positions in columns from the start of `text`.
+    images: Vec<(usize, math_image::MathImage)>,
+}
+
+/// Leading padding `truncate_cell` adds for an alignment.
+fn cell_pad(free: usize, align: Alignment) -> usize {
+    match align {
+        Alignment::Right => free,
+        Alignment::Center => free / 2,
+        _ => 0,
+    }
 }
 
 fn truncate_cell(text: &str, width: usize, align: Alignment) -> String {
@@ -2686,6 +2856,35 @@ mod tests {
         assert!(output.contains("site (https://e.com)"));
         assert!(output.contains("🖼 alt (a.png)"));
         assert!(rendered.iter().all(|line| line.width() <= 80));
+    }
+
+    #[test]
+    fn display_math_inside_a_table_cell_stays_in_the_row() {
+        let rendered = render(
+            "| a | b |\n| - | - |\n| $$x^2$$ | y |",
+            40,
+            Theme::default(),
+        );
+        let output = text(&rendered);
+        assert!(output.contains("$$x^2$$"), "{output}");
+        assert!(output.contains("│ a"), "{output}");
+        // The formula must not leak above the table as standalone lines.
+        assert_eq!(rendered.len(), 3, "{output}");
+    }
+
+    #[test]
+    fn math_inside_table_cells_falls_back_to_the_literal_source() {
+        // Without a ready image the cell shows the original TeX, not an ASCII
+        // paraphrase that loses the formula.
+        let rendered = render(
+            "| formula | value |\n| - | - |\n| $x^2$ | $\\frac{a}{b}$ |",
+            60,
+            Theme::default(),
+        );
+        let output = text(&rendered);
+        assert!(output.contains("$x^2$"), "{output}");
+        assert!(output.contains("$\\frac{a}{b}$"), "{output}");
+        assert!(rendered.iter().all(|line| line.width() <= 60));
     }
 
     #[test]
