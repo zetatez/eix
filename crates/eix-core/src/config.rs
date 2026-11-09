@@ -220,14 +220,14 @@ pub struct ServerConfig {
     pub public_url: Option<String>,
 }
 
-/// Worktree policy for new sessions. `auto` creates a worktree lazily on the
-/// first prompt, using an English slug generated from the task text.
+/// Worktree policy for sessions the user explicitly puts into one.
+///
+/// eix never creates a worktree on its own: only `--worktree`,
+/// `/new-worktree`, or `session.worktree.create` do. This table controls the
+/// base branch those explicit requests start from.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorktreeConfig {
-    /// Create an isolated worktree for every new user/fork session in a git
-    /// repository. Explicit `--shared` sessions opt out.
-    pub auto: bool,
     /// Local base branch. `auto` uses the branch checked out in the session's
     /// starting directory; detached HEADs fall back to `origin/HEAD`, then
     /// `main` / `master`, then the repository's current branch. An explicit
@@ -238,7 +238,6 @@ pub struct WorktreeConfig {
 impl Default for WorktreeConfig {
     fn default() -> Self {
         Self {
-            auto: false,
             base: "auto".into(),
         }
     }
@@ -2541,14 +2540,6 @@ pub struct ProjectsConfig {
     /// Cancel a task whose worker turn has run longer than this. 0 disables the
     /// guard; cancellation is reported and the coordinator decides what to do.
     pub task_timeout_secs: u64,
-    /// Give a task that cannot use an idle worker its own git worktree.
-    ///
-    /// Off by default. A worktree hides the result from the coordinator, which
-    /// has no tools to read it, and leaves a branch that needs a separate
-    /// merge. Tasks normally run as a sibling session in the project directory
-    /// instead, separated by write leases and per-file locks. Turn this on only
-    /// when parallel tasks need real branch isolation.
-    pub task_worktrees: bool,
 }
 
 /// Display-math rendering settings for the TUI.
@@ -7452,7 +7443,7 @@ pi = true
         assert_eq!(default.tools.max_parallel_subagents, 32);
         assert!(default.integration.auto_commit);
         assert!(!default.integration.auto_ready);
-        assert!(!default.worktree.auto);
+        assert_eq!(default.worktree.base, "auto");
 
         let parsed: Config = toml::from_str(
             r#"

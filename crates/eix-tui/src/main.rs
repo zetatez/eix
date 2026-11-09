@@ -106,8 +106,8 @@ async fn main() -> Result<()> {
             session,
             at,
             name,
-            shared,
-        } => fork(&cli, session, at, name, shared).await,
+            worktree,
+        } => fork(&cli, session, at, name, worktree).await,
         Command::Rewind { session, at, name } => rewind(&cli, session, at, name).await,
         Command::Delete { session } => delete_session(&cli, session).await,
         Command::Archive { session, undo } => archive_session(&cli, session, undo).await,
@@ -214,8 +214,9 @@ enum Command {
         /// Copy history before this sequence; `None` copies everything.
         at: Option<u64>,
         name: Option<String>,
-        /// Share the source workspace instead of creating a worktree.
-        shared: bool,
+        /// `Some(true)` gives the fork its own worktree; `Some(false)` and
+        /// `None` share the source workspace.
+        worktree: Option<bool>,
     },
     Rewind {
         session: Option<String>,
@@ -661,12 +662,18 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
                 .map(|value| value.parse::<u64>().context("invalid --at"))
                 .transpose()?;
             let name = take_flag(&mut args, "--name")?;
+            let explicit_worktree = take_switch(&mut args, "--worktree");
             let shared = take_switch(&mut args, "--shared");
+            if explicit_worktree && shared {
+                bail!("--worktree and --shared are mutually exclusive");
+            }
             Ok(Command::Fork {
                 session,
                 at,
                 name,
-                shared,
+                worktree: explicit_worktree
+                    .then_some(true)
+                    .or(shared.then_some(false)),
             })
         }
         "rewind" => {
@@ -1555,13 +1562,14 @@ fn pick_matches(query: &str, session: &Session) -> bool {
 }
 
 /// Fork a session: copy the (optionally truncated) history into a new
-/// session. The workspace is shared, so files are *not* rolled back.
+/// session. The workspace is shared unless `worktree` is `Some(true)`, so
+/// files are *not* rolled back.
 async fn fork(
     cli: &Cli,
     session: Option<String>,
     at: Option<u64>,
     name: Option<String>,
-    shared: bool,
+    worktree: Option<bool>,
 ) -> Result<()> {
     let mut client = cli.connect().await?;
     let source = resolve_session(&mut client, session.as_deref(), false).await?;
@@ -1573,7 +1581,7 @@ async fn fork(
                     "session_id": source.id,
                     "at_seq": at,
                     "name": name,
-                    "worktree": if shared { Some(false) } else { None },
+                    "worktree": worktree,
                 }),
             )
             .await?,
@@ -4005,9 +4013,9 @@ COMMANDS:
     ps [--session ID]          list background processes
     tail PROCESS               print a process's log tail
     kill PROCESS               stop a background process
-    fork [--session ID] [--at SEQ] [--name NAME] [--shared]
+    fork [--session ID] [--at SEQ] [--name NAME] [--worktree]
                                copy history into a new session (default: same files;
-                               worktree.auto enables a new git worktree)
+                               --worktree gives it its own branch and checkout)
     rewind [--session ID] [--at SEQ] [--name NAME]
                                fork and roll the workspace back to before SEQ
     delete <session>           delete a session and its event log

@@ -286,7 +286,7 @@ eix archive <session> [--undo]   # hide but keep the events
 ### History and branching
 
 ```sh
-eix fork [--at SEQ] [--name N] [--shared] # copy history into a new session
+eix fork [--at SEQ] [--name N] [--worktree|--shared] # copy history into a new session
 eix rewind [--at SEQ] [--name N]   # fork and roll the workspace back before SEQ
 eix undo / eix redo                     # hide / restore the most recent turn
 eix timeline [--limit N] [--json]   # turn list for navigation

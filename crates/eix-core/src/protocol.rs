@@ -210,8 +210,8 @@ pub struct ForkParams {
     /// Defaults to `<root name>~N`.
     #[serde(default)]
     pub name: Option<String>,
-    /// `None` = auto: give the fork its own worktree when the source lives in a
-    /// git work tree. `Some(false)` shares the source workspace.
+    /// `Some(true)` gives the fork its own worktree. `None` (and `Some(false)`)
+    /// share the source workspace; eix never creates one implicitly.
     #[serde(default)]
     pub worktree: Option<bool>,
 }

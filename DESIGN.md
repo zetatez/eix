@@ -161,7 +161,7 @@ running 为逐帧旋转的 opencode
   `revert` 事件作为标记（payload 含 `at_seq` 与摘要），transcript 显示 `↩ reverted eN · "…"`。
 - 已实现（2026-10-18）：`session.fork` 仅复制历史，`session.rewind` 组合 fork + 快照回滚；
   CLI `eix rewind [--session ID] [--at SEQ] [--name NAME]` 走 rewind，`F` / `f` 仍是纯 fork。
-  fork 默认共享源工作区；`worktree.auto = true` 时才在 git 仓库里同时起 worktree（见下）。
+  fork 默认共享源工作区；只有显式 `worktree: true` / `--worktree` 才同时起 worktree（见下）。
 
 ### 4.6 worktree
 
@@ -171,10 +171,10 @@ running 为逐帧旋转的 opencode
   `<Space>W` 则把**当前 session** 移入
   `.worktrees/<slug>`，已有 worktree 时只提示、不重复创建。
   worktree 从**执行命令时 cwd 所在的分支**拉出，而不是固定从 `master`；`worktree.base`
-  或 per-repo `base` 显式设置时覆盖。自动 worktree 的名称由模型根据任务总结成英文 kebab-case；
-  模型失败时用 ASCII 词或 `task-<timestamp>`。`worktree.auto = true` 可恢复 CLI /
-  自动启动 session 的首条 prompt 自动创建；`eix new --shared` 显式共享工作区。
-- repo 内 fork 默认共享源工作区；`worktree.auto = true` 时才给新分支建 worktree；`eix fork --shared` / `session.fork worktree=false` 显式共享。
+  或 per-repo `base` 显式设置时覆盖。**eix 从不自动创建或切换分支**：没有 `worktree.auto`，
+  首条 prompt 不会触发创建，`--shared` / 不传 `worktree` 始终共享工作区。
+- repo 内 fork 默认共享源工作区；只有显式 `worktree: true` / `--worktree` 才建 worktree；
+  `eix fork --shared` / `session.fork worktree=false` 显式共享。
 - worktree 与 session 生命周期解耦：session 归档不自动删除 worktree，需显式确认。
 - 已实现（2026-10-18）：`eixd/src/worktree.rs` shell out 给 git，`git worktree add -b eix/<slug> .worktrees/<slug>`；
   main repo 用 `git rev-parse --git-common-dir` 解析并 canonicalize（支持 subdir 和 linked worktree），
@@ -1089,7 +1089,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/security-review [focus]` | 内置 prompt：按注入、路径、secret、SSRF、授权等维度审计当前 diff |
 | `/simplify [scope]` | 内置 prompt：在不改变行为的前提下精简改动 |
 | `/verify [scope]` | 内置 prompt：跑格式化、构建、测试并实际验证改动，要求给出证据 |
-| `/fork [name]` | 不带参数打开用户消息 picker，选中后 fork 到该消息之前（末行可选整段对话）；带名字时 fork 当前 session（默认共享工作区；`worktree.auto = true` 时自动建 worktree） |
+| `/fork [name]` | 不带参数打开用户消息 picker，选中后 fork 到该消息之前（末行可选整段对话）；带名字时 fork 当前 session（默认共享工作区；显式 `--worktree` 才建 worktree） |
 | `/perm` | 弹窗搜索并选择执行模式：`chat` / `plan` / `build` / `auto` / `full`；也可直接 `/perm <mode>` |
 | `/exit` / `/q` | 保存草稿并退出整个 eix 客户端（不关闭 session pane；旧名 `/quit` 仍可用） |
 | `/close` | 保存草稿并关闭当前 session；如果它是最后一个 pane，同时退出 eix |
@@ -1742,7 +1742,7 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
 | 工具、沙箱与审批 | 工具面收敛为 `apply_patch` + `exec_command` + `write_stdin` / `view_image` / `update_plan` / `web_fetch` / `web_search`；workspace 沙箱（`..` / symlink 拒绝、bubblewrap）；审批门禁（mode × rules、风险分析、`auto` 分类器、deny 优先）；side-by-side diff 审批、hunk 勾选、编辑 / 打开 / 拒绝；staging store；执行前快照、写入后 formatter、prompt `!<cmd>` |
 | Session 与上下文 | 五种执行模式；sector 预算与 token 记账、AGENTS.md 注入、自动 drop / pin / compact；fork / rewind / revert / redo 与工作区回滚；git worktree；集成队列（rebase → 测试 → ff merge）；session archive / delete / export / import / timeline / undo / redo；`request_user_input` |
 | 项目与协调者 | `projects` 表与会话归属（`sessions.project_id`，可空，缺省行为不变）；项目根解析（git 归主仓、非 git 目录自身，不向上寻找）；建 session 自动创建只读协调者（Plan 模式、全局列表隐藏）；`project.list` / `project.coordinator` / `project.inbox`（待审批与提问的只读投影，处理复用 `approval.respond` / `input.respond`）；`RiskAssessment::is_read_only` 供并发判定；`.eix/PROJECT.md` 按项目根注入（worktree 内 session 同样生效，`.eix/project.toml` 待做）。设计见 `DESIGN-projects.md` |
-| 任务编排 | `tasks` / `task_leases` / `path_owners` 三张表；`task.create` / `task.list` / `task.assign` / `task.cancel`；派发按「同需求分组 → 写集（路径 + 行区间）」判冲突，候选按 idle ↓ / affinity ↓ / locality ↓ / load ↑ / session_id ↑ 全序挑选，租约 `ON CONFLICT DO NOTHING` 兜底冲突即换候选、不等待；忙碌且写集不相交时在 git 项目内自动 fork 新 worktree 并行，不可隔离（非 git）则投给该 session 排队；`apply_patch` 成功后记录 `path_owners` 供 affinity/locality 排序；终态自动释放租约；按 worktree 的 `index_lock` 只串行化改写索引的 git 命令（`add` / `commit` / `checkout` / `reset` / `restore` / `stash` / `rebase` / `merge` / `worktree add\|remove\|prune`），其余 git 读命令保持并行；`task.assign` 真正提交 turn（写集作为边界写进 prompt），turn 结束按成功/取消/失败把任务置 done/failed 并释放租约 |
+| 任务编排 | `tasks` / `task_leases` / `path_owners` 三张表；`task.create` / `task.list` / `task.assign` / `task.cancel`；派发按「同需求分组 → 写集（路径 + 行区间）」判冲突，候选按 idle ↓ / affinity ↓ / locality ↓ / load ↑ / session_id ↑ 全序挑选，租约 `ON CONFLICT DO NOTHING` 兜底冲突即换候选、不等待；忙碌且写集不相交时开同目录 sibling session 并行（不建 worktree/branch），否则投给该 session 排队；`apply_patch` 成功后记录 `path_owners` 供 affinity/locality 排序；终态自动释放租约；按 worktree 的 `index_lock` 只串行化改写索引的 git 命令（`add` / `commit` / `checkout` / `reset` / `restore` / `stash` / `rebase` / `merge` / `worktree add\|remove\|prune`），其余 git 读命令保持并行；`task.assign` 真正提交 turn（写集作为边界写进 prompt），turn 结束按成功/取消/失败把任务置 done/failed 并释放租约 |
 | 扩展系统 | 子 agent（`spawn_agent`）；Skills（原生 + 五种兼容）；Markdown 命令与 agent；MCP（stdio + HTTP、OAuth、`mcp__*` 审批）；外部插件（`eix-plugin.toml`、`plugin__*`、插件存储）；编辑器插件协议（`session.subscribe` / `session.events`）；LSP diagnostics；图片附件 |
 | Provider 与模型 | 多 provider 命名 endpoint 与 `/models` 自动拉取；`openai` / `anthropic` / `gemini` 原生协议；`eix auth` 与 OAuth 凭据（0600）；`model.use` 运行时默认模型（`ArcSwap`） |
 | 客户端、API 与集成 | CLI 子命令族；HTTP API（`/health`、`/openapi.json`、`/pair`、`/stats`、`POST /rpc`、SSE `/events`）；客户端配对与撤销；SDK（Rust / TypeScript）；ACP 适配器；Neovim 插件文档 |

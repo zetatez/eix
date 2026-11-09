@@ -1098,8 +1098,8 @@ pub(crate) struct Daemon {
     /// retries after a timeout gets the original answer instead of a second
     /// prompt. Bounded and short-lived: it only needs to outlive one retry.
     idempotent: std::sync::Mutex<HashMap<String, (u16, Value, Instant)>>,
-    /// Sessions whose first prompt is currently creating a worktree, so two
-    /// concurrent prompts cannot create two branches.
+    /// Sessions with an explicit worktree creation in flight, so two
+    /// concurrent requests cannot create two branches.
     worktree_creating: Mutex<HashSet<SessionId>>,
     /// Serializes "queue claims a ready item" against "prompt resets the item
     /// to pending and registers a turn". Without it the rebase can begin in
@@ -1799,97 +1799,6 @@ impl Daemon {
         crate::worktree::resolve_base(repo, configured).await
     }
 
-    /// Name a worktree from the user's task text. The model call is on the
-    /// first prompt's critical path, so provider failure falls back to an
-    /// ASCII task slug rather than blocking the turn.
-    async fn generate_worktree_name(&self, session: &Session, text: &str) -> String {
-        let fallback = crate::integration::fallback_worktree_name(text);
-        let config = self.config.load_full();
-        let model = self.model_for_background(session);
-        let route = config.route(&model);
-        let messages = vec![
-            ChatMessage::system(
-                "You name git worktrees for coding tasks. Reply with only a short English name. Use 2-5 lowercase ASCII words joined by hyphens, at most 48 characters. No punctuation, quotes, explanation, or non-ASCII characters.",
-            ),
-            ChatMessage::user(format!(
-                "User task:\n\n{}\n\nReturn only the worktree name.",
-                cap_text(text.trim(), 4_000)
-            )),
-        ];
-        let cancel = AtomicBool::new(false);
-        let provider = self.provider.load_full();
-        match provider
-            .stream_chat(&messages, &route, &[], &cancel, |_| {}, |_| {})
-            .await
-        {
-            Ok(completion) => {
-                let name = crate::integration::clean_worktree_name(&completion.text);
-                if name.is_empty() {
-                    fallback
-                } else {
-                    name
-                }
-            }
-            Err(_) => fallback,
-        }
-    }
-
-    async fn ensure_auto_worktree(&self, session_id: &str, text: &str) -> Result<Session> {
-        let session = self.require_session(session_id)?;
-        if session.is_agent() || session.has_worktree() {
-            return Ok(session);
-        }
-        if !self.config.load().worktree.auto {
-            return Ok(session);
-        }
-        // Only sessions created with the auto-worktree policy participate.
-        // Legacy rows (and imported sessions) have no integration row; moving
-        // them into a new worktree on their next prompt would be surprising.
-        match self.store.get_integration(session_id)? {
-            Some(state) if state.worktree_disabled => return Ok(session),
-            Some(_) => {}
-            None => return Ok(session),
-        }
-
-        // Two prompts submitted at once must not create two branches. Claim
-        // the session, then re-read it so a completed first creation wins.
-        {
-            let mut creating = self.worktree_creating.lock().await;
-            if !creating.insert(session.id.clone()) {
-                return Err(rpc(
-                    "busy",
-                    format!("session {} is creating its worktree", session.id),
-                ));
-            }
-        }
-        let result = async {
-            let session = self.require_session(session_id)?;
-            if session.is_agent() || session.has_worktree() {
-                return Ok(session);
-            }
-            let Some(repo) = crate::worktree::main_repo(&session.cwd).await else {
-                return Ok(session);
-            };
-            // Recorded when the session was created, before the user could
-            // switch branches. Legacy rows have no stored base, so resolve it
-            // at first prompt.
-            let base = match self
-                .store
-                .get_integration(&session.id)?
-                .and_then(|state| state.base_branch)
-            {
-                Some(base) => base,
-                None => self.base_for_session(&session.cwd, &repo).await?,
-            };
-            let name = self.generate_worktree_name(&session, text).await;
-            self.move_session_to_worktree(&session, &repo, &base, &name)
-                .await
-        }
-        .await;
-        self.worktree_creating.lock().await.remove(session_id);
-        result
-    }
-
     /// Move an existing session into a new worktree and persist both the new
     /// cwd and its integration base. Callers are responsible for claiming the
     /// session in `worktree_creating`.
@@ -1966,7 +1875,7 @@ impl Daemon {
             ));
         }
 
-        // Serialize with lazy auto-worktree creation for the same session.
+        // Serialize two explicit create requests for the same session.
         {
             let mut creating = self.worktree_creating.lock().await;
             if !creating.insert(session.id.clone()) {
@@ -1977,8 +1886,7 @@ impl Daemon {
             }
         }
         let result = async {
-            // Re-read after claiming: a prompt may have completed and already
-            // moved the session into its auto worktree.
+            // Re-read after claiming: another request may have finished first.
             let session = self.require_session(&params.session_id)?;
             if session.has_worktree() {
                 return Err(rpc(
@@ -2003,10 +1911,8 @@ impl Daemon {
             if origin == Origin::Remote {
                 self.validate_remote_cwd(&repo)?;
             }
-            // A manual worktree follows the branch checked out now. Only
-            // auto-created worktrees use the branch recorded at session
-            // creation, so switching branches before `/new-worktree` is
-            // respected.
+            // Follow the branch checked out now, so switching branches before
+            // `/new-worktree` is respected.
             let base = self.base_for_session(&session.cwd, &repo).await?;
             let requested = params
                 .name
@@ -5976,16 +5882,10 @@ impl Daemon {
                 if name.is_empty() {
                     return Err(rpc("invalid_params", "name must not be empty"));
                 }
-                // `None` means auto: a fork gets its own worktree when the
-                // source is in a git work tree, so the branches can edit files
-                // independently. `Some(false)` opts out and shares `cwd`.
-                let want_worktree = match params.worktree {
-                    Some(value) => value,
-                    None => {
-                        self.config.load().worktree.auto
-                            && crate::worktree::repo_root(&source.cwd).await.is_some()
-                    }
-                };
+                // A fork shares the source workspace by default. Only an
+                // explicit `worktree: true` creates a branch and checkout;
+                // eix never turns a fork into a worktree on its own.
+                let want_worktree = params.worktree.unwrap_or(false);
                 let mut base_branch = None;
                 let created = if want_worktree {
                     let repo = crate::worktree::main_repo(&source.cwd)
@@ -6987,12 +6887,11 @@ impl Daemon {
         {
             session.agent = Some(agent);
         }
+        // Only an explicit `worktree: true` creates a branch and checkout.
+        // Everything else shares the directory, so the integration queue stays
+        // out of the way (`worktree_disabled`).
         let worktree_mode = params.worktree;
-        let disabled = match worktree_mode {
-            Some(false) => true,
-            None => !self.config.load().worktree.auto,
-            Some(true) => false,
-        };
+        let disabled = worktree_mode != Some(true);
         let mut base_branch = None;
         if worktree_mode == Some(true) {
             let repo = crate::worktree::main_repo(&session.cwd)
@@ -7016,14 +6915,6 @@ impl Daemon {
                 session.name = default_name(&session.cwd);
             }
             base_branch = Some(base);
-        } else if !disabled {
-            // Lazy worktrees are created on the first prompt, but the base
-            // branch must be the one the user was on when the session was
-            // created. Failure here is deferred: the first prompt will retry
-            // and report a useful error.
-            if let Some(repo) = crate::worktree::main_repo(&session.cwd).await {
-                base_branch = self.base_for_session(&session.cwd, &repo).await.ok();
-            }
         }
         // Projects are default-on: every new session joins the project of the
         // directory it was created in, resolved at creation time so listing
@@ -7609,32 +7500,31 @@ impl Daemon {
         }
         // Every worker is busy and the write sets do not overlap: give the
         // best one a companion session so the task runs beside the unrelated
-        // turn instead of queueing. The companion shares the directory by
-        // default; only `[projects] task_worktrees` forks a git worktree.
-        // When no companion can be created, the task queues on the busy
-        // session, which is still safe because the candidate filter already
-        // excluded every conflicting worker.
+        // turn instead of queueing. The companion shares the directory; eix
+        // never creates a worktree implicitly. When no companion can be
+        // created, the task queues on the busy session, which is still safe
+        // because the candidate filter already excluded every conflicting
+        // worker.
         if chosen.is_none() {
             if let Some(source_id) = busy_fallback {
                 let source = self.require_session(&source_id)?;
-                match self.fork_worker_for_task(&source, &task).await? {
-                    Some(forked) => {
+                match self.sibling_worker_for_task(&source, &task)? {
+                    Some(companion) => {
                         match self.store.lease_write_set(
                             &task.project_id,
                             &task.id,
-                            &forked.id,
+                            &companion.id,
                             &paths,
                         ) {
-                            Ok(0) => chosen = Some(forked.id),
+                            Ok(0) => chosen = Some(companion.id),
                             Ok(_) => {
-                                // Lost the lease race after the fork; undo it
-                                // rather than leave an idle worktree behind.
-                                let _ = crate::worktree::remove(&forked.cwd, true).await;
-                                self.store.delete_session(&forked.id)?;
+                                // Lost the lease race after creating the
+                                // companion; undo it rather than leave an
+                                // idle session behind.
+                                self.store.delete_session(&companion.id)?;
                             }
                             Err(err) => {
-                                let _ = crate::worktree::remove(&forked.cwd, true).await;
-                                self.store.delete_session(&forked.id)?;
+                                self.store.delete_session(&companion.id)?;
                                 return Err(err);
                             }
                         }
@@ -7922,87 +7812,16 @@ impl Daemon {
         Ok(scores)
     }
 
-    /// Give a busy session a companion so a disjoint task can run beside it
-    /// instead of waiting.
-    ///
-    /// A git worktree is opt-in (`[projects] task_worktrees`). It isolates the
-    /// branch, but the coordinator cannot read the files inside it and the
-    /// result needs a separate merge, so the default is a sibling session in
-    /// the same directory, separated by per-file write locks. That keeps task
-    /// results visible where the user and coordinator expect them.
-    ///
-    /// Returns `None` when the project cannot offer isolation: not a git
-    /// project with worktrees enabled, or the session is not inside a
-    /// directory. The caller then keeps the task queued rather than pretending
-    /// it can run.
-    async fn fork_worker_for_task(
-        &self,
-        source: &Session,
-        task: &eix_core::Task,
-    ) -> Result<Option<Session>> {
-        let Some(project) = self.store.get_project(&task.project_id)? else {
-            return Ok(None);
-        };
-        let worktree = project.kind == "git" && self.config.load().projects.task_worktrees;
-        if !worktree {
-            // No worktree to fork: isolation comes from the per-file write
-            // locks, so a second session in the same directory can run a
-            // disjoint task now instead of queueing it. This is also the only
-            // option for projects that are not repositories.
-            return self.sibling_worker_for_task(source, task);
-        }
-        let Some(repo) = crate::worktree::main_repo(&source.cwd).await else {
-            return Ok(None);
-        };
-        // Branch from the session's base branch, not its temporary `eix/...`
-        // branch, so the fork contains the user's work rather than a private
-        // integration branch.
-        let base = match self
-            .store
-            .get_integration(&source.id)?
-            .and_then(|state| state.base_branch)
-        {
-            Some(base) => base,
-            None => self.base_for_session(&source.cwd, &repo).await?,
-        };
-        let name = self.fork_name(&source.name);
-        let created = crate::worktree::create_from_base(&source.cwd, &name, Some(&base)).await?;
-        let forked = match self.store.fork_session(
-            &source.id,
-            None,
-            &name,
-            Some(&created.path),
-            Some(&created.path),
-        ) {
-            Ok(Some(session)) => session,
-            Ok(None) => {
-                let _ = crate::worktree::remove(&created.path, true).await;
-                return Ok(None);
-            }
-            Err(err) => {
-                let _ = crate::worktree::remove(&created.path, true).await;
-                return Err(err);
-            }
-        };
-        let integration = self
-            .store
-            .ensure_integration(&forked.id, Some(&base), false)?;
-        self.save_integration(&integration)?;
-        self.emit_session(&forked);
-        Ok(Some(forked))
-    }
-
     /// Run a disjoint task in a second session on the same directory.
     ///
-    /// This is the default for every project, not just non-git ones: a
-    /// worktree hides the result from the coordinator and needs a separate
-    /// merge, so tasks share the directory unless
-    /// `[projects] task_worktrees` asks for real branch isolation. Two sessions
-    /// writing disjoint files in one directory are safe, because every mutating
-    /// tool takes a per-file lock (`WriteLocks::acquire`). The directory-level
-    /// gate is taken shared whenever paths are known, so these two sessions
-    /// overlap instead of serializing on the whole workspace. Git index
-    /// operations stay serialized by the per-worktree `index_lock`.
+    /// This is the only task-isolation mode: eix never creates a worktree for
+    /// a task. A worktree hides the result from the coordinator and needs a
+    /// separate merge, so tasks share the directory. Two sessions writing
+    /// disjoint files in one directory are safe, because every mutating tool
+    /// takes a per-file lock (`WriteLocks::acquire`). The directory-level gate
+    /// is taken shared whenever paths are known, so these two sessions overlap
+    /// instead of serializing on the whole workspace. Git index operations
+    /// stay serialized by the per-worktree `index_lock`.
     fn sibling_worker_for_task(
         &self,
         source: &Session,
@@ -9456,7 +9275,7 @@ impl Daemon {
         if text.is_empty() && params.images.is_empty() {
             return Err(rpc("invalid_params", "prompt must not be empty"));
         }
-        let mut session = self.require_session(&params.session_id)?;
+        let session = self.require_session(&params.session_id)?;
         let text = if internal || text.is_empty() {
             text
         } else {
@@ -9469,10 +9288,6 @@ impl Daemon {
             &self.blobs,
         )
         .await?;
-
-        // Auto worktrees are created lazily: the first prompt is the first
-        // point where a meaningful English name can be generated.
-        session = self.ensure_auto_worktree(&session.id, &text).await?;
 
         // The queue takes the same lock while it claims an item. Keep the
         // critical section short: a few queries and the turn registration.
@@ -18046,7 +17861,7 @@ fn planned_note(text: &str) -> Option<String> {
     (!text.is_empty()).then(|| eix_core::truncate_ellipsis(&redact(text), MAX_PLANNER_NOTE_CHARS))
 }
 
-/// Keep a session in the same subdirectory when its auto-worktree is created.
+/// Keep a session in the same subdirectory when it is moved into a worktree.
 /// Starting in `repo/go` must not silently move the agent to the repository
 /// root, otherwise it loses the language/tooling context the user already had.
 fn worktree_session_cwd(repo: &Path, original: &Path, worktree: &Path) -> PathBuf {
@@ -20524,7 +20339,7 @@ mod tests {
     }
 
     #[test]
-    fn auto_worktree_keeps_the_original_subdirectory() {
+    fn worktree_keeps_the_original_subdirectory() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()

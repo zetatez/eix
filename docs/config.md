@@ -277,12 +277,12 @@ space.
 
 ## 8. Worktrees and integration
 
-`[worktree]` decides whether new sessions get an isolated checkout; `[integration]` runs the
-merge queue. Both are executable policy and therefore global-only.
+`[worktree]` sets the base branch for an isolated checkout you request explicitly (`--worktree`,
+`/new-worktree`, or `session.worktree.create`); eix never creates one on its own. `[integration]`
+runs the merge queue. Both are executable policy and therefore global-only.
 
 ```toml
 [worktree]
-auto = false
 base = "auto"
 
 [integration]

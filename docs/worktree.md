@@ -34,7 +34,11 @@ eix/<slug>                 branch
   same relative subdirectory (falling back to the worktree root when that directory does not
   exist), so you are never moved somewhere unexpected.
 
-## Four ways to create one
+## Three ways to create one
+
+eix only creates a worktree when you explicitly ask for one. There is no automatic mode: creating
+or forking a session, submitting a prompt, and routing a task all leave you in the shared
+directory.
 
 ### 1. Command line
 
@@ -62,22 +66,15 @@ issuing a request when one fails:
 The move loses no history: only `cwd` and the `worktree` field change, while the event log and
 context remain. The RPC equivalent of `Space W` is `session.worktree.create`.
 
-### 3. Automatic isolation on fork
+### 3. Explicit isolation on fork
 
-`session.fork`'s `worktree` defaults to `None`, which means **auto**:
-
-```rust
-None => self.config.load().worktree.auto && repo_root(source.cwd).is_some()
-```
-
-In other words, a fork gets its own worktree **only when `[worktree] auto = true` and the source
-session is inside a git working tree**; otherwise it shares the source workspace. Remote clients
-(HTTP/SDK) are stricter: `None` is treated as `false`, so they must pass `worktree: true`
-explicitly.
+`session.fork` shares the source workspace by default. Pass `worktree: true` (CLI `--worktree`)
+to give the fork its own branch and checkout; `worktree: false` (CLI `--shared`) states the
+default explicitly.
 
 ```console
-eix fork --at 12 --name spike   # --name works here; isolation depends on [worktree] auto
-eix fork --shared               # explicitly share the source workspace (worktree: false)
+eix fork --at 12 --name spike --worktree   # fresh branch + checkout for the fork
+eix fork --at 12 --shared                  # explicitly share the source workspace
 ```
 
 Two details worth remembering:
@@ -88,29 +85,6 @@ Two details worth remembering:
 - When sharing, the note reads `the workspace is shared; files were not rolled back`.
 - A forked worktree branches from the **source session's base branch**, not from its temporary
  `eix/<name>` branch.
-
-### 4. Global switch: one per new session
-
-```toml
-[worktree]
-auto = true
-base = "auto"
-```
-
-With this on, a new session creates its worktree **when the first prompt is submitted**, not at
-creation time, which lets the name follow the task: the model returns a two-to-five-word English
-slug, with a local fallback rule if that fails.
-
-This automatic path is deliberately narrow:
-
-- It applies only to sessions eix created itself. Manually imported or legacy rows have no
-  integration record and are never moved out from under you.
-- Sessions carrying `worktree_disabled` (that is, created with `--shared`) are skipped.
-- Two prompts arriving for the same session at once create one worktree; the other receives
- `busy`.
-- A remote session whose repository root is outside the workspace the daemon exposes stays where
-  it is.
-- Name generation costs a model call, so it happens only on the first prompt and never twice.
 
 ## Listing and switching
 
@@ -247,8 +221,7 @@ Three things to know:
 
 ```toml
 [worktree]
-auto = false            # true: create a worktree on each new session's first prompt
-base = "auto"          # or a branch name such as "main"
+base = "auto"          # or a branch name such as "main"; only used when you ask for a worktree
 
 [integration]
 enabled = true          # false: disable the whole queue

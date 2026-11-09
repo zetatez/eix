@@ -4867,7 +4867,6 @@ async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()
     let repo = dir.canonicalize()?;
 
     let mut config = Config::default();
-    config.worktree.auto = true;
     config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
@@ -4885,11 +4884,23 @@ async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()
     assert_eq!(session.cwd, worktree);
     assert!(worktree.starts_with(repo.join(".worktrees")));
 
-    // A fork inside a repo gets its own worktree by default.
-    let forked: SessionResult = client
-        .request("session.fork", json!({"session_id": session.id}))
+    // A fork shares the source workspace unless it explicitly asks for a
+    // worktree; eix never creates one as a side effect.
+    let shared: SessionResult = client
+        .request(
+            "session.fork",
+            json!({"session_id": session.id, "name": "shared"}),
+        )
         .await?;
-    assert!(forked.session.has_worktree());
+    assert!(!shared.session.has_worktree());
+    assert_eq!(shared.session.cwd, worktree);
+
+    let forked: SessionResult = client
+        .request(
+            "session.fork",
+            json!({"session_id": session.id, "name": "branch", "worktree": true}),
+        )
+        .await?;
     assert_eq!(
         forked.session.parent_id.as_deref(),
         Some(session.id.as_str())
@@ -4897,16 +4908,6 @@ async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()
     let fork_worktree = forked.session.worktree.clone().expect("fork worktree");
     assert!(fork_worktree.is_dir());
     assert_ne!(fork_worktree, worktree);
-
-    // `worktree: false` shares the source workspace instead.
-    let shared: SessionResult = client
-        .request(
-            "session.fork",
-            json!({"session_id": session.id, "worktree": false, "name": "shared"}),
-        )
-        .await?;
-    assert!(!shared.session.has_worktree());
-    assert_eq!(shared.session.cwd, worktree);
 
     // A dirty worktree is kept unless the caller explicitly forces removal.
     std::fs::write(worktree.join("dirty.txt"), "x")?;
@@ -5107,8 +5108,6 @@ async fn integration_rebases_tests_and_fast_forwards_the_base_branch() -> anyhow
     let repo = dir.canonicalize()?;
 
     let mut config = Config::default();
-    config.worktree.auto = false;
-    config.worktree.auto = true;
     config.worktree.base = "main".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = true;
@@ -5220,7 +5219,6 @@ async fn ready_recovers_a_stale_rebase_and_records_a_backup() -> anyhow::Result<
     assert!(git(&dir, &["commit", "-q", "-m", "base"]).status.success());
 
     let mut config = Config::default();
-    config.worktree.auto = false;
     config.worktree.base = "main".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5314,8 +5312,6 @@ async fn integration_merges_into_the_branch_the_session_started_from() -> anyhow
     let repo = dir.canonicalize()?;
 
     let mut config = Config::default();
-    config.worktree.auto = false;
-    config.worktree.auto = true;
     config.worktree.base = "auto".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5424,7 +5420,6 @@ async fn integration_merges_into_a_linked_starting_worktree() -> anyhow::Result<
     let feature = feature.canonicalize()?;
 
     let mut config = Config::default();
-    config.worktree.auto = false;
     config.worktree.base = "auto".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5504,7 +5499,6 @@ async fn integration_missing_test_command_hands_off_to_the_agent() -> anyhow::Re
     let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
 
     let mut config = Config::default();
-    config.worktree.auto = false;
     config.worktree.base = "main".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5614,7 +5608,6 @@ async fn integration_pending_repair_resumes_when_idle() -> anyhow::Result<()> {
     let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
 
     let mut config = Config::default();
-    config.worktree.auto = false;
     config.worktree.base = "main".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5702,7 +5695,6 @@ async fn integration_failure_retries_and_continue_requeues() -> anyhow::Result<(
     assert!(git(&dir, &["commit", "-q", "-m", "init"]).status.success());
 
     let mut config = Config::default();
-    config.worktree.auto = false;
     config.worktree.base = "main".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5796,7 +5788,6 @@ async fn integration_conflict_retries_when_repair_is_disabled() -> anyhow::Resul
     assert!(git(&dir, &["commit", "-q", "-m", "init"]).status.success());
 
     let mut config = Config::default();
-    config.worktree.auto = false;
     config.worktree.base = "main".into();
     config.integration.auto_ready = false;
     config.integration.pull_base = false;
@@ -5856,152 +5847,6 @@ async fn integration_conflict_retries_when_repair_is_disabled() -> anyhow::Resul
     );
 
     daemon.abort();
-    let _ = tokio::fs::remove_dir_all(&root).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn first_prompt_creates_an_english_named_worktree() -> anyhow::Result<()> {
-    let root = temp_dir("auto-worktree");
-    let dir = root.join("repo");
-    std::fs::create_dir_all(&dir)?;
-    let init = git(&dir, &["init", "-q", "-b", "main"]);
-    assert!(init.status.success());
-    std::fs::write(dir.join(".gitignore"), ".worktrees/\n")?;
-    assert!(git(&dir, &["add", ".gitignore"]).status.success());
-    assert!(git(&dir, &["commit", "-q", "-m", "init"]).status.success());
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
-
-    let mut config = Config::default();
-    config.default_provider_mut().base_url = format!("http://{addr}/v1");
-    config.default_provider_mut().model = "mock-model".to_string();
-    config.default_provider_mut().api_key = None;
-    config.provider_runtime.timeout_secs = 30;
-    config.worktree.auto = true;
-    config.worktree.base = "main".into();
-    config.integration.auto_ready = false;
-    let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
-
-    let mut client = connect(&socket).await?;
-    let created: SessionResult = client
-        .request("session.create", json!({"name": "auto", "cwd": dir}))
-        .await?;
-    assert!(!created.session.has_worktree());
-    let submitted: SubmitResult = client
-        .request(
-            "prompt.submit",
-            json!({"session_id": created.session.id, "text": "fix the login bug"}),
-        )
-        .await?;
-    let updated: SessionResult = client
-        .request("session.get", json!({"session_id": created.session.id}))
-        .await?;
-    let worktree = updated.session.worktree.clone().expect("auto worktree");
-    assert_eq!(
-        worktree.file_name().and_then(|name| name.to_str()),
-        Some("hello-from-mock")
-    );
-    assert!(worktree.is_dir());
-
-    loop {
-        let notification = client.next_notification().await?;
-        if notification.method == "turn.completed"
-            && notification.params["turn_id"] == submitted.turn_id.as_str()
-        {
-            break;
-        }
-    }
-
-    daemon.abort();
-    mock.abort();
-    let _ = tokio::fs::remove_dir_all(&root).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn lazy_worktree_uses_the_branch_from_session_creation() -> anyhow::Result<()> {
-    let root = temp_dir("auto-worktree-branch");
-    let dir = root.join("repo");
-    std::fs::create_dir_all(&dir)?;
-    assert!(git(&dir, &["init", "-q", "-b", "main"]).status.success());
-    std::fs::write(dir.join(".gitignore"), ".worktrees/\n")?;
-    assert!(git(&dir, &["add", ".gitignore"]).status.success());
-    assert!(git(&dir, &["commit", "-q", "-m", "init"]).status.success());
-    assert!(git(&dir, &["checkout", "-q", "-b", "feature"])
-        .status
-        .success());
-    std::fs::write(dir.join("feature.txt"), "feature\n")?;
-    assert!(git(&dir, &["add", "feature.txt"]).status.success());
-    assert!(git(&dir, &["commit", "-q", "-m", "feature"])
-        .status
-        .success());
-    let feature_head = git_stdout(&dir, &["rev-parse", "HEAD"]);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
-
-    let mut config = Config::default();
-    config.default_provider_mut().base_url = format!("http://{addr}/v1");
-    config.default_provider_mut().model = "mock-model".to_string();
-    config.default_provider_mut().api_key = None;
-    config.provider_runtime.timeout_secs = 30;
-    config.worktree.auto = true;
-    config.worktree.base = "auto".into();
-    config.integration.auto_ready = false;
-    let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
-
-    let mut client = connect(&socket).await?;
-    let created: SessionResult = client
-        .request("session.create", json!({"name": "auto-branch", "cwd": dir}))
-        .await?;
-    assert!(!created.session.has_worktree());
-    let list: eix_core::IntegrationListResult = client
-        .request(
-            "integration.list",
-            json!({"session_id": created.session.id}),
-        )
-        .await?;
-    let state = list.integrations.first().expect("integration state");
-    assert_eq!(state.base_branch.as_deref(), Some("feature"));
-
-    // Switch the starting checkout away before the lazy worktree is created.
-    // The stored branch from session creation must still win.
-    assert!(git(&dir, &["checkout", "-q", "main"]).status.success());
-    let submitted: SubmitResult = client
-        .request(
-            "prompt.submit",
-            json!({"session_id": created.session.id, "text": "fix the login bug"}),
-        )
-        .await?;
-    let updated: SessionResult = client
-        .request("session.get", json!({"session_id": created.session.id}))
-        .await?;
-    let worktree = updated.session.worktree.clone().expect("auto worktree");
-    assert_eq!(git_stdout(&worktree, &["rev-parse", "HEAD"]), feature_head);
-    assert_eq!(
-        std::fs::read_to_string(worktree.join("feature.txt"))?,
-        "feature\n"
-    );
-
-    loop {
-        let notification = client.next_notification().await?;
-        if notification.method == "turn.completed"
-            && notification.params["turn_id"] == submitted.turn_id.as_str()
-        {
-            break;
-        }
-    }
-
-    daemon.abort();
-    mock.abort();
     let _ = tokio::fs::remove_dir_all(&root).await;
     Ok(())
 }
@@ -14357,14 +14202,8 @@ async fn routing_prefers_the_session_that_edited_the_path_before() -> anyhow::Re
 
 /// Route a disjoint task while the only worker is busy, and return the
 /// companion session's worktree state.
-async fn disjoint_task_companion(
-    task_worktrees: bool,
-) -> anyhow::Result<(Option<PathBuf>, PathBuf, PathBuf)> {
-    let dir = temp_dir(if task_worktrees {
-        "route-worktree"
-    } else {
-        "route-sibling"
-    });
+async fn disjoint_task_companion() -> anyhow::Result<(Option<PathBuf>, PathBuf, PathBuf)> {
+    let dir = temp_dir("route-sibling");
     std::fs::create_dir_all(&dir)?;
     assert!(git(&dir, &["init", "-q"]).status.success());
     assert!(git(&dir, &["commit", "-q", "--allow-empty", "-m", "init"])
@@ -14390,7 +14229,6 @@ async fn disjoint_task_companion(
     config.default_provider_mut().model = "mock-model".to_string();
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 60;
-    config.projects.task_worktrees = task_worktrees;
 
     let socket = dir.join("eix.sock");
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
@@ -14445,22 +14283,19 @@ async fn disjoint_task_companion(
     assert_eq!(companion.project_id.as_deref(), Some(project_id.as_str()));
     assert_eq!(companion.role, eix_core::ProjectRole::Worker);
 
-    if !task_worktrees {
-        // The default must not create a branch or move HEAD as a side effect of
-        // routing work.
-        let head = git(&dir, &["symbolic-ref", "--short", "HEAD"]);
-        assert_eq!(
-            String::from_utf8_lossy(&head.stdout).trim(),
-            branch_before,
-            "routing must not switch the current branch"
-        );
-        let branches = git(&dir, &["branch", "--list", "eix/*"]);
-        assert!(
-            String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
-            "routing must not create a branch: {}",
-            String::from_utf8_lossy(&branches.stdout)
-        );
-    }
+    // Routing must not create a branch or move HEAD as a side effect.
+    let head = git(&dir, &["symbolic-ref", "--short", "HEAD"]);
+    assert_eq!(
+        String::from_utf8_lossy(&head.stdout).trim(),
+        branch_before,
+        "routing must not switch the current branch"
+    );
+    let branches = git(&dir, &["branch", "--list", "eix/*"]);
+    assert!(
+        String::from_utf8_lossy(&branches.stdout).trim().is_empty(),
+        "routing must not create a branch: {}",
+        String::from_utf8_lossy(&branches.stdout)
+    );
 
     let worktree = companion.worktree.clone();
     let cwd = companion.cwd.clone();
@@ -14471,9 +14306,9 @@ async fn disjoint_task_companion(
 
 #[tokio::test]
 async fn a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory() -> anyhow::Result<()> {
-    // The default: no side branch, so the coordinator and the user can see the
-    // result where the project lives.
-    let (worktree, cwd, dir) = disjoint_task_companion(false).await?;
+    // No side branch, so the coordinator and the user can see the result where
+    // the project lives.
+    let (worktree, cwd, dir) = disjoint_task_companion().await?;
     assert!(
         worktree.is_none(),
         "a task companion must not get an implicit worktree"
@@ -14482,21 +14317,6 @@ async fn a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory() -> an
         !cwd.to_string_lossy().contains(".worktrees"),
         "the companion must run in the project directory: {}",
         cwd.display()
-    );
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn task_worktrees_opt_in_still_forks_a_busy_worker() -> anyhow::Result<()> {
-    let (worktree, cwd, dir) = disjoint_task_companion(true).await?;
-    let worktree = worktree.expect("an opted-in companion gets a worktree");
-    assert!(worktree.is_dir());
-    assert_eq!(cwd, worktree);
-    assert!(
-        worktree.to_string_lossy().contains(".worktrees"),
-        "the worktree lives under the repository: {}",
-        worktree.display()
     );
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())

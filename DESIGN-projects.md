@@ -26,7 +26,7 @@ Project  (root = git common dir 的父目录 / 目录自身)
 ├── Coordinator session   role = coordinator，只调度、只汇报
 ├── Session A ── task 1 ── 共享主 worktree
 ├── Session B ── task 2 ── 共享主 worktree（写集不相交，靠租约 + 文件锁并行）
-└── Session C ── task 3 ── 独立 worktree（仅当 [projects] task_worktrees = true）
+└── Session C ── task 3 ── 共享主 worktree（任务永远不自动建 worktree）
 ```
 
 | 概念 | 角色 |
@@ -157,17 +157,17 @@ route(task, project):
      ⓪ same_group                       -> 一律排队（同一功能需求的改动必须串行，见 5.5）
      ① affinity > 0 且空闲              -> 直接投递
      ② affinity > 0 且忙、写集重叠       -> 投该 session 的队列（保上下文，串行）
-     ③ 全部候选忙、写集不重叠           -> 给最佳候选开 companion session 并行
-                                          （默认同目录 sibling；task_worktrees = true 时开新 worktree）
+     ③ 全部候选忙、写集不重叠           -> 给最佳候选开同目录 companion session 并行
      ④ affinity = 0 且有无冲突空闲 session -> 投递（共享主 worktree）
      ⑤ 无可用/无不冲突候选              -> 留在 Queued；项目没有 worker 时由协调者 spawn_worker
      ⑥ coordinator 永不被投递
 ```
 
-默认**不给任务建 worktree**（`[projects] task_worktrees = false`）。worktree 隔离了分支，但
-协调者没有任何读文件工具，看不到里面的结果，任务完成后还会留下一条需要单独合并的分支——
-自动制造隔离的人应该自动拆除隔离，否则就不该默认制造。并行改为同目录 sibling session，
-靠 `task_leases` + per-file `WriteLocks` 保证写集不冲突；git 索引操作由 `index_lock` 串行化。
+任务派发**永远不建 worktree、不建/切分支**。worktree 隔离了分支，但协调者没有任何读文件
+工具，看不到里面的结果，任务完成后还会留下一条需要单独合并的分支——自动制造隔离的人应该
+自动拆除隔离，所以任务一律在项目目录内跑。并行靠 sibling session + `task_leases` +
+per-file `WriteLocks` 保证写集不冲突；git 索引操作由 `index_lock` 串行化。需要分支隔离时由
+用户显式用 `--worktree` / `/new-worktree` 把 session 放进 worktree。
 
 ### 5.2 租约兜底
 
@@ -425,8 +425,7 @@ test_command  = "cargo test"
    - 只碰同一文件的不同区段（`ranges` 不相交）→ 开 companion session 并行；
    - 写不同文件 → 开 companion session 并行；
    - 区间未知或相交 → 排队。见 §5.5。
-   - companion 默认与原 session **同目录**（写锁隔离）；只有项目显式设置
-     `[projects] task_worktrees = true` 时才 fork 独立 worktree。理由见 §5.1。
+   - companion 与原 session **同目录**（写锁隔离）；任务派发不创建 worktree。理由见 §5.1。
 3. **只读判据**：`write_set` 为空且每条命令都被分类器判为读且无副作用
    （`grep`、`rg`、`nl`、`cat` 等）才算只读；判不出来按写任务处理。见 §5.4。
 4. **同目录并发的隔离**：这是所有项目的默认路径，不再只适用于非 git 项目。隔离由
