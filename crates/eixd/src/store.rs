@@ -4660,6 +4660,57 @@ mod tests {
     }
 
     #[test]
+    fn a_lease_row_whose_task_is_gone_stops_blocking_placement() {
+        // Terminal states already clear their rows (`set_task_state`). The row
+        // that can still strand a path is one whose task no longer exists at
+        // all, so that is the case expiry must catch: it must not steer
+        // placement away from a path nobody holds.
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-stale-lease", "dir", "eix-stale")
+            .unwrap();
+        let live = task("live", "prj", vec![WriteIntent::whole("src/a.rs")]);
+        store.create_task(&live).unwrap();
+
+        // An orphan row: leased to a task id that has no row.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO task_leases (project_id, path, task_id, session_id, rented_at)
+                 VALUES ('prj', 'src/a.rs', 'ghost', 's-gone', 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.project_leases("prj").unwrap().len(), 1, "orphan row");
+
+        // Placement self-heals: the insert expires the orphan first, so the
+        // live task is not blocked by a task that does not exist.
+        let path = vec!["src/a.rs".to_string()];
+        assert_eq!(
+            store.lease_write_set("prj", "live", "s1", &path).unwrap(),
+            0,
+            "an orphan row must not block a live dispatch"
+        );
+        let leases = store.project_leases("prj").unwrap();
+        assert_eq!(leases.len(), 1, "{leases:?}");
+        assert_eq!(leases[0].1, "live", "the live task owns the only row");
+
+        // And a sweep reports what it cleared, idempotently.
+        store
+            .conn()
+            .execute(
+                "INSERT INTO task_leases (project_id, path, task_id, session_id, rented_at)
+                 VALUES ('prj', 'src/b.rs', 'ghost', 's-gone', 0)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(store.expire_task_leases().unwrap(), 1);
+        assert_eq!(store.expire_task_leases().unwrap(), 0);
+        // The live holder is untouched.
+        assert_eq!(store.project_leases("prj").unwrap().len(), 1);
+    }
+
+    #[test]
     fn a_queued_task_can_be_edited_but_a_running_one_cannot() {
         let store = Store::in_memory().unwrap();
         store

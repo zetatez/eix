@@ -13276,6 +13276,9 @@ impl Daemon {
         // thinks. Disjoint writes overlap; a busy file is retried briefly and
         // then reported as retryable, naming the holder.
         let mut write_permit = None;
+        // What to re-take if the write is paused for a human. Kept beside the
+        // permit so the escalation path can drop it and acquire it again.
+        let mut lock_spec: Option<(LockOwner, Vec<PathBuf>)> = None;
         if denial.is_none() && decision.risk.mutates_workspace() && tool != "write_stdin" {
             let task_id = self
                 .store
@@ -13293,6 +13296,7 @@ impl Daemon {
                 .try_acquire(&session.cwd, &paths, &owner, Duration::from_secs(2))
                 .await?;
             self.report_agent_lock(&session, tool, true);
+            lock_spec = Some((owner, paths));
             write_permit = Some(permit);
         }
         let mut sandboxed = false;
@@ -13373,10 +13377,26 @@ impl Daemon {
             && self.config.load().tools.sandbox == eix_core::SandboxMode::Auto
             && tools::sandbox_denial(&output)
         {
-            match self
+            // Escalation waits on the user reading a card, which can take far
+            // longer than the TTL. A permit must not be held across that: the
+            // file would be reclaimed while the owner sat blocked, and the
+            // retried command would then write it unlocked. Release first, take
+            // it again for the retry.
+            if write_permit.take().is_some() {
+                self.report_agent_lock(&session, tool, false);
+            }
+            let escalated = self
                 .escalate_exec(session_id, turn_id, call, &args, &decision, cancel)
-                .await?
-            {
+                .await?;
+            if let Some((owner, paths)) = lock_spec.clone() {
+                write_permit = Some(
+                    self.write_locks
+                        .try_acquire(&session.cwd, &paths, &owner, Duration::from_secs(2))
+                        .await?,
+                );
+                self.report_agent_lock(&session, tool, true);
+            }
+            match escalated {
                 Escalated::Retried(retried) => {
                     ok = retried.ok;
                     output = retried.output;
