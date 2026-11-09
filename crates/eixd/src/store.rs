@@ -1132,19 +1132,31 @@ impl Store {
         }))
     }
 
-    /// Paths a session applied a patch to at or after `since_ms`.
+    /// Paths a session applied a patch to in `since_ms..=until_ms`.
     ///
     /// Used after a task finishes to compare what the worker actually wrote
     /// with the write set the coordinator declared. Best effort: a malformed
     /// payload is skipped rather than failing the turn.
-    pub fn written_paths_since(&self, session_id: &str, since_ms: i64) -> Result<Vec<String>> {
+    ///
+    /// `until_ms` is the finishing task's own finish time. Several tasks run
+    /// back to back in one worker session, so a scan that only has a lower
+    /// bound also sees the next task's writes and charges them to this task.
+    /// Callers that really want the whole tail pass `i64::MAX`.
+    pub fn written_paths_since(
+        &self,
+        session_id: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<String>> {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT payload FROM events
-             WHERE session_id = ?1 AND kind = 'patch_applied' AND ts >= ?2
+             WHERE session_id = ?1 AND kind = 'patch_applied' AND ts >= ?2 AND ts <= ?3
              ORDER BY seq",
         )?;
-        let rows = stmt.query_map(params![session_id, since_ms], |row| row.get::<_, String>(0))?;
+        let rows = stmt.query_map(params![session_id, since_ms, until_ms], |row| {
+            row.get::<_, String>(0)
+        })?;
         let mut paths: Vec<String> = Vec::new();
         for row in rows {
             let payload = row?;
@@ -1152,6 +1164,12 @@ impl Store {
                 continue;
             };
             if let Some(path) = value.get("path").and_then(Value::as_str) {
+                // An empty path is not a write. `record_auto_patch` records a
+                // no-op patch with no path, and counting that as a write made
+                // the task audit flag a file the worker never touched.
+                if path.trim().is_empty() {
+                    continue;
+                }
                 if !paths.iter().any(|seen| seen == path) {
                     paths.push(path.to_string());
                 }
@@ -3517,6 +3535,47 @@ mod tests {
         assert_eq!(store.events("s1").unwrap().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn written_paths_respect_the_task_window() {
+        // Two tasks run back to back in one worker session. The audit for the
+        // first one must not see the second one's writes, and a no-op patch
+        // recorded with an empty path is not a write at all.
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        for (seq, ts, path) in [
+            (1u64, 1_000i64, "a.rs"),
+            (2, 2_000, "b.rs"),
+            (3, 3_000, ""),
+            (4, 4_000, "c.rs"),
+        ] {
+            let mut event = Event::new(
+                "s1",
+                seq,
+                EventKind::PatchApplied,
+                serde_json::json!({ "path": path }),
+            );
+            event.ts = ts;
+            store.insert_event(&event).unwrap();
+        }
+
+        // The first task's window stops at its own finish, so `c.rs` — written
+        // by the task that ran after it — is not charged to it.
+        assert_eq!(
+            store.written_paths_since("s1", 0, 2_000).unwrap(),
+            ["a.rs", "b.rs"]
+        );
+        // The second task sees only its own write.
+        assert_eq!(
+            store.written_paths_since("s1", 2_001, i64::MAX).unwrap(),
+            ["c.rs"]
+        );
+        // An empty recorded path never counts as a write.
+        assert_eq!(
+            store.written_paths_since("s1", 2_500, 3_500).unwrap(),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

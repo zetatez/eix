@@ -2041,7 +2041,10 @@ impl Daemon {
                     self.write_locks.release_owner(&updated.id, "");
                     let mut result = result.clone();
                     let extra = if updated.state == eix_core::TaskState::Done {
-                        self.task_scope_violations(&task)
+                        // Judge `updated`, not `task`: only the settled row
+                        // carries `finished_at`, which bounds the write scan to
+                        // this task's own turn window.
+                        self.task_scope_violations(&updated)
                     } else {
                         Vec::new()
                     };
@@ -7647,7 +7650,13 @@ impl Daemon {
         };
         let cwd = session.cwd;
         let since = task.started_at.unwrap_or(task.created_at);
-        let Ok(actual) = self.store.written_paths_since(session_id, since) else {
+        // Bound the scan at this task's own finish: several tasks run back to
+        // back in one worker session, and an open upper bound would charge the
+        // next task's writes to this one.
+        let Ok(actual) =
+            self.store
+                .written_paths_since(session_id, since, task.finished_at.unwrap_or(i64::MAX))
+        else {
             return Vec::new();
         };
         let declared: HashSet<PathBuf> = task
@@ -7655,14 +7664,7 @@ impl Daemon {
             .iter()
             .map(|intent| intent.path.clone())
             .collect();
-        actual
-            .into_iter()
-            .filter_map(|path| {
-                let relative = repo_relative(&cwd, std::path::Path::new(&path));
-                (!write_set_covers(&declared, &relative))
-                    .then(|| relative.to_string_lossy().to_string())
-            })
-            .collect()
+        scope_violations(&declared, &cwd, &actual)
     }
 
     /// The unfinished task this submission repeats, if any.
@@ -13471,8 +13473,14 @@ impl Daemon {
                 .map(str::to_string)
                 .or_else(|| auto_diff.as_deref().and_then(first_diff_path))
                 .unwrap_or_default();
-            let reason = decision.reason.clone();
-            self.record_auto_patch(session_id, call, &path, &reason, auto_diff.as_deref())?;
+            // A patch that names no file (an empty diff) is not a write.
+            // Recording it as `path: ""` made the finished-task audit report an
+            // out-of-scope path no worker ever touched. Skip the record only:
+            // the tool call itself still finishes normally.
+            if !path.trim().is_empty() {
+                let reason = decision.reason.clone();
+                self.record_auto_patch(session_id, call, &path, &reason, auto_diff.as_deref())?;
+            }
         }
 
         if let Some(hooked) = self
@@ -17632,6 +17640,22 @@ fn write_set_covers(declared: &HashSet<PathBuf>, path: &Path) -> bool {
     declared.contains(path) || declared.iter().any(|entry| path.starts_with(entry))
 }
 
+/// Written paths that fall outside a task's declared write set.
+///
+/// `actual` is what the session recorded, so two things must be dropped before
+/// comparing: an empty path (a no-op patch is not a write) and a path that only
+/// differs by spelling — `./a`, an absolute path, or a redundant separator —
+/// because those are the same file.
+fn scope_violations(declared: &HashSet<PathBuf>, cwd: &Path, actual: &[String]) -> Vec<String> {
+    actual
+        .iter()
+        .filter(|path| !path.trim().is_empty())
+        .map(|path| repo_relative(cwd, Path::new(path)))
+        .filter(|relative| !write_set_covers(declared, relative))
+        .map(|relative| relative.to_string_lossy().to_string())
+        .collect()
+}
+
 /// The one message a write-set violation shows, on the board and as an error.
 fn write_scope_violation(
     task_id: &str,
@@ -18677,12 +18701,20 @@ fn task_prompt(task: &eix_core::Task) -> String {
 }
 
 fn first_diff_path(diff: &str) -> Option<String> {
-    diff.lines().find_map(|line| {
-        let raw = line.strip_prefix("+++ ")?;
-        let raw = raw.split('\t').next().unwrap_or(raw).trim();
-        let path = raw.strip_prefix("b/").unwrap_or(raw);
-        (!path.is_empty() && path != "/dev/null").then(|| path.to_string())
-    })
+    let named = |prefix: &str| {
+        diff.lines().find_map(|line| {
+            let raw = line.strip_prefix(prefix)?;
+            let raw = raw.split('\t').next().unwrap_or(raw).trim();
+            let path = raw
+                .strip_prefix("a/")
+                .or_else(|| raw.strip_prefix("b/"))
+                .unwrap_or(raw);
+            (!path.is_empty() && path != "/dev/null").then(|| path.to_string())
+        })
+    };
+    // The post-image names the file, except for a delete, which renders as
+    // `+++ /dev/null`; its pre-image line still names what was removed.
+    named("+++ ").or_else(|| named("--- "))
 }
 
 /// Files a successful patch touched, for post-edit diagnostics.
@@ -20064,6 +20096,108 @@ mod tests {
     /// The declared write set as the scope check holds it.
     fn declared(paths: &[&str]) -> HashSet<PathBuf> {
         paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_noop_patch_record_is_not_an_out_of_scope_write() {
+        // The regression: `record_auto_patch` stored a patch with `path: ""`
+        // for a no-op, and the audit treated that empty string as a file. Three
+        // finished tasks were flagged while their commits stayed in scope.
+        let set = declared(&["crates/eixd/src/server.rs"]);
+        let cwd = Path::new("/repo");
+        assert!(
+            scope_violations(&set, cwd, &[String::new(), String::new()]).is_empty(),
+            "an empty recorded path is not a write"
+        );
+        // A real write in the same window is still judged normally.
+        assert_eq!(
+            scope_violations(
+                &set,
+                cwd,
+                &[String::new(), "crates/eixd/src/server.rs".into()]
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn two_tasks_in_one_session_do_not_borrow_each_others_writes() {
+        // Both tasks ran in session 54588324. Each one's declared set must
+        // account for its own writes; a path declared by neither is the only
+        // thing that may be reported.
+        let cwd = Path::new("/repo");
+        let first = declared(&["crates/eixd/src/server.rs", "crates/eixd/tests/e2e.rs"]);
+        let second = declared(&["crates/eixd/src/store.rs", "DESIGN.md"]);
+
+        let first_writes = vec!["crates/eixd/src/server.rs".to_string()];
+        let second_writes = vec!["crates/eixd/src/store.rs".to_string()];
+        assert!(scope_violations(&first, cwd, &first_writes).is_empty());
+        assert!(scope_violations(&second, cwd, &second_writes).is_empty());
+    }
+
+    #[test]
+    fn a_genuinely_out_of_scope_write_is_still_reported() {
+        // The protection must survive the fix.
+        let set = declared(&["crates/eixd/src/server.rs"]);
+        let cwd = Path::new("/repo");
+        let outside = scope_violations(&set, cwd, &["crates/eixd/Cargo.toml".to_string()]);
+        assert_eq!(outside, vec!["crates/eixd/Cargo.toml".to_string()]);
+
+        // And it still produces the actionable message from e25d5552.
+        let write_set = vec![eix_core::WriteIntent::whole("crates/eixd/src/server.rs")];
+        let message = write_scope_violation("task-9", &outside, &write_set);
+        assert!(message.contains("crates/eixd/Cargo.toml"), "{message}");
+        assert!(message.contains("crates/eixd/src/server.rs"), "{message}");
+        assert!(message.contains("add that exact path"), "{message}");
+    }
+
+    #[test]
+    fn path_spelling_differences_are_not_scope_violations() {
+        // Same file, different spelling: `./a`, an absolute path, a redundant
+        // separator. None of these is an out-of-scope write.
+        let set = declared(&["crates/eixd/src/server.rs"]);
+        let cwd = Path::new("/repo");
+        for spelled in [
+            "crates/eixd/src/server.rs",
+            "./crates/eixd/src/server.rs",
+            "/repo/crates/eixd/src/server.rs",
+            "crates/eixd//src/server.rs",
+        ] {
+            assert!(
+                scope_violations(&set, cwd, &[spelled.to_string()]).is_empty(),
+                "{spelled} names a declared file"
+            );
+        }
+    }
+
+    #[test]
+    fn a_directory_entry_still_covers_and_still_excludes() {
+        // e25d5552's membership rule must keep working through the audit.
+        let set = declared(&["crates/eixd/src/"]);
+        let cwd = Path::new("/repo");
+        assert!(scope_violations(&set, cwd, &["crates/eixd/src/server.rs".into()]).is_empty());
+        assert_eq!(
+            scope_violations(&set, cwd, &["crates/eixd/src2/foo.rs".into()]),
+            vec!["crates/eixd/src2/foo.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_deleted_file_is_recorded_under_its_own_name() {
+        // A delete renders as `+++ /dev/null`, so the post-image line names no
+        // file. Reading the pre-image keeps the record pointing at the path the
+        // worker removed instead of at nothing.
+        assert_eq!(
+            first_diff_path("--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-old\n"),
+            Some("gone.txt".to_string())
+        );
+        // An ordinary edit still comes from the post-image.
+        assert_eq!(
+            first_diff_path("--- a/kept.txt\n+++ b/kept.txt\n@@ -1 +1 @@\n-a\n+b\n"),
+            Some("kept.txt".to_string())
+        );
+        // A diff that names no file at all stays unnamed.
+        assert_eq!(first_diff_path("\n"), None);
     }
 
     #[test]
