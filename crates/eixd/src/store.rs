@@ -1196,6 +1196,9 @@ impl Store {
         session_id: &str,
         paths: &[String],
     ) -> Result<usize> {
+        // A stale row must not outlive its task: clear dead holders first, so
+        // the insert below sees only real competition.
+        self.expire_task_leases()?;
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let now = now_ms();
@@ -1221,6 +1224,27 @@ impl Store {
         }
         tx.commit()?;
         Ok(taken)
+    }
+
+    /// Drop leases whose holder is gone: a task row that no longer exists, or
+    /// a task that reached a terminal state.
+    ///
+    /// Placement only reads this table, so a stale row would steer every later
+    /// dispatch away from a path nobody is using. Returns how many rows went.
+    ///
+    /// Session liveness is deliberately not judged here: only the daemon knows
+    /// which sessions exist, and it releases them on deletion. A task id is
+    /// always meaningful, because a lease without its task can never be used.
+    pub fn expire_task_leases(&self) -> Result<usize> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM task_leases
+             WHERE task_id NOT IN (SELECT id FROM tasks)
+                OR task_id IN (SELECT id FROM tasks
+                               WHERE state NOT IN ('queued', 'running'))",
+            [],
+        )?;
+        Ok(changed)
     }
 
     /// Paths currently rented in a project, with the task holding each one.
