@@ -1000,8 +1000,6 @@ struct WriteLocks {
     /// map is the authority: admission is a change here, never a blocking wait
     /// on a per-file mutex, so a stuck holder can always be reclaimed.
     held: std::sync::Mutex<HashMap<PathBuf, HeldLock>>,
-    /// The one outstanding whole-directory write, shown as `*`.
-    directory: std::sync::Mutex<Option<DirectoryHold>>,
     /// TTL override for tests; zero means [`WRITE_LOCK_TTL`].
     ttl_ms: AtomicUsize,
 }
@@ -1020,26 +1018,18 @@ struct LockOwner {
 struct WritePermit<'a> {
     locks: &'a WriteLocks,
     paths: Vec<PathBuf>,
-    whole_directory: bool,
 }
 
 impl Drop for WritePermit<'_> {
     fn drop(&mut self) {
-        self.locks.release(&self.paths, self.whole_directory);
+        self.locks.release(&self.paths);
     }
 }
 
 /// Why an admission attempt did not grant the files.
 enum Admission {
     Granted,
-    Blocked {
-        path: PathBuf,
-        holder: String,
-    },
-    /// A whole-directory write is in progress, so a per-file write must wait.
-    DirectoryBlocked {
-        holder: String,
-    },
+    Blocked { path: PathBuf, holder: String },
 }
 
 impl WriteLocks {
@@ -1080,15 +1070,6 @@ impl WriteLocks {
         held
     }
 
-    /// Whether a whole-directory lock is outstanding, so a per-file write must
-    /// wait for it.
-    fn holds_directory(&self) -> bool {
-        self.directory
-            .lock()
-            .map(|hold| hold.is_some())
-            .unwrap_or(false)
-    }
-
     /// Take the per-file locks a write needs, or explain who holds them.
     ///
     /// All-or-nothing under one mutex: the files are either all granted right
@@ -1108,51 +1089,18 @@ impl WriteLocks {
             Ok(held) => held,
             Err(err) => err.into_inner(),
         };
-        let mut directory = match self.directory.lock() {
-            Ok(directory) => directory,
-            Err(err) => err.into_inner(),
-        };
         // Reclaim before judging, so a dead holder never blocks a live write.
-        expired(&mut held, &mut directory, now, &mut warnings);
+        expired(&mut held, now, &mut warnings);
 
+        // No concrete file named: a command whose targets cannot be proven, or
+        // a directory target. Locking the directory here would block every
+        // unrelated write beneath it, so take nothing. The file still cannot be
+        // written behind another worker's back — the concurrent writer holds its
+        // own concrete path — and this is the smallest lock that is still sound.
         if paths.is_empty() {
-            if let Some(hold) = directory.as_ref() {
-                if !hold.owner.same_owner(owner) {
-                    return (
-                        Admission::DirectoryBlocked {
-                            holder: hold.owner.label.clone(),
-                        },
-                        warnings,
-                    );
-                }
-            }
-            // A write whose paths could not be proven may touch any file, so it
-            // must also wait for the file writes in flight right now.
-            if let Some((_, lock)) = held.iter().find(|(_, lock)| !lock.owner.same_owner(owner)) {
-                return (
-                    Admission::DirectoryBlocked {
-                        holder: lock.owner.label.clone(),
-                    },
-                    warnings,
-                );
-            }
-            *directory = Some(DirectoryHold {
-                owner: owner.clone(),
-                deadline: now + self.ttl(),
-            });
             return (Admission::Granted, warnings);
         }
 
-        if let Some(hold) = directory.as_ref() {
-            if !hold.owner.same_owner(owner) {
-                return (
-                    Admission::DirectoryBlocked {
-                        holder: hold.owner.label.clone(),
-                    },
-                    warnings,
-                );
-            }
-        }
         // Judge the whole set first: nothing is taken unless everything is free.
         for path in paths {
             if let Some(lock) = held.get(path) {
@@ -1193,22 +1141,12 @@ impl WriteLocks {
     }
 
     /// Build the permit for an admission that already succeeded.
-    fn granted(&self, paths: Vec<PathBuf>, whole_directory: bool) -> WritePermit<'_> {
-        WritePermit {
-            locks: self,
-            paths,
-            whole_directory,
-        }
+    fn granted(&self, paths: Vec<PathBuf>) -> WritePermit<'_> {
+        WritePermit { locks: self, paths }
     }
 
     /// Drop one reference to each path; the last one frees it.
-    fn release(&self, paths: &[PathBuf], whole_directory: bool) {
-        if whole_directory {
-            if let Ok(mut directory) = self.directory.lock() {
-                *directory = None;
-            }
-            return;
-        }
+    fn release(&self, paths: &[PathBuf]) {
         if let Ok(mut held) = self.held.lock() {
             for path in paths {
                 if let Some(lock) = held.get_mut(path) {
@@ -1238,14 +1176,6 @@ impl WriteLocks {
                 !mine
             });
         }
-        if let Ok(mut directory) = self.directory.lock() {
-            if directory.as_ref().is_some_and(|hold| {
-                (!session_id.is_empty() && hold.owner.session_id == session_id)
-                    || (!task_id.is_empty() && hold.owner.task_id == task_id)
-            }) {
-                *directory = None;
-            }
-        }
         released
     }
 
@@ -1257,22 +1187,20 @@ impl WriteLocks {
         let now = Instant::now();
         let mut warnings = Vec::new();
         if let Ok(mut held) = self.held.lock() {
-            if let Ok(mut directory) = self.directory.lock() {
-                expired(&mut held, &mut directory, now, &mut warnings);
-                let warn_after = self.warn_after();
-                for (path, lock) in held.iter_mut() {
-                    // Time left before the deadline; a healthy slow write is
-                    // reported once when only a third of the TTL remains.
-                    let left = lock.deadline.saturating_duration_since(now);
-                    if !lock.warned && left <= self.ttl().saturating_sub(warn_after) {
-                        lock.warned = true;
-                        warnings.push(format!(
-                            "write lock on {} held by task {} (session {}) is near its TTL; still healthy",
-                            path.display(),
-                            lock.owner.task_id,
-                            &lock.owner.session_id[..lock.owner.session_id.len().min(8)]
-                        ));
-                    }
+            expired(&mut held, now, &mut warnings);
+            let warn_after = self.warn_after();
+            for (path, lock) in held.iter_mut() {
+                // Time left before the deadline; a healthy slow write is
+                // reported once when only a third of the TTL remains.
+                let left = lock.deadline.saturating_duration_since(now);
+                if !lock.warned && left <= self.ttl().saturating_sub(warn_after) {
+                    lock.warned = true;
+                    warnings.push(format!(
+                        "write lock on {} held by task {} (session {}) is near its TTL; still healthy",
+                        path.display(),
+                        lock.owner.task_id,
+                        &lock.owner.session_id[..lock.owner.session_id.len().min(8)]
+                    ));
                 }
             }
         }
@@ -1290,7 +1218,6 @@ impl WriteLocks {
         // Normalise first: `./a` and `a`, `a/b` and `a//b` must be one key, or
         // two callers could name the same file differently and both proceed.
         let paths = normalize_lock_paths(cwd, paths);
-        let whole_directory = paths.is_empty();
         let deadline = tokio::time::Instant::now() + wait;
         let mut backoff = Duration::from_millis(20);
         loop {
@@ -1299,19 +1226,12 @@ impl WriteLocks {
                 eprintln!("eixd: {warning}");
             }
             match admission {
-                Admission::Granted => return Ok(self.granted(paths, whole_directory)),
+                Admission::Granted => return Ok(self.granted(paths)),
                 Admission::Blocked { path, holder } => {
                     if tokio::time::Instant::now() >= deadline {
                         anyhow::bail!(
                             "{} is being written by {holder} right now; retry this write in a moment",
                             path.display()
-                        );
-                    }
-                }
-                Admission::DirectoryBlocked { holder } => {
-                    if tokio::time::Instant::now() >= deadline {
-                        anyhow::bail!(
-                            "another write by {holder} holds the whole directory right now; retry this write in a moment"
                         );
                     }
                 }
@@ -1322,19 +1242,8 @@ impl WriteLocks {
     }
 }
 
-/// A whole-directory write: it excludes every per-file write in the checkout.
-struct DirectoryHold {
-    owner: LockOwner,
-    deadline: Instant,
-}
-
 /// Remove every hold past its deadline, recording why.
-fn expired(
-    held: &mut HashMap<PathBuf, HeldLock>,
-    directory: &mut Option<DirectoryHold>,
-    now: Instant,
-    warnings: &mut Vec<String>,
-) {
+fn expired(held: &mut HashMap<PathBuf, HeldLock>, now: Instant, warnings: &mut Vec<String>) {
     held.retain(|path, lock| {
         if now < lock.deadline {
             return true;
@@ -1348,15 +1257,6 @@ fn expired(
         ));
         false
     });
-    if directory.as_ref().is_some_and(|hold| now >= hold.deadline) {
-        if let Some(hold) = directory.take() {
-            warnings.push(format!(
-                "reclaimed whole-directory write lock held by task {} (session {})",
-                hold.owner.task_id,
-                &hold.owner.session_id[..hold.owner.session_id.len().min(8)]
-            ));
-        }
-    }
 }
 
 /// One stable key per file: absolute, `./` and `//` folded away.
@@ -3882,9 +3782,6 @@ impl Daemon {
                     &owner.task_id[..owner.task_id.len().min(8)]
                 ));
             }
-        }
-        if self.write_locks.holds_directory() {
-            out.push_str("\n- * · a whole-directory write is in progress");
         }
         let blocked = self.store.sessions_for_project(project_id)?;
         let has_worker = blocked
@@ -20055,42 +19952,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_whole_directory_write_excludes_file_writes_until_it_ends() {
+    async fn an_unprovable_write_takes_no_lock_and_blocks_nobody() {
+        // The user-visible bug: a command whose targets could not be proven was
+        // admitted with an empty path list, which used to become a whole-
+        // directory lock. Every unrelated file beneath it then refused writes.
+        // No directory key may ever be stored, and no write may be refused
+        // because of one.
         let locks = WriteLocks::default();
         let cwd = Path::new("/workspace");
-        let targets = [cwd.join("a")];
+        let unrelated = [cwd.join("other.rs")];
 
-        // A file write in flight makes a directory write wait, and be refused
-        // when the wait runs out; it never blocks the runtime.
-        let first = locks
-            .try_acquire(cwd, &targets, &owner("t1"), Duration::from_millis(50))
+        let bulk = locks
+            .try_acquire(cwd, &[], &owner("bulk-task"), Duration::from_millis(50))
             .await
-            .expect("a is free");
-        let refused = locks
-            .try_acquire(cwd, &[], &owner("t2"), Duration::from_millis(30))
-            .await;
-        assert!(refused.is_err(), "a directory write must wait for a file");
-        drop(first);
+            .expect("an unprovable write is admitted instead of locking the tree");
+        let keys: Vec<String> = locks
+            .held_paths()
+            .into_iter()
+            .map(|(path, _)| path.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            keys.is_empty(),
+            "a directory target must not store any lock key: {keys:?}"
+        );
 
-        // A directory write in flight excludes every file write.
-        let exclusive = locks
-            .try_acquire(cwd, &[], &owner("t2"), Duration::from_millis(50))
-            .await
-            .expect("the directory is free");
-        assert!(locks.holds_directory());
-        let refused = locks
-            .try_acquire(cwd, &targets, &owner("t3"), Duration::from_millis(30))
-            .await;
-        assert!(refused.is_err(), "a file write must wait for the directory");
-        drop(exclusive);
-        assert!(!locks.holds_directory());
-
-        // Once released, the file is writable again.
+        // A different task writing a concrete file is not blocked, and is not
+        // told anything about a directory.
         let file = locks
-            .try_acquire(cwd, &targets, &owner("t3"), Duration::from_millis(50))
+            .try_acquire(
+                cwd,
+                &unrelated,
+                &owner("other-task"),
+                Duration::from_millis(50),
+            )
             .await
-            .expect("the file is free after the directory write ends");
+            .expect("an unrelated file stays writable while a bulk write runs");
+        assert_eq!(locks.held_paths().len(), 1);
         drop(file);
+        drop(bulk);
+        assert!(locks.held_paths().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_tasks_write_different_files_under_one_declared_directory() {
+        // The exact reported case: both tasks declare the directory
+        // `crates/eixd/src/`, and each writes a different file in it. The
+        // directory is a permission, never a lock key, so both proceed.
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let declared = ["crates/eixd/src/"];
+
+        // Each writer locks the concrete file it actually writes.
+        let first = locks
+            .try_acquire(
+                cwd,
+                &[cwd.join("crates/eixd/src/server.rs")],
+                &owner("t1"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("server.rs is free");
+        let second = locks
+            .try_acquire(
+                cwd,
+                &[cwd.join("crates/eixd/src/tools.rs")],
+                &owner("t2"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("a different file in the same directory must not be blocked");
+
+        let held: Vec<String> = locks
+            .held_paths()
+            .into_iter()
+            .map(|(path, _)| path.to_string_lossy().to_string())
+            .collect();
+        assert!(
+            held.iter().all(|path| path.ends_with(".rs")),
+            "only concrete files are locked: {held:?}"
+        );
+        assert_eq!(held.len(), 2);
+        // The directory itself was never the key.
+        assert!(
+            !held.iter().any(|path| path.ends_with("src/")),
+            "a declared directory must not become a lock key: {held:?}"
+        );
+        // The declared directory still governs permission.
+        assert!(write_set_covers(
+            &declared.iter().map(PathBuf::from).collect(),
+            Path::new("crates/eixd/src/server.rs")
+        ));
+        drop(first);
+        drop(second);
+    }
+
+    #[tokio::test]
+    async fn the_same_file_still_reports_per_file_contention() {
+        // The directory bug is gone; the real guarantee is not.
+        let locks = WriteLocks::default();
+        let cwd = Path::new("/workspace");
+        let target = cwd.join("crates/eixd/src/server.rs");
+        let held = locks
+            .try_acquire(
+                cwd,
+                std::slice::from_ref(&target),
+                &owner("t1"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("the file is free");
+        let err = match locks
+            .try_acquire(
+                cwd,
+                std::slice::from_ref(&target),
+                &owner("t2"),
+                Duration::from_millis(30),
+            )
+            .await
+        {
+            Ok(_) => panic!("two workers must not write one file at once"),
+            Err(err) => err,
+        };
+        let message = err.to_string();
+        assert!(message.contains("server.rs"), "names the file: {message}");
+        assert!(message.contains("t1"), "names the holder: {message}");
+        assert!(message.contains("retry"), "is retryable: {message}");
+        assert!(
+            !message.contains("directory"),
+            "a per-file conflict must not blame a directory: {message}"
+        );
+        drop(held);
     }
 
     /// The declared write set as the scope check holds it.
