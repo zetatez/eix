@@ -15409,7 +15409,12 @@ async fn a_patch_outside_the_declared_write_set_is_refused() -> anyhow::Result<(
             // file and the worker's turn surfaces the refusal instead.
             let error = notification.params["error"].as_str().unwrap_or_default();
             assert!(
-                error.contains("declared a write set"),
+                error.contains("cannot write") && error.contains("allowed.txt"),
+                "the refusal must name the path and the declared set: {}",
+                notification.params["error"]
+            );
+            assert!(
+                error.contains("add that exact path"),
                 "turn error was: {}",
                 notification.params["error"]
             );

@@ -7197,7 +7197,7 @@ impl Daemon {
         let outside: Vec<String> = paths
             .iter()
             .map(|path| repo_relative(cwd, path))
-            .filter(|path| !declared.contains(path))
+            .filter(|path| !write_set_covers(&declared, path))
             .map(|path| path.to_string_lossy().to_string())
             .collect();
         if outside.is_empty() {
@@ -7205,12 +7205,7 @@ impl Daemon {
         }
         Err(rpc(
             "out_of_scope",
-            format!(
-                "task {} declared a write set that does not include {}; cancel and respawn it \
-                 with those paths, or edit only the declared files",
-                task.id,
-                outside.join(", ")
-            ),
+            write_scope_violation(&task.id, &outside, &task.write_set),
         ))
     }
 
@@ -7240,7 +7235,8 @@ impl Daemon {
             .into_iter()
             .filter_map(|path| {
                 let relative = repo_relative(&cwd, std::path::Path::new(&path));
-                (!declared.contains(&relative)).then(|| relative.to_string_lossy().to_string())
+                (!write_set_covers(&declared, &relative))
+                    .then(|| relative.to_string_lossy().to_string())
             })
             .collect()
     }
@@ -17164,6 +17160,45 @@ fn share_images(share_id: &str, images: &[ImageAttachment]) -> Vec<ShareImage> {
         .collect()
 }
 
+/// Whether a task's declared write set covers `path`.
+///
+/// An entry is either a file or a directory. A directory covers everything
+/// beneath it, with or without a trailing `/`: a writable path that names a
+/// directory cannot stand for a file. The match goes through path components,
+/// so `src` covers `src/a.rs` but never the sibling `src2/a.rs` or the file
+/// `srcgen.rs`.
+fn write_set_covers(declared: &HashSet<PathBuf>, path: &Path) -> bool {
+    declared.contains(path) || declared.iter().any(|entry| path.starts_with(entry))
+}
+
+/// The one message a write-set violation shows, on the board and as an error.
+fn write_scope_violation(
+    task_id: &str,
+    outside: &[String],
+    write_set: &[eix_core::WriteIntent],
+) -> String {
+    const PREVIEW: usize = 8;
+    let mut declared: Vec<String> = write_set
+        .iter()
+        .take(PREVIEW)
+        .map(|intent| intent.path.display().to_string())
+        .collect();
+    if write_set.len() > PREVIEW {
+        declared.push(format!("+{} more", write_set.len() - PREVIEW));
+    }
+    let declared = if declared.is_empty() {
+        "nothing".to_string()
+    } else {
+        declared.join(", ")
+    };
+    format!(
+        "task {task_id} cannot write {}: the task declared {declared}. A declared directory covers \
+         the files under it; add that exact path to the task's write set, or write only within the \
+         declared paths",
+        outside.join(", ")
+    )
+}
+
 fn is_blob_id(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
@@ -19137,6 +19172,85 @@ mod tests {
         drop(exclusive);
         let file = locks.acquire(cwd, &targets).await;
         drop(file);
+    }
+
+    /// The declared write set as the scope check holds it.
+    fn declared(paths: &[&str]) -> HashSet<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_declared_directory_covers_the_files_beneath_it() {
+        let set = declared(&["crates/eixd/src/"]);
+        assert!(write_set_covers(
+            &set,
+            Path::new("crates/eixd/src/server.rs")
+        ));
+        assert!(write_set_covers(&set, Path::new("crates/eixd/src/a/b.rs")));
+        // The separator is part of the rule: a sibling directory that merely
+        // shares the prefix is still outside.
+        assert!(!write_set_covers(
+            &set,
+            Path::new("crates/eixd/src2/foo.rs")
+        ));
+        assert!(!write_set_covers(&set, Path::new("crates/eixd/Cargo.toml")));
+        assert!(!write_set_covers(
+            &set,
+            Path::new("crates/eix-core/src/lib.rs")
+        ));
+    }
+
+    #[test]
+    fn a_declared_directory_without_a_trailing_slash_still_covers_files() {
+        let set = declared(&["crates/eixd/src"]);
+        assert!(write_set_covers(
+            &set,
+            Path::new("crates/eixd/src/server.rs")
+        ));
+        assert!(write_set_covers(&set, Path::new("crates/eixd/src/a/b.rs")));
+        // A file whose name only starts with the directory name is a sibling,
+        // not a child.
+        assert!(!write_set_covers(&set, Path::new("crates/eixd/srcgen.rs")));
+        assert!(!write_set_covers(
+            &set,
+            Path::new("crates/eixd/srcfoo/x.rs")
+        ));
+    }
+
+    #[test]
+    fn an_exact_file_entry_covers_only_that_file() {
+        let set = declared(&["crates/eixd/src/server.rs"]);
+        assert!(write_set_covers(
+            &set,
+            Path::new("crates/eixd/src/server.rs")
+        ));
+        assert!(!write_set_covers(
+            &set,
+            Path::new("crates/eixd/src/tools.rs")
+        ));
+    }
+
+    #[test]
+    fn the_violation_message_names_the_path_and_the_declared_set() {
+        let write_set = vec![
+            eix_core::WriteIntent::whole("crates/eixd/src/"),
+            eix_core::WriteIntent::whole("DESIGN.md"),
+        ];
+        let message = write_scope_violation(
+            "task-1",
+            &["crates/eixd/Cargo.toml".to_string()],
+            &write_set,
+        );
+        assert!(message.contains("crates/eixd/Cargo.toml"), "{message}");
+        assert!(message.contains("crates/eixd/src/"), "{message}");
+        assert!(message.contains("DESIGN.md"), "{message}");
+        assert!(
+            message.contains("add that exact path"),
+            "the message must say how to fix it: {message}"
+        );
+        // The board shows this string, so it must not leak RPC internals.
+        assert!(!message.contains("write_set"), "{message}");
+        assert!(!message.contains("out_of_scope"), "{message}");
     }
 
     fn process(id: &str, command: &str, cwd: &str, status: ProcessStatus) -> ProcessInfo {
