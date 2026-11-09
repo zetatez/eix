@@ -14548,7 +14548,7 @@ async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done() -> anyhow::
 }
 
 #[tokio::test]
-async fn a_finished_batch_wakes_the_coordinator_once() -> anyhow::Result<()> {
+async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-one-wake");
     std::fs::create_dir_all(&dir)?;
 
@@ -14599,8 +14599,8 @@ async fn a_finished_batch_wakes_the_coordinator_once() -> anyhow::Result<()> {
         wait_for_task_state(&mut client, &project_id, id, eix_core::TaskState::Done).await?;
     }
 
-    // The coordinator was woken once, after the batch settled; it must not
-    // have received a turn for the first task while the second was still queued.
+    // Each task is relayed as it finishes, so the coordinator hears about the
+    // work instead of waiting for the whole batch to settle.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -14630,21 +14630,156 @@ async fn a_finished_batch_wakes_the_coordinator_once() -> anyhow::Result<()> {
         })
         .filter(|text| text.contains("Finished work follows"))
         .collect();
+    // One wake per finished task, or one wake listing each separately; either
+    // way no report collapses into an undifferentiated blob.
+    assert!(!wakes.is_empty(), "the finished tasks were never relayed");
+    let relayed = wakes.join("\n");
+    assert!(
+        relayed.contains("write a") && relayed.contains("write b"),
+        "the wake prompts must carry every finished task: {wakes:?}"
+    );
+    for wake in &wakes {
+        assert!(
+            wake.contains("one summary per task"),
+            "each relay must ask for one summary per task: {wake}"
+        );
+        assert!(
+            wake.contains("do not inspect the repository")
+                && wake.contains("Do not call `list_tasks`"),
+            "the wake prompt must forbid re-checking: {wake}"
+        );
+    }
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// A task that finishes while another is still queued is relayed on its own:
+/// the coordinator no longer waits for the whole batch to drain.
+#[tokio::test]
+async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::Result<()> {
+    let dir = temp_dir("coordinator-relay-while-queued");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created.session.project_id.clone().expect("project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let coordinator_id = projects
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+        .and_then(|project| project.coordinator_id.clone())
+        .expect("coordinator");
+
+    // Park a task on the board before the working task is dispatched, so the
+    // board is never empty while the relay is built. `auto_dispatch: false`
+    // leaves it Queued: only the dispatcher would pick it up.
+    let parked: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "stays queued",
+                "body": "Never dispatched in this test.",
+                "write_set": [{"path": "b.txt"}],
+                "auto_dispatch": false,
+            }),
+        )
+        .await?;
+
+    let finishing: eix_core::TaskResult = client
+        .request(
+            "task.create",
+            json!({
+                "project_id": project_id,
+                "title": "finishes first",
+                "body": "Write the file.",
+                "write_set": [{"path": "a.txt"}],
+                "auto_dispatch": true,
+            }),
+        )
+        .await?;
+    wait_for_task_state(
+        &mut client,
+        &project_id,
+        &finishing.task.id,
+        eix_core::TaskState::Done,
+    )
+    .await?;
+
+    // The other task is still queued, so a relay here cannot have waited for
+    // an empty board.
+    let listed: eix_core::TaskList = client
+        .request("task.list", json!({"project_id": project_id}))
+        .await?;
+    let parked_state = listed
+        .tasks
+        .iter()
+        .find(|task| task.id == parked.task.id)
+        .map(|task| task.state);
     assert_eq!(
-        wakes.len(),
-        1,
-        "a finished batch must wake the coordinator once"
+        parked_state,
+        Some(eix_core::TaskState::Queued),
+        "the parked task must still be queued when the finished one is relayed"
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(!remaining.is_zero(), "the finished task was never relayed");
+        let notification = tokio::time::timeout(remaining, client.next_notification()).await??;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == coordinator_id.as_str()
+        {
+            break;
+        }
+    }
+
+    let attached: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": coordinator_id, "tail": 200}),
+        )
+        .await?;
+    let wakes: Vec<String> = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::UserMessage)
+        .filter_map(|event| {
+            serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
+                .ok()
+                .map(|payload| payload.text)
+        })
+        .filter(|text| text.contains("Finished work follows"))
+        .collect();
+    assert!(
+        wakes.iter().any(|wake| wake.contains("finishes first")),
+        "the relay must carry the finished task's report: {wakes:?}"
     );
     assert!(
-        wakes[0].contains("write a") && wakes[0].contains("write b"),
-        "the wake prompt must carry every finished task: {}",
-        wakes[0]
-    );
-    assert!(
-        wakes[0].contains("do not inspect the repository")
-            && wakes[0].contains("Do not call `list_tasks`"),
-        "the wake prompt must forbid re-checking: {}",
-        wakes[0]
+        wakes
+            .iter()
+            .any(|wake| wake.contains("one summary per task")),
+        "the relay must ask for one summary per task: {wakes:?}"
     );
 
     daemon.abort();

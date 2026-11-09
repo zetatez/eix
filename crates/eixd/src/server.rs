@@ -1680,10 +1680,9 @@ impl Daemon {
                     }
                     if updated.state == eix_core::TaskState::Done {
                         if extra.is_empty() {
-                            // Announce the outcome once, but only wake the
-                            // coordinator when the whole batch is settled:
-                            // waking per task makes it check work that is still
-                            // running.
+                            // Relay this outcome now: one finished task is
+                            // enough to summarize, and waking per task keeps the
+                            // user from waiting on the whole batch.
                             self.note_project_task_settled(
                                 &task.project_id,
                                 &format!("task finished: {}", task.title),
@@ -3225,7 +3224,8 @@ impl Daemon {
             WakeReason::Report => {
                 "Finished work follows. The worker's report is the evidence; the daemon already \
                  checked the write scope, so do not inspect the repository, call `list_tasks`, or \
-                 spawn a verification task. Reply to the user with the outcome, then stop."
+                 spawn a verification task. Summarize each task below separately, one summary per \
+                 task, then stop."
                     .to_string()
             }
             WakeReason::Act => {
@@ -3484,9 +3484,10 @@ impl Daemon {
             "\n\nDo not poll: a queued or running task will wake you when it reaches a terminal \
              state, so end the turn instead of calling `list_tasks` again or spawning a task that \
              waits or polls. Answer a progress question from this board; use `list_tasks` only \
-             when the user asks for detail that is not shown here. If nothing is queued or running, \
-             summarize the finished results and stop: do not open another verification round for \
-             work that is already Done. Otherwise dispatch queued work with `route_task`, add a \
+             when the user asks for detail that is not shown here. Summarize each finished result \
+             as it arrives, one summary per task, then stop: do not open another verification \
+             round for work that is already Done, and do not wait for the other dispatched tasks \
+             before reporting this one. Otherwise dispatch queued work with `route_task`, add a \
              task with `spawn_task`, cancel a mistaken or stuck task with `cancel_task`, or record \
              status with `report`. Do not edit files.",
         );
@@ -7696,32 +7697,17 @@ impl Daemon {
             .send((project_id.to_string(), WakeReason::Act));
     }
 
-    /// Record a finished task, but wake the coordinator only when the project
-    /// has no queued or running work left.
+    /// Record a finished task and relay it to the coordinator right away.
     ///
-    /// Waking after every task in a batch makes the coordinator read a board
-    /// that is still moving and spawn follow-up checks. One wake at the end of
-    /// the batch is enough; the board then shows every result at once.
+    /// Each task is relayed the moment it reaches a terminal state, even while
+    /// other dispatched tasks are still queued or running: the user wants that
+    /// one outcome summarized now, not a single summary once the batch drains.
     fn note_project_task_settled(&self, project_id: &str, text: &str) {
         self.append_project_note(project_id, text);
-        let unfinished = self
-            .store
-            .list_tasks(project_id)
-            .map(|tasks| {
-                tasks.iter().any(|task| {
-                    matches!(
-                        task.state,
-                        eix_core::TaskState::Queued | eix_core::TaskState::Running
-                    )
-                })
-            })
-            // An unreadable board must not strand the result.
-            .unwrap_or(false);
-        if !unfinished {
-            let _ = self
-                .project_wake
-                .send((project_id.to_string(), WakeReason::Report));
-        }
+        // Always wake: an unreadable board must not strand the result either.
+        let _ = self
+            .project_wake
+            .send((project_id.to_string(), WakeReason::Report));
     }
 
     /// Tell a project's coordinator that a worker is blocked on a card.
@@ -18858,8 +18844,9 @@ fn coordinator_note(config: &Config) -> String {
          work, and do not spawn a second verification task when the worker already ran the commands \
          and reported their exit status. Only create a follow-up when the result reveals a genuinely \
          new decision or when verification failed; include that failure in the new body. A Done \
-         task with a report and exit status is finished: do not re-check it. When the board has no \
-         queued or running tasks, summarize the outcome for the user and end the turn.\n\
+         task with a report and exit status is finished: do not re-check it. Summarize each \
+         finished task as soon as it is relayed, one summary per task, and end the turn: never \
+         wait for the remaining dispatched tasks before reporting the one that just finished.\n\
          After dispatching, stop. A queued or running task wakes you when it reaches a terminal \
          state, so do not poll: never call `list_tasks` repeatedly in one turn, and never spawn a \
          task whose job is to wait, sleep, or poll another task. If the user asks for progress, \
