@@ -504,6 +504,13 @@ pub fn focus_border_set() -> BorderSet<'static> {
     }
 }
 
+/// Kitty's Unicode placeholder scalars. Image cells carry `U+10EEEE` (the
+/// first cell of a row also carries the row/column diacritics) and the
+/// terminal swaps those cells for the graphics placement. It lives in a
+/// private-use block, so blanking it as a missing glyph would erase all but
+/// the first column of every image.
+const KITTY_PLACEHOLDER: char = '\u{10EEEE}';
+
 /// Last line of defence, run once per frame. Private-use scalars never reach
 /// the terminal: a codepoint the font does not carry is exactly the `.notdef`
 /// box. In the ASCII set every decorative rune is transliterated, so chrome
@@ -517,8 +524,13 @@ pub fn sanitize(buffer: &mut ratatui::buffer::Buffer) {
             let Some(ch) = symbol.chars().next() else {
                 continue;
             };
+            if ch == KITTY_PLACEHOLDER {
+                // A graphics placeholder, with or without row/column
+                // diacritics: the terminal owns this cell.
+                continue;
+            }
             if symbol.chars().count() != 1 {
-                // A grapheme cluster or an image placeholder: leave it alone.
+                // A grapheme cluster: leave it alone.
                 continue;
             }
             if is_private_use(ch) {
@@ -796,5 +808,27 @@ mod tests {
             ASCII_MODE
         );
         assert_eq!(resolve(&forced, lookup(&[("LANG", "C")])).0, UNICODE_MODE);
+    }
+
+    #[test]
+    fn sanitize_keeps_kitty_image_placeholders() {
+        let mut buffer = ratatui::buffer::Buffer::empty(ratatui::layout::Rect::new(0, 0, 4, 1));
+        // A bare continuation cell and a cell that also carries the
+        // row/column diacritics, as ratatui-image writes them.
+        buffer[(0, 0)].set_symbol("\u{10EEEE}");
+        buffer[(1, 0)].set_symbol("\u{10EEEE}\u{0305}\u{0305}\u{0305}");
+        // A Nerd Font icon is still a missing glyph and must be blanked.
+        buffer[(2, 0)].set_symbol("\u{f09d1}");
+        buffer[(3, 0)].set_symbol("x");
+
+        sanitize(&mut buffer);
+
+        assert_eq!(buffer[(0, 0)].symbol(), "\u{10EEEE}");
+        assert_eq!(
+            buffer[(1, 0)].symbol(),
+            "\u{10EEEE}\u{0305}\u{0305}\u{0305}"
+        );
+        assert_eq!(buffer[(2, 0)].symbol(), " ");
+        assert_eq!(buffer[(3, 0)].symbol(), "x");
     }
 }

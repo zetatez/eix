@@ -1280,7 +1280,7 @@ fn text_class(text: &str) -> SpaceClass {
 fn layout_fraction(numerator: MBox, denominator: MBox, style: Style) -> MBox {
     let width = numerator.width.max(denominator.width) + 2;
     let mut rows = center_rows(&numerator.rows, width, style);
-    rows.push(vec![Cell::new("─".repeat(width), style)]);
+    rows.push(vec![Cell::new(glyphs::repeat_to("─", width), style)]);
     rows.extend(center_rows(&denominator.rows, width, style));
     let baseline = numerator.rows.len();
     MBox {
@@ -1296,7 +1296,10 @@ fn layout_sqrt(index: Option<MBox>, body: MBox, style: Style) -> MBox {
     }
     let index_height = index.as_ref().map_or(0, |part| part.rows.len());
     let index_width = index.as_ref().map_or(0, |part| part.width);
-    let width = index_width + body.width + 1;
+    // The radical column is one glyph wide, but an east-asian-ambiguous `√`
+    // takes two cells in a CJK font. Measure it instead of assuming one.
+    let radical_width = glyphs::char_width('√').max(glyphs::char_width('│')).max(1);
+    let width = index_width + radical_width + body.width;
     let mut rows = Vec::new();
     if let Some(index) = &index {
         for row in &index.rows {
@@ -1305,8 +1308,8 @@ fn layout_sqrt(index: Option<MBox>, body: MBox, style: Style) -> MBox {
             rows.push(line);
         }
     }
-    let mut top = blank_row(index_width + 1, style);
-    top.push(Cell::new("─".repeat(body.width), style));
+    let mut top = blank_row(index_width + radical_width, style);
+    top.push(Cell::new(glyphs::repeat_to("─", body.width), style));
     pad_row(&mut top, width, style);
     rows.push(top);
     for (line_index, row) in body.rows.iter().enumerate() {
@@ -1317,6 +1320,10 @@ fn layout_sqrt(index: Option<MBox>, body: MBox, style: Style) -> MBox {
         };
         let mut line = blank_row(index_width, style);
         line.push(Cell::new(prefix, style));
+        line.extend(blank_row(
+            radical_width.saturating_sub(glyphs::width(prefix)),
+            style,
+        ));
         line.extend(row.iter().cloned());
         pad_row(&mut line, width, style);
         rows.push(line);
@@ -1522,25 +1529,39 @@ fn layout_boxed(body: MBox, style: Style) -> MBox {
         return MBox::empty();
     }
     let inner = body.width.max(1);
-    let mut rows = vec![vec![Cell::new(format!("┌{}┐", "─".repeat(inner)), style)]];
+    // Box-drawing runes are east-asian ambiguous: a CJK font paints `│` two
+    // cells wide, so the frame width must follow the measured corner width
+    // instead of assuming one cell per border.
+    let edge = glyphs::char_width('│').max(1);
+    let width = edge * 2 + inner;
+    let mut top = vec![Cell::new("┌", style)];
+    top.push(Cell::new(glyphs::repeat_to("─", inner), style));
+    top.push(Cell::new("┐", style));
+    pad_row(&mut top, width, style);
+    let mut rows = vec![top];
     for row in &body.rows {
         let mut line = vec![Cell::new("│", style)];
         let mut row = row.clone();
         pad_row(&mut row, inner, style);
         line.extend(row);
         line.push(Cell::new("│", style));
+        pad_row(&mut line, width, style);
         rows.push(line);
     }
-    rows.push(vec![Cell::new(format!("└{}┘", "─".repeat(inner)), style)]);
+    let mut bottom = vec![Cell::new("└", style)];
+    bottom.push(Cell::new(glyphs::repeat_to("─", inner), style));
+    bottom.push(Cell::new("┘", style));
+    pad_row(&mut bottom, width, style);
+    rows.push(bottom);
     MBox {
         rows,
         baseline: body.baseline + 1,
-        width: inner + 2,
+        width,
     }
 }
 
 fn accent_row(mut body: MBox, style: Style, mark: &str, over: bool) -> MBox {
-    let bar = vec![Cell::new(mark.repeat(body.width.max(1)), style)];
+    let bar = vec![Cell::new(glyphs::repeat_to(mark, body.width.max(1)), style)];
     if over {
         let mut rows = vec![bar];
         rows.extend(body.rows);

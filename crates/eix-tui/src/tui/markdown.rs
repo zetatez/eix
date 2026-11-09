@@ -228,6 +228,8 @@ impl Renderer {
     }
 
     fn run(&mut self, text: &str) {
+        let normalized = normalize_tex_delimiters(text);
+        let text = normalized.as_ref();
         let options = Options::ENABLE_TABLES
             | Options::ENABLE_STRIKETHROUGH
             | Options::ENABLE_TASKLISTS
@@ -1851,6 +1853,92 @@ fn dim(theme: Theme) -> Style {
 
 // ----- TeX to Unicode -----------------------------------------------------
 
+/// Rewrite TeX's `\(...\)` and `\[...\]` delimiters to the `$` forms the
+/// Markdown parser understands. Fenced blocks and inline code are left alone,
+/// and a literal escaped backslash (`\\[`) is not treated as a delimiter.
+fn normalize_tex_delimiters(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains("\\[")
+        && !text.contains("\\]")
+        && !text.contains("\\(")
+        && !text.contains("\\)")
+    {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut fence: Option<&str> = None;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        // More than three spaces makes an indented code block, not a fence.
+        let fence_like = line.len() - trimmed.len() <= 3;
+        let marker = if fence_like {
+            ["```", "~~~"]
+                .into_iter()
+                .find(|marker| trimmed.starts_with(marker))
+        } else {
+            None
+        };
+        if let Some(marker) = marker {
+            match fence {
+                None => fence = Some(marker),
+                Some(open) if open == marker => fence = None,
+                _ => {}
+            }
+            out.push_str(line);
+            continue;
+        }
+        if fence.is_some() {
+            out.push_str(line);
+            continue;
+        }
+        out.push_str(&normalize_tex_line(line));
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+fn normalize_tex_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut code: Option<String> = None;
+    while let Some(ch) = chars.next() {
+        if ch == '`' {
+            let mut run = String::from("`");
+            while chars.peek() == Some(&'`') {
+                run.push(chars.next().unwrap_or('`'));
+            }
+            match &code {
+                None => code = Some(run.clone()),
+                Some(open) if *open == run => code = None,
+                _ => {}
+            }
+            out.push_str(&run);
+            continue;
+        }
+        if code.is_none() && ch == '\\' {
+            // `\\[` is a literal backslash followed by `[`, not a delimiter.
+            if chars.peek() == Some(&'\\') {
+                chars.next();
+                out.push_str("\\\\");
+                continue;
+            }
+            match chars.peek() {
+                Some('[') | Some(']') => {
+                    chars.next();
+                    out.push_str("$$");
+                    continue;
+                }
+                Some('(') | Some(')') => {
+                    chars.next();
+                    out.push('$');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Decide whether an inline `$...$` span is real math rather than shell
 /// syntax. `$PATH and $HOME` in a shell snippet parses as math, so a span
 /// without any math syntax (and longer than one letter) stays literal.
@@ -1952,7 +2040,7 @@ pub(super) fn symbol(command: &str) -> Option<&'static str> {
         "ast" => "∗",
         "star" => "⋆",
         "circ" => "∘",
-        "bullet" => glyphs::current().bullet,
+        "bullet" => "•",
         "le" | "leq" => "≤",
         "ge" | "geq" => "≥",
         "ne" | "neq" => "≠",
@@ -2083,7 +2171,7 @@ pub(super) fn symbol(command: &str) -> Option<&'static str> {
         "triangledown" => "▽",
         "triangleleft" => "◁",
         "triangleright" => "▷",
-        "square" => glyphs::current().idle,
+        "square" => "□",
         "blacksquare" => "■",
         "diamond" => "⋄",
         "lozenge" => "◊",
@@ -2721,5 +2809,82 @@ mod tests {
         assert!(cases.contains('⎩'), "{cases}");
         assert!(cases.contains("x > 0"), "{cases}");
         assert!(cases.contains("x ≤ 0"), "{cases}");
+    }
+
+    #[test]
+    fn tex_bracket_delimiters_render_as_math() {
+        let inline = text(&render(r"Inline \(x^2 + y^2\) here.", 60, Theme::default()));
+        assert!(inline.contains("x^2 + y^2"), "{inline}");
+        assert!(!inline.contains("\\("), "{inline}");
+
+        let display = text(&render("\\[\n\\frac{a}{b}\n\\]", 40, Theme::default()));
+        assert!(display.contains('─'), "{display}");
+        assert!(!display.contains("\\["), "{display}");
+
+        // Fenced blocks, inline code and an escaped backslash stay literal.
+        let fenced = text(&render(
+            "```\n\\(x\\) and \\[y\\]\n```",
+            60,
+            Theme::default(),
+        ));
+        assert!(fenced.contains("\\(x\\)"), "{fenced}");
+        assert!(fenced.contains("\\[y\\]"), "{fenced}");
+
+        let code = text(&render(r"Use `\(x\)` literally.", 60, Theme::default()));
+        assert!(code.contains(r"\(x\)"), "{code}");
+
+        let escaped = text(&render(r"A literal \\(not math\\).", 60, Theme::default()));
+        assert!(escaped.contains(r"\(not math\)"), "{escaped}");
+    }
+
+    #[test]
+    fn math_layout_fits_the_pane_in_both_width_tables() {
+        // East-asian-ambiguous runes (`─ │ √ ⏟ ∑`) are one cell in a Western
+        // font and two in a CJK one. Every rule is built from the measured
+        // width, so the layout must stay inside the pane either way.
+        let cases = [
+            r"\frac{\partial L}{\partial w} = \sum_{i=1}^{n} x_i",
+            r"\int_0^1 x^2 \, dx = \frac{1}{3}",
+            r"\begin{pmatrix} a & b \\ c & d \end{pmatrix}",
+            r"e^{i\pi} + 1 = 0",
+            r"\left( \frac{a}{b} \right)^2",
+            r"\begin{cases} x & x > 0 \\ -x & x \le 0 \end{cases}",
+            r"\boxed{E = mc^2} + \underbrace{a+b}_{c}",
+            r"\sqrt[3]{x} + \overline{AB} + \hat{x} + \vec{v}",
+            r"中文字符 + x^2",
+            r"\text{hello world} = \mathrm{d}x",
+            r"\lim_{x \to \infty} \frac{1}{x} = 0",
+        ];
+        for ambiguous in [false, true] {
+            glyphs::with_ambiguous_wide(ambiguous, || {
+                for case in cases {
+                    for width in [8usize, 12, 20, 30, 40, 60, 80] {
+                        let rendered = render(&format!("$${case}$$"), width, Theme::default());
+                        for line in &rendered {
+                            let output: String = line
+                                .spans
+                                .iter()
+                                .map(|span| span.content.as_ref())
+                                .collect();
+                            assert!(
+                                glyphs::line_width(line) <= width,
+                                "ambig={ambiguous} width={width} case={case}: {output:?}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn math_symbols_ignore_the_decorative_glyph_set() {
+        // `\square` and `\bullet` are maths, not list bullets. Translating
+        // them with the ASCII decoration set turned a square into `o`.
+        glyphs::with_set(eix_core::GlyphMode::Ascii, || {
+            let output = text(&render(r"$$\square + \bullet$$", 40, Theme::default()));
+            assert!(output.contains('□'), "{output}");
+            assert!(output.contains('•'), "{output}");
+        });
     }
 }
