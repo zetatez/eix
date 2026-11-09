@@ -2562,6 +2562,10 @@ pub struct MathConfig {
     /// Fall back to ASCII when the rendered image would be taller than this.
     /// 0 disables the check.
     pub max_rows: u32,
+    /// Height of an inline formula relative to the text row. `1.0` matches
+    /// the surrounding prose; values above that make inline math larger and
+    /// easier to read, up to the row height.
+    pub inline_scale: f32,
     /// Extra LaTeX preamble for project macros. Trusted config only.
     pub preamble: String,
 }
@@ -2574,6 +2578,7 @@ impl Default for MathConfig {
             max_source_bytes: 64 * 1024,
             min_scale: 0.5,
             max_rows: 60,
+            inline_scale: 1.15,
             preamble: String::new(),
         }
     }
@@ -4299,6 +4304,11 @@ impl Config {
         if !(0.0..=1.0).contains(&self.math.min_scale) {
             return Err(ConfigError::Invalid(
                 "math.min_scale must be between 0 and 1".into(),
+            ));
+        }
+        if !(0.5..=1.5).contains(&self.math.inline_scale) {
+            return Err(ConfigError::Invalid(
+                "math.inline_scale must be between 0.5 and 1.5".into(),
             ));
         }
         if self.mermaid.max_pixels < 16 {

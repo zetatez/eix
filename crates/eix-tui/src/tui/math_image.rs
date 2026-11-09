@@ -148,6 +148,11 @@ const CACHE_VERSION: u32 = 4;
 /// so this holds thousands of renders.
 const CACHE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Inline math is fitted to the text row, which can be much taller than a
+/// 10pt em at the user's display DPI. Rendering at least at this DPI keeps
+/// that fit a downscale.
+const INLINE_DPI_FLOOR: u32 = 300;
+
 static CACHE_PRUNED: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone)]
@@ -158,6 +163,9 @@ struct Settings {
     max_source_bytes: usize,
     min_scale: f64,
     max_rows: u32,
+    /// `[math].inline_scale`; clamped so a bad layer cannot make inline math
+    /// overlap neighbouring rows.
+    inline_scale: f64,
     /// `[images].thumbnail_width_ratio`; capped to `(0, 1]` so a bad layer
     /// cannot hide thumbnails by accident. Math formulas are laid out from
     /// their own cell budget, so this only caps raster images.
@@ -197,6 +205,7 @@ impl Settings {
             max_source_bytes: config.max_source_bytes,
             min_scale: f64::from(config.min_scale),
             max_rows: config.max_rows,
+            inline_scale: f64::from(config.inline_scale.clamp(0.5, 1.5)),
             thumbnail_width_ratio: {
                 let ratio = f64::from(images.thumbnail_width_ratio);
                 if ratio > 0.0 && ratio <= 1.0 {
@@ -215,6 +224,17 @@ impl Settings {
             },
             mermaid_max_pixels: mermaid.max_pixels.max(16),
             mermaid_timeout: Duration::from_secs(mermaid.timeout_secs.clamp(1, 600)),
+        }
+    }
+
+    /// DPI used to rasterize a formula. Inline math is scaled up to fill the
+    /// text row, so it keeps a higher floor: the render is then downsampled
+    /// (crisp) instead of enlarged (soft), even on a terminal with large cells.
+    fn render_dpi(&self, inline: bool) -> u32 {
+        if inline {
+            self.dpi.max(INLINE_DPI_FLOOR)
+        } else {
+            self.dpi
         }
     }
 
@@ -1451,7 +1471,7 @@ fn cache_digest(
         Kind::Mermaid => 1,
     }]);
     hasher.update([u8::from(inline)]);
-    hasher.update(settings.dpi.to_le_bytes());
+    hasher.update(settings.render_dpi(inline).to_le_bytes());
     hasher.update((source.len() as u64).to_le_bytes());
     hasher.update(source.as_bytes());
     // A Mermaid chart is independent of the TeX preamble and of the text
@@ -1619,11 +1639,12 @@ impl Service {
         let cell_h = f64::from(font.height.max(1));
         let font_width = u32::from(font.width.max(1));
         let font_height = u32::from(font.height.max(1));
+        let dpi = self.settings.render_dpi(true);
 
         // The marker rule is ordinary ink, so the tight crop keeps it; its top
         // edge is the TeX baseline. Without it a descender-less formula would
         // be aligned by its ink bottom and sit too low.
-        let (formula, baseline) = match inline_marker(&decoded, self.settings.dpi)
+        let (formula, baseline) = match inline_marker(&decoded, dpi)
             .and_then(|marker| strip_inline_marker(&decoded, &marker))
         {
             Some((formula, baseline)) => (formula, f64::from(baseline)),
@@ -1636,13 +1657,15 @@ impl Service {
             }
         };
 
-        // `standalone` uses a 10pt base font; one em in the PNG is this many
-        // pixels. Terminals normally set the cell height to about 1.2 em, so
-        // 0.84 of a cell makes the formula match the surrounding prose text.
-        let em_px = f64::from(self.settings.dpi) * 10.0 / 72.27;
-        let mut scale = (cell_h * 0.84 / em_px).min(1.0);
-        scale = scale.min(f64::from(max_cols) * cell_w / f64::from(formula.width().max(1)));
-        scale = scale.min(cell_h / f64::from(formula.height().max(1)));
+        let scale = inline_scale_factor(
+            formula.width(),
+            formula.height(),
+            cell_w,
+            cell_h,
+            max_cols,
+            dpi,
+            self.settings.inline_scale,
+        );
         if scale <= 0.0 {
             return Err("formula does not fit on one text row".into());
         }
@@ -1875,7 +1898,7 @@ fn latex_png(
         return Err("formula uses a command that is blocked for safety".into());
     }
     let dir = TempDir::create().ok_or_else(|| "could not create a temp directory".to_string())?;
-    let dpi = settings.dpi.to_string();
+    let dpi = settings.render_dpi(inline).to_string();
     let raw = source.trim();
     let bodies = if inline {
         // Text style keeps fractions and operators at prose size. The short
@@ -2013,6 +2036,30 @@ fn mermaid_png(source: &str, settings: &Settings) -> Result<Vec<u8>, String> {
         ));
     }
     Ok(png)
+}
+
+/// Scale that fits an inline formula to one text row.
+///
+/// `standalone` uses a 10pt base font, so one em is `dpi * 10 / 72.27` pixels.
+/// The formula targets `inline_scale` of the row height (`1.0` keeps the
+/// original 0.84 em, which reads like the surrounding prose): the scale is
+/// intentionally not capped at the native raster size, so a large terminal
+/// font does not leave the math small. Width and row-height limits still
+/// apply, and the caller rejects a zero result.
+fn inline_scale_factor(
+    formula_width: u32,
+    formula_height: u32,
+    cell_w: f64,
+    cell_h: f64,
+    max_cols: u16,
+    dpi: u32,
+    inline_scale: f64,
+) -> f64 {
+    let em_px = f64::from(dpi) * 10.0 / 72.27;
+    let target = cell_h * 0.84 * inline_scale;
+    let scale = target / em_px;
+    let scale = scale.min(f64::from(max_cols) * cell_w / f64::from(formula_width.max(1)));
+    scale.min(cell_h / f64::from(formula_height.max(1)))
 }
 
 /// The baseline marker prepended to inline formulas by [`latex_png`]. It is a
@@ -2993,7 +3040,34 @@ cp '{}' "$out""#,
         )
         .expect("inline png");
         let image = image::load_from_memory(&png).expect("decode").to_rgba8();
-        assert!(inline_marker(&image, Settings::default().dpi).is_some());
+        assert!(inline_marker(&image, Settings::default().render_dpi(true)).is_some());
+    }
+
+    #[test]
+    fn inline_scale_targets_the_text_row_without_a_native_cap() {
+        // A large row used to clamp at the 10pt native raster height and leave
+        // the formula visually small; now it scales with the row.
+        let small_row = inline_scale_factor(400, 10, 15.0, 34.0, 80, 300, 1.0);
+        let large_row = inline_scale_factor(400, 10, 15.0, 60.0, 80, 300, 1.0);
+        assert!(
+            large_row > small_row,
+            "{large_row} should exceed {small_row}"
+        );
+        // `inline_scale` is a multiplier on the same target.
+        let scaled = inline_scale_factor(400, 10, 15.0, 34.0, 80, 300, 1.25);
+        assert!(
+            (scaled / small_row - 1.25).abs() < 1e-9,
+            "{scaled} vs {small_row}"
+        );
+        // Width and row height remain hard limits.
+        assert_eq!(
+            inline_scale_factor(4000, 40, 15.0, 34.0, 10, 300, 1.0),
+            10.0 * 15.0 / 4000.0
+        );
+        assert_eq!(
+            inline_scale_factor(40, 4000, 15.0, 34.0, 80, 300, 1.0),
+            34.0 / 4000.0
+        );
     }
 
     #[test]

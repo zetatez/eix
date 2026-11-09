@@ -541,6 +541,7 @@ Referenced blobs are never removed by retention.
 | `dpi`                    | Rasterisation DPI passed to `dvipng` or poppler |
 | `max_source_bytes`       | Reject longer formulas before invoking TeX      |
 | `min_scale` / `max_rows` | Fall back to ASCII instead of shrinking further |
+| `inline_scale`           | Inline font size relative to the text row       |
 | `preamble`               | Extra LaTeX preamble; global-only               |
 
 `[mermaid]` renders `mermaid` fenced blocks through mermaid-cli. The TUI shells

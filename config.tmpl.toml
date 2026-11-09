@@ -370,6 +370,9 @@ pi = false                           # $PI_CODING_AGENT_DIR + .pi
 # max_source_bytes = 65536
 # min_scale = 0.5
 # max_rows = 60
+# Height of an inline formula relative to the text row: 1.0 matches prose,
+# larger values (up to 1.5) make inline math easier to read.
+# inline_scale = 1.15
 # Extra preamble (macros, packages) for formulas. Trusted config only: project
 # layers cannot set it. EIX_MATH_DPI overrides `dpi`.
 # preamble = "\newcommand{\R}{\mathbb{R}}"
