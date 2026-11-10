@@ -117,7 +117,7 @@ impl MemoryStore {
             return;
         }
         if let Err(err) = fs::rename(&legacy, path).await {
-            eprintln!(
+            crate::log_error!(
                 "eixd: cannot migrate memory {} to {}: {err}",
                 legacy.display(),
                 path.display()
@@ -141,7 +141,7 @@ impl MemoryStore {
             }
             Ok(None) => None,
             Err(err) => {
-                eprintln!("eixd: {err:#}");
+                crate::log_info!("eixd: {err:#}");
                 None
             }
         }
@@ -284,12 +284,12 @@ impl MemoryStore {
             Ok(Some(text)) => text,
             Ok(None) => return None,
             Err(err) => {
-                eprintln!("eixd: {err:#}");
+                crate::log_info!("eixd: {err:#}");
                 return None;
             }
         };
         if let Err(err) = fs::remove_file(&staging).await {
-            eprintln!(
+            crate::log_error!(
                 "eixd: cannot clear staged memory {}: {err}",
                 staging.display()
             );

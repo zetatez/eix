@@ -647,7 +647,7 @@ impl DylibHost {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        eprintln!(
+        crate::log_info!(
             "eix-plugin[{}] {level}: {}",
             self.name,
             redact(&eix_core::truncate_ellipsis(message, MAX_LOG))
@@ -671,7 +671,7 @@ impl DylibHost {
                 .unwrap_or_default(),
             MAX_LOG,
         );
-        eprintln!("eix-plugin[{}] {level}: {}", self.name, redact(&message));
+        crate::log_info!("eix-plugin[{}] {level}: {}", self.name, redact(&message));
         let _ = self.bus.send(Notification::from_value(
             "plugin.notify",
             json!({"plugin": self.name, "level": level, "message": message}),
@@ -751,7 +751,7 @@ impl DylibHost {
                 HostError::new(abi::EIX_ERR_INTERNAL, format!("secret {name:?} is not set"))
             })?;
         // Never log the value; the audit line only names the variable.
-        eprintln!("eix-plugin[{}] secret read: {name}", self.name);
+        crate::log_info!("eix-plugin[{}] secret read: {name}", self.name);
         Ok(json!({"name": name, "value": value}))
     }
     // ---- sessions -------------------------------------------------------
@@ -984,7 +984,7 @@ mod tests {
         let library = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/debug/libeix_plugin_hello_dylib.so");
         if !library.exists() {
-            eprintln!("skipping: {} does not exist", library.display());
+            crate::log_warn!("skipping: {} does not exist", library.display());
             return;
         }
         let runtime = tokio::runtime::Runtime::new().unwrap();

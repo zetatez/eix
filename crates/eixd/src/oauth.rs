@@ -137,7 +137,7 @@ impl Store {
             Ok(Some(token)) => token,
             Ok(None) => return None,
             Err(err) => {
-                eprintln!("eixd: oauth token for {server:?}: {err:#}");
+                crate::log_info!("eixd: oauth token for {server:?}: {err:#}");
                 return None;
             }
         };
@@ -145,11 +145,13 @@ impl Store {
             match self.refresh(&mut token).await {
                 Ok(()) => {
                     if let Err(err) = self.save(server, &token) {
-                        eprintln!("eixd: oauth token for {server:?}: {err:#}");
+                        crate::log_info!("eixd: oauth token for {server:?}: {err:#}");
                     }
                 }
                 Err(err) => {
-                    eprintln!("eixd: cannot refresh the OAuth token for {server:?}: {err:#}")
+                    crate::log_error!(
+                        "eixd: cannot refresh the OAuth token for {server:?}: {err:#}"
+                    )
                 }
             }
         }

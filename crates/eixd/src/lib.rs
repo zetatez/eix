@@ -15,6 +15,7 @@ pub mod context;
 pub mod context_limits;
 pub mod http;
 pub mod integration;
+pub mod log;
 pub mod lsp;
 mod lsp_install;
 pub mod mcp;

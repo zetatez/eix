@@ -238,7 +238,7 @@ impl Store {
             Ok(Some(credential)) => credential,
             Ok(None) => return None,
             Err(err) => {
-                eprintln!("eixd: credential for {provider:?}: {err:#}");
+                crate::log_info!("eixd: credential for {provider:?}: {err:#}");
                 return None;
             }
         };
@@ -246,11 +246,13 @@ impl Store {
             match refresh(&mut credential).await {
                 Ok(()) => {
                     if let Err(err) = self.save(provider, &credential) {
-                        eprintln!("eixd: credential for {provider:?}: {err:#}");
+                        crate::log_info!("eixd: credential for {provider:?}: {err:#}");
                     }
                 }
                 Err(err) => {
-                    eprintln!("eixd: cannot refresh the OAuth token for {provider:?}: {err:#}")
+                    crate::log_error!(
+                        "eixd: cannot refresh the OAuth token for {provider:?}: {err:#}"
+                    )
                 }
             }
         }

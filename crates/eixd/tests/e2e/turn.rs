@@ -1,0 +1,1041 @@
+use super::*;
+
+#[tokio::test]
+async fn daemon_streams_and_persists_a_turn() -> anyhow::Result<()> {
+    let dir = temp_dir("turn");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir.clone()));
+
+    let mut client = connect(&socket).await?;
+    let hello: HelloResult = client.request("hello", Value::Null).await?;
+    assert_eq!(hello.protocol, PROTOCOL_VERSION);
+    assert_eq!(hello.model, "mock-model");
+
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "e2e", "cwd": dir, "model": "session-model"}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+    assert_eq!(created.session.name, "e2e");
+    assert_eq!(created.session.model.as_deref(), Some("session-model"));
+
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "say hi"}),
+        )
+        .await?;
+    assert!(!submitted.turn_id.is_empty());
+
+    let mut text = String::new();
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta" => {
+                let delta = notification.params["delta"].as_str().unwrap();
+                text.push_str(delta);
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break notification.params.clone();
+            }
+            _ => {}
+        }
+    };
+    assert_eq!(text, "Hello from mock");
+    assert!(completed["error"].is_null());
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert_eq!(attached.session.status, eix_core::SessionStatus::Idle);
+    let user = attached
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::UserMessage)
+        .expect("user event");
+    assert_eq!(user.payload["text"], "say hi");
+    let assistant = attached
+        .events
+        .iter()
+        .find(|e| e.kind == EventKind::AssistantMessage)
+        .expect("assistant event");
+    assert_eq!(assistant.payload["text"], "Hello from mock");
+    // The provider's reported model wins over the requested one.
+    assert_eq!(assistant.payload["model"], "mock-1");
+    assert_eq!(assistant.payload["usage"]["total_tokens"], 5);
+
+    // The provider saw the system + user messages and requested a stream.
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 1);
+    let body: Value = serde_json::from_str(&bodies[0])?;
+    assert_eq!(body["model"], "session-model");
+    assert_eq!(body["stream"], true);
+    assert_eq!(body["messages"][0]["role"], "system");
+    let user_message = body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "user")
+        .expect("user message");
+    assert_eq!(user_message["content"], "say hi");
+    drop(bodies);
+
+    // Long sessions open at their tail; older pages are fetched with
+    // `before_seq` using the first loaded sequence.
+    let tail: AttachResult = client
+        .request(
+            "session.attach",
+            json!({"session_id": session_id, "tail": 2}),
+        )
+        .await?;
+    assert!(tail.has_more);
+    assert_eq!(tail.events.len(), 2);
+    assert!(tail
+        .events
+        .iter()
+        .any(|event| event.kind == EventKind::AssistantMessage));
+    let page: EventsResult = client
+        .request(
+            "session.events",
+            json!({
+                "session_id": session_id,
+                "before_seq": tail.events[0].seq,
+                "limit": 10,
+            }),
+        )
+        .await?;
+    assert!(page
+        .events
+        .iter()
+        .all(|event| event.seq < tail.events[0].seq));
+    assert!(page
+        .events
+        .iter()
+        .any(|event| event.kind == EventKind::UserMessage));
+    assert!(!page.has_more);
+
+    assert!(data_dir.join("eix.sqlite3").exists());
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn assistant_images_are_persisted_from_provider_parts() -> anyhow::Result<()> {
+    let dir = temp_dir("assistant-image");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(image_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-image".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "image", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "draw it"}),
+        )
+        .await?;
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(notification.params["error"].is_null());
+            break;
+        }
+    }
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let assistant = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("assistant event");
+    assert_eq!(assistant.payload["text"], "done");
+    assert_eq!(assistant.payload["images"][0]["mime"], "image/png");
+    assert_eq!(assistant.payload["images"][0]["data"], "QUJD");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn disconnecting_a_client_does_not_cancel_the_turn() -> anyhow::Result<()> {
+    let dir = temp_dir("client-disconnect");
+    std::fs::create_dir_all(&dir)?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(slow_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+
+    let mut first = connect(&socket).await?;
+    let created: SessionResult = first
+        .request("session.create", json!({"name": "disconnect", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = first
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "keep going"}),
+        )
+        .await?;
+    assert!(!submitted.turn_id.is_empty());
+
+    // Wait until the provider has started streaming, then close the client
+    // without cancelling the turn.
+    loop {
+        let notification = first.next_notification().await?;
+        if notification.method == "message.delta"
+            && notification.params["session_id"] == session_id.as_str()
+        {
+            break;
+        }
+    }
+    drop(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let mut second = connect(&socket).await?;
+    let mut attached = None;
+    for _ in 0..100 {
+        let current: AttachResult = second
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        if current.session.status == eix_core::SessionStatus::Idle {
+            attached = Some(current);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let attached = attached.expect("the turn should finish after the client disconnects");
+    let assistant = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("assistant message persisted");
+    let text = assistant.payload["text"].as_str().unwrap_or_default();
+    assert!(text.starts_with("part"), "{text}");
+    assert_eq!(attached.session.status, eix_core::SessionStatus::Idle);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_prompt_submitted_while_busy_is_queued_and_started() -> anyhow::Result<()> {
+    let dir = temp_dir("queue");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // Delay every answer so the second submit reliably races the first turn.
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_millis(300),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "queue", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    let first: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "first"}),
+        )
+        .await?;
+    assert!(!first.queued);
+    assert!(!first.turn_id.is_empty());
+
+    let second: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "second"}),
+        )
+        .await?;
+    assert!(second.queued, "the second prompt should be queued");
+    assert!(
+        second.turn_id.is_empty(),
+        "a queued prompt has no turn yet: {}",
+        second.turn_id
+    );
+
+    // The queued prompt steers the running turn instead of waiting for a new
+    // one: the turn folds it in at the next step and answers both together.
+    let mut started = Vec::new();
+    let mut completed = 0;
+    let mut saw_queued = false;
+    let mut saw_steered = false;
+    while completed < 1 {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "prompt.queued" => {
+                saw_queued = true;
+                assert_eq!(notification.params["steering"], true);
+            }
+            "prompt.steered" => {
+                saw_steered = true;
+                assert_eq!(notification.params["count"], 1);
+            }
+            "turn.started" => started.push(
+                notification.params["turn_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            ),
+            "turn.completed" => completed += 1,
+            _ => {}
+        }
+    }
+    assert!(saw_queued, "prompt.queued was not emitted");
+    assert!(saw_steered, "prompt.steered was not emitted");
+    assert_eq!(started.len(), 1, "{started:?}");
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let users = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::UserMessage)
+        .count();
+    let answers = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::AssistantMessage)
+        .count();
+    assert_eq!(users, 2, "both prompts are recorded");
+    assert!(answers >= 2, "both turns produced an answer");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order() -> anyhow::Result<()> {
+    let dir = temp_dir("queue-restart");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    // Slow enough that both follow-ups land while the first turn runs.
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_millis(300),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config.clone(), socket.clone(), data.clone()));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "queue-restart", "cwd": dir}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "first"}),
+        )
+        .await?;
+    for text in ["second", "third"] {
+        let result: SubmitResult = client
+            .request(
+                "prompt.submit",
+                json!({"session_id": session_id, "text": text}),
+            )
+            .await?;
+        assert!(result.queued, "{text} should be queued");
+        while client.next_notification().await?.method != "prompt.queued" {}
+    }
+    drop(client);
+
+    // A hard stop, not a graceful shutdown: this is the case that used to drop
+    // the two waiting prompts.
+    daemon.abort();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data.clone()));
+    let mut client = connect(&socket).await?;
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    // Restoring the queue also restarts it, so by the time the client gets
+    // here the daemon may already have taken the head. What has to hold is
+    // that nothing was lost: whatever is still queued plus what already ran
+    // is exactly the two prompts, in order.
+    let mut users = user_texts(&attached);
+    let mut queued = attached.queued.clone();
+    let mut pending: Vec<String> = users.iter().skip(1).cloned().collect();
+    pending.extend(queued.iter().cloned());
+    assert_eq!(
+        pending,
+        ["second", "third"],
+        "the restart dropped or reordered a queued prompt"
+    );
+
+    // Both prompts still run, and the transcript keeps their order.
+    for _ in 0..100 {
+        if users == ["first", "second", "third"] && queued.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        users = user_texts(&attached);
+        queued = attached.queued;
+    }
+    assert_eq!(
+        users,
+        ["first", "second", "third"],
+        "restored prompts keep their original order (queued: {queued:?})"
+    );
+    assert!(queued.is_empty(), "{queued:?}");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts() -> anyhow::Result<()> {
+    let dir = temp_dir("queue-cancel");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider_delayed(
+        listener,
+        Arc::clone(&bodies),
+        Duration::from_millis(600),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "queue-cancel", "cwd": dir}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "first"}),
+        )
+        .await?;
+    let second: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "second"}),
+        )
+        .await?;
+    assert!(second.queued, "the second prompt should be queued");
+    while client.next_notification().await?.method != "prompt.queued" {}
+
+    client
+        .request::<Value>("prompt.cancel", json!({"session_id": session_id}))
+        .await?;
+    let mut dropped = None;
+    loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "prompt.cancelled" => {
+                dropped = notification.params["dropped"].as_u64();
+            }
+            "turn.completed" => break,
+            _ => {}
+        }
+    }
+    assert_eq!(dropped, Some(1), "the queued prompt was dropped");
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let users = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::UserMessage)
+        .count();
+    assert_eq!(users, 1, "the dropped prompt never started");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<()> {
+    let dir = temp_dir("auto-name");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(mock_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let original_name = created.session.name.clone();
+    assert!(!original_name.is_empty());
+
+    for text in ["first request"] {
+        client
+            .request::<SubmitResult>(
+                "prompt.submit",
+                json!({"session_id": session_id, "text": text}),
+            )
+            .await?;
+        wait_turn(&mut client).await?;
+    }
+
+    let mut renamed = None;
+    for _ in 0..100 {
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        if attached.session.name == "Hello From Mock" {
+            renamed = Some(attached.session);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let session = renamed.expect("the first turn should generate a session name");
+    assert_ne!(session.name, original_name);
+    assert!(
+        session
+            .name
+            .chars()
+            .all(|ch| ch.is_alphanumeric() || ch == ' '),
+        "{}",
+        session.name
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_retries_transient_provider_failures() -> anyhow::Result<()> {
+    let dir = temp_dir("retry");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(flaky_provider(listener, 2, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 3;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "retry", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "retry please"}),
+        )
+        .await?;
+
+    let mut text = String::new();
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                text.push_str(notification.params["delta"].as_str().unwrap_or_default());
+            }
+            "turn.retrying" => {
+                assert_eq!(notification.params["session_id"], session_id);
+                assert_eq!(notification.params["turn_id"], submitted.turn_id);
+                assert!(notification.params["attempt"].as_u64().unwrap() >= 2);
+                assert_eq!(notification.params["kind"], "transient");
+                retries += 1;
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break notification.params.clone();
+            }
+            _ => {}
+        }
+    };
+
+    assert_eq!(retries, 2);
+    assert_eq!(text, "recovered");
+    assert!(completed["error"].is_null());
+    assert_eq!(bodies.lock().await.len(), 3);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_honours_rate_limit_retry_after() -> anyhow::Result<()> {
+    let dir = temp_dir("retry-rate-limit");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(rate_limit_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 2;
+    config.provider_runtime.retry_base_ms = 500;
+    config.provider_runtime.retry_max_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "rate-limit", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut text = String::new();
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta" => text.push_str(notification.params["delta"].as_str().unwrap()),
+            "turn.retrying" => {
+                assert_eq!(notification.params["kind"], "rate_limited");
+                assert!(
+                    notification.params["delay_ms"].as_u64().unwrap() >= 900,
+                    "Retry-After should be honoured: {}",
+                    notification.params["delay_ms"]
+                );
+                retries += 1;
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break notification.params.clone();
+            }
+            _ => {}
+        }
+    };
+
+    assert_eq!(retries, 1);
+    assert_eq!(text, "recovered");
+    assert!(completed["error"].is_null());
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_retries_a_gateway_502_with_no_enabled_channel() -> anyhow::Result<()> {
+    let dir = temp_dir("retry-upstream-channel");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(upstream_channel_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 3;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "upstream", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut text = String::new();
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta" => text.push_str(notification.params["delta"].as_str().unwrap()),
+            "turn.retrying" => {
+                // A gateway with no healthy channel is a routing problem, not a
+                // bad request, so it draws a backoff instead of ending the turn.
+                assert_eq!(notification.params["kind"], "transient");
+                retries += 1;
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break notification.params.clone();
+            }
+            _ => {}
+        }
+    };
+
+    assert_eq!(retries, 1, "the 502 must be retried once");
+    assert_eq!(text, "recovered");
+    assert!(completed["error"].is_null());
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> {
+    let dir = temp_dir("retry-partial");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(partial_failure_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 2;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "partial", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut text = String::new();
+    let mut resets = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta" => text.push_str(notification.params["delta"].as_str().unwrap()),
+            "message.reset" => {
+                resets += 1;
+                text.clear();
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break notification.params.clone();
+            }
+            _ => {}
+        }
+    };
+
+    assert_eq!(resets, 1);
+    assert_eq!(text, "recovered");
+    assert!(completed["error"].is_null());
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let assistant = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("assistant event");
+    assert_eq!(assistant.payload["text"], "recovered");
+    assert!(!assistant.payload["text"]
+        .as_str()
+        .unwrap()
+        .contains("partial"));
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it() -> anyhow::Result<()> {
+    let dir = temp_dir("quota");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(quota_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 3;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "quota", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break notification.params.clone();
+        }
+        if notification.method == "turn.retrying" {
+            // A depleted quota draws exactly one slow probe: a rotated key with
+            // credits or a topped-up plan recovers here, and a genuinely empty
+            // account is surfaced right after instead of being hammered.
+            assert_eq!(notification.params["kind"], "quota");
+            retries += 1;
+        }
+    };
+
+    let error = completed["error"].as_str().unwrap_or_default();
+    assert!(error.contains("quota"), "{error}");
+    assert_eq!(retries, 1, "the quota probe was not attempted");
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_retries_a_rejected_key_once_then_surfaces_it() -> anyhow::Result<()> {
+    let dir = temp_dir("auth");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(bad_key_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.provider_runtime.retry_attempts = 5;
+    config.provider_runtime.retry_base_ms = 1;
+    config.provider_runtime.retry_max_secs = 1;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "auth", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "hello"}),
+        )
+        .await?;
+
+    let mut retries = 0;
+    let completed = loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break notification.params.clone();
+        }
+        if notification.method == "turn.retrying" {
+            // The same key stays rejected, so exactly one retry covers the
+            // gateway-rotated-key case and the error is surfaced after it.
+            assert_eq!(notification.params["kind"], "auth");
+            retries += 1;
+        }
+    };
+
+    let error = completed["error"].as_str().unwrap_or_default();
+    assert!(error.contains("API key"), "{error}");
+    assert_eq!(retries, 1, "a rejected key must be retried exactly once");
+    assert_eq!(bodies.lock().await.len(), 2);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

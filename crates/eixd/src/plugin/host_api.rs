@@ -245,7 +245,7 @@ impl HostContext {
             .get("message")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        eprintln!(
+        crate::log_info!(
             "eix-plugin[{}] {level}: {}",
             self.name,
             redact(&eix_core::truncate_ellipsis(message, 4096))
@@ -487,7 +487,7 @@ impl HostContext {
             .or_else(|| std::env::var(name).ok())
             .with_context(|| format!("secret {name:?} is not set"))?;
         // Never log the value; the audit line only names the variable.
-        eprintln!("eix-plugin[{}] secret read: {name}", self.name);
+        crate::log_info!("eix-plugin[{}] secret read: {name}", self.name);
         Ok(json!({"name": name, "value": value}))
     }
 
@@ -612,7 +612,7 @@ impl HostContext {
             .and_then(Value::as_str)
             .unwrap_or_default();
         let message = eix_core::truncate_ellipsis(message, 4096);
-        eprintln!("eix-plugin[{}] {level}: {}", self.name, redact(&message));
+        crate::log_info!("eix-plugin[{}] {level}: {}", self.name, redact(&message));
         self.emit(
             "plugin.notify",
             json!({"plugin": self.name, "level": level, "message": message}),

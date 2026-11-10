@@ -89,7 +89,7 @@ impl PluginClient {
             tokio::spawn(async move {
                 let mut lines = BufReader::new(stderr).lines();
                 while let Ok(Some(line)) = lines.next_line().await {
-                    eprintln!("eix-plugin[{name}]: {}", redact(&line));
+                    crate::log_info!("eix-plugin[{name}]: {}", redact(&line));
                     logs.push(&name, "stderr", &line);
                 }
             });
@@ -339,7 +339,7 @@ impl Connection {
             let line = match serde_json::to_string(&frame) {
                 Ok(line) => line,
                 Err(err) => {
-                    eprintln!("eixd: plugin {} serialization failed: {err}", self.name);
+                    crate::log_error!("eixd: plugin {} serialization failed: {err}", self.name);
                     continue;
                 }
             };
@@ -397,7 +397,7 @@ impl Connection {
             let value: Value = match serde_json::from_str(&line) {
                 Ok(value) => value,
                 Err(err) => {
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} sent invalid JSON: {err}: {}",
                         self.name,
                         redact(&line)
@@ -448,7 +448,7 @@ impl Connection {
                     }
                 }
                 Err(err) => {
-                    eprintln!("eixd: plugin {} sent an invalid response: {err}", self.name);
+                    crate::log_error!("eixd: plugin {} sent an invalid response: {err}", self.name);
                 }
             },
             (None, None) => {}

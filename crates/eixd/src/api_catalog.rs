@@ -2140,11 +2140,11 @@ mod tests {
 
     #[test]
     fn every_entry_is_a_real_dispatch_arm() {
-        let source = include_str!("server.rs");
+        let source = include_str!("server/dispatch.rs");
         // Only the dispatch body counts: other matches in this file reuse the
         // same names (`apply_patch`, `exec_command`) for unrelated purposes.
         let body = source
-            .split_once("async fn dispatch(self: &Arc<Self>")
+            .split_once("async fn dispatch(")
             .expect("dispatch fn")
             .1
             .split_once("other => Err(rpc(\"method_not_found\"")

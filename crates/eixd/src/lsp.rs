@@ -347,7 +347,7 @@ impl Client {
             match self.open_document(path, language_id).await {
                 Ok(uri) => opened.push((path.clone(), uri)),
                 Err(err) => {
-                    eprintln!("eixd: lsp open {}: {err:#}", path.display());
+                    crate::log_info!("eixd: lsp open {}: {err:#}", path.display());
                     failed.push((path.clone(), err));
                 }
             }
@@ -355,7 +355,7 @@ impl Client {
         if !opened.is_empty() {
             let deadline = Instant::now() + self.timeout.min(Duration::from_secs(5));
             if let Err(err) = self.collect(deadline, Duration::from_millis(800)).await {
-                eprintln!("eixd: lsp workspace collection failed: {err:#}");
+                crate::log_error!("eixd: lsp workspace collection failed: {err:#}");
             }
         }
         let mut results: Vec<_> = opened
@@ -650,7 +650,7 @@ impl LspSet {
                 .ensure_client(&key.0, server, &key.1, config.lsp.auto_install)
                 .await
             {
-                eprintln!("eixd: lsp server {:?}: {err:#}", key.0);
+                crate::log_info!("eixd: lsp server {:?}: {err:#}", key.0);
                 continue;
             }
             let Some(paths) = grouped.get(&key) else {
@@ -663,7 +663,7 @@ impl LspSet {
                 let list = match list {
                     Ok(list) => list,
                     Err(err) => {
-                        eprintln!("eixd: lsp diagnostics {}: {err:#}", path.display());
+                        crate::log_info!("eixd: lsp diagnostics {}: {err:#}", path.display());
                         continue;
                     }
                 };
@@ -1096,7 +1096,7 @@ mod tests {
             .await
             .is_err()
         {
-            eprintln!("python3 unavailable; skipping LSP integration test");
+            crate::log_error!("python3 unavailable; skipping LSP integration test");
             return;
         }
         let dir = std::env::temp_dir().join(format!(
@@ -1255,7 +1255,7 @@ while True:
             .await
             .is_err()
         {
-            eprintln!("python3 unavailable; skipping LSP batch test");
+            crate::log_error!("python3 unavailable; skipping LSP batch test");
             return;
         }
         let dir = std::env::temp_dir().join(format!(

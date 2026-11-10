@@ -457,7 +457,7 @@ impl McpSet {
             match self.start(name, server).await {
                 Ok(()) => {}
                 Err(err) => {
-                    eprintln!("eixd: mcp server {name:?}: {}", redact(&format!("{err:#}")));
+                    crate::log_info!("eixd: mcp server {name:?}: {}", redact(&format!("{err:#}")));
                     self.failures.insert(name.clone(), format!("{err:#}"));
                 }
             }

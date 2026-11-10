@@ -120,7 +120,7 @@ impl Installer {
         let bin = self.bin.clone();
         let name = name.to_string();
         tokio::spawn(async move {
-            eprintln!("eixd: installing lsp server {name:?}");
+            crate::log_info!("eixd: installing lsp server {name:?}");
             let result = match tokio::fs::create_dir_all(&bin).await {
                 Ok(()) => run_steps(&recipe.steps).await,
                 Err(err) => Err(err).context("cannot create the LSP install directory"),
@@ -129,11 +129,11 @@ impl Installer {
             if let Some(job) = jobs.get_mut(&name) {
                 job.state = match result {
                     Ok(()) => {
-                        eprintln!("eixd: installed lsp server {name:?}");
+                        crate::log_info!("eixd: installed lsp server {name:?}");
                         State::Ready
                     }
                     Err(err) => {
-                        eprintln!("eixd: lsp install {name:?} failed: {err:#}");
+                        crate::log_error!("eixd: lsp install {name:?} failed: {err:#}");
                         State::Failed(format!("{err:#}"))
                     }
                 };

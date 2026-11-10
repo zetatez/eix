@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use eix_core::{
-    Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy, Project,
+    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy, Project,
     ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task, TaskState, WriteIntent,
-    now_ms,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -535,6 +534,20 @@ impl Store {
         )?;
         add_column(&conn, "tasks", "commands", "TEXT NOT NULL DEFAULT '[]'")?;
         add_column(&conn, "tasks", "depends_on", "TEXT NOT NULL DEFAULT '[]'")?;
+        // Indexes on columns added above, so they must come after `add_column`
+        // rather than in the original schema batch. `IF NOT EXISTS` also
+        // backfills databases created before the index existed.
+        //
+        // `sessions_project` serves `sessions_for_project`, the inbox and
+        // project workload. `sessions_archived_updated` serves the default
+        // session list, which filters archived rows and orders by activity.
+        conn.execute_batch(
+            r#"
+            CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project_id);
+            CREATE INDEX IF NOT EXISTS sessions_archived_updated
+                ON sessions(archived, updated_at DESC);
+            "#,
+        )?;
         // Sessions created before the column existed inherit their last write
         // time so retention does not instantly delete an established history.
         conn.execute(
@@ -883,17 +896,39 @@ impl Store {
     /// row describes the project's history, not only live work.
     pub fn project_workload(&self) -> Result<Vec<eix_core::ProjectCounts>> {
         let conn = self.read_conn();
+        // Pre-aggregate each side once, then join. The previous form ran four
+        // correlated subqueries per project, so `/projects` cost grew with the
+        // project count times the row count. These subqueries use
+        // `sessions_project` and `tasks_project_state`.
         let mut stmt = conn.prepare(
             "SELECT p.id,
-                    (SELECT COUNT(*) FROM sessions s WHERE s.project_id = p.id),
-                    (SELECT COUNT(*) FROM tasks t
-                      WHERE t.project_id = p.id AND t.state = 'running'),
-                    (SELECT COUNT(*) FROM tasks t
-                      WHERE t.project_id = p.id AND t.state = 'queued'),
-                    (SELECT COUNT(*) FROM sessions s
-                      WHERE s.project_id = p.id
-                        AND s.status IN ('awaiting_approval', 'awaiting_input'))
+                    COALESCE(s.sessions, 0),
+                    COALESCE(r.running, 0),
+                    COALESCE(q.queued, 0),
+                    COALESCE(a.attention, 0)
              FROM projects p
+             LEFT JOIN (
+                 SELECT project_id, COUNT(*) AS sessions
+                 FROM sessions WHERE project_id IS NOT NULL
+                 GROUP BY project_id
+             ) s ON s.project_id = p.id
+             LEFT JOIN (
+                 SELECT project_id, COUNT(*) AS running
+                 FROM tasks WHERE state = 'running'
+                 GROUP BY project_id
+             ) r ON r.project_id = p.id
+             LEFT JOIN (
+                 SELECT project_id, COUNT(*) AS queued
+                 FROM tasks WHERE state = 'queued'
+                 GROUP BY project_id
+             ) q ON q.project_id = p.id
+             LEFT JOIN (
+                 SELECT project_id, COUNT(*) AS attention
+                 FROM sessions
+                 WHERE project_id IS NOT NULL
+                   AND status IN ('awaiting_approval', 'awaiting_input')
+                 GROUP BY project_id
+             ) a ON a.project_id = p.id
              ORDER BY p.updated_at DESC, p.root",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -924,6 +959,29 @@ impl Store {
              ORDER BY updated_at DESC, created_at DESC",
         )?;
         let rows = stmt.query_map(params![project_id], row_to_session)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
+    /// Sessions that hold a worktree and may enter the integration queue.
+    ///
+    /// The integration loop used to load every session and filter in Rust on
+    /// each tick. This query only returns rows the queue can act on; archived
+    /// sessions and sub-agents never integrate on their own.
+    pub fn integration_sessions(&self) -> Result<Vec<Session>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, cwd, status, model, created_at, updated_at,
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
+                    interrupt, ask, project_id, role
+             FROM sessions
+             WHERE worktree IS NOT NULL AND archived = 0 AND origin != 'agent'
+             ORDER BY updated_at DESC, created_at DESC",
+        )?;
+        let rows = stmt.query_map([], row_to_session)?;
         let mut sessions = Vec::new();
         for row in rows {
             sessions.push(row?);
@@ -997,6 +1055,89 @@ impl Store {
             tasks.push(row?);
         }
         Ok(tasks)
+    }
+
+    /// Tasks the dispatcher may pick up right now, across every project.
+    ///
+    /// The dispatch loop used to load every task of every project once a
+    /// second and filter in Rust. This query lets `tasks_project_state` do the
+    /// work and returns only the rows that can actually run.
+    pub fn queued_dispatchable_tasks(&self) -> Result<Vec<Task>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+             FROM tasks WHERE state = 'queued' AND auto_dispatch = 1
+             ORDER BY priority DESC, created_at, id",
+        )?;
+        let rows = stmt.query_map([], row_to_task)?;
+        let mut tasks = Vec::new();
+        for row in rows {
+            tasks.push(row?);
+        }
+        Ok(tasks)
+    }
+
+    /// Async wrappers for the queries that run on the daemon's hot paths.
+    ///
+    /// Every query is synchronous because it holds a `Mutex<Connection>`.
+    /// Calling one directly from a runtime thread would block the executor
+    /// while SQLite runs, so the dispatch loop and the large list endpoints
+    /// hop to the blocking pool instead.
+    pub async fn queued_dispatchable_tasks_async(self: &Arc<Self>) -> Result<Vec<Task>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.queued_dispatchable_tasks())
+            .await
+            .context("task query failed")?
+    }
+
+    pub async fn running_tasks_async(self: &Arc<Self>) -> Result<Vec<Task>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.running_tasks())
+            .await
+            .context("task query failed")?
+    }
+
+    pub async fn list_sessions_async(self: &Arc<Self>) -> Result<Vec<Session>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.list_sessions())
+            .await
+            .context("session query failed")?
+    }
+
+    pub async fn list_sessions_including_async(
+        self: &Arc<Self>,
+        include_archived: bool,
+    ) -> Result<Vec<Session>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.list_sessions_including(include_archived))
+            .await
+            .context("session query failed")?
+    }
+
+    pub async fn project_workload_async(self: &Arc<Self>) -> Result<Vec<eix_core::ProjectCounts>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.project_workload())
+            .await
+            .context("project workload query failed")?
+    }
+
+    pub async fn sessions_for_project_async(
+        self: &Arc<Self>,
+        project_id: &str,
+    ) -> Result<Vec<Session>> {
+        let store = Arc::clone(self);
+        let project_id = project_id.to_string();
+        tokio::task::spawn_blocking(move || store.sessions_for_project(&project_id))
+            .await
+            .context("session query failed")?
+    }
+
+    pub async fn integration_sessions_async(self: &Arc<Self>) -> Result<Vec<Session>> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.integration_sessions())
+            .await
+            .context("session query failed")?
     }
 
     pub fn get_task(&self, id: &str) -> Result<Option<Task>> {
@@ -3571,12 +3712,10 @@ mod tests {
             .expect("fork");
         assert_eq!(forked.mode, SessionMode::Plan);
 
-        assert!(
-            store
-                .set_session_mode("missing", SessionMode::Auto)
-                .unwrap()
-                .is_none()
-        );
+        assert!(store
+            .set_session_mode("missing", SessionMode::Auto)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -3607,12 +3746,10 @@ mod tests {
             .expect("fork");
         assert_eq!(forked.interrupt, InterruptPolicy::Never);
 
-        assert!(
-            store
-                .set_session_interrupt("missing", InterruptPolicy::Always)
-                .unwrap()
-                .is_none()
-        );
+        assert!(store
+            .set_session_interrupt("missing", InterruptPolicy::Always)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -3649,12 +3786,10 @@ mod tests {
             .expect("cleared row");
         assert_eq!(cleared.plan_model, None);
 
-        assert!(
-            store
-                .set_session_plan_model("missing", Some("local/planner"))
-                .unwrap()
-                .is_none()
-        );
+        assert!(store
+            .set_session_plan_model("missing", Some("local/planner"))
+            .unwrap()
+            .is_none());
     }
 
     #[test]
@@ -4205,18 +4340,14 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(store.events(&edge.id).unwrap().len(), 3);
-        assert!(
-            store
-                .fork_session("nope", None, "x", None, None)
-                .unwrap()
-                .is_none()
-        );
+        assert!(store
+            .fork_session("nope", None, "x", None, None)
+            .unwrap()
+            .is_none());
         assert!(store.fork_session("s1", Some(9), "x", None, None).is_err());
-        assert!(
-            store
-                .fork_session("s1", Some(u64::MAX), "x", None, None)
-                .is_err()
-        );
+        assert!(store
+            .fork_session("s1", Some(u64::MAX), "x", None, None)
+            .is_err());
         assert!(store.fork_session("s1", Some(0), "x", None, None).is_err());
     }
 
@@ -4404,14 +4535,12 @@ mod tests {
         );
 
         store.touch_share(&second.id).unwrap();
-        assert!(
-            store
-                .share(&second.id)
-                .unwrap()
-                .unwrap()
-                .last_used_at
-                .is_some()
-        );
+        assert!(store
+            .share(&second.id)
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_some());
 
         assert_eq!(store.list_shares(Some("s1")).unwrap().len(), 2);
         assert_eq!(store.list_shares(None).unwrap().len(), 3);

@@ -5,6 +5,7 @@ use eix_core::{config, Config};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    eixd::log::init_from_env();
     let args = Args::parse()?;
     if args.help {
         print_help();
@@ -20,7 +21,7 @@ async fn main() -> Result<()> {
     // what was ignored lands in the log for `eix doctor` to repeat.
     let (config, warnings) = Config::load_relaxed(args.config.as_deref())?;
     for warning in &warnings {
-        eprintln!("eixd: {warning}");
+        eixd::log_info!("eixd: {warning}");
     }
     let socket = args.socket.unwrap_or_else(config::socket_path);
     let data_dir = args.data_dir.unwrap_or_else(config::data_dir);

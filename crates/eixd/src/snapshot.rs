@@ -336,7 +336,7 @@ impl Snapshotter {
             .unwrap_or(0);
         if let Err(err) = std::fs::remove_dir_all(&dir) {
             if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("eixd: cannot remove snapshots {}: {err}", dir.display());
+                crate::log_error!("eixd: cannot remove snapshots {}: {err}", dir.display());
                 return 0;
             }
         }

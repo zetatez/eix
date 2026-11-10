@@ -58,7 +58,7 @@ pub(crate) async fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: Str
         tokio::spawn(async move {
             let _permit = permit;
             if let Err(err) = handle(daemon, stream, &token).await {
-                eprintln!("http: {err:#}");
+                crate::log_info!("http: {err:#}");
             }
         });
     }
@@ -239,7 +239,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             }
             Err(err) => {
                 let (status, code) = pair_error(&err);
-                eprintln!("http: pair rejected: {err:#}");
+                crate::log_error!("http: pair rejected: {err:#}");
                 write_json_with_headers(
                     &mut writer,
                     status,
@@ -271,7 +271,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
         return match daemon.stats().await {
             Ok(stats) => write_json(&mut writer, 200, &stats).await,
             Err(err) => {
-                eprintln!("http: stats: {err:#}");
+                crate::log_info!("http: stats: {err:#}");
                 write_json(
                     &mut writer,
                     500,
@@ -954,7 +954,7 @@ async fn share_route(
             }
             Err(err) => {
                 let (status, code) = share_error(&err);
-                eprintln!("http: share login rejected: {err:#}");
+                crate::log_error!("http: share login rejected: {err:#}");
                 write_json(
                     writer,
                     status,
@@ -1076,7 +1076,7 @@ async fn write_share_error(
 ) -> Result<()> {
     let (status, code) = share_error(err);
     if status == 500 {
-        eprintln!("http: share: {err:#}");
+        crate::log_info!("http: share: {err:#}");
     }
     write_json(
         writer,

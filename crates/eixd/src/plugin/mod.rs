@@ -331,7 +331,7 @@ impl PluginManager {
                 };
                 for backend in targets {
                     if let Err(err) = backend.notify(&event.method, event.params.clone()).await {
-                        eprintln!(
+                        crate::log_error!(
                             "eixd: plugin {} event {} failed: {}",
                             backend.name(),
                             event.method,
@@ -416,7 +416,7 @@ impl PluginManager {
                 // report it once and leave whatever is running untouched.
                 let message = redact(&err);
                 self.logs.push("<plugins>", "error", &message);
-                eprintln!("eixd: {message}");
+                crate::log_info!("eixd: {message}");
                 return;
             }
         };
@@ -1184,7 +1184,7 @@ impl PluginManager {
 
     async fn mark_failed(&self, name: &str, plugin: &PluginConfig, err: &anyhow::Error) {
         let message = redact(&format!("{err:#}"));
-        eprintln!("eixd: plugin {name}: {message}");
+        crate::log_info!("eixd: plugin {name}: {message}");
         self.logs.push(name, "error", &message);
         if let Some(status) = self.statuses.lock().await.get_mut(name) {
             status.state = PluginState::Failed;
@@ -2202,7 +2202,7 @@ impl PluginManager {
             if let Err(err) = backend.notify("config.changed", notification).await {
                 // Persisting succeeded; a plugin that cannot take the update
                 // will pick it up on the next restart.
-                eprintln!(
+                crate::log_error!(
                     "eixd: plugin {name} config.changed failed: {}",
                     redact(&format!("{err:#}"))
                 );
@@ -2260,7 +2260,7 @@ impl PluginManager {
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook tool.before failed: {message}",
                         hook.plugin
                     );
@@ -2318,7 +2318,7 @@ impl PluginManager {
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook tool.after failed: {message}",
                         hook.plugin
                     );
@@ -2354,7 +2354,7 @@ impl PluginManager {
                             continue;
                         }
                         if prompt.len() > MAX_COMMAND_PROMPT {
-                            eprintln!(
+                            crate::log_info!(
                                 "eixd: plugin {} hook prompt.build returned an oversized prompt",
                                 hook.plugin
                             );
@@ -2365,7 +2365,7 @@ impl PluginManager {
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook prompt.build failed: {message}",
                         hook.plugin
                     );
@@ -2413,7 +2413,7 @@ impl PluginManager {
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook compact.before failed: {message}",
                         hook.plugin
                     );
@@ -2461,7 +2461,7 @@ impl PluginManager {
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook compact.after failed: {message}",
                         hook.plugin
                     );
@@ -2494,7 +2494,7 @@ impl PluginManager {
                 Ok(_) => self.record_result(&hook.plugin, true, None).await,
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook session.start failed: {message}",
                         hook.plugin
                     );
@@ -2540,7 +2540,7 @@ impl PluginManager {
                 }
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
-                    eprintln!(
+                    crate::log_error!(
                         "eixd: plugin {} hook turn.stop failed: {message}",
                         hook.plugin
                     );
@@ -2586,7 +2586,7 @@ impl PluginManager {
                     Ok(_) => manager.record_result(&hook.plugin, true, None).await,
                     Err(err) => {
                         let message = redact(&format!("{err:#}"));
-                        eprintln!(
+                        crate::log_error!(
                             "eixd: plugin {} hook turn.end failed: {message}",
                             hook.plugin
                         );
@@ -2888,7 +2888,7 @@ fn resolve_spec(
             && manifest.components.server.is_none()
             && manifest.components.dylib.is_none()
         {
-            eprintln!(
+            crate::log_info!(
                 "eixd: plugin {name}: components.ui is declared but only server components start in this build"
             );
         }
@@ -2951,7 +2951,9 @@ fn resolve_spec(
         let before = capabilities.len();
         capabilities.retain(|capability| requested.contains(capability));
         if capabilities.len() < before {
-            eprintln!("eixd: plugin {name}: ignored capabilities not requested by the manifest");
+            crate::log_warn!(
+                "eixd: plugin {name}: ignored capabilities not requested by the manifest"
+            );
         }
     }
     capabilities.sort();
