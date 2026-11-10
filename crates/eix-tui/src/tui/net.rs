@@ -27,13 +27,13 @@ pub enum NetEvent {
 
 #[derive(Clone)]
 pub struct Requester {
-    out: mpsc::UnboundedSender<Vec<u8>>,
+    out: mpsc::Sender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>,
     next_id: Arc<AtomicU64>,
 }
 
 impl Requester {
-    pub async fn connect(endpoint: &Endpoint) -> Result<(Self, mpsc::UnboundedReceiver<NetEvent>)> {
+    pub async fn connect(endpoint: &Endpoint) -> Result<(Self, mpsc::Receiver<NetEvent>)> {
         let (read, write): (BoxRead, BoxWrite) = match endpoint {
             Endpoint::Unix(socket) => {
                 let stream = UnixStream::connect(socket)
@@ -51,12 +51,15 @@ impl Requester {
             }
         };
 
-        let (out_tx, out_rx) = mpsc::unbounded_channel();
+        // Bounded channels give the UI flow control: a stalled frame briefly
+        // pauses the socket reader instead of letting notifications pile up in
+        // memory without limit.
+        let (out_tx, out_rx) = mpsc::channel(256);
         tokio::spawn(writer_loop(write, out_rx));
 
         let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::channel(2048);
         tokio::spawn(reader_loop(read, Arc::clone(&pending), event_tx));
 
         let requester = Self {
@@ -83,7 +86,7 @@ impl Requester {
 
         let mut line = serde_json::to_vec(&Request::new(id, method, params))?;
         line.push(b'\n');
-        if self.out.send(line).is_err() {
+        if self.out.send(line).await.is_err() {
             self.pending
                 .lock()
                 .expect("pending mutex poisoned")
@@ -103,7 +106,7 @@ impl Requester {
     }
 }
 
-async fn writer_loop(mut write: BoxWrite, mut rx: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn writer_loop(mut write: BoxWrite, mut rx: mpsc::Receiver<Vec<u8>>) {
     while let Some(bytes) = rx.recv().await {
         if write.write_all(&bytes).await.is_err() {
             break;
@@ -117,7 +120,7 @@ async fn writer_loop(mut write: BoxWrite, mut rx: mpsc::UnboundedReceiver<Vec<u8
 async fn reader_loop(
     read: BoxRead,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>,
-    events: mpsc::UnboundedSender<NetEvent>,
+    events: mpsc::Sender<NetEvent>,
 ) {
     let mut lines = BufReader::new(read).lines();
     loop {
@@ -133,23 +136,33 @@ async fn reader_loop(
                     }
                 }
                 Ok(ServerMessage::Notification(notification)) => {
-                    if events.send(NetEvent::Notification(notification)).is_err() {
+                    if events
+                        .send(NetEvent::Notification(notification))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
                 Err(err) => {
-                    let _ = events.send(NetEvent::Closed(format!(
-                        "invalid message from daemon: {err}"
-                    )));
+                    let _ = events
+                        .send(NetEvent::Closed(format!(
+                            "invalid message from daemon: {err}"
+                        )))
+                        .await;
                     break;
                 }
             },
             Ok(None) => {
-                let _ = events.send(NetEvent::Closed("daemon closed the connection".into()));
+                let _ = events
+                    .send(NetEvent::Closed("daemon closed the connection".into()))
+                    .await;
                 break;
             }
             Err(err) => {
-                let _ = events.send(NetEvent::Closed(format!("read error: {err}")));
+                let _ = events
+                    .send(NetEvent::Closed(format!("read error: {err}")))
+                    .await;
                 break;
             }
         }

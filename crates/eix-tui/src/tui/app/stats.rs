@@ -76,8 +76,14 @@ impl App {
         if sidebar.session_id != session_id {
             return;
         }
+        // An idle poll usually returns the same ledger. Rebuilding the charts
+        // walks every event, so only do it when the transcript or the numbers
+        // actually changed.
+        let changed = sidebar.rev != view.events_rev || sidebar.info.as_ref() != Some(&info);
+        if changed {
+            sidebar.data = insights::collect(&info, &view.events);
+        }
         sidebar.rev = view.events_rev;
-        sidebar.data = insights::collect(&info, &view.events);
         sidebar.info = Some(info);
     }
 

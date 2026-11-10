@@ -8,7 +8,7 @@
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -320,32 +320,33 @@ fn spec(tool: &str) -> Option<&'static ToolSpec> {
 }
 
 /// Tool definitions sent to the provider. Keep descriptions short: they are
-/// paid for on every request. The schemas are built once and cloned, so a turn
-/// with several tool rounds does not re-run the JSON macros each time.
-pub fn definitions() -> Vec<ToolDefinition> {
-    static DEFINITIONS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-    DEFINITIONS.get_or_init(build_definitions).clone()
+/// paid for on every request. The schemas are built once and the cached list is
+/// shared by `Arc`, so a turn with several tool rounds never pays for a deep
+/// copy of the JSON schemas.
+pub fn definitions() -> Arc<[ToolDefinition]> {
+    static DEFINITIONS: OnceLock<Arc<[ToolDefinition]>> = OnceLock::new();
+    Arc::clone(DEFINITIONS.get_or_init(|| build_definitions().into()))
 }
 
 /// Tools a read-only planning pass may call. Keeping this list small cuts the
 /// planner's schema cost; the executor still sees the full turn tool list.
 /// `exec_command` is gated by the permission pipeline in Plan mode, so the
 /// planner can inspect the workspace but cannot edit it.
-pub fn planning_definitions() -> Vec<ToolDefinition> {
-    static PLANNING: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-    PLANNING
-        .get_or_init(|| {
-            definitions()
-                .into_iter()
-                .filter(|tool| {
-                    matches!(
-                        tool.function.name.as_str(),
-                        "exec_command" | "use_skill" | "web_fetch" | "web_search"
-                    )
-                })
-                .collect()
-        })
-        .clone()
+pub fn planning_definitions() -> Arc<[ToolDefinition]> {
+    static PLANNING: OnceLock<Arc<[ToolDefinition]>> = OnceLock::new();
+    Arc::clone(PLANNING.get_or_init(|| {
+        definitions()
+            .iter()
+            .filter(|tool| {
+                matches!(
+                    tool.function.name.as_str(),
+                    "exec_command" | "use_skill" | "web_fetch" | "web_search"
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    }))
 }
 
 /// Optional tools that stay out of the base turn and are discovered through
@@ -413,18 +414,28 @@ pub fn is_coordinator_only(tool: &str) -> bool {
 }
 
 /// Schemas for a coordinator turn: routing and reporting only.
-pub fn coordinator_definitions_for(asks: bool) -> Vec<ToolDefinition> {
+pub fn coordinator_definitions_for(asks: bool) -> Arc<[ToolDefinition]> {
     // The routing schemas are not in `definitions()`: every other session pays
     // for its tool list on each request, and none of them can call these.
-    coordinator_only_definitions()
-        .into_iter()
-        .chain(
-            definitions()
-                .into_iter()
-                .filter(|tool| is_coordinator_tool(&tool.function.name)),
-        )
-        .filter(|tool| asks || tool.function.name != "request_user_input")
-        .collect()
+    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 2]> = OnceLock::new();
+    let variants = VARIANTS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let asks = index == 1;
+            coordinator_only_definitions()
+                .iter()
+                .cloned()
+                .chain(
+                    definitions()
+                        .iter()
+                        .filter(|tool| is_coordinator_tool(&tool.function.name))
+                        .cloned(),
+                )
+                .filter(|tool| asks || tool.function.name != "request_user_input")
+                .collect::<Vec<_>>()
+                .into()
+        })
+    });
+    Arc::clone(&variants[usize::from(asks)])
 }
 
 /// Schemas only a coordinator ever sees.
@@ -652,36 +663,48 @@ pub fn chat_allowed(tool: &str) -> bool {
 
 /// Schemas for a chat-mode turn: web access plus the small state-only helpers.
 /// `tool_search` is omitted on purpose so MCP/plugin catalogs never appear.
-pub fn chat_definitions() -> Vec<ToolDefinition> {
-    static CHAT: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-    CHAT.get_or_init(|| {
+pub fn chat_definitions() -> Arc<[ToolDefinition]> {
+    static CHAT: OnceLock<Arc<[ToolDefinition]>> = OnceLock::new();
+    Arc::clone(CHAT.get_or_init(|| {
         definitions()
-            .into_iter()
+            .iter()
             .filter(|tool| chat_allowed(&tool.function.name))
-            .collect()
-    })
-    .clone()
+            .cloned()
+            .collect::<Vec<_>>()
+            .into()
+    }))
 }
 
 /// [`chat_definitions`] with the session's interrupt policy applied.
 ///
 /// Must agree with the daemon's refusal in the turn loop: a schema that is
 /// advertised but always rejected only burns a round.
-pub fn chat_definitions_for(asks: bool) -> Vec<ToolDefinition> {
-    let mut tools = chat_definitions();
-    if !asks {
-        tools.retain(|tool| tool.function.name != "request_user_input");
-    }
-    tools
+pub fn chat_definitions_for(asks: bool) -> Arc<[ToolDefinition]> {
+    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 2]> = OnceLock::new();
+    let variants = VARIANTS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let mut tools = chat_definitions().to_vec();
+            if index == 0 {
+                tools.retain(|tool| tool.function.name != "request_user_input");
+            }
+            tools.into()
+        })
+    });
+    Arc::clone(&variants[usize::from(asks)])
 }
 
 /// Optional built-in schemas, for the deferred catalog.
-pub fn optional_definitions() -> Vec<ToolDefinition> {
-    definitions()
-        .into_iter()
-        .filter(|tool| is_optional(&tool.function.name))
-        .chain(lsp_query_definitions())
-        .collect()
+pub fn optional_definitions() -> Arc<[ToolDefinition]> {
+    static OPTIONAL: OnceLock<Arc<[ToolDefinition]>> = OnceLock::new();
+    Arc::clone(OPTIONAL.get_or_init(|| {
+        definitions()
+            .iter()
+            .filter(|tool| is_optional(&tool.function.name))
+            .cloned()
+            .chain(lsp_query_definitions())
+            .collect::<Vec<_>>()
+            .into()
+    }))
 }
 
 /// Schemas for one turn. `approvals` is false in Full mode, where no call is
@@ -691,27 +714,25 @@ pub fn optional_definitions() -> Vec<ToolDefinition> {
 /// This depends on the session mode, which is fixed for the turn. A mode switch
 /// between turns rewrites the tool prefix once; keeping the fields is not worth
 /// the tokens on every Full-mode request.
-pub fn turn_definitions(approvals: bool) -> Vec<ToolDefinition> {
-    static ASK: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
-    static AUTONOMOUS: OnceLock<Vec<ToolDefinition>> = OnceLock::new();
+pub fn turn_definitions(approvals: bool) -> Arc<[ToolDefinition]> {
+    static ASK: OnceLock<Arc<[ToolDefinition]>> = OnceLock::new();
+    static AUTONOMOUS: OnceLock<Arc<[ToolDefinition]>> = OnceLock::new();
     let cache = if approvals { &ASK } else { &AUTONOMOUS };
-    cache
-        .get_or_init(|| {
-            let mut tools = definitions();
-            // Optional capabilities are always deferred, in every mode: a
-            // session that never needs the web should never pay for it.
-            tools.retain(|tool| !is_optional(&tool.function.name));
-            if !approvals {
-                tools.retain(|tool| tool.function.name != "request_user_input");
-                for tool in &mut tools {
-                    if tool.function.name == "exec_command" {
-                        strip_approval_fields(&mut tool.function.parameters);
-                    }
+    Arc::clone(cache.get_or_init(|| {
+        let mut tools = definitions().to_vec();
+        // Optional capabilities are always deferred, in every mode: a
+        // session that never needs the web should never pay for it.
+        tools.retain(|tool| !is_optional(&tool.function.name));
+        if !approvals {
+            tools.retain(|tool| tool.function.name != "request_user_input");
+            for tool in &mut tools {
+                if tool.function.name == "exec_command" {
+                    strip_approval_fields(&mut tool.function.parameters);
                 }
             }
-            tools
-        })
-        .clone()
+        }
+        tools.into()
+    }))
 }
 
 /// [`turn_definitions`] with the session's interrupt policy applied.
@@ -719,12 +740,20 @@ pub fn turn_definitions(approvals: bool) -> Vec<ToolDefinition> {
 /// `asks == false` (`interrupt = never`) drops `request_user_input`,
 /// so the model never spends a round on a question the session would reject
 /// anyway; it has to pick the best feasible approach and verify it itself.
-pub fn turn_definitions_for(approvals: bool, asks: bool) -> Vec<ToolDefinition> {
-    let mut tools = turn_definitions(approvals);
-    if !asks {
-        tools.retain(|tool| tool.function.name != "request_user_input");
-    }
-    tools
+pub fn turn_definitions_for(approvals: bool, asks: bool) -> Arc<[ToolDefinition]> {
+    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 4]> = OnceLock::new();
+    let variants = VARIANTS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let approvals = index & 1 != 0;
+            let asks = index & 2 != 0;
+            let mut tools = turn_definitions(approvals).to_vec();
+            if !asks {
+                tools.retain(|tool| tool.function.name != "request_user_input");
+            }
+            tools.into()
+        })
+    });
+    Arc::clone(&variants[usize::from(approvals) | (usize::from(asks) << 1)])
 }
 
 /// Drop the fields that only matter when a call may be shown to the user.
@@ -1031,19 +1060,37 @@ fn build_definitions() -> Vec<ToolDefinition> {
 /// Tools a sub-agent may use. Children may edit (the daemon serializes their
 /// writes and forwards approvals to the parent's UI), but they still cannot
 /// spawn nested agents, ask the user questions, or mark a worktree ready.
-pub fn subagent_definitions(approvals: bool) -> Vec<ToolDefinition> {
-    turn_definitions(approvals)
-        .into_iter()
-        .filter(|tool| subagent_allowed(&tool.function.name))
-        .collect()
+pub fn subagent_definitions(approvals: bool) -> Arc<[ToolDefinition]> {
+    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 2]> = OnceLock::new();
+    let variants = VARIANTS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            turn_definitions(index == 1)
+                .iter()
+                .filter(|tool| subagent_allowed(&tool.function.name))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
+        })
+    });
+    Arc::clone(&variants[usize::from(approvals)])
 }
 
 /// [`subagent_definitions`] with the session's interrupt policy applied.
-pub fn subagent_definitions_for(approvals: bool, asks: bool) -> Vec<ToolDefinition> {
-    turn_definitions_for(approvals, asks)
-        .into_iter()
-        .filter(|tool| subagent_allowed(&tool.function.name))
-        .collect()
+pub fn subagent_definitions_for(approvals: bool, asks: bool) -> Arc<[ToolDefinition]> {
+    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 4]> = OnceLock::new();
+    let variants = VARIANTS.get_or_init(|| {
+        std::array::from_fn(|index| {
+            let approvals = index & 1 != 0;
+            let asks = index & 2 != 0;
+            turn_definitions_for(approvals, asks)
+                .iter()
+                .filter(|tool| subagent_allowed(&tool.function.name))
+                .cloned()
+                .collect::<Vec<_>>()
+                .into()
+        })
+    });
+    Arc::clone(&variants[usize::from(approvals) | (usize::from(asks) << 1)])
 }
 
 pub fn is_known(tool: &str) -> bool {
@@ -3393,8 +3440,8 @@ mod tests {
     #[test]
     fn a_coordinator_sees_routing_tools_and_nothing_that_edits() {
         let names: Vec<String> = coordinator_definitions_for(true)
-            .into_iter()
-            .map(|tool| tool.function.name)
+            .iter()
+            .map(|tool| tool.function.name.clone())
             .collect();
         for expected in [
             "spawn_task",
@@ -3551,8 +3598,9 @@ mod tests {
             .iter()
             .find(|tool| tool.function.name == "exec_command")
             .unwrap();
-        let full_exec = turn_definitions(false)
-            .into_iter()
+        let full_tools = turn_definitions(false);
+        let full_exec = full_tools
+            .iter()
             .find(|tool| tool.function.name == "exec_command")
             .unwrap();
         assert_eq!(
@@ -3603,7 +3651,7 @@ mod tests {
         // Optional capabilities stay one `tool_search` away instead of riding
         // in every request: web, images, LSP, sub-agents, memory, context use.
         assert_eq!(optional.len(), 11);
-        for tool in &optional {
+        for tool in optional.iter() {
             assert!(is_optional(&tool.function.name));
             assert!(
                 !base
@@ -4414,8 +4462,9 @@ mod tests {
     #[test]
     fn tool_specs_cover_every_definition_and_keep_policy_consistent() {
         let definitions = definitions()
-            .into_iter()
-            .chain(optional_definitions())
+            .iter()
+            .cloned()
+            .chain(optional_definitions().iter().cloned())
             // Coordinator schemas are definitions too, just never sent to a
             // session that cannot call them. Leaving them out would let a spec
             // and its schema drift apart unnoticed.
@@ -4440,7 +4489,7 @@ mod tests {
             );
         }
         // The derived list agrees with the table.
-        for tool in subagent_definitions(true) {
+        for tool in subagent_definitions(true).iter() {
             let name = tool.function.name.as_str();
             assert!(spec(name).is_some_and(|spec| spec.subagent_allowed));
         }

@@ -277,11 +277,14 @@ impl Renderer {
         // `mermaid` fence: rendering half a diagram would spawn `mmdc` on every
         // streamed frame and flicker between an image and its source.
         self.truncated_mermaid = false;
-        let events: Vec<Event<'_>> = Parser::new_ext(text, options).collect();
-        let total = events.len();
+        // Stream the events instead of collecting them into a Vec: this runs on
+        // every frame while a message grows, so a per-frame allocation the size
+        // of the message is pure overhead.
+        let mut events = Parser::new_ext(text, options).peekable();
         let mut truncates_mermaid = trailing_open_fence(text).as_deref() == Some("mermaid");
-        for (index, event) in events.into_iter().enumerate() {
-            if index + 1 == total
+        while let Some(event) = events.next() {
+            let last = events.peek().is_none();
+            if last
                 && std::mem::take(&mut truncates_mermaid)
                 && matches!(event, Event::End(TagEnd::CodeBlock))
             {

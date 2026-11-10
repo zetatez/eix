@@ -1,8 +1,46 @@
 use super::*;
 
+/// How long a cached `context.info` answer stays valid when its fingerprint
+/// has not changed. Covers edits to files the ledger reads directly (memory,
+/// instruction files, the workspace listing) that produce no event. Every
+/// daemon- or user-driven change is caught by the fingerprint immediately.
+const LEDGER_INFO_MAX_AGE: Duration = Duration::from_secs(10);
+/// Worktree-heavy setups can have many sessions; keep the cache bounded. The
+/// stale-entry sweep before inserting normally keeps this far below the cap.
+const LEDGER_INFO_CACHE_MAX: usize = 64;
+
+/// Inputs that decide what [`Daemon::build_ledger`] would produce.
+#[derive(Clone, PartialEq, Eq)]
+struct LedgerFingerprint {
+    seq: u64,
+    config_rev: usize,
+    mode: SessionMode,
+    token_scale: u64,
+    tool_output_cap: usize,
+    budget: usize,
+    model: String,
+    goal: Option<(String, bool)>,
+}
+
+pub(super) struct CachedLedgerInfo {
+    fingerprint: LedgerFingerprint,
+    built_at: Instant,
+    info: eix_core::ContextLedgerResult,
+}
+
+/// The cached answer for `session_id`, when its inputs still match and it is
+/// younger than `max_age`.
+fn cached_ledger_info<'a>(
+    cache: &'a HashMap<String, CachedLedgerInfo>,
+    session_id: &str,
+    fingerprint: &LedgerFingerprint,
+    max_age: Duration,
+) -> Option<&'a eix_core::ContextLedgerResult> {
+    let entry = cache.get(session_id)?;
+    (entry.fingerprint == *fingerprint && entry.built_at.elapsed() < max_age).then_some(&entry.info)
+}
+
 impl Daemon {
-    /// Delete image blobs no event references. Referenced images are always
-    /// retained so history stays replayable.
     /// Delete image blobs no event references. Referenced images are always
     /// retained so history stays replayable.
     pub(super) async fn gc_blobs(&self) -> Result<crate::blob::BlobGc> {
@@ -10,9 +48,6 @@ impl Daemon {
         self.blobs.gc(&used, SystemTime::now()).await
     }
 
-    /// Sweep orphaned image blobs without making the caller wait for a full
-    /// event-table scan and directory walk. Session deletion used to run this
-    /// inline, adding that cost to the RPC.
     /// Sweep orphaned image blobs without making the caller wait for a full
     /// event-table scan and directory walk. Session deletion used to run this
     /// inline, adding that cost to the RPC.
@@ -37,11 +72,6 @@ impl Daemon {
         });
     }
 
-    /// Delete what the configured retention windows no longer cover.
-    ///
-    /// Each pass is a handful of directory stats plus one delete per expired
-    /// session, so an hourly timer is cheap. A category with a window of 0 is
-    /// skipped entirely, which is how a user opts out without a rebuild.
     /// Delete what the configured retention windows no longer cover.
     ///
     /// Each pass is a handful of directory stats plus one delete per expired
@@ -190,11 +220,6 @@ impl Daemon {
     /// calls the tool again immediately, repeating the same outage several
     /// times and spending tokens on every round. Mutating and interactive
     /// tools are never retried: a retry could duplicate a side effect.
-    /// Retry transient failures of idempotent, read-only tools with a short
-    /// exponential backoff. Without this the model sees the raw error and often
-    /// calls the tool again immediately, repeating the same outage several
-    /// times and spending tokens on every round. Mutating and interactive
-    /// tools are never retried: a retry could duplicate a side effect.
     pub(super) async fn retry_safe_tool(
         &self,
         session_id: &str,
@@ -253,18 +278,84 @@ impl Daemon {
 
     /// Rebuild the context ledger for a session. Used by reads and the
     /// `context.*` requests, where the exact turn tool list is not available.
-    /// Rebuild the context ledger for a session. Used by reads and the
-    /// `context.*` requests, where the exact turn tool list is not available.
     pub(super) async fn build_ledger(&self, session_id: &str) -> Result<Ledger> {
         let session = self.require_session(session_id)?;
         let tools = self.standard_tool_definitions(&session).await;
         self.build_ledger_with_tools(session_id, &tools, None).await
     }
 
-    /// The tools a normal turn would see, without starting MCP servers.
-    /// Dynamic MCP tool schemas are only known after a turn starts, so ledger
-    /// reads outside the turn use the built-in set and MCP meta-tools. Plugin
-    /// tools are already initialized, so they can be included exactly.
+    /// `context.info` answer, reusing the previous build while its inputs are
+    /// unchanged. The stats sidebar polls this once a second; rebuilding the
+    /// whole ledger (and spawning two `git` processes for the environment
+    /// section) on every idle poll is pure waste.
+    pub(super) async fn context_info_cached(
+        &self,
+        session_id: &str,
+    ) -> Result<eix_core::ContextLedgerResult> {
+        let session = self.require_session(session_id)?;
+        let fingerprint = self.ledger_fingerprint(&session).await;
+        {
+            let cache = self
+                .ledger_info_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(info) =
+                cached_ledger_info(&cache, session_id, &fingerprint, LEDGER_INFO_MAX_AGE)
+            {
+                return Ok(info.clone());
+            }
+        }
+        let info = self.build_ledger(session_id).await?.info();
+        let mut cache = self
+            .ledger_info_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Only panes someone is actually watching stay cached: an entry past
+        // the fallback age would be rebuilt on the next poll anyway.
+        cache.retain(|_, entry| entry.built_at.elapsed() < LEDGER_INFO_MAX_AGE);
+        if cache.len() >= LEDGER_INFO_CACHE_MAX {
+            cache.clear();
+        }
+        cache.insert(
+            session_id.to_string(),
+            CachedLedgerInfo {
+                fingerprint,
+                built_at: Instant::now(),
+                info: info.clone(),
+            },
+        );
+        Ok(info)
+    }
+
+    /// Inputs the cached `context.info` answer depends on. Comparing these is
+    /// far cheaper than assembling the ledger, and covers everything the user
+    /// or the daemon can change between polls: new events, a config reload, a
+    /// model/mode switch, provider calibration, the tool-output cap and the
+    /// session goal. (Plans and memory writes append an event, so `seq`
+    /// catches them too.)
+    async fn ledger_fingerprint(&self, session: &Session) -> LedgerFingerprint {
+        let config = self.config.load_full();
+        let model = self.model_for_session(session);
+        let route = config.route(&model);
+        let context_tokens = self.context_window_for(&model, route.context_tokens).await;
+        let budget = self.context_budget(&config, &route, context_tokens);
+        LedgerFingerprint {
+            seq: self.store.max_seq(&session.id).unwrap_or(0),
+            config_rev: self.config_rev.load(Ordering::Relaxed),
+            mode: self.session_mode(session),
+            token_scale: self.token_scale(&model).to_bits(),
+            tool_output_cap: self.tool_output_cap(&session.id),
+            budget,
+            model,
+            goal: self
+                .store
+                .goal(&session.id)
+                .ok()
+                .flatten()
+                .map(|goal| (goal.text, goal.done)),
+        }
+    }
+
     /// The tools a normal turn would see, without starting MCP servers.
     /// Dynamic MCP tool schemas are only known after a turn starts, so ledger
     /// reads outside the turn use the built-in set and MCP meta-tools. Plugin
@@ -273,21 +364,21 @@ impl Daemon {
         let mode = self.session_mode(session);
         let asks = session.interrupt.allows_questions();
         if mode.is_chat() {
-            return tools::chat_definitions_for(asks);
+            return tools::chat_definitions_for(asks).to_vec();
         }
         let sub_agent = session.origin == SessionOrigin::Agent;
         let mut definitions = if session.is_coordinator() {
             // Same list the coordinator's turn gets, so the ledger charges the
             // request for exactly what will be sent.
-            tools::coordinator_definitions_for(asks)
+            tools::coordinator_definitions_for(asks).to_vec()
         } else if sub_agent {
-            tools::subagent_definitions_for(mode != SessionMode::Full, asks)
+            tools::subagent_definitions_for(mode != SessionMode::Full, asks).to_vec()
         } else {
             // Mirrors the turn's own list: Full mode drops the approval-only
             // schemas, and optional capabilities are only reachable through
             // `tool_search`. Keeping both in sync matters because this list is
             // what the context ledger charges the request for.
-            tools::turn_definitions_for(mode != SessionMode::Full, asks)
+            tools::turn_definitions_for(mode != SessionMode::Full, asks).to_vec()
         };
         let mcp_configured = self
             .config
@@ -342,12 +433,6 @@ impl Daemon {
     /// the only approval surface and their side effects are not bounded by the
     /// workspace write lock. Plan mode keeps the same deferred catalog and
     /// relies on the permission pipeline to reject mutations.
-    /// MCP and plugin tool schemas that stay out of the base request and are
-    /// exposed on demand by `tool_search`. Sub-agents see only the optional
-    /// built-ins: MCP and plugin tools stay hidden because the parent's UI is
-    /// the only approval surface and their side effects are not bounded by the
-    /// workspace write lock. Plan mode keeps the same deferred catalog and
-    /// relies on the permission pipeline to reject mutations.
     pub(super) async fn deferred_tool_definitions(&self, session: &Session) -> Vec<ToolDefinition> {
         if self.session_mode(session).is_chat() || session.is_coordinator() {
             // A coordinator has no `tool_search`, and plugins/MCP can carry
@@ -357,7 +442,7 @@ impl Daemon {
         let config = self.config.load_full();
         // Optional built-ins first: they need no setup, so `tool_search` can
         // always recover web, image and LSP access within the same turn.
-        let mut tools = tools::optional_definitions();
+        let mut tools = tools::optional_definitions().to_vec();
         if session.origin == SessionOrigin::Agent {
             // Children search only the optional built-ins they may actually
             // call; `spawn_agent` and MCP/plugin schemas stay out.
@@ -374,9 +459,6 @@ impl Daemon {
         tools
     }
 
-    /// Rebuild the ledger with the exact tool schemas the request will carry.
-    /// When `static_context` is supplied, instructions and the workspace
-    /// summary are reused instead of walking the repository again.
     /// Rebuild the ledger with the exact tool schemas the request will carry.
     /// When `static_context` is supplied, instructions and the workspace
     /// summary are reused instead of walking the repository again.
@@ -413,8 +495,6 @@ impl Daemon {
 
     /// Assemble the ledger from an event snapshot. The turn loop keeps this
     /// snapshot and appends only new events after each tool batch.
-    /// Assemble the ledger from an event snapshot. The turn loop keeps this
-    /// snapshot and appends only new events after each tool batch.
     pub(super) async fn build_ledger_from_events(
         &self,
         session_id: &str,
@@ -427,9 +507,6 @@ impl Daemon {
             .await
     }
 
-    /// Same as [`build_ledger_from_events`](Self::build_ledger_from_events), but
-    /// with an explicit per-result tool-output cap. Pressure handling uses a
-    /// smaller cap to prune free of charge before paying for a summary.
     /// Same as [`build_ledger_from_events`](Self::build_ledger_from_events), but
     /// with an explicit per-result tool-output cap. Pressure handling uses a
     /// smaller cap to prune free of charge before paying for a summary.
@@ -604,8 +681,6 @@ impl Daemon {
 
     /// Append events written since the last snapshot. Compaction events and
     /// tool results are picked up here without re-reading the whole log.
-    /// Append events written since the last snapshot. Compaction events and
-    /// tool results are picked up here without re-reading the whole log.
     pub(super) async fn refresh_turn_events(
         &self,
         session_id: &str,
@@ -631,9 +706,6 @@ impl Daemon {
     /// Per-result tool-output cap for this session. Starts at the configured
     /// value and drops after a pressure prune so later rounds keep the smaller
     /// results instead of re-inflating the request.
-    /// Per-result tool-output cap for this session. Starts at the configured
-    /// value and drops after a pressure prune so later rounds keep the smaller
-    /// results instead of re-inflating the request.
     pub(super) fn tool_output_cap(&self, session_id: &str) -> usize {
         let config = self.config.load();
         let budget = self.session_budget_hint(session_id).unwrap_or_else(|| {
@@ -652,9 +724,6 @@ impl Daemon {
             .unwrap_or(configured)
     }
 
-    /// Budget the session's model would get right now, without awaiting the
-    /// model catalog. Sync callers (tool-output caps, spill files) use this so
-    /// a 1M session is not capped like a 128k one.
     /// Budget the session's model would get right now, without awaiting the
     /// model catalog. Sync callers (tool-output caps, spill files) use this so
     /// a 1M session is not capped like a 128k one.
@@ -687,9 +756,6 @@ impl Daemon {
         caps.remove(session_id);
     }
 
-    /// Feed provider-reported prompt usage back into the estimate. The observed
-    /// ratio is clamped and smoothed so one odd provider response cannot make
-    /// the next request wildly over- or under-trim.
     /// Feed provider-reported prompt usage back into the estimate. The observed
     /// ratio is clamped and smoothed so one odd provider response cannot make
     /// the next request wildly over- or under-trim.
@@ -726,9 +792,6 @@ impl Daemon {
         );
     }
 
-    /// Accept a `/compact` request and return before the summary model runs.
-    /// The worker appends `ContextCompacted`, so the next ledger rebuild (the
-    /// next turn or the next tool round) picks up the summary automatically.
     /// Accept a `/compact` request and return before the summary model runs.
     /// The worker appends `ContextCompacted`, so the next ledger rebuild (the
     /// next turn or the next tool round) picks up the summary automatically.
@@ -787,9 +850,6 @@ impl Daemon {
         })
     }
 
-    /// Start a compaction at most once per session. When one is already
-    /// running, remember the newest request and run it afterwards. Returns
-    /// `true` when the request was merged into the pending slot.
     /// Start a compaction at most once per session. When one is already
     /// running, remember the newest request and run it afterwards. Returns
     /// `true` when the request was merged into the pending slot.
@@ -881,9 +941,6 @@ impl Daemon {
     /// Record the newest sequence an automatic attempt covered, so a provider
     /// failure or a summary that does not shrink the context retries only
     /// after new messages or tool results arrive.
-    /// Record the newest sequence an automatic attempt covered, so a provider
-    /// failure or a summary that does not shrink the context retries only
-    /// after new messages or tool results arrive.
     pub(super) fn note_auto_compaction_attempt(&self, session_id: &str, newest_seq: u64) {
         self.compaction_guards
             .lock()
@@ -903,9 +960,6 @@ impl Daemon {
             .remove(session_id);
     }
 
-    /// Summarize one range and append `ContextCompacted`. Returns whether an
-    /// event was written. The caller may await this (context-length recovery)
-    /// or run it in the background (normal automatic and manual compaction).
     /// Summarize one range and append `ContextCompacted`. Returns whether an
     /// event was written. The caller may await this (context-length recovery)
     /// or run it in the background (normal automatic and manual compaction).
@@ -1106,12 +1160,6 @@ impl Daemon {
         Ok(true)
     }
 
-    /// Summarize the provided prefix + range. The conversation prefix is
-    /// replayed byte-for-byte and the instruction is appended as the final
-    /// user message, so the auxiliary call reuses the provider's warm prefix
-    /// cache instead of rewriting the system prompt at the head. An incremental
-    /// rolling summary sends only the messages added since the previous
-    /// compaction and passes that summary in the instruction.
     /// Summarize the provided prefix + range. The conversation prefix is
     /// replayed byte-for-byte and the instruction is appended as the final
     /// user message, so the auxiliary call reuses the provider's warm prefix
@@ -1404,10 +1452,6 @@ impl Daemon {
     /// drafts, goals, schedules, undo snapshots and pending patches are
     /// deleted, and so is the workspace memory. The row itself (name, cwd,
     /// model, worktree) stays so the pane keeps its identity.
-    /// `/clear`: turn the session into an empty one. The stored transcript,
-    /// drafts, goals, schedules, undo snapshots and pending patches are
-    /// deleted, and so is the workspace memory. The row itself (name, cwd,
-    /// model, worktree) stays so the pane keeps its identity.
     pub(super) async fn context_clear(
         &self,
         params: ContextClearParams,
@@ -1451,5 +1495,56 @@ impl Daemon {
         self.emit_context(&params.session_id, &ledger);
         self.emit_value("session.reset", json!({ "session_id": params.session_id }));
         Ok(ledger.info())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fingerprint(seq: u64) -> LedgerFingerprint {
+        LedgerFingerprint {
+            seq,
+            config_rev: 0,
+            mode: SessionMode::Chat,
+            token_scale: 1.0f64.to_bits(),
+            tool_output_cap: 1_000,
+            budget: 100_000,
+            model: "mock-model".into(),
+            goal: None,
+        }
+    }
+
+    fn cache_with(seq: u64, tokens: usize) -> HashMap<String, CachedLedgerInfo> {
+        let mut cache = HashMap::new();
+        cache.insert(
+            "s".to_string(),
+            CachedLedgerInfo {
+                fingerprint: fingerprint(seq),
+                built_at: Instant::now(),
+                info: eix_core::ContextLedgerResult {
+                    total_tokens: tokens,
+                    ..Default::default()
+                },
+            },
+        );
+        cache
+    }
+
+    #[test]
+    fn cached_info_reuses_only_matching_young_entries() {
+        let cache = cache_with(1, 7);
+        let hit = cached_ledger_info(&cache, "s", &fingerprint(1), Duration::from_secs(10));
+        assert_eq!(hit.map(|info| info.total_tokens), Some(7));
+        // A different event sequence means the transcript moved.
+        assert!(
+            cached_ledger_info(&cache, "s", &fingerprint(2), Duration::from_secs(10)).is_none()
+        );
+        // A different session never reuses another one's ledger.
+        assert!(
+            cached_ledger_info(&cache, "other", &fingerprint(1), Duration::from_secs(10)).is_none()
+        );
+        // Past the fallback age the entry is rebuilt even without a change.
+        assert!(cached_ledger_info(&cache, "s", &fingerprint(1), Duration::ZERO).is_none());
     }
 }

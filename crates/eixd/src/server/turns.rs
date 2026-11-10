@@ -11,12 +11,6 @@ impl Daemon {
     /// gets its prompt accepted instead of a `busy` error it has to retry.
     /// Queued prompts keep only their inputs: permissions, worktree and
     /// context are resolved when the turn actually starts.
-    /// Submit a prompt, or queue it when the session's turn is still running.
-    ///
-    /// The daemon owns this queue so that a client racing the turn boundary
-    /// gets its prompt accepted instead of a `busy` error it has to retry.
-    /// Queued prompts keep only their inputs: permissions, worktree and
-    /// context are resolved when the turn actually starts.
     pub(super) async fn submit_or_queue(
         self: &Arc<Self>,
         params: SubmitParams,
@@ -89,8 +83,6 @@ impl Daemon {
 
     /// Put a prompt back at the head of `session_id`'s queue after a lost race
     /// or a failed start, so the next taker sees it again.
-    /// Put a prompt back at the head of `session_id`'s queue after a lost race
-    /// or a failed start, so the next taker sees it again.
     pub(super) fn requeue_front(&self, session_id: &str, prompt: &QueuedPromptRow) {
         if let Err(err) = self
             .store
@@ -103,14 +95,6 @@ impl Daemon {
         }
     }
 
-    /// Record prompts that arrived while a turn was running as user input for
-    /// that turn. Returns how many were folded in, so the caller knows whether
-    /// another round is needed.
-    ///
-    /// Queued prompts are raw (`text` + image paths) exactly like a fresh
-    /// submit, so they go through the same image loading. A prompt whose
-    /// images cannot be read is reported with `prompt.failed` instead of
-    /// failing the turn that is already in progress.
     /// Record prompts that arrived while a turn was running as user input for
     /// that turn. Returns how many were folded in, so the caller knows whether
     /// another round is needed.
@@ -172,11 +156,6 @@ impl Daemon {
     /// prompt that fails to start is reported and skipped so one bad item
     /// cannot strand the rest; losing a race to another submit puts it back
     /// at the head of the queue instead.
-    /// Start queued prompts in order. Runs each turn to completion before
-    /// taking the next one, so a session never has two turns at once. A
-    /// prompt that fails to start is reported and skipped so one bad item
-    /// cannot strand the rest; losing a race to another submit puts it back
-    /// at the head of the queue instead.
     pub(super) async fn pump_queued(self: &Arc<Self>, session_id: &str) {
         // Bounded retries for the window where the turn that beat us ends
         // after we lost the claim but before it drains the queue.
@@ -187,7 +166,11 @@ impl Daemon {
             };
             if self.require_session(session_id).is_err() {
                 // The session was deleted; drop the rest of its queue.
-                let _ = self.store.clear_queued(session_id);
+                if let Err(err) = self.store.clear_queued(session_id) {
+                    crate::log_warn!(
+                        "eixd: cannot drop the queue of deleted session {session_id}: {err:#}"
+                    );
+                }
                 return;
             }
             let params = SubmitParams {
@@ -246,13 +229,6 @@ impl Daemon {
         }
     }
 
-    /// `internal` repair turns keep the integration state in `repairing`
-    /// instead of resetting it to `pending` like a normal user prompt.
-    ///
-    /// Returns the claimed turn without running it, so both the RPC path and
-    /// the daemon queue can start the same turn. Keeping the spawn out of
-    /// this future lets the queue drain loop await a turn without creating a
-    /// recursive `Send` bound.
     /// `internal` repair turns keep the integration state in `repairing`
     /// instead of resetting it to `pending` like a normal user prompt.
     ///
@@ -384,8 +360,6 @@ impl Daemon {
 
     /// Run one claimed turn in the background, then drain any prompts that
     /// arrived while it was running.
-    /// Run one claimed turn in the background, then drain any prompts that
-    /// arrived while it was running.
     pub(super) fn spawn_turn(
         self: &Arc<Self>,
         session_id: String,
@@ -416,11 +390,6 @@ impl Daemon {
             .collect()
     }
 
-    /// Merged static catalog plus provider `/models` results. Fetch failures
-    /// are warnings, never hard errors: a local or offline provider must not
-    /// hide the models that are configured explicitly.
-    /// Summarize where each provider's credential comes from. Secrets are
-    /// never included; only the source label.
     /// Merged static catalog plus provider `/models` results. Fetch failures
     /// are warnings, never hard errors: a local or offline provider must not
     /// hide the models that are configured explicitly.
@@ -481,9 +450,6 @@ impl Daemon {
     /// Context window used for budgeting. Explicit model/provider config wins;
     /// otherwise reuse an already-fetched catalog entry. Never fetch here: a
     /// turn must not wait on the network just to size its prompt budget.
-    /// Context window used for budgeting. Explicit model/provider config wins;
-    /// otherwise reuse an already-fetched catalog entry. Never fetch here: a
-    /// turn must not wait on the network just to size its prompt budget.
     pub(super) async fn context_window_for(
         &self,
         model: &str,
@@ -507,9 +473,6 @@ impl Daemon {
     /// Budget for one request. An explicit window or `context.budget_tokens`
     /// wins; otherwise use the budget learned from this route's real traffic,
     /// falling back to the conservative default until a task needs more.
-    /// Budget for one request. An explicit window or `context.budget_tokens`
-    /// wins; otherwise use the budget learned from this route's real traffic,
-    /// falling back to the conservative default until a task needs more.
     pub(super) fn context_budget(
         &self,
         config: &Config,
@@ -526,8 +489,6 @@ impl Daemon {
 
     /// Completion headroom withheld from a reported window. Mirrors the
     /// reserve calculation in `ContextConfig::effective_budget_tokens`.
-    /// Completion headroom withheld from a reported window. Mirrors the
-    /// reserve calculation in `ContextConfig::effective_budget_tokens`.
     pub(super) fn context_reserve(config: &Config) -> usize {
         let output_reserve = config.provider_runtime.max_output_tokens.saturating_mul(5) / 4;
         config
@@ -537,12 +498,6 @@ impl Daemon {
             .max(1_024)
     }
 
-    /// Merged catalog for `/model`.
-    ///
-    /// A warm cache answers immediately. A cache past its refresh interval is
-    /// returned as-is with `stale = true` while a background crawl runs, so
-    /// opening the picker never waits on a slow provider. `refresh` forces the
-    /// crawl and waits for it, which is what the picker's `r` key does.
     /// Merged catalog for `/model`.
     ///
     /// A warm cache answers immediately. A cache past its refresh interval is
@@ -596,9 +551,6 @@ impl Daemon {
     /// Query every provider plus the configured rows. Never touches the cache;
     /// callers publish the result so an in-flight crawl and a forced refresh
     /// cannot interleave into a half-written row set.
-    /// Query every provider plus the configured rows. Never touches the cache;
-    /// callers publish the result so an in-flight crawl and a forced refresh
-    /// cannot interleave into a half-written row set.
     pub(super) async fn crawl_catalog(&self) -> (Vec<eix_core::ModelInfo>, Vec<String>) {
         let config = self.config.load_full();
         let configured = config.models();
@@ -625,9 +577,6 @@ impl Daemon {
         (models, warnings, false)
     }
 
-    /// Re-read the config layers and rebuild the provider. Existing sessions
-    /// keep their model and mode; new tool/context/MCP settings apply to
-    /// the next turn. A bad file keeps the previous config in place.
     /// Re-read the config layers and rebuild the provider. Existing sessions
     /// keep their model and mode; new tool/context/MCP settings apply to
     /// the next turn. A bad file keeps the previous config in place.
@@ -666,8 +615,6 @@ impl Daemon {
         Ok(paths)
     }
 
-    /// Load the skills/agents rendered into the system prompt, reusing the
-    /// previous scan for this workspace while it is still fresh.
     /// Load the skills/agents rendered into the system prompt, reusing the
     /// previous scan for this workspace while it is still fresh.
     pub(super) async fn prompt_resources(
@@ -710,10 +657,6 @@ impl Daemon {
     /// captured on the session's first ledger build and reused afterwards:
     /// re-reading it after the agent creates a file would change the cached
     /// prefix on the next turn. `session.cd` changes `cwd`, which refreshes it.
-    /// The top-level workspace listing shown in the stable system prefix. It is
-    /// captured on the session's first ledger build and reused afterwards:
-    /// re-reading it after the agent creates a file would change the cached
-    /// prefix on the next turn. `session.cd` changes `cwd`, which refreshes it.
     pub(super) async fn session_workspace_summary(
         &self,
         session_id: &str,
@@ -743,9 +686,6 @@ impl Daemon {
     /// Memory for this request. A turn uses the snapshot taken when it started
     /// (so a mid-turn `memory` write does not rewrite the cached system
     /// prefix); one-shot ledger paths read live.
-    /// Memory for this request. A turn uses the snapshot taken when it started
-    /// (so a mid-turn `memory` write does not rewrite the cached system
-    /// prefix); one-shot ledger paths read live.
     pub(super) async fn context_memory(
         &self,
         mode: SessionMode,
@@ -761,11 +701,6 @@ impl Daemon {
         }
     }
 
-    /// The project root a session belongs to, when it has one.
-    ///
-    /// Project conventions are injected from this path, not from the session's
-    /// cwd, so a session running in a linked worktree still reads the
-    /// `.eix/PROJECT.md` the user wrote once for the whole project.
     /// The project root a session belongs to, when it has one.
     ///
     /// Project conventions are injected from this path, not from the session's

@@ -663,6 +663,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         classifier_cache: Mutex::new(HashMap::new()),
         read_cache: Mutex::new(ReadCache::default()),
         prompt_cache: Mutex::new(PromptCache::default()),
+        ledger_info_cache: std::sync::Mutex::new(HashMap::new()),
         workspace_summaries: Mutex::new(HashMap::new()),
         config_rev: AtomicUsize::new(0),
         self_config_write: AtomicBool::new(false),
@@ -1444,6 +1445,9 @@ pub(crate) struct Daemon {
     /// Rendered skills + loaded agents per workspace. `system_prompt` used to
     /// rescan those directories on every tool round.
     prompt_cache: Mutex<PromptCache>,
+    /// Last `context.info` answer per session, reused while the ledger inputs
+    /// are unchanged. See `context_info_cached`.
+    ledger_info_cache: std::sync::Mutex<HashMap<SessionId, context::CachedLedgerInfo>>,
     /// Top-level workspace listing captured when a session first builds its
     /// ledger. Refreshing it after the agent creates a file would rewrite the
     /// cached system prefix. Keyed by session and validated against `cwd` so
@@ -1965,7 +1969,12 @@ impl Daemon {
                         }
                     }
                     if let Some(result) = result.as_deref() {
-                        let _ = self.store.set_task_result(&updated.id, result);
+                        if let Err(err) = self.store.set_task_result(&updated.id, result) {
+                            crate::log_warn!(
+                                "eixd: cannot record the result of task {}: {err:#}",
+                                updated.id
+                            );
+                        }
                     }
                     if let Ok(value) = serde_json::to_value(&updated) {
                         self.emit_value("task.updated", value);

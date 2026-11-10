@@ -4,9 +4,6 @@ impl Daemon {
     /// True while a turn is registered or the persisted status says so. The
     /// two disagree briefly around a turn boundary: `turn.completed` is emitted
     /// before the entry leaves `turns`.
-    /// True while a turn is registered or the persisted status says so. The
-    /// two disagree briefly around a turn boundary: `turn.completed` is emitted
-    /// before the entry leaves `turns`.
     pub(super) async fn session_busy(&self, session: &Session) -> bool {
         session.status.is_busy() || self.turns.lock().await.contains_key(&session.id)
     }
@@ -292,18 +289,17 @@ impl Daemon {
         // user never has to create one by hand. A failure here must not fail
         // the session the user just asked for.
         if let Some(project_id) = session.project_id.clone() {
-            let _ = self.ensure_coordinator(&project_id).await;
+            // A coordinator bootstrap failure must not fail the session the
+            // user just asked for, but it should not vanish either.
+            if let Err(err) = self.ensure_coordinator(&project_id).await {
+                crate::log_warn!(
+                    "eixd: cannot start coordinator for project {project_id}: {err:#}"
+                );
+            }
         }
         Ok(session)
     }
 
-    /// Return the project's coordinator, creating it on first use.
-    ///
-    /// The coordinator is an ordinary session with `role = coordinator`. The
-    /// role decides the tool face; Plan mode is kept only as the read-only
-    /// sandbox ceiling, and the coordinator prompt replaces the generic Plan
-    /// instructions. Its cwd is the project root, which is also where
-    /// `.eix/PROJECT.md` is injected from.
     /// Return the project's coordinator, creating it on first use.
     ///
     /// The coordinator is an ordinary session with `role = coordinator`. The
@@ -352,12 +348,6 @@ impl Daemon {
         self.store.project_workload_async().await
     }
 
-    /// Read-only projection of every pending card in a project.
-    ///
-    /// Nothing is copied: answering an item goes through the existing
-    /// `approval.respond` / `input.respond` with the owning session id, so the
-    /// coordinator view and the session view always agree and a resolved card
-    /// disappears from both.
     /// Read-only projection of every pending card in a project.
     ///
     /// Nothing is copied: answering an item goes through the existing
@@ -485,9 +475,6 @@ impl Daemon {
     /// Refuse to answer a card that belongs to another project or to the
     /// coordinator itself. The session id comes from the model, so it is
     /// checked rather than trusted.
-    /// Refuse to answer a card that belongs to another project or to the
-    /// coordinator itself. The session id comes from the model, so it is
-    /// checked rather than trusted.
     pub(super) fn require_project_worker(&self, project_id: &str, session_id: &str) -> Result<()> {
         let session = self.require_session(session_id)?;
         if session.is_coordinator() {
@@ -509,10 +496,6 @@ impl Daemon {
     ///
     /// Mirrors the filter in [`Self::assign_task`]: a coordinator routes but is
     /// never a target, and an archived or sub-agent session takes no work.
-    /// Worker candidates a coordinator may dispatch to.
-    ///
-    /// Mirrors the filter in [`Self::assign_task`]: a coordinator routes but is
-    /// never a target, and an archived or sub-agent session takes no work.
     pub(super) async fn project_worker_sessions(&self, project_id: &str) -> Result<Vec<Session>> {
         let mut sessions = self.store.sessions_for_project_async(project_id).await?;
         sessions.retain(|session| {
@@ -521,13 +504,6 @@ impl Daemon {
         Ok(sessions)
     }
 
-    /// Refuse a patch that writes outside the task's declared write set.
-    ///
-    /// Routing trusts the declaration, so a write outside it can collide with
-    /// another task that was allowed to run beside this one. The check is at
-    /// the only place source files change (`apply_patch`), before the bytes are
-    /// written; shell commands are not restricted because builds and
-    /// formatters legitimately write outside the set.
     /// Refuse a patch that writes outside the task's declared write set.
     ///
     /// Routing trusts the declaration, so a write outside it can collide with
@@ -610,12 +586,6 @@ impl Daemon {
     /// idempotent on its own, so a group is matched together with its write
     /// set. The title match also requires the same write set: "fix the tests"
     /// in two different areas is two units of work.
-    /// The unfinished task this submission repeats, if any.
-    ///
-    /// `conflict_group` only serializes; it does not make a submission
-    /// idempotent on its own, so a group is matched together with its write
-    /// set. The title match also requires the same write set: "fix the tests"
-    /// in two different areas is two units of work.
     pub(super) fn find_duplicate_task(
         &self,
         project_id: &str,
@@ -636,13 +606,6 @@ impl Daemon {
         Ok(None)
     }
 
-    /// Dispatch a queued task to a worker session.
-    /// Create a queued task for a project.
-    ///
-    /// Paths are stored repository-relative so a session in a linked worktree
-    /// and one in the main tree name the same file the same way; otherwise a
-    /// lease or an affinity lookup would silently miss. `read_only` is proven
-    /// from the declared commands rather than taken from a flag.
     /// Dispatch a queued task to a worker session.
     /// Create a queued task for a project.
     ///
@@ -723,14 +686,6 @@ impl Daemon {
         Ok(task)
     }
 
-    /// Dispatch a queued task to a worker session.
-    ///
-    /// The selection is a total order so a test can predict it: candidates are
-    /// worker sessions of the project, filtered by conflict with every running
-    /// task of that project, then sorted by affinity (who edited these paths
-    /// before), load, and finally session id. Paths are then leased; if another
-    /// dispatch took one in the meantime the pick is rejected and the next
-    /// candidate is tried, never a wait.
     /// Dispatch a queued task to a worker session.
     ///
     /// The selection is a total order so a test can predict it: candidates are
@@ -987,11 +942,6 @@ impl Daemon {
     /// When the task is the one the session is running right now, its turn is
     /// stopped too: leaving it running would keep writing the files the user
     /// just cancelled. A task that is only queued leaves the turn alone.
-    /// Cancel one task and release its leases.
-    ///
-    /// When the task is the one the session is running right now, its turn is
-    /// stopped too: leaving it running would keep writing the files the user
-    /// just cancelled. A task that is only queued leaves the turn alone.
     pub(super) async fn cancel_task_by_id(
         self: &Arc<Self>,
         id: &str,
@@ -1042,12 +992,6 @@ impl Daemon {
     /// its turn's completion, so the session's live turn is this task's turn.
     /// The last-completed record is consulted only to refuse a cancel when that
     /// exact turn already finished and the task row failed to follow.
-    /// Whether the task's own turn is still the one running.
-    ///
-    /// A running task is moved to a terminal state by the same code that emits
-    /// its turn's completion, so the session's live turn is this task's turn.
-    /// The last-completed record is consulted only to refuse a cancel when that
-    /// exact turn already finished and the task row failed to follow.
     pub(super) async fn turn_is_live(&self, session_id: &str, turn_id: &str) -> bool {
         if !self.turns.lock().await.contains_key(session_id) {
             return false;
@@ -1061,11 +1005,6 @@ impl Daemon {
             .is_some_and(|params| params.get("turn_id").and_then(Value::as_str) == Some(turn_id))
     }
 
-    /// Cancel every unfinished task of a session that is going away.
-    ///
-    /// Without this the rows would stay `running` forever, holding write leases
-    /// for a session that no longer exists, and every later task on those paths
-    /// would be refused.
     /// Cancel every unfinished task of a session that is going away.
     ///
     /// Without this the rows would stay `running` forever, holding write leases
@@ -1097,11 +1036,6 @@ impl Daemon {
     /// This is the only channel that survives a deleted session: the worker's
     /// own log may be gone, but the coordinator still needs to know that work
     /// was cancelled or has given up.
-    /// Append a task note to the project's coordinator, when it has one.
-    ///
-    /// This is the only channel that survives a deleted session: the worker's
-    /// own log may be gone, but the coordinator still needs to know that work
-    /// was cancelled or has given up.
     pub(super) fn note_project_task(&self, project_id: &str, text: &str) {
         self.append_project_note(project_id, text);
         // The note alone is passive. Wake an idle coordinator when a task has
@@ -1111,13 +1045,6 @@ impl Daemon {
             .send((project_id.to_string(), WakeReason::Act));
     }
 
-    /// Record a finished task, and relay it once the board has drained.
-    ///
-    /// A report is only worth a coordinator turn when nothing else is queued or
-    /// running: the wake then carries every report finished since the last
-    /// relay, each one separately. A task that finishes mid-batch parks the
-    /// marker instead, and the task that drains the board sends the wake that
-    /// includes both reports.
     /// Record a finished task, and relay it once the board has drained.
     ///
     /// A report is only worth a coordinator turn when nothing else is queued or
@@ -1160,11 +1087,6 @@ impl Daemon {
             .send((project_id.to_string(), WakeReason::Report));
     }
 
-    /// Tell a project's coordinator that a worker is blocked on a card.
-    ///
-    /// This only raises visibility. The card itself stays owned by the worker,
-    /// so answering it there or through `answer_approval` / `answer_question`
-    /// resolves the same pending request.
     /// Tell a project's coordinator that a worker is blocked on a card.
     ///
     /// This only raises visibility. The card itself stays owned by the worker,
@@ -1227,8 +1149,6 @@ impl Daemon {
 
     /// Sessions that edited any path of the task before, best first. Routing
     /// affinity only: the conflict rule never consults it.
-    /// Sessions that edited any path of the task before, best first. Routing
-    /// affinity only: the conflict rule never consults it.
     pub(super) async fn project_affinity(&self, task: &eix_core::Task) -> Result<Vec<String>> {
         let mut scores: HashMap<String, i64> = HashMap::new();
         for intent in &task.write_set {
@@ -1245,9 +1165,6 @@ impl Daemon {
     /// How warm each session's context is for this task: sessions that already
     /// touched a path in the task's read set do not have to rediscover it.
     /// Only an ordering hint, so an unreadable row scores zero.
-    /// How warm each session's context is for this task: sessions that already
-    /// touched a path in the task's read set do not have to rediscover it.
-    /// Only an ordering hint, so an unreadable row scores zero.
     pub(super) fn project_locality(&self, task: &eix_core::Task) -> Result<HashMap<String, i64>> {
         let mut scores: HashMap<String, i64> = HashMap::new();
         for path in &task.read_set {
@@ -1259,16 +1176,6 @@ impl Daemon {
         Ok(scores)
     }
 
-    /// Run a disjoint task in a second session on the same directory.
-    ///
-    /// This is the only task-isolation mode: eix never creates a worktree for
-    /// a task. A worktree hides the result from the coordinator and needs a
-    /// separate merge, so tasks share the directory. Two sessions writing
-    /// disjoint files in one directory are safe, because every mutating tool
-    /// takes a per-file lock (`WriteLocks::acquire`). The directory-level gate
-    /// is taken shared whenever paths are known, so these two sessions overlap
-    /// instead of serializing on the whole workspace. Git index operations
-    /// stay serialized by the per-worktree `index_lock`.
     /// Run a disjoint task in a second session on the same directory.
     ///
     /// This is the only task-isolation mode: eix never creates a worktree for
@@ -1312,8 +1219,6 @@ impl Daemon {
 
     /// The mode that actually applies right now: a temporary in-memory
     /// override wins over the persisted session row.
-    /// The mode that actually applies right now: a temporary in-memory
-    /// override wins over the persisted session row.
     pub(super) fn session_mode(&self, session: &Session) -> SessionMode {
         if session.origin == SessionOrigin::Agent {
             return session
@@ -1335,11 +1240,6 @@ impl Daemon {
     /// that runs before or after it must widen the same way: otherwise the
     /// permission gate allows an external write and the path parser rejects it
     /// first.
-    /// The config the tool layer resolves paths against. `execute_in` already
-    /// widens full sessions to the whole filesystem, so every daemon-side parse
-    /// that runs before or after it must widen the same way: otherwise the
-    /// permission gate allows an external write and the path parser rejects it
-    /// first.
     pub(super) fn tool_config(&self, session: &Session) -> Config {
         let config = self.config.load_full();
         if self.session_mode(session).allows_unsandboxed_exec() {
@@ -1349,10 +1249,6 @@ impl Daemon {
         }
     }
 
-    /// In-memory "Always allow" rules that apply to this session. A sub-agent
-    /// also sees its parent's rules, so a rule granted while a child asked
-    /// covers the rest of the session family instead of re-prompting once per
-    /// agent.
     /// In-memory "Always allow" rules that apply to this session. A sub-agent
     /// also sees its parent's rules, so a rule granted while a child asked
     /// covers the rest of the session family instead of re-prompting once per
@@ -1372,8 +1268,6 @@ impl Daemon {
 
     /// Apply `session.model`. Pinning `None` falls back to the configured
     /// `execute` role, then the daemon default.
-    /// Apply `session.model`. Pinning `None` falls back to the configured
-    /// `execute` role, then the daemon default.
     pub(super) fn set_model(&self, params: SessionModelParams) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
         let model = params
@@ -1391,9 +1285,6 @@ impl Daemon {
     /// Apply `session.interrupt`. The policy lives on the session so every
     /// client reads the same answer to "may a card pull me away" and the turn
     /// loop reads the same answer to "may this agent ask at all".
-    /// Apply `session.interrupt`. The policy lives on the session so every
-    /// client reads the same answer to "may a card pull me away" and the turn
-    /// loop reads the same answer to "may this agent ask at all".
     pub(super) fn set_interrupt(&self, params: InterruptParams) -> Result<Session> {
         let session = self.require_session(&params.session_id)?;
         let updated = self
@@ -1404,8 +1295,6 @@ impl Daemon {
         Ok(updated)
     }
 
-    /// Apply `session.plan_model`. Pinning `None` falls back to the configured
-    /// `plan` role, then the session's normal model.
     /// Apply `session.plan_model`. Pinning `None` falls back to the configured
     /// `plan` role, then the session's normal model.
     pub(super) fn set_plan_model(&self, params: SessionModelParams) -> Result<Session> {
@@ -1450,8 +1339,6 @@ impl Daemon {
         Ok(updated)
     }
 
-    /// Apply `session.cd`. The new directory becomes the workspace for later
-    /// turns; tools and the ledger read it from the session row.
     /// Apply `session.cd`. The new directory becomes the workspace for later
     /// turns; tools and the ledger read it from the session row.
     pub(super) fn set_cwd(&self, params: SessionCdParams, origin: Origin) -> Result<Session> {
@@ -1531,8 +1418,6 @@ impl Daemon {
         Ok(updated)
     }
 
-    /// Start a `/btw` side question. The answer streams as `btw.*`
-    /// notifications and never touches the session's event log or ledger.
     /// Start a `/btw` side question. The answer streams as `btw.*`
     /// notifications and never touches the session's event log or ledger.
     pub(super) async fn btw(self: &Arc<Self>, params: BtwParams) -> Result<BtwResult> {
@@ -1676,9 +1561,6 @@ impl Daemon {
     /// Apply `session.mode`. Persisted changes update the row; temporary ones
     /// stay in memory. Both append a `mode` event so the change is visible in
     /// the transcript and audit trail.
-    /// Apply `session.mode`. Persisted changes update the row; temporary ones
-    /// stay in memory. Both append a `mode` event so the change is visible in
-    /// the transcript and audit trail.
     pub(super) fn set_mode(&self, params: ModeParams) -> Result<Session> {
         let mut session = self.require_session(&params.session_id)?;
         let from = self.session_mode(&session);
@@ -1722,8 +1604,6 @@ impl Daemon {
 
     /// `name~2`, `name~3`, ... The root drops an existing numeric `~N`, so
     /// forking a fork keeps one family instead of nesting suffixes.
-    /// `name~2`, `name~3`, ... The root drops an existing numeric `~N`, so
-    /// forking a fork keeps one family instead of nesting suffixes.
     pub(super) fn fork_name(&self, source_name: &str) -> String {
         let root = match source_name.rsplit_once('~') {
             Some((head, tail))
@@ -1750,17 +1630,6 @@ impl Daemon {
         }
     }
 
-    /// Fork the session, then roll the shared workspace back to how it looked
-    /// just before the cut. Snapshots are captured before every mutating tool
-    /// call, so applying the ones at or after the cut in reverse order leaves
-    /// the files as they were before the discarded branch ran.
-    ///
-    /// Rollback is best-effort: files that were never captured, changes made
-    /// outside eix, and failed restores are reported instead of hidden.
-    /// `/rewind`: hide the conversation at or after `at_seq` and/or put the
-    /// workspace back to the state that turn started from. Snapshots are
-    /// captured before each write, so replaying the ones in the discarded
-    /// range in reverse yields the pre-turn tree.
     /// Fork the session, then roll the shared workspace back to how it looked
     /// just before the cut. Snapshots are captured before every mutating tool
     /// call, so applying the ones at or after the cut in reverse order leaves
@@ -1922,9 +1791,6 @@ impl Daemon {
     /// Undo only the file changes made by the turn that starts at `at_seq`,
     /// then append a marker event. Like `git revert`, the original turn stays
     /// in the log; the record only says what was undone.
-    /// Undo only the file changes made by the turn that starts at `at_seq`,
-    /// then append a marker event. Like `git revert`, the original turn stays
-    /// in the log; the record only says what was undone.
     pub(super) async fn revert_turn(&self, params: RevertTurnParams) -> Result<RevertTurnResult> {
         let mut result = self.revert_turn_files(&params).await?;
         if let Err(err) = self.record_revert(&params.session_id, &result) {
@@ -1935,8 +1801,6 @@ impl Daemon {
         Ok(result)
     }
 
-    /// Append the transcript marker for a completed revert. This is chat
-    /// metadata, so it does not change provider context or hide the turn.
     /// Append the transcript marker for a completed revert. This is chat
     /// metadata, so it does not change provider context or hide the turn.
     pub(super) fn record_revert(&self, session_id: &str, result: &RevertTurnResult) -> Result<()> {
@@ -1981,11 +1845,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Undo only the file changes made by the turn that starts at `at_seq`.
-    ///
-    /// Later turns are left alone: the turn's diff is rebuilt from its
-    /// snapshots and reverse-applied hunk by hunk, and any hunk that no longer
-    /// matches the current file is skipped with a warning.
     /// Undo only the file changes made by the turn that starts at `at_seq`.
     ///
     /// Later turns are left alone: the turn's diff is rebuilt from its
@@ -2319,8 +2178,6 @@ impl Daemon {
 
     /// `/redo`: restore the conversation hidden by the newest rewind and, when
     /// that rewind captured one, the workspace snapshot taken just before it.
-    /// `/redo`: restore the conversation hidden by the newest rewind and, when
-    /// that rewind captured one, the workspace snapshot taken just before it.
     pub(super) async fn redo_with_files(&self, session_id: &str) -> Result<UndoResult> {
         let round = self
             .store
@@ -2481,9 +2338,6 @@ impl Daemon {
         Ok(result)
     }
 
-    /// Remove the git worktree bound to a session. Without `force` git refuses
-    /// a dirty worktree; that refusal is returned as `removed: false` so the
-    /// caller can surface it and ask for confirmation.
     /// Remove the git worktree bound to a session. Without `force` git refuses
     /// a dirty worktree; that refusal is returned as `removed: false` so the
     /// caller can surface it and ask for confirmation.

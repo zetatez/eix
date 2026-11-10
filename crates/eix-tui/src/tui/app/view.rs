@@ -376,9 +376,10 @@ impl App {
         if layout == PaneLayout::Tabby {
             // Only the active tab is visible; leave zero-sized hit boxes for
             // the hidden panes so clicks cannot reach them.
-            let mut areas = vec![Rect::new(0, 0, 0, 0); self.views.len()];
-            areas[self.focused] = area;
-            self.pane_areas = areas;
+            self.pane_areas.clear();
+            self.pane_areas
+                .resize(self.views.len(), Rect::new(0, 0, 0, 0));
+            self.pane_areas[self.focused] = area;
             self.draw_pane(frame, area, self.focused);
             return;
         }
@@ -388,11 +389,12 @@ impl App {
             (0..self.views.len()).collect()
         };
         let rects = layout_pane_rects(layout, area, indices.len());
-        let mut areas = vec![Rect::new(0, 0, 0, 0); self.views.len()];
+        self.pane_areas.clear();
+        self.pane_areas
+            .resize(self.views.len(), Rect::new(0, 0, 0, 0));
         for (rect, index) in rects.iter().zip(indices.iter()) {
-            areas[*index] = *rect;
+            self.pane_areas[*index] = *rect;
         }
-        self.pane_areas = areas;
         for index in pane_draw_order(layout, indices, self.focused) {
             let rect = self.pane_areas[index];
             self.draw_pane(frame, rect, index);

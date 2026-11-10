@@ -179,7 +179,7 @@ impl std::str::FromStr for Sector {
 
 /// One row of the ledger. `id` is stable for the lifetime of the underlying
 /// source: `system`, `workspace`, `instructions:<file>` or `e<event seq>`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextEntryInfo {
     pub id: String,
     pub sector: Sector,
@@ -208,7 +208,7 @@ pub struct ContextEntryInfo {
     pub editable: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ContextSectorInfo {
     pub sector: Sector,
     pub tokens: usize,
@@ -245,7 +245,7 @@ impl ContextCacheInfo {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ContextLedgerResult {
     pub entries: Vec<ContextEntryInfo>,
     pub sectors: Vec<ContextSectorInfo>,

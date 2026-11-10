@@ -714,50 +714,91 @@ async fn run(
         .capture;
     let mut stop: Option<tokio::sync::oneshot::Sender<()>> = None;
 
+    // Commands stay strictly ordered (one in flight, the rest queued), but a
+    // slow one no longer stalls notifications: streaming output keeps flowing
+    // while, say, a provider catalog refresh is pending.
+    let mut pending: std::collections::VecDeque<Command> = std::collections::VecDeque::new();
+    let mut done_rx: Option<tokio::sync::oneshot::Receiver<()>> = None;
+    let mut busy = false;
+    let mut closed = false;
+
     loop {
-        tokio::select! {
-            command = cmd_rx.recv() => {
-                let Some(command) = command else { break };
-                match command {
-                    Command::VoiceStart { session_id, file } => {
-                        // Replacing a running capture is the natural meaning of
-                        // pressing the dictation key twice.
-                        if let Some(previous) = stop.take() {
-                            let _ = previous.send(());
-                        }
-                        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-                        stop = Some(stop_tx);
-                        let (voice_tx, mut voice_rx) =
-                            mpsc::unbounded_channel::<super::voice::VoiceEvent>();
-                        let requester = requester.clone();
-                        let config = capture.clone();
-                        tokio::spawn(super::voice::dictate(
-                            requester, config, session_id, file, stop_rx, voice_tx,
-                        ));
-                        let events = ev_tx.clone();
-                        tokio::spawn(async move {
-                            while let Some(event) = voice_rx.recv().await {
-                                let _ = events.send(Event::Voice(event));
-                            }
-                        });
-                        continue;
+        // Start the next queued command whenever the previous one finished.
+        while !busy {
+            let Some(command) = pending.pop_front() else {
+                break;
+            };
+            match command {
+                Command::VoiceStart { session_id, file } => {
+                    // Replacing a running capture is the natural meaning of
+                    // pressing the dictation key twice.
+                    if let Some(previous) = stop.take() {
+                        let _ = previous.send(());
                     }
-                    Command::VoiceStop => {
-                        if let Some(previous) = stop.take() {
-                            let _ = previous.send(());
+                    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+                    stop = Some(stop_tx);
+                    let (voice_tx, mut voice_rx) =
+                        mpsc::unbounded_channel::<super::voice::VoiceEvent>();
+                    let requester = requester.clone();
+                    let config = capture.clone();
+                    tokio::spawn(super::voice::dictate(
+                        requester, config, session_id, file, stop_rx, voice_tx,
+                    ));
+                    let events = ev_tx.clone();
+                    tokio::spawn(async move {
+                        while let Some(event) = voice_rx.recv().await {
+                            let _ = events.send(Event::Voice(event));
                         }
-                        continue;
-                    }
-                    command => {
-                let label = command.label();
-                if let Err(err) = dispatch(command, &requester, &ev_tx, &cwd).await {
-                    let _ = ev_tx.send(Event::Error {
-                        context: label.to_string(),
-                        message: format!("{err:#}"),
                     });
                 }
+                Command::VoiceStop => {
+                    if let Some(previous) = stop.take() {
+                        let _ = previous.send(());
                     }
                 }
+                command => {
+                    let label = command.label();
+                    let requester = requester.clone();
+                    let events = ev_tx.clone();
+                    let cwd = cwd.clone();
+                    let (finished, rx) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        if let Err(err) = dispatch(command, &requester, &events, &cwd).await {
+                            let _ = events.send(Event::Error {
+                                context: label.to_string(),
+                                message: format!("{err:#}"),
+                            });
+                        }
+                        let _ = finished.send(());
+                    });
+                    done_rx = Some(rx);
+                    busy = true;
+                }
+            }
+        }
+        if closed && !busy && pending.is_empty() {
+            break;
+        }
+
+        tokio::select! {
+            command = cmd_rx.recv(), if !closed => {
+                match command {
+                    Some(command) => pending.push_back(command),
+                    None => closed = true,
+                }
+            }
+            // Resolves when the in-flight command's task signals completion;
+            // pending forever when nothing is running.
+            _ = async {
+                match done_rx.as_mut() {
+                    Some(rx) => {
+                        let _ = rx.await;
+                    }
+                    None => std::future::pending().await,
+                }
+            } => {
+                done_rx = None;
+                busy = false;
             }
             event = net_events.recv() => {
                 match event {

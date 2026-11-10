@@ -202,19 +202,15 @@ impl Daemon {
             "task.list" => {
                 let params: eix_core::TaskListParams = parse_params(request.params.clone())?;
                 let tasks = self.store.list_tasks(&params.project_id)?;
-                // Locks are short-lived: report the ones held at this instant.
-                // A task's full write set travels on `tasks[].write_set`.
-                let leases = self
-                    .write_locks
-                    .held_paths()
+                // A lease belongs to a task in this project. Match against the
+                // rows just loaded instead of issuing one `get_task` per held
+                // path.
+                let project_tasks: std::collections::HashSet<&str> =
+                    tasks.iter().map(|task| task.id.as_str()).collect();
+                let locks = self.write_locks.held_paths();
+                let leases = locks
                     .into_iter()
-                    .filter(|(_, owner)| {
-                        self.store
-                            .get_task(&owner.task_id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|task| task.project_id == params.project_id)
-                    })
+                    .filter(|(_, owner)| project_tasks.contains(owner.task_id.as_str()))
                     .map(|(path, owner)| eix_core::TaskLease {
                         path: path.to_string_lossy().to_string(),
                         task_id: owner.task_id,
@@ -1322,8 +1318,8 @@ impl Daemon {
             }
             "context.info" => {
                 let params: ContextInfoParams = parse_params(request.params.clone())?;
-                let ledger = self.build_ledger(&params.session_id).await?;
-                Ok(serde_json::to_value(ledger.info())?)
+                let info = self.context_info_cached(&params.session_id).await?;
+                Ok(serde_json::to_value(info)?)
             }
             "picker.query" => {
                 let params: PickerParams = parse_params(request.params.clone())?;
@@ -1805,10 +1801,6 @@ impl Daemon {
         }
     }
 
-    /// `session.wait`: block until the session's work settles, a deadline
-    /// passes, or (with `stop_on_attention`) it needs a human. Replaces the
-    /// poll loop an orchestrator would otherwise run between
-    /// `prompt.submit` and `session.events`.
     /// `session.wait`: block until the session's work settles, a deadline
     /// passes, or (with `stop_on_attention`) it needs a human. Replaces the
     /// poll loop an orchestrator would otherwise run between

@@ -278,6 +278,31 @@ async fn context_info_reports_the_token_ledger() -> anyhow::Result<()> {
     assert!(!info.sectors.is_empty());
     assert!(info.entries.iter().any(|entry| entry.kind == "user"));
 
+    // An idle poll returns the same ledger; the daemon reuses its cached
+    // answer while the inputs are unchanged.
+    let again: eix_core::ContextLedgerResult = client
+        .request("context.info", json!({"session_id": session_id}))
+        .await?;
+    assert_eq!(again, info);
+
+    // `session.goal` changes the ledger without appending an event, so the
+    // next poll must rebuild instead of serving the cached answer.
+    client
+        .request::<eix_core::GoalResult>(
+            "session.goal",
+            json!({"session_id": session_id, "text": "ship the release"}),
+        )
+        .await?;
+    let with_goal: eix_core::ContextLedgerResult = client
+        .request("context.info", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        with_goal.entries.iter().any(|entry| entry.id == "goal"),
+        "the goal must appear in the ledger: {:?}",
+        with_goal.entries
+    );
+    assert_ne!(with_goal, info);
+
     daemon.abort();
     mock.abort();
     let _ = tokio::fs::remove_dir_all(&dir).await;

@@ -2496,10 +2496,7 @@ pub fn assess_command(command: &str, cwd: &Path) -> RiskAssessment {
         }
     }
     let analysis = analyze_command(command);
-    let mut risk = RiskAssessment {
-        analysis: Some(analysis.clone()),
-        ..Default::default()
-    };
+    let mut risk = RiskAssessment::default();
     let compact: String = command.chars().filter(|c| !c.is_whitespace()).collect();
     if compact.contains(":(){:|:&};:") {
         risk.deny("fork bomb");
@@ -2600,6 +2597,7 @@ pub fn assess_command(command: &str, cwd: &Path) -> RiskAssessment {
             "command was not recognized as safe".to_string(),
         );
     }
+    risk.analysis = Some(analysis);
     risk
 }
 

@@ -36,9 +36,6 @@ impl Daemon {
     /// Run the configured notification command for a session that just started
     /// needing attention. Spawned on its own thread so a slow or hanging
     /// command never blocks the event loop. Failures are logged, not fatal.
-    /// Run the configured notification command for a session that just started
-    /// needing attention. Spawned on its own thread so a slow or hanging
-    /// command never blocks the event loop. Failures are logged, not fatal.
     pub(super) fn notify_attention(&self, session: &Session, status: SessionStatus) {
         let config = self.config.load();
         let Some(command) = config
@@ -120,18 +117,18 @@ impl Daemon {
             // A coordinator routes and reports; it never edits. Withholding the
             // editing schemas is stronger than a mode ceiling, because a later
             // permission rule cannot hand it one.
-            tools::coordinator_definitions_for(asks)
+            tools::coordinator_definitions_for(asks).to_vec()
         } else if mode.is_chat() {
-            tools::chat_definitions_for(asks)
+            tools::chat_definitions_for(asks).to_vec()
         } else if sub_agent {
-            tools::subagent_definitions_for(approvals, asks)
+            tools::subagent_definitions_for(approvals, asks).to_vec()
         } else {
             // Full mode never prompts, so the approval fields and
             // `request_user_input` are not advertised there. Optional
             // capabilities (web, images, LSP) wait for `tool_search` instead of
             // costing tokens on every request. Both depend only on the session,
             // not on the turn, so the prefix stays stable while work continues.
-            tools::turn_definitions_for(approvals, asks)
+            tools::turn_definitions_for(approvals, asks).to_vec()
         };
         // MCP tools always need approval. Starting the servers lazily keeps
         // startup cheap. Resource and prompt helpers remain visible when
@@ -189,11 +186,6 @@ impl Daemon {
     /// Reuses the `/model-plan` pin and the `plan` role so there is no extra
     /// configuration surface. Agents and chat sessions never plan: the former
     /// inherit their parent's budget, the latter have no file tools.
-    /// The model for an automatic planning pass, when one is configured.
-    ///
-    /// Reuses the `/model-plan` pin and the `plan` role so there is no extra
-    /// configuration surface. Agents and chat sessions never plan: the former
-    /// inherit their parent's budget, the latter have no file tools.
     pub(super) fn planning_model(&self, session: &Session, execute_model: &str) -> Option<String> {
         if session.origin == SessionOrigin::Agent {
             return None;
@@ -206,13 +198,6 @@ impl Daemon {
         )
     }
 
-    /// Run a bounded, read-only planning pass and return the resulting plan.
-    ///
-    /// Any failure returns `None`; the normal executor still runs, so planning
-    /// can only add context, never fail a turn. Tool calls are checked through
-    /// the same permission pipeline in Plan mode and are not written to the
-    /// session event log: the switch stays invisible and the trace does not
-    /// become executor history.
     /// Run a bounded, read-only planning pass and return the resulting plan.
     ///
     /// Any failure returns `None`; the normal executor still runs, so planning
@@ -306,9 +291,6 @@ impl Daemon {
         planned_note(&completion.text)
     }
 
-    /// Execute one planner tool call, or explain why it was refused. The
-    /// planner only gets read-only tools, and Plan mode plus the session's
-    /// explicit rules are the final gate.
     /// Execute one planner tool call, or explain why it was refused. The
     /// planner only gets read-only tools, and Plan mode plus the session's
     /// explicit rules are the final gate.
@@ -1156,9 +1138,6 @@ impl Daemon {
     /// Emit the tracked-file diff produced since `baseline` (a commit or the
     /// tree created by `git stash create` at turn start). Untracked files are
     /// not included; the model is told to `git add -N` when it needs them.
-    /// Emit the tracked-file diff produced since `baseline` (a commit or the
-    /// tree created by `git stash create` at turn start). Untracked files are
-    /// not included; the model is told to `git add -N` when it needs them.
     pub(super) async fn emit_turn_diff(
         &self,
         session_id: &str,
@@ -1421,12 +1400,6 @@ impl Daemon {
     /// Read-only calls and `exec_command` lines are checked through the normal
     /// permission pipeline: a secret read, an explicit ask/deny rule, or a
     /// command the risk analyzer cannot prove read-only stays sequential.
-    /// Decide whether a call can join a concurrent segment and return the
-    /// permission decision that the parallel path must record.
-    ///
-    /// Read-only calls and `exec_command` lines are checked through the normal
-    /// permission pipeline: a secret read, an explicit ask/deny rule, or a
-    /// command the risk analyzer cannot prove read-only stays sequential.
     pub(super) async fn parallel_call_kind(
         &self,
         session: &Session,
@@ -1459,9 +1432,6 @@ impl Daemon {
         None
     }
 
-    /// Start `spawn_agent` calls concurrently under the configured fan-out.
-    /// Each handle returns the child's final answer; tool events are recorded
-    /// by `spawn_agent` itself.
     /// Start `spawn_agent` calls concurrently under the configured fan-out.
     /// Each handle returns the child's final answer; tool events are recorded
     /// by `spawn_agent` itself.
@@ -1528,8 +1498,6 @@ impl Daemon {
         }
     }
 
-    /// Refuse a repeated shell read of a range already returned in this turn.
-    /// Only `exec_command` can be a tracked read; everything else passes.
     /// Refuse a repeated shell read of a range already returned in this turn.
     /// Only `exec_command` can be a tracked read; everything else passes.
     pub(super) async fn duplicate_read(
@@ -1698,9 +1666,6 @@ impl Daemon {
     /// Run a read-only tool while the response is still streaming. Returns
     /// `None` unless the normal permission pipeline would auto-allow it, so
     /// the batch still records the decision and no approval card opens early.
-    /// Run a read-only tool while the response is still streaming. Returns
-    /// `None` unless the normal permission pipeline would auto-allow it, so
-    /// the batch still records the decision and no approval card opens early.
     pub(super) async fn prefetch_tool(
         &self,
         session_id: &str,
@@ -1726,12 +1691,6 @@ impl Daemon {
         )
     }
 
-    /// Start one sub-agent and return its final answer as tool output.
-    ///
-    /// The return type is boxed on purpose: the child turn eventually calls
-    /// back into the tool loop, and an explicit `dyn Future + Send` boundary
-    /// lets the compiler resolve the recursive auto-trait instead of giving up
-    /// with "future is not Send".
     /// Start one sub-agent and return its final answer as tool output.
     ///
     /// The return type is boxed on purpose: the child turn eventually calls

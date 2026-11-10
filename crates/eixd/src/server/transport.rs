@@ -177,9 +177,6 @@ impl Daemon {
     /// Capability granted by a credential. The configured `[server] token` is
     /// the owner credential and always holds `full`; paired tokens carry the
     /// level they were minted with.
-    /// Capability granted by a credential. The configured `[server] token` is
-    /// the owner credential and always holds `full`; paired tokens carry the
-    /// level they were minted with.
     pub(crate) fn token_scope(&self, given: &str, configured: Option<&str>) -> Option<TokenScope> {
         if configured.is_some_and(|expected| secret_eq(given, expected)) {
             return Some(TokenScope::Full);
@@ -197,9 +194,6 @@ impl Daemon {
         }
     }
 
-    /// Replay the result of an earlier call with the same idempotency key.
-    /// Entries expire after ten minutes, which outlives a client's retries but
-    /// keeps the map from growing without bound.
     /// Replay the result of an earlier call with the same idempotency key.
     /// Entries expire after ten minutes, which outlives a client's retries but
     /// keeps the map from growing without bound.
@@ -225,8 +219,6 @@ impl Daemon {
         entries.insert(key, (status, value.clone(), Instant::now()));
     }
 
-    /// Mint a one-time pairing code. Codes are short-lived and single use; the
-    /// client redeems one over HTTP for a durable token.
     /// Mint a one-time pairing code. Codes are short-lived and single use; the
     /// client redeems one over HTTP for a durable token.
     pub(super) fn create_pairing_code(
@@ -306,8 +298,6 @@ impl Daemon {
 
     /// Redeem a pairing code and return the plaintext token plus its metadata.
     /// The caller must show the token once; only the hash is stored.
-    /// Redeem a pairing code and return the plaintext token plus its metadata.
-    /// The caller must show the token once; only the hash is stored.
     pub(crate) fn pair_client(
         &self,
         code: &str,
@@ -333,9 +323,6 @@ impl Daemon {
         Ok((token, client))
     }
 
-    /// Base URL for share links plus a warning when guests probably cannot
-    /// reach it. `[server] public_url` wins; otherwise the HTTP listener is
-    /// reused with a detected LAN address for wildcard binds.
     /// Base URL for share links plus a warning when guests probably cannot
     /// reach it. `[server] public_url` wins; otherwise the HTTP listener is
     /// reused with a detected LAN address for wildcard binds.
@@ -403,8 +390,6 @@ impl Daemon {
         Ok((format!("http://{host}:{port}"), warning))
     }
 
-    /// Mint a share link and return its password once. Existing shares for the
-    /// session are revoked first so only the newest password works.
     /// Mint a share link and return its password once. Existing shares for the
     /// session are revoked first so only the newest password works.
     pub(super) fn share_create(&self, params: ShareCreateParams) -> Result<ShareCreated> {
@@ -481,8 +466,6 @@ impl Daemon {
 
     /// Verify a share password and mint an in-memory browser session. The
     /// cookie token is returned once; only its hash stays in memory.
-    /// Verify a share password and mint an in-memory browser session. The
-    /// cookie token is returned once; only its hash stays in memory.
     pub(crate) fn share_login(&self, share_id: &str, password: &str) -> Result<String> {
         let share = self
             .store
@@ -544,8 +527,6 @@ impl Daemon {
 
     /// True when the cookie belongs to this share, the share is still active,
     /// and the in-memory login session has not expired.
-    /// True when the cookie belongs to this share, the share is still active,
-    /// and the in-memory login session has not expired.
     pub(crate) fn share_authorized(&self, share_id: &str, token: Option<&str>) -> bool {
         let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) else {
             return false;
@@ -587,9 +568,6 @@ impl Daemon {
     /// Project stored events into user/assistant text and image URLs for the
     /// browser. The third tuple item is the last event sequence covered, so
     /// polling does not re-read skipped tool events.
-    /// Project stored events into user/assistant text and image URLs for the
-    /// browser. The third tuple item is the last event sequence covered, so
-    /// polling does not re-read skipped tool events.
     pub(crate) async fn share_messages(
         &self,
         share_id: &str,
@@ -618,16 +596,10 @@ impl Daemon {
     /// Read one image attached to a shared conversation. The caller has
     /// already checked the share cookie; `BlobStore` validates the id, so a
     /// guest cannot read arbitrary files.
-    /// Read one image attached to a shared conversation. The caller has
-    /// already checked the share cookie; `BlobStore` validates the id, so a
-    /// guest cannot read arbitrary files.
     pub(crate) async fn share_image(&self, blob: &str) -> Option<Vec<u8>> {
         self.blobs.get(blob).await.ok()
     }
 
-    /// Submit a guest prompt through the normal queue. The session keeps its
-    /// own mode and permission rules; full mode is refused because a browser
-    /// guest is not the local owner.
     /// Submit a guest prompt through the normal queue. The session keeps its
     /// own mode and permission rules; full mode is refused because a browser
     /// guest is not the local owner.
@@ -682,10 +654,6 @@ impl Daemon {
     /// which must be a real directory below the home directory. A daemon
     /// started at `/` or at `$HOME` would hand a shared token the whole
     /// filesystem or the whole account, so remote calls are refused instead.
-    /// Workspace a remote client may touch: the daemon's own load directory,
-    /// which must be a real directory below the home directory. A daemon
-    /// started at `/` or at `$HOME` would hand a shared token the whole
-    /// filesystem or the whole account, so remote calls are refused instead.
     pub(super) fn remote_workspace_root(&self) -> Result<PathBuf> {
         let configured = self.config.load().load_cwd.clone();
         let raw = if configured.as_os_str().is_empty() {
@@ -711,9 +679,6 @@ impl Daemon {
         Ok(root)
     }
 
-    /// Resolve a remote path and hold it inside [`remote_workspace_root`]. This
-    /// is the workspace fence for shared tokens: a token cannot walk out with
-    /// `..`, an absolute path, or a symlink.
     /// Resolve a remote path and hold it inside [`remote_workspace_root`]. This
     /// is the workspace fence for shared tokens: a token cannot walk out with
     /// `..`, an absolute path, or a symlink.
@@ -743,10 +708,6 @@ impl Daemon {
         Ok(cwd)
     }
 
-    /// Remote call carrying the capability of the credential that authorized
-    /// it. `TokenScope::Read` cannot mutate, `Submit` cannot approve or run
-    /// work outside the sandbox, `Approve` cannot change daemon credentials.
-    /// `origin` keeps the few owner-only actions on the Unix socket.
     /// Remote call carrying the capability of the credential that authorized
     /// it. `TokenScope::Read` cannot mutate, `Submit` cannot approve or run
     /// work outside the sandbox, `Approve` cannot change daemon credentials.

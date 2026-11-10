@@ -14,8 +14,6 @@ impl Daemon {
 
     /// Record a write that was committed to disk without a review prompt
     /// (`approval = "auto"` or an explicit `allow` rule).
-    /// Record a write that was committed to disk without a review prompt
-    /// (`approval = "auto"` or an explicit `allow` rule).
     pub(super) fn record_auto_patch(
         &self,
         session_id: &str,
@@ -55,8 +53,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Apply or reject a staged patch. An empty `patch_id` targets the oldest
-    /// pending patch in the session (used by `eix approve` / `eix deny`).
     /// Apply or reject a staged patch. An empty `patch_id` targets the oldest
     /// pending patch in the session (used by `eix approve` / `eix deny`).
     pub(super) async fn decide_patch(
@@ -275,17 +271,12 @@ impl Daemon {
 
     /// Re-broadcast a session after a patch decision so frontends that
     /// optimistically showed an attention badge catch up with the store.
-    /// Re-broadcast a session after a patch decision so frontends that
-    /// optimistically showed an attention badge catch up with the store.
     pub(super) fn refresh_session(&self, session_id: &str) {
         if let Ok(session) = self.require_session(session_id) {
             self.emit_session(&session);
         }
     }
 
-    /// Load one raster image from the workspace and base64-encode it for the
-    /// provider. SVG and files over 10 MiB are rejected so a tool call cannot
-    /// balloon the transcript.
     /// Load one raster image from the workspace and base64-encode it for the
     /// provider. SVG and files over 10 MiB are rejected so a tool call cannot
     /// balloon the transcript.
@@ -379,10 +370,6 @@ impl Daemon {
     /// its output or a session id for `write_stdin`. The flag is true when the
     /// command was wrapped in `bwrap`, so the caller can offer an escalation
     /// retry after a sandbox denial.
-    /// `exec_command`: start a command, wait up to `yield_time_ms`, and return
-    /// its output or a session id for `write_stdin`. The flag is true when the
-    /// command was wrapped in `bwrap`, so the caller can offer an escalation
-    /// retry after a sandbox denial.
     pub(super) async fn exec_command(
         &self,
         session_id: &str,
@@ -395,9 +382,6 @@ impl Daemon {
     /// Recompute only the sandbox decision for a command. `command_plan_with`
     /// is cheap and pure apart from path canonicalization, so this avoids
     /// threading a flag through every early return in the executor.
-    /// Recompute only the sandbox decision for a command. `command_plan_with`
-    /// is cheap and pure apart from path canonicalization, so this avoids
-    /// threading a flag through every early return in the executor.
     pub(super) fn command_runs_sandboxed(&self, session_id: &str, args: &Value) -> bool {
         let Ok(session) = self.require_session(session_id) else {
             return false;
@@ -406,9 +390,6 @@ impl Daemon {
             .is_ok_and(|plan| plan.sandboxed)
     }
 
-    /// Resolve an `exec_command` line for the session. Full runs shell
-    /// commands unsandboxed, matching the mode's declared behavior; other modes
-    /// keep the configured sandbox unless the call asks to escalate.
     /// Resolve an `exec_command` line for the session. Full runs shell
     /// commands unsandboxed, matching the mode's declared behavior; other modes
     /// keep the configured sandbox unless the call asks to escalate.
@@ -678,8 +659,6 @@ impl Daemon {
 
     /// Approval-card / notification summary. MCP tools get a JSON argument
     /// preview; built-ins keep their tailored one-liners.
-    /// Approval-card / notification summary. MCP tools get a JSON argument
-    /// preview; built-ins keep their tailored one-liners.
     pub(super) fn tool_summary(&self, tool: &str, args: &Value) -> String {
         if tool.starts_with(crate::mcp::PREFIX) {
             crate::mcp::summarize(tool, args)
@@ -714,10 +693,6 @@ impl Daemon {
         }
     }
 
-    /// Consult the model classifier for an unruled default `ask` in `auto`
-    /// mode. Static screening runs first: statically low-risk asks go to the
-    /// user unchanged, and only analyzer-flagged risk pays for a model call.
-    /// Only a sufficiently confident `allow` changes the decision.
     /// Consult the model classifier for an unruled default `ask` in `auto`
     /// mode. Static screening runs first: statically low-risk asks go to the
     /// user unchanged, and only analyzer-flagged risk pays for a model call.
@@ -872,12 +847,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Turn an approved "Always" into a narrow rule. Session scope is kept in
-    /// memory; user scope also persists it, while project scope cannot widen
-    /// permissions and therefore stays session-local.
-    /// Tell the parent UI which child holds the workspace write lock. This is
-    /// observability only: the lock itself is granted by the daemon, not the
-    /// parent model.
     /// Turn an approved "Always" into a narrow rule. Session scope is kept in
     /// memory; user scope also persists it, while project scope cannot widen
     /// permissions and therefore stays session-local.
@@ -1112,9 +1081,6 @@ impl Daemon {
     /// Copy what a mutating tool is about to change and record the result.
     /// A failed snapshot never blocks the call; the tool output gets a short
     /// note so the lost rollback safety is visible.
-    /// Copy what a mutating tool is about to change and record the result.
-    /// A failed snapshot never blocks the call; the tool output gets a short
-    /// note so the lost rollback safety is visible.
     pub(super) async fn capture_snapshot(
         &self,
         session_id: &str,
@@ -1246,8 +1212,6 @@ impl Daemon {
 
     /// Diagnostics appended to a successful write. Never fails the tool: a
     /// broken language server is a note, not a lost edit.
-    /// Diagnostics appended to a successful write. Never fails the tool: a
-    /// broken language server is a note, not a lost edit.
     pub(super) async fn lsp_notes(&self, config: &Config, cwd: &Path, paths: &[PathBuf]) -> String {
         let mut notes = String::new();
         let mut seen = HashSet::new();
@@ -1318,10 +1282,6 @@ impl Daemon {
     /// provider view. The provider message then names this file, so the model
     /// can re-read the elided middle instead of paying to run the command
     /// again. Best effort: a storage failure leaves truncation unchanged.
-    /// Persist the complete text of a tool result that will be truncated in the
-    /// provider view. The provider message then names this file, so the model
-    /// can re-read the elided middle instead of paying to run the command
-    /// again. Best effort: a storage failure leaves truncation unchanged.
     pub(super) fn spill_tool_output(&self, session_id: &str, output: &str) -> Option<String> {
         let cap = self.tool_output_cap(session_id);
         if crate::context::estimate_tokens(output) <= cap {
@@ -1344,8 +1304,6 @@ impl Daemon {
 
     /// Drop spilled tool output for a session that is being deleted or cleared.
     /// Nothing in the event log points at these files afterwards.
-    /// Drop spilled tool output for a session that is being deleted or cleared.
-    /// Nothing in the event log points at these files afterwards.
     pub(super) fn remove_spill(&self, session_id: &str) {
         let dir = eix_core::config::spill_dir().join(session_id);
         if let Err(err) = fs::remove_dir_all(&dir) {
@@ -1355,8 +1313,6 @@ impl Daemon {
         }
     }
 
-    /// Ask the user one to three questions and block until they answer or the
-    /// turn is cancelled. Answers are keyed by question id in the tool output.
     /// Ask the user one to three questions and block until they answer or the
     /// turn is cancelled. Answers are keyed by question id in the tool output.
     pub(super) async fn request_user_input(
@@ -1489,13 +1445,6 @@ impl Daemon {
         Ok(())
     }
 
-    /// Publish an approval request and block until the user answers or the
-    /// turn is cancelled.
-    ///
-    /// A sub-agent has no UI of its own, so its request is filed under the
-    /// parent session and names the child on the card. Cards are shown one at
-    /// a time per session; concurrent children (or a child racing the parent's
-    /// own gated call) queue in arrival order.
     /// Publish an approval request and block until the user answers or the
     /// turn is cancelled.
     ///
@@ -1845,8 +1794,6 @@ impl Daemon {
 
     /// Answer or drop one request, then show the next queued card for the
     /// host session. Returns true when the id was still live.
-    /// Answer or drop one request, then show the next queued card for the
-    /// host session. Returns true when the id was still live.
     pub(super) async fn resolve_approval(
         &self,
         host_id: &str,
@@ -1934,8 +1881,6 @@ impl Daemon {
 
     /// Deny every approval attached to a session, visible or queued. Used by
     /// cancellation, turn teardown and `/clear`.
-    /// Deny every approval attached to a session, visible or queued. Used by
-    /// cancellation, turn teardown and `/clear`.
     pub(super) async fn clear_approvals(&self, host_id: &str, reason: &str) {
         let displayed = self.approvals.lock().await.remove(host_id);
         let queued = self.approval_queue.lock().await.remove(host_id);
@@ -1996,9 +1941,6 @@ impl Daemon {
         }
     }
 
-    /// Offer to re-run a sandboxed `exec_command` outside the sandbox after its
-    /// first attempt was denied by `bwrap`. The approval card is the same one
-    /// used for a normal gated call, so the user sees the command that failed.
     /// Offer to re-run a sandboxed `exec_command` outside the sandbox after its
     /// first attempt was denied by `bwrap`. The approval card is the same one
     /// used for a normal gated call, so the user sees the command that failed.
