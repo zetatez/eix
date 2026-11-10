@@ -26,17 +26,6 @@ const (
 	InterruptNever   InterruptPolicy = "never"
 )
 
-// AskPolicy controls whether the agent may stop and ask at all. `never` raises
-// no cards and hides the question tool, so the agent decides and verifies on
-// its own.
-type AskPolicy string
-
-const (
-	AskAlways AskPolicy = "always"
-	AskRisky  AskPolicy = "risky"
-	AskNever  AskPolicy = "never"
-)
-
 // SessionStatus is the daemon-side turn state.
 type SessionStatus string
 
@@ -91,7 +80,6 @@ type Session struct {
 	Origin        SessionOrigin   `json:"origin"`
 	Mode          SessionMode     `json:"mode"`
 	Interrupt     InterruptPolicy `json:"interrupt"`
-	Ask           AskPolicy       `json:"ask"`
 	Agent         *string         `json:"agent"`
 	Archived      bool            `json:"archived"`
 	CreatedAt     int64           `json:"created_at"`

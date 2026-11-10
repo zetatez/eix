@@ -469,31 +469,14 @@ pub fn specs() -> Vec<MethodSpec> {
         .rest("PATCH", "/api/v1/sessions/{session_id}", 200),
         d(
             "session.interrupt",
-            "Choose when approval and question cards may interrupt the user.",
+            "Choose how eagerly the agent may ask or interrupt the user; never disables both.",
             obj(
                 &["session_id", "policy"],
                 json!({
                     "session_id": { "type": "string" },
                     "policy": {
                         "type": "string",
-                        "description": "always, focused or never"
-                    }
-                }),
-            ),
-            session_result(),
-            P,
-        )
-        .rest("PATCH", "/api/v1/sessions/{session_id}", 200),
-        d(
-            "session.ask",
-            "Choose whether the agent may stop and ask the user at all.",
-            obj(
-                &["session_id", "policy"],
-                json!({
-                    "session_id": { "type": "string" },
-                    "policy": {
-                        "type": "string",
-                        "description": "always, risky or never"
+                        "description": "always, focused or never; never disables questions and approvals"
                     }
                 }),
             ),
@@ -2195,7 +2178,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 110, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 109, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

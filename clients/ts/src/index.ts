@@ -17,10 +17,8 @@
 
 export type SessionId = string;
 export type SessionMode = "chat" | "plan" | "build" | "auto" | "full";
-/** When approval and question cards may pull the user away from their work. */
+/** How eagerly the agent may ask or pull the user away from their work. */
 export type InterruptPolicy = "always" | "focused" | "never";
-/** Whether the agent may stop and ask the user at all. */
-export type AskPolicy = "always" | "risky" | "never";
 export type SessionOrigin = "user" | "fork" | "agent";
 export type SessionStatus =
   | "idle"
@@ -72,7 +70,6 @@ export interface Session {
   origin: SessionOrigin;
   mode: SessionMode;
   interrupt: InterruptPolicy;
-  ask: AskPolicy;
   agent: string | null;
   archived: boolean;
   created_at: number;
@@ -498,25 +495,12 @@ export class EixClient {
   }
 
   /**
-   * Choose when approval and question cards may interrupt the user. The policy
-   * is stored on the session, so every client attached to it sees the same
-   * value. It never changes whether the daemon asks.
+   * Choose how eagerly the agent may ask or interrupt the user. `never` raises
+   * no cards and hides `request_user_input`, so the agent decides and verifies
+   * on its own. The policy is stored on the session, so every client sees it.
    */
   async setInterrupt(sessionId: SessionId, policy: InterruptPolicy): Promise<Session> {
     const result = await this.rpc<SessionResult>("session.interrupt", {
-      session_id: sessionId,
-      policy,
-    });
-    return result.session;
-  }
-
-  /**
-   * Choose whether the agent may stop and ask the user at all. `never` raises
-   * no approval cards and hides `request_user_input`, so the agent decides and
-   * verifies on its own. This is stored on the session.
-   */
-  async setAsk(sessionId: SessionId, policy: AskPolicy): Promise<Session> {
-    const result = await this.rpc<SessionResult>("session.ask", {
       session_id: sessionId,
       policy,
     });

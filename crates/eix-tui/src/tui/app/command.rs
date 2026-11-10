@@ -463,16 +463,6 @@ impl App {
                 }
                 true
             }
-            "ask" => {
-                if args.is_empty() {
-                    self.open_picker(PickerKind::Ask, tx);
-                } else if let Some(policy) = AskPolicy::parse(args) {
-                    self.set_ask(policy, tx);
-                } else {
-                    self.error = Some("usage: /ask [always|risky|never]".into());
-                }
-                true
-            }
             "btw" => {
                 self.command_btw(args, tx);
                 true

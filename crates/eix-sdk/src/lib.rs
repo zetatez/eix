@@ -141,21 +141,6 @@ impl Client {
         .await
     }
 
-    /// Choose whether the agent may stop and ask the user at all. `Never`
-    /// raises no cards and hides `request_user_input`, so an unattended turn
-    /// picks the best feasible option and verifies its own work.
-    pub async fn set_ask(
-        &self,
-        session_id: &str,
-        policy: eix_core::AskPolicy,
-    ) -> Result<SessionResult> {
-        self.request_typed(
-            "session.ask",
-            serde_json::json!({ "session_id": session_id, "policy": policy }),
-        )
-        .await
-    }
-
     pub async fn submit(&self, params: &SubmitParams) -> Result<SubmitResult> {
         self.request_typed("prompt.submit", params).await
     }

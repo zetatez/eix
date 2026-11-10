@@ -172,8 +172,7 @@ references one still resolves.
 | `/model`  `/model-plan`                                    | Pin this session's execution / planning model (also used for auto-planning) |
 | `/rewind`  `/undo`  `/redo`                                | Checkpoint rollback for files and conversation                        |
 | `/context`  `/stats`  `/effort`                            | Context usage / toggle the charts sidebar / reasoning level           |
-| `/interrupt`                                               | When approval and question cards may interrupt you                    |
-| `/ask`                                                     | Whether the agent may stop and ask you at all                         |
+| `/interrupt`                                               | How eagerly the agent may ask or interrupt you                        |
 | `/branch`  `/diff`  `/goal`  `/loop`  `/schedule`          | Branch, show the diff, long-running goals, loops, schedules           |
 | `/ready`  `/integrate`                                     | Queue for integration / show integration status                       |
 | `/new-worktree`                                            | Move the current session into a new worktree                          |
@@ -218,38 +217,22 @@ just that hunk. `/diff staged` reads the index instead, so the same rows unstage
 directions in one apply, and a pick whose row disappeared (the diff changed underneath) is refused
 rather than silently applying a partial selection.
 
-`/interrupt` decides how eagerly a card waiting on you may pull you away. The policy is stored on
-the session (`session.interrupt` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP), so every
-client attached to it agrees. It never changes whether the daemon asks.
+`/interrupt` is the single control for how much the session may interrupt you and how much the
+agent may ask. The policy is stored on the session (`session.interrupt` over RPC,
+`PATCH /api/v1/sessions/{id}` over HTTP), so every client attached to it agrees.
 
  | Value     | Behavior                                                                                                                                 |
  | ---       | ---                                                                                                                                      |
- | `always`  | A card from any pane takes the keyboard and scrolls its pane to itself.                                                                  |
- | `focused` | Only the pane you are reading interrupts; a background pane's card waits silently (the default).                                         |
- | `never`   | Nothing moves. Cards queue in their panes, `⚠n` in the status bar counts them, and `/approvals` answers them without visiting each pane. |
-
-`/ask` is the separate, stronger control: it decides whether the agent may stop and ask at all.
-It is stored on the session (`session.ask` over RPC, `PATCH /api/v1/sessions/{id}` over HTTP).
-
- | Value    | Behavior                                                                                                                                                                       |
- | ---      | ---                                                                                                                                                                            |
- | `always` | Every card the permission rules ask for is raised, and the agent may ask clarifying questions (the default).                                                                   |
- | `risky`  | Low and medium risk calls run without a card; high and critical risk calls still ask, and clarifying questions stay available.                                                 |
- | `never`  | No approval cards and no `request_user_input`. The agent picks the best feasible option, states the assumption, verifies the result itself and fixes it if verification fails. |
+ | `always`  | The agent may ask; a card from any pane takes the keyboard and scrolls its pane to itself.                                               |
+ | `focused` | The agent may ask; only the pane you are reading interrupts, while a background pane's card waits silently (the default).                |
+ | `never`   | The agent never asks and never waits for approval. No cards are raised or moved; it picks the best feasible option, states the assumption, verifies the result itself and continues until a real blocker remains. |
 
 `never` is for unattended runs: the turn keeps going instead of blocking on a card nobody will
 answer. Explicit deny rules, secret paths and catastrophic commands still stop the turn, and
 auto-approved calls are recorded as permission events, so the decision stays auditable.
 
-Run either command with no argument for a picker, or pass the value directly (`/ask never`).
-The interrupt policy has no keyboard shortcut: set it with `/interrupt [always|focused|never]`.
-The same choices are available outside the TUI:
-
-```sh
-curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \
-  -H "X-Eix-Token: $EIX_TOKEN" -H 'content-type: application/json' \
-  -d '{"ask":"never"}'
-```
+Run `/interrupt` with no argument for a picker, or pass the value directly (`/interrupt never`).
+The interrupt policy has no keyboard shortcut. The same choices are available outside the TUI:
 
 ```sh
 curl -s -X PATCH "$EIX/api/v1/sessions/$SESSION_ID" \

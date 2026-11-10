@@ -13,7 +13,7 @@ use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use eix_core::{
-    ApprovalDecision, ApprovalRequiredPayload, AskPolicy, AssistantMessagePayload, AttachResult,
+    ApprovalDecision, ApprovalRequiredPayload, AssistantMessagePayload, AttachResult,
     ContextCompactedPayload, Event as SessionEvent, EventKind, GitChangesPosition, HelloResult,
     HunkInfo, InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState,
     IntegrationStatus, InterruptPolicy, ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo,
@@ -1513,10 +1513,9 @@ enum PickerKind {
     MessageActions,
     /// Pick the reasoning effort for the current model.
     Effort,
-    /// Choose how eagerly a pending card may interrupt the user.
+    /// Choose how eagerly a pending card may interrupt the user, and whether
+    /// the agent may ask at all.
     Interrupt,
-    /// Choose how much the agent may stop and ask at all.
-    Ask,
     /// Choose the prompt key map: Vim modal or plain typing.
     Editor,
     /// Browse the workspace diff, one row per changed file.
@@ -1573,7 +1572,6 @@ impl PickerKind {
             | Self::MessageActions
             | Self::Effort
             | Self::Interrupt
-            | Self::Ask
             | Self::Editor
             | Self::Diff
             | Self::GitHelp => None,
@@ -1624,8 +1622,7 @@ impl PickerKind {
             Self::Fork => "fork — pick a user message",
             Self::MessageActions => "message — fork, revert or rewind here",
             Self::Effort => "effort — reasoning level",
-            Self::Interrupt => "interrupt — when cards may pull you away",
-            Self::Ask => "ask — when the agent may stop and ask",
+            Self::Interrupt => "interrupt — when the agent may interrupt you",
             Self::Editor => "editor — prompt key map",
             Self::Diff => "diff — changed files",
             Self::GitHelp => "git changes — keys",
@@ -1667,7 +1664,6 @@ impl PickerKind {
             Self::MessageActions => "Enter run · ↑/↓ choose an action · Esc close",
             Self::Effort => "Enter apply · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
             Self::Interrupt => "Enter apply · ↑/↓ select · Esc close",
-            Self::Ask => "Enter apply · ↑/↓ select · Esc close",
             Self::Editor => "Enter apply · ↑/↓ select · Esc close",
             Self::Diff => {
                 "type to search · Space picks a hunk · Enter stages the picks (or opens the file) · Esc close"
@@ -2875,47 +2871,6 @@ fn mode_picker_items(current: SessionMode) -> Vec<PickerItem> {
     .collect()
 }
 
-/// Rows for `/ask`: how much the agent may stop and ask the user, from
-/// "ask whenever the rules say so" down to "decide alone and verify".
-fn ask_picker_items(current: eix_core::AskPolicy) -> Vec<PickerItem> {
-    [
-        (
-            eix_core::AskPolicy::Always,
-            "ask whenever the rules call for it",
-            "Approval cards and clarifying questions are raised exactly as the \
-             permission rules decide. This is the historical behaviour.",
-        ),
-        (
-            eix_core::AskPolicy::Risky,
-            "decide low and medium risk alone",
-            "Low and medium risk calls run without a card; the agent may still \
-             stop for a clarifying question. High and critical risk calls still \
-             ask before they run.",
-        ),
-        (
-            eix_core::AskPolicy::Never,
-            "never ask; decide and verify on its own",
-            "No approval cards and no question tool. The agent picks the best \
-             feasible option, states the assumption it made, verifies the result \
-             itself and fixes it if verification fails. Explicit deny rules, \
-             secret paths and catastrophic commands still stop the turn.",
-        ),
-    ]
-    .into_iter()
-    .map(|(policy, detail, preview)| {
-        let label = if policy == current {
-            format!("{}  (current)", policy.label())
-        } else {
-            policy.label().to_string()
-        };
-        PickerItem::new(policy.as_str())
-            .with_label(label)
-            .with_detail(detail)
-            .with_preview(format!("{}\n\n{preview}", policy.label()))
-    })
-    .collect()
-}
-
 fn timeline_timestamp(ts: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ts)
         .map(|dt| {
@@ -3027,9 +2982,11 @@ fn interrupt_picker_items(current: InterruptPolicy) -> Vec<PickerItem> {
         ),
         (
             InterruptPolicy::Never,
-            "never move focus; cards wait for you",
-            "Approvals and questions queue silently. The status bar counts them, \
-             and `/approvals` answers them without visiting each pane.",
+            "never ask; keep working until blocked",
+            "No approval cards and no question tool. The agent picks the best \
+             feasible option, states the assumption, verifies the result itself \
+             and continues until a real blocker remains. Explicit deny rules, \
+             secret paths and catastrophic commands still stop the turn.",
         ),
     ]
     .into_iter()

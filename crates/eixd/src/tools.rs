@@ -663,7 +663,7 @@ pub fn chat_definitions() -> Vec<ToolDefinition> {
     .clone()
 }
 
-/// [`chat_definitions`] with the session's ask policy applied.
+/// [`chat_definitions`] with the session's interrupt policy applied.
 ///
 /// Must agree with the daemon's refusal in the turn loop: a schema that is
 /// advertised but always rejected only burns a round.
@@ -714,9 +714,9 @@ pub fn turn_definitions(approvals: bool) -> Vec<ToolDefinition> {
         .clone()
 }
 
-/// [`turn_definitions`] with the session's ask policy applied.
+/// [`turn_definitions`] with the session's interrupt policy applied.
 ///
-/// `asks == false` (the `never` ask policy) drops `request_user_input`,
+/// `asks == false` (`interrupt = never`) drops `request_user_input`,
 /// so the model never spends a round on a question the session would reject
 /// anyway; it has to pick the best feasible approach and verify it itself.
 pub fn turn_definitions_for(approvals: bool, asks: bool) -> Vec<ToolDefinition> {
@@ -1038,7 +1038,7 @@ pub fn subagent_definitions(approvals: bool) -> Vec<ToolDefinition> {
         .collect()
 }
 
-/// [`subagent_definitions`] with the session's ask policy applied.
+/// [`subagent_definitions`] with the session's interrupt policy applied.
 pub fn subagent_definitions_for(approvals: bool, asks: bool) -> Vec<ToolDefinition> {
     turn_definitions_for(approvals, asks)
         .into_iter()

@@ -86,11 +86,6 @@ pub enum Command {
         session_id: String,
         policy: eix_core::InterruptPolicy,
     },
-    /// Change whether the agent may stop and ask the user at all.
-    SetAsk {
-        session_id: String,
-        policy: eix_core::AskPolicy,
-    },
     /// Pin the session to one of the configured models.
     SetModel {
         session_id: String,
@@ -404,7 +399,6 @@ impl Command {
             Self::CompactContext { .. } => "compact",
             Self::SetMode { .. } => "mode",
             Self::SetInterrupt { .. } => "interrupt",
-            Self::SetAsk { .. } => "ask",
             Self::SetModel { .. } => "model",
             Self::SetPlanModel { .. } => "model plan",
             Self::UseModel { .. } => "model default",
@@ -917,16 +911,6 @@ async fn dispatch(
             let value = requester
                 .request(
                     "session.interrupt",
-                    json!({ "session_id": session_id, "policy": policy }),
-                )
-                .await?;
-            let result: SessionResult = decode(value)?;
-            send(events, Event::Updated(result.session))
-        }
-        Command::SetAsk { session_id, policy } => {
-            let value = requester
-                .request(
-                    "session.ask",
                     json!({ "session_id": session_id, "policy": policy }),
                 )
                 .await?;

@@ -10,13 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use eix_core::{
-    now_ms, AskPolicy, Event, EventKind, Goal, IntegrationState, IntegrationStatus,
-    InterruptPolicy, Project, ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task,
-    TaskState, WriteIntent,
+    Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy, Project,
+    ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task, TaskState, WriteIntent,
+    now_ms,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -581,7 +581,7 @@ impl Store {
                 session.mode.as_str(),
                 session.agent,
                 session.interrupt.as_str(),
-                session.ask.as_str(),
+                session.interrupt.as_str(),
                 session.archived as i64,
                 session.created_at,
                 session.updated_at,
@@ -1351,8 +1351,9 @@ impl Store {
             .optional()?)
     }
 
-    /// Change a session's interrupt policy. Returns the updated row, or `None`
-    /// when the session does not exist.
+    /// Change a session's interrupt policy. The legacy `ask` column mirrors it
+    /// so tools that still read the old column see the same autonomy level.
+    /// Returns the updated row, or `None` when the session does not exist.
     pub fn set_session_interrupt(
         &self,
         id: &str,
@@ -1360,30 +1361,7 @@ impl Store {
     ) -> Result<Option<Session>> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE sessions SET interrupt = ?1, updated_at = ?2 WHERE id = ?3",
-            params![policy.as_str(), now_ms(), id],
-        )?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        Ok(conn
-            .query_row(
-                "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                        interrupt, ask, project_id, role
-                 FROM sessions WHERE id = ?1",
-                params![id],
-                row_to_session,
-            )
-            .optional()?)
-    }
-
-    /// Change how much the agent may stop and ask. Returns the updated row, or
-    /// `None` when the session does not exist.
-    pub fn set_session_ask(&self, id: &str, policy: AskPolicy) -> Result<Option<Session>> {
-        let conn = self.conn();
-        let changed = conn.execute(
-            "UPDATE sessions SET ask = ?1, updated_at = ?2 WHERE id = ?3",
+            "UPDATE sessions SET interrupt = ?1, ask = ?1, updated_at = ?2 WHERE id = ?3",
             params![policy.as_str(), now_ms(), id],
         )?;
         if changed == 0 {
@@ -2177,12 +2155,11 @@ impl Store {
             mode: String,
             agent: Option<String>,
             interrupt: Option<String>,
-            ask: Option<String>,
             project_id: Option<String>,
         }
         let source: Option<ForkSource> = tx
             .query_row(
-                "SELECT cwd, model, plan_model, mode, agent, interrupt, ask, project_id
+                "SELECT cwd, model, plan_model, mode, agent, interrupt, project_id
                  FROM sessions WHERE id = ?1",
                 params![source_id],
                 |row| {
@@ -2193,8 +2170,7 @@ impl Store {
                         mode: row.get(3)?,
                         agent: row.get(4)?,
                         interrupt: row.get(5)?,
-                        ask: row.get(6)?,
-                        project_id: row.get(7)?,
+                        project_id: row.get(6)?,
                     })
                 },
             )
@@ -2206,7 +2182,6 @@ impl Store {
             mode,
             agent,
             interrupt,
-            ask,
             project_id,
         }) = source
         else {
@@ -2243,7 +2218,6 @@ impl Store {
         session.interrupt = interrupt
             .and_then(|value| value.parse().ok())
             .unwrap_or_default();
-        session.ask = ask.and_then(|value| value.parse().ok()).unwrap_or_default();
         // A fork belongs to the source's project, but it is never a second
         // coordinator: one project has at most one.
         session.project_id = project_id;
@@ -2268,7 +2242,7 @@ impl Store {
                 session.mode.as_str(),
                 session.agent,
                 session.interrupt.as_str(),
-                session.ask.as_str(),
+                session.interrupt.as_str(),
                 session.archived as i64,
                 session.created_at,
                 session.updated_at,
@@ -3348,10 +3322,6 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
             .get::<_, Option<String>>(15)?
             .and_then(|value| value.parse().ok())
             .unwrap_or_default(),
-        ask: row
-            .get::<_, Option<String>>(16)?
-            .and_then(|value| value.parse().ok())
-            .unwrap_or_default(),
         project_id: row.get(17)?,
         role: row
             .get::<_, Option<String>>(18)?
@@ -3601,10 +3571,12 @@ mod tests {
             .expect("fork");
         assert_eq!(forked.mode, SessionMode::Plan);
 
-        assert!(store
-            .set_session_mode("missing", SessionMode::Auto)
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .set_session_mode("missing", SessionMode::Auto)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3635,10 +3607,12 @@ mod tests {
             .expect("fork");
         assert_eq!(forked.interrupt, InterruptPolicy::Never);
 
-        assert!(store
-            .set_session_interrupt("missing", InterruptPolicy::Always)
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .set_session_interrupt("missing", InterruptPolicy::Always)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -3675,10 +3649,12 @@ mod tests {
             .expect("cleared row");
         assert_eq!(cleared.plan_model, None);
 
-        assert!(store
-            .set_session_plan_model("missing", Some("local/planner"))
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .set_session_plan_model("missing", Some("local/planner"))
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -4229,14 +4205,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(store.events(&edge.id).unwrap().len(), 3);
-        assert!(store
-            .fork_session("nope", None, "x", None, None)
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .fork_session("nope", None, "x", None, None)
+                .unwrap()
+                .is_none()
+        );
         assert!(store.fork_session("s1", Some(9), "x", None, None).is_err());
-        assert!(store
-            .fork_session("s1", Some(u64::MAX), "x", None, None)
-            .is_err());
+        assert!(
+            store
+                .fork_session("s1", Some(u64::MAX), "x", None, None)
+                .is_err()
+        );
         assert!(store.fork_session("s1", Some(0), "x", None, None).is_err());
     }
 
@@ -4424,12 +4404,14 @@ mod tests {
         );
 
         store.touch_share(&second.id).unwrap();
-        assert!(store
-            .share(&second.id)
-            .unwrap()
-            .unwrap()
-            .last_used_at
-            .is_some());
+        assert!(
+            store
+                .share(&second.id)
+                .unwrap()
+                .unwrap()
+                .last_used_at
+                .is_some()
+        );
 
         assert_eq!(store.list_shares(Some("s1")).unwrap().len(), 2);
         assert_eq!(store.list_shares(None).unwrap().len(), 3);

@@ -302,20 +302,11 @@ func (c *Client) SetMode(ctx context.Context, sessionID SessionID, mode SessionM
 	})
 }
 
-// SetInterrupt chooses when approval and question cards may interrupt the user.
-// The policy is stored on the session, so every client sees the same value.
+// SetInterrupt chooses how eagerly the agent may ask or interrupt the user.
+// `never` raises no cards and hides the question tool, so the agent decides and
+// verifies on its own. The policy is stored on the session.
 func (c *Client) SetInterrupt(ctx context.Context, sessionID SessionID, policy InterruptPolicy) (*Session, error) {
 	return c.sessionCall(ctx, "session.interrupt", map[string]any{
-		"session_id": sessionID,
-		"policy":     policy,
-	})
-}
-
-// SetAsk chooses whether the agent may stop and ask at all. `AskNever` raises
-// no cards and hides the question tool, so an unattended turn decides and
-// verifies on its own.
-func (c *Client) SetAsk(ctx context.Context, sessionID SessionID, policy AskPolicy) (*Session, error) {
-	return c.sessionCall(ctx, "session.ask", map[string]any{
 		"session_id": sessionID,
 		"policy":     policy,
 	})

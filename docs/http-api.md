@@ -273,15 +273,14 @@ standard library for HTTP and SSE. After `eix.New(base, token)`:
 | `CreateSession(ctx, params)`          | Create a session                                        |
 | `Prompt(ctx, id, text, images)`       | Submit one user turn                                    |
 | `Wait(ctx, id, opts)`                 | Block until the session settles                         |
-| `SetMode` / `SetInterrupt` / `SetAsk` | Session policy                                          |
+| `SetMode` / `SetInterrupt`            | Session policy                                          |
 | `Approve` / `Always` / `Deny`         | Answer an approval request                              |
 | `Events(ctx, ids...)`                 | SSE reader; `Next()` returns one notification at a time |
 | `PromptStream(ctx, id, text, images)` | Events for one prompt, ending at `turn.completed`       |
 | `RPC(ctx, method, params, out)`       | Any method, typed or raw                                |
 
-`SetInterrupt` changes when an existing card may pull the user's focus;
-`SetAsk` controls whether the agent may stop and ask at all. Both are stored on
-the session.
+`SetInterrupt` controls both how eagerly a card may pull the user's focus and
+whether the agent may ask at all. It is stored on the session.
 
 ### TypeScript
 

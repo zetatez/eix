@@ -55,7 +55,7 @@ func main() {
 		log.Fatal(err)
 	}
 	// Let the agent work unattended: no cards, no question tool.
-	if _, err := client.SetAsk(ctx, session.ID, eix.AskNever); err != nil {
+	if _, err := client.SetInterrupt(ctx, session.ID, eix.InterruptNever); err != nil {
 		log.Fatal(err)
 	}
 
@@ -112,7 +112,6 @@ eix pair revoke <id>
 | `Wait(ctx, id, opts)` | Block until the session settles |
 | `SetMode(ctx, id, mode)` | Change the execution mode |
 | `SetInterrupt(ctx, id, policy)` | `always` / `focused` / `never` |
-| `SetAsk(ctx, id, policy)` | `always` / `risky` / `never` |
 | `Rename(ctx, id, name)` | Rename a session |
 | `Approvals(ctx, sessionID)` | Pending approvals |
 | `Approve` / `Always` / `Deny` | Answer an approval |
@@ -121,8 +120,8 @@ eix pair revoke <id>
 | `PromptStream(ctx, id, text, images)` | Events for one prompt |
 
 `SetInterrupt` is stored on the session, so every attached client sees the same
-value. It only controls whether an existing card may pull focus; `SetAsk`
-controls whether the agent may stop and ask at all.
+value. `never` disables both cards and questions, so the agent keeps working
+until it reaches a real blocker.
 
 `RPC(ctx, method, params, out)` reaches any daemon method, including ones added
 after this package is released. `out` may be `nil` to discard the result.

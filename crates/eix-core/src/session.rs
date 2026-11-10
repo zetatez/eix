@@ -20,18 +20,23 @@ pub enum SessionStatus {
     Paused,
 }
 
-/// How eagerly an approval or question card may pull a client away from what
-/// the user is doing. It is stored per session so every client agrees, and it
-/// never changes whether the daemon asks: a blocked turn waits either way.
+/// How a session balances the user's attention against the agent's autonomy.
+///
+/// It is stored per session so every client agrees. `Always` and `Focused`
+/// let the agent ask and raise approval cards; `Never` disables both so an
+/// unattended turn keeps working instead of waiting for a card nobody will
+/// answer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum InterruptPolicy {
-    /// Any card takes the keyboard, whichever pane it came from.
+    /// The agent may ask; any card takes the keyboard, whichever pane it came from.
     Always,
-    /// Only the pane the user is already reading interrupts them.
+    /// The agent may ask; only the pane the user is already reading interrupts.
     #[default]
     Focused,
-    /// Nothing moves; cards wait and the client counts them.
+    /// The agent never asks and never waits for approval. Cards do not move,
+    /// and the agent picks the best feasible option, states the assumption,
+    /// verifies the result itself and continues until a real blocker remains.
     Never,
 }
 
@@ -74,75 +79,6 @@ impl InterruptPolicy {
             Self::Never => false,
         }
     }
-}
-
-impl std::str::FromStr for InterruptPolicy {
-    type Err = ();
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::parse(value).ok_or(())
-    }
-}
-
-/// How much the agent may stop and ask the user at all.
-///
-/// [`InterruptPolicy`] decides whether a card that already exists may pull a
-/// client away; this decides whether there is a card. It is stored per session
-/// so the turn loop, the tool list and every attached client read the same
-/// answer.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AskPolicy {
-    /// Raise every card the permission rules ask for and let the model ask
-    /// clarifying questions. This is the historical behaviour.
-    #[default]
-    Always,
-    /// Decide low and medium risk calls alone; still ask before high and
-    /// critical risk calls, and still allow clarifying questions.
-    Risky,
-    /// Never ask. The agent picks the best feasible option, states the
-    /// assumption, verifies the result itself and fixes it when verification
-    /// fails. Explicit deny rules and secret paths still stop the turn.
-    Never,
-}
-
-impl AskPolicy {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Always => "always",
-            Self::Risky => "risky",
-            Self::Never => "never",
-        }
-    }
-
-    /// Display label used by pickers and the status bar.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Always => "Always ask",
-            Self::Risky => "Ask when risky",
-            Self::Never => "Never ask",
-        }
-    }
-
-    /// One-line explanation shown beside the label in the picker.
-    pub fn hint(self) -> &'static str {
-        match self {
-            Self::Always => "every card waits for you",
-            Self::Risky => "decide routine calls alone, ask before risky ones",
-            Self::Never => "decide alone, state assumptions, verify the result",
-        }
-    }
-
-    /// Parse a stored or requested value. Unknown names are rejected so a typo
-    /// cannot silently pick a different policy.
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "always" | "ask" => Some(Self::Always),
-            "risky" | "auto" => Some(Self::Risky),
-            "never" | "none" => Some(Self::Never),
-            _ => None,
-        }
-    }
 
     /// Whether the agent may ask the user anything at all: clarifying
     /// questions, approval cards, or a staged patch waiting for sign-off.
@@ -150,16 +86,11 @@ impl AskPolicy {
         !matches!(self, Self::Never)
     }
 
-    /// Whether a call classified as `high_risk` still needs a card.
-    ///
-    /// `Never` auto-approves whatever the permission rules would have asked;
-    /// explicit denies are evaluated before this and are unaffected.
-    pub fn needs_approval(self, high_risk: bool) -> bool {
-        match self {
-            Self::Always => true,
-            Self::Risky => high_risk,
-            Self::Never => false,
-        }
+    /// Whether a call the permission rules would have asked about still needs
+    /// a card. `Never` auto-approves those calls; explicit denies are
+    /// evaluated before this and are unaffected.
+    pub fn needs_approval(self, _high_risk: bool) -> bool {
+        !matches!(self, Self::Never)
     }
 
     /// Directive injected into the turn when questions are disabled. The agent
@@ -167,7 +98,7 @@ impl AskPolicy {
     /// own work, and reports the assumption instead of stopping to ask.
     pub fn self_directed_notice(self) -> Option<&'static str> {
         (!self.allows_questions()).then_some(
-            "Questions are disabled for this session (`/ask never`). Do not call \
+            "Questions are disabled for this session (`/interrupt never`). Do not call \
              `request_user_input`; it will be rejected. When a choice is ambiguous, pick the \
              most defensible option, state the assumption in one line, then verify the result \
              yourself (tests, builds, or a read-back) and continue. Only stop for a real \
@@ -176,7 +107,7 @@ impl AskPolicy {
     }
 }
 
-impl std::str::FromStr for AskPolicy {
+impl std::str::FromStr for InterruptPolicy {
     type Err = ();
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
@@ -546,14 +477,10 @@ pub struct Session {
     #[serde(default)]
     pub agent: Option<String>,
     /// How eagerly a client may interrupt the user for this session's approval
-    /// and question cards. Stored on the session so every client agrees, and
-    /// independent of `mode`: it never changes whether the daemon asks.
+    /// and question cards, and whether the agent may ask at all. Stored on the
+    /// session so every client agrees, and independent of `mode`.
     #[serde(default)]
     pub interrupt: InterruptPolicy,
-    /// How much the agent may stop and ask the user at all. Independent of
-    /// `interrupt`, which only decides whether an existing card may pull focus.
-    #[serde(default)]
-    pub ask: AskPolicy,
     /// Hidden from the default session list, events kept.
     #[serde(default)]
     pub archived: bool,
@@ -585,7 +512,6 @@ impl Session {
             mode: SessionMode::default(),
             agent: None,
             interrupt: InterruptPolicy::default(),
-            ask: AskPolicy::default(),
             archived: false,
             project_id: None,
             role: crate::projects::ProjectRole::default(),

@@ -11,29 +11,29 @@ use std::fs;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::blob::BlobStore;
 use crate::lsp::LspSet;
 use crate::memory::MemoryStore;
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use eix_core::event::COMPACTION_PREFIX;
 use eix_core::{
-    now_ms, payload, AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams,
-    ApprovalListResult, ApprovalRequiredPayload, ApprovalRespondParams, ApprovalResult,
-    ApprovalScope, AskParams, AttachParams, AttachResult, AuthParams, BtwParams, BtwResult,
-    CancelResult, ChatMessage, ClassifierAuditPayload, Config, ContextClearParams,
-    ContextCompactParams, ContextCompactResult, ContextCompactedPayload, ContextInfoParams,
-    CreateSessionParams, DoctorReport, DraftParams, DraftResult, ErrorPayload, Event, EventKind,
-    EventsParams, EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult,
-    ImageAttachment, ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams,
-    InputResult, IntegrationContinueParams, IntegrationListParams, IntegrationListResult,
-    IntegrationState, IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult,
-    McpServerInfo, ModeParams, ModelListParams, ModelListResult, ModelRole, ModelUseParams,
-    ModelUseResult, Notification, PatchApplyParams, PatchGetParams, PatchGetResult,
+    AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams, ApprovalListResult,
+    ApprovalRequiredPayload, ApprovalRespondParams, ApprovalResult, ApprovalScope, AttachParams,
+    AttachResult, AuthParams, BtwParams, BtwResult, CancelResult, ChatMessage,
+    ClassifierAuditPayload, Config, ContextClearParams, ContextCompactParams, ContextCompactResult,
+    ContextCompactedPayload, ContextInfoParams, CreateSessionParams, DoctorReport, DraftParams,
+    DraftResult, ErrorPayload, Event, EventKind, EventsParams, EventsResult, ForkParams,
+    FunctionCall, GoalParams, GoalResult, HelloResult, ImageAttachment, ImagePart,
+    InputAnsweredPayload, InputRequiredPayload, InputRespondParams, InputResult,
+    IntegrationContinueParams, IntegrationListParams, IntegrationListResult, IntegrationState,
+    IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult, McpServerInfo,
+    ModeParams, ModelListParams, ModelListResult, ModelRole, ModelUseParams, ModelUseResult,
+    Notification, PROTOCOL_VERSION, PatchApplyParams, PatchGetParams, PatchGetResult,
     PatchProposedPayload, PatchRejectParams, PatchResult, PatchResultPayload, PatchReviseParams,
     PermissionAction, PermissionRule, PickerParams, PickerPreviewParams, PickerPreviewResult,
     PluginCommandList, PluginCommandRunParams, PluginListResult, PluginLogsParams,
@@ -41,33 +41,33 @@ use eix_core::{
     ProcessKillParams, ProcessKillResult, ProcessList, ProcessListParams, ProcessOutputParams,
     ProviderAuthInfo, RenameParams, Request, Response, RevertPayload, RevertTurnParams,
     RevertTurnResult, RewindParams, RewindResult, RewindScope, RewindToParams, RewindToResult,
-    RuleSource, ScheduleAddParams, ScheduleListParams, ScheduleListResult, ScheduleRemoveParams,
-    ScheduleRemoveResult, ServerMessage, Session, SessionAgentParams, SessionArchiveParams,
-    SessionCdParams, SessionExport, SessionExportResult, SessionId, SessionImportParams,
-    SessionList, SessionMode, SessionModelParams, SessionOrigin, SessionReadyParams, SessionRef,
-    SessionResult, SessionStatus, SessionWaitParams, SessionWaitResult, ShareCreateParams,
-    ShareCreated, ShareInfo, ShareListResult, ShareStopParams, ShareStopResult, ShellRunParams,
-    ShellRunResult, SnapshotPayload, StatsResult, StatusChangedPayload, SubagentConcurrencyParams,
-    SubmitParams, SubmitResult, SubscribeParams, SubscribeResult, TimelineItem, TimelineResult,
-    ToolCall, ToolCallPayload, ToolDefinition, ToolResultPayload, UndoResult, UserMessagePayload,
-    WorkspaceDiffParams, WorkspaceDiffResult, WorktreeCreateParams, WorktreeRemoveParams,
-    WorktreeRemoveResult, PROTOCOL_VERSION, SESSION_EXPORT_VERSION,
+    RuleSource, SESSION_EXPORT_VERSION, ScheduleAddParams, ScheduleListParams, ScheduleListResult,
+    ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session, SessionAgentParams,
+    SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult, SessionId,
+    SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
+    SessionReadyParams, SessionRef, SessionResult, SessionStatus, SessionWaitParams,
+    SessionWaitResult, ShareCreateParams, ShareCreated, ShareInfo, ShareListResult,
+    ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult, SnapshotPayload, StatsResult,
+    StatusChangedPayload, SubagentConcurrencyParams, SubmitParams, SubmitResult, SubscribeParams,
+    SubscribeResult, TimelineItem, TimelineResult, ToolCall, ToolCallPayload, ToolDefinition,
+    ToolResultPayload, UndoResult, UserMessagePayload, WorkspaceDiffParams, WorkspaceDiffResult,
+    WorktreeCreateParams, WorktreeRemoveParams, WorktreeRemoveResult, now_ms, payload,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore};
+use tokio::sync::{Mutex, RwLock, Semaphore, broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
 use crate::context::{
-    environment_summary, estimate_messages_tokens_with_images, estimate_tool_schema_tokens,
-    load_images as load_event_images, Ledger, Sections, StaticContext,
+    Ledger, Sections, StaticContext, environment_summary, estimate_messages_tokens_with_images,
+    estimate_tool_schema_tokens, load_images as load_event_images,
 };
 use crate::permissions::{
-    command_is_parallel_readonly, decide as permission_decide, PermissionDecision,
+    PermissionDecision, command_is_parallel_readonly, decide as permission_decide,
 };
 use crate::process::ProcessRegistry;
 use crate::provider::{Provider, ProviderError, RetryClass};
@@ -1563,11 +1563,7 @@ impl CompactionRequest {
     /// A manual request supersedes a pending automatic one: the user asked for
     /// a full summary, and both would read the same conversation.
     fn merge(self, next: Self) -> Self {
-        if next.manual {
-            next
-        } else {
-            self
-        }
+        if next.manual { next } else { self }
     }
 }
 
@@ -5109,7 +5105,7 @@ impl Daemon {
                     return Err(rpc(
                         "forbidden",
                         "shell.run is only available over the local Unix socket",
-                    ))
+                    ));
                 }
                 // Both mint or revoke credentials, or publish the session to
                 // the open web: owner-only by design (see docs/http-api.md).
@@ -5117,13 +5113,13 @@ impl Daemon {
                     return Err(rpc(
                         "forbidden",
                         "pairing is only available over the local Unix socket",
-                    ))
+                    ));
                 }
                 "share.create" | "share.list" | "share.stop" => {
                     return Err(rpc(
                         "forbidden",
                         "sharing is only available over the local Unix socket",
-                    ))
+                    ));
                 }
                 // `full` mode is the owner's blanket opt-in: it permits
                 // external writes and unsandboxed commands. `create_session`
@@ -6527,7 +6523,7 @@ impl Daemon {
                         return Err(rpc(
                             "invalid_params",
                             format!("unknown preview kind {other:?}"),
-                        ))
+                        ));
                     }
                 };
                 Ok(serde_json::to_value(PickerPreviewResult {
@@ -6630,7 +6626,7 @@ impl Daemon {
                         return Err(rpc(
                             "invalid_params",
                             format!("unknown schedule kind {other:?}"),
-                        ))
+                        ));
                     }
                 };
                 let interval = params.interval_secs;
@@ -6682,11 +6678,6 @@ impl Daemon {
             "session.interrupt" => {
                 let params: InterruptParams = parse_params(request.params.clone())?;
                 let session = self.set_interrupt(params)?;
-                Ok(serde_json::to_value(SessionResult { session })?)
-            }
-            "session.ask" => {
-                let params: AskParams = parse_params(request.params.clone())?;
-                let session = self.set_ask(params)?;
                 Ok(serde_json::to_value(SessionResult { session })?)
             }
             "session.cd" => {
@@ -6932,7 +6923,7 @@ impl Daemon {
                                 session: self.require_session(&session_id)?,
                                 timed_out: true,
                                 turn: None,
-                            })
+                            });
                         }
                     }
                 }
@@ -6940,7 +6931,7 @@ impl Daemon {
             };
             match received {
                 Err(broadcast::error::RecvError::Closed) => {
-                    return Err(rpc("unavailable", "daemon event bus closed"))
+                    return Err(rpc("unavailable", "daemon event bus closed"));
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
                     // Streaming deltas can outrun a slow subscriber and drop the
@@ -6997,7 +6988,7 @@ impl Daemon {
                             });
                         }
                         "session.deleted" => {
-                            return Err(rpc("not_found", format!("unknown session {session_id}")))
+                            return Err(rpc("not_found", format!("unknown session {session_id}")));
                         }
                         _ => continue,
                     }
@@ -8185,7 +8176,6 @@ impl Daemon {
         sibling.plan_model = source.plan_model.clone();
         sibling.agent = source.agent.clone();
         sibling.interrupt = source.interrupt;
-        sibling.ask = source.ask;
         self.store.create_session(&sibling)?;
         // Nothing to integrate: there is no branch, so the queue entry is
         // marked worktree-disabled and stays out of the merge loop.
@@ -8268,18 +8258,6 @@ impl Daemon {
         let updated = self
             .store
             .set_session_interrupt(&session.id, params.policy)?
-            .ok_or_else(|| rpc("not_found", "no such session"))?;
-        self.emit_session(&updated);
-        Ok(updated)
-    }
-
-    /// Apply `session.ask`. This decides whether a card is raised at all;
-    /// `interrupt` only decides whether an existing card may pull focus.
-    fn set_ask(&self, params: AskParams) -> Result<Session> {
-        let session = self.require_session(&params.session_id)?;
-        let updated = self
-            .store
-            .set_session_ask(&session.id, params.policy)?
             .ok_or_else(|| rpc("not_found", "no such session"))?;
         self.emit_session(&updated);
         Ok(updated)
@@ -9224,7 +9202,7 @@ impl Daemon {
                 return Err(rpc(
                     "invalid_params",
                     format!("at_seq must be between 1 and {}", max + 1),
-                ))
+                ));
             }
             None => max + 1,
         };
@@ -10239,7 +10217,7 @@ impl Daemon {
         let approvals = mode != SessionMode::Full;
         let asks = self
             .require_session(&session_id)
-            .map(|session| session.ask.allows_questions())
+            .map(|session| session.interrupt.allows_questions())
             .unwrap_or(true);
         let mut definitions = if coordinator {
             // A coordinator routes and reports; it never edits. Withholding the
@@ -10605,7 +10583,7 @@ impl Daemon {
         // the tool list: the model may remember the schema from an earlier
         // session, and it needs the fallback policy (pick, state, verify).
         // Pushed once here, drained before the first request.
-        if let Some(notice) = session.ask.self_directed_notice() {
+        if let Some(notice) = session.interrupt.self_directed_notice() {
             notices.push(notice.to_string());
         }
         // A coordinator starts each turn knowing the board, so it does not have
@@ -10718,7 +10696,7 @@ impl Daemon {
             if session.origin == SessionOrigin::Agent {
                 let schemas = tools::turn_definitions_for(
                     self.session_mode(&session) != SessionMode::Full,
-                    session.ask.allows_questions(),
+                    session.interrupt.allows_questions(),
                 );
                 for tool in &mut tools {
                     if let Some(schema) = schemas
@@ -12039,7 +12017,7 @@ impl Daemon {
         let turn_id = Uuid::new_v4().to_string();
         let child_tools = tools::subagent_definitions_for(
             self.session_mode(child) != SessionMode::Full,
-            child.ask.allows_questions(),
+            child.interrupt.allows_questions(),
         );
         self.emit_value(
             "turn.started",
@@ -12284,7 +12262,7 @@ impl Daemon {
         let classifier_audit = self
             .classify_auto(&session, messages, tool, &args, &mut decision, cancel)
             .await;
-        // The session's ask policy decides whether the remaining card is
+        // The session's interrupt policy decides whether the remaining card is
         // raised at all. It runs after classification so an `auto` allow is
         // not downgraded, and after the deny check above, so explicit denies
         // and hard denies are never softened. Escalation requests (running
@@ -12293,7 +12271,7 @@ impl Daemon {
         if decision.action == PermissionAction::Ask
             && !decision.force_ask
             && !session
-                .ask
+                .interrupt
                 .needs_approval(decision.risk.level >= eix_core::RiskLevel::High)
         {
             decision.action = PermissionAction::Allow;
@@ -12767,7 +12745,7 @@ impl Daemon {
                                 return Err(rpc(
                                     "invalid_params",
                                     format!("unknown decision {other:?}"),
-                                ))
+                                ));
                             }
                         };
                         let hunks = args.get("hunks").and_then(Value::as_array).map(|hunks| {
@@ -13009,12 +12987,12 @@ impl Daemon {
             // but a model can still call it from an older prompt or from
             // memory. Reject it here so `never` cannot strand the turn on a
             // card nobody will answer.
-            if !session.ask.allows_questions() {
+            if !session.interrupt.allows_questions() {
                 let output = format!(
                     "error: questions are disabled for this session ({}); no user is \
                      available to answer. Pick the most defensible option, state the \
                      assumption, verify the result yourself, and continue.",
-                    session.ask.as_str()
+                    session.interrupt.as_str()
                 );
                 self.record_tool_result(session_id, call, false, false, &output, 0)?;
                 messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -13673,7 +13651,7 @@ impl Daemon {
     /// tools are already initialized, so they can be included exactly.
     async fn standard_tool_definitions(&self, session: &Session) -> Vec<ToolDefinition> {
         let mode = self.session_mode(session);
-        let asks = session.ask.allows_questions();
+        let asks = session.interrupt.allows_questions();
         if mode.is_chat() {
             return tools::chat_definitions_for(asks);
         }
@@ -15071,14 +15049,14 @@ impl Daemon {
                         "unsupported image extension {other:?}; use png, jpg, gif, webp or bmp"
                     ),
                     Vec::new(),
-                )
+                );
             }
             None => {
                 return (
                     false,
                     format!("{} has no image extension", path.display()),
                     Vec::new(),
-                )
+                );
             }
         };
         let size = match tokio::fs::metadata(&path).await {
@@ -15088,7 +15066,7 @@ impl Daemon {
                     false,
                     format!("cannot read {}: {err}", path.display()),
                     Vec::new(),
-                )
+                );
             }
         };
         if size > MAX_IMAGE_BYTES {
@@ -15108,7 +15086,7 @@ impl Daemon {
                     false,
                     format!("cannot read {}: {err}", path.display()),
                     Vec::new(),
-                )
+                );
             }
         };
         let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -15207,7 +15185,7 @@ impl Daemon {
                     ok: false,
                     output: format!("{err:#}"),
                     duration_ms: started.elapsed().as_millis() as u64,
-                }
+                };
             }
         };
         let plan = match self.command_plan(&session, args) {
@@ -15217,7 +15195,7 @@ impl Daemon {
                     ok: false,
                     output: format!("{err:#}"),
                     duration_ms: started.elapsed().as_millis() as u64,
-                }
+                };
             }
         };
         let max_bytes = output_cap(args, self.config.load().tools.max_output_bytes);
@@ -15289,7 +15267,7 @@ impl Daemon {
                     ok: false,
                     output: format!("{err:#}"),
                     duration_ms: started.elapsed().as_millis() as u64,
-                }
+                };
             }
         };
         if let Err(err) = self
@@ -15314,7 +15292,7 @@ impl Daemon {
                     ok: false,
                     output: format!("{err:#}"),
                     duration_ms: started.elapsed().as_millis() as u64,
-                }
+                };
             }
         };
         let text = format_process_output(&output);
@@ -15737,7 +15715,7 @@ impl Daemon {
                             ok: false,
                             output: "mcp_read_resource needs `server` and `uri`".to_string(),
                             duration_ms: started.elapsed().as_millis() as u64,
-                        }
+                        };
                     }
                 };
                 mcp.read_resource(server, uri).await
@@ -15750,7 +15728,7 @@ impl Daemon {
                             ok: false,
                             output: "mcp_get_prompt needs `server` and `name`".to_string(),
                             duration_ms: started.elapsed().as_millis() as u64,
-                        }
+                        };
                     }
                 };
                 let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
@@ -20458,9 +20436,11 @@ mod tests {
         assert!(hit.output.starts_with("clean"), "{}", hit.output);
         assert!(hit.output.contains("result unchanged"), "{}", hit.output);
 
-        assert!(cache
-            .get("key", now + READ_CACHE_TTL + Duration::from_millis(1))
-            .is_none());
+        assert!(
+            cache
+                .get("key", now + READ_CACHE_TTL + Duration::from_millis(1))
+                .is_none()
+        );
 
         cache.put("key".to_string(), outcome, now);
         cache.invalidate();
@@ -21728,9 +21708,11 @@ mod tests {
         let second = random_token();
         assert_eq!(first.len(), 43);
         assert_ne!(first, second);
-        assert!(first
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_'));
+        assert!(
+            first
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        );
         let hash = hash_token(&first);
         assert_eq!(hash.len(), 64);
         assert_eq!(hash, hash_token(&first));

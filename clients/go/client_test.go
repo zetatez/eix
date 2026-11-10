@@ -58,40 +58,6 @@ func TestSetInterruptSendsPolicyAndDecodesSession(t *testing.T) {
 	}
 }
 
-func TestSetAskSendsPolicy(t *testing.T) {
-	var params map[string]any
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			ID     uint64          `json:"id"`
-			Params json.RawMessage `json:"params"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Fatalf("decode request: %v", err)
-		}
-		if err := json.Unmarshal(body.Params, &params); err != nil {
-			t.Fatalf("decode params: %v", err)
-		}
-		w.Header().Set("content-type", "application/json")
-		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"session":{`+
-			`"id":"s1","name":"n","cwd":"/tmp","status":"idle","origin":"user",`+
-			`"mode":"build","interrupt":"focused","ask":"risky","archived":false,`+
-			`"created_at":0,"updated_at":0}}}`, body.ID)
-	}))
-	defer server.Close()
-
-	client := New(server.URL, "secret")
-	session, err := client.SetAsk(context.Background(), "s1", AskRisky)
-	if err != nil {
-		t.Fatalf("SetAsk: %v", err)
-	}
-	if params["policy"] != "risky" {
-		t.Errorf("params = %#v", params)
-	}
-	if session.Ask != AskRisky {
-		t.Errorf("ask = %q", session.Ask)
-	}
-}
-
 func TestRPCErrorCarriesCodeAndMessage(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {

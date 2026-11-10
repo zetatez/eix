@@ -184,15 +184,6 @@ pub struct ModeParams {
     pub temporary: bool,
 }
 
-/// `session.ask`: how much the agent may stop and ask the user. Unlike
-/// `interrupt`, this decides whether a card is raised at all, not whether it
-/// may pull focus.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-pub struct AskParams {
-    pub session_id: String,
-    pub policy: crate::AskPolicy,
-}
-
 /// `session.interrupt`: change when approval and question cards may interrupt
 /// the user. Persisted on the session so every client reads the same policy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
