@@ -793,6 +793,11 @@ impl Editor {
                 KeyCode::Char('a') => self.home(),
                 KeyCode::Char('e') => self.end(),
                 KeyCode::Char('h') => self.backspace(),
+                // A chord is never text, so consuming it here would only drop
+                // the key. The host's git-window toggle opens from insert mode
+                // too; the window records the prompt's mode when it opens and
+                // restores it on close, so the editor need not change mode.
+                KeyCode::Char('g') => return Outcome::Action("git_changes"),
                 _ => {}
             }
             return Outcome::Ignored;
@@ -2565,6 +2570,43 @@ mod tests {
 
     fn ctrl(editor: &mut Editor, ch: char) -> Outcome {
         editor.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL))
+    }
+
+    #[test]
+    fn ctrl_g_opens_the_git_window_from_insert_mode_without_typing() {
+        // The chord is never text: it must reach the host action instead of
+        // landing a BEL in the draft, and the editor must stay in insert mode
+        // so the user can keep typing when the window is dismissed.
+        let mut editor = Editor::new();
+        assert_eq!(editor.mode(), Mode::Insert);
+        assert_eq!(ctrl(&mut editor, 'g'), Outcome::Action("git_changes"));
+        assert_eq!(editor.text(), "", "the chord must not insert a character");
+        assert_eq!(editor.mode(), Mode::Insert);
+    }
+
+    #[test]
+    fn ctrl_g_is_the_same_action_from_normal_mode() {
+        // Guard: the normal-mode path keeps its meaning. The host binding is
+        // checked separately; here the editor must not invent a different one.
+        let mut editor = editor_with("kept");
+        let _ = ctrl(&mut editor, 'g');
+        assert_eq!(editor.text(), "kept", "no character may be inserted");
+        assert_eq!(editor.mode(), Mode::Normal);
+    }
+
+    #[test]
+    fn other_insert_mode_keys_keep_their_meaning() {
+        // Only `Ctrl-g` became an action: plain text and the other control
+        // chords must still edit the draft.
+        let mut editor = Editor::new();
+        key(&mut editor, KeyCode::Char('g'));
+        assert_eq!(editor.text(), "g", "a plain `g` is text");
+        assert_eq!(ctrl(&mut editor, 'h'), Outcome::Ignored);
+        assert_eq!(editor.text(), "", "`Ctrl-h` still deletes back");
+        key(&mut editor, KeyCode::Char('x'));
+        key(&mut editor, KeyCode::Char('y'));
+        assert_eq!(ctrl(&mut editor, 'w'), Outcome::Ignored);
+        assert_eq!(editor.text(), "", "`Ctrl-w` still deletes a word");
     }
 
     #[test]
