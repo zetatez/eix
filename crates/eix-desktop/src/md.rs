@@ -1,0 +1,1342 @@
+//! A deliberately small Markdown renderer.
+//!
+//! eix desktop is a coding surface, not a document viewer. It handles the
+//! parts a model actually emits: paragraphs, headings, bullets, tables, quotes,
+//! fenced code, inline code/emphasis and inline LaTeX. Unknown syntax is shown
+//! literally instead of being hidden.
+
+use egui::{
+    text::LayoutJob, Color32, FontFamily, FontId, Label, RichText, Stroke, TextFormat,
+    TextWrapMode, Ui,
+};
+
+use crate::theme::Theme;
+
+/// Derive a stable per-widget salt. Tables in different messages often share
+/// the same local line number, so the salt must come from the caller.
+pub fn salt(value: impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+pub fn markdown(ui: &mut Ui, text: &str, theme: &Theme, salt: u64) {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut code = String::new();
+    let mut code_language = String::new();
+    let mut in_code = false;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_code {
+                code_block(ui, &code, &code_language, theme);
+                code.clear();
+                code_language.clear();
+                in_code = false;
+            } else {
+                in_code = true;
+                code_language = trimmed.trim_start_matches('`').trim().to_string();
+            }
+            i += 1;
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            let start = i;
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                i += 1;
+            }
+            table(ui, &lines[start..i], theme, start, salt);
+            continue;
+        }
+        if let Some(block) = gather_display_math(&lines, &mut i) {
+            line_block(ui, &block, theme);
+            continue;
+        }
+        line_block(ui, line, theme);
+        i += 1;
+    }
+    if in_code && !code.is_empty() {
+        code_block(ui, &code, &code_language, theme);
+    }
+}
+
+fn gather_display_math(lines: &[&str], i: &mut usize) -> Option<String> {
+    let first = lines[*i].trim();
+    let (open, close) = if first.starts_with("$$") {
+        ("$$", "$$")
+    } else if first.starts_with("\\[") {
+        ("\\[", "\\]")
+    } else {
+        return None;
+    };
+    let rest = first[open.len()..].trim();
+    // A complete one-line block already parses through the normal path.
+    if rest.ends_with(close) {
+        return None;
+    }
+    let mut body = rest.to_string();
+    *i += 1;
+    while *i < lines.len() {
+        let line = lines[*i].trim();
+        if let Some(end) = line.strip_suffix(close) {
+            if !body.is_empty() {
+                body.push('\n');
+            }
+            body.push_str(end.trim());
+            *i += 1;
+            return Some(format!("{open}{body}{close}"));
+        }
+        body.push('\n');
+        body.push_str(line);
+        *i += 1;
+    }
+    Some(format!("{open}{body}"))
+}
+
+fn line_block(ui: &mut Ui, line: &str, theme: &Theme) {
+    let trimmed = line.trim();
+    // `horizontal_wrapped` hands children a wide layout, so compute the
+    // usable width once and pass it to the inline job explicitly.
+    let wrap = (ui.available_width() - 4.0).max(120.0);
+    if trimmed.is_empty() {
+        ui.add_space(4.0);
+        return;
+    }
+    if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+        ui.separator();
+        return;
+    }
+    if let Some(level) = heading_level(trimmed) {
+        let size = match level {
+            1 => 19.0,
+            2 => 17.0,
+            _ => 15.0,
+        };
+        let body = trimmed.trim_start_matches('#').trim_start();
+        let body = math_plain(body);
+        ui.add(Label::new(RichText::new(body).size(size).color(theme.text)).wrap());
+        ui.add_space(2.0);
+        return;
+    }
+    if let Some(body) = trimmed.strip_prefix('>') {
+        inline_prefixed_at(
+            ui,
+            "│  ",
+            theme.dim,
+            body.trim(),
+            theme,
+            Some(theme.muted),
+            wrap,
+        );
+        return;
+    }
+    if let Some(body) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+    {
+        if let Some(task) = body.strip_prefix("[ ] ") {
+            inline_prefixed_at(ui, "☐  ", theme.muted, task, theme, None, wrap);
+            return;
+        }
+        if let Some(task) = body
+            .strip_prefix("[x] ")
+            .or_else(|| body.strip_prefix("[X] "))
+        {
+            inline_prefixed_at(ui, "☑  ", theme.success, task, theme, None, wrap);
+            return;
+        }
+        inline_prefixed_at(ui, "•  ", theme.accent, body, theme, None, wrap);
+        return;
+    }
+    if let Some((number, body)) = numbered(trimmed) {
+        inline_prefixed_at(
+            ui,
+            &format!("{number}.  "),
+            theme.accent,
+            body,
+            theme,
+            None,
+            wrap,
+        );
+        return;
+    }
+    inline_at(ui, trimmed, theme, None, wrap);
+}
+
+fn heading_level(line: &str) -> Option<usize> {
+    let hashes = line.chars().take_while(|ch| *ch == '#').count();
+    if (1..=6).contains(&hashes) && line[hashes..].starts_with(' ') {
+        Some(hashes)
+    } else {
+        None
+    }
+}
+
+fn numbered(line: &str) -> Option<(&str, &str)> {
+    let digits = line.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits == 0 {
+        return None;
+    }
+    let rest = &line[digits..];
+    let rest = rest
+        .strip_prefix(". ")
+        .or_else(|| rest.strip_prefix(") "))?;
+    Some((&line[..digits], rest))
+}
+
+fn inline_at(ui: &mut Ui, text: &str, theme: &Theme, override_color: Option<Color32>, width: f32) {
+    inline_flow(ui, text, theme, override_color, width, None);
+}
+
+/// Render a list/quote line with a coloured marker in the same wrapping job,
+/// so the marker cannot push the text past the column edge.
+fn inline_prefixed_at(
+    ui: &mut Ui,
+    prefix: &str,
+    prefix_color: Color32,
+    text: &str,
+    theme: &Theme,
+    override_color: Option<Color32>,
+    width: f32,
+) {
+    inline_flow(
+        ui,
+        text,
+        theme,
+        override_color,
+        width,
+        Some((prefix, prefix_color)),
+    );
+}
+
+/// One piece of an inline paragraph: either text with its Markdown style, or
+/// a LaTeX fragment that should be rasterized.
+enum Segment {
+    Text { text: String, format: TextFormat },
+    Math { latex: String, display: bool },
+}
+
+enum Placed {
+    Text(egui::Pos2, std::sync::Arc<egui::Galley>),
+    Math(egui::Rect, egui::TextureId),
+}
+
+fn layout(
+    ui: &Ui,
+    content: &str,
+    format: TextFormat,
+    max_width: f32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width;
+    job.append(content, 0.0, format);
+    ui.fonts(|fonts| fonts.layout_job(job))
+}
+
+/// Greedy flow of text galleys and math images.
+///
+/// egui's `LayoutJob` cannot contain images, so we lay out each text run at the
+/// remaining width and position it manually. A run that wraps internally
+/// leaves the cursor after its last row, which lets the following math glyph
+/// sit naturally at the end of the paragraph.
+struct Flow {
+    x: f32,
+    y: f32,
+    row_height: f32,
+    line_height: f32,
+    width: f32,
+    items: Vec<Placed>,
+}
+
+impl Flow {
+    fn new(width: f32, line_height: f32) -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            row_height: 0.0,
+            line_height,
+            width,
+            items: Vec::new(),
+        }
+    }
+
+    fn newline(&mut self) {
+        if self.x > 0.0 || self.row_height > 0.0 {
+            self.y += self.row_height.max(self.line_height);
+            self.x = 0.0;
+            self.row_height = 0.0;
+        }
+    }
+
+    fn text(&mut self, ui: &Ui, content: &str, format: TextFormat) {
+        if content.is_empty() {
+            return;
+        }
+        let remaining = (self.width - self.x).max(8.0);
+        let galley = layout(ui, content, format.clone(), remaining);
+        let first_width = galley
+            .rows
+            .first()
+            .map(|row| row.rect.width())
+            .unwrap_or(0.0);
+        // A run that wraps while starting mid-line would keep using the narrow
+        // remainder for every following row, producing a one-word column. Start
+        // it on a fresh line at full width instead.
+        if self.x > 0.0 && (galley.rows.len() > 1 || self.x + first_width > self.width + 0.5) {
+            self.newline();
+            let galley = layout(ui, content, format, self.width);
+            self.place(galley);
+        } else {
+            self.place(galley);
+        }
+    }
+
+    fn text_in(&mut self, ui: &Ui, content: &str, format: TextFormat, max_width: f32) {
+        if content.is_empty() {
+            return;
+        }
+        let galley = layout(ui, content, format, max_width);
+        self.place(galley);
+    }
+
+    fn place(&mut self, galley: std::sync::Arc<egui::Galley>) {
+        if galley.rows.is_empty() {
+            return;
+        }
+        let first_height = galley.rows[0].rect.height();
+        let last = galley.rows.last().expect("non-empty rows");
+        let last_height = last.rect.height();
+        let last_width = last.rect.width();
+        self.items
+            .push(Placed::Text(egui::pos2(self.x, self.y), galley.clone()));
+        if galley.rows.len() > 1 {
+            self.y += galley.rect.height() - last_height;
+            self.x += last_width;
+        } else {
+            self.x += last_width;
+        }
+        self.row_height = self.row_height.max(first_height.max(last_height));
+    }
+
+    fn image(&mut self, id: egui::TextureId, mut size: egui::Vec2, display: bool) {
+        if display {
+            self.newline();
+            if size.x > self.width {
+                size *= self.width / size.x;
+            }
+            let x = ((self.width - size.x) / 2.0).max(0.0);
+            self.items.push(Placed::Math(
+                egui::Rect::from_min_size(egui::pos2(x, self.y + 4.0), size),
+                id,
+            ));
+            self.y += size.y + 10.0;
+            self.x = 0.0;
+            self.row_height = 0.0;
+            return;
+        }
+        if size.x > self.width {
+            size *= self.width / size.x;
+        }
+        // A math image that does not fit on the current line starts a new one.
+        // Leave a little room for trailing punctuation so a lone symbol is not
+        // stranded at the right edge while its sentence continues below.
+        if self.x > 0.0 && self.x + size.x + 18.0 > self.width {
+            self.newline();
+        }
+        let top = self.y + (self.row_height - size.y).max(0.0);
+        self.items.push(Placed::Math(
+            egui::Rect::from_min_size(egui::pos2(self.x, top), size),
+            id,
+        ));
+        self.row_height = self.row_height.max(size.y + 2.0);
+        self.x += size.x + 3.0;
+    }
+
+    fn height(&self) -> f32 {
+        (self.y + self.row_height).max(self.line_height)
+    }
+
+    fn paint(self, ui: &mut Ui, color: Color32) {
+        let height = self.height();
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(self.width, height), egui::Sense::hover());
+        let painter = ui.painter();
+        for item in self.items {
+            match item {
+                Placed::Text(pos, galley) => {
+                    painter.galley(rect.min + pos.to_vec2(), galley, color);
+                }
+                Placed::Math(local, id) => {
+                    painter.image(
+                        id,
+                        egui::Rect::from_min_size(rect.min + local.min.to_vec2(), local.size()),
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn inline_flow(
+    ui: &mut Ui,
+    text: &str,
+    theme: &Theme,
+    override_color: Option<Color32>,
+    width: f32,
+    prefix: Option<(&str, Color32)>,
+) {
+    let body_color = override_color.unwrap_or(theme.text);
+    let mut flow = Flow::new(width, ui.text_style_height(&egui::TextStyle::Body));
+    if let Some((prefix, color)) = prefix {
+        flow.text(
+            ui,
+            prefix,
+            TextFormat {
+                font_id: FontId::new(14.5, FontFamily::Proportional),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+
+    for segment in segments(text, theme, body_color) {
+        match segment {
+            Segment::Text { text, format } => flow.text(ui, &text, format),
+            Segment::Math { latex, display } => {
+                let image = crate::math::render(
+                    ui.ctx(),
+                    &latex,
+                    display,
+                    body_color,
+                    if display { 16.0 } else { 15.0 },
+                );
+                match image {
+                    Some(image) => flow.image(image.id, image.size, display),
+                    None => flow.text_in(
+                        ui,
+                        &math_text(&latex),
+                        TextFormat {
+                            font_id: FontId::new(12.5, FontFamily::Monospace),
+                            color: theme.accent,
+                            background: theme.accent_soft,
+                            ..Default::default()
+                        },
+                        (width - flow.x).max(40.0),
+                    ),
+                }
+            }
+        }
+    }
+    flow.paint(ui, body_color);
+}
+
+fn segments(text: &str, theme: &Theme, body_color: Color32) -> Vec<Segment> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut buffer = String::new();
+    let mut code = false;
+    let mut strong = false;
+    let mut italic = false;
+    let mut i = 0;
+
+    let flush =
+        |out: &mut Vec<Segment>, buffer: &mut String, code: bool, strong: bool, italic: bool| {
+            if buffer.is_empty() {
+                return;
+            }
+            let mut format = TextFormat {
+                font_id: if code {
+                    FontId::new(12.5, FontFamily::Monospace)
+                } else {
+                    FontId::new(14.5, FontFamily::Proportional)
+                },
+                color: if code { theme.accent } else { body_color },
+                background: if code {
+                    theme.code_bg
+                } else {
+                    Color32::TRANSPARENT
+                },
+                ..Default::default()
+            };
+            if strong && !code {
+                format.underline = Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.65));
+            }
+            if italic && !code {
+                format.italics = true;
+            }
+            out.push(Segment::Text {
+                text: buffer.clone(),
+                format,
+            });
+            buffer.clear();
+        };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            flush(&mut out, &mut buffer, code, strong, italic);
+            code = !code;
+            i += 1;
+            continue;
+        }
+        // `\( ... \)` and `\[ ... \]` are the other common inline math forms.
+        if ch == '\\' && !code && i + 1 < chars.len() && matches!(chars[i + 1], '(' | '[') {
+            let display = chars[i + 1] == '[';
+            let close = if display { ']' } else { ')' };
+            let mut end = None;
+            let mut j = i + 2;
+            while j + 1 < chars.len() {
+                if chars[j] == '\\' && chars[j + 1] == close {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                let raw: String = chars[i + 2..end].iter().collect();
+                if !raw.trim().is_empty() {
+                    flush(&mut out, &mut buffer, code, strong, italic);
+                    out.push(Segment::Math {
+                        latex: raw,
+                        display,
+                    });
+                }
+                i = end + 2;
+                continue;
+            }
+        }
+        if ch == '$' && !code {
+            let display = i + 1 < chars.len() && chars[i + 1] == '$';
+            let opener = if display { 2 } else { 1 };
+            let mut end = None;
+            let mut j = i + opener;
+            while j < chars.len() {
+                if chars[j] == '$' && (!display || (j + 1 < chars.len() && chars[j + 1] == '$')) {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                let raw: String = chars[i + opener..end].iter().collect();
+                if !raw.trim().is_empty() {
+                    flush(&mut out, &mut buffer, code, strong, italic);
+                    out.push(Segment::Math {
+                        latex: raw,
+                        display,
+                    });
+                }
+                i = end + opener;
+                continue;
+            }
+        }
+        if ch == '*' && !code && i + 1 < chars.len() && chars[i + 1] == '*' {
+            flush(&mut out, &mut buffer, code, strong, italic);
+            strong = !strong;
+            i += 2;
+            continue;
+        }
+        if ch == '*' && !code && chars[i + 1..].contains(&'*') && !italic {
+            flush(&mut out, &mut buffer, code, strong, italic);
+            italic = true;
+            i += 1;
+            continue;
+        }
+        if ch == '*' && !code && italic {
+            flush(&mut out, &mut buffer, code, strong, italic);
+            italic = false;
+            i += 1;
+            continue;
+        }
+        buffer.push(ch);
+        i += 1;
+    }
+    flush(&mut out, &mut buffer, code, strong, italic);
+    out
+}
+
+/// Table cells size to their content, so columns stay aligned instead of
+/// wrapping to the width of the header row.
+fn inline_extend(ui: &mut Ui, text: &str, theme: &Theme) {
+    let job = inline_job(text, theme, Some(theme.muted), f32::INFINITY, None);
+    ui.add(Label::new(job).wrap_mode(TextWrapMode::Extend));
+}
+
+fn inline_job(
+    text: &str,
+    theme: &Theme,
+    override_color: Option<Color32>,
+    max_width: f32,
+    prefix: Option<(&str, Color32)>,
+) -> LayoutJob {
+    let body_color = override_color.unwrap_or(theme.text);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = max_width;
+    if let Some((prefix, color)) = prefix {
+        job.append(
+            prefix,
+            0.0,
+            TextFormat {
+                font_id: FontId::new(14.5, FontFamily::Proportional),
+                color,
+                ..Default::default()
+            },
+        );
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut buffer = String::new();
+    let mut code = false;
+    let mut strong = false;
+    let mut italic = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '`' {
+            flush(
+                &mut job,
+                &mut buffer,
+                code,
+                strong,
+                italic,
+                theme,
+                body_color,
+            );
+            code = !code;
+            i += 1;
+            continue;
+        }
+        if ch == '$' && !code {
+            let display = i + 1 < chars.len() && chars[i + 1] == '$';
+            let opener = if display { 2 } else { 1 };
+            let mut end = None;
+            let mut j = i + opener;
+            while j < chars.len() {
+                if chars[j] == '$' && (!display || (j + 1 < chars.len() && chars[j + 1] == '$')) {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                let raw: String = chars[i + opener..end].iter().collect();
+                if !raw.trim().is_empty() {
+                    flush(
+                        &mut job,
+                        &mut buffer,
+                        code,
+                        strong,
+                        italic,
+                        theme,
+                        body_color,
+                    );
+                    let rendered = math_text(&raw);
+                    let format = TextFormat {
+                        font_id: FontId::new(12.5, FontFamily::Monospace),
+                        color: theme.accent,
+                        background: theme.accent_soft,
+                        ..Default::default()
+                    };
+                    if display {
+                        job.append("\n", 0.0, TextFormat::default());
+                    }
+                    job.append(&rendered, 0.0, format);
+                    if display {
+                        job.append("\n", 0.0, TextFormat::default());
+                    }
+                }
+                i = end + opener;
+                continue;
+            }
+        }
+        if ch == '*' && !code && i + 1 < chars.len() && chars[i + 1] == '*' {
+            flush(
+                &mut job,
+                &mut buffer,
+                code,
+                strong,
+                italic,
+                theme,
+                body_color,
+            );
+            strong = !strong;
+            i += 2;
+            continue;
+        }
+        if ch == '*' && !code && chars[i + 1..].contains(&'*') && !italic {
+            // A single asterisk only starts emphasis when another one closes
+            // it, so multiplication like `2*3` survives.
+            flush(
+                &mut job,
+                &mut buffer,
+                code,
+                strong,
+                italic,
+                theme,
+                body_color,
+            );
+            italic = true;
+            i += 1;
+            continue;
+        }
+        if ch == '*' && !code && italic {
+            flush(
+                &mut job,
+                &mut buffer,
+                code,
+                strong,
+                italic,
+                theme,
+                body_color,
+            );
+            italic = false;
+            i += 1;
+            continue;
+        }
+        buffer.push(ch);
+        i += 1;
+    }
+    flush(
+        &mut job,
+        &mut buffer,
+        code,
+        strong,
+        italic,
+        theme,
+        body_color,
+    );
+    if job.sections.is_empty() {
+        job.append(
+            text,
+            0.0,
+            TextFormat {
+                font_id: FontId::new(14.5, FontFamily::Proportional),
+                color: body_color,
+                ..Default::default()
+            },
+        );
+    }
+    job
+}
+
+fn flush(
+    job: &mut LayoutJob,
+    buffer: &mut String,
+    code: bool,
+    strong: bool,
+    italic: bool,
+    theme: &Theme,
+    body_color: Color32,
+) {
+    if buffer.is_empty() {
+        return;
+    }
+    let mut format = TextFormat {
+        font_id: if code {
+            FontId::new(12.5, FontFamily::Monospace)
+        } else {
+            FontId::new(14.5, FontFamily::Proportional)
+        },
+        color: if code { theme.accent } else { body_color },
+        background: if code {
+            theme.code_bg
+        } else {
+            Color32::TRANSPARENT
+        },
+        ..Default::default()
+    };
+    if strong && !code {
+        format.underline = Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.65));
+    }
+    if italic && !code {
+        format.italics = true;
+    }
+    job.append(buffer, 0.0, format);
+    buffer.clear();
+}
+
+fn table(ui: &mut Ui, lines: &[&str], theme: &Theme, id: usize, salt: u64) {
+    let rows: Vec<Vec<String>> = lines.iter().map(|line| table_cells(line)).collect();
+    if rows.is_empty() {
+        return;
+    }
+    // A table is the one place a long line may scroll sideways instead of
+    // wrapping into a one-word-wide column.
+    egui::ScrollArea::horizontal()
+        .id_salt(("eix-md-table-scroll", salt, id))
+        .show(ui, |ui| {
+            egui::Frame::new()
+                .fill(theme.card)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    egui::Grid::new(("eix-md-table", salt, id))
+                        .striped(true)
+                        .spacing([14.0, 3.0])
+                        .show(ui, |ui| {
+                            let mut header = true;
+                            for cells in &rows {
+                                if cells.iter().all(|cell| is_table_separator(cell)) {
+                                    header = false;
+                                    continue;
+                                }
+                                for cell in cells {
+                                    if header {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(cell)
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(theme.text),
+                                            )
+                                            .wrap_mode(TextWrapMode::Extend),
+                                        );
+                                    } else {
+                                        inline_extend(ui, cell, theme);
+                                    }
+                                }
+                                ui.end_row();
+                                header = false;
+                            }
+                        });
+                });
+        });
+    ui.add_space(2.0);
+}
+
+fn table_cells(line: &str) -> Vec<String> {
+    let trimmed = line.trim().trim_matches('|');
+    trimmed
+        .split('|')
+        .map(|cell| cell.trim().to_string())
+        .collect()
+}
+
+fn is_table_separator(cell: &str) -> bool {
+    let cell = cell.trim();
+    !cell.is_empty()
+        && cell.chars().all(|ch| ch == '-' || ch == ':' || ch == ' ')
+        && cell.contains('-')
+}
+
+fn code_block(ui: &mut Ui, code: &str, language: &str, theme: &Theme) {
+    let code = code.trim_end_matches('\n');
+    egui::Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(11, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if language.is_empty() {
+                        "code"
+                    } else {
+                        language
+                    })
+                    .size(10.0)
+                    .color(theme.dim),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(RichText::new("copy").size(9.5).color(theme.dim))
+                                .frame(false),
+                        )
+                        .on_hover_text("copy this block")
+                        .clicked()
+                    {
+                        ui.ctx().copy_text(code.to_string());
+                    }
+                });
+            });
+            let job = crate::syntax::code_job(
+                code,
+                language,
+                matches!(theme.mode, crate::theme::Mode::Dark),
+                ui.available_width(),
+            );
+            ui.add(Label::new(job).wrap());
+        });
+    ui.add_space(4.0);
+}
+
+/// Replace math delimiters with the compact Unicode approximation. Used where
+/// inline images would upset the surrounding layout, such as headings and table
+/// cells.
+pub fn math_plain(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            let display = i + 1 < chars.len() && chars[i + 1] == '$';
+            let opener = if display { 2 } else { 1 };
+            let mut end = None;
+            let mut j = i + opener;
+            while j < chars.len() {
+                if chars[j] == '$' && (!display || (j + 1 < chars.len() && chars[j + 1] == '$')) {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                out.push_str(&math_text(
+                    &chars[i + opener..end].iter().collect::<String>(),
+                ));
+                i = end + opener;
+                continue;
+            }
+        }
+        if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '(' | '[') {
+            let close = if chars[i + 1] == '[' { ']' } else { ')' };
+            let mut end = None;
+            let mut j = i + 2;
+            while j + 1 < chars.len() {
+                if chars[j] == '\\' && chars[j + 1] == close {
+                    end = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = end {
+                out.push_str(&math_text(&chars[i + 2..end].iter().collect::<String>()));
+                i = end + 2;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Render one inline LaTeX fragment as readable Unicode.
+///
+/// This is not a TeX engine. It covers the commands agent replies actually
+/// emit: symbols, fractions, roots, scripts, font wrappers and accents. The
+/// format is compact so prose keeps its normal line height.
+pub fn math_text(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => {
+                if i + 1 < chars.len() && chars[i + 1] == '\\' {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                if i + 1 < chars.len() && !chars[i + 1].is_ascii_alphabetic() {
+                    // Escaped punctuation such as `\{`, `\,`.
+                    let escaped = chars[i + 1];
+                    match escaped {
+                        ',' | ';' | ':' | ' ' | '!' => out.push(' '),
+                        other => out.push(other),
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                let name_start = i;
+                while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let name: String = chars[name_start..i].iter().collect();
+                match name.as_str() {
+                    "frac" | "tfrac" | "dfrac" => {
+                        let numerator = read_argument(&chars, &mut i);
+                        let denominator = read_argument(&chars, &mut i);
+                        out.push_str(&format!(
+                            "({})/({})",
+                            math_text(&numerator),
+                            math_text(&denominator)
+                        ));
+                    }
+                    "sqrt" => {
+                        // An optional root index is rare; drop `[n]` but keep
+                        // the body readable.
+                        skip_bracket(&chars, &mut i);
+                        let body = read_argument(&chars, &mut i);
+                        out.push_str(&format!("√({})", math_text(&body)));
+                    }
+                    "text" | "mathrm" | "operatorname" | "mathbf" | "mathit" | "mathsf"
+                    | "mathcal" | "boldsymbol" => {
+                        let body = read_argument(&chars, &mut i);
+                        out.push_str(&math_text(&body));
+                    }
+                    "mathbb" => {
+                        let body = read_argument(&chars, &mut i);
+                        for letter in body.chars() {
+                            out.push(match letter {
+                                'R' => 'ℝ',
+                                'C' => 'ℂ',
+                                'N' => 'ℕ',
+                                'Z' => 'ℤ',
+                                'Q' => 'ℚ',
+                                'P' => 'ℙ',
+                                'H' => 'ℍ',
+                                other => other,
+                            });
+                        }
+                    }
+                    "vec" | "bar" | "hat" | "tilde" | "dot" | "overline" => {
+                        let body = read_argument(&chars, &mut i);
+                        let base = math_text(&body);
+                        let combining = match name.as_str() {
+                            "vec" => '\u{20d7}',
+                            "hat" => '\u{0302}',
+                            "tilde" => '\u{0303}',
+                            "dot" => '\u{0307}',
+                            _ => '\u{0304}',
+                        };
+                        out.push_str(&base);
+                        out.push(combining);
+                    }
+                    "left" | "right" | "big" | "Big" | "bigg" | "Bigg" | "bigl" | "bigr"
+                    | "Bigl" | "Bigr" | "limits" | "nolimits" => {}
+                    "" => {}
+                    _ => match math_symbol(&name) {
+                        Some(symbol) => out.push_str(symbol),
+                        None => out.push_str(&name),
+                    },
+                }
+            }
+            '^' | '_' => {
+                let superscript = ch == '^';
+                i += 1;
+                let body = read_argument(&chars, &mut i);
+                match script(&body, superscript) {
+                    Some(mapped) => out.push_str(&mapped),
+                    None => {
+                        out.push(if superscript { '^' } else { '_' });
+                        out.push('(');
+                        out.push_str(&math_text(&body));
+                        out.push(')');
+                    }
+                }
+            }
+            '{' | '}' => {
+                i += 1;
+            }
+            '&' => {
+                out.push(' ');
+                i += 1;
+            }
+            ch if ch.is_whitespace() => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                i += 1;
+            }
+            ch => {
+                out.push(ch);
+                i += 1;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn read_argument(chars: &[char], i: &mut usize) -> String {
+    while *i < chars.len() && chars[*i].is_whitespace() {
+        *i += 1;
+    }
+    if *i >= chars.len() {
+        return String::new();
+    }
+    if chars[*i] == '\\' {
+        // A command used as an argument, such as `^\infty`.
+        let start = *i;
+        *i += 1;
+        while *i < chars.len() && chars[*i].is_ascii_alphabetic() {
+            *i += 1;
+        }
+        return chars[start..*i].iter().collect();
+    }
+    if chars[*i] != '{' {
+        let value = chars[*i].to_string();
+        *i += 1;
+        return value;
+    }
+    *i += 1;
+    let start = *i;
+    let mut depth = 1;
+    while *i < chars.len() {
+        match chars[*i] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    let value = chars[start..*i].iter().collect();
+                    *i += 1;
+                    return value;
+                }
+            }
+            _ => {}
+        }
+        *i += 1;
+    }
+    chars[start..].iter().collect()
+}
+
+fn skip_bracket(chars: &[char], i: &mut usize) {
+    while *i < chars.len() && chars[*i].is_whitespace() {
+        *i += 1;
+    }
+    if *i < chars.len() && chars[*i] == '[' {
+        while *i < chars.len() && chars[*i] != ']' {
+            *i += 1;
+        }
+        if *i < chars.len() {
+            *i += 1;
+        }
+    }
+}
+
+fn script(body: &str, superscript: bool) -> Option<String> {
+    let mut mapped = String::new();
+    for ch in body.chars() {
+        mapped.push(if superscript {
+            match ch {
+                '0' => '⁰',
+                '1' => '¹',
+                '2' => '²',
+                '3' => '³',
+                '4' => '⁴',
+                '5' => '⁵',
+                '6' => '⁶',
+                '7' => '⁷',
+                '8' => '⁸',
+                '9' => '⁹',
+                '+' => '⁺',
+                '-' | '−' => '⁻',
+                '=' => '⁼',
+                '(' => '⁽',
+                ')' => '⁾',
+                'n' => 'ⁿ',
+                'i' => 'ⁱ',
+                _ => return None,
+            }
+        } else {
+            match ch {
+                '0' => '₀',
+                '1' => '₁',
+                '2' => '₂',
+                '3' => '₃',
+                '4' => '₄',
+                '5' => '₅',
+                '6' => '₆',
+                '7' => '₇',
+                '8' => '₈',
+                '9' => '₉',
+                '+' => '₊',
+                '-' | '−' => '₋',
+                '=' => '₌',
+                '(' => '₍',
+                ')' => '₎',
+                'a' => 'ₐ',
+                'e' => 'ₑ',
+                'i' => 'ᵢ',
+                'j' => 'ⱼ',
+                'k' => 'ₖ',
+                'm' => 'ₘ',
+                'n' => 'ₙ',
+                'o' => 'ₒ',
+                'r' => 'ᵣ',
+                's' => 'ₛ',
+                't' => 'ₜ',
+                'u' => 'ᵤ',
+                'v' => 'ᵥ',
+                'x' => 'ₓ',
+                _ => return None,
+            }
+        });
+    }
+    Some(mapped)
+}
+
+fn math_symbol(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" => "ε",
+        "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" => "θ",
+        "vartheta" => "ϑ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "omicron" => "ο",
+        "pi" => "π",
+        "rho" => "ρ",
+        "varrho" => "ϱ",
+        "sigma" => "σ",
+        "varsigma" => "ς",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" => "φ",
+        "varphi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Xi" => "Ξ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Upsilon" => "Υ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        "sum" => "∑",
+        "prod" => "∏",
+        "coprod" => "∐",
+        "int" => "∫",
+        "iint" => "∬",
+        "oint" => "∮",
+        "infty" => "∞",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "cdot" => "·",
+        "times" => "×",
+        "div" => "÷",
+        "pm" => "±",
+        "mp" => "∓",
+        "le" | "leq" => "≤",
+        "ge" | "geq" => "≥",
+        "ne" | "neq" => "≠",
+        "approx" => "≈",
+        "equiv" => "≡",
+        "sim" => "∼",
+        "propto" => "∝",
+        "to" | "rightarrow" => "→",
+        "leftarrow" => "←",
+        "leftrightarrow" => "↔",
+        "Rightarrow" | "implies" => "⇒",
+        "Leftarrow" => "⇐",
+        "Leftrightarrow" | "iff" => "⇔",
+        "mapsto" => "↦",
+        "in" => "∈",
+        "notin" => "∉",
+        "ni" => "∋",
+        "subset" => "⊂",
+        "supset" => "⊃",
+        "subseteq" => "⊆",
+        "supseteq" => "⊇",
+        "cup" => "∪",
+        "cap" => "∩",
+        "emptyset" | "varnothing" => "∅",
+        "forall" => "∀",
+        "exists" => "∃",
+        "neg" | "lnot" => "¬",
+        "land" | "wedge" => "∧",
+        "lor" | "vee" => "∨",
+        "oplus" => "⊕",
+        "otimes" => "⊗",
+        "ell" => "ℓ",
+        "hbar" => "ℏ",
+        "Re" => "ℜ",
+        "Im" => "ℑ",
+        "aleph" => "ℵ",
+        "cdots" | "dots" | "ldots" => "…",
+        "prime" => "′",
+        "degree" => "°",
+        "angle" => "∠",
+        "perp" => "⊥",
+        "parallel" => "∥",
+        "circ" => "∘",
+        "star" => "⋆",
+        "bullet" => "•",
+        "setminus" => "∖",
+        "langle" => "⟨",
+        "rangle" => "⟩",
+        "lceil" => "⌈",
+        "rceil" => "⌉",
+        "lfloor" => "⌊",
+        "rfloor" => "⌋",
+        "quad" | "qquad" => " ",
+        "log" | "ln" | "sin" | "cos" | "tan" | "max" | "min" | "lim" | "sup" | "inf" | "det"
+        | "exp" | "arg" | "dim" | "ker" | "deg" | "gcd" | "hom" | "Pr" => {
+            return Some(match name {
+                "log" => "log",
+                "ln" => "ln",
+                "sin" => "sin",
+                "cos" => "cos",
+                "tan" => "tan",
+                "max" => "max",
+                "min" => "min",
+                "lim" => "lim",
+                "sup" => "sup",
+                "inf" => "inf",
+                "det" => "det",
+                "exp" => "exp",
+                "arg" => "arg",
+                "dim" => "dim",
+                "ker" => "ker",
+                "deg" => "deg",
+                "gcd" => "gcd",
+                "hom" => "hom",
+                _ => "Pr",
+            });
+        }
+        _ => return None,
+    })
+}
+
+/// Tool output keeps its original whitespace and never interprets Markdown.
+pub fn plain(ui: &mut Ui, text: &str, theme: &Theme, color: Color32) {
+    egui::Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(Label::new(RichText::new(text).monospace().size(12.0).color(color)).wrap());
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::math_text;
+
+    #[test]
+    fn math_fragments_become_readable() {
+        assert_eq!(math_text(r"\frac{1}{2}"), "(1)/(2)");
+        assert_eq!(math_text(r"\tfrac12"), "(1)/(2)");
+        assert_eq!(math_text(r"3\times10^{12}"), "3×10¹²");
+        assert_eq!(math_text(r"\mathrm{Re}(s)>1"), "Re(s)>1");
+        assert_eq!(math_text(r"\sum_{n=1}^{\infty}"), "∑ₙ₌₁^(∞)");
+        assert_eq!(math_text(r"\sqrt{x}"), "√(x)");
+        assert_eq!(math_text(r"\zeta"), "ζ");
+    }
+}

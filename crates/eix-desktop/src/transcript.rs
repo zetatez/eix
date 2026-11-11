@@ -1,0 +1,1077 @@
+//! The transcript: a projection of the daemon event log plus the live stream.
+//!
+//! Everything here is read-only except fold toggles, "load older", copy and the
+//! follow pill. Approval and question cards live above the composer because
+//! they block the turn; their history is rendered here as compact markers.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use egui::{Align, Color32, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, Vec2};
+use eix_core::{
+    ApprovalRequiredPayload, AssistantMessagePayload, ContextCompactedPayload, ErrorPayload, Event,
+    EventKind, HunkInfo, ImageAttachment, InputAnsweredPayload, InputRequiredPayload, ModePayload,
+    PatchProposedPayload, PatchResultPayload, ProcessExitedPayload, ProcessStartedPayload,
+    RevertPayload, SnapshotPayload, ToolCallPayload, ToolResultPayload, UserMessagePayload,
+};
+use serde_json::Value;
+
+use crate::app::{App, ImageState, View};
+use crate::backend::Command;
+use crate::md;
+use crate::theme::Theme;
+use crate::ui::{compact_tokens, draw_diff, short_model};
+
+impl App {
+    pub fn draw_transcript(&mut self, ui: &mut Ui) {
+        let Some(mut view) = self.current.take() else {
+            return;
+        };
+        let theme = self.theme;
+        let expanded = &mut self.expanded;
+        let mut load_older = false;
+        let mut open_image = None;
+
+        if ui.ui_contains_pointer() {
+            // Positive y moves the content down, i.e. towards older events.
+            let scrolling_back = ui.input(|input| input.raw_scroll_delta.y > 0.5);
+            if scrolling_back {
+                view.follow = false;
+            }
+        }
+
+        let total_width = ui.available_width();
+        let column = total_width.min(860.0);
+        let gutter = ((total_width - column) / 2.0).max(0.0);
+        let search = self.search.trim().to_ascii_lowercase();
+
+        ui.horizontal_top(|ui| {
+            ui.add_space(gutter);
+            let height = ui.available_height();
+            ui.allocate_ui_with_layout(
+                Vec2::new(column, height),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    ui.set_width(column);
+                    if let Some(goal) = view.goal.clone() {
+                        Frame::new()
+                            .fill(theme.accent_soft)
+                            .corner_radius(10)
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(
+                                        RichText::new(if goal.done { "GOAL ✓" } else { "GOAL" })
+                                            .size(10.5)
+                                            .strong()
+                                            .color(if goal.done {
+                                                theme.success
+                                            } else {
+                                                theme.accent
+                                            }),
+                                    );
+                                    ui.label(
+                                        RichText::new(&goal.text).size(12.0).color(theme.text),
+                                    );
+                                });
+                            });
+                        ui.add_space(8.0);
+                    }
+
+                    if !search.is_empty() {
+                        let matches = view
+                            .events
+                            .iter()
+                            .filter(|event| event_matches(event, &search))
+                            .count();
+                        ui.label(
+                            RichText::new(format!("{matches} matching event(s) · Esc clears"))
+                                .size(10.5)
+                                .color(theme.dim),
+                        );
+                        ui.add_space(4.0);
+                    }
+
+                    let scroll = ScrollArea::vertical()
+                        .id_salt("eix-transcript")
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(view.follow)
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            if view.has_more && search.is_empty() {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("↑  load older events")
+                                                .size(11.0)
+                                                .color(theme.muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    load_older = true;
+                                }
+                                ui.add_space(4.0);
+                            }
+                            if view.events.is_empty() {
+                                ui.add_space(40.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        RichText::new("new session — send a prompt to begin")
+                                            .size(12.0)
+                                            .color(theme.dim),
+                                    );
+                                });
+                                ui.add_space(40.0);
+                            }
+                            for event in &view.events {
+                                if !search.is_empty() && !event_matches(event, &search) {
+                                    continue;
+                                }
+                                draw_event(
+                                    ui,
+                                    expanded,
+                                    &theme,
+                                    event,
+                                    &self.data_dir,
+                                    &mut open_image,
+                                );
+                            }
+                            if !view.queued.is_empty() {
+                                ui.add_space(4.0);
+                                for prompt in &view.queued {
+                                    meta_line(
+                                        ui,
+                                        &theme,
+                                        theme.warning,
+                                        "queued",
+                                        &one_line(prompt, 140),
+                                    );
+                                }
+                            }
+                            if let Some(stream) = view.stream.as_ref() {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("eix is writing…")
+                                            .size(11.5)
+                                            .color(theme.muted),
+                                    );
+                                });
+                                if !stream.reasoning.trim().is_empty() {
+                                    let key = format!("stream-reasoning:{}", stream.turn_id);
+                                    let open = expanded.contains(&key);
+                                    if fold_toggle(ui, &theme, open, "reasoning") {
+                                        if open {
+                                            expanded.remove(&key);
+                                        } else {
+                                            expanded.insert(key);
+                                        }
+                                    }
+                                    if open {
+                                        md::plain(ui, &stream.reasoning, &theme, theme.muted);
+                                    }
+                                }
+                                if !stream.text.trim().is_empty() {
+                                    md::markdown(
+                                        ui,
+                                        &stream.text,
+                                        &theme,
+                                        md::salt(&stream.turn_id),
+                                    );
+                                } else {
+                                    ui.label(RichText::new("▍").color(theme.accent));
+                                }
+                            }
+                            ui.add_space(12.0);
+                        });
+
+                    // Re-arm following only when the user scrolls; otherwise a
+                    // first frame with a stale content size would silently
+                    // disable it before the transcript has settled.
+                    let user_scrolled = ui.input(|input| input.raw_scroll_delta.y.abs() > 0.5);
+                    if user_scrolled {
+                        let max_offset =
+                            (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
+                        view.follow = scroll.state.offset.y >= max_offset - 6.0;
+                    }
+                },
+            );
+            ui.add_space(gutter);
+        });
+
+        if load_older {
+            let before = view.events.first().map(|event| event.seq).unwrap_or(0);
+            if before > 0 {
+                self.backend.send(Command::LoadHistory {
+                    session_id: view.session.id.clone(),
+                    before_seq: before,
+                });
+            }
+        }
+        if let Some(state) = open_image {
+            self.overlay = Some(crate::app::Overlay::Image(state));
+        }
+        self.current = Some(view);
+    }
+}
+
+fn draw_images(
+    ui: &mut Ui,
+    images: &[ImageAttachment],
+    theme: &Theme,
+    data_dir: &Path,
+    open_image: &mut Option<ImageState>,
+    max_width: f32,
+    max_height: f32,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        for image in images {
+            match crate::images::attachment(ui.ctx(), data_dir, image) {
+                Some(loaded) => {
+                    let size = crate::images::fit(loaded.size, max_width, max_height);
+                    let response = ui
+                        .add(
+                            egui::Image::new((loaded.id, size))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .sense(egui::Sense::click()),
+                        )
+                        .on_hover_cursor(egui::CursorIcon::ZoomIn);
+                    if response.clicked() {
+                        *open_image = Some(ImageState {
+                            id: loaded.id,
+                            size: loaded.size,
+                        });
+                    }
+                }
+                None => {
+                    let name = std::path::Path::new(&image.path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| "image".to_string());
+                    Frame::new()
+                        .fill(theme.raised)
+                        .stroke(Stroke::new(1.0_f32, theme.border))
+                        .corner_radius(7)
+                        .inner_margin(Margin::symmetric(9, 5))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("▧ {name}"))
+                                    .size(10.5)
+                                    .color(theme.muted),
+                            );
+                        });
+                }
+            }
+        }
+    });
+}
+
+fn event_matches(event: &Event, needle: &str) -> bool {
+    event
+        .payload
+        .to_string()
+        .to_ascii_lowercase()
+        .contains(needle)
+}
+
+fn draw_event(
+    ui: &mut Ui,
+    expanded: &mut HashSet<String>,
+    theme: &Theme,
+    event: &Event,
+    data_dir: &Path,
+    open_image: &mut Option<ImageState>,
+) {
+    let key = format!("event:{}", event.seq);
+    match event.kind {
+        EventKind::UserMessage => {
+            let Some(payload) = decode::<UserMessagePayload>(&event.payload) else {
+                return;
+            };
+            ui.add_space(10.0);
+            // Right-aligned bubble, like a chat client: the user's voice sits
+            // apart from the assistant's prose.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                Frame::new()
+                    .fill(theme.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.20)))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(13, 9))
+                    .show(ui, |ui| {
+                        ui.set_max_width(560.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("copy").size(9.5).color(theme.dim),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(payload.text.clone());
+                            }
+                            ui.vertical(|ui| {
+                                md::markdown(ui, &payload.text, theme, event.seq);
+                                if !payload.images.is_empty() {
+                                    ui.add_space(4.0);
+                                    draw_images(
+                                        ui,
+                                        &payload.images,
+                                        theme,
+                                        data_dir,
+                                        open_image,
+                                        230.0,
+                                        180.0,
+                                    );
+                                }
+                            });
+                        });
+                    });
+            });
+            ui.add_space(10.0);
+        }
+        EventKind::AssistantMessage => {
+            let Some(payload) = decode::<AssistantMessagePayload>(&event.payload) else {
+                return;
+            };
+            ui.add_space(2.0);
+            if let Some(reasoning) = payload
+                .reasoning
+                .as_deref()
+                .filter(|r| !r.trim().is_empty())
+            {
+                let want = expanded.contains(&format!("{key}:reasoning"));
+                if fold_toggle(ui, theme, want, "reasoning") {
+                    toggle(expanded, &format!("{key}:reasoning"));
+                }
+                if want {
+                    md::plain(ui, reasoning, theme, theme.muted);
+                }
+            }
+            if !payload.text.trim().is_empty() {
+                md::markdown(ui, &payload.text, theme, event.seq);
+            }
+            let mut meta = String::new();
+            if !payload.model.is_empty() {
+                meta.push_str(&short_model(&payload.model));
+            }
+            if payload.cancelled {
+                meta.push_str(" · cancelled");
+            }
+            if let Some(usage) = payload.usage.as_ref() {
+                meta.push_str(&format!(
+                    " · {} in / {} out",
+                    compact_tokens(usage.prompt_tokens as usize),
+                    compact_tokens(usage.completion_tokens as usize)
+                ));
+            }
+            ui.horizontal(|ui| {
+                if !meta.is_empty() {
+                    ui.label(RichText::new(meta).size(10.0).color(theme.dim));
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !payload.text.trim().is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("copy").size(9.5).color(theme.dim))
+                                    .frame(false),
+                            )
+                            .on_hover_text("copy this message")
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(payload.text.clone());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            if !payload.images.is_empty() {
+                draw_images(
+                    ui,
+                    &payload.images,
+                    theme,
+                    data_dir,
+                    open_image,
+                    520.0,
+                    380.0,
+                );
+            }
+        }
+        EventKind::ToolCall => {
+            let Some(payload) = decode::<ToolCallPayload>(&event.payload) else {
+                return;
+            };
+            let want = expanded.contains(&format!("{key}:call"));
+            Frame::new()
+                .fill(theme.card)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(9)
+                .inner_margin(Margin::symmetric(11, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("▸").size(10.0).color(theme.dim));
+                        ui.label(
+                            RichText::new(&payload.tool)
+                                .monospace()
+                                .size(12.0)
+                                .color(theme.accent),
+                        );
+                        ui.label(
+                            RichText::new(argument_hint(&payload.arguments))
+                                .size(10.5)
+                                .color(theme.muted),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if want { "hide" } else { "args" })
+                                            .size(10.0)
+                                            .color(theme.dim),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                toggle(expanded, &format!("{key}:call"));
+                            }
+                        });
+                    });
+                    if want {
+                        md::plain(
+                            ui,
+                            &serde_json::to_string_pretty(&payload.arguments)
+                                .unwrap_or_else(|_| payload.arguments.to_string()),
+                            theme,
+                            theme.text,
+                        );
+                    }
+                });
+            ui.add_space(5.0);
+        }
+        EventKind::ToolResult => {
+            let Some(payload) = decode::<ToolResultPayload>(&event.payload) else {
+                return;
+            };
+            tool_result(ui, expanded, theme, &key, &payload);
+        }
+        EventKind::PatchProposed => {
+            let Some(payload) = decode::<PatchProposedPayload>(&event.payload) else {
+                return;
+            };
+            let want = expanded.contains(&format!("{key}:patch"));
+            Frame::new()
+                .fill(theme.card)
+                .stroke(Stroke::new(1.0_f32, theme.warning.gamma_multiply(0.45)))
+                .corner_radius(9)
+                .inner_margin(Margin::symmetric(11, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("PATCH")
+                                .size(10.0)
+                                .strong()
+                                .color(theme.warning),
+                        );
+                        ui.label(
+                            RichText::new(&payload.path)
+                                .monospace()
+                                .size(11.5)
+                                .color(theme.text),
+                        );
+                        ui.label(
+                            RichText::new(&payload.summary)
+                                .size(10.5)
+                                .color(theme.muted),
+                        );
+                        if payload.diff.is_some()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if want { "hide diff" } else { "show diff" })
+                                            .size(10.0)
+                                            .color(theme.dim),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                        {
+                            toggle(expanded, &format!("{key}:patch"));
+                        }
+                    });
+                    if want {
+                        if let Some(diff) = payload.diff.as_deref() {
+                            ScrollArea::vertical()
+                                .id_salt((&key, "diff"))
+                                .max_height(320.0)
+                                .show(ui, |ui| draw_diff(ui, diff, theme));
+                        }
+                    }
+                    hunk_summary(ui, theme, &payload.hunks);
+                });
+            ui.add_space(5.0);
+        }
+        EventKind::PatchApplied | EventKind::PatchRejected | EventKind::PatchConflict => {
+            let Some(payload) = decode::<PatchResultPayload>(&event.payload) else {
+                return;
+            };
+            let (label, color) = match event.kind {
+                EventKind::PatchApplied => ("applied", theme.success),
+                EventKind::PatchRejected => ("rejected", theme.danger),
+                _ => ("conflict", theme.warning),
+            };
+            let want = expanded.contains(&format!("{key}:patch-result"));
+            Frame::new()
+                .fill(theme.card)
+                .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.45)))
+                .corner_radius(9)
+                .inner_margin(Margin::symmetric(11, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(label).size(10.0).strong().color(color));
+                        ui.label(
+                            RichText::new(&payload.path)
+                                .monospace()
+                                .size(11.5)
+                                .color(theme.text),
+                        );
+                        if payload.diff.is_some()
+                            && ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(if want { "hide diff" } else { "diff" })
+                                            .size(10.0)
+                                            .color(theme.dim),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                        {
+                            toggle(expanded, &format!("{key}:patch-result"));
+                        }
+                    });
+                    if let Some(message) = payload.message.as_deref() {
+                        ui.label(RichText::new(message).size(10.5).color(theme.muted));
+                    }
+                    if want {
+                        if let Some(diff) = payload.diff.as_deref() {
+                            ScrollArea::vertical()
+                                .id_salt((&key, "result-diff"))
+                                .max_height(320.0)
+                                .show(ui, |ui| draw_diff(ui, diff, theme));
+                        }
+                    }
+                });
+            ui.add_space(5.0);
+        }
+        EventKind::ApprovalRequired => {
+            let Some(payload) = decode::<ApprovalRequiredPayload>(&event.payload) else {
+                return;
+            };
+            meta_line(
+                ui,
+                theme,
+                theme.warning,
+                "approval requested",
+                &format!("{} · {}", payload.tool, one_line(&payload.summary, 120)),
+            );
+        }
+        EventKind::ApprovalResolved => {
+            let decision = event
+                .payload
+                .get("decision")
+                .and_then(Value::as_str)
+                .unwrap_or("resolved");
+            let color = if decision == "approve" {
+                theme.success
+            } else {
+                theme.danger
+            };
+            meta_line(ui, theme, color, "approval", decision);
+        }
+        EventKind::InputRequired => {
+            let Some(payload) = decode::<InputRequiredPayload>(&event.payload) else {
+                return;
+            };
+            let summary = payload
+                .questions
+                .first()
+                .map(|question| question.question.clone())
+                .unwrap_or_default();
+            meta_line(
+                ui,
+                theme,
+                theme.accent,
+                "question",
+                &one_line(&summary, 120),
+            );
+        }
+        EventKind::InputAnswered => {
+            let Some(payload) = decode::<InputAnsweredPayload>(&event.payload) else {
+                return;
+            };
+            let answer = payload
+                .answers
+                .values()
+                .flat_map(|values| values.iter())
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            meta_line(
+                ui,
+                theme,
+                theme.success,
+                "answered",
+                &one_line(&answer, 120),
+            );
+        }
+        EventKind::ContextCompacted => {
+            let Some(payload) = decode::<ContextCompactedPayload>(&event.payload) else {
+                return;
+            };
+            let summary = payload
+                .summary
+                .strip_prefix(eix_core::event::COMPACTION_PREFIX)
+                .unwrap_or(&payload.summary)
+                .trim();
+            let want = expanded.contains(&format!("{key}:summary"));
+            Frame::new()
+                .fill(theme.raised)
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .corner_radius(9)
+                .inner_margin(Margin::symmetric(11, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CONTEXT COMPACTED")
+                                .size(9.5)
+                                .strong()
+                                .color(theme.accent),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{} messages · {} tokens",
+                                payload.messages,
+                                compact_tokens(payload.tokens)
+                            ))
+                            .size(10.5)
+                            .color(theme.muted),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if want { "hide" } else { "summary" })
+                                        .size(10.0)
+                                        .color(theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            toggle(expanded, &format!("{key}:summary"));
+                        }
+                    });
+                    if want {
+                        md::markdown(ui, summary, theme, event.seq);
+                    }
+                });
+            ui.add_space(5.0);
+        }
+        EventKind::ContextCleared => {
+            meta_line(
+                ui,
+                theme,
+                theme.muted,
+                "context",
+                "cleared for the next request",
+            );
+        }
+        EventKind::ContextPinned => {
+            let entry = event
+                .payload
+                .get("entry")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let pinned = event
+                .payload
+                .get("pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            meta_line(
+                ui,
+                theme,
+                theme.dim,
+                "context",
+                &format!("{entry} {}", if pinned { "pinned" } else { "unpinned" }),
+            );
+        }
+        EventKind::ContextDropped => {
+            let entry = event
+                .payload
+                .get("entry")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let dropped = event
+                .payload
+                .get("dropped")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            meta_line(
+                ui,
+                theme,
+                theme.dim,
+                "context",
+                &format!("{entry} {}", if dropped { "dropped" } else { "restored" }),
+            );
+        }
+        EventKind::Mode => {
+            let Some(payload) = decode::<ModePayload>(&event.payload) else {
+                return;
+            };
+            meta_line(
+                ui,
+                theme,
+                theme.dim,
+                "mode",
+                &format!(
+                    "{} → {}{}",
+                    payload.from.label(),
+                    payload.to.label(),
+                    if payload.temporary {
+                        " (temporary)"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        }
+        EventKind::StatusChanged => {
+            // The header already shows the live status; replaying every
+            // transition would only add noise between turns.
+        }
+        EventKind::Snapshot => {
+            let Some(payload) = decode::<SnapshotPayload>(&event.payload) else {
+                return;
+            };
+            let text = if payload.ok {
+                format!(
+                    "{} snapshot · {} files · {}",
+                    payload.scope,
+                    payload.files,
+                    compact_bytes(payload.bytes)
+                )
+            } else {
+                format!(
+                    "{} snapshot failed · {}",
+                    payload.scope,
+                    payload.error.as_deref().unwrap_or("unknown error")
+                )
+            };
+            meta_line(
+                ui,
+                theme,
+                if payload.ok { theme.dim } else { theme.warning },
+                "snapshot",
+                &text,
+            );
+        }
+        EventKind::ProcessStarted => {
+            let Some(payload) = decode::<ProcessStartedPayload>(&event.payload) else {
+                return;
+            };
+            meta_line(
+                ui,
+                theme,
+                theme.dim,
+                "process",
+                &format!(
+                    "{} started · {}",
+                    payload.process_id,
+                    one_line(&payload.command, 100)
+                ),
+            );
+        }
+        EventKind::ProcessExited => {
+            let Some(payload) = decode::<ProcessExitedPayload>(&event.payload) else {
+                return;
+            };
+            meta_line(
+                ui,
+                theme,
+                if payload.exit_code == Some(0) || payload.exit_code.is_none() {
+                    theme.dim
+                } else {
+                    theme.warning
+                },
+                "process",
+                &format!(
+                    "{} {} · {} ms",
+                    payload.process_id, payload.status, payload.duration_ms
+                ),
+            );
+        }
+        EventKind::PermissionEvaluated => {
+            // Audit only; it is not conversation. Keep the transcript quiet,
+            // like the TUI does outside the permission inspector.
+        }
+        EventKind::Error => {
+            let Some(payload) = decode::<ErrorPayload>(&event.payload) else {
+                return;
+            };
+            Frame::new()
+                .fill(theme.danger.gamma_multiply(0.08))
+                .stroke(Stroke::new(1.0_f32, theme.danger.gamma_multiply(0.45)))
+                .corner_radius(9)
+                .inner_margin(Margin::symmetric(11, 7))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("ERROR")
+                            .size(10.0)
+                            .strong()
+                            .color(theme.danger),
+                    );
+                    ui.add(
+                        Label::new(RichText::new(&payload.message).size(12.5).color(theme.text))
+                            .wrap()
+                            .selectable(true),
+                    );
+                    if payload.interrupted {
+                        ui.label(
+                            RichText::new("the turn was interrupted by a daemon restart")
+                                .size(10.5)
+                                .color(theme.muted),
+                        );
+                    }
+                });
+            ui.add_space(5.0);
+        }
+        EventKind::Integration => {
+            let status = event
+                .payload
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("updated");
+            let stage = event.payload.get("stage").and_then(Value::as_str);
+            let mut text = status.to_string();
+            if let Some(stage) = stage {
+                text.push_str(&format!(" · {stage}"));
+            }
+            meta_line(ui, theme, theme.dim, "integration", &text);
+        }
+        EventKind::Revert => {
+            let Some(payload) = decode::<RevertPayload>(&event.payload) else {
+                return;
+            };
+            meta_line(
+                ui,
+                theme,
+                theme.warning,
+                "revert",
+                &format!(
+                    "{} · {} reverted, {} skipped",
+                    payload.text, payload.files_reverted, payload.files_skipped
+                ),
+            );
+        }
+    }
+}
+
+fn tool_result(
+    ui: &mut Ui,
+    expanded: &mut HashSet<String>,
+    theme: &Theme,
+    key: &str,
+    payload: &ToolResultPayload,
+) {
+    let color = if payload.denied {
+        theme.warning
+    } else if payload.ok {
+        theme.success
+    } else {
+        theme.danger
+    };
+    let open_key = format!("{key}:result");
+    let want = expanded.contains(&open_key);
+    let line_count = payload.output.lines().count();
+    let long = line_count > 12 || payload.output.len() > 1200;
+    let preview: String = if want || !long {
+        payload.output.clone()
+    } else {
+        let lines: Vec<&str> = payload.output.lines().take(12).collect();
+        let mut text = lines.join("\n");
+        if line_count > 12 {
+            text.push_str(&format!("\n… {} more lines", line_count - 12));
+        }
+        text
+    };
+    Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0_f32, color.gamma_multiply(0.30)))
+        .corner_radius(9)
+        .inner_margin(Margin::symmetric(11, 7))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("●").size(7.0).color(color));
+                ui.label(
+                    RichText::new(if payload.denied {
+                        "denied"
+                    } else if payload.ok {
+                        "done"
+                    } else {
+                        "failed"
+                    })
+                    .size(10.5)
+                    .strong()
+                    .color(color),
+                );
+                ui.label(
+                    RichText::new(&payload.tool)
+                        .monospace()
+                        .size(11.0)
+                        .color(theme.muted),
+                );
+                if let Some(duration) = payload.duration_ms {
+                    ui.label(
+                        RichText::new(format!("{duration} ms"))
+                            .size(10.0)
+                            .color(theme.dim),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !payload.output.is_empty()
+                        && ui
+                            .add(
+                                egui::Button::new(RichText::new("copy").size(9.5).color(theme.dim))
+                                    .frame(false),
+                            )
+                            .clicked()
+                    {
+                        ui.ctx().copy_text(payload.output.clone());
+                    }
+                    if long
+                        && ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if want { "collapse" } else { "expand" })
+                                        .size(9.5)
+                                        .color(theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                    {
+                        toggle(expanded, &open_key);
+                    }
+                });
+            });
+            if !preview.trim().is_empty() {
+                ui.add(
+                    Label::new(
+                        RichText::new(&preview)
+                            .monospace()
+                            .size(11.0)
+                            .color(theme.text),
+                    )
+                    .wrap()
+                    .selectable(true),
+                );
+            }
+            if let Some(spill) = payload.spill.as_deref() {
+                ui.label(
+                    RichText::new(format!("full output: {spill}"))
+                        .size(10.0)
+                        .color(theme.dim),
+                );
+            }
+        });
+    ui.add_space(5.0);
+}
+
+fn hunk_summary(ui: &mut Ui, theme: &Theme, hunks: &[HunkInfo]) {
+    if hunks.is_empty() {
+        return;
+    }
+    ui.label(
+        RichText::new(format!("{} hunk(s)", hunks.len()))
+            .size(10.0)
+            .color(theme.dim),
+    );
+}
+
+fn meta_line(ui: &mut Ui, theme: &Theme, color: Color32, tag: &str, text: &str) {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(RichText::new("•").size(8.0).color(color));
+        ui.label(RichText::new(tag).size(10.5).strong().color(color));
+        ui.label(RichText::new(text).size(10.5).color(theme.muted));
+    });
+}
+
+fn fold_toggle(ui: &mut Ui, theme: &Theme, open: bool, label: &str) -> bool {
+    ui.add(
+        egui::Button::new(
+            RichText::new(format!("{} {label}", if open { "▾" } else { "▸" }))
+                .size(10.5)
+                .color(theme.dim),
+        )
+        .frame(false),
+    )
+    .clicked()
+}
+
+fn toggle(expanded: &mut HashSet<String>, key: &str) {
+    if expanded.contains(key) {
+        expanded.remove(key);
+    } else {
+        expanded.insert(key.to_string());
+    }
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+fn argument_hint(arguments: &Value) -> String {
+    for key in ["cmd", "command", "path", "file_path", "query", "pattern"] {
+        if let Some(value) = arguments.get(key).and_then(Value::as_str) {
+            return one_line(value, 110);
+        }
+    }
+    let text = arguments.to_string();
+    one_line(&text, 110)
+}
+
+fn one_line(text: &str, limit: usize) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > limit {
+        let short: String = collapsed.chars().take(limit.saturating_sub(1)).collect();
+        format!("{short}…")
+    } else {
+        collapsed
+    }
+}
+
+fn compact_bytes(bytes: u64) -> String {
+    if bytes >= 1 << 20 {
+        format!("{:.1} MiB", bytes as f64 / (1u64 << 20) as f64)
+    } else if bytes >= 1 << 10 {
+        format!("{:.0} KiB", bytes as f64 / (1u64 << 10) as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+// Keep the import list honest: these types are part of the rendered surface
+// even though only a subset of fields is read today.
+#[allow(dead_code)]
+fn _surface(_: &View) {}

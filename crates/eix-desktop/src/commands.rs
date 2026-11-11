@@ -1,0 +1,206 @@
+//! The single command table shared by the `Ctrl+P` palette and slash menu.
+//!
+//! Keeping one table is what makes the desktop feel like the TUI: every action
+//! is reachable by name, the same way `/help` lists it.
+
+#[derive(Debug, Clone, Copy)]
+pub struct CommandDef {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub hint: &'static str,
+    pub slash: &'static str,
+    pub needs_arg: bool,
+}
+
+pub const COMMANDS: &[CommandDef] = &[
+    CommandDef {
+        id: "new",
+        label: "New session",
+        hint: "create a session in a workspace",
+        slash: "new",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "sessions",
+        label: "Sessions",
+        hint: "focus the session sidebar",
+        slash: "sessions",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "model",
+        label: "Model",
+        hint: "pin a model for this session",
+        slash: "model",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "mode",
+        label: "Mode",
+        hint: "chat · plan · build · auto · full",
+        slash: "mode",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "interrupt",
+        label: "Interrupt policy",
+        hint: "always · focused · never",
+        slash: "interrupt",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "abort",
+        label: "Abort turn",
+        hint: "cancel the running turn",
+        slash: "abort",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "context",
+        label: "Context",
+        hint: "token ledger and compaction",
+        slash: "context",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "details",
+        label: "Session details",
+        hint: "workspace, worktree, todos and origin",
+        slash: "details",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "diff",
+        label: "Workspace diff",
+        hint: "review uncommitted changes in this workspace",
+        slash: "diff",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "search",
+        label: "Search transcript",
+        hint: "filter the conversation by text",
+        slash: "search",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "undo",
+        label: "Undo last turn",
+        hint: "hide the last turn and restore its files",
+        slash: "undo",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "redo",
+        label: "Redo undo",
+        hint: "re-apply a turn hidden by undo",
+        slash: "redo",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "fork",
+        label: "Fork session",
+        hint: "copy this conversation into a new session",
+        slash: "fork",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "export",
+        label: "Export session",
+        hint: "self-contained JSON for session.import",
+        slash: "export",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "compact",
+        label: "Compact context",
+        hint: "summarize old history now",
+        slash: "compact",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "clear",
+        label: "Clear context",
+        hint: "drop everything before now from the prompt",
+        slash: "clear",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "rename",
+        label: "Rename session",
+        hint: "change the session name",
+        slash: "rename",
+        needs_arg: true,
+    },
+    CommandDef {
+        id: "cwd",
+        label: "Change directory",
+        hint: "move the session to another workspace",
+        slash: "cwd",
+        needs_arg: true,
+    },
+    CommandDef {
+        id: "archive",
+        label: "Archive / restore",
+        hint: "hide this session from the default list",
+        slash: "archive",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "delete",
+        label: "Delete session",
+        hint: "permanently remove this session",
+        slash: "delete",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "theme",
+        label: "Toggle theme",
+        hint: "dark · light",
+        slash: "theme",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "help",
+        label: "Help",
+        hint: "keys, commands and mouse actions",
+        slash: "help",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "quit",
+        label: "Quit",
+        hint: "close the desktop window",
+        slash: "quit",
+        needs_arg: false,
+    },
+];
+
+pub fn find(id: &str) -> Option<&'static CommandDef> {
+    COMMANDS.iter().find(|command| command.id == id)
+}
+
+pub fn filtered(query: &str) -> Vec<&'static CommandDef> {
+    let query = query.trim().to_ascii_lowercase();
+    if query.is_empty() {
+        return COMMANDS.iter().collect();
+    }
+    COMMANDS
+        .iter()
+        .filter(|command| {
+            command.label.to_ascii_lowercase().contains(&query)
+                || command.slash.contains(&query)
+                || command.hint.to_ascii_lowercase().contains(&query)
+        })
+        .collect()
+}
+
+/// Parse a slash line into a known command id and its argument text.
+pub fn parse_slash(text: &str) -> Option<(&'static str, &str)> {
+    let rest = text.trim_start().strip_prefix('/')?;
+    let (name, argument) = match rest.split_once(char::is_whitespace) {
+        Some((name, argument)) => (name, argument.trim()),
+        None => (rest, ""),
+    };
+    find(name).map(|command| (command.id, argument))
+}

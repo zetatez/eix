@@ -7,6 +7,7 @@
 #   make compat           smoke-test the release binaries on supported distros
 #   make test             all workspace tests
 #   make run ARGS=doctor  run eix with arguments
+#   make run-desktop      run the desktop client (requires a display)
 #   make install          incremental build, then install to ~/.local/bin
 #   make clean            remove build and packaging artifacts
 #
@@ -142,7 +143,8 @@ unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build build-install build-release build-glibc test run deps install release package icons \
+.PHONY: help build build-install build-release build-glibc test run build-desktop run-desktop \
+	install-desktop deps install release package icons \
 	package-arch package-deb package-rpm package-darwin package-tar \
 	compat compat-glibc dist dist-linux dist-glibc clean
 
@@ -156,7 +158,7 @@ help: ## Show this help
 	@printf 'Native package: %s\n' '$(NATIVE_FORMAT)'
 	@printf 'Portable build: %s via `make dist-glibc`\n' '$(GLIBC_IMAGE)'
 
-build: ## Build debug binaries (eix + eixd)
+build: ## Build debug binaries (eix, eixd, eix-desktop)
 	$(CARGO) build --workspace
 
 build-release: ## Build release binaries (workspace)
@@ -171,6 +173,18 @@ test: ## Run all workspace tests
 
 run: ## Run the eix TUI (ARGS="..." for CLI flags)
 	$(CARGO) run -p eix-tui --bin eix -- $(ARGS)
+
+build-desktop: ## Build the desktop client (eix-desktop)
+	$(CARGO) build -p eix-desktop
+
+run-desktop: ## Run the desktop client (ARGS="..." for CLI flags)
+	$(CARGO) run -p eix-desktop -- $(ARGS)
+
+install-desktop: ## Install eix-desktop to PREFIX/bin (release build)
+	$(CARGO) build -p eix-desktop --release --locked
+	@mkdir -p '$(BINDIR)'
+	install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(BINDIR)/eix-desktop'
+	@printf 'installed eix-desktop to %s\n' '$(BINDIR)'
 
 deps: ## Check build tools and print this distribution's install command
 	@missing=''; \

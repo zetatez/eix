@@ -1,0 +1,1608 @@
+//! Desktop application state.
+//!
+//! The window is a projection of the daemon: sockets provide the truth, this
+//! module keeps just enough view state to render the transcript, composer and
+//! the two blocking cards (approval and question). Every action is sent as a
+//! command to the background pump.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eix_core::{
+    ApprovalInfo, ApprovalRequiredPayload, AttachResult, ContextLedgerResult, Endpoint,
+    Event as StoredEvent, EventKind, Goal, HelloResult, HunkInfo, InputQuestion,
+    InputRequiredPayload, InterruptPolicy, ModelInfo, ModelListResult, Session, SessionMode,
+    SessionStatus, TodoItem, WorkspaceDiffResult,
+};
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::backend::{Backend, Command, Event};
+use crate::settings::Settings;
+use crate::theme::Theme;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Connection {
+    Connecting,
+    Ready,
+    Failed,
+    Closed,
+}
+
+pub struct View {
+    pub session: Session,
+    pub events: Vec<StoredEvent>,
+    pub last_seq: u64,
+    pub has_more: bool,
+    pub stream: Option<StreamState>,
+    pub retry: Option<String>,
+    pub status_note: String,
+    pub approval: Option<ApprovalCard>,
+    pub input: Option<InputCard>,
+    pub context: Option<ContextLedgerResult>,
+    pub follow: bool,
+    pub goal: Option<Goal>,
+    pub queued: Vec<String>,
+    pub todos: Vec<TodoItem>,
+}
+
+pub struct StreamState {
+    pub turn_id: String,
+    pub text: String,
+    pub reasoning: String,
+}
+
+pub struct ApprovalCard {
+    pub approval_id: String,
+    pub call_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub diff: Option<String>,
+    pub hunks: Vec<HunkInfo>,
+    pub selected: Vec<bool>,
+    pub risk: String,
+    pub reasons: Vec<String>,
+    pub rule: Option<String>,
+    pub sandbox: String,
+    pub reason: String,
+    pub metadata_only: bool,
+}
+
+pub struct InputCard {
+    pub input_id: String,
+    pub call_id: String,
+    pub questions: Vec<InputQuestion>,
+    pub selected: Vec<Option<usize>>,
+    pub other: Vec<String>,
+    pub use_other: Vec<bool>,
+}
+
+impl View {
+    pub fn new(attached: AttachResult) -> Self {
+        let mut events = attached.events;
+        events.sort_by_key(|event| event.seq);
+        events.dedup_by_key(|event| event.seq);
+        let last_seq = events.iter().map(|event| event.seq).max().unwrap_or(0);
+        let mut view = Self {
+            session: attached.session,
+            events,
+            last_seq,
+            has_more: attached.has_more,
+            stream: None,
+            retry: None,
+            status_note: String::new(),
+            approval: None,
+            input: None,
+            context: None,
+            follow: true,
+            goal: attached.goal,
+            queued: attached.queued,
+            todos: Vec::new(),
+        };
+        view.restore_pending_cards();
+        view
+    }
+
+    fn restore_pending_cards(&mut self) {
+        // Keep insertion order so the newest unresolved card wins, the same way
+        // replay stops showing a card once its resolution event appears.
+        let mut approvals: Vec<ApprovalRequiredPayload> = Vec::new();
+        let mut inputs: Vec<InputRequiredPayload> = Vec::new();
+        for event in &self.events {
+            match event.kind {
+                EventKind::ApprovalRequired => {
+                    if let Ok(payload) =
+                        serde_json::from_value::<ApprovalRequiredPayload>(event.payload.clone())
+                    {
+                        approvals.push(payload);
+                    }
+                }
+                EventKind::ApprovalResolved => {
+                    if let Some(id) = event.payload.get("approval_id").and_then(Value::as_str) {
+                        approvals.retain(|payload| payload.approval_id != id);
+                    }
+                }
+                EventKind::InputRequired => {
+                    if let Ok(payload) =
+                        serde_json::from_value::<InputRequiredPayload>(event.payload.clone())
+                    {
+                        inputs.push(payload);
+                    }
+                }
+                EventKind::InputAnswered => {
+                    if let Some(id) = event.payload.get("input_id").and_then(Value::as_str) {
+                        inputs.retain(|payload| payload.input_id != id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if self.session.status == SessionStatus::AwaitingApproval {
+            self.approval = approvals.pop().map(ApprovalCard::from_payload);
+        }
+        if self.session.status == SessionStatus::AwaitingInput {
+            self.input = inputs.pop().map(InputCard::from_payload);
+        }
+    }
+
+    pub fn push_event(&mut self, event: StoredEvent) {
+        if event.seq <= self.last_seq && self.events.iter().any(|seen| seen.seq == event.seq) {
+            return;
+        }
+        self.last_seq = self.last_seq.max(event.seq);
+        self.events.push(event);
+    }
+
+    pub fn prepend_events(&mut self, older: Vec<StoredEvent>) {
+        if older.is_empty() {
+            return;
+        }
+        self.events.extend(older);
+        self.events.sort_by_key(|event| event.seq);
+        self.events.dedup_by_key(|event| event.seq);
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.session.status.is_busy() || self.stream.is_some()
+    }
+}
+
+impl ApprovalCard {
+    pub fn from_payload(payload: ApprovalRequiredPayload) -> Self {
+        let summary = if payload.tool == "exec_command" {
+            payload
+                .arguments
+                .get("cmd")
+                .or_else(|| payload.arguments.get("command"))
+                .and_then(Value::as_str)
+                .map(|command| format!("$ {command}"))
+                .unwrap_or_else(|| payload.summary.clone())
+        } else {
+            payload.summary.clone()
+        };
+        let selected = vec![true; payload.hunks.len()];
+        Self {
+            approval_id: payload.approval_id,
+            call_id: payload.call_id,
+            tool: payload.tool,
+            summary,
+            diff: payload.diff,
+            hunks: payload.hunks,
+            selected,
+            risk: payload.risk,
+            reasons: payload.reasons,
+            rule: payload.rule,
+            sandbox: payload.sandbox.clone(),
+            reason: String::new(),
+            metadata_only: false,
+        }
+    }
+
+    pub fn from_info(info: ApprovalInfo) -> Self {
+        Self {
+            approval_id: info.approval_id,
+            call_id: String::new(),
+            tool: info.tool,
+            summary: info.summary,
+            diff: None,
+            hunks: Vec::new(),
+            selected: Vec::new(),
+            risk: String::new(),
+            reasons: Vec::new(),
+            rule: None,
+            sandbox: String::new(),
+            reason: String::new(),
+            metadata_only: true,
+        }
+    }
+
+    pub fn selected_hunks(&self) -> Option<Vec<usize>> {
+        if self.hunks.is_empty() {
+            return None;
+        }
+        let picked: Vec<usize> = self
+            .selected
+            .iter()
+            .enumerate()
+            .filter_map(|(index, selected)| selected.then_some(index))
+            .collect();
+        if picked.len() == self.hunks.len() {
+            None
+        } else {
+            Some(picked)
+        }
+    }
+}
+
+impl InputCard {
+    pub fn from_payload(payload: InputRequiredPayload) -> Self {
+        let count = payload.questions.len();
+        Self {
+            input_id: payload.input_id,
+            call_id: payload.call_id,
+            questions: payload.questions,
+            selected: vec![Some(0); count],
+            other: vec![String::new(); count],
+            use_other: vec![false; count],
+        }
+    }
+
+    pub fn ready(&self) -> bool {
+        self.questions.iter().enumerate().all(|(index, _)| {
+            self.use_other[index] && !self.other[index].trim().is_empty()
+                || !self.use_other[index] && self.selected[index].is_some()
+        })
+    }
+
+    pub fn answers(&self) -> BTreeMap<String, Vec<String>> {
+        let mut answers = BTreeMap::new();
+        for (index, question) in self.questions.iter().enumerate() {
+            let value = if self.use_other[index] {
+                self.other[index].trim().to_string()
+            } else {
+                self.selected[index]
+                    .and_then(|selected| question.options.get(selected))
+                    .map(|option| option.label.clone())
+                    .unwrap_or_default()
+            };
+            if !value.is_empty() {
+                answers.insert(question.id.clone(), vec![value]);
+            }
+        }
+        answers
+    }
+}
+
+pub enum Overlay {
+    Palette(PaletteState),
+    Models(ModelState),
+    Help,
+    Context,
+    Details,
+    Diff(DiffState),
+    Export(ExportState),
+    Fork(ForkState),
+    Delete(String),
+    NewSession(NewSessionState),
+    TextPrompt(TextPromptState),
+    Image(ImageState),
+}
+
+#[derive(Clone, Copy)]
+pub struct ImageState {
+    pub id: egui::TextureId,
+    pub size: egui::Vec2,
+}
+
+pub struct DiffState {
+    pub staged: bool,
+    pub result: Option<WorkspaceDiffResult>,
+}
+
+pub struct ExportState {
+    pub session_name: String,
+    pub json: String,
+    pub saved: Option<String>,
+}
+
+pub struct ForkState {
+    pub name: String,
+    pub worktree: bool,
+}
+
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+pub struct ModelState {
+    pub query: String,
+    pub selected: usize,
+    pub models: Vec<ModelInfo>,
+    pub default_model: String,
+    pub stale: bool,
+    pub warnings: Vec<String>,
+}
+
+pub struct NewSessionState {
+    pub name: String,
+    pub cwd: String,
+    pub model: String,
+    pub worktree: bool,
+    pub mode: SessionMode,
+}
+
+pub enum TextAction {
+    Rename,
+    Cwd,
+}
+
+pub struct TextPromptState {
+    pub title: String,
+    pub value: String,
+    pub action: TextAction,
+}
+
+pub struct App {
+    pub(crate) backend: Backend,
+    pub(crate) endpoint: Endpoint,
+    pub(crate) data_dir: PathBuf,
+    pub(crate) config: Option<PathBuf>,
+    pub connection: Connection,
+    pub hello: Option<HelloResult>,
+    pub sessions: Vec<Session>,
+    pub current: Option<View>,
+    pub drafts: HashMap<String, String>,
+    pub composer: String,
+    pub history: Vec<String>,
+    pub history_index: Option<usize>,
+    pub attachments: Vec<String>,
+    pub overlay: Option<Overlay>,
+    pub sidebar: bool,
+    pub sidebar_filter: String,
+    pub show_archived: bool,
+    pub theme: Theme,
+    pub notice: Option<(String, Instant)>,
+    pub error: Option<String>,
+    pub expanded: HashSet<String>,
+    pub pending_create: bool,
+    pub model_cache: Option<ModelListResult>,
+    pub focus_composer: bool,
+    pub initial_session: Option<String>,
+    pub new_cwd: PathBuf,
+    pub palette_selected: usize,
+    pub overlay_focus: bool,
+    pub search: String,
+    pub search_open: bool,
+    pub draft_dirty: Option<(String, Instant)>,
+    pub settings: Settings,
+}
+
+impl App {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        endpoint: Endpoint,
+        data_dir: PathBuf,
+        config: Option<PathBuf>,
+        initial_session: Option<String>,
+    ) -> Self {
+        crate::theme::install_fonts(&cc.egui_ctx);
+        let settings = crate::settings::load(&data_dir);
+        let theme = Theme::from_name(&settings.theme).unwrap_or_default();
+        theme.apply(&cc.egui_ctx);
+
+        let backend = Backend::spawn(endpoint.clone(), data_dir.clone(), config.clone());
+        let new_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+
+        Self {
+            backend,
+            endpoint,
+            data_dir,
+            config,
+            connection: Connection::Connecting,
+            hello: None,
+            sessions: Vec::new(),
+            current: None,
+            drafts: HashMap::new(),
+            composer: String::new(),
+            history: Vec::new(),
+            history_index: None,
+            attachments: Vec::new(),
+            overlay: None,
+            sidebar: settings.sidebar,
+            sidebar_filter: String::new(),
+            show_archived: settings.show_archived,
+            theme,
+            notice: None,
+            error: None,
+            expanded: HashSet::new(),
+            pending_create: false,
+            model_cache: None,
+            focus_composer: true,
+            initial_session,
+            new_cwd,
+            palette_selected: 0,
+            overlay_focus: true,
+            search: String::new(),
+            search_open: false,
+            draft_dirty: None,
+            settings,
+        }
+    }
+
+    pub fn reconnect(&mut self) {
+        self.backend = Backend::spawn(
+            self.endpoint.clone(),
+            self.data_dir.clone(),
+            self.config.clone(),
+        );
+        self.connection = Connection::Connecting;
+        self.sessions.clear();
+        self.current = None;
+        self.error = None;
+        self.notice = Some(("reconnecting to eixd…".into(), Instant::now()));
+    }
+
+    pub fn composer_id() -> egui::Id {
+        egui::Id::new("eix-desktop-composer")
+    }
+
+    pub fn current_id(&self) -> Option<&str> {
+        self.current.as_ref().map(|view| view.session.id.as_str())
+    }
+
+    pub fn set_notice(&mut self, message: impl Into<String>) {
+        self.notice = Some((message.into(), Instant::now()));
+    }
+
+    pub fn set_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.error = Some(message.clone());
+        self.set_notice(message);
+    }
+
+    /// Attach a raster image from the system clipboard. Returns `false` when
+    /// the clipboard holds text only, so the composer keeps its normal paste.
+    pub fn paste_clipboard_image(&mut self) -> bool {
+        let Some(image) = arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut clipboard| clipboard.get_image().ok())
+        else {
+            return false;
+        };
+        let Some(rgba) = image::RgbaImage::from_raw(
+            image.width as u32,
+            image.height as u32,
+            image.bytes.into_owned(),
+        ) else {
+            return false;
+        };
+        let dir = self.data_dir.join("attachments");
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|delta| delta.as_millis())
+            .unwrap_or(0);
+        let path = dir.join(format!("paste-{stamp}.png"));
+        if rgba.save(&path).is_err() {
+            return false;
+        }
+        self.attachments.push(path.display().to_string());
+        self.set_notice("image attached");
+        true
+    }
+
+    pub fn persist_settings(&mut self) {
+        self.settings.theme = self.theme.name().to_string();
+        self.settings.sidebar = self.sidebar;
+        self.settings.show_archived = self.show_archived;
+        crate::settings::save(&self.data_dir, &self.settings);
+    }
+
+    pub fn toggle_theme(&mut self) {
+        self.theme = self.theme.toggle();
+        self.persist_settings();
+        self.set_notice(match self.theme.mode {
+            crate::theme::Mode::Dark => "dark theme",
+            crate::theme::Mode::Light => "light theme",
+        });
+    }
+
+    pub fn toggle_sidebar(&mut self) {
+        self.sidebar = !self.sidebar;
+        self.persist_settings();
+    }
+
+    pub fn submit(&mut self, text: String) {
+        let text = text.trim_end().to_string();
+        if text.trim().is_empty() {
+            return;
+        }
+        if let Some((id, argument)) = crate::commands::parse_slash(&text) {
+            self.run_command(id, argument);
+            self.composer.clear();
+            return;
+        }
+        let Some(view) = self.current.as_ref() else {
+            self.set_error("no session is open; press Ctrl+N to create one");
+            return;
+        };
+        let session_id = view.session.id.clone();
+        self.history.push(text.clone());
+        if self.history.len() > 200 {
+            self.history.remove(0);
+        }
+        self.history_index = None;
+        self.composer.clear();
+        self.drafts.remove(&session_id);
+        self.backend.send(Command::DraftSet {
+            session_id: session_id.clone(),
+            text: String::new(),
+        });
+        let images = std::mem::take(&mut self.attachments);
+        self.backend.send(Command::Submit {
+            session_id,
+            text,
+            images,
+        });
+        if let Some(view) = self.current.as_mut() {
+            view.follow = true;
+            view.status_note = "sending…".into();
+        }
+    }
+
+    pub fn abort(&mut self) {
+        if let Some(view) = self.current.as_ref() {
+            let id = view.session.id.clone();
+            self.backend.send(Command::Cancel(id));
+            self.set_notice("abort requested");
+        }
+    }
+
+    pub fn run_command(&mut self, id: &str, argument: &str) {
+        match id {
+            "new" => self.open_new_session(argument),
+            "sessions" => {
+                self.sidebar = true;
+                self.overlay = None;
+            }
+            "model" => {
+                if argument.trim().is_empty() {
+                    self.open_models();
+                } else if let Some(view) = self.current.as_ref() {
+                    self.backend.send(Command::SetModel {
+                        session_id: view.session.id.clone(),
+                        model: Some(argument.trim().to_string()),
+                    });
+                }
+            }
+            "mode" => {
+                if argument.trim().is_empty() {
+                    self.cycle_mode();
+                } else if let Some(mode) = parse_mode(argument) {
+                    self.set_mode(mode);
+                } else {
+                    self.set_error(format!("unknown mode `{}`", argument.trim()));
+                }
+            }
+            "interrupt" => {
+                if argument.trim().is_empty() {
+                    self.cycle_interrupt();
+                } else if let Some(policy) = parse_interrupt(argument) {
+                    self.set_interrupt(policy);
+                } else {
+                    self.set_error(format!("unknown interrupt policy `{}`", argument.trim()));
+                }
+            }
+            "abort" => self.abort(),
+            "context" => self.overlay = Some(Overlay::Context),
+            "compact" => {
+                if let Some(view) = self.current.as_ref() {
+                    self.backend
+                        .send(Command::CompactContext(view.session.id.clone()));
+                    self.set_notice("compacting context…");
+                }
+            }
+            "clear" => {
+                if let Some(view) = self.current.as_ref() {
+                    self.backend
+                        .send(Command::ClearContext(view.session.id.clone()));
+                    self.set_notice("context cleared for the next request");
+                }
+            }
+            "rename" => {
+                if let Some(view) = self.current.as_ref() {
+                    if argument.trim().is_empty() {
+                        self.overlay = Some(Overlay::TextPrompt(TextPromptState {
+                            title: "Rename session".into(),
+                            value: view.session.name.clone(),
+                            action: TextAction::Rename,
+                        }));
+                    } else {
+                        self.backend.send(Command::Rename {
+                            session_id: view.session.id.clone(),
+                            name: argument.trim().to_string(),
+                        });
+                    }
+                }
+            }
+            "cwd" => {
+                if let Some(view) = self.current.as_ref() {
+                    if argument.trim().is_empty() {
+                        self.overlay = Some(Overlay::TextPrompt(TextPromptState {
+                            title: "Change working directory".into(),
+                            value: view.session.cwd.display().to_string(),
+                            action: TextAction::Cwd,
+                        }));
+                    } else {
+                        self.backend.send(Command::SetCwd {
+                            session_id: view.session.id.clone(),
+                            path: argument.trim().to_string(),
+                        });
+                    }
+                }
+            }
+            "archive" => {
+                if let Some(view) = self.current.as_ref() {
+                    let archived = !view.session.archived;
+                    self.backend.send(Command::Archive {
+                        session_id: view.session.id.clone(),
+                        archived,
+                    });
+                    self.set_notice(if archived {
+                        "session archived"
+                    } else {
+                        "session restored"
+                    });
+                }
+            }
+            "delete" => {
+                if let Some(view) = self.current.as_ref() {
+                    self.overlay = Some(Overlay::Delete(view.session.id.clone()));
+                }
+            }
+            "details" => self.overlay = Some(Overlay::Details),
+            "diff" => {
+                if let Some(view) = self.current.as_ref() {
+                    let id = view.session.id.clone();
+                    self.backend.send(Command::Diff {
+                        session_id: id,
+                        staged: false,
+                    });
+                    self.overlay = Some(Overlay::Diff(DiffState {
+                        staged: false,
+                        result: None,
+                    }));
+                }
+            }
+            "search" => {
+                self.search_open = true;
+                self.overlay = None;
+            }
+            "undo" => {
+                if let Some(view) = self.current.as_ref() {
+                    let id = view.session.id.clone();
+                    self.backend.send(Command::Undo(id));
+                    self.set_notice("undoing the last turn…");
+                }
+            }
+            "redo" => {
+                if let Some(view) = self.current.as_ref() {
+                    let id = view.session.id.clone();
+                    self.backend.send(Command::Redo(id));
+                    self.set_notice("redoing the last undo…");
+                }
+            }
+            "fork" => {
+                if self.current.is_some() {
+                    self.overlay = Some(Overlay::Fork(ForkState {
+                        name: String::new(),
+                        worktree: false,
+                    }));
+                    self.overlay_focus = true;
+                }
+            }
+            "export" => {
+                if let Some(view) = self.current.as_ref() {
+                    let id = view.session.id.clone();
+                    self.backend.send(Command::Export(id));
+                    self.set_notice("exporting session…");
+                }
+            }
+            "theme" => {
+                self.toggle_theme();
+            }
+            "help" => self.overlay = Some(Overlay::Help),
+            "quit" => std::process::exit(0),
+            _ => {}
+        }
+    }
+
+    pub fn cycle_mode(&mut self) {
+        let Some(view) = self.current.as_ref() else {
+            return;
+        };
+        let next = match view.session.mode {
+            SessionMode::Chat => SessionMode::Plan,
+            SessionMode::Plan => SessionMode::Build,
+            SessionMode::Build => SessionMode::Auto,
+            SessionMode::Auto => SessionMode::Full,
+            SessionMode::Full => SessionMode::Chat,
+        };
+        self.set_mode(next);
+    }
+
+    pub fn set_mode(&mut self, mode: SessionMode) {
+        if let Some(view) = self.current.as_ref() {
+            self.backend.send(Command::SetMode {
+                session_id: view.session.id.clone(),
+                mode,
+            });
+            self.set_notice(format!("mode → {}", mode.label()));
+        }
+    }
+
+    pub fn cycle_interrupt(&mut self) {
+        let Some(view) = self.current.as_ref() else {
+            return;
+        };
+        let next = match view.session.interrupt {
+            InterruptPolicy::Always => InterruptPolicy::Focused,
+            InterruptPolicy::Focused => InterruptPolicy::Never,
+            InterruptPolicy::Never => InterruptPolicy::Always,
+        };
+        self.set_interrupt(next);
+    }
+
+    pub fn set_interrupt(&mut self, policy: InterruptPolicy) {
+        if let Some(view) = self.current.as_ref() {
+            self.backend.send(Command::SetInterrupt {
+                session_id: view.session.id.clone(),
+                policy,
+            });
+            self.set_notice(format!("interrupt policy → {}", policy.as_str()));
+        }
+    }
+
+    pub fn open_models(&mut self) {
+        self.backend.send(Command::ListModels { refresh: false });
+        let mut state = ModelState {
+            query: String::new(),
+            selected: 0,
+            models: Vec::new(),
+            default_model: String::new(),
+            stale: false,
+            warnings: Vec::new(),
+        };
+        if let Some(cache) = &self.model_cache {
+            state.models = cache.models.clone();
+            state.default_model = cache.default_model.clone();
+            state.stale = cache.stale;
+            state.warnings = cache.warnings.clone();
+        }
+        self.overlay = Some(Overlay::Models(state));
+        self.overlay_focus = true;
+    }
+
+    pub fn open_new_session(&mut self, name: &str) {
+        self.overlay = Some(Overlay::NewSession(NewSessionState {
+            name: name.trim().to_string(),
+            cwd: self.new_cwd.display().to_string(),
+            model: String::new(),
+            worktree: false,
+            mode: SessionMode::Build,
+        }));
+    }
+
+    pub fn open_palette(&mut self, from_slash: bool) {
+        self.palette_selected = 0;
+        let _ = from_slash;
+        self.overlay = Some(Overlay::Palette(PaletteState {
+            query: String::new(),
+            selected: 0,
+        }));
+        self.overlay_focus = true;
+    }
+
+    pub fn select_session(&mut self, session_id: &str) {
+        if self.current_id() == Some(session_id) {
+            self.focus_composer = true;
+            return;
+        }
+        if let Some(current) = self.current.as_ref() {
+            self.drafts
+                .insert(current.session.id.clone(), self.composer.clone());
+            self.backend.send(Command::DraftSet {
+                session_id: current.session.id.clone(),
+                text: self.composer.clone(),
+            });
+        }
+        self.composer.clear();
+        self.composer = self.drafts.remove(session_id).unwrap_or_default();
+        self.backend.send(Command::Attach(session_id.to_string()));
+        self.focus_composer = true;
+    }
+
+    fn poll_backend(&mut self, ctx: &egui::Context) {
+        while let Some(event) = self.backend.try_recv() {
+            self.handle_event(event, ctx);
+        }
+    }
+
+    fn handle_event(&mut self, event: Event, ctx: &egui::Context) {
+        match event {
+            Event::Hello(hello) => {
+                self.hello = Some(hello);
+                self.connection = Connection::Ready;
+                self.backend.send(Command::RefreshSessions);
+            }
+            Event::Sessions(sessions) => {
+                self.sessions = sessions;
+                self.sort_sessions();
+                if self.current.is_none() {
+                    let wanted = self
+                        .initial_session
+                        .clone()
+                        .filter(|id| self.sessions.iter().any(|session| &session.id == id))
+                        .or_else(|| self.sessions.first().map(|session| session.id.clone()));
+                    if let Some(id) = wanted {
+                        self.initial_session = None;
+                        self.select_session(&id);
+                    }
+                }
+            }
+            Event::Attached(attached) => {
+                let attached = *attached;
+                let id = attached.session.id.clone();
+                if let Some(existing) = self.sessions.iter_mut().find(|session| session.id == id) {
+                    *existing = attached.session.clone();
+                }
+                self.current = Some(View::new(attached));
+                self.sessions
+                    .sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+                if let Some(view) = self.current.as_ref() {
+                    self.composer = self.drafts.remove(&view.session.id).unwrap_or_default();
+                }
+                self.backend.send(Command::ContextInfo(id.clone()));
+                self.backend.send(Command::Approvals(Some(id.clone())));
+                self.backend.send(Command::Todos(id.clone()));
+                self.backend.send(Command::DraftGet(id));
+                self.focus_composer = true;
+                self.error = None;
+            }
+            Event::Session(session) => {
+                let created = self.pending_create;
+                self.pending_create = false;
+                self.upsert_session(session.clone());
+                if created {
+                    self.select_session(&session.id);
+                }
+            }
+            Event::Models(models) => {
+                self.model_cache = Some(models.clone());
+                if let Some(Overlay::Models(state)) = self.overlay.as_mut() {
+                    state.models = models.models;
+                    state.default_model = models.default_model;
+                    state.stale = models.stale;
+                    state.warnings = models.warnings;
+                }
+            }
+            Event::Context { session_id, ledger } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    if let Some(view) = self.current.as_mut() {
+                        view.context = Some(*ledger);
+                    }
+                }
+            }
+            Event::Approvals {
+                session_id,
+                approvals,
+            } => {
+                let relevant = session_id
+                    .as_deref()
+                    .is_none_or(|id| self.current_id() == Some(id));
+                if relevant {
+                    let Some(pending) = approvals.first() else {
+                        return;
+                    };
+                    let already = self
+                        .current
+                        .as_ref()
+                        .and_then(|view| view.approval.as_ref())
+                        .is_some_and(|card| card.approval_id == pending.approval_id);
+                    if !already {
+                        if let Some(view) = self.current.as_mut() {
+                            view.approval = Some(ApprovalCard::from_info(pending.clone()));
+                        }
+                    }
+                }
+            }
+            Event::History {
+                session_id,
+                events,
+                has_more,
+            } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    if let Some(view) = self.current.as_mut() {
+                        view.prepend_events(events);
+                        view.has_more = has_more;
+                    }
+                }
+            }
+            Event::Todos { session_id, items } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    if let Some(view) = self.current.as_mut() {
+                        view.todos = items;
+                    }
+                }
+            }
+            Event::Undone {
+                session_id,
+                redo,
+                result,
+            } => {
+                let mut note = if redo {
+                    format!("redo: {} event(s) restored", result.changed)
+                } else {
+                    format!("undo: {} event(s) hidden", result.changed)
+                };
+                if result.files_restored > 0 || result.files_removed > 0 {
+                    note.push_str(&format!(
+                        " · {} restored, {} removed",
+                        result.files_restored, result.files_removed
+                    ));
+                }
+                if !result.warnings.is_empty() {
+                    note.push_str(&format!(" · {} warning(s)", result.warnings.len()));
+                }
+                self.set_notice(note);
+                self.backend.send(Command::Attach(session_id));
+                self.backend.send(Command::RefreshSessions);
+            }
+            Event::Forked(session) => {
+                let id = session.id.clone();
+                self.upsert_session(session);
+                self.set_notice("session forked");
+                self.select_session(&id);
+            }
+            Event::Diff { session_id, result } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    if let Some(Overlay::Diff(state)) = self.overlay.as_mut() {
+                        state.result = Some(result);
+                    } else {
+                        self.overlay = Some(Overlay::Diff(DiffState {
+                            staged: false,
+                            result: Some(result),
+                        }));
+                    }
+                }
+            }
+            Event::Exported { session_id, json } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    let name = self
+                        .current
+                        .as_ref()
+                        .map(|view| view.session.name.clone())
+                        .unwrap_or_else(|| "session".into());
+                    let saved = save_export(&self.data_dir, &name, &json).ok();
+                    if let Some(path) = saved.as_deref() {
+                        self.set_notice(format!("exported to {path}"));
+                    }
+                    self.overlay = Some(Overlay::Export(ExportState {
+                        session_name: name,
+                        json,
+                        saved,
+                    }));
+                }
+            }
+            Event::Draft { session_id, text } => {
+                if self.current_id() == Some(session_id.as_str())
+                    && self.composer.trim().is_empty()
+                    && !text.is_empty()
+                {
+                    self.composer = text.clone();
+                    self.drafts.insert(session_id, text);
+                }
+            }
+            Event::Notification(notification) => self.notification(notification),
+            Event::Error { context, message } => {
+                if context == "connect" {
+                    self.connection = Connection::Failed;
+                }
+                self.set_error(format!("{context}: {message}"));
+                ctx.request_repaint();
+            }
+            Event::Closed(reason) => {
+                self.connection = Connection::Closed;
+                self.set_error(format!("daemon connection closed: {reason}"));
+            }
+        }
+    }
+
+    fn notification(&mut self, notification: eix_core::Notification) {
+        let params = &notification.params;
+        match notification.method.as_str() {
+            "session.updated" => {
+                if let Ok(session) = serde_json::from_value::<Session>(params.clone()) {
+                    let id = session.id.clone();
+                    self.upsert_session(session.clone());
+                    if let Some(view) = self.current.as_mut() {
+                        if view.session.id == id {
+                            view.session = session;
+                        }
+                    }
+                }
+            }
+            "session.attention" => {
+                if let (Some(session_id), Some(status)) = (
+                    params.get("session_id").and_then(Value::as_str),
+                    params.get("status").and_then(Value::as_str),
+                ) {
+                    if let Ok(status) = status.parse::<SessionStatus>() {
+                        if let Some(session) = self
+                            .sessions
+                            .iter_mut()
+                            .find(|session| session.id == session_id)
+                        {
+                            session.status = status;
+                        }
+                        if self.current_id() == Some(session_id) {
+                            if let Some(view) = self.current.as_mut() {
+                                view.session.status = status;
+                            }
+                            if status.needs_attention() {
+                                self.set_notice(format!("session {}", status.as_str()));
+                            }
+                        }
+                    }
+                }
+            }
+            "turn.started" => {
+                if let Ok(started) = serde_json::from_value::<TurnRef>(params.clone()) {
+                    if self.current_id() == Some(started.session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            if view
+                                .stream
+                                .as_ref()
+                                .is_none_or(|stream| stream.turn_id != started.turn_id)
+                            {
+                                view.stream = Some(StreamState {
+                                    turn_id: started.turn_id,
+                                    text: String::new(),
+                                    reasoning: String::new(),
+                                });
+                            }
+                            view.retry = None;
+                            view.session.status = SessionStatus::Running;
+                            view.status_note = "running".into();
+                            view.follow = true;
+                        }
+                    }
+                }
+            }
+            "message.delta" | "reasoning.delta" => {
+                if let Ok(delta) = serde_json::from_value::<DeltaParams>(params.clone()) {
+                    if self.current_id() == Some(delta.session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            let reasoning = notification.method == "reasoning.delta";
+                            if view
+                                .stream
+                                .as_ref()
+                                .is_none_or(|stream| stream.turn_id != delta.turn_id)
+                            {
+                                view.stream = Some(StreamState {
+                                    turn_id: delta.turn_id.clone(),
+                                    text: String::new(),
+                                    reasoning: String::new(),
+                                });
+                            }
+                            if let Some(stream) = view.stream.as_mut() {
+                                if reasoning {
+                                    stream.reasoning.push_str(&delta.delta);
+                                } else {
+                                    stream.text.push_str(&delta.delta);
+                                }
+                            }
+                            view.retry = None;
+                            view.session.status = SessionStatus::Running;
+                            view.follow = true;
+                        }
+                    }
+                }
+            }
+            "message.reset" => {
+                if let Ok(reset) = serde_json::from_value::<TurnRef>(params.clone()) {
+                    if self.current_id() == Some(reset.session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            if view
+                                .stream
+                                .as_ref()
+                                .is_some_and(|stream| stream.turn_id == reset.turn_id)
+                            {
+                                view.stream = None;
+                            }
+                        }
+                    }
+                }
+            }
+            "turn.retrying" => {
+                if let Ok(retry) = serde_json::from_value::<TurnRetrying>(params.clone()) {
+                    if self.current_id() == Some(retry.session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            if view
+                                .stream
+                                .as_ref()
+                                .is_some_and(|stream| stream.turn_id == retry.turn_id)
+                            {
+                                view.stream = None;
+                            }
+                            let delay = retry.delay_ms as f64 / 1000.0;
+                            let progress = if retry.max_attempts == 0 {
+                                format!("retrying {}", retry.attempt)
+                            } else {
+                                format!("retrying {}/{}", retry.attempt, retry.max_attempts)
+                            };
+                            let reason = if retry.reason.is_empty() {
+                                String::new()
+                            } else {
+                                format!(": {}", retry.reason)
+                            };
+                            view.retry = Some(format!("{progress} in {delay:.1}s{reason}"));
+                            view.status_note = "retrying".into();
+                        }
+                    }
+                }
+            }
+            "turn.completed" => {
+                if let Ok(done) = serde_json::from_value::<TurnCompleted>(params.clone()) {
+                    if self.current_id() == Some(done.session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            if view
+                                .stream
+                                .as_ref()
+                                .is_some_and(|stream| stream.turn_id != done.turn_id)
+                            {
+                                return;
+                            }
+                            view.stream = None;
+                            view.retry = None;
+                            view.follow = true;
+                            // A question cannot outlive its turn. A blocking
+                            // approval is reloaded below in case the daemon
+                            // still holds one; a staged patch is kept until
+                            // the user answers it.
+                            view.input = None;
+                            if view.session.status != SessionStatus::AwaitingApproval {
+                                view.approval = None;
+                            }
+                            if let Some(error) = done.error {
+                                view.status_note = "error".into();
+                                self.set_error(error);
+                            } else if done.cancelled {
+                                view.status_note = "cancelled".into();
+                            } else {
+                                view.status_note = match done.cost {
+                                    Some(cost) => format!("idle · ${cost:.4}"),
+                                    None => "idle".into(),
+                                };
+                            }
+                        }
+                        self.backend.send(Command::RefreshSessions);
+                        let id = done.session_id.clone();
+                        self.backend.send(Command::ContextInfo(id.clone()));
+                        self.backend.send(Command::Approvals(Some(id.clone())));
+                        self.backend.send(Command::Todos(id));
+                    }
+                }
+            }
+            "session.event" => {
+                if let Ok(event) = serde_json::from_value::<StoredEvent>(params.clone()) {
+                    if self.current_id() == Some(event.session_id.as_str()) {
+                        self.handle_stored_event(event);
+                    }
+                }
+            }
+            "tool.approval_required" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Ok(payload) =
+                    serde_json::from_value::<ApprovalRequiredPayload>(params.clone())
+                {
+                    if self.current_id() == Some(session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            view.follow = true;
+                            view.approval = Some(ApprovalCard::from_payload(payload));
+                            view.session.status = SessionStatus::AwaitingApproval;
+                        }
+                    }
+                }
+            }
+            "tool.approval_queued" => {
+                if let Some(summary) = params.get("summary").and_then(Value::as_str) {
+                    self.set_notice(format!("approval queued: {summary}"));
+                }
+            }
+            "tool.completed" => {
+                if let (Some(session_id), Some(call_id)) = (
+                    params.get("session_id").and_then(Value::as_str),
+                    params.get("call_id").and_then(Value::as_str),
+                ) {
+                    if self.current_id() == Some(session_id) {
+                        if let Some(view) = self.current.as_mut() {
+                            if view
+                                .approval
+                                .as_ref()
+                                .is_some_and(|card| card.call_id == call_id)
+                            {
+                                view.approval = None;
+                            }
+                            if view
+                                .input
+                                .as_ref()
+                                .is_some_and(|card| card.call_id == call_id)
+                            {
+                                view.input = None;
+                            }
+                        }
+                    }
+                }
+            }
+            "input.required" => {
+                let session_id = params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                if let Ok(payload) = serde_json::from_value::<InputRequiredPayload>(params.clone())
+                {
+                    if self.current_id() == Some(session_id.as_str()) {
+                        if let Some(view) = self.current.as_mut() {
+                            view.follow = true;
+                            view.input = Some(InputCard::from_payload(payload));
+                            view.session.status = SessionStatus::AwaitingInput;
+                        }
+                    }
+                }
+            }
+            "prompt.queued" => {
+                if let Some(session_id) = params.get("session_id").and_then(Value::as_str) {
+                    if self.current_id() == Some(session_id) {
+                        if let Some(view) = self.current.as_mut() {
+                            view.status_note = "queued · waiting for the running turn".into();
+                        }
+                    }
+                }
+            }
+            "prompt.failed" => {
+                if let Some(error) = params.get("error").and_then(Value::as_str) {
+                    self.set_error(error);
+                }
+            }
+            "prompt.cancelled" => {
+                if let Some(view) = self.current.as_mut() {
+                    view.status_note = "cancelled".into();
+                }
+            }
+            "context.compacting" => {
+                if let Some(session_id) = params.get("session_id").and_then(Value::as_str) {
+                    if self.current_id() == Some(session_id) {
+                        if let Some(view) = self.current.as_mut() {
+                            view.status_note = "compacting context…".into();
+                        }
+                    }
+                }
+            }
+            "context.compact_failed" => {
+                if let Some(error) = params.get("error").and_then(Value::as_str) {
+                    self.set_error(format!("compaction failed: {error}"));
+                }
+            }
+            "context.compact_skipped" => {
+                self.set_notice("compaction skipped: it would free too little");
+            }
+            "patch.proposed" => {
+                if let Some(path) = params.get("path").and_then(Value::as_str) {
+                    self.set_notice(format!("patch staged: {path}"));
+                }
+            }
+            "patch.applied" | "patch.rejected" | "patch.conflict" => {
+                if let Some(path) = params.get("path").and_then(Value::as_str) {
+                    self.set_notice(format!("{}: {path}", notification.method));
+                }
+            }
+            "model.updated" => {
+                if let Some(model) = params.get("model").and_then(Value::as_str) {
+                    if let Some(hello) = self.hello.as_mut() {
+                        hello.model = model.to_string();
+                    }
+                    self.set_notice(format!("default model → {model}"));
+                }
+            }
+            "model.catalog" => {
+                if let Some(models) = params.get("models").cloned() {
+                    if let Ok(models) = serde_json::from_value::<Vec<ModelInfo>>(models) {
+                        if let Some(Overlay::Models(state)) = self.overlay.as_mut() {
+                            state.models = models;
+                        }
+                    }
+                }
+            }
+            "config.error" => {
+                if let Some(error) = params.get("error").and_then(Value::as_str) {
+                    self.set_error(format!("config error: {error}"));
+                }
+            }
+            "config.warning" => {
+                if let Some(message) = params.get("message").and_then(Value::as_str) {
+                    self.set_notice(format!("config warning: {message}"));
+                }
+            }
+            "session.reset" => {
+                if let Some(session_id) = params.get("session_id").and_then(Value::as_str) {
+                    if self.current_id() == Some(session_id) {
+                        self.backend.send(Command::Attach(session_id.to_string()));
+                    }
+                }
+            }
+            "stream.lagged" => {
+                self.set_notice("stream lagged; some live output was skipped");
+            }
+            "agent.spawned" | "agent.completed" => {
+                if let Some(name) = params.get("name").and_then(Value::as_str) {
+                    self.set_notice(format!("sub-agent {name}"));
+                }
+            }
+            "integration.updated" => {
+                if let Some(status) = params.get("status").and_then(Value::as_str) {
+                    self.set_notice(format!("integration · {status}"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_stored_event(&mut self, event: StoredEvent) {
+        let kind = event.kind;
+        let payload = event.payload.clone();
+        if let Some(view) = self.current.as_mut() {
+            view.push_event(event);
+        }
+        match kind {
+            EventKind::AssistantMessage => {
+                if let Some(view) = self.current.as_mut() {
+                    view.stream = None;
+                    if let Ok(message) =
+                        serde_json::from_value::<eix_core::AssistantMessagePayload>(payload.clone())
+                    {
+                        if message.cancelled {
+                            view.status_note = "cancelled".into();
+                        }
+                    }
+                }
+            }
+            EventKind::Error => {
+                if let Some(message) = payload.get("message").and_then(Value::as_str) {
+                    self.set_error(message.to_string());
+                }
+            }
+            EventKind::ContextCompacted => {
+                if let Some(view) = self.current.as_mut() {
+                    view.status_note = "context compacted".into();
+                }
+                if let Some(id) = self.current_id().map(str::to_string) {
+                    self.backend.send(Command::ContextInfo(id));
+                }
+            }
+            EventKind::ApprovalRequired => {
+                if let Ok(payload) =
+                    serde_json::from_value::<ApprovalRequiredPayload>(payload.clone())
+                {
+                    if let Some(view) = self.current.as_mut() {
+                        view.approval = Some(ApprovalCard::from_payload(payload));
+                        view.session.status = SessionStatus::AwaitingApproval;
+                        view.follow = true;
+                    }
+                }
+            }
+            EventKind::ApprovalResolved => {
+                if let Some(id) = payload.get("approval_id").and_then(Value::as_str) {
+                    if let Some(view) = self.current.as_mut() {
+                        if view
+                            .approval
+                            .as_ref()
+                            .is_some_and(|card| card.approval_id == id)
+                        {
+                            view.approval = None;
+                        }
+                    }
+                }
+            }
+            EventKind::InputRequired => {
+                if let Ok(payload) = serde_json::from_value::<InputRequiredPayload>(payload.clone())
+                {
+                    if let Some(view) = self.current.as_mut() {
+                        view.input = Some(InputCard::from_payload(payload));
+                        view.session.status = SessionStatus::AwaitingInput;
+                        view.follow = true;
+                    }
+                }
+            }
+            EventKind::InputAnswered => {
+                if let Some(id) = payload.get("input_id").and_then(Value::as_str) {
+                    if let Some(view) = self.current.as_mut() {
+                        if view.input.as_ref().is_some_and(|card| card.input_id == id) {
+                            view.input = None;
+                        }
+                    }
+                }
+            }
+            EventKind::Mode => {
+                if let Some(mode) = payload.get("to").and_then(Value::as_str) {
+                    if let Some(mode) = parse_mode(mode) {
+                        if let Some(view) = self.current.as_mut() {
+                            view.session.mode = mode;
+                        }
+                    }
+                }
+            }
+            EventKind::StatusChanged => {
+                if let Some(status) = payload.get("to").and_then(Value::as_str) {
+                    if let Ok(status) = status.parse::<SessionStatus>() {
+                        if let Some(view) = self.current.as_mut() {
+                            view.session.status = status;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn upsert_session(&mut self, session: Session) {
+        if let Some(existing) = self
+            .sessions
+            .iter_mut()
+            .find(|existing| existing.id == session.id)
+        {
+            *existing = session;
+        } else {
+            self.sessions.push(session);
+        }
+        self.sort_sessions();
+    }
+
+    fn sort_sessions(&mut self) {
+        self.sessions
+            .sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+    }
+
+    fn flush_draft(&mut self) {
+        let Some((session_id, at)) = self.draft_dirty.clone() else {
+            return;
+        };
+        if at.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        if self.current_id() == Some(session_id.as_str()) {
+            self.backend.send(Command::DraftSet {
+                session_id: session_id.clone(),
+                text: self.composer.clone(),
+            });
+            self.drafts
+                .insert(session_id.clone(), self.composer.clone());
+        }
+        self.draft_dirty = None;
+    }
+}
+
+#[derive(Deserialize)]
+struct TurnRef {
+    session_id: String,
+    turn_id: String,
+}
+
+#[derive(Deserialize)]
+struct DeltaParams {
+    session_id: String,
+    turn_id: String,
+    #[serde(default)]
+    delta: String,
+}
+
+#[derive(Deserialize)]
+struct TurnRetrying {
+    session_id: String,
+    turn_id: String,
+    #[serde(default)]
+    attempt: u32,
+    #[serde(default)]
+    max_attempts: u32,
+    #[serde(default)]
+    delay_ms: u64,
+    #[serde(default)]
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct TurnCompleted {
+    session_id: String,
+    turn_id: String,
+    #[serde(default)]
+    cancelled: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    cost: Option<f64>,
+}
+
+fn parse_mode(value: &str) -> Option<SessionMode> {
+    Some(match value.trim().to_ascii_lowercase().as_str() {
+        "chat" => SessionMode::Chat,
+        "plan" => SessionMode::Plan,
+        "build" => SessionMode::Build,
+        "auto" => SessionMode::Auto,
+        "full" => SessionMode::Full,
+        _ => return None,
+    })
+}
+
+fn parse_interrupt(value: &str) -> Option<InterruptPolicy> {
+    Some(match value.trim().to_ascii_lowercase().as_str() {
+        "always" => InterruptPolicy::Always,
+        "focused" => InterruptPolicy::Focused,
+        "never" => InterruptPolicy::Never,
+        _ => return None,
+    })
+}
+
+fn save_export(data_dir: &std::path::Path, name: &str, json: &str) -> std::io::Result<String> {
+    let safe: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_alphanumeric() || ch == '-' || ch == '_' || ch == '.' {
+                ch
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let safe = safe.trim_matches('-');
+    let safe = if safe.is_empty() { "session" } else { safe };
+    let dir = data_dir.join("exports");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(format!("{safe}.json"));
+    std::fs::write(&path, json)?;
+    Ok(path.display().to_string())
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_backend(ctx);
+        self.flush_draft();
+        self.theme.apply(ctx);
+        self.handle_shortcuts(ctx);
+        self.draw(ctx);
+        let interval = if self.current.as_ref().is_some_and(|view| view.is_running())
+            || self.connection == Connection::Connecting
+        {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_millis(250)
+        };
+        ctx.request_repaint_after(interval);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.persist_settings();
+    }
+}
+
+// Silence unused imports that are part of the public state surface.
+#[allow(dead_code)]
+fn _keep_types(_: ModelListResult, _: HunkInfo, _: Instant) {}

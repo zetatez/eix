@@ -1,0 +1,3061 @@
+//! egui panels, composer, cards and overlays.
+//!
+//! The layout is a single conversation surface: a slim header, an optional
+//! session rail, a centred transcript, one composer card, and a quiet status
+//! line. Blocking cards sit directly above the composer so they never cover the
+//! conversation they are about.
+
+use std::time::Duration;
+
+use egui::{
+    text::LayoutJob, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Key, Label,
+    Layout, Margin, Modifiers, Rect, RichText, ScrollArea, Shadow, Stroke, TextEdit, TextStyle, Ui,
+    Vec2,
+};
+use eix_core::{ContextLedgerResult, SessionMode, SessionStatus};
+
+use crate::app::{App, Connection, Overlay, TextAction, View};
+use crate::backend::Command;
+use crate::commands;
+use crate::theme::Theme;
+
+#[derive(Default)]
+struct Shortcuts {
+    palette: bool,
+    help: bool,
+    models: bool,
+    new_session: bool,
+    sidebar: bool,
+    abort: bool,
+    escape: bool,
+    search: bool,
+    details: bool,
+    focus_tab: Option<usize>,
+}
+
+impl App {
+    pub fn draw(&mut self, ctx: &egui::Context) {
+        self.draw_header(ctx);
+        if self.sidebar {
+            self.draw_sidebar(ctx);
+        }
+        self.draw_status(ctx);
+        self.draw_composer(ctx);
+        self.draw_transcript_panel(ctx);
+        self.draw_overlays(ctx);
+        self.draw_toast(ctx);
+    }
+
+    pub fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let keys = ctx.input_mut(|input| {
+            let mut keys = Shortcuts {
+                palette: input.consume_key(Modifiers::CTRL, Key::P),
+                help: input.consume_key(Modifiers::NONE, Key::F1),
+                models: input.consume_key(Modifiers::CTRL, Key::Slash),
+                new_session: input.consume_key(Modifiers::CTRL, Key::N),
+                sidebar: input.consume_key(Modifiers::CTRL, Key::B),
+                abort: input.consume_key(Modifiers::CTRL, Key::Period),
+                escape: input.consume_key(Modifiers::NONE, Key::Escape),
+                search: input.consume_key(Modifiers::CTRL, Key::F),
+                details: input.consume_key(Modifiers::CTRL, Key::I),
+                focus_tab: None,
+            };
+            for (index, key) in [
+                Key::Num1,
+                Key::Num2,
+                Key::Num3,
+                Key::Num4,
+                Key::Num5,
+                Key::Num6,
+                Key::Num7,
+                Key::Num8,
+                Key::Num9,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if input.consume_key(Modifiers::CTRL, key) {
+                    keys.focus_tab = Some(index);
+                }
+            }
+            keys
+        });
+
+        if keys.escape {
+            if self.overlay.is_some() {
+                self.overlay = None;
+            } else if self.search_open && !self.search.is_empty() {
+                self.search.clear();
+            } else if self.search_open {
+                self.search_open = false;
+            } else {
+                self.focus_composer = false;
+            }
+        }
+        if keys.help {
+            self.overlay = Some(Overlay::Help);
+        }
+        if keys.palette {
+            if matches!(self.overlay, Some(Overlay::Palette(_))) {
+                self.overlay = None;
+            } else {
+                self.open_palette(false);
+            }
+        }
+        if keys.models {
+            self.open_models();
+        }
+        if keys.new_session {
+            self.open_new_session("");
+        }
+        if keys.sidebar {
+            self.toggle_sidebar();
+        }
+        if keys.abort {
+            self.abort();
+        }
+        if keys.search {
+            self.search_open = true;
+            self.overlay = None;
+        }
+        if keys.details {
+            self.overlay = Some(Overlay::Details);
+        }
+        if let Some(index) = keys.focus_tab {
+            let sessions: Vec<String> = self
+                .sessions
+                .iter()
+                .filter(|session| self.show_archived || !session.archived)
+                .map(|session| session.id.clone())
+                .collect();
+            if let Some(id) = sessions.get(index) {
+                self.select_session(id);
+            }
+        }
+    }
+
+    fn draw_header(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("eix-header")
+            .exact_height(60.0)
+            .frame(
+                Frame::new()
+                    .fill(self.theme.panel)
+                    .inner_margin(Margin::symmetric(16, 9)),
+            )
+            .show(ctx, |ui| {
+                // Hairline separator rather than a heavy bordered bar.
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() + 8.0,
+                    Stroke::new(1.0_f32, self.theme.border),
+                );
+                ui.horizontal_centered(|ui| {
+                    if icon_button(ui, &self.theme, "☰", "Toggle sessions (Ctrl+B)").clicked() {
+                        self.toggle_sidebar();
+                    }
+                    ui.add_space(2.0);
+
+                    if let Some(view) = self.current.as_ref() {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new(&view.session.name)
+                                    .size(15.5)
+                                    .strong()
+                                    .color(self.theme.text),
+                            );
+                            ui.horizontal(|ui| {
+                                status_dot(ui, &self.theme, view.session.status);
+                                ui.label(
+                                    RichText::new(view.session.status.as_str())
+                                        .size(11.5)
+                                        .color(self.theme.muted),
+                                );
+                                ui.label(RichText::new("·").size(11.0).color(self.theme.dim));
+                                ui.label(
+                                    RichText::new(short_cwd(&view.session.cwd))
+                                        .size(11.5)
+                                        .color(self.theme.dim),
+                                );
+                                if let Some(note) = status_note(view) {
+                                    ui.label(RichText::new("·").size(11.0).color(self.theme.dim));
+                                    ui.label(
+                                        RichText::new(note).size(11.5).color(self.theme.warning),
+                                    );
+                                }
+                            });
+                        });
+                    } else {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("eix")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(self.theme.text),
+                            );
+                            ui.label(
+                                RichText::new(connection_label(self.connection))
+                                    .size(11.5)
+                                    .color(self.theme.muted),
+                            );
+                        });
+                    }
+
+                    let header_model = self
+                        .current
+                        .as_ref()
+                        .map(|view| {
+                            view.session
+                                .model
+                                .clone()
+                                .or_else(|| self.hello.as_ref().map(|hello| hello.model.clone()))
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
+                    let header_context =
+                        self.current.as_ref().and_then(|view| view.context.clone());
+                    let mut open_models = false;
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // Overflow menu keeps destructive and less-frequent
+                        // actions out of the primary chrome.
+                        let mut action: Option<&str> = None;
+                        ui.menu_button(RichText::new("⋯").size(18.0), |ui| {
+                            ui.set_min_width(190.0);
+                            if ui.button("Session details").clicked() {
+                                action = Some("details");
+                                ui.close_menu();
+                            }
+                            if ui.button("Workspace diff").clicked() {
+                                action = Some("diff");
+                                ui.close_menu();
+                            }
+                            if ui.button("Search transcript").clicked() {
+                                action = Some("search");
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Undo last turn").clicked() {
+                                action = Some("undo");
+                                ui.close_menu();
+                            }
+                            if ui.button("Redo undo").clicked() {
+                                action = Some("redo");
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Fork session").clicked() {
+                                action = Some("fork");
+                                ui.close_menu();
+                            }
+                            if ui.button("Export session").clicked() {
+                                action = Some("export");
+                                ui.close_menu();
+                            }
+                            if ui.button("Context ledger").clicked() {
+                                action = Some("context");
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Delete session").clicked() {
+                                action = Some("delete");
+                                ui.close_menu();
+                            }
+                        });
+                        if let Some(id) = action {
+                            self.run_command(id, "");
+                        }
+
+                        let mut mode = self
+                            .current
+                            .as_ref()
+                            .map(|view| view.session.mode)
+                            .unwrap_or(SessionMode::Build);
+                        let previous = mode;
+                        egui::ComboBox::from_id_salt("eix-mode")
+                            .selected_text(RichText::new(mode.label()).size(12.0))
+                            .width(76.0)
+                            .show_ui(ui, |ui| {
+                                for option in [
+                                    SessionMode::Chat,
+                                    SessionMode::Plan,
+                                    SessionMode::Build,
+                                    SessionMode::Auto,
+                                    SessionMode::Full,
+                                ] {
+                                    ui.selectable_value(&mut mode, option, option.label());
+                                }
+                            });
+                        if mode != previous {
+                            self.set_mode(mode);
+                        }
+
+                        if !header_model.is_empty() {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new(short_model(&header_model))
+                                            .size(11.5)
+                                            .color(self.theme.muted),
+                                    )
+                                    .frame(false),
+                                )
+                                .on_hover_text(format!("model: {header_model}"))
+                                .clicked()
+                            {
+                                open_models = true;
+                            }
+                        }
+                        context_chip(ui, &self.theme, header_context.as_ref());
+                        if open_models {
+                            self.open_models();
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_sidebar(&mut self, ctx: &egui::Context) {
+        egui::SidePanel::left("eix-sessions")
+            .resizable(true)
+            .default_width(268.0)
+            .width_range(210.0..=400.0)
+            .frame(
+                Frame::new()
+                    .fill(self.theme.panel)
+                    .inner_margin(Margin::symmetric(12, 12)),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().vline(
+                    rect.right() + 12.0,
+                    rect.y_range(),
+                    Stroke::new(1.0_f32, self.theme.border),
+                );
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("eix")
+                            .size(18.0)
+                            .strong()
+                            .color(self.theme.text),
+                    );
+                    ui.label(RichText::new("desktop").size(11.0).color(self.theme.dim));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, &self.theme, "×", "Hide sidebar").clicked() {
+                            self.toggle_sidebar();
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+
+                let new = ui.add_sized(
+                    [ui.available_width(), 34.0],
+                    Button::new(
+                        RichText::new("＋  New session")
+                            .size(13.5)
+                            .color(self.theme.accent_text),
+                    )
+                    .fill(self.theme.accent)
+                    .corner_radius(9),
+                );
+                if new.clicked() {
+                    self.open_new_session("");
+                }
+                ui.add_space(8.0);
+
+                let filter = Frame::new()
+                    .fill(self.theme.card)
+                    .stroke(Stroke::new(1.0_f32, self.theme.border))
+                    .corner_radius(8)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.sidebar_filter)
+                                .hint_text("Filter sessions…")
+                                .desired_width(f32::INFINITY)
+                                .frame(false),
+                        );
+                    });
+                let _ = filter;
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("SESSIONS")
+                            .size(10.5)
+                            .strong()
+                            .color(self.theme.muted),
+                    );
+                    let count = self
+                        .sessions
+                        .iter()
+                        .filter(|session| self.show_archived || !session.archived)
+                        .count();
+                    ui.label(
+                        RichText::new(count.to_string())
+                            .size(10.5)
+                            .color(self.theme.dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(if self.show_archived {
+                                        "archived ✓"
+                                    } else {
+                                        "archived"
+                                    })
+                                    .size(10.5)
+                                    .color(self.theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.show_archived = !self.show_archived;
+                            self.persist_settings();
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
+                let todo_room = if self
+                    .current
+                    .as_ref()
+                    .is_some_and(|view| !view.todos.is_empty())
+                {
+                    150.0
+                } else {
+                    0.0
+                };
+                let list_height = (ui.available_height() - todo_room - 52.0).max(120.0);
+
+                let mut picked = None;
+                ScrollArea::vertical()
+                    .id_salt("eix-session-list")
+                    .auto_shrink([false, false])
+                    .max_height(list_height)
+                    .show(ui, |ui| {
+                        let filter = self.sidebar_filter.trim().to_ascii_lowercase();
+                        let width = ui.available_width();
+                        // Group by workspace so sessions from the same project sit
+                        // together; group order follows the most recently updated
+                        // session because `self.sessions` is already sorted.
+                        let mut groups: Vec<(String, Vec<&eix_core::Session>)> = Vec::new();
+                        for session in &self.sessions {
+                            if session.archived && !self.show_archived {
+                                continue;
+                            }
+                            if !filter.is_empty() {
+                                let haystack = format!(
+                                    "{} {} {}",
+                                    session.name,
+                                    session.cwd.display(),
+                                    session.model.clone().unwrap_or_default()
+                                )
+                                .to_ascii_lowercase();
+                                if !haystack.contains(&filter) {
+                                    continue;
+                                }
+                            }
+                            let key = session.cwd.display().to_string();
+                            match groups.iter_mut().find(|(existing, _)| existing == &key) {
+                                Some((_, list)) => list.push(session),
+                                None => groups.push((key, vec![session])),
+                            }
+                        }
+                        let show_group_headers = groups.len() > 1;
+                        for (cwd, sessions) in groups {
+                            if show_group_headers {
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(2.0);
+                                    ui.label(
+                                        RichText::new(project_name(&cwd))
+                                            .size(9.5)
+                                            .strong()
+                                            .color(self.theme.dim),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(sessions.len().to_string())
+                                                .size(9.5)
+                                                .color(self.theme.dim),
+                                        );
+                                    });
+                                });
+                                ui.add_space(1.0);
+                            }
+                            for session in sessions {
+                                let selected = self.current_id() == Some(session.id.as_str());
+                                let row = session_row(session, &self.theme, width - 22.0);
+                                let response = ui.add(
+                                    Button::new(row)
+                                        .frame(false)
+                                        .corner_radius(9)
+                                        .min_size(Vec2::new(width, 52.0))
+                                        .fill(if selected {
+                                            self.theme.accent_soft
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        }),
+                                );
+                                if selected {
+                                    let bar = Rect::from_min_size(
+                                        response.rect.min + Vec2::new(0.0, 10.0),
+                                        Vec2::new(3.0, response.rect.height() - 20.0),
+                                    );
+                                    ui.painter().rect_filled(
+                                        bar,
+                                        CornerRadius::same(2),
+                                        self.theme.accent,
+                                    );
+                                }
+                                if response.clicked() {
+                                    picked = Some(session.id.clone());
+                                }
+                                ui.add_space(1.0);
+                            }
+                        }
+                    });
+                if let Some(id) = picked {
+                    self.select_session(&id);
+                }
+
+                if let Some(view) = self.current.as_ref() {
+                    if !view.todos.is_empty() {
+                        ui.add_space(6.0);
+                        todo_card(ui, &self.theme, &view.todos);
+                    }
+                }
+
+                ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(if self.theme.mode == crate::theme::Mode::Dark {
+                                        "☀  light"
+                                    } else {
+                                        "☾  dark"
+                                    })
+                                    .size(11.0)
+                                    .color(self.theme.muted),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.toggle_theme();
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new("Ctrl+P").size(10.5).color(self.theme.dim));
+                        });
+                    });
+                });
+            });
+    }
+
+    fn draw_status(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("eix-status")
+            .exact_height(26.0)
+            .frame(
+                Frame::new()
+                    .fill(self.theme.panel)
+                    .inner_margin(Margin::symmetric(16, 3)),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() - 3.0,
+                    Stroke::new(1.0_f32, self.theme.border),
+                );
+                ui.horizontal_centered(|ui| {
+                    let (dot, color) = match self.connection {
+                        Connection::Ready => ("●", self.theme.success),
+                        Connection::Connecting => ("◌", self.theme.warning),
+                        Connection::Failed | Connection::Closed => ("✗", self.theme.danger),
+                    };
+                    ui.label(RichText::new(dot).size(9.0).color(color));
+                    let version = self
+                        .hello
+                        .as_ref()
+                        .map(|hello| format!("eixd {}", hello.version))
+                        .unwrap_or_else(|| "connecting…".into());
+                    ui.label(RichText::new(version).size(10.5).color(self.theme.dim));
+                    if let Some(view) = self.current.as_ref() {
+                        ui.label(RichText::new("·").size(10.0).color(self.theme.dim));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · interrupt {}",
+                                view.session.mode.label(),
+                                view.session.interrupt.as_str()
+                            ))
+                            .size(10.5)
+                            .color(self.theme.muted),
+                        );
+                        if !view.queued.is_empty() {
+                            ui.label(
+                                RichText::new(format!("· {} queued", view.queued.len()))
+                                    .size(10.5)
+                                    .color(self.theme.warning),
+                            );
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Ctrl+P commands · F1 help")
+                                .size(10.5)
+                                .color(self.theme.dim),
+                        );
+                        if self.current.as_ref().is_some_and(|view| !view.follow) {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("↓ latest")
+                                            .size(10.5)
+                                            .color(self.theme.accent),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                if let Some(view) = self.current.as_mut() {
+                                    view.follow = true;
+                                }
+                            }
+                        }
+                    });
+                });
+            });
+    }
+
+    fn draw_composer(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::bottom("eix-composer")
+            .frame(
+                Frame::new()
+                    .fill(self.theme.bg)
+                    .inner_margin(Margin::symmetric(18, 10)),
+            )
+            .show(ctx, |ui| {
+                let total = ui.available_width();
+                let width = total.min(940.0);
+                let gutter = ((total - width) / 2.0).max(0.0);
+                ui.horizontal_top(|ui| {
+                    ui.add_space(gutter);
+                    ui.vertical(|ui| {
+                        ui.set_width(width);
+                        self.draw_pending_actions(ui);
+                        if let Some(retry) =
+                            self.current.as_ref().and_then(|view| view.retry.clone())
+                        {
+                            Frame::new()
+                                .fill(self.theme.warning.gamma_multiply(0.10))
+                                .stroke(Stroke::new(
+                                    1.0_f32,
+                                    self.theme.warning.gamma_multiply(0.35),
+                                ))
+                                .corner_radius(9)
+                                .inner_margin(Margin::symmetric(12, 6))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spinner();
+                                        ui.label(
+                                            RichText::new(retry)
+                                                .size(11.5)
+                                                .color(self.theme.warning),
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                        self.draw_slash_menu(ui);
+                        self.draw_input(ui, ctx);
+                    });
+                    ui.add_space(gutter);
+                });
+            });
+    }
+
+    fn draw_slash_menu(&mut self, ui: &mut Ui) {
+        let Some(query) = self.composer.strip_prefix('/') else {
+            return;
+        };
+        if query.contains(char::is_whitespace) {
+            return;
+        }
+        let matches = commands::filtered(query);
+        if matches.is_empty() {
+            return;
+        }
+        let selected = self.palette_selected.min(matches.len() - 1);
+        Frame::new()
+            .fill(self.theme.card)
+            .stroke(Stroke::new(1.0_f32, self.theme.border))
+            .corner_radius(11)
+            .shadow(Shadow {
+                offset: [0, 5],
+                blur: 18,
+                spread: 0,
+                color: self.theme.shadow,
+            })
+            .inner_margin(Margin::symmetric(8, 6))
+            .show(ui, |ui| {
+                for (index, command) in matches.iter().enumerate().take(7) {
+                    let active = index == selected;
+                    let label = LayoutJob::simple(
+                        format!("/{}    {}", command.slash, command.hint),
+                        FontId::proportional(12.5),
+                        if active {
+                            self.theme.accent
+                        } else {
+                            self.theme.muted
+                        },
+                        f32::INFINITY,
+                    );
+                    if ui
+                        .add(
+                            Button::new(label)
+                                .frame(false)
+                                .corner_radius(7)
+                                .fill(if active {
+                                    self.theme.accent_soft
+                                } else {
+                                    Color32::TRANSPARENT
+                                })
+                                .min_size(Vec2::new(ui.available_width(), 26.0)),
+                        )
+                        .clicked()
+                    {
+                        self.accept_slash(matches[index]);
+                    }
+                }
+            });
+        ui.add_space(6.0);
+    }
+
+    fn accept_slash(&mut self, command: &commands::CommandDef) {
+        if command.needs_arg {
+            self.composer = format!("/{} ", command.slash);
+            self.focus_composer = true;
+        } else {
+            self.run_command(command.id, "");
+            self.composer.clear();
+        }
+    }
+
+    fn draw_input(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let overlay_open = self.overlay.is_some();
+        let menu_open = !overlay_open
+            && self
+                .composer
+                .strip_prefix('/')
+                .is_some_and(|query| !query.contains(char::is_whitespace));
+        let active_matches = if menu_open {
+            commands::filtered(self.composer.strip_prefix('/').unwrap_or_default())
+        } else {
+            Vec::new()
+        };
+        if !overlay_open && !active_matches.is_empty() {
+            self.palette_selected = self
+                .palette_selected
+                .min(active_matches.len().saturating_sub(1));
+            let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+            let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+            if up {
+                self.palette_selected = self
+                    .palette_selected
+                    .checked_sub(1)
+                    .unwrap_or(active_matches.len() - 1);
+            }
+            if down {
+                self.palette_selected = (self.palette_selected + 1) % active_matches.len();
+            }
+            let pick = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
+            if pick {
+                let command = active_matches[self.palette_selected];
+                self.accept_slash(command);
+                return;
+            }
+        }
+
+        let ime = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Ime(_)))
+        });
+        let focused = ctx.memory(|memory| memory.has_focus(Self::composer_id()));
+        if !overlay_open
+            && focused
+            && ctx.input(|input| input.modifiers.ctrl && input.key_pressed(Key::V))
+            && self.paste_clipboard_image()
+        {
+            ctx.input_mut(|input| {
+                input.consume_key(Modifiers::CTRL, Key::V);
+            });
+        }
+        let enter = !ime && focused && !active_matches.is_empty() && {
+            ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
+        };
+        if enter {
+            let command = active_matches[self.palette_selected];
+            self.accept_slash(command);
+            return;
+        }
+        let enter = !overlay_open
+            && !ime
+            && !enter
+            && ctx.input_mut(|input| {
+                input.consume_key(Modifiers::NONE, Key::Enter)
+                    || input.consume_key(Modifiers::CTRL, Key::Enter)
+            });
+        if enter && focused {
+            self.submit(self.composer.clone());
+            return;
+        }
+        let newline =
+            !overlay_open && ctx.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::J));
+        if newline {
+            self.composer.push('\n');
+        }
+        if !overlay_open && self.composer.is_empty() && focused {
+            let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+            let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+            if up {
+                self.history_prev();
+            }
+            if down {
+                self.history_next();
+            }
+        }
+
+        if !self.attachments.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                let mut remove = None;
+                for (index, path) in self.attachments.iter().enumerate() {
+                    let short = std::path::Path::new(path)
+                        .file_name()
+                        .map(|name| name.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    Frame::new()
+                        .fill(self.theme.raised)
+                        .corner_radius(7)
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(loaded) =
+                                    crate::images::file(ui.ctx(), std::path::Path::new(path))
+                                {
+                                    let size = crate::images::fit(loaded.size, 64.0, 48.0);
+                                    ui.add(
+                                        egui::Image::new((loaded.id, size))
+                                            .corner_radius(egui::CornerRadius::same(5)),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(format!("🖼 {short}"))
+                                        .size(11.0)
+                                        .color(self.theme.muted),
+                                );
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("×").size(11.0).color(self.theme.dim),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+                            });
+                        });
+                }
+                if let Some(index) = remove {
+                    self.attachments.remove(index);
+                }
+            });
+            ui.add_space(4.0);
+        }
+
+        let border = if focused {
+            self.theme.accent.gamma_multiply(0.65)
+        } else {
+            self.theme.border
+        };
+        Frame::new()
+            .fill(self.theme.card)
+            .stroke(Stroke::new(1.0_f32, border))
+            .corner_radius(14)
+            .shadow(Shadow {
+                offset: [0, 4],
+                blur: 16,
+                spread: 0,
+                color: self.theme.shadow,
+            })
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let rows = self.composer.lines().count().clamp(1, 8);
+                let response = ui.add(
+                    TextEdit::multiline(&mut self.composer)
+                        .id(Self::composer_id())
+                        .hint_text(
+                            RichText::new(
+                                "Message eix…   / commands · @ files · drop or paste images",
+                            )
+                            .color(self.theme.dim),
+                        )
+                        .desired_rows(rows)
+                        .desired_width(f32::INFINITY)
+                        .lock_focus(true)
+                        .frame(false)
+                        .interactive(!overlay_open)
+                        .font(TextStyle::Monospace),
+                );
+                if self.focus_composer {
+                    response.request_focus();
+                    self.focus_composer = false;
+                }
+                if response.changed() {
+                    if let Some(id) = self.current_id().map(str::to_string) {
+                        self.draft_dirty = Some((id, std::time::Instant::now()));
+                    }
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let running = self.current.as_ref().is_some_and(|view| view.is_running());
+                    if running {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("■  Stop").size(12.5).color(self.theme.danger),
+                                )
+                                .fill(self.theme.danger.gamma_multiply(0.10))
+                                .corner_radius(8),
+                            )
+                            .on_hover_text("Abort the running turn (Ctrl+.)")
+                            .clicked()
+                        {
+                            self.abort();
+                        }
+                    } else {
+                        let enabled = !self.composer.trim().is_empty();
+                        let send = ui.add_enabled(
+                            enabled,
+                            Button::new(
+                                RichText::new("↑  Send")
+                                    .size(12.5)
+                                    .color(self.theme.accent_text),
+                            )
+                            .fill(self.theme.accent)
+                            .corner_radius(8),
+                        );
+                        if send.clicked() {
+                            self.submit(self.composer.clone());
+                        }
+                    }
+                    ui.label(
+                        RichText::new("Enter send · Shift+Enter newline")
+                            .size(10.5)
+                            .color(self.theme.dim),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(view) = self.current.as_ref() {
+                            if let Some(context) = view.context.as_ref() {
+                                let percent = if context.budget_tokens == 0 {
+                                    0.0
+                                } else {
+                                    context.total_tokens as f32 / context.budget_tokens as f32
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} / {}",
+                                        compact_tokens(context.total_tokens),
+                                        compact_tokens(context.budget_tokens)
+                                    ))
+                                    .size(10.5)
+                                    .color(
+                                        if percent > 0.85 {
+                                            self.theme.warning
+                                        } else {
+                                            self.theme.dim
+                                        },
+                                    ),
+                                );
+                            }
+                        }
+                    });
+                });
+            });
+
+        self.accept_dropped_files(ctx);
+    }
+
+    fn accept_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped: Vec<String> = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .iter()
+                .filter_map(|file| file.path.as_ref())
+                .map(|path| path.display().to_string())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.attachments.extend(dropped);
+        }
+    }
+
+    fn history_prev(&mut self) {
+        if self.history.is_empty() {
+            return;
+        }
+        let index = self
+            .history_index
+            .map(|index| index.saturating_sub(1))
+            .unwrap_or(self.history.len() - 1);
+        self.history_index = Some(index);
+        self.composer = self.history[index].clone();
+    }
+
+    fn history_next(&mut self) {
+        let Some(index) = self.history_index else {
+            return;
+        };
+        if index + 1 >= self.history.len() {
+            self.history_index = None;
+            self.composer.clear();
+        } else {
+            self.history_index = Some(index + 1);
+            self.composer = self.history[index + 1].clone();
+        }
+    }
+
+    fn draw_pending_actions(&mut self, ui: &mut Ui) {
+        let mut commands: Vec<Command> = Vec::new();
+        let mut clear_approval = false;
+        let mut clear_input = false;
+        let Some(view) = self.current.as_mut() else {
+            return;
+        };
+        if let Some(card) = view.approval.as_mut() {
+            Frame::new()
+                .fill(self.theme.card)
+                .stroke(Stroke::new(
+                    1.0_f32,
+                    self.theme.warning.gamma_multiply(0.55),
+                ))
+                .corner_radius(12)
+                .shadow(Shadow {
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                    color: self.theme.shadow,
+                })
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("APPROVAL")
+                                .size(10.5)
+                                .strong()
+                                .color(self.theme.warning),
+                        );
+                        ui.label(
+                            RichText::new(&card.tool)
+                                .monospace()
+                                .size(12.0)
+                                .color(self.theme.text),
+                        );
+                        if !card.risk.is_empty() {
+                            risk_chip(ui, &self.theme, &card.risk);
+                        }
+                        if card.metadata_only {
+                            ui.label(
+                                RichText::new("details unavailable; reload the session")
+                                    .size(10.5)
+                                    .color(self.theme.dim),
+                            );
+                        }
+                    });
+                    Frame::new()
+                        .fill(self.theme.code_bg)
+                        .corner_radius(8)
+                        .inner_margin(Margin::symmetric(10, 7))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&card.summary)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(self.theme.text),
+                                )
+                                .wrap()
+                                .selectable(true),
+                            );
+                        });
+                    if !card.reasons.is_empty() {
+                        ui.label(
+                            RichText::new(card.reasons.join(" · "))
+                                .size(10.5)
+                                .color(self.theme.muted),
+                        );
+                    }
+                    let mut provenance = Vec::new();
+                    if let Some(rule) = card.rule.as_deref() {
+                        provenance.push(format!("rule {rule}"));
+                    }
+                    if !card.sandbox.is_empty() {
+                        provenance.push(format!("sandbox {}", card.sandbox));
+                    }
+                    if !provenance.is_empty() {
+                        ui.label(
+                            RichText::new(provenance.join(" · "))
+                                .size(10.5)
+                                .color(self.theme.dim),
+                        );
+                    }
+                    if !card.hunks.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Apply hunks")
+                                .size(10.5)
+                                .strong()
+                                .color(self.theme.muted),
+                        );
+                        for (index, hunk) in card.hunks.iter().enumerate() {
+                            ui.checkbox(
+                                &mut card.selected[index],
+                                RichText::new(&hunk.header).size(11.5),
+                            );
+                        }
+                    }
+                    if card.diff.is_some() && !card.metadata_only {
+                        let open = self
+                            .expanded
+                            .contains(&format!("approval-diff:{}", card.approval_id));
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new(if open { "hide diff" } else { "show diff" })
+                                        .size(10.5)
+                                        .color(self.theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            let key = format!("approval-diff:{}", card.approval_id);
+                            if open {
+                                self.expanded.remove(&key);
+                            } else {
+                                self.expanded.insert(key);
+                            }
+                        }
+                        if open {
+                            if let Some(diff) = card.diff.as_deref() {
+                                ScrollArea::both()
+                                    .id_salt(("approval-diff", card.approval_id.as_str()))
+                                    .max_height(180.0)
+                                    .show(ui, |ui| {
+                                        draw_diff(ui, diff, &self.theme);
+                                    });
+                            }
+                        }
+                    }
+                    ui.add_space(2.0);
+                    ui.horizontal(|ui| {
+                        let hunks = card.selected_hunks();
+                        let no_hunks = !card.hunks.is_empty()
+                            && card.selected.iter().all(|selected| !selected);
+                        if no_hunks {
+                            ui.label(
+                                RichText::new("select at least one hunk")
+                                    .size(10.5)
+                                    .color(self.theme.warning),
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                !no_hunks,
+                                Button::new(
+                                    RichText::new("Allow once")
+                                        .size(12.0)
+                                        .color(self.theme.accent_text),
+                                )
+                                .fill(self.theme.accent)
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            commands.push(Command::Approval {
+                                session_id: view.session.id.clone(),
+                                approval_id: card.approval_id.clone(),
+                                decision: eix_core::ApprovalDecision::Approve,
+                                reason: None,
+                                hunks: hunks.clone(),
+                                scope: eix_core::ApprovalScope::Once,
+                            });
+                            clear_approval = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !no_hunks,
+                                Button::new(RichText::new("Always").size(12.0)).corner_radius(8),
+                            )
+                            .on_hover_text("remember this tool for the session")
+                            .clicked()
+                        {
+                            commands.push(Command::Approval {
+                                session_id: view.session.id.clone(),
+                                approval_id: card.approval_id.clone(),
+                                decision: eix_core::ApprovalDecision::Always,
+                                reason: None,
+                                hunks: hunks.clone(),
+                                scope: eix_core::ApprovalScope::Session,
+                            });
+                            clear_approval = true;
+                        }
+                        ui.add(
+                            TextEdit::singleline(&mut card.reason)
+                                .hint_text("deny reason (optional)")
+                                .desired_width(220.0)
+                                .font(TextStyle::Small),
+                        );
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("Deny").size(12.0).color(self.theme.danger),
+                                )
+                                .fill(self.theme.danger.gamma_multiply(0.08))
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            commands.push(Command::Approval {
+                                session_id: view.session.id.clone(),
+                                approval_id: card.approval_id.clone(),
+                                decision: eix_core::ApprovalDecision::Deny,
+                                reason: Some(card.reason.trim().to_string())
+                                    .filter(|reason| !reason.is_empty()),
+                                hunks: None,
+                                scope: eix_core::ApprovalScope::Once,
+                            });
+                            clear_approval = true;
+                        }
+                        if card.hunks.is_empty() {
+                            ui.label(
+                                RichText::new("whole change")
+                                    .size(10.5)
+                                    .color(self.theme.dim),
+                            );
+                        }
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        if let Some(card) = view.input.as_mut() {
+            Frame::new()
+                .fill(self.theme.card)
+                .stroke(Stroke::new(1.0_f32, self.theme.accent.gamma_multiply(0.55)))
+                .corner_radius(12)
+                .shadow(Shadow {
+                    offset: [0, 4],
+                    blur: 16,
+                    spread: 0,
+                    color: self.theme.shadow,
+                })
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("QUESTION")
+                            .size(10.5)
+                            .strong()
+                            .color(self.theme.accent),
+                    );
+                    ScrollArea::vertical()
+                        .id_salt(("question-card", card.input_id.as_str()))
+                        .max_height(260.0)
+                        .show(ui, |ui| {
+                            for (index, question) in card.questions.iter().enumerate() {
+                                ui.label(
+                                    RichText::new(&question.header)
+                                        .strong()
+                                        .color(self.theme.text),
+                                );
+                                ui.label(
+                                    RichText::new(&question.question)
+                                        .size(11.5)
+                                        .color(self.theme.muted),
+                                );
+                                for (option_index, option) in question.options.iter().enumerate() {
+                                    let recommended = option_index == 0;
+                                    let label = if recommended {
+                                        format!("{}  · recommended", option.label)
+                                    } else {
+                                        option.label.clone()
+                                    };
+                                    let selected = card.selected[index] == Some(option_index)
+                                        && !card.use_other[index];
+                                    if ui.selectable_label(selected, label).clicked() {
+                                        card.selected[index] = Some(option_index);
+                                        card.use_other[index] = false;
+                                    }
+                                    if let Some(description) = option.description.as_deref() {
+                                        ui.label(
+                                            RichText::new(description)
+                                                .size(10.5)
+                                                .color(self.theme.dim),
+                                        );
+                                    }
+                                }
+                                ui.checkbox(
+                                    &mut card.use_other[index],
+                                    RichText::new("Other…").small(),
+                                );
+                                if card.use_other[index] {
+                                    ui.add(
+                                        TextEdit::singleline(&mut card.other[index])
+                                            .hint_text("type an answer")
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                                if index + 1 < card.questions.len() {
+                                    ui.separator();
+                                }
+                            }
+                        });
+                    ui.horizontal(|ui| {
+                        let ready = card.ready();
+                        if ui
+                            .add_enabled(
+                                ready,
+                                Button::new(
+                                    RichText::new("Answer")
+                                        .size(12.0)
+                                        .color(self.theme.accent_text),
+                                )
+                                .fill(self.theme.accent)
+                                .corner_radius(8),
+                            )
+                            .clicked()
+                        {
+                            commands.push(Command::Answer {
+                                session_id: view.session.id.clone(),
+                                input_id: card.input_id.clone(),
+                                answers: card.answers(),
+                                option_index: card.selected[0],
+                            });
+                            clear_input = true;
+                        }
+                        ui.label(
+                            RichText::new("Answer every question to continue")
+                                .size(10.5)
+                                .color(self.theme.dim),
+                        );
+                    });
+                });
+            ui.add_space(6.0);
+        }
+
+        if clear_approval {
+            view.approval = None;
+        }
+        if clear_input {
+            view.input = None;
+        }
+        for command in commands {
+            self.backend.send(command);
+        }
+    }
+
+    fn draw_transcript_panel(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(self.theme.bg))
+            .show(ctx, |ui| {
+                if self.connection == Connection::Failed || self.connection == Connection::Closed {
+                    self.draw_connection_error(ui);
+                    return;
+                }
+                if self.current.is_none() {
+                    self.draw_welcome(ui);
+                    return;
+                }
+                if self.search_open {
+                    self.draw_search_bar(ui);
+                }
+                self.draw_transcript(ui);
+            });
+    }
+
+    fn draw_search_bar(&mut self, ui: &mut Ui) {
+        let mut close = false;
+        Frame::new()
+            .fill(self.theme.card)
+            .stroke(Stroke::new(1.0_f32, self.theme.border))
+            .corner_radius(10)
+            .inner_margin(Margin::symmetric(12, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("⌕").size(14.0).color(self.theme.dim));
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.search)
+                            .hint_text("Search the transcript…")
+                            .desired_width(f32::INFINITY)
+                            .frame(false),
+                    );
+                    if self.overlay_focus {
+                        response.request_focus();
+                        self.overlay_focus = false;
+                    }
+                    if ui
+                        .add(
+                            Button::new(RichText::new("×").size(12.0).color(self.theme.dim))
+                                .frame(false),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+        ui.add_space(6.0);
+        if close {
+            self.search_open = false;
+            self.search.clear();
+        }
+    }
+
+    fn draw_connection_error(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(90.0);
+            ui.label(
+                RichText::new("eixd is not reachable")
+                    .size(19.0)
+                    .strong()
+                    .color(self.theme.danger),
+            );
+            ui.add_space(4.0);
+            if let Some(error) = self.error.as_deref() {
+                ui.label(RichText::new(error).size(12.0).color(self.theme.muted));
+            }
+            ui.add_space(10.0);
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("Reconnect")
+                            .size(13.0)
+                            .color(self.theme.accent_text),
+                    )
+                    .fill(self.theme.accent),
+                )
+                .clicked()
+            {
+                self.reconnect();
+            }
+        });
+    }
+
+    fn draw_welcome(&mut self, ui: &mut Ui) {
+        ui.vertical_centered(|ui| {
+            ui.add_space(96.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(120.0, 58.0),
+                Layout::top_down(Align::Center),
+                |ui| {
+                    Frame::new()
+                        .fill(self.theme.accent_soft)
+                        .corner_radius(18)
+                        .inner_margin(Margin::symmetric(20, 8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("eix")
+                                    .size(30.0)
+                                    .strong()
+                                    .color(self.theme.accent),
+                            );
+                        });
+                },
+            );
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new("A calm desktop client for the same daemon as the TUI")
+                    .size(13.0)
+                    .color(self.theme.muted),
+            );
+            ui.add_space(18.0);
+            if ui
+                .add(
+                    Button::new(
+                        RichText::new("＋  New session")
+                            .size(14.0)
+                            .color(self.theme.accent_text),
+                    )
+                    .fill(self.theme.accent)
+                    .corner_radius(10)
+                    .min_size(Vec2::new(160.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.open_new_session("");
+            }
+            ui.add_space(10.0);
+            ui.label(
+                RichText::new("Ctrl+N new · Ctrl+P commands · Ctrl+B sessions · F1 help")
+                    .size(11.0)
+                    .color(self.theme.dim),
+            );
+        });
+    }
+
+    fn draw_overlays(&mut self, ctx: &egui::Context) {
+        match self.overlay.take() {
+            None => return,
+            Some(Overlay::Palette(mut state)) => {
+                let mut chosen = None;
+                let mut keep = true;
+                egui::Window::new("Commands")
+                    .id(egui::Id::new("eix-palette"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -60.0))
+                    .min_width(580.0)
+                    .max_height(470.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut state.query)
+                                .hint_text("Type a command…")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if self.overlay_focus {
+                            response.request_focus();
+                            self.overlay_focus = false;
+                        }
+                        let matches = commands::filtered(&state.query);
+                        state.selected = state.selected.min(matches.len().saturating_sub(1));
+                        let up =
+                            ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+                        let down = ui
+                            .input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+                        if up {
+                            state.selected = state
+                                .selected
+                                .checked_sub(1)
+                                .unwrap_or(matches.len().saturating_sub(1));
+                        }
+                        if down && !matches.is_empty() {
+                            state.selected = (state.selected + 1) % matches.len();
+                        }
+                        let enter =
+                            ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+                        ui.add_space(4.0);
+                        ScrollArea::vertical()
+                            .id_salt("eix-palette-list")
+                            .max_height(370.0)
+                            .show(ui, |ui| {
+                                for (index, command) in matches.iter().enumerate() {
+                                    let active = index == state.selected;
+                                    let mut job = LayoutJob::default();
+                                    job.wrap.max_width = 520.0;
+                                    job.append(
+                                        command.label,
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(13.5),
+                                            color: self.theme.text,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    job.append(
+                                        &format!("\n{}", command.hint),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(11.5),
+                                            color: self.theme.muted,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if ui
+                                        .add(
+                                            Button::new(job)
+                                                .frame(false)
+                                                .corner_radius(8)
+                                                .fill(if active {
+                                                    self.theme.accent_soft
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .min_size(Vec2::new(ui.available_width(), 40.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(command.id);
+                                    }
+                                }
+                            });
+                        if enter && !matches.is_empty() {
+                            chosen = Some(matches[state.selected].id);
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if let Some(id) = chosen {
+                    keep = false;
+                    self.run_command(id, "");
+                }
+                if keep {
+                    self.overlay = Some(Overlay::Palette(state));
+                }
+            }
+            Some(Overlay::Models(mut state)) => {
+                let mut chosen: Option<Option<String>> = None;
+                let mut keep = true;
+                egui::Window::new("Models")
+                    .id(egui::Id::new("eix-models"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(640.0)
+                    .max_height(540.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut state.query)
+                                .hint_text("Filter models…")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if self.overlay_focus {
+                            response.request_focus();
+                            self.overlay_focus = false;
+                        }
+                        ui.horizontal(|ui| {
+                            if ui.button("Refresh catalog").clicked() {
+                                self.backend.send(Command::ListModels { refresh: true });
+                                self.set_notice("refreshing model catalog…");
+                            }
+                            if state.stale {
+                                ui.label(
+                                    RichText::new("cached · refreshing")
+                                        .small()
+                                        .color(self.theme.warning),
+                                );
+                            }
+                            if !state.default_model.is_empty() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "daemon default: {}",
+                                        state.default_model
+                                    ))
+                                    .small()
+                                    .color(self.theme.dim),
+                                );
+                            }
+                        });
+                        if !state.warnings.is_empty() {
+                            for warning in &state.warnings {
+                                ui.label(RichText::new(warning).small().color(self.theme.warning));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        let filter = state.query.trim().to_ascii_lowercase();
+                        let models: Vec<_> = state
+                            .models
+                            .iter()
+                            .filter(|model| {
+                                filter.is_empty()
+                                    || model.id.to_ascii_lowercase().contains(&filter)
+                                    || model.provider.to_ascii_lowercase().contains(&filter)
+                                    || model.name.to_ascii_lowercase().contains(&filter)
+                            })
+                            .collect();
+                        state.selected = state.selected.min(models.len().saturating_sub(1));
+                        let up =
+                            ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
+                        let down = ui
+                            .input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
+                        if up {
+                            state.selected = state
+                                .selected
+                                .checked_sub(1)
+                                .unwrap_or(models.len().saturating_sub(1));
+                        }
+                        if down && !models.is_empty() {
+                            state.selected = (state.selected + 1) % models.len();
+                        }
+                        let enter =
+                            ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+                        ScrollArea::vertical()
+                            .id_salt("eix-model-list")
+                            .max_height(400.0)
+                            .show(ui, |ui| {
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("Use daemon default")
+                                                .color(self.theme.muted),
+                                        )
+                                        .frame(false)
+                                        .min_size(Vec2::new(ui.available_width(), 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(None);
+                                }
+                                for (index, model) in models.iter().enumerate() {
+                                    let active = index == state.selected;
+                                    let current = self.current.as_ref().is_some_and(|view| {
+                                        view.session.model.as_deref() == Some(model.id.as_str())
+                                    });
+                                    let mut job = LayoutJob::default();
+                                    job.wrap.max_width = 590.0;
+                                    job.append(
+                                        &format!(
+                                            "{}{}",
+                                            if current { "✓ " } else { "" },
+                                            model.display_id()
+                                        ),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(12.5),
+                                            color: if current {
+                                                self.theme.accent
+                                            } else {
+                                                self.theme.text
+                                            },
+                                            ..Default::default()
+                                        },
+                                    );
+                                    let mut meta = format!("{} · {}", model.provider, model.name);
+                                    if let Some(tokens) = model.context_tokens {
+                                        meta.push_str(&format!(" · {}", compact_tokens(tokens)));
+                                    }
+                                    if let Some(cost) = model.input_cost {
+                                        meta.push_str(&format!(" · ${cost:.2}/M in"));
+                                    }
+                                    job.append(
+                                        &format!("\n{meta}"),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::proportional(11.5),
+                                            color: self.theme.muted,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    if ui
+                                        .add(
+                                            Button::new(job)
+                                                .frame(false)
+                                                .corner_radius(8)
+                                                .fill(if active {
+                                                    self.theme.accent_soft
+                                                } else {
+                                                    Color32::TRANSPARENT
+                                                })
+                                                .min_size(Vec2::new(ui.available_width(), 40.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        chosen = Some(Some(model.id.clone()));
+                                    }
+                                }
+                            });
+                        if enter && !models.is_empty() {
+                            chosen = Some(Some(models[state.selected].id.clone()));
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if let Some(model) = chosen {
+                    keep = false;
+                    if let Some(view) = self.current.as_ref() {
+                        self.backend.send(Command::SetModel {
+                            session_id: view.session.id.clone(),
+                            model: model.clone(),
+                        });
+                        self.set_notice(match model {
+                            Some(model) => format!("model → {model}"),
+                            None => "model → daemon default".into(),
+                        });
+                    }
+                }
+                if keep {
+                    self.overlay = Some(Overlay::Models(state));
+                }
+            }
+            Some(Overlay::Image(state)) => {
+                let mut keep = true;
+                egui::Window::new("Image")
+                    .id(egui::Id::new("eix-image-view"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let available = ui.ctx().screen_rect().size() * 0.82;
+                        let size = crate::images::fit(state.size, available.x, available.y);
+                        ui.add(egui::Image::new((state.id, size)));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} × {}",
+                                    state.size.x.round() as u32,
+                                    state.size.y.round() as u32
+                                ))
+                                .size(10.0)
+                                .color(self.theme.dim),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Close").clicked() {
+                                    keep = false;
+                                }
+                            });
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if keep {
+                    self.overlay = Some(Overlay::Image(state));
+                }
+            }
+            Some(Overlay::Help) => {
+                let mut keep = true;
+                egui::Window::new("Help")
+                    .id(egui::Id::new("eix-help"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(660.0)
+                    .max_height(580.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("eix-help-scroll")
+                            .max_height(520.0)
+                            .show(ui, |ui| {
+                                help_section(
+                                    ui,
+                                    &self.theme,
+                                    "Global keys",
+                                    &[
+                                        ("Ctrl+P", "command palette"),
+                                        ("F1", "this help"),
+                                        ("Ctrl+N", "new session"),
+                                        ("Ctrl+B", "toggle session sidebar"),
+                                        ("Ctrl+/", "model picker"),
+                                        ("Ctrl+F", "search the transcript"),
+                                        ("Ctrl+I", "session details"),
+                                        ("Ctrl+1…9", "switch session"),
+                                        ("Ctrl+.", "abort the running turn"),
+                                        ("Esc", "close overlay / leave the composer"),
+                                    ],
+                                );
+                                help_section(
+                                    ui,
+                                    &self.theme,
+                                    "Composer",
+                                    &[
+                                        ("Enter", "send"),
+                                        ("Shift+Enter", "newline"),
+                                        ("Ctrl+J", "newline"),
+                                        ("↑ / ↓", "previous prompt when empty"),
+                                        ("/", "command menu"),
+                                        ("drag & drop", "attach images"),
+                                        ("Ctrl+V", "attach an image from the clipboard"),
+                                    ],
+                                );
+                                help_section(
+                                    ui,
+                                    &self.theme,
+                                    "Session actions",
+                                    &[
+                                        ("details", "workspace, worktree, todos and origin"),
+                                        ("diff", "uncommitted changes in the workspace"),
+                                        ("undo / redo", "roll turns and files back and forward"),
+                                        ("fork", "copy the conversation into a new session"),
+                                        ("export", "portable JSON, saved under the data dir"),
+                                    ],
+                                );
+                                help_section(
+                                    ui,
+                                    &self.theme,
+                                    "Cards",
+                                    &[
+                                        ("Allow once", "run the tool with selected hunks"),
+                                        ("Always", "remember the tool for this session"),
+                                        ("Deny", "reject; an optional reason is sent"),
+                                        ("Answer", "answer every model question"),
+                                    ],
+                                );
+                            });
+                        ui.separator();
+                        ui.label(
+                            RichText::new("Same daemon, same sessions, same events as the TUI.")
+                                .small()
+                                .color(self.theme.dim),
+                        );
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if keep {
+                    self.overlay = Some(Overlay::Help);
+                }
+            }
+            Some(Overlay::Context) => {
+                let mut keep = true;
+                egui::Window::new("Context")
+                    .id(egui::Id::new("eix-context"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(580.0)
+                    .max_height(500.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        if let Some(context) =
+                            self.current.as_ref().and_then(|view| view.context.as_ref())
+                        {
+                            context_panel(ui, &self.theme, context);
+                        } else {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("loading ledger…")
+                                    .small()
+                                    .color(self.theme.muted),
+                            );
+                        }
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("Compact now").clicked() {
+                                if let Some(view) = self.current.as_ref() {
+                                    self.backend
+                                        .send(Command::CompactContext(view.session.id.clone()));
+                                    self.set_notice("compacting context…");
+                                }
+                                keep = false;
+                            }
+                            if ui.button("Clear context").clicked() {
+                                if let Some(view) = self.current.as_ref() {
+                                    self.backend
+                                        .send(Command::ClearContext(view.session.id.clone()));
+                                    self.set_notice("context cleared for the next request");
+                                }
+                                keep = false;
+                            }
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if keep {
+                    self.overlay = Some(Overlay::Context);
+                }
+            }
+            Some(Overlay::Details) => {
+                let mut keep = true;
+                egui::Window::new("Session details")
+                    .id(egui::Id::new("eix-details"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(620.0)
+                    .max_height(540.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("eix-details-scroll")
+                            .max_height(430.0)
+                            .show(ui, |ui| {
+                                self.details_body(ui);
+                            });
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui.button("Workspace diff").clicked() {
+                                keep = false;
+                                self.run_command("diff", "");
+                            }
+                            if ui.button("Export").clicked() {
+                                keep = false;
+                                self.run_command("export", "");
+                            }
+                            if ui.button("Close").clicked()
+                                || ui.input_mut(|input| {
+                                    input.consume_key(Modifiers::NONE, Key::Escape)
+                                })
+                            {
+                                keep = false;
+                            }
+                        });
+                    });
+                if keep {
+                    self.overlay = Some(Overlay::Details);
+                }
+            }
+            Some(Overlay::Diff(mut state)) => {
+                let mut keep = true;
+                let mut reload = false;
+                egui::Window::new("Workspace diff")
+                    .id(egui::Id::new("eix-diff"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(780.0)
+                    .max_height(660.0)
+                    .collapsible(false)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui.selectable_label(!state.staged, "working tree").clicked() {
+                                state.staged = false;
+                                reload = true;
+                            }
+                            if ui.selectable_label(state.staged, "staged").clicked() {
+                                state.staged = true;
+                                reload = true;
+                            }
+                            if ui.button("Refresh").clicked() {
+                                reload = true;
+                            }
+                            if let Some(result) = state.result.as_ref() {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} file(s){}",
+                                        result.files,
+                                        if result.truncated {
+                                            " · truncated"
+                                        } else {
+                                            ""
+                                        }
+                                    ))
+                                    .size(11.0)
+                                    .color(self.theme.muted),
+                                );
+                                if ui
+                                    .add(
+                                        Button::new(
+                                            RichText::new("copy").size(11.0).color(self.theme.dim),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(result.diff.clone());
+                                }
+                            }
+                        });
+                        ui.separator();
+                        match state.result.as_ref() {
+                            Some(result) if !result.diff.trim().is_empty() => {
+                                ScrollArea::both()
+                                    .id_salt("eix-diff-scroll")
+                                    .max_height(430.0)
+                                    .show(ui, |ui| {
+                                        draw_diff(ui, &result.diff, &self.theme);
+                                        for note in &result.notes {
+                                            ui.label(
+                                                RichText::new(note)
+                                                    .size(10.5)
+                                                    .color(self.theme.warning),
+                                            );
+                                        }
+                                    });
+                            }
+                            Some(_) => {
+                                ui.label(
+                                    RichText::new("the workspace is clean")
+                                        .size(12.5)
+                                        .color(self.theme.muted),
+                                );
+                            }
+                            None => {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("loading diff…")
+                                            .size(12.0)
+                                            .color(self.theme.muted),
+                                    );
+                                });
+                            }
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if reload {
+                    if let Some(view) = self.current.as_ref() {
+                        self.backend.send(Command::Diff {
+                            session_id: view.session.id.clone(),
+                            staged: state.staged,
+                        });
+                        state.result = None;
+                    }
+                }
+                if keep {
+                    self.overlay = Some(Overlay::Diff(state));
+                }
+            }
+            Some(Overlay::Export(state)) => {
+                let mut keep = true;
+                egui::Window::new("Export session")
+                    .id(egui::Id::new("eix-export"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(760.0)
+                    .max_height(580.0)
+                    .collapsible(false)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} bytes",
+                                    state.session_name,
+                                    state.json.len()
+                                ))
+                                .size(11.5)
+                                .color(self.theme.muted),
+                            );
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("copy JSON")
+                                            .size(11.5)
+                                            .color(self.theme.accent),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(state.json.clone());
+                                self.set_notice("export copied to the clipboard");
+                            }
+                        });
+                        if let Some(saved) = state.saved.as_deref() {
+                            ui.label(
+                                RichText::new(format!("saved to {saved}"))
+                                    .size(10.5)
+                                    .color(self.theme.dim),
+                            );
+                        }
+                        ui.separator();
+                        ScrollArea::both()
+                            .id_salt("eix-export-scroll")
+                            .max_height(430.0)
+                            .show(ui, |ui| {
+                                Frame::new()
+                                    .fill(self.theme.code_bg)
+                                    .corner_radius(8)
+                                    .inner_margin(Margin::same(10))
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&state.json)
+                                                    .monospace()
+                                                    .size(11.0)
+                                                    .color(self.theme.text),
+                                            )
+                                            .selectable(true)
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    });
+                            });
+                        ui.separator();
+                        if ui.button("Close").clicked()
+                            || ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+                        {
+                            keep = false;
+                        }
+                    });
+                if keep {
+                    self.overlay = Some(Overlay::Export(state));
+                }
+            }
+            Some(Overlay::Fork(mut state)) => {
+                let mut create = false;
+                let mut keep = true;
+                egui::Window::new("Fork session")
+                    .id(egui::Id::new("eix-fork"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(520.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Copy this conversation into a new session. The workspace is shared unless you ask for a worktree.",
+                            )
+                            .size(12.0)
+                            .color(self.theme.muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Name").small().color(self.theme.muted));
+                        let response = ui.add(
+                            TextEdit::singleline(&mut state.name)
+                                .hint_text("empty = auto-name")
+                                .desired_width(f32::INFINITY),
+                        );
+                        if self.overlay_focus {
+                            response.request_focus();
+                            self.overlay_focus = false;
+                        }
+                        ui.checkbox(&mut state.worktree, "create a git worktree for the fork");
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Create fork")
+                                            .color(self.theme.accent_text),
+                                    )
+                                    .fill(self.theme.accent),
+                                )
+                                .clicked()
+                            {
+                                create = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                        let enter =
+                            ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Enter));
+                        if enter {
+                            create = true;
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if create {
+                    if let Some(view) = self.current.as_ref() {
+                        let name = state.name.trim();
+                        self.backend.send(Command::Fork {
+                            session_id: view.session.id.clone(),
+                            at_seq: None,
+                            name: Some(name.to_string()).filter(|name| !name.is_empty()),
+                            worktree: state.worktree,
+                        });
+                        self.set_notice("forking session…");
+                    }
+                } else if keep {
+                    self.overlay = Some(Overlay::Fork(state));
+                }
+            }
+            Some(Overlay::Delete(session_id)) => {
+                let mut keep = true;
+                let mut confirm = false;
+                egui::Window::new("Delete session")
+                    .id(egui::Id::new("eix-delete"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(430.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let name = self
+                            .sessions
+                            .iter()
+                            .find(|session| session.id == session_id)
+                            .map(|session| session.name.clone())
+                            .unwrap_or_else(|| session_id.clone());
+                        ui.label(
+                            RichText::new(format!("Delete “{name}”?"))
+                                .size(14.0)
+                                .color(self.theme.text),
+                        );
+                        ui.label(
+                            RichText::new(
+                                "This removes the session and its event log from the daemon. It cannot be undone.",
+                            )
+                            .size(11.5)
+                            .color(self.theme.muted),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Delete")
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(self.theme.danger),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if confirm {
+                    self.backend.send(Command::Delete(session_id.clone()));
+                    self.sessions.retain(|session| session.id != session_id);
+                    if self.current_id() == Some(session_id.as_str()) {
+                        self.current = None;
+                    }
+                    self.set_notice("session deleted");
+                } else if keep {
+                    self.overlay = Some(Overlay::Delete(session_id));
+                }
+            }
+            Some(Overlay::NewSession(mut state)) => {
+                let mut create = false;
+                let mut keep = true;
+                egui::Window::new("New session")
+                    .id(egui::Id::new("eix-new-session"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(520.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(RichText::new("Name").small().color(self.theme.muted));
+                        ui.add(
+                            TextEdit::singleline(&mut state.name)
+                                .hint_text("leave empty to auto-name")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new("Working directory")
+                                .small()
+                                .color(self.theme.muted),
+                        );
+                        ui.add(TextEdit::singleline(&mut state.cwd).desired_width(f32::INFINITY));
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Model").small().color(self.theme.muted));
+                        ui.add(
+                            TextEdit::singleline(&mut state.model)
+                                .hint_text("empty = daemon default")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Mode").small().color(self.theme.muted));
+                            egui::ComboBox::from_id_salt("new-session-mode")
+                                .selected_text(state.mode.label())
+                                .show_ui(ui, |ui| {
+                                    for option in [
+                                        SessionMode::Chat,
+                                        SessionMode::Plan,
+                                        SessionMode::Build,
+                                        SessionMode::Auto,
+                                        SessionMode::Full,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut state.mode,
+                                            option,
+                                            option.label(),
+                                        );
+                                    }
+                                });
+                            ui.checkbox(&mut state.worktree, "new worktree");
+                        });
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Create").color(self.theme.accent_text),
+                                    )
+                                    .fill(self.theme.accent),
+                                )
+                                .clicked()
+                            {
+                                create = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                            ui.label(
+                                RichText::new("Worktree requires a git repository")
+                                    .small()
+                                    .color(self.theme.dim),
+                            );
+                        });
+                        let enter =
+                            ui.input_mut(|input| input.consume_key(Modifiers::CTRL, Key::Enter));
+                        if enter {
+                            create = true;
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if create {
+                    let cwd = std::path::PathBuf::from(state.cwd.trim());
+                    if !cwd.is_dir() {
+                        self.set_error(format!("not a directory: {}", cwd.display()));
+                        self.overlay = Some(Overlay::NewSession(state));
+                    } else {
+                        self.new_cwd = cwd.clone();
+                        self.pending_create = true;
+                        self.backend.send(Command::Create {
+                            name: Some(state.name.trim().to_string())
+                                .filter(|name| !name.is_empty()),
+                            cwd,
+                            model: Some(state.model.trim().to_string())
+                                .filter(|model| !model.is_empty()),
+                            worktree: state.worktree,
+                            mode: Some(state.mode),
+                        });
+                        self.set_notice("creating session…");
+                    }
+                } else if keep {
+                    self.overlay = Some(Overlay::NewSession(state));
+                }
+            }
+            Some(Overlay::TextPrompt(mut state)) => {
+                let mut accept = false;
+                let mut keep = true;
+                egui::Window::new(&state.title)
+                    .id(egui::Id::new("eix-text-prompt"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(500.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let response = ui.add(
+                            TextEdit::singleline(&mut state.value).desired_width(f32::INFINITY),
+                        );
+                        if self.overlay_focus {
+                            response.request_focus();
+                            self.overlay_focus = false;
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(RichText::new("OK").color(self.theme.accent_text))
+                                        .fill(self.theme.accent),
+                                )
+                                .clicked()
+                            {
+                                accept = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
+                            accept = true;
+                        }
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if accept {
+                    keep = false;
+                    let value = state.value.trim().to_string();
+                    if !value.is_empty() {
+                        if let Some(view) = self.current.as_ref() {
+                            let command = match state.action {
+                                TextAction::Rename => Command::Rename {
+                                    session_id: view.session.id.clone(),
+                                    name: value,
+                                },
+                                TextAction::Cwd => Command::SetCwd {
+                                    session_id: view.session.id.clone(),
+                                    path: value,
+                                },
+                            };
+                            self.backend.send(command);
+                        }
+                    }
+                }
+                if keep {
+                    self.overlay = Some(Overlay::TextPrompt(state));
+                }
+            }
+        }
+    }
+
+    fn details_body(&mut self, ui: &mut Ui) {
+        let Some(view) = self.current.as_ref() else {
+            ui.label(RichText::new("no session open").color(self.theme.muted));
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(&view.session.name)
+                    .size(18.0)
+                    .strong()
+                    .color(self.theme.text),
+            );
+            status_pill(ui, &self.theme, view.session.status);
+        });
+        ui.label(
+            RichText::new(view.session.id.clone())
+                .monospace()
+                .size(11.0)
+                .color(self.theme.dim),
+        );
+        ui.add_space(8.0);
+        egui::Grid::new("eix-details-grid")
+            .num_columns(2)
+            .spacing([18.0, 6.0])
+            .show(ui, |ui| {
+                detail_row(
+                    ui,
+                    &self.theme,
+                    "workspace",
+                    &view.session.cwd.display().to_string(),
+                );
+                detail_row(ui, &self.theme, "mode", view.session.mode.label());
+                detail_row(
+                    ui,
+                    &self.theme,
+                    "interrupt",
+                    view.session.interrupt.as_str(),
+                );
+                detail_row(
+                    ui,
+                    &self.theme,
+                    "model",
+                    view.session.model.as_deref().unwrap_or("daemon default"),
+                );
+                if let Some(plan) = view.session.plan_model.as_deref() {
+                    detail_row(ui, &self.theme, "plan model", plan);
+                }
+                detail_row(
+                    ui,
+                    &self.theme,
+                    "origin",
+                    &format!("{:?}", view.session.origin).to_ascii_lowercase(),
+                );
+                if let Some(parent) = view.session.parent_id.as_deref() {
+                    detail_row(ui, &self.theme, "forked from", parent);
+                }
+                if let Some(worktree) = view.session.worktree.as_deref() {
+                    detail_row(ui, &self.theme, "worktree", &worktree.display().to_string());
+                }
+                detail_row(
+                    ui,
+                    &self.theme,
+                    "events",
+                    &format!("{} loaded", view.events.len()),
+                );
+                if let Some(goal) = view.goal.as_ref() {
+                    detail_row(ui, &self.theme, "goal", &goal.text);
+                }
+            });
+        ui.add_space(10.0);
+        ui.label(
+            RichText::new("TODOS")
+                .size(10.5)
+                .strong()
+                .color(self.theme.muted),
+        );
+        if view.todos.is_empty() {
+            ui.label(
+                RichText::new("the model has not created a todo list")
+                    .size(11.5)
+                    .color(self.theme.dim),
+            );
+        } else {
+            for todo in &view.todos {
+                let (icon, color) = todo_style(&self.theme, &todo.status);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(icon).size(12.0).color(color));
+                    ui.label(
+                        RichText::new(&todo.content)
+                            .size(12.5)
+                            .color(self.theme.text),
+                    );
+                    ui.label(RichText::new(&todo.status).size(10.0).color(self.theme.dim));
+                });
+            }
+        }
+    }
+
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        let Some((message, at)) = self.notice.clone() else {
+            return;
+        };
+        if at.elapsed() > Duration::from_secs(5) {
+            self.notice = None;
+            return;
+        }
+        egui::Area::new(egui::Id::new("eix-toast"))
+            .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -38.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(self.theme.card)
+                    .stroke(Stroke::new(1.0_f32, self.theme.border))
+                    .corner_radius(10)
+                    .shadow(Shadow {
+                        offset: [0, 6],
+                        blur: 20,
+                        spread: 0,
+                        color: self.theme.shadow,
+                    })
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(message).size(11.5).color(self.theme.text));
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("×").size(11.0).color(self.theme.dim),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.notice = None;
+                            }
+                        });
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+}
+
+fn icon_button(ui: &mut Ui, theme: &Theme, icon: &str, hint: &str) -> egui::Response {
+    ui.add(
+        Button::new(RichText::new(icon).size(15.0).color(theme.muted))
+            .frame(false)
+            .corner_radius(8),
+    )
+    .on_hover_text(hint)
+}
+
+fn status_dot(ui: &mut Ui, theme: &Theme, status: SessionStatus) {
+    let color = status_color(theme, status);
+    ui.label(RichText::new("●").size(8.0).color(color));
+}
+
+fn status_color(theme: &Theme, status: SessionStatus) -> Color32 {
+    match status {
+        SessionStatus::Idle => theme.dim,
+        SessionStatus::Running => theme.accent,
+        SessionStatus::AwaitingApproval | SessionStatus::AwaitingInput => theme.warning,
+        SessionStatus::Error => theme.danger,
+        SessionStatus::Paused => theme.muted,
+    }
+}
+
+fn status_pill(ui: &mut Ui, theme: &Theme, status: SessionStatus) {
+    let color = status_color(theme, status);
+    Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(8, 2))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(format!("{} {}", status.symbol(), status.as_str()))
+                    .size(10.5)
+                    .color(color),
+            );
+        });
+}
+
+fn status_note(view: &View) -> Option<String> {
+    if let Some(retry) = &view.retry {
+        return Some(retry.clone());
+    }
+    if !view.status_note.is_empty() {
+        return Some(view.status_note.clone());
+    }
+    None
+}
+
+fn connection_label(connection: Connection) -> &'static str {
+    match connection {
+        Connection::Connecting => "connecting…",
+        Connection::Ready => "ready",
+        Connection::Failed => "connection failed",
+        Connection::Closed => "disconnected",
+    }
+}
+
+fn project_name(cwd: &str) -> String {
+    let trimmed = cwd.trim_end_matches('/');
+    std::path::Path::new(trimmed)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| {
+            if cwd.is_empty() {
+                "workspace".to_string()
+            } else {
+                cwd.to_string()
+            }
+        })
+}
+
+fn session_row(session: &eix_core::Session, theme: &Theme, width: f32) -> LayoutJob {
+    let color = status_color(theme, session.status);
+    let mut job = LayoutJob::default();
+    job.wrap.max_width = width - 18.0;
+    job.append(
+        &session.name,
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(13.5),
+            color: if session.archived {
+                theme.dim
+            } else {
+                theme.text
+            },
+            ..Default::default()
+        },
+    );
+    let mut meta = short_cwd(&session.cwd);
+    if let Some(model) = session.model.as_deref() {
+        meta = format!("{} · {}", short_model(model), meta);
+    }
+    job.append(
+        &format!("\n{meta}"),
+        0.0,
+        egui::TextFormat {
+            font_id: FontId::proportional(10.5),
+            color: if session.status == SessionStatus::Idle {
+                theme.dim
+            } else {
+                color
+            },
+            ..Default::default()
+        },
+    );
+    job
+}
+
+fn todo_style(theme: &Theme, status: &str) -> (&'static str, Color32) {
+    match status {
+        "completed" => ("☑", theme.success),
+        "in_progress" => ("◐", theme.accent),
+        "cancelled" => ("☒", theme.dim),
+        _ => ("☐", theme.muted),
+    }
+}
+
+fn todo_card(ui: &mut Ui, theme: &Theme, todos: &[eix_core::TodoItem]) {
+    let done = todos
+        .iter()
+        .filter(|todo| todo.status == "completed")
+        .count();
+    Frame::new()
+        .fill(theme.card)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("TODOS")
+                        .size(10.0)
+                        .strong()
+                        .color(theme.muted),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(format!("{done}/{}", todos.len()))
+                            .size(10.0)
+                            .color(theme.dim),
+                    );
+                });
+            });
+            let fraction = done as f32 / todos.len() as f32;
+            ui.add(
+                egui::ProgressBar::new(fraction)
+                    .desired_width(ui.available_width())
+                    .fill(theme.accent),
+            );
+            for todo in todos.iter().take(4) {
+                let (icon, color) = todo_style(theme, &todo.status);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(icon).size(11.0).color(color));
+                    ui.add(
+                        Label::new(RichText::new(&todo.content).size(11.0).color(
+                            if todo.status == "completed" {
+                                theme.dim
+                            } else {
+                                theme.text
+                            },
+                        ))
+                        .wrap(),
+                    );
+                });
+            }
+            if todos.len() > 4 {
+                ui.label(
+                    RichText::new(format!("+{} more", todos.len() - 4))
+                        .size(10.0)
+                        .color(theme.dim),
+                );
+            }
+        });
+}
+
+fn context_chip(ui: &mut Ui, theme: &Theme, ledger: Option<&ContextLedgerResult>) {
+    let Some(ledger) = ledger else {
+        return;
+    };
+    let fraction = if ledger.budget_tokens == 0 {
+        0.0
+    } else {
+        (ledger.total_tokens as f32 / ledger.budget_tokens as f32).clamp(0.0, 1.0)
+    };
+    let color = if fraction > 0.9 {
+        theme.danger
+    } else if fraction > 0.75 {
+        theme.warning
+    } else {
+        theme.accent
+    };
+    Frame::new()
+        .fill(theme.raised)
+        .corner_radius(10)
+        .inner_margin(Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "{} / {}",
+                        compact_tokens(ledger.total_tokens),
+                        compact_tokens(ledger.budget_tokens)
+                    ))
+                    .size(10.5)
+                    .color(color),
+                );
+                ui.add(
+                    egui::ProgressBar::new(fraction)
+                        .desired_width(40.0)
+                        .desired_height(4.0)
+                        .fill(color),
+                );
+            });
+        });
+}
+
+fn risk_chip(ui: &mut Ui, theme: &Theme, risk: &str) {
+    let color = match risk.to_ascii_lowercase().as_str() {
+        "critical" | "high" => theme.danger,
+        "medium" => theme.warning,
+        _ => theme.muted,
+    };
+    Frame::new()
+        .fill(color.gamma_multiply(0.12))
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(6, 1))
+        .show(ui, |ui| {
+            ui.label(
+                RichText::new(risk.to_ascii_uppercase())
+                    .size(9.5)
+                    .color(color),
+            );
+        });
+}
+
+pub fn draw_diff(ui: &mut Ui, diff: &str, theme: &Theme) {
+    Frame::new()
+        .fill(theme.code_bg)
+        .stroke(Stroke::new(1.0_f32, theme.border))
+        .corner_radius(8)
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            for line in diff.lines() {
+                let color = if line.starts_with("+++") || line.starts_with("---") {
+                    theme.muted
+                } else if line.starts_with('+') {
+                    theme.success
+                } else if line.starts_with('-') {
+                    theme.danger
+                } else if line.starts_with("@@") {
+                    theme.accent
+                } else {
+                    theme.text
+                };
+                ui.add(
+                    Label::new(RichText::new(line).monospace().size(11.5).color(color))
+                        .selectable(true)
+                        .wrap_mode(egui::TextWrapMode::Extend),
+                );
+            }
+        });
+}
+
+fn detail_row(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
+    ui.label(RichText::new(label).size(11.5).color(theme.muted));
+    ui.add(
+        Label::new(
+            RichText::new(value)
+                .monospace()
+                .size(11.5)
+                .color(theme.text),
+        )
+        .wrap()
+        .selectable(true),
+    );
+    ui.end_row();
+}
+
+fn context_panel(ui: &mut Ui, theme: &Theme, context: &ContextLedgerResult) {
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{} / {} tokens",
+                context.total_tokens, context.budget_tokens
+            ))
+            .size(15.0)
+            .color(theme.text),
+        );
+        if context.untrimmed_tokens > context.total_tokens {
+            ui.label(
+                RichText::new(format!(
+                    "untrimmed {}",
+                    compact_tokens(context.untrimmed_tokens)
+                ))
+                .small()
+                .color(theme.warning),
+            );
+        }
+        if context.trimmed > 0 {
+            ui.label(
+                RichText::new(format!("{} trimmed", context.trimmed))
+                    .small()
+                    .color(theme.muted),
+            );
+        }
+    });
+    let fraction = if context.budget_tokens == 0 {
+        0.0
+    } else {
+        (context.total_tokens as f32 / context.budget_tokens as f32).clamp(0.0, 1.0)
+    };
+    ui.add(
+        egui::ProgressBar::new(fraction)
+            .desired_width(440.0)
+            .fill(if fraction > 0.85 {
+                theme.warning
+            } else {
+                theme.accent
+            }),
+    );
+    if context.cache.prompt_tokens > 0 {
+        let ratio =
+            context.cache.cache_read_tokens as f64 / context.cache.prompt_tokens.max(1) as f64;
+        ui.label(
+            RichText::new(format!(
+                "cache read {:.0}% · {} steps",
+                ratio * 100.0,
+                context.cache.steps
+            ))
+            .small()
+            .color(theme.muted),
+        );
+    }
+    ui.add_space(4.0);
+    egui::Grid::new("eix-context-sectors")
+        .num_columns(4)
+        .striped(true)
+        .show(ui, |ui| {
+            ui.label(RichText::new("sector").small().color(theme.muted));
+            ui.label(RichText::new("tokens").small().color(theme.muted));
+            ui.label(RichText::new("budget").small().color(theme.muted));
+            ui.label(RichText::new("entries").small().color(theme.muted));
+            ui.end_row();
+            for sector in &context.sectors {
+                ui.label(RichText::new(sector.sector.as_str()).small());
+                ui.label(RichText::new(compact_tokens(sector.tokens)).small().color(
+                    if sector.tokens > sector.budget_tokens {
+                        theme.warning
+                    } else {
+                        theme.text
+                    },
+                ));
+                ui.label(
+                    RichText::new(compact_tokens(sector.budget_tokens))
+                        .small()
+                        .color(theme.muted),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{}{}",
+                        sector.entries,
+                        if sector.dropped > 0 {
+                            format!(" ({} dropped)", sector.dropped)
+                        } else {
+                            String::new()
+                        }
+                    ))
+                    .small()
+                    .color(theme.muted),
+                );
+                ui.end_row();
+            }
+        });
+}
+
+fn help_section(ui: &mut Ui, theme: &Theme, title: &str, rows: &[(&str, &str)]) {
+    ui.label(RichText::new(title).strong().color(theme.accent));
+    egui::Grid::new(("eix-help", title))
+        .num_columns(2)
+        .spacing([16.0, 2.0])
+        .show(ui, |ui| {
+            for (key, description) in rows {
+                ui.label(RichText::new(*key).monospace().small().color(theme.text));
+                ui.label(RichText::new(*description).small().color(theme.muted));
+                ui.end_row();
+            }
+        });
+    ui.add_space(8.0);
+}
+
+pub fn compact_tokens(tokens: usize) -> String {
+    if tokens >= 1_000_000 {
+        format!("{:.1}M", tokens as f64 / 1_000_000.0)
+    } else if tokens >= 1_000 {
+        format!("{:.0}k", tokens as f64 / 1_000.0)
+    } else {
+        tokens.to_string()
+    }
+}
+
+pub fn short_model(model: &str) -> String {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    if name.chars().count() > 26 {
+        let short: String = name.chars().take(25).collect();
+        format!("{short}…")
+    } else {
+        name.to_string()
+    }
+}
+
+pub fn short_cwd(cwd: &std::path::Path) -> String {
+    let text = cwd.display().to_string();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = home.to_string_lossy();
+        if let Some(rest) = text.strip_prefix(home.as_ref()) {
+            return format!("~{}", rest);
+        }
+    }
+    if text.chars().count() > 30 {
+        let tail: String = text
+            .chars()
+            .rev()
+            .take(29)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        format!("…{tail}")
+    } else {
+        text
+    }
+}

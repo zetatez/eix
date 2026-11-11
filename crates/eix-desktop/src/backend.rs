@@ -1,0 +1,616 @@
+//! Background command/event pump for the desktop frontend.
+//!
+//! The UI thread stays synchronous; one Tokio runtime owns the socket and
+//! turns high-level commands into JSON-RPC calls. Results and daemon
+//! notifications flow back through a std channel that egui polls each frame.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::mpsc as std_mpsc;
+
+use anyhow::Result;
+use eix_core::{
+    ApprovalDecision, ApprovalInfo, ApprovalListResult, ApprovalScope, AttachResult,
+    ContextLedgerResult, Endpoint, HelloResult, ModelListResult, Notification, Session,
+    SessionList, SessionMode, SessionResult, TodoItem, UndoResult, WorkspaceDiffResult,
+};
+use serde_json::{json, Value};
+use tokio::sync::mpsc;
+
+use crate::client::{ensure_endpoint, NetEvent, Requester};
+
+#[derive(Debug)]
+pub enum Command {
+    RefreshSessions,
+    Attach(String),
+    Create {
+        name: Option<String>,
+        cwd: PathBuf,
+        model: Option<String>,
+        worktree: bool,
+        mode: Option<SessionMode>,
+    },
+    Submit {
+        session_id: String,
+        text: String,
+        images: Vec<String>,
+    },
+    Cancel(String),
+    Approval {
+        session_id: String,
+        approval_id: String,
+        decision: ApprovalDecision,
+        reason: Option<String>,
+        hunks: Option<Vec<usize>>,
+        scope: ApprovalScope,
+    },
+    Answer {
+        session_id: String,
+        input_id: String,
+        answers: BTreeMap<String, Vec<String>>,
+        option_index: Option<usize>,
+    },
+    SetMode {
+        session_id: String,
+        mode: SessionMode,
+    },
+    SetModel {
+        session_id: String,
+        model: Option<String>,
+    },
+    SetInterrupt {
+        session_id: String,
+        policy: eix_core::InterruptPolicy,
+    },
+    ListModels {
+        refresh: bool,
+    },
+    ClearContext(String),
+    CompactContext(String),
+    ContextInfo(String),
+    LoadHistory {
+        session_id: String,
+        before_seq: u64,
+    },
+    Rename {
+        session_id: String,
+        name: String,
+    },
+    SetCwd {
+        session_id: String,
+        path: String,
+    },
+    Archive {
+        session_id: String,
+        archived: bool,
+    },
+    Delete(String),
+    Approvals(Option<String>),
+    Todos(String),
+    Undo(String),
+    Redo(String),
+    Fork {
+        session_id: String,
+        at_seq: Option<u64>,
+        name: Option<String>,
+        worktree: bool,
+    },
+    Export(String),
+    Diff {
+        session_id: String,
+        staged: bool,
+    },
+    DraftGet(String),
+    DraftSet {
+        session_id: String,
+        text: String,
+    },
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Hello(HelloResult),
+    Sessions(Vec<Session>),
+    Attached(Box<AttachResult>),
+    Session(Session),
+    Models(ModelListResult),
+    Context {
+        session_id: String,
+        ledger: Box<ContextLedgerResult>,
+    },
+    Approvals {
+        session_id: Option<String>,
+        approvals: Vec<ApprovalInfo>,
+    },
+    History {
+        session_id: String,
+        events: Vec<eix_core::Event>,
+        has_more: bool,
+    },
+    Todos {
+        session_id: String,
+        items: Vec<TodoItem>,
+    },
+    Undone {
+        session_id: String,
+        redo: bool,
+        result: UndoResult,
+    },
+    Forked(Session),
+    Diff {
+        session_id: String,
+        result: WorkspaceDiffResult,
+    },
+    Exported {
+        session_id: String,
+        json: String,
+    },
+    Draft {
+        session_id: String,
+        text: String,
+    },
+    Notification(Notification),
+    Error {
+        context: String,
+        message: String,
+    },
+    Closed(String),
+}
+
+pub struct Backend {
+    commands: mpsc::UnboundedSender<Command>,
+    events: std_mpsc::Receiver<Event>,
+}
+
+impl Backend {
+    pub fn spawn(endpoint: Endpoint, data_dir: PathBuf, config: Option<PathBuf>) -> Self {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = std_mpsc::channel();
+
+        std::thread::Builder::new()
+            .name("eix-desktop-backend".into())
+            .spawn(move || {
+                let runtime = match tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(runtime) => runtime,
+                    Err(err) => {
+                        let _ = event_tx.send(Event::Error {
+                            context: "runtime".into(),
+                            message: format!("cannot start async runtime: {err}"),
+                        });
+                        return;
+                    }
+                };
+                runtime.block_on(run(endpoint, data_dir, config, command_rx, event_tx));
+            })
+            .expect("cannot spawn backend thread");
+
+        Self {
+            commands: command_tx,
+            events: event_rx,
+        }
+    }
+
+    pub fn send(&self, command: Command) {
+        let _ = self.commands.send(command);
+    }
+
+    pub fn try_recv(&self) -> Option<Event> {
+        self.events.try_recv().ok()
+    }
+}
+
+async fn run(
+    endpoint: Endpoint,
+    data_dir: PathBuf,
+    config: Option<PathBuf>,
+    mut commands: mpsc::UnboundedReceiver<Command>,
+    events: std_mpsc::Sender<Event>,
+) {
+    if let Err(err) = ensure_endpoint(&endpoint, &data_dir, config.as_deref()).await {
+        let _ = events.send(Event::Error {
+            context: "connect".into(),
+            message: format!("{err:#}"),
+        });
+        return;
+    }
+
+    let (requester, mut net) = match Requester::connect(&endpoint).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = events.send(Event::Error {
+                context: "connect".into(),
+                message: format!("{err:#}"),
+            });
+            return;
+        }
+    };
+
+    match requester.request("hello", Value::Null).await {
+        Ok(value) => match serde_json::from_value::<HelloResult>(value) {
+            Ok(hello) => {
+                let _ = events.send(Event::Hello(hello));
+            }
+            Err(err) => {
+                let _ = events.send(Event::Error {
+                    context: "hello".into(),
+                    message: format!("invalid hello response: {err}"),
+                });
+            }
+        },
+        Err(err) => {
+            let _ = events.send(Event::Error {
+                context: "hello".into(),
+                message: format!("{err:#}"),
+            });
+        }
+    }
+
+    loop {
+        tokio::select! {
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                if let Err(err) = dispatch(command, &requester, &events).await {
+                    let _ = events.send(Event::Error {
+                        context: "request".into(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            }
+            event = net.recv() => {
+                match event {
+                    Some(NetEvent::Notification(notification)) => {
+                        if events.send(Event::Notification(notification)).is_err() {
+                            break;
+                        }
+                    }
+                    Some(NetEvent::Closed(reason)) => {
+                        let _ = events.send(Event::Closed(reason));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+        }
+    }
+}
+
+async fn dispatch(
+    command: Command,
+    requester: &Requester,
+    events: &std_mpsc::Sender<Event>,
+) -> Result<()> {
+    match command {
+        Command::RefreshSessions => {
+            let value = requester.request("session.list", Value::Null).await?;
+            let list: SessionList = serde_json::from_value(value)?;
+            let _ = events.send(Event::Sessions(list.sessions));
+        }
+        Command::Attach(session_id) => {
+            let value = requester
+                .request(
+                    "session.attach",
+                    json!({ "session_id": session_id, "tail": 1000 }),
+                )
+                .await?;
+            let attached: AttachResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Attached(Box::new(attached)));
+        }
+        Command::Create {
+            name,
+            cwd,
+            model,
+            worktree,
+            mode,
+        } => {
+            let value = requester
+                .request(
+                    "session.create",
+                    json!({
+                        "cwd": cwd,
+                        "name": name,
+                        "model": model,
+                        "worktree": worktree,
+                        "mode": mode,
+                    }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::Submit {
+            session_id,
+            text,
+            images,
+        } => {
+            let value = requester
+                .request(
+                    "session.submit",
+                    json!({
+                        "session_id": session_id,
+                        "text": text,
+                        "images": images,
+                    }),
+                )
+                .await?;
+            let result: eix_core::SubmitResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::Cancel(session_id) => {
+            let value = requester
+                .request("session.cancel", json!({ "session_id": session_id }))
+                .await?;
+            let _: eix_core::CancelResult = serde_json::from_value(value)?;
+        }
+        Command::Approval {
+            session_id,
+            approval_id,
+            decision,
+            reason,
+            hunks,
+            scope,
+        } => {
+            let value = requester
+                .request(
+                    "approval.respond",
+                    json!({
+                        "session_id": session_id,
+                        "approval_id": approval_id,
+                        "decision": decision,
+                        "reason": reason,
+                        "hunks": hunks,
+                        "scope": scope,
+                    }),
+                )
+                .await?;
+            let _: eix_core::ApprovalResult = serde_json::from_value(value)?;
+        }
+        Command::Answer {
+            session_id,
+            input_id,
+            answers,
+            option_index,
+        } => {
+            let value = requester
+                .request(
+                    "input.respond",
+                    json!({
+                        "session_id": session_id,
+                        "input_id": input_id,
+                        "answers": answers,
+                        "option_index": option_index,
+                    }),
+                )
+                .await?;
+            let _: eix_core::InputResult = serde_json::from_value(value)?;
+        }
+        Command::SetMode { session_id, mode } => {
+            let value = requester
+                .request(
+                    "session.mode",
+                    json!({ "session_id": session_id, "mode": mode, "temporary": false }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::SetModel { session_id, model } => {
+            let value = requester
+                .request(
+                    "session.model",
+                    json!({ "session_id": session_id, "model": model }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::SetInterrupt { session_id, policy } => {
+            let value = requester
+                .request(
+                    "session.interrupt",
+                    json!({ "session_id": session_id, "policy": policy }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::ListModels { refresh } => {
+            let value = requester
+                .request("model.list", json!({ "refresh": refresh }))
+                .await?;
+            let result: ModelListResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Models(result));
+        }
+        Command::ClearContext(session_id) => {
+            let value = requester
+                .request("context.clear", json!({ "session_id": session_id }))
+                .await?;
+            let result: ContextLedgerResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Context {
+                session_id,
+                ledger: Box::new(result),
+            });
+        }
+        Command::CompactContext(session_id) => {
+            let value = requester
+                .request(
+                    "context.compact",
+                    json!({ "session_id": session_id, "generate": true }),
+                )
+                .await?;
+            let _: eix_core::ContextCompactResult = serde_json::from_value(value)?;
+        }
+        Command::ContextInfo(session_id) => {
+            let value = requester
+                .request("context.info", json!({ "session_id": session_id }))
+                .await?;
+            let result: ContextLedgerResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Context {
+                session_id,
+                ledger: Box::new(result),
+            });
+        }
+        Command::LoadHistory {
+            session_id,
+            before_seq,
+        } => {
+            let value = requester
+                .request(
+                    "session.events",
+                    json!({
+                        "session_id": session_id,
+                        "before_seq": before_seq,
+                        "limit": 500,
+                    }),
+                )
+                .await?;
+            let result: eix_core::EventsResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::History {
+                session_id,
+                events: result.events,
+                has_more: result.has_more,
+            });
+        }
+        Command::Rename { session_id, name } => {
+            let value = requester
+                .request(
+                    "session.rename",
+                    json!({ "session_id": session_id, "name": name }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::SetCwd { session_id, path } => {
+            let value = requester
+                .request(
+                    "session.cd",
+                    json!({ "session_id": session_id, "path": path }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::Archive {
+            session_id,
+            archived,
+        } => {
+            let value = requester
+                .request(
+                    "session.archive",
+                    json!({ "session_id": session_id, "archived": archived }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Session(result.session));
+        }
+        Command::Delete(session_id) => {
+            requester
+                .request("session.delete", json!({ "session_id": session_id }))
+                .await?;
+        }
+        Command::Approvals(session_id) => {
+            let value = requester
+                .request("approval.list", json!({ "session_id": session_id }))
+                .await?;
+            let result: ApprovalListResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Approvals {
+                session_id,
+                approvals: result.approvals,
+            });
+        }
+        Command::Todos(session_id) => {
+            let value = requester
+                .request("session.todos", json!({ "session_id": session_id }))
+                .await?;
+            let result: eix_core::TodoList = serde_json::from_value(value)?;
+            let _ = events.send(Event::Todos {
+                session_id,
+                items: result.items,
+            });
+        }
+        Command::Undo(session_id) => {
+            let value = requester
+                .request("session.undo", json!({ "session_id": session_id }))
+                .await?;
+            let result: UndoResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Undone {
+                session_id,
+                redo: false,
+                result,
+            });
+        }
+        Command::Redo(session_id) => {
+            let value = requester
+                .request("session.redo", json!({ "session_id": session_id }))
+                .await?;
+            let result: UndoResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Undone {
+                session_id,
+                redo: true,
+                result,
+            });
+        }
+        Command::Fork {
+            session_id,
+            at_seq,
+            name,
+            worktree,
+        } => {
+            let value = requester
+                .request(
+                    "session.fork",
+                    json!({
+                        "session_id": session_id,
+                        "at_seq": at_seq,
+                        "name": name,
+                        "worktree": worktree,
+                    }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Forked(result.session));
+        }
+        Command::Export(session_id) => {
+            let value = requester
+                .request("session.export", json!({ "session_id": session_id }))
+                .await?;
+            let result: eix_core::SessionExportResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Exported {
+                session_id,
+                json: result.json,
+            });
+        }
+        Command::Diff { session_id, staged } => {
+            let value = requester
+                .request(
+                    "session.diff",
+                    json!({ "session_id": session_id, "staged": staged }),
+                )
+                .await?;
+            let result: WorkspaceDiffResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Diff { session_id, result });
+        }
+        Command::DraftGet(session_id) => {
+            let value = requester
+                .request("draft.get", json!({ "session_id": session_id }))
+                .await?;
+            let result: eix_core::DraftResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::Draft {
+                session_id,
+                text: result.text,
+            });
+        }
+        Command::DraftSet { session_id, text } => {
+            requester
+                .request(
+                    "draft.set",
+                    json!({ "session_id": session_id, "text": text }),
+                )
+                .await?;
+        }
+    }
+    Ok(())
+}
