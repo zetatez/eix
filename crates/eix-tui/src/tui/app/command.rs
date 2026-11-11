@@ -301,7 +301,7 @@ impl App {
                 true
             }
             "approvals" => {
-                self.open_inbox();
+                self.open_inbox(tx);
                 true
             }
             "project" => {

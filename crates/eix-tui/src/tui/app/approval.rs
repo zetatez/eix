@@ -384,6 +384,7 @@ impl App {
             session_id,
             input_id,
             answers,
+            option_index: None,
         });
     }
 

@@ -333,6 +333,28 @@ impl App {
                         event.kind,
                         EventKind::InputRequired | EventKind::InputAnswered
                     );
+                    // A card answered in another pane, session or client must
+                    // leave the open inbox without a manual refresh. The event
+                    // carries the id, so this works even when the owning session
+                    // was never opened as a pane.
+                    let resolved_card = match event.kind {
+                        EventKind::ApprovalResolved => {
+                            serde_json::from_value::<eix_core::ApprovalResolvedPayload>(
+                                event.payload.clone(),
+                            )
+                            .ok()
+                            .map(|payload| payload.approval_id)
+                        }
+                        EventKind::InputAnswered => serde_json::from_value::<
+                            eix_core::InputAnsweredPayload,
+                        >(event.payload.clone())
+                        .ok()
+                        .map(|payload| payload.input_id),
+                        _ => None,
+                    };
+                    if let Some(card_id) = resolved_card {
+                        self.dismiss_inbox_card(&card_id);
+                    }
                     let Some(view) = self.views.iter_mut().find(|view| view.session.id == id)
                     else {
                         return;

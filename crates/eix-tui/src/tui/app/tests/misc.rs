@@ -858,12 +858,15 @@ fn ctrl_b_f_page_dialog_overlays() {
             .map(|i| InboxItem {
                 session_id: format!("s{i}"),
                 session_name: format!("s{i}"),
+                card_id: format!("c{i}"),
+                options: Vec::new(),
                 tool: "exec_command".into(),
                 summary: format!("item {i}"),
                 kind: PendingKind::Tool,
             })
             .collect(),
         cursor: 0,
+        loading: false,
     });
     app.handle_key(control('f'), &tx);
     assert_eq!(app.inbox.as_ref().unwrap().cursor, 10);
@@ -966,12 +969,15 @@ fn list_overlays_wrap_stepping_past_either_end() {
             .map(|i| InboxItem {
                 session_id: format!("s{i}"),
                 session_name: format!("s{i}"),
+                card_id: format!("c{i}"),
+                options: Vec::new(),
                 tool: "exec_command".into(),
                 summary: format!("item {i}"),
                 kind: PendingKind::Tool,
             })
             .collect(),
         cursor: 0,
+        loading: false,
     });
     app.handle_key(control('k'), &tx);
     assert_eq!(app.inbox.as_ref().unwrap().cursor, 2);
@@ -1105,6 +1111,7 @@ fn multi_question_tabs_submit_one_answer_map() {
             session_id,
             input_id,
             answers,
+            option_index: _,
         } => {
             assert_eq!(session_id, "s1");
             assert_eq!(input_id, "i1");

@@ -1074,6 +1074,10 @@ pub struct ProjectInboxItem {
     pub id: String,
     pub tool: String,
     pub summary: String,
+    /// Selectable answers for an `input` item, in the order the model prefers
+    /// them. Empty for cards that are confirmed with yes/no.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
     #[serde(default)]
     pub created_ms: i64,
     /// Waiting behind the card shown for its session.

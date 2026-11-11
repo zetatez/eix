@@ -420,6 +420,241 @@ fn inbox_lists_and_answers_pending_approvals() {
     assert!(app.inbox.is_none());
 }
 
+fn project_row(session_id: &str, kind: &str, id: &str) -> eix_core::ProjectInboxItem {
+    eix_core::ProjectInboxItem {
+        session_id: session_id.to_string(),
+        session_name: session_id.to_string(),
+        kind: kind.to_string(),
+        id: id.to_string(),
+        tool: "exec_command".to_string(),
+        summary: "python3 -c 'import matplotlib'".to_string(),
+        options: Vec::new(),
+        created_ms: 0,
+        queued: false,
+    }
+}
+
+/// A coordinator pane whose project has a worker blocked on an approval that
+/// this client never attached to.
+fn coordinator_with_worker_card() -> (
+    App,
+    UnboundedSender<Command>,
+    tokio::sync::mpsc::UnboundedReceiver<Command>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let mut coordinator = Session::new("coord", "coordinator", "/tmp");
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.project_id = Some("prj_1".into());
+    app.views.push(SessionView::new(coordinator, Vec::new()));
+    let mut worker = Session::new("090cc8c8", "worker", "/tmp");
+    worker.project_id = Some("prj_1".into());
+    app.views.push(SessionView::new(worker, Vec::new()));
+    app.sessions = app.views.iter().map(|view| view.session.clone()).collect();
+    app.focused = 0;
+    app.connected = true;
+    (app, tx, rx)
+}
+
+#[test]
+fn the_inbox_lists_a_worker_card_this_client_never_attached_to() {
+    let (mut app, tx, _rx) = coordinator_with_worker_card();
+    app.run_action("approvals", &tx);
+
+    // Nothing is cached locally: the worker's pane was never opened.
+    assert!(app.approvals.is_empty());
+    // The daemon's project projection is what fills the popup.
+    app.handle_event(
+        Event::Inbox(eix_core::ProjectInboxResult {
+            project_id: "prj_1".into(),
+            items: vec![project_row("090cc8c8", "tool", "a1")],
+            queued: 0,
+        }),
+        &tx,
+    );
+
+    let inbox = app.inbox.as_ref().expect("inbox stays open");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].session_id, "090cc8c8");
+    assert_eq!(inbox.items[0].card_id, "a1");
+    assert!(!inbox.loading);
+    assert_eq!(
+        app.status,
+        "approvals · Enter opens · y/n answer · Esc closes"
+    );
+}
+
+#[test]
+fn inbox_opens_the_project_list_when_the_session_belongs_to_a_project() {
+    let (mut app, tx, mut rx) = coordinator_with_worker_card();
+    app.run_action("approvals", &tx);
+    match rx.try_recv().expect("inbox request") {
+        Command::InboxList { project_id } => assert_eq!(project_id, "prj_1"),
+        _ => panic!("expected a project inbox request"),
+    }
+    assert!(app.inbox.as_ref().expect("inbox").loading);
+}
+
+#[test]
+fn answering_from_the_inbox_uses_the_card_id_and_not_the_local_cache() {
+    let (mut app, tx, mut rx) = coordinator_with_worker_card();
+    app.run_action("approvals", &tx);
+    app.handle_event(
+        Event::Inbox(eix_core::ProjectInboxResult {
+            project_id: "prj_1".into(),
+            items: vec![project_row("090cc8c8", "tool", "a1")],
+            queued: 0,
+        }),
+        &tx,
+    );
+    let _ = rx.try_recv();
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    match rx.try_recv().expect("approval command") {
+        Command::Approval {
+            session_id,
+            approval_id,
+            decision,
+            ..
+        } => {
+            assert_eq!(session_id, "090cc8c8");
+            assert_eq!(approval_id, "a1");
+            assert_eq!(decision, ApprovalDecision::Approve);
+        }
+        _ => panic!("expected an approval command"),
+    }
+}
+
+#[test]
+fn a_resolution_event_removes_the_card_the_coordinator_is_showing() {
+    let (mut app, tx, _rx) = coordinator_with_worker_card();
+    app.run_action("approvals", &tx);
+    app.handle_event(
+        Event::Inbox(eix_core::ProjectInboxResult {
+            project_id: "prj_1".into(),
+            items: vec![
+                project_row("090cc8c8", "tool", "a1"),
+                project_row("090cc8c8", "tool", "a2"),
+            ],
+            queued: 0,
+        }),
+        &tx,
+    );
+
+    // Answered in the worker's own pane (or another client): the resolution
+    // event names the card, and no refresh is needed.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(SessionEvent::new(
+                "090cc8c8",
+                3,
+                EventKind::ApprovalResolved,
+                serde_json::json!({
+                    "approval_id": "a1",
+                    "call_id": "c1",
+                    "decision": "approve",
+                }),
+            ))
+            .unwrap(),
+        )),
+        &tx,
+    );
+
+    let inbox = app
+        .inbox
+        .as_ref()
+        .expect("popup stays for the remaining card");
+    assert_eq!(inbox.items.len(), 1);
+    assert_eq!(inbox.items[0].card_id, "a2");
+
+    // Resolving the last card closes the popup.
+    app.handle_event(
+        Event::Notification(eix_core::Notification::new(
+            "session.event",
+            serde_json::to_value(SessionEvent::new(
+                "090cc8c8",
+                4,
+                EventKind::ApprovalResolved,
+                serde_json::json!({
+                    "approval_id": "a2",
+                    "call_id": "c2",
+                    "decision": "cancelled",
+                }),
+            ))
+            .unwrap(),
+        )),
+        &tx,
+    );
+    assert!(app.inbox.is_none(), "the popup closes with its last card");
+}
+
+#[test]
+fn escape_dismisses_the_inbox_without_answering() {
+    let (mut app, tx, mut rx) = coordinator_with_worker_card();
+    app.run_action("approvals", &tx);
+    app.handle_event(
+        Event::Inbox(eix_core::ProjectInboxResult {
+            project_id: "prj_1".into(),
+            items: vec![project_row("090cc8c8", "tool", "a1")],
+            queued: 0,
+        }),
+        &tx,
+    );
+    let _ = rx.try_recv();
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.inbox.is_none());
+    assert!(
+        rx.try_recv().is_err(),
+        "Esc must not send an answer for the card"
+    );
+}
+
+#[test]
+fn a_question_card_is_answered_with_one_of_its_options() {
+    let (mut app, tx, mut rx) = coordinator_with_worker_card();
+    app.run_action("approvals", &tx);
+    let mut question = project_row("090cc8c8", "input", "i1");
+    question.tool = "input".into();
+    question.options = vec!["SQLite".into(), "Postgres".into()];
+    app.handle_event(
+        Event::Inbox(eix_core::ProjectInboxResult {
+            project_id: "prj_1".into(),
+            items: vec![question],
+            queued: 0,
+        }),
+        &tx,
+    );
+    let _ = rx.try_recv();
+    assert!(matches!(
+        app.inbox.as_ref().expect("inbox").items[0].kind,
+        PendingKind::Question
+    ));
+
+    // `y` cannot answer a question: it needs one of the offered options.
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(
+        rx.try_recv().is_err(),
+        "a yes/no must not answer a question"
+    );
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE), &tx);
+    match rx.try_recv().expect("input command") {
+        Command::Input {
+            session_id,
+            input_id,
+            option_index,
+            ..
+        } => {
+            assert_eq!(session_id, "090cc8c8");
+            assert_eq!(input_id, "i1");
+            assert_eq!(option_index, Some(1));
+        }
+        _ => panic!("expected an input command"),
+    }
+}
+
 #[test]
 fn diff_review_answers_the_approval() {
     let (mut app, tx, mut rx) = app_with_diff(Some("@@ -1 +1 @@\n-x\n+y\n"));

@@ -1895,6 +1895,7 @@ fn input_keys_pick_options_and_enter_answers() {
             session_id,
             input_id,
             answers,
+            option_index: _,
         } => {
             assert_eq!(session_id, "s1");
             assert_eq!(input_id, "i1");

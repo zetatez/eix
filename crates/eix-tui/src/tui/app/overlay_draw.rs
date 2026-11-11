@@ -475,6 +475,7 @@ impl App {
             let kind = match item.kind {
                 PendingKind::Tool => "tool",
                 PendingKind::Patch => "patch",
+                PendingKind::Question => "q&a",
             };
             let label = format!(
                 "{marker}{:<20} {:<5} {:<14} {}",
@@ -494,16 +495,21 @@ impl App {
         }
         lines.push(Line::from(Span::styled(
             truncate(
-                " Enter open · y approve · n deny · j/k select · Esc close ",
+                " Enter open · y approve · n deny · 1-9 answer · j/k select · Esc close ",
                 inner,
             ),
             Style::default().fg(composer_muted(self.theme)),
         )));
 
+        let title = if inbox.loading {
+            format!(" approvals · loading · {} cached ", inbox.items.len())
+        } else {
+            format!(" approvals · {} ", inbox.items.len())
+        };
         let block = Block::default()
             .borders(Borders::ALL)
             .border_style(Style::default().fg(composer_warn(self.theme)))
-            .title(format!(" approvals · {} ", inbox.items.len()));
+            .title(title);
         frame.render_widget(
             Paragraph::new(lines)
                 .block(block)

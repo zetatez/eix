@@ -1801,6 +1801,9 @@ enum PendingKind {
     Tool,
     /// A staged `apply_patch` proposal; the turn has already continued.
     Patch,
+    /// A `request_user_input` question. It needs an option, not a yes/no, so
+    /// the inbox opens the owning session to answer it.
+    Question,
 }
 
 /// Marker appended to cards where the daemon refuses a persistent "Always"
@@ -2154,11 +2157,20 @@ struct BtwView {
 struct InboxView {
     items: Vec<InboxItem>,
     cursor: usize,
+    /// True until the daemon's project-wide list lands; the cached rows stay
+    /// visible meanwhile so opening the popup is never a blank frame.
+    loading: bool,
 }
 
 struct InboxItem {
     session_id: String,
     session_name: String,
+    /// Id to answer with: `approval_id` for a tool or patch card, `input_id`
+    /// for a question.
+    card_id: String,
+    /// Selectable answers of a question card, in the model's preferred order.
+    /// Empty for cards answered with yes/no.
+    options: Vec<String>,
     tool: String,
     summary: String,
     kind: PendingKind,

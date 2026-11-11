@@ -1571,6 +1571,9 @@ impl App {
                     }
                 }
             }
+            Event::Inbox(result) => {
+                self.set_inbox_rows(result.items);
+            }
             Event::Processes { session_id, result } => {
                 if let Some(view) = &mut self.process_view {
                     if view.session_id == session_id {

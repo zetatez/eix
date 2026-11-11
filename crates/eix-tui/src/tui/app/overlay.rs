@@ -201,9 +201,10 @@ impl App {
         let _ = tx.send(Command::ProcessList { session_id });
     }
 
-    /// Open the cross-session approvals inbox from the approvals the TUI has
-    /// already seen; answering updates the per-session cards as usual.
-    pub(super) fn open_inbox(&mut self) {
+    /// Open the project-wide approvals inbox. The cached cards give it content
+    /// immediately; the daemon's list then replaces them with every card in the
+    /// project, including workers whose pane is not open.
+    pub(super) fn open_inbox(&mut self, tx: &UnboundedSender<Command>) {
         let mut items: Vec<InboxItem> = self
             .approvals
             .iter()
@@ -217,6 +218,8 @@ impl App {
                 InboxItem {
                     session_id: session_id.clone(),
                     session_name,
+                    card_id: pending.approval_id.clone(),
+                    options: Vec::new(),
                     tool: pending.tool.clone(),
                     summary: pending.summary.clone(),
                     kind: pending.kind,
@@ -224,12 +227,82 @@ impl App {
             })
             .collect();
         items.sort_by(|a, b| a.session_name.cmp(&b.session_name));
-        if items.is_empty() {
-            self.status = "no pending approvals".into();
+        self.inbox = Some(InboxView {
+            items,
+            cursor: 0,
+            loading: true,
+        });
+        // Only a session that belongs to a project has a project-wide list to
+        // ask for; otherwise the cached cards are all there is.
+        if let Some(project_id) = self
+            .focused_view()
+            .and_then(|view| view.session.project_id.clone())
+        {
+            let _ = tx.send(Command::InboxList { project_id });
+        } else if let Some(inbox) = self.inbox.as_mut() {
+            inbox.loading = false;
+        }
+        self.status = "approvals · Enter opens · y/n answer · Esc closes".into();
+    }
+
+    /// Replace the inbox rows with the daemon's project-wide list. The daemon
+    /// is the only source of truth for which cards are pending, so this both
+    /// adds workers whose pane was never opened and drops cards answered from
+    /// another session or client.
+    pub(super) fn set_inbox_rows(&mut self, rows: Vec<eix_core::ProjectInboxItem>) {
+        let selected = self
+            .inbox
+            .as_ref()
+            .and_then(|inbox| inbox.items.get(inbox.cursor))
+            .map(|item| item.card_id.clone());
+        let Some(inbox) = self.inbox.as_mut() else {
+            // The popup closed while the request was in flight.
+            return;
+        };
+        inbox.items = rows
+            .into_iter()
+            .map(|row| InboxItem {
+                kind: match row.kind.as_str() {
+                    "patch" => PendingKind::Patch,
+                    "input" => PendingKind::Question,
+                    _ => PendingKind::Tool,
+                },
+                session_id: row.session_id,
+                session_name: row.session_name,
+                card_id: row.id,
+                options: row.options,
+                tool: row.tool,
+                summary: row.summary,
+            })
+            .collect();
+        // Keep the highlight on the same card when it is still pending, so a
+        // refresh cannot move the answer key under the user's finger.
+        inbox.cursor = selected
+            .and_then(|selected| inbox.items.iter().position(|item| item.card_id == selected))
+            .unwrap_or_else(|| inbox.cursor.min(inbox.items.len().saturating_sub(1)));
+        inbox.loading = false;
+    }
+
+    /// Drop one card from the open inbox. A card answered or cancelled
+    /// elsewhere must leave the popup without a refresh, and the popup closes
+    /// once its last row is gone.
+    pub(super) fn dismiss_inbox_card(&mut self, card_id: &str) {
+        let Some(inbox) = self.inbox.as_mut() else {
+            return;
+        };
+        let Some(index) = inbox.items.iter().position(|item| item.card_id == card_id) else {
+            return;
+        };
+        inbox.items.remove(index);
+        if inbox.items.is_empty() {
+            self.inbox = None;
+            self.status = "approvals: nothing pending".into();
             return;
         }
-        self.inbox = Some(InboxView { items, cursor: 0 });
-        self.status = "approvals · Enter opens · y/n answer · Esc closes".into();
+        if inbox.cursor >= index && inbox.cursor > 0 {
+            inbox.cursor -= 1;
+        }
+        inbox.cursor = inbox.cursor.min(inbox.items.len() - 1);
     }
 
     pub(super) fn handle_inbox_key(&mut self, key: KeyEvent, tx: &UnboundedSender<Command>) {
@@ -268,6 +341,40 @@ impl App {
                     inbox.cursor = (cursor + 10).min(len.saturating_sub(1));
                 }
             }
+            KeyCode::Char(digit @ '1'..='9')
+                if self
+                    .inbox
+                    .as_ref()
+                    .and_then(|inbox| inbox.items.get(cursor))
+                    .is_some_and(|item| {
+                        item.kind == PendingKind::Question && !item.options.is_empty()
+                    }) =>
+            {
+                // A question is answered with one of the options the model
+                // offered. `option_index` targets the first question, which is
+                // the one the popup summarises, and the worker call proceeds
+                // exactly as if the option had been picked in its own pane.
+                let index = digit as usize - '1' as usize;
+                let Some(item) = self
+                    .inbox
+                    .as_ref()
+                    .and_then(|inbox| inbox.items.get(cursor))
+                else {
+                    return;
+                };
+                let Some(option) = item.options.get(index) else {
+                    return;
+                };
+                let session_id = item.session_id.clone();
+                let input_id = item.card_id.clone();
+                self.status = format!("answering {option}…");
+                let _ = tx.send(Command::Input {
+                    session_id,
+                    input_id,
+                    answers: std::collections::BTreeMap::new(),
+                    option_index: Some(index),
+                });
+            }
             KeyCode::Char('y') | KeyCode::Char('n') => {
                 let Some(item) = self
                     .inbox
@@ -277,12 +384,34 @@ impl App {
                     return;
                 };
                 let session_id = item.session_id.clone();
+                let card_id = item.card_id.clone();
+                let kind = item.kind;
+                if kind == PendingKind::Question {
+                    // A question needs an option, not a yes/no. Sending one
+                    // here would answer with an empty map the daemon rejects.
+                    self.status = "that card is a question · press 1-9 to pick its option".into();
+                    return;
+                }
+                // Answer with the card's own id instead of the cached
+                // per-session card: the owning pane may never have been
+                // opened, so there is no local copy to read it from.
                 let decision = if key.code == KeyCode::Char('y') {
                     ApprovalDecision::Approve
                 } else {
                     ApprovalDecision::Deny
                 };
-                self.respond_approval_for(&session_id, decision, None, None, tx);
+                self.status = match decision {
+                    ApprovalDecision::Approve => "approving…",
+                    _ => "denying…",
+                }
+                .into();
+                let _ = tx.send(Command::Approval {
+                    session_id,
+                    approval_id: card_id,
+                    decision,
+                    hunks: None,
+                    reason: None,
+                });
             }
             KeyCode::Enter => {
                 let session_id = self
@@ -1646,7 +1775,7 @@ impl App {
             "skills" => self.open_picker(PickerKind::Skills, tx),
             "colorscheme" => self.open_picker(PickerKind::Themes, tx),
             "processes" => self.open_processes(tx),
-            "approvals" => self.open_inbox(),
+            "approvals" => self.open_inbox(tx),
             "mcp" => self.open_picker(PickerKind::Mcp, tx),
             "todos" => self.open_picker(PickerKind::Todos, tx),
             "tasks" => self.open_picker(PickerKind::Tasks, tx),

@@ -1341,6 +1341,7 @@ impl Daemon {
             PendingInput {
                 input_id: input_id.clone(),
                 questions: questions.clone(),
+                created_ms: now_ms(),
                 responder,
             },
         );
@@ -1884,6 +1885,10 @@ impl Daemon {
     pub(super) async fn clear_approvals(&self, host_id: &str, reason: &str) {
         let displayed = self.approvals.lock().await.remove(host_id);
         let queued = self.approval_queue.lock().await.remove(host_id);
+        // A question blocks the turn exactly like an approval, so it must not
+        // outlive the turn that raised it. Dropping the responder releases the
+        // waiter, which then reports the `reason` as its unanswered outcome.
+        self.inputs.lock().await.remove(host_id);
         let deny = || ApprovalReply {
             decision: ApprovalDecision::Deny,
             reason: Some(reason.to_string()),

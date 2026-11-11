@@ -127,19 +127,23 @@ impl Daemon {
                 ApprovalDecision::Approve | ApprovalDecision::Always => "approve",
                 ApprovalDecision::Deny => "deny",
             };
-            self.resolve_approval(
-                &session_id,
-                &pending_id,
-                ApprovalReply {
-                    decision,
-                    reason,
-                    patch_ops: None,
-                    scope,
-                },
-                outcome,
-            )
-            .await;
-            return Ok(ApprovalResult { accepted: true });
+            // The removal inside `resolve_approval` is the arbitration point:
+            // two clients answering at once both read the card above, but only
+            // the one whose removal succeeds may report `accepted`.
+            let accepted = self
+                .resolve_approval(
+                    &session_id,
+                    &pending_id,
+                    ApprovalReply {
+                        decision,
+                        reason,
+                        patch_ops: None,
+                        scope,
+                    },
+                    outcome,
+                )
+                .await;
+            return Ok(ApprovalResult { accepted });
         }
         // No blocking tool call: the id must belong to a staged patch.
         let result = self
@@ -386,6 +390,7 @@ impl Daemon {
                 id: approval_id,
                 tool,
                 summary,
+                options: Vec::new(),
                 created_ms,
                 queued: false,
             });
@@ -403,26 +408,54 @@ impl Daemon {
                 id: patch.patch_id,
                 tool: patch.tool,
                 summary: patch.label,
+                options: Vec::new(),
                 created_ms: patch.created_ms,
                 queued: false,
             });
         }
         for session in &sessions {
-            let Some((input_id, first_question)) = ({
+            let Some((input_id, first_question, question_count, created_ms)) = ({
                 let inputs = self.inputs.lock().await;
                 inputs.get(&session.id).map(|pending| {
                     (
                         pending.input_id.clone(),
-                        pending
-                            .questions
-                            .first()
-                            .map(|question| question.question.clone()),
+                        pending.questions.first().cloned(),
+                        pending.questions.len(),
+                        pending.created_ms,
                     )
                 })
             }) else {
                 continue;
             };
-            let summary = first_question.unwrap_or_else(|| "question".to_string());
+            let summary = first_question
+                .as_ref()
+                .map(|question| {
+                    let header = question.header.trim();
+                    if header.is_empty() {
+                        question.question.clone()
+                    } else {
+                        format!("{header}: {}", question.question)
+                    }
+                })
+                .unwrap_or_else(|| "question".to_string());
+            // The popup shows the same choices the session view offers, so a
+            // coordinator can answer without opening the worker's pane. Only a
+            // single question can be answered that way: `option_index` answers
+            // one question, while the daemon requires an answer for every one,
+            // so a multi-question card must be opened and answered in full.
+            let options: Vec<String> = if question_count == 1 {
+                first_question
+                    .map(|question| {
+                        question
+                            .options
+                            .into_iter()
+                            .map(|option| option.label)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             items.push(eix_core::ProjectInboxItem {
                 session_id: session.id.clone(),
                 session_name: session.name.clone(),
@@ -454,6 +487,7 @@ impl Daemon {
                         id: request.payload.approval_id.clone(),
                         tool: request.payload.tool.clone(),
                         summary: request.payload.summary.clone(),
+                        options: Vec::new(),
                         created_ms: request.payload.created_ms,
                         queued: true,
                     });

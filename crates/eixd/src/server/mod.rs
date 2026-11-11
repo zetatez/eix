@@ -1780,6 +1780,9 @@ struct PendingInput {
     /// Questions in request order; used to validate answer keys and to map
     /// the legacy `option_index` shortcut onto the first question.
     questions: Vec<eix_core::InputQuestion>,
+    /// When the card was raised, so a project-wide list orders it with the
+    /// approval cards instead of jumping to the top on every read.
+    created_ms: i64,
     responder: oneshot::Sender<std::collections::BTreeMap<String, Vec<String>>>,
 }
 

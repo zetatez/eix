@@ -313,11 +313,19 @@ pub enum Command {
         hunks: Option<Vec<usize>>,
         reason: Option<String>,
     },
+    /// List the pending cards of a project, so the inbox shows a worker whose
+    /// pane is not open instead of only the cards this client already saw.
+    InboxList {
+        project_id: String,
+    },
     /// Answer an `ask_user` question with the option at `option_index`.
     Input {
         session_id: String,
         input_id: String,
         answers: std::collections::BTreeMap<String, Vec<String>>,
+        /// Legacy single-question shortcut for a card answered from the inbox,
+        /// where the question id is not carried.
+        option_index: Option<usize>,
     },
     ProcessList {
         session_id: String,
@@ -447,6 +455,7 @@ impl Command {
             Self::Submit { .. } => "submit",
             Self::Abort(_) => "abort",
             Self::Approval { .. } => "approval",
+            Self::InboxList { .. } => "inbox",
             Self::Input { .. } => "answer",
             Self::ProcessList { .. } => "processes",
             Self::ProcessOutput { .. } => "process output",
@@ -518,6 +527,8 @@ pub enum Event {
         approval_id: String,
         accepted: bool,
     },
+    /// One project's pending cards, newest last.
+    Inbox(eix_core::ProjectInboxResult),
     InputResponded {
         accepted: bool,
     },
@@ -1725,10 +1736,21 @@ async fn dispatch(
                 },
             )
         }
+        Command::InboxList { project_id } => {
+            // The daemon already projects every session in the project into one
+            // list; the inbox reads it instead of accumulating its own copy from
+            // whichever panes this client happened to attach to.
+            let value = requester
+                .request("project.inbox", json!({ "project_id": project_id }))
+                .await?;
+            let result: eix_core::ProjectInboxResult = decode(value)?;
+            send(events, Event::Inbox(result))
+        }
         Command::Input {
             session_id,
             input_id,
             answers,
+            option_index,
         } => {
             let value = requester
                 .request(
@@ -1737,6 +1759,7 @@ async fn dispatch(
                         "session_id": session_id,
                         "input_id": input_id,
                         "answers": answers,
+                        "option_index": option_index,
                     }),
                 )
                 .await?;
