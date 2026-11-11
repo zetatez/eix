@@ -1504,6 +1504,8 @@ enum PickerKind {
     Todos,
     /// Routed tasks of the focused session's project.
     Tasks,
+    /// Search the project coordinators and open one.
+    Coordinators,
     /// Rows provided by a plugin through `ui/pick`.
     Plugin,
     /// Pick the user message to fork before.
@@ -1549,6 +1551,7 @@ impl PickerKind {
             Self::Images => Some(eix_core::KIND_IMAGES),
             Self::Grep => Some(eix_core::KIND_GREP),
             Self::Git => Some(eix_core::KIND_GIT),
+            Self::Coordinators => None,
             Self::Sessions
             | Self::Projects
             | Self::Commands
@@ -1625,6 +1628,7 @@ impl PickerKind {
             Self::Interrupt => "interrupt — when the agent may interrupt you",
             Self::Editor => "editor — prompt key map",
             Self::Diff => "diff — changed files",
+            Self::Coordinators => "coordinators — search a project and open its coordinator",
             Self::GitHelp => "git changes — keys",
         }
     }
@@ -1667,6 +1671,9 @@ impl PickerKind {
             Self::Editor => "Enter apply · ↑/↓ select · Esc close",
             Self::Diff => {
                 "type to search · Space picks a hunk · Enter stages the picks (or opens the file) · Esc close"
+            }
+            Self::Coordinators => {
+                "type to search · Enter opens the coordinator · ↑/↓ select · Esc close"
             }
             Self::GitHelp => "type to search a key · Esc close",
         }
@@ -2538,6 +2545,10 @@ pub struct App {
     /// Per-project workload from the same `session.list` answer, so a
     /// `/projects` row can say what is running without another request.
     project_counts: Vec<eix_core::ProjectCounts>,
+    /// Boards fetched by `task.list`, keyed by project id. The coordinator
+    /// picker previews several projects at once, so this cache is the one
+    /// place its preview reads task state from.
+    project_boards: HashMap<String, eix_core::TaskList>,
     selected: usize,
     /// Open panes in a stable order. Focus moves to the previous/next pane or
     /// jumps directly to a session, but sessions never change panes on their

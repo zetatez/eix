@@ -209,6 +209,14 @@ pub enum Command {
     ListTasks {
         project_id: String,
     },
+    /// Return a project's coordinator session, creating it when missing.
+    ///
+    /// This is the daemon's own worker-spawn path (`project.coordinator`), not
+    /// a second way to start a session: it is idempotent and reuses an existing
+    /// coordinator.
+    EnsureCoordinator {
+        project_id: String,
+    },
     /// Dispatch one queued task, then refresh the board.
     RouteTask {
         project_id: String,
@@ -432,6 +440,7 @@ impl Command {
             Self::DeleteSessionIfEmpty { .. } => "delete",
             Self::ListTodos { .. } => "todos",
             Self::ListTasks { .. } => "tasks",
+            Self::EnsureCoordinator { .. } => "coordinator",
             Self::RouteTask { .. } => "route task",
             Self::CancelTask { .. } => "cancel task",
             Self::RunShell { .. } => "shell",
@@ -1389,6 +1398,12 @@ async fn dispatch(
                 .await?;
             let result: eix_core::TaskList = decode(value)?;
             send(events, Event::Tasks(result))
+        }
+        Command::EnsureCoordinator { project_id } => {
+            let value = requester
+                .request("project.coordinator", json!({ "project_id": project_id }))
+                .await?;
+            send(events, Event::Coordinator(decode(value)?))
         }
         Command::RouteTask {
             project_id,

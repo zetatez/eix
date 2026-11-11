@@ -1280,7 +1280,29 @@ impl App {
                 }
             }
             Event::Tasks(board) => {
-                if let Some(picker) = &mut self.picker {
+                // Keep the last board per project: the coordinator picker
+                // previews several projects from this cache instead of asking
+                // the daemon again for every highlighted row.
+                if !board.project_id.is_empty() {
+                    self.project_boards
+                        .insert(board.project_id.clone(), board.clone());
+                }
+                if self
+                    .picker
+                    .as_ref()
+                    .is_some_and(|picker| picker.kind == PickerKind::Coordinators)
+                {
+                    // A board that arrives after the picker opened fills in its
+                    // row's preview without touching the query or the
+                    // highlighted row.
+                    let items = self.coordinator_picker_items();
+                    if let Some(picker) = &mut self.picker {
+                        let selected = picker.selected;
+                        picker.set_items(items);
+                        picker.selected = selected;
+                        picker.loading = false;
+                    }
+                } else if let Some(picker) = &mut self.picker {
                     if picker.kind == PickerKind::Tasks {
                         picker.set_items(task_picker_items(&board));
                         picker.selected = 0;
@@ -1320,6 +1342,31 @@ impl App {
                     let _ = tx.send(Command::Attach(session_id));
                     self.status = format!("{note} · history updated");
                 }
+            }
+            Event::Coordinator(result) => {
+                // `project.coordinator` is idempotent: an existing coordinator
+                // comes back unchanged, a missing one was just created by the
+                // daemon's worker-spawn path. Either way the picker opens it.
+                let project = result.project.clone();
+                match self
+                    .projects
+                    .iter_mut()
+                    .find(|known| known.id == project.id)
+                {
+                    Some(known) => {
+                        known.coordinator_id = project.coordinator_id.clone();
+                        known.updated_at = project.updated_at;
+                    }
+                    None => self.projects.push(project.clone()),
+                }
+                if !self
+                    .sessions
+                    .iter()
+                    .any(|session| session.id == result.session.id)
+                {
+                    self.sessions.push(result.session.clone());
+                }
+                self.open_or_focus_session_id(result.session.id, tx);
             }
             Event::Reverted { session_id, note } => {
                 // Only the working tree changed, so the transcript stays as it
@@ -1921,7 +1968,7 @@ impl App {
     pub(super) fn begin_leader(&mut self) {
         self.pending_leader = true;
         self.leader_status_backup = Some(std::mem::take(&mut self.status));
-        self.status = "leader: f/g/s · n new · o sessions · m dictate · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
+        self.status = "leader: f/g/s · n new · o sessions · p coordinators · m dictate · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
             .into();
     }
 
@@ -2384,6 +2431,7 @@ impl App {
             KeyAction::LayoutFibonacci => self.run_action("layout-fibonacci", tx),
             KeyAction::LayoutHacker => self.run_action("layout-hacker", tx),
             KeyAction::LayoutCycle => self.run_action("layout-cycle", tx),
+            KeyAction::Coordinators => self.open_picker(PickerKind::Coordinators, tx),
             KeyAction::GitChanges => self.toggle_git_changes(),
             KeyAction::CycleMode => self.toggle_mode(tx),
             KeyAction::CycleModeBack => self.cycle_mode(-1, tx),

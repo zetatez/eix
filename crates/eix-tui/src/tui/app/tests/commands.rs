@@ -276,7 +276,7 @@ fn subagents_only_open_through_the_command() {
     app.views[0].upsert_subagent("child-1".into(), "call-1".into(), "parent/scout-1".into());
 
     // Subagents is low-frequency: no leader chord, only /subagents.
-    for ch in ['p', 'i'] {
+    for ch in ['i'] {
         app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
         app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
         assert!(app.picker.is_none(), "leader+{ch} should stay free");

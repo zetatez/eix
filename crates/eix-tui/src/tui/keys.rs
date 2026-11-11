@@ -47,6 +47,8 @@ pub enum KeyAction {
     LayoutFibonacci,
     LayoutHacker,
     LayoutCycle,
+    /// Search the project coordinators and open one.
+    Coordinators,
     /// Toggle the workspace git changes panel beside the panes.
     GitChanges,
     CycleMode,
@@ -107,6 +109,7 @@ impl KeyAction {
             "layout_fibonacci" => Self::LayoutFibonacci,
             "layout_hacker" => Self::LayoutHacker,
             "layout_cycle" => Self::LayoutCycle,
+            "coordinators" | "coordinator" | "project_coordinator" => Self::Coordinators,
             "git_changes" | "sidebar" | "files_tree" | "tree" => Self::GitChanges,
             "cycle_mode" | "toggle_mode" => Self::CycleMode,
             "cycle_mode_back" => Self::CycleModeBack,
@@ -501,6 +504,9 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::LayoutFibonacci, "r"),
         (KeyAction::LayoutHacker, "d"),
         (KeyAction::LayoutCycle, "l"),
+        // `p` opens the coordinator picker: search a project by name and jump
+        // to the session that runs it.
+        (KeyAction::Coordinators, "p"),
     ] {
         push_leader(&mut bindings, action, spec);
     }
@@ -808,10 +814,12 @@ mod tests {
             None,
             "`leader e` stays unbound"
         );
-        // Subagents has no leader binding; use /subagents instead.
+        // `Space p` searches the project coordinators; subagents stay behind
+        // `/subagents`.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('p'), KeyModifiers::NONE)),
-            None
+            Some(KeyAction::Coordinators),
+            "`leader p` opens the coordinator picker"
         );
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('c'), KeyModifiers::NONE)),

@@ -331,6 +331,94 @@ impl App {
             .collect()
     }
 
+    /// One row per project coordinator, ordered by project name. The row value
+    /// is the project id; the preview is built from the cached `task.list`
+    /// board, so the picker never keeps a second version of the task state.
+    pub(super) fn coordinator_picker_items(&self) -> Vec<PickerItem> {
+        let mut projects: Vec<&eix_core::Project> = self.projects.iter().collect();
+        projects.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        projects
+            .into_iter()
+            .map(|project| {
+                let state = match project.coordinator_id.as_deref() {
+                    Some(id) => match self.sessions.iter().find(|session| session.id == id) {
+                        Some(session) => {
+                            format!("{} · {}", short_id(id), session.status.as_str())
+                        }
+                        None => format!("{} · not listed", short_id(id)),
+                    },
+                    None => "no coordinator yet · Enter creates one".to_string(),
+                };
+                let detail = match self.project_boards.get(&project.id) {
+                    Some(board) if !board.tasks.is_empty() => {
+                        format!("{state} · {} task(s)", board.tasks.len())
+                    }
+                    _ => state,
+                };
+                PickerItem::new(project.id.clone())
+                    .with_label(project.name.clone())
+                    .with_detail(detail)
+                    .with_preview(self.coordinator_preview(project))
+            })
+            .collect()
+    }
+
+    /// Right-pane text for one coordinator row: its identity, its board counts
+    /// and the newest task, all from data the client already holds.
+    fn coordinator_preview(&self, project: &eix_core::Project) -> String {
+        let mut lines = vec![project.name.clone(), project.root.clone(), String::new()];
+        match project.coordinator_id.as_deref() {
+            Some(id) => {
+                let state = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.id == id)
+                    .map(|session| session.status.as_str())
+                    .unwrap_or("not listed");
+                lines.push(format!("coordinator  {} ({state})", short_id(id)));
+            }
+            None => {
+                lines.push("coordinator  none yet".into());
+                lines.push("Enter        create one and open it".into());
+            }
+        }
+        match self.project_boards.get(&project.id) {
+            Some(board) => {
+                let count = |state: eix_core::TaskState| {
+                    board
+                        .tasks
+                        .iter()
+                        .filter(|task| task.state == state)
+                        .count()
+                };
+                lines.push(format!(
+                    "tasks        {} · {} queued · {} running · {} done · {} failed · {} cancelled",
+                    board.tasks.len(),
+                    count(eix_core::TaskState::Queued),
+                    count(eix_core::TaskState::Running),
+                    count(eix_core::TaskState::Done),
+                    count(eix_core::TaskState::Failed),
+                    count(eix_core::TaskState::Cancelled),
+                ));
+                match board.tasks.iter().max_by_key(|task| task.created_at) {
+                    Some(task) => lines.push(format!(
+                        "latest       {} [{}]",
+                        task.title,
+                        task.state.as_str()
+                    )),
+                    None => lines.push("latest       (no tasks yet)".into()),
+                }
+            }
+            None => lines.push("tasks        (loading…)".into()),
+        }
+        lines.join("\n")
+    }
+
     pub(super) fn create_session(&mut self, tx: &UnboundedSender<Command>, worktree: Option<bool>) {
         self.create_session_in(tx, worktree, None, None);
     }

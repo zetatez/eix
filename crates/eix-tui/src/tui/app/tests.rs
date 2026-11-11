@@ -406,6 +406,7 @@ mod approval;
 mod clipboard;
 mod commands;
 mod context;
+mod coordinators;
 mod editor;
 mod git;
 mod layout;

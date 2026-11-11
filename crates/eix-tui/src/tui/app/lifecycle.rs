@@ -37,6 +37,7 @@ impl App {
             sessions: Vec::new(),
             projects: Vec::new(),
             project_counts: Vec::new(),
+            project_boards: HashMap::new(),
             selected: 0,
             views: Vec::new(),
             focused: 0,

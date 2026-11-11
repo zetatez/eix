@@ -944,6 +944,13 @@ impl App {
                     item.detail.as_deref().unwrap_or_default()
                 )
                 .to_lowercase();
+                // The coordinator picker searches project names only. Its
+                // detail carries coordinator and task state, and matching that
+                // made an unrelated project answer a query like "not" through
+                // "no coordinator yet".
+                if picker.kind == PickerKind::Coordinators {
+                    haystack = item.label.to_lowercase();
+                }
                 // Project rows are paths; let a session name find its project
                 // even when the directory is the only thing shown.
                 if picker.kind == PickerKind::Projects {
@@ -1042,6 +1049,33 @@ impl App {
         }
         let value = item.map(|item| item.value.clone());
         match kind {
+            PickerKind::Coordinators => {
+                let Some(value) = value else {
+                    return;
+                };
+                self.picker = None;
+                // The coordinator is an ordinary session, so opening it is the
+                // same focus-or-new-pane path `/project` and `Space o` use. A
+                // project without one asks the daemon's worker-spawn path for
+                // it (`project.coordinator` is idempotent) and opens the answer.
+                let Some(project) = self
+                    .projects
+                    .iter()
+                    .find(|project| project.id == value)
+                    .cloned()
+                else {
+                    return;
+                };
+                match project.coordinator_id {
+                    Some(session) => self.open_or_focus_session_id(session, tx),
+                    None => {
+                        self.status = format!("{}: creating a coordinator…", project.name);
+                        let _ = tx.send(Command::EnsureCoordinator {
+                            project_id: project.id,
+                        });
+                    }
+                }
+            }
             PickerKind::Plugin => {
                 let provider = self
                     .picker
@@ -1648,6 +1682,25 @@ impl App {
             picker.loading = true;
             self.status = "tasks: loading…".into();
             let _ = tx.send(Command::ListTasks { project_id });
+        } else if kind == PickerKind::Coordinators {
+            // One row per project: the coordinator that runs it, or an offer to
+            // create one. The preview is filled in per row from `task.list`, so
+            // the picker never keeps a second copy of the board.
+            if self.projects.is_empty() {
+                self.status = "coordinators: no projects yet".into();
+                self.picker = None;
+                return;
+            }
+            picker.set_items(self.coordinator_picker_items());
+            picker.loading = false;
+            for project in &self.projects {
+                if project.coordinator_id.is_some() {
+                    let _ = tx.send(Command::ListTasks {
+                        project_id: project.id.clone(),
+                    });
+                }
+            }
+            self.status = "coordinators · type to search · Enter opens · Esc closes".into();
         } else if kind == PickerKind::Themes {
             picker.set_items(theme_picker_items(&self.theme_config.custom));
             let current = self.theme.preset.unwrap_or(THEME_INHERIT_VALUE);
