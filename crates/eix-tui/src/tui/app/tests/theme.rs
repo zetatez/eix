@@ -665,3 +665,150 @@ fn default_theme_inverts_mode_badges_instead_of_filling_them() {
     let style = composer_mode_style(Mode::Normal, true, preset);
     assert_eq!(style.bg, Some(composer_accent(preset)));
 }
+
+/// Render one coordinator pane and return the buffer plus the row its title
+/// sits on.
+fn coordinator_header(name: &str, status: SessionStatus) -> (ratatui::buffer::Buffer, u16) {
+    let mut coordinator = Session::new("coord", name, "/tmp/eix-header");
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.status = status;
+    coordinator.updated_at = eix_core::now_ms();
+    let mut app = App::new(None);
+    app.views.push(SessionView::new(coordinator, Vec::new()));
+    app.focused = 0;
+    app.connected = true;
+    let backend = ratatui::backend::TestBackend::new(60, 12);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer().clone();
+    let row = (0..buffer.area.height)
+        .find(|y| (0..buffer.area.width).any(|x| buffer[(x, *y)].symbol() == coordinator_mark()))
+        .expect("coordinator title row");
+    (buffer, row)
+}
+
+fn header_row(buffer: &ratatui::buffer::Buffer, row: u16) -> String {
+    (0..buffer.area.width)
+        .map(|x| buffer[(x, row)].symbol())
+        .collect()
+}
+
+fn column_of(buffer: &ratatui::buffer::Buffer, row: u16, symbol: &str) -> u16 {
+    (0..buffer.area.width)
+        .find(|x| buffer[(*x, row)].symbol() == symbol)
+        .unwrap_or_else(|| panic!("{symbol} missing from {}", header_row(buffer, row)))
+}
+
+#[test]
+fn a_running_coordinator_header_keeps_one_cell_between_badge_and_icon() {
+    let (buffer, row) = coordinator_header("lead", SessionStatus::Running);
+    let text = header_row(&buffer, row);
+    // Index badge, spinner, coordinator badge, name: each decorative glyph owns
+    // the separator cell after it. Before the fix the row read ` 1 ⠋◆  lead`,
+    // with the spinner sharing an edge with the diamond.
+    assert!(
+        text.starts_with("╭ 1 ⠋ ◆ lead "),
+        "unexpected coordinator title row: {text}"
+    );
+    let icon = column_of(&buffer, row, "⠋");
+    let badge = column_of(&buffer, row, coordinator_mark());
+    let name = column_of(&buffer, row, "l");
+    assert_eq!(icon, 4, "the spinner must sit in its own column: {text}");
+    assert_eq!(
+        badge,
+        icon + glyphs::width(glyphs::current().spinner[0]) as u16 + 1,
+        "the badge must start one cell after the spinner: {text}"
+    );
+    assert_eq!(
+        name,
+        badge + glyphs::width(coordinator_mark()) as u16 + 1,
+        "the name must start one cell after the badge: {text}"
+    );
+    // Whichever width a font gives the ambiguous runes, no neighbouring
+    // element starts in the cell after a glyph.
+    assert_eq!(buffer[(icon + 1, row)].symbol(), " ", "{text}");
+    assert_eq!(buffer[(badge + 1, row)].symbol(), " ", "{text}");
+}
+
+#[test]
+fn idle_and_running_coordinator_headers_differ_only_in_the_icon() {
+    let (running, row) = coordinator_header("lead", SessionStatus::Running);
+    let running_text = header_row(&running, row);
+    let (idle, idle_row) = coordinator_header("lead", SessionStatus::Idle);
+    let idle_text = header_row(&idle, idle_row);
+
+    assert_eq!(
+        running_text.replace('⠋', "□"),
+        idle_text,
+        "idle and running headers must differ only in the icon glyph"
+    );
+    assert_eq!(column_of(&idle, idle_row, glyphs::current().idle), 4);
+    assert_eq!(
+        column_of(&idle, idle_row, coordinator_mark()),
+        column_of(&running, row, coordinator_mark()),
+        "the badge must not move when the status changes"
+    );
+    assert_eq!(
+        column_of(&idle, idle_row, "l"),
+        column_of(&running, row, "l"),
+        "the name must not shift when the status changes"
+    );
+    // Both states must leave the separator cell after the icon, not just the
+    // same column: before the fix the badge followed the icon immediately.
+    for (buffer, row, icon) in [
+        (&running, row, "⠋"),
+        (&idle, idle_row, glyphs::current().idle),
+    ] {
+        let column = column_of(buffer, row, icon);
+        assert_eq!(
+            buffer[(column + 1, row)].symbol(),
+            " ",
+            "{} has no separator after the icon: {}",
+            icon,
+            header_row(buffer, row)
+        );
+    }
+}
+
+#[test]
+fn an_empty_coordinator_name_does_not_collapse_the_icon_onto_the_badge() {
+    let (buffer, row) = coordinator_header("", SessionStatus::Running);
+    let text = header_row(&buffer, row);
+    assert!(
+        text.starts_with("╭ 1 ⠋ ◆ "),
+        "an empty name collapsed the header: {text}"
+    );
+    let icon = column_of(&buffer, row, "⠋");
+    let badge = column_of(&buffer, row, coordinator_mark());
+    assert_ne!(icon, badge, "the icon collapsed onto the badge: {text}");
+    assert_eq!(
+        buffer[(badge + glyphs::width(coordinator_mark()) as u16, row)].symbol(),
+        " ",
+        "the badge has no trailing separator: {text}"
+    );
+}
+
+#[test]
+fn a_cjk_coordinator_name_leaves_the_icon_one_cell_after_its_last_cell() {
+    let (buffer, row) = coordinator_header("协调者", SessionStatus::Running);
+    let text = header_row(&buffer, row);
+    assert!(
+        text.starts_with("╭ 1 ⠋ ◆ 协"),
+        "the wide name pushed the title out of place: {text}"
+    );
+    // A double-width name must not move the chrome in front of it, and it must
+    // start on the cell after the badge's separator. The buffer keeps one cell
+    // per scalar and blanks the second cell of a wide rune, so the assertions
+    // are made on columns rather than on the flattened row string.
+    let icon = column_of(&buffer, row, "⠋");
+    let badge = column_of(&buffer, row, coordinator_mark());
+    let name = column_of(&buffer, row, "协");
+    assert_eq!(icon, 4, "the spinner moved for a wide name: {text}");
+    assert_eq!(
+        name,
+        badge + glyphs::width(coordinator_mark()) as u16 + 1,
+        "the wide name does not start after the badge: {text}"
+    );
+    // The trailing cell of a wide rune is blank, never another element.
+    assert_eq!(buffer[(name + 1, row)].symbol(), " ", "{text}");
+}

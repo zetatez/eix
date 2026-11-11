@@ -622,10 +622,8 @@ impl App {
             }
         }
         let view = &self.views[index];
-        let name = truncate(
-            &view.session.name,
-            inner_width.saturating_sub(6).clamp(1, 18),
-        );
+        let status = view.session.status;
+        let icon = self.status_icon(status);
         let marker = if attention {
             "!"
         } else if unread {
@@ -633,6 +631,33 @@ impl App {
         } else {
             ""
         };
+        // Every decorative glyph is followed by exactly one separator cell, so
+        // no two of them are ever adjacent. `◆`, `□` and `•` are
+        // east-asian-ambiguous - one buffer cell but two in a CJK font - so a
+        // glyph that follows another with no gap paints over it. That is what
+        // put the running spinner and the coordinator badge in one cell.
+        let icon_span = title_glyph(&icon);
+        let badge_span = if view.session.is_coordinator() {
+            title_glyph(coordinator_mark())
+        } else {
+            String::new()
+        };
+        let marker_span = if marker.is_empty() {
+            String::new()
+        } else {
+            title_glyph(marker)
+        };
+        let index_span = format!(" {} ", index + 1);
+        // The name gets the cells the measured chrome leaves over; no element
+        // is placed at a fixed column.
+        let chrome = glyphs::width(&index_span)
+            + glyphs::width(&icon_span)
+            + glyphs::width(&badge_span)
+            + glyphs::width(&marker_span);
+        let name = truncate(
+            &view.session.name,
+            inner_width.saturating_sub(chrome + 1).clamp(1, 18),
+        );
         let border_color = if focused {
             // Only the focused pane gets a colored frame; every other pane
             // melts into the page. Attention and unread state still ride on
@@ -665,7 +690,6 @@ impl App {
         // Keep the session name in the border color; the status glyph carries
         // the state colour instead (blue while running, orange for a finished
         // turn that has not been seen yet, green once it has).
-        let status = view.session.status;
         let icon_style = title_style.fg(status_icon_color(status, unread, theme));
         // Only the focused session name is underscored, so the title stays
         // quiet while the active window is easy to find.
@@ -676,17 +700,20 @@ impl App {
         };
         // The coordinator badge rides on the title, so a coordinator pane is
         // recognisable at a glance without being a different kind of pane.
-        let role = if view.session.is_coordinator() {
-            format!("{} ", coordinator_mark())
-        } else {
-            String::new()
-        };
-        let title = Line::from(vec![
-            Span::styled(format!(" {} ", index + 1), title_style),
-            Span::styled(self.status_icon(status), icon_style),
-            Span::styled(role, Style::default().fg(composer_accent(theme))),
-            Span::styled(format!("{marker} {name} "), name_style),
-        ]);
+        let mut spans = vec![Span::styled(index_span, title_style)];
+        spans.push(Span::styled(icon_span, icon_style));
+        if !badge_span.is_empty() {
+            spans.push(Span::styled(
+                badge_span,
+                Style::default().fg(composer_accent(theme)),
+            ));
+        }
+        // An empty name adds no span: the badge already carries its separator,
+        // and a bare space would read as a blank session.
+        if !name.is_empty() {
+            spans.push(Span::styled(format!("{marker_span}{name} "), name_style));
+        }
+        let title = Line::from(spans);
         block = block
             .title(title)
             .border_style(border_style)
@@ -982,6 +1009,17 @@ impl App {
             }
         }
     }
+}
+
+/// A decorative title glyph plus the one separator cell that follows it.
+///
+/// The buffer advances a rune by `unicode-width`'s Western reading, but the
+/// terminal paints it at the font's width: `◆`, `□`, `•` and `⠋` are
+/// east-asian-ambiguous, one cell by that table and two in a CJK font. The
+/// separator is what keeps the next element out of the cell the glyph may
+/// paint into, whatever width the terminal resolved.
+fn title_glyph(glyph: &str) -> String {
+    format!("{glyph} ")
 }
 
 /// Lower the contrast of the box glyphs on the body's outer edges. Panes need
