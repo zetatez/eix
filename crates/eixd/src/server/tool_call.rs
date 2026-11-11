@@ -403,6 +403,20 @@ impl Daemon {
                                 .map(str::to_string),
                             priority: args.get("priority").and_then(Value::as_i64).unwrap_or(0),
                             auto_dispatch: true,
+                            // An explicit mode is checked against the
+                            // coordinator's own mode at creation; omitting it
+                            // inherits the coordinator's mode.
+                            mode: match args.get("mode").and_then(Value::as_str) {
+                                Some(raw) => Some(raw.parse().map_err(|_| {
+                                    rpc(
+                                        "invalid_params",
+                                        format!(
+                                            "unknown mode {raw:?}; use chat, plan, build, auto or full"
+                                        ),
+                                    )
+                                })?),
+                                None => None,
+                            },
                             depends_on: args
                                 .get("depends_on")
                                 .and_then(Value::as_array)

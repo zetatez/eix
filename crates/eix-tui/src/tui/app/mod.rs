@@ -3478,6 +3478,14 @@ fn task_picker_items(board: &eix_core::TaskList) -> Vec<PickerItem> {
                 .map(|intent| intent.path.display().to_string())
                 .collect();
             let mut detail = task.state.as_str().to_string();
+            // The mode a task runs under is resolved at creation, so showing
+            // its source explains why a task is narrower than the project
+            // default instead of leaving it a mystery.
+            detail.push_str(&format!(
+                " · mode {} ({})",
+                task.mode.as_str(),
+                task.mode_source.as_str()
+            ));
             if let Some(group) = task.conflict_group.as_deref() {
                 detail.push_str(&format!(" · group {group}"));
             }

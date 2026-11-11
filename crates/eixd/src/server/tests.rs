@@ -59,6 +59,8 @@ fn task_with(paths: &[&str]) -> eix_core::Task {
         title: "t".into(),
         body: String::new(),
         state: eix_core::TaskState::Running,
+        mode: eix_core::SessionMode::Build,
+        mode_source: eix_core::ModeSource::Default,
         session_id: None,
         turn_id: None,
         write_set: paths
@@ -2443,6 +2445,8 @@ fn task_duplicate_detection_is_idempotent_but_keeps_distinct_steps() {
         title: "Rename the  Coordinator session".into(),
         body: String::new(),
         state: eix_core::TaskState::Queued,
+        mode: eix_core::SessionMode::Build,
+        mode_source: eix_core::ModeSource::Default,
         session_id: None,
         turn_id: None,
         write_set: vec![eix_core::WriteIntent::whole("src/api.rs")],

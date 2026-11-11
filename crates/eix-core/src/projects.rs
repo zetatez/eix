@@ -254,6 +254,72 @@ impl fmt::Display for TaskState {
     }
 }
 
+/// Where a task's permission mode came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModeSource {
+    /// Nothing named a mode, so the daemon default applies.
+    #[default]
+    Default,
+    /// The task or its creator named a mode explicitly.
+    Explicit,
+    /// Copied from the coordinator session that dispatched the task.
+    Inherited,
+}
+
+impl ModeSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Explicit => "explicit",
+            Self::Inherited => "inherited",
+        }
+    }
+}
+
+impl FromStr for ModeSource {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "explicit" => Self::Explicit,
+            "inherited" => Self::Inherited,
+            "default" => Self::Default,
+            _ => return Err(()),
+        })
+    }
+}
+
+/// Resolve the mode a new task runs under.
+///
+/// `coordinator` is the dispatching session's effective mode, `None` when the
+/// project has no coordinator (a task created by hand). An explicit request
+/// may narrow that ceiling but never widen it, which is what keeps a nested
+/// dispatch from escalating past its parent.
+pub fn resolve_task_mode(
+    coordinator: Option<crate::SessionMode>,
+    requested: Option<crate::SessionMode>,
+) -> Result<(crate::SessionMode, ModeSource), String> {
+    let ceiling = coordinator.unwrap_or_default();
+    match requested {
+        Some(requested) => {
+            if !ceiling.covers(requested) {
+                return Err(format!(
+                    "task requests {} but the coordinator session runs in {}; \
+                     a dispatched task may narrow the mode, never widen it",
+                    requested.as_str(),
+                    ceiling.as_str()
+                ));
+            }
+            Ok((requested, ModeSource::Explicit))
+        }
+        None => match coordinator {
+            Some(mode) => Ok((mode, ModeSource::Inherited)),
+            None => Ok((ceiling, ModeSource::Default)),
+        },
+    }
+}
+
 /// One unit of routed work inside a project.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Task {
@@ -263,6 +329,15 @@ pub struct Task {
     #[serde(default)]
     pub body: String,
     pub state: TaskState,
+    /// The permission mode this task runs under, resolved once at creation.
+    ///
+    /// Persisted rather than recomputed so a later change to the coordinator's
+    /// mode cannot alter a task that is already queued or running.
+    #[serde(default)]
+    pub mode: crate::SessionMode,
+    /// Where `mode` came from, so the board can explain it.
+    #[serde(default)]
+    pub mode_source: ModeSource,
     /// Session the task was dispatched to; `None` while queued.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -445,6 +520,8 @@ mod tests {
             title: "t".into(),
             body: String::new(),
             state: TaskState::Queued,
+            mode: crate::SessionMode::Build,
+            mode_source: ModeSource::Default,
             session_id: None,
             turn_id: None,
             write_set,
@@ -714,5 +791,78 @@ test_command = "cargo test --workspace"
         let mut reversed = rows.clone();
         reversed.reverse();
         assert_eq!(rank_candidates(rows), rank_candidates(reversed));
+    }
+
+    #[test]
+    fn a_task_with_no_coordinator_and_no_mode_takes_the_default() {
+        let (mode, source) = resolve_task_mode(None, None).unwrap();
+        assert_eq!(mode, crate::SessionMode::Full);
+        assert_eq!(source, ModeSource::Default);
+    }
+
+    #[test]
+    fn an_explicit_mode_is_kept_and_marked_explicit() {
+        let (mode, source) = resolve_task_mode(
+            Some(crate::SessionMode::Full),
+            Some(crate::SessionMode::Plan),
+        )
+        .unwrap();
+        assert_eq!(mode, crate::SessionMode::Plan);
+        assert_eq!(source, ModeSource::Explicit);
+    }
+
+    #[test]
+    fn a_task_inherits_the_coordinator_mode_when_none_is_named() {
+        let (mode, source) = resolve_task_mode(Some(crate::SessionMode::Full), None).unwrap();
+        assert_eq!(mode, crate::SessionMode::Full);
+        assert_eq!(source, ModeSource::Inherited);
+
+        // The narrowest real mode is inherited too, rather than widening to the
+        // daemon default.
+        let (mode, source) = resolve_task_mode(Some(crate::SessionMode::Chat), None).unwrap();
+        assert_eq!(mode, crate::SessionMode::Chat);
+        assert_eq!(source, ModeSource::Inherited);
+    }
+
+    #[test]
+    fn a_nested_task_may_narrow_but_never_widen() {
+        // Narrower than the parent: allowed.
+        let (mode, source) = resolve_task_mode(
+            Some(crate::SessionMode::Build),
+            Some(crate::SessionMode::Plan),
+        )
+        .unwrap();
+        assert_eq!(mode, crate::SessionMode::Plan);
+        assert_eq!(source, ModeSource::Explicit);
+
+        // Equal to the parent: allowed.
+        let (mode, _) = resolve_task_mode(
+            Some(crate::SessionMode::Build),
+            Some(crate::SessionMode::Build),
+        )
+        .unwrap();
+        assert_eq!(mode, crate::SessionMode::Build);
+
+        // Wider than the parent: refused with a message naming both modes.
+        let err = resolve_task_mode(
+            Some(crate::SessionMode::Plan),
+            Some(crate::SessionMode::Full),
+        )
+        .expect_err("widening must be refused");
+        assert!(err.contains("full"), "{err}");
+        assert!(err.contains("plan"), "{err}");
+        assert!(err.contains("never widen"), "{err}");
+    }
+
+    #[test]
+    fn mode_source_round_trips_through_its_storage_name() {
+        for source in [
+            ModeSource::Default,
+            ModeSource::Explicit,
+            ModeSource::Inherited,
+        ] {
+            assert_eq!(source.as_str().parse::<ModeSource>(), Ok(source));
+        }
+        assert!("other".parse::<ModeSource>().is_err());
     }
 }

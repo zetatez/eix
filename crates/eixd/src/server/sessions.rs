@@ -657,12 +657,36 @@ impl Daemon {
             .map(|group| group.trim().to_string())
             .filter(|group| !group.is_empty())
             .or_else(|| conventions.shared_area(&write_set));
+        // Resolve the mode once, here, and persist it with its source: a later
+        // change to the coordinator cannot alter a task that is already queued
+        // or running. Dispatching is a coordinator-only capability, so the
+        // coordinator's mode is the ceiling a nested request may narrow.
+        let coordinator = project
+            .coordinator_id
+            .as_deref()
+            .and_then(|id| self.store.get_session(id).ok().flatten());
+        let ceiling = coordinator
+            .as_ref()
+            .map(|session| self.session_mode(session));
+        let (mode, mode_source) = eix_core::resolve_task_mode(ceiling, params.mode)
+            .map_err(|reason| rpc("forbidden", reason))?;
+        if mode_source == eix_core::ModeSource::Inherited {
+            self.append_project_note(
+                &params.project_id,
+                &format!(
+                    "task \"{title}\" inherits mode {} from the coordinator",
+                    mode.as_str()
+                ),
+            );
+        }
         let task = eix_core::Task {
             id: Uuid::new_v4().to_string(),
             project_id: params.project_id,
             title,
             body: params.body,
             state: eix_core::TaskState::Queued,
+            mode,
+            mode_source,
             session_id: None,
             turn_id: None,
             write_set,
@@ -898,6 +922,27 @@ impl Daemon {
             .store
             .set_task_state(&task.id, eix_core::TaskState::Running, Some(&session_id))?
             .ok_or_else(|| rpc("not_found", "unknown task"))?;
+        // The worker runs under the mode resolved at task creation, not its own
+        // idle default: a coordinator in `plan` must not hand work to a worker
+        // sitting in `full`. Narrowing is logged; widening never happens.
+        if let Some(worker) = self.store.get_session(&session_id)? {
+            if self.session_mode(&worker) != task.mode {
+                let narrowed = task.mode.covers(self.session_mode(&worker));
+                if let Ok(Some(updated)) = self.store.set_session_mode(&session_id, task.mode) {
+                    self.emit_session(&updated);
+                    self.append_project_note(
+                        &task.project_id,
+                        &format!(
+                            "worker {} runs task \"{}\" in {} ({})",
+                            updated.name,
+                            task.title,
+                            task.mode.as_str(),
+                            if narrowed { "narrowed" } else { "inherited" }
+                        ),
+                    );
+                }
+            }
+        }
         self.emit_value("task.updated", serde_json::to_value(&task)?);
         // A dispatch that only changed rows would leave the task "running"
         // forever with nothing running. Hand the work to the session now; the
@@ -1226,7 +1271,7 @@ impl Daemon {
                 .as_deref()
                 .and_then(|id| self.store.get_session(id).ok().flatten())
                 .map(|parent| self.session_mode(&parent))
-                .unwrap_or(SessionMode::Build);
+                .unwrap_or_default();
         }
         self.temporary_modes
             .lock()

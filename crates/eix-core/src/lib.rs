@@ -84,8 +84,8 @@ pub use plugin_package::{
 };
 pub use process::{ProcessInfo, ProcessKillResult, ProcessList, ProcessOutput, ProcessStatus};
 pub use projects::{
-    rank_candidates, Project, ProjectConventions, ProjectRole, RouteCandidate, Task, TaskState,
-    WriteIntent,
+    rank_candidates, resolve_task_mode, ModeSource, Project, ProjectConventions, ProjectRole,
+    RouteCandidate, Task, TaskState, WriteIntent,
 };
 pub use protocol::{
     AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams, ApprovalListResult,

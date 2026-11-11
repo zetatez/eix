@@ -260,6 +260,22 @@ action = "deny"
 Each `[[tools.rules]]` entry takes `id`, `tool`, and optionally `path`, `command`,
 `command_regex`, `signature`, and `action` (`allow`, `ask`, `deny`, `sandbox`; default `ask`).
 
+### Permission mode
+
+A new session or task that names no mode runs in `full`: unruled asks run without prompting,
+external writes are permitted (secret paths and catastrophic denies still apply), and build
+commands fall back to unsandboxed execution. This is the built-in default, so there is no config
+key to enable it; there is also no key to change it globally. Override it per session with
+`eix mode <chat|plan|build|auto|full>` (or `/mode` in the TUI), which persists on the session row,
+or per task by passing `mode` to `spawn_task` / `task.create`.
+
+A task dispatched from a project coordinator inherits the coordinator's effective mode, and its
+board entry shows that mode together with its source (`default`, `explicit` or `inherited`). A
+dispatch may narrow the mode but never widen it: asking for a wider mode than the coordinator runs
+in is refused with a message naming both modes. The mode is resolved once, when the task is
+created, so changing the coordinator afterwards does not alter a queued or running task. Existing
+sessions keep the mode already stored on them.
+
 ## 7. Context and compaction
 
 `[context]` sizes the request package: budget, compaction thresholds, tool-output and image

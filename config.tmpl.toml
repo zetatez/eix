@@ -228,6 +228,13 @@ base = "auto"                        # or "main"
 # Cancel a task whose worker turn runs longer than this. 0 (the default) leaves
 # long builds alone; the coordinator is told when a task is cancelled.
 task_timeout_secs = 0
+# Permission mode for new sessions and tasks. `full` is the built-in default:
+# unruled asks run, external writes are allowed, and build commands fall back to
+# unsandboxed execution. There is no key to set it here; set it per session with
+# `eix mode <chat|plan|build|auto|full>` (or `/mode` in the TUI), or per task by
+# passing `mode` to `spawn_task` / `task.create`. A dispatched task inherits the
+# coordinator's mode and may narrow it, never widen it. Existing sessions keep
+# the mode they already had.
 
 # [integration.repos."/home/me/project"]
 # base = "main"

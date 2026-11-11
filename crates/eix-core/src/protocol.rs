@@ -1122,6 +1122,10 @@ pub struct TaskCreateParams {
     /// sets it; a manual `task.create` leaves it false.
     #[serde(default)]
     pub auto_dispatch: bool,
+    /// Permission mode for the task's worker. `None` inherits the dispatching
+    /// session's mode; `Some` is honoured only if it does not widen it.
+    #[serde(default)]
+    pub mode: Option<crate::SessionMode>,
     /// Tasks that must reach `Done` first. Ids from `spawn_task` or the board.
     #[serde(default)]
     pub depends_on: Vec<String>,

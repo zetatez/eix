@@ -99,7 +99,7 @@ impl Daemon {
         let mode = self
             .require_session(&session_id)
             .map(|session| self.session_mode(&session))
-            .unwrap_or(SessionMode::Build);
+            .unwrap_or_default();
         let sub_agent = self
             .require_session(&session_id)
             .map(|session| session.origin == SessionOrigin::Agent)

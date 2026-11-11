@@ -2878,6 +2878,8 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
                 title: "write docs".into(),
                 body: String::new(),
                 state: eix_core::TaskState::Queued,
+                mode: eix_core::SessionMode::Build,
+                mode_source: eix_core::ModeSource::Default,
                 session_id: None,
                 turn_id: None,
                 write_set: Vec::new(),

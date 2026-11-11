@@ -219,7 +219,6 @@ pub enum SessionMode {
     /// Hard read-only: no writes and only read-only shell commands.
     Plan,
     /// Workspace-write with static risk analysis. Risky calls ask by default.
-    #[default]
     Build,
     /// Workspace-write. Unruled default `ask` results are screened statically
     /// first: statically low-risk asks go to the user, and only analyzer-flagged
@@ -231,6 +230,10 @@ pub enum SessionMode {
     /// permitted (except secret-path and catastrophic hard denies), and build
     /// commands fall back to unsandboxed execution when no sandbox is
     /// available.
+    ///
+    /// This is the default for a new session or task that names no mode. A
+    /// user config or an explicit per-session mode still wins over it.
+    #[default]
     Full,
 }
 
@@ -298,6 +301,25 @@ impl SessionMode {
     /// True for modes that automatically apply workspace edits.
     pub fn applies_workspace_edits(self) -> bool {
         matches!(self, Self::Build | Self::Auto)
+    }
+
+    /// Capability ordering, narrowest first.
+    ///
+    /// Inheritance compares these ranks: a nested dispatch may keep or narrow
+    /// its parent's mode, never widen it.
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::Chat => 0,
+            Self::Plan => 1,
+            Self::Build => 2,
+            Self::Auto => 3,
+            Self::Full => 4,
+        }
+    }
+
+    /// True when this mode grants at least what `other` grants.
+    pub fn covers(self, other: Self) -> bool {
+        self.rank() >= other.rank()
     }
 }
 
@@ -633,7 +655,9 @@ mod tests {
             serde_json::from_str::<SessionMode>("\"plan\"").unwrap(),
             SessionMode::Plan
         );
-        assert_eq!(SessionMode::default(), SessionMode::Build);
+        // A new session or task that names no mode runs in `full`; an explicit
+        // per-session mode or a config override still wins over this default.
+        assert_eq!(SessionMode::default(), SessionMode::Full);
     }
 
     #[test]

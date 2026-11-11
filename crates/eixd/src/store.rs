@@ -12,8 +12,9 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use eix_core::{
-    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy, Project,
-    ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task, TaskState, WriteIntent,
+    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy,
+    ModeSource, Project, ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task,
+    TaskState, WriteIntent,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
@@ -49,6 +50,9 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
     let excluded: String = row.get(16)?;
     let commands: String = row.get(20)?;
     let depends_on: String = row.get(21)?;
+    // A missing or unknown value falls back to the daemon default rather than
+    // widening or hiding the task.
+    let mode_text: Option<String> = row.get(22).ok();
     Ok(Task {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -75,6 +79,16 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
         result_summary: row.get(17)?,
         blocked_reason: row.get(18)?,
         auto_dispatch: row.get::<_, i64>(19)? != 0,
+        mode: mode_text
+            .as_deref()
+            .and_then(|text| text.parse::<SessionMode>().ok())
+            .unwrap_or_default(),
+        mode_source: row
+            .get::<_, Option<String>>(23)
+            .ok()
+            .flatten()
+            .and_then(|text| text.parse::<ModeSource>().ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -495,7 +509,9 @@ impl Store {
         add_column(&conn, "sessions", "forked_from_seq", "INTEGER")?;
         add_column(&conn, "sessions", "worktree", "TEXT")?;
         add_column(&conn, "sessions", "origin", "TEXT NOT NULL DEFAULT 'user'")?;
-        add_column(&conn, "sessions", "mode", "TEXT NOT NULL DEFAULT 'build'")?;
+        // New sessions default to full; an explicit per-session mode or a
+        // config override still wins. Existing rows keep their stored value.
+        add_column(&conn, "sessions", "mode", "TEXT NOT NULL DEFAULT 'full'")?;
         add_column(&conn, "sessions", "agent", "TEXT")?;
         add_column(&conn, "sessions", "archived", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(&conn, "sessions", "plan_model", "TEXT")?;
@@ -526,6 +542,16 @@ impl Store {
         )?;
         add_column(&conn, "tasks", "result_summary", "TEXT")?;
         add_column(&conn, "tasks", "blocked_reason", "TEXT")?;
+        // The mode a task runs under, resolved once when it is created, and
+        // where that value came from (`default` | `explicit` | `inherited`).
+        // Persisted so a later coordinator change cannot alter a running task.
+        add_column(&conn, "tasks", "mode", "TEXT NOT NULL DEFAULT 'full'")?;
+        add_column(
+            &conn,
+            "tasks",
+            "mode_source",
+            "TEXT NOT NULL DEFAULT 'default'",
+        )?;
         add_column(
             &conn,
             "tasks",
@@ -679,7 +705,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
                  FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
                 row_to_task,
@@ -694,7 +720,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
              FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -713,7 +739,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
              FROM tasks WHERE state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -732,7 +758,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
              FROM tasks
              WHERE session_id = ?1 AND state IN ('queued', 'running')
              ORDER BY created_at, id",
@@ -809,7 +835,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1008,8 +1034,8 @@ impl Store {
             "INSERT INTO tasks
                 (id, project_id, title, body, state, session_id, write_set, read_set,
                  conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id,
-                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
+                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
             params![
                 task.id,
                 task.project_id,
@@ -1033,6 +1059,8 @@ impl Store {
                 task.auto_dispatch as i64,
                 serde_json::to_string(&task.commands)?,
                 serde_json::to_string(&task.depends_on)?,
+                task.mode.as_str(),
+                task.mode_source.as_str(),
             ],
         )?;
         Ok(())
@@ -1045,7 +1073,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
              FROM tasks WHERE project_id = ?1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -1066,7 +1094,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
              FROM tasks WHERE state = 'queued' AND auto_dispatch = 1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -1145,7 +1173,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1184,7 +1212,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -4744,6 +4772,8 @@ mod tests {
             title: id.into(),
             body: String::new(),
             state: TaskState::Queued,
+            mode: SessionMode::Build,
+            mode_source: ModeSource::Default,
             session_id: None,
             turn_id: None,
             write_set,
@@ -4762,6 +4792,48 @@ mod tests {
             started_at: None,
             finished_at: None,
         }
+    }
+
+    #[test]
+    fn a_task_mode_and_its_source_survive_a_reopen() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "eix-store-task-mode-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eix.sqlite3");
+
+        {
+            let store = Store::open(&path).unwrap();
+            store
+                .upsert_project("/tmp/eix-task-mode", "dir", "eix-task-mode")
+                .unwrap();
+            let mut inherited = task("inherited", "prj", Vec::new());
+            inherited.mode = SessionMode::Plan;
+            inherited.mode_source = ModeSource::Inherited;
+            store.create_task(&inherited).unwrap();
+            let mut explicit = task("explicit", "prj", Vec::new());
+            explicit.mode = SessionMode::Full;
+            explicit.mode_source = ModeSource::Explicit;
+            store.create_task(&explicit).unwrap();
+        }
+
+        // Reopening the same file must not fall back to the default mode or
+        // source: the value a task was created with is what it keeps running.
+        let store = Store::open(&path).unwrap();
+        let inherited = store.get_task("inherited").unwrap().expect("task");
+        assert_eq!(inherited.mode, SessionMode::Plan);
+        assert_eq!(inherited.mode_source, ModeSource::Inherited);
+        let explicit = store.get_task("explicit").unwrap().expect("task");
+        assert_eq!(explicit.mode, SessionMode::Full);
+        assert_eq!(explicit.mode_source, ModeSource::Explicit);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
