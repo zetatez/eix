@@ -228,6 +228,13 @@ base = "auto"                        # or "main"
 # Cancel a task whose worker turn runs longer than this. 0 (the default) leaves
 # long builds alone; the coordinator is told when a task is cancelled.
 task_timeout_secs = 0
+# Re-queue tasks that were running when the daemon died, so a restart does not
+# lose dispatched work. `false` marks them interrupted instead and leaves the
+# decision to the coordinator.
+resume_on_restart = true
+# How many restarts may re-queue the same task before it is marked failed. Kept
+# small so a task that keeps killing the daemon cannot loop forever.
+max_resume_attempts = 1
 # Permission mode for new sessions and tasks. `full` is the built-in default:
 # unruled asks run, external writes are allowed, and build commands fall back to
 # unsandboxed execution. There is no key to set it here; set it per session with

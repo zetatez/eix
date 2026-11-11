@@ -2881,6 +2881,8 @@ fn tasks_picker_dispatches_and_cancels_the_selected_task() {
                 state: eix_core::TaskState::Queued,
                 mode: eix_core::SessionMode::Build,
                 mode_source: eix_core::ModeSource::Default,
+                resumes: 0,
+                resume_note: None,
                 session_id: None,
                 turn_id: None,
                 write_set: Vec::new(),

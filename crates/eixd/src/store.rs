@@ -89,6 +89,8 @@ fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
             .flatten()
             .and_then(|text| text.parse::<ModeSource>().ok())
             .unwrap_or_default(),
+        resumes: row.get::<_, i64>(24).unwrap_or(0).max(0) as u32,
+        resume_note: row.get(25).ok().flatten(),
     })
 }
 
@@ -567,6 +569,11 @@ impl Store {
             "mode_source",
             "TEXT NOT NULL DEFAULT 'default'",
         )?;
+        // Restart recovery: how many times a restart re-queued this task, and
+        // why. Separate from `attempts`, which counts worker turns, so a task
+        // that keeps killing the daemon cannot hide behind the turn counter.
+        add_column(&conn, "tasks", "resumes", "INTEGER NOT NULL DEFAULT 0")?;
+        add_column(&conn, "tasks", "resume_note", "TEXT")?;
         add_column(
             &conn,
             "tasks",
@@ -722,7 +729,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
                  FROM tasks WHERE session_id = ?1 AND turn_id = ?2",
                 params![session_id, turn_id],
                 row_to_task,
@@ -737,7 +744,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
              FROM tasks WHERE session_id = ?1 AND turn_id = ?2 AND state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -756,7 +763,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
              FROM tasks WHERE state = 'running'
              ORDER BY created_at, id",
         )?;
@@ -775,7 +782,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
              FROM tasks
              WHERE session_id = ?1 AND state IN ('queued', 'running')
              ORDER BY created_at, id",
@@ -852,7 +859,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1051,8 +1058,8 @@ impl Store {
             "INSERT INTO tasks
                 (id, project_id, title, body, state, session_id, write_set, read_set,
                  conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id,
-                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
+                 read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
             params![
                 task.id,
                 task.project_id,
@@ -1078,6 +1085,8 @@ impl Store {
                 serde_json::to_string(&task.depends_on)?,
                 task.mode.as_str(),
                 task.mode_source.as_str(),
+                task.resumes as i64,
+                task.resume_note,
             ],
         )?;
         Ok(())
@@ -1090,7 +1099,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
              FROM tasks WHERE project_id = ?1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -1111,7 +1120,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                    conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
              FROM tasks WHERE state = 'queued' AND auto_dispatch = 1
              ORDER BY priority DESC, created_at, id",
         )?;
@@ -1190,7 +1199,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1229,7 +1238,7 @@ impl Store {
         let task = tx
             .query_row(
                 "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
-                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
                  FROM tasks WHERE id = ?1",
                 params![id],
                 row_to_task,
@@ -1291,6 +1300,70 @@ impl Store {
             params![reason, id],
         )?;
         Ok(())
+    }
+
+    /// Re-queue a task whose worker turn died with the previous daemon.
+    ///
+    /// The body, write set, conflict group and priority are untouched: the work
+    /// is the same work. Only the run bookkeeping moves — a fresh attempt, the
+    /// old session dropped, and a note explaining the second run, so the board
+    /// never claims the task ran once.
+    pub fn resume_task(&self, id: &str, note: &str) -> Result<Option<Task>> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE tasks SET
+                state = 'queued',
+                session_id = NULL,
+                turn_id = NULL,
+                started_at = NULL,
+                finished_at = NULL,
+                blocked_reason = NULL,
+                attempts = attempts + 1,
+                resumes = resumes + 1,
+                resume_note = ?1
+             WHERE id = ?2 AND state = 'running'",
+            params![note, id],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        // Whatever the dead process held is not held any more.
+        tx.execute("DELETE FROM task_leases WHERE task_id = ?1", params![id])?;
+        let task = tx
+            .query_row(
+                "SELECT id, project_id, title, body, state, session_id, write_set, read_set,
+                        conflict_group, priority, attempts, created_at, started_at, finished_at, turn_id, read_only, excluded_sessions, result_summary, blocked_reason, auto_dispatch, commands, depends_on, mode, mode_source, resumes, resume_note
+                 FROM tasks WHERE id = ?1",
+                params![id],
+                row_to_task,
+            )
+            .optional()?;
+        tx.commit()?;
+        Ok(task)
+    }
+
+    /// Every lease row, cleared at startup so a restart inherits no lock.
+    ///
+    /// The lease table only steers placement; a row left by a dead process
+    /// would keep a path reserved for good.
+    pub fn clear_task_leases(&self) -> Result<usize> {
+        let conn = self.conn();
+        Ok(conn.execute("DELETE FROM task_leases", [])?)
+    }
+
+    /// The commit the integration queue already merged for a session, when one
+    /// landed. A restart uses this to avoid re-running work that is in `main`.
+    pub fn merged_commit_for_session(&self, session_id: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        let commit: Option<Option<String>> = conn
+            .query_row(
+                "SELECT merged_commit FROM session_integrations WHERE session_id = ?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(commit.flatten().filter(|sha| !sha.trim().is_empty()))
     }
 
     /// The newest final assistant message of a session.
@@ -4828,6 +4901,8 @@ mod tests {
             state: TaskState::Queued,
             mode: SessionMode::Build,
             mode_source: ModeSource::Default,
+            resumes: 0,
+            resume_note: None,
             session_id: None,
             turn_id: None,
             write_set,
@@ -5237,5 +5312,78 @@ mod tests {
             .unwrap()
             .expect("project row");
         assert_eq!(pointed.coordinator_id.as_deref(), Some("lead"));
+    }
+
+    #[test]
+    fn an_orphan_is_resumed_with_its_work_intact_and_its_leases_cleared() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-resume", "dir", "eix-resume")
+            .unwrap();
+        store.create_session(&session("s1")).unwrap();
+
+        // A task that was running when the process died, holding a lease.
+        let mut orphan = task(
+            "orphan",
+            "prj",
+            vec![WriteIntent::whole("crates/eixd/src/server.rs")],
+        );
+        orphan.body = "Fix the thing end to end.".into();
+        orphan.conflict_group = Some("one-change".into());
+        orphan.priority = 7;
+        orphan.state = TaskState::Running;
+        orphan.session_id = Some("s1".into());
+        orphan.attempts = 1;
+        store.create_task(&orphan).unwrap();
+        assert_eq!(
+            store
+                .lease_write_set("prj", "orphan", "s1", &["src/a.rs".to_string()])
+                .unwrap(),
+            0
+        );
+
+        let resumed = store
+            .resume_task("orphan", "resumed after restart (resume 1 of 1)")
+            .unwrap()
+            .expect("task row");
+        // The work itself is untouched; only the run bookkeeping moved.
+        assert_eq!(resumed.state, TaskState::Queued);
+        assert_eq!(resumed.body, "Fix the thing end to end.");
+        assert_eq!(
+            resumed.write_set[0].path,
+            PathBuf::from("crates/eixd/src/server.rs")
+        );
+        assert_eq!(resumed.conflict_group.as_deref(), Some("one-change"));
+        assert_eq!(resumed.priority, 7);
+        // Honest state: one more attempt, one recorded resume, and no session.
+        assert_eq!(resumed.attempts, 2);
+        assert_eq!(resumed.resumes, 1);
+        assert_eq!(
+            resumed.resume_note.as_deref(),
+            Some("resumed after restart (resume 1 of 1)")
+        );
+        assert!(resumed.session_id.is_none());
+        // Its lease is gone, so the next worker can take the path at once.
+        assert!(store.project_leases("prj").unwrap().is_empty());
+
+        // Resuming again is a no-op: the row is no longer running, so a second
+        // restart cannot double-resume it.
+        assert!(store.resume_task("orphan", "again").unwrap().is_none());
+        assert_eq!(store.get_task("orphan").unwrap().unwrap().resumes, 1);
+    }
+
+    #[test]
+    fn a_restart_clears_every_stale_lease() {
+        let store = Store::in_memory().unwrap();
+        store
+            .upsert_project("/tmp/eix-clear-leases", "dir", "eix-clear")
+            .unwrap();
+        store.create_task(&task("live", "prj", Vec::new())).unwrap();
+        store
+            .lease_write_set("prj", "live", "s1", &["src/a.rs".to_string()])
+            .unwrap();
+        assert_eq!(store.project_leases("prj").unwrap().len(), 1);
+        assert_eq!(store.clear_task_leases().unwrap(), 1);
+        assert!(store.project_leases("prj").unwrap().is_empty());
     }
 }

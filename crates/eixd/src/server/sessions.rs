@@ -722,6 +722,8 @@ impl Daemon {
             state: eix_core::TaskState::Queued,
             mode,
             mode_source,
+            resumes: 0,
+            resume_note: None,
             session_id: None,
             turn_id: None,
             write_set,

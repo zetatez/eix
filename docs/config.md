@@ -276,6 +276,29 @@ in is refused with a message naming both modes. The mode is resolved once, when 
 created, so changing the coordinator afterwards does not alter a queued or running task. Existing
 sessions keep the mode already stored on them.
 
+### Restart recovery
+
+A task that was `running` when the daemon died is recovered at startup instead of being lost.
+The default is to re-queue it for a fresh worker turn; the attempt counter and a `resumed after
+restart` note on the board keep the second run honest.
+
+```toml
+[projects]
+resume_on_restart = true   # false: mark interrupted tasks failed instead
+max_resume_attempts = 1    # restarts may re-queue the same task this many times
+```
+
+| Key                   | Default | Meaning                                                            |
+| ---                   | ---     | ---                                                                |
+| `resume_on_restart`   | `true`  | Re-queue tasks that were running when the daemon died              |
+| `max_resume_attempts` | `1`     | Restart re-queues allowed per task before it is marked failed      |
+
+Work that already landed is never re-run: when the integration queue merged the session's branch,
+the task is marked done with a `recovered after restart` note carrying the commit. A card the dead
+turn raised is resolved as unanswered so it cannot block the resumed run, and stale leases are
+cleared before dispatch resumes. One summary listing every recovered task goes to the coordinator
+through the normal wake gate.
+
 ### Session naming
 
 The first conversation always names a session: an unnamed row is useless in the picker, so that

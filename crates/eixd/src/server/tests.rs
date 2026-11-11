@@ -61,6 +61,8 @@ fn task_with(paths: &[&str]) -> eix_core::Task {
         state: eix_core::TaskState::Running,
         mode: eix_core::SessionMode::Build,
         mode_source: eix_core::ModeSource::Default,
+        resumes: 0,
+        resume_note: None,
         session_id: None,
         turn_id: None,
         write_set: paths
@@ -2520,6 +2522,8 @@ fn task_duplicate_detection_is_idempotent_but_keeps_distinct_steps() {
         state: eix_core::TaskState::Queued,
         mode: eix_core::SessionMode::Build,
         mode_source: eix_core::ModeSource::Default,
+        resumes: 0,
+        resume_note: None,
         session_id: None,
         turn_id: None,
         write_set: vec![eix_core::WriteIntent::whole("src/api.rs")],
@@ -2583,4 +2587,42 @@ fn line_range_ignores_non_numeric_sed_addresses() {
     assert_eq!(simple("sed -n '1,20p;30,40p' file"), None);
     assert_eq!(simple("sed -n '/start/,/end/p' file"), None);
     assert_eq!(simple("rg foo file"), None);
+}
+
+#[test]
+fn a_clean_shutdown_resumes_nothing_and_an_orphan_resumes_once() {
+    // No merged commit, resume on, budget left: one resume, numbered 1.
+    assert_eq!(recovery_decision(None, 0, true, 1), Recovery::Resume(1));
+    // The budget is spent: the task stops instead of looping forever.
+    let spent = recovery_decision(None, 1, true, 1);
+    match spent {
+        Recovery::Interrupted(reason) => {
+            assert!(reason.contains("1 resume attempt"), "{reason}");
+        }
+        other => panic!("expected an interruption, got {other:?}"),
+    }
+}
+
+#[test]
+fn landed_work_is_never_re_executed() {
+    // A merged commit wins over everything, including the resume budget.
+    assert_eq!(
+        recovery_decision(Some("abc1234"), 9, true, 1),
+        Recovery::Landed("abc1234".into())
+    );
+    assert_eq!(
+        recovery_decision(Some("abc1234"), 0, false, 1),
+        Recovery::Landed("abc1234".into())
+    );
+}
+
+#[test]
+fn resumption_switched_off_marks_the_task_interrupted() {
+    let outcome = recovery_decision(None, 0, false, 5);
+    match outcome {
+        Recovery::Interrupted(reason) => {
+            assert!(reason.contains("automatic resume is off"), "{reason}");
+        }
+        other => panic!("expected an interruption, got {other:?}"),
+    }
 }

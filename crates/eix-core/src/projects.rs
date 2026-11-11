@@ -338,6 +338,15 @@ pub struct Task {
     /// Where `mode` came from, so the board can explain it.
     #[serde(default)]
     pub mode_source: ModeSource,
+    /// How many times a daemon restart has re-queued this task. Kept apart from
+    /// `attempts`, which counts worker turns, so a restart that keeps dying
+    /// cannot hide behind the turn counter.
+    #[serde(default)]
+    pub resumes: u32,
+    /// Why the last restart touched this task, shown on the board so a reader
+    /// can see the work ran more than once.
+    #[serde(default)]
+    pub resume_note: Option<String>,
     /// Session the task was dispatched to; `None` while queued.
     #[serde(default)]
     pub session_id: Option<String>,
@@ -522,6 +531,8 @@ mod tests {
             state: TaskState::Queued,
             mode: crate::SessionMode::Build,
             mode_source: ModeSource::Default,
+            resumes: 0,
+            resume_note: None,
             session_id: None,
             turn_id: None,
             write_set,

@@ -4283,14 +4283,25 @@ impl Daemon {
         }
     }
 
-    /// Settle tasks whose turn died with the previous daemon.
+    /// Recover tasks whose worker turn died with the previous daemon.
     ///
     /// A `running` row holds write leases, so leaving it behind would keep its
-    /// paths rented forever and every later task on them would be refused. The
-    /// turn cannot be resumed: its approval cards and question prompts are
-    /// gone. Requeueing keeps the work instead of discarding it, and the
-    /// attempt counter decides when to stop.
+    /// paths rented forever. The turn itself cannot be continued — its approval
+    /// cards and question prompts died with the process — so each orphan is
+    /// either re-queued for a fresh worker turn, recognised as already landed,
+    /// or failed once the resume budget is spent. One summary goes to the
+    /// coordinator through the ordinary wake gate.
     async fn reconcile_tasks(&self) {
+        // Nothing the previous process held may survive into this one.
+        match self.store.clear_task_leases() {
+            Ok(0) => {}
+            Ok(cleared) => crate::log_info!("eixd: cleared {cleared} stale task lease(s)"),
+            Err(err) => crate::log_error!(
+                "eixd: cannot clear stale task leases: {}",
+                redact(&format!("{err:#}"))
+            ),
+        }
+
         let tasks = match self.store.running_tasks() {
             Ok(tasks) => tasks,
             Err(err) => {
@@ -4301,35 +4312,175 @@ impl Daemon {
                 return;
             }
         };
+        // A clean shutdown leaves nothing to recover: no report, no wake.
+        if tasks.is_empty() {
+            return;
+        }
+
+        let config = self.config.load().projects.clone();
+        // One line per recovered task, keyed by project so each coordinator gets
+        // a single report about its own work.
+        let mut reports: HashMap<String, Vec<String>> = HashMap::new();
         for task in tasks {
-            let updated = match self.store.retry_task(&task.id, MAX_TASK_ATTEMPTS) {
-                Ok(Some(updated)) => updated,
-                Ok(None) => continue,
-                Err(err) => {
-                    crate::log_error!(
-                        "eixd: cannot reconcile task {}: {}",
-                        task.id,
-                        redact(&format!("{err:#}"))
+            // A card raised by the dead turn would block the resumed run: it has
+            // no one left to answer it.
+            self.resolve_cards_for_recovery(task.session_id.as_deref())
+                .await;
+
+            let merged = task
+                .session_id
+                .as_deref()
+                .and_then(|id| self.store.merged_commit_for_session(id).ok().flatten());
+            let outcome = recovery_decision(
+                merged.as_deref(),
+                task.resumes,
+                config.resume_on_restart,
+                config.max_resume_attempts,
+            );
+            let line = match &outcome {
+                Recovery::Landed(sha) => {
+                    let note = format!("recovered after restart: already merged as {sha}");
+                    let _ = self.store.set_task_result(&task.id, &note);
+                    match self
+                        .store
+                        .set_task_state(&task.id, eix_core::TaskState::Done, None)
+                    {
+                        Ok(Some(updated)) => {
+                            if let Ok(value) = serde_json::to_value(&updated) {
+                                self.emit_value("task.updated", value);
+                            }
+                            format!("{} · done ({note})", task.title)
+                        }
+                        _ => continue,
+                    }
+                }
+                Recovery::Resume(attempt) => {
+                    let note = format!(
+                        "resumed after restart (resume {attempt} of {})",
+                        config.max_resume_attempts
                     );
-                    continue;
+                    match self.store.resume_task(&task.id, &note) {
+                        Ok(Some(updated)) => {
+                            if let Ok(value) = serde_json::to_value(&updated) {
+                                self.emit_value("task.updated", value);
+                            }
+                            format!("{} · resumed ({note})", task.title)
+                        }
+                        Ok(None) => continue,
+                        Err(err) => {
+                            crate::log_error!(
+                                "eixd: cannot resume task {}: {}",
+                                task.id,
+                                redact(&format!("{err:#}"))
+                            );
+                            continue;
+                        }
+                    }
+                }
+                Recovery::Interrupted(reason) => {
+                    let _ = self.store.set_task_result(&task.id, reason);
+                    match self
+                        .store
+                        .set_task_state(&task.id, eix_core::TaskState::Failed, None)
+                    {
+                        Ok(Some(updated)) => {
+                            if let Ok(value) = serde_json::to_value(&updated) {
+                                self.emit_value("task.updated", value);
+                            }
+                            format!("{} · interrupted ({reason})", task.title)
+                        }
+                        _ => continue,
+                    }
                 }
             };
-            if let Ok(value) = serde_json::to_value(&updated) {
-                self.emit_value("task.updated", value);
-            }
-            // A restart requeues interrupted work; the dispatcher retries it.
-            // Only an exhausted task needs the coordinator's attention.
-            if updated.state != eix_core::TaskState::Queued {
-                self.note_project_task(
-                    &task.project_id,
-                    &format!(
-                        "task failed after a daemon restart: {} ({} attempts)",
-                        task.title, updated.attempts
-                    ),
-                );
-            }
+            reports.entry(task.project_id).or_default().push(line);
+        }
+
+        // Exactly one report per project, through the usual gate: idle and
+        // drained now, or parked and replayed when the board clears.
+        for (project_id, lines) in reports {
+            self.note_project_task_settled(
+                &project_id,
+                &format!("daemon restart recovered work: {}", lines.join("; ")),
+            );
         }
     }
+
+    /// Release any approval or question card a dead turn left behind.
+    ///
+    /// The card's owner is gone, so nothing can answer it; resolving it as
+    /// unanswered keeps the project view honest and lets the resumed run raise a
+    /// fresh card if it still needs one.
+    async fn resolve_cards_for_recovery(&self, session_id: Option<&str>) {
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let approval = {
+            let approvals = self.approvals.lock().await;
+            approvals
+                .get(session_id)
+                .map(|pending| (pending.approval_id.clone(), pending.call_id.clone()))
+        };
+        if let Some((approval_id, call_id)) = approval {
+            self.resolve_approval(
+                session_id,
+                &approval_id,
+                ApprovalReply {
+                    decision: ApprovalDecision::Deny,
+                    reason: Some("the daemon restarted; the task is being resumed".into()),
+                    patch_ops: None,
+                    scope: ApprovalScope::Once,
+                },
+                "restart",
+            )
+            .await;
+            self.record_approval_resolved(session_id, &approval_id, &call_id, "restart", None);
+        }
+        let pending_input = self.inputs.lock().await.remove(session_id);
+        if let Some(pending) = pending_input {
+            let _ = pending.responder.send(std::collections::BTreeMap::new());
+        }
+    }
+}
+
+/// What a restart does with a task that was running when the daemon died.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Recovery {
+    /// The integration queue already merged this session's branch, so the work
+    /// is in the base branch and re-running it would duplicate it. Carries the
+    /// commit that landed.
+    Landed(String),
+    /// Queue it again for a fresh worker turn. Carries the resume number.
+    Resume(u32),
+    /// Do not re-run: the budget is spent or resumption is switched off.
+    Interrupted(String),
+}
+
+/// Decide what a restart does with one orphan.
+///
+/// Landed work wins over everything: re-running it would duplicate a merge.
+/// Otherwise resumption needs both the switch and budget left, and the reason
+/// says which one ran out so the board never lies about why a task stopped.
+fn recovery_decision(
+    merged_commit: Option<&str>,
+    resumes: u32,
+    resume_enabled: bool,
+    max_resumes: u32,
+) -> Recovery {
+    if let Some(sha) = merged_commit {
+        return Recovery::Landed(sha.to_string());
+    }
+    if !resume_enabled {
+        return Recovery::Interrupted(
+            "interrupted by a daemon restart (automatic resume is off)".to_string(),
+        );
+    }
+    if resumes >= max_resumes {
+        return Recovery::Interrupted(format!(
+            "interrupted by a daemon restart after {resumes} resume attempt(s); not resumed again"
+        ));
+    }
+    Recovery::Resume(resumes + 1)
 }
 
 /// Why a coordinator is being woken.
