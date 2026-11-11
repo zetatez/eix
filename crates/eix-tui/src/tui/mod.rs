@@ -115,6 +115,7 @@ pub async fn run(
     app.theme = Theme::from_config(&loaded.theme);
     app.theme_config = loaded.theme.clone();
     app.keybinds = Keybinds::from_config(&loaded.keys);
+    app.open_rules = loaded.git_changes.open.clone();
     app.set_git_changes_layout(
         loaded.git_changes.position,
         loaded.git_changes.width,

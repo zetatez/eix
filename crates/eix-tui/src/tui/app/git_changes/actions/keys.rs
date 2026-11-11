@@ -217,7 +217,16 @@ impl App {
             KeyCode::Char('o') if !ctrl && self.git_changes.panel == Panel::Worktrees => {
                 self.open_selected_worktree()
             }
+            // `o` opens the file itself with the tool `[git_changes.open]`
+            // names, or the `$VISUAL`/`$EDITOR`/`xdg-open` fallback. A file
+            // belongs in its editor, not in a read-only overlay.
+            KeyCode::Char('o') if !ctrl && self.git_changes.panel == Panel::Files => {
+                self.open_selected_path()
+            }
             KeyCode::Char('o') if !ctrl => self.open_git_changes_diff(),
+            // The overlay the old `o` opened is still here on `O`: reading a
+            // diff inside the TUI must not need an external program.
+            KeyCode::Char('O') if !ctrl => self.open_git_changes_diff(),
             // lazygit's `Select` key, now that `Space` is not a chord prefix
             // here: stage a change, check out a branch/commit/tag, or apply a
             // stash, depending on the focused panel.

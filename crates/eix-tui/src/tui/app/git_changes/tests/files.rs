@@ -395,14 +395,15 @@ fn enter_opens_the_diff_and_i_returns_to_the_prompt() {
 
     app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     // `Enter` on a file hands the panes a line cursor, lazygit's staging
-    // view; `o` is what still opens the full text.
+    // view; `O` is what still opens the full text in this window.
     assert!(app.git_changes.stage_view.is_some(), "line cursor opened");
     assert!(app.text_view.is_none(), "no overlay for a file");
     app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
     assert!(app.git_changes.stage_view.is_none(), "Esc leaves the lines");
     assert!(app.focus == Focus::GitChanges, "Esc stays in the window");
 
-    app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), &tx);
+    // `o` now hands the file to an external tool; the overlay moved to `O`.
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('O'), KeyModifiers::NONE), &tx);
     let view = app.text_view.as_ref().expect("diff overlay");
     assert_eq!(view.lines, vec!["+hello", "+world"]);
 

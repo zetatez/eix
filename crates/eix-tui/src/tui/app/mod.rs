@@ -2771,6 +2771,8 @@ pub struct App {
     theme_preview: Option<Theme>,
     /// Transcript-mode key overrides from `[keys]`.
     pub(crate) keybinds: Keybinds,
+    /// `[git_changes.open]`: how `o` launches a file, in declaration order.
+    pub(crate) open_rules: Vec<eix_core::opener::OpenRule>,
     /// When the previous `Esc` reached the prompt, for the triple-Esc
     /// "leave the input" gesture.
     esc_at: Option<Instant>,

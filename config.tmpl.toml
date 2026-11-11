@@ -654,6 +654,23 @@ position = "left"
 # percent = 25
 # width = 50
 
+# `o` on a file row opens it with the first rule whose pattern matches; a rule
+# without a pattern is the default. Without rules, `$VISUAL`, then `$EDITOR`,
+# then `xdg-open`. `O` keeps the in-TUI diff overlay, `e` the terminal editor.
+# Placeholders: {file}, {dir}, {name}, {line}. The command is split into argv
+# here, never by a shell, so a path with spaces or `;` stays one argument.
+# [[git_changes.open]]
+# name = "code"
+# pattern = "*.rs"
+# command = "code --goto {file}:{line}"
+#
+# [[git_changes.open]]
+# pattern = "*.md"
+# command = "typora {file}"
+#
+# [[git_changes.open]]
+# command = "xdg-open {file}"
+
 # --- MCP --------------------------------------------------------------------
 # Servers are off by default: enabling one lets a third-party process run
 # whenever the model asks for its tools. Turn one on here with

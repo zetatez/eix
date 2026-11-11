@@ -131,6 +131,7 @@ impl App {
             theme_picker_backup: None,
             theme_preview: None,
             keybinds: Keybinds::default(),
+            open_rules: Vec::new(),
             esc_at: None,
             esc_count: 0,
             ctrl_w_at: None,

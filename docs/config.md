@@ -555,6 +555,49 @@ Leave `width` out to follow the terminal. A `width` or `percent` outside its bou
 configuration error rather than a silent clamp. The window also hides itself when its width would
 leave the panes under 36 columns.
 
+`o` on a file row hands the path to an external tool instead of drawing a popup. `O` still opens
+the read-only diff overlay, `e` hands the file to `$EDITOR` on the terminal, and the right-hand pane
+keeps previewing whatever the cursor is on.
+
+`[[git_changes.open]]` decides which tool opens which file. Rules are tried in declaration order
+and the first matching `pattern` wins; a rule without a pattern is the `default`. Without any rule,
+`o` uses `$VISUAL`, then `$EDITOR`, then `xdg-open`.
+
+```toml
+[[git_changes.open]]
+name = "code"
+pattern = "*.rs"
+command = "code --goto {file}:{line}"
+
+[[git_changes.open]]
+name = "docs"
+pattern = "*.md"
+command = "typora {file}"
+
+[[git_changes.open]]
+pattern = "src/**"
+command = "code {file}"
+
+[[git_changes.open]]
+command = "xdg-open {file}"
+```
+
+A pattern without `*` or `?` is an extension, so `pattern = "rs"` (or `".rs"`) claims `src/lib.rs`,
+while `pattern = "Makefile"` claims the file name. A pattern containing `/` matches the relative
+path. Character classes such as `*.[ch]` are refused rather than silently matching nothing.
+
+Placeholders: `{file}` is the path as the window lists it, `{dir}` its directory, `{name}` the file
+name and `{line}` the line under the line cursor (`1` when no line is known). The command is split
+into arguments here, not by a shell, so `{file}` is exactly one argument and a path containing
+spaces, quotes, `$` or `;` cannot be re-split or expanded. An empty command, an unknown
+placeholder, an unbalanced quote or a rule naming a shell (`sh`, `bash`, `zsh`, `dash`, `cmd`) is a
+configuration error naming the rule, so `o` never silently stops working.
+
+The tool is started detached from the TUI's terminal and session: eix does not wait for it, and
+quitting eix leaves it running. A failure to start is reported in the status line and leaves the
+window as it was. A directory row is only opened when a rule's pattern claims it; otherwise `o`
+reports that the row is a directory.
+
 ## 14. Notifications
 
 `[notifications]` fires when a session needs attention:

@@ -2,6 +2,7 @@ use super::*;
 
 mod files;
 mod history;
+mod open;
 mod toggles;
 mod window;
 

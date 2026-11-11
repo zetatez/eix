@@ -13,6 +13,7 @@ pub mod context;
 pub mod event;
 pub mod message;
 pub mod model_meta;
+pub mod opener;
 pub mod picker;
 pub mod plugin;
 pub mod plugin_package;

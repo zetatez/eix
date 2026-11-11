@@ -618,7 +618,7 @@ fn normalize_workspace_path(path: &str) -> Option<String> {
 
 /// Minimal glob matcher for approval rules: `*` (not crossing `/`), `**`
 /// (crossing `/`, including `**/` for zero directories) and `?`.
-fn glob_match(pattern: &str, text: &str) -> bool {
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     let pattern: Vec<char> = pattern.chars().collect();
     let text: Vec<char> = text.chars().collect();
     let mut memo = vec![vec![None; text.len() + 1]; pattern.len() + 1];
@@ -2116,6 +2116,10 @@ pub struct GitChangesConfig {
     /// Share of the body in percent. `None` takes `DEFAULT_WIDTH_PERCENT`, and
     /// `width` wins over it when both are set.
     pub percent: Option<u16>,
+    /// `o` on a file: the tools that open it, in declaration order. The first
+    /// matching pattern wins and a patternless rule is the default. Empty falls
+    /// back to `$VISUAL`/`$EDITOR`, then `xdg-open`.
+    pub open: Vec<crate::opener::OpenRule>,
 }
 
 impl Default for GitChangesConfig {
@@ -2124,6 +2128,7 @@ impl Default for GitChangesConfig {
             position: GitChangesPosition::Left,
             width: None,
             percent: None,
+            open: Vec::new(),
         }
     }
 }
@@ -3505,6 +3510,10 @@ impl Config {
                 )));
             }
         }
+        // Opening a file is a command launch: an unknown placeholder or a rule
+        // that reintroduces a shell is refused here, by name, instead of
+        // silently disabling `o` at the moment the user presses it.
+        crate::opener::validate_rules(&self.git_changes.open).map_err(ConfigError::Invalid)?;
         for (key, theme) in &self.theme.custom {
             let normalized = normalize_theme_name(key);
             if normalized.is_empty() {

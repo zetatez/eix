@@ -299,7 +299,7 @@ impl Panel {
     fn hint(self) -> &'static str {
         match self {
             Self::Files => {
-                "Space stage/unstage · u unstage · x discard · d menu · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
+                "Space stage/unstage · o open · O view diff · u unstage · x discard · d menu · c commit · A amend · s stash · a toggle all · e edit · v range · -/= fold · green = staged"
             }
             Self::Worktrees => {
                 "Space/Enter move this session · N new session · o open · y copy · n new · d remove · p prune"

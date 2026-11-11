@@ -546,6 +546,7 @@ impl App {
         enum Act {
             Stage,
             Unstage,
+            Open,
             Back,
         }
         let mut act = None;
@@ -601,6 +602,9 @@ impl App {
             // hold it inside this window.
             KeyCode::Char('s') | KeyCode::Char(' ') => act = Some(Act::Stage),
             KeyCode::Char('u') => act = Some(Act::Unstage),
+            // `o` still opens the file: from here the line cursor names the
+            // line, so the configured tool can land on it.
+            KeyCode::Char('o') => act = Some(Act::Open),
             // Esc and `q` return to the file list; they never close the window
             // from here, so one keystroke cannot lose the cursor altogether.
             KeyCode::Esc | KeyCode::Char('q') => act = Some(Act::Back),
@@ -611,6 +615,7 @@ impl App {
         match act {
             Some(Act::Stage) => self.stage_lines(false),
             Some(Act::Unstage) => self.stage_lines(true),
+            Some(Act::Open) => self.open_selected_path(),
             Some(Act::Back) => {
                 self.git_changes.stage_view = None;
                 self.status = "back to the file list".into();
