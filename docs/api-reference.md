@@ -1199,6 +1199,26 @@ mandatory shape; read that module for the fields.
 
 Payload owned by `crates/eix-core/src/protocol.rs`; fetch it with the method or read the module.
 
+### `session.revert_to`
+
+Drop a user message and everything after it, rolling back their files and returning the message for editing. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"session.revert_to","params":{}}'
+```
+
+**Parameters**
+
+Not declared here: the payload is owned by `crates/eix-core/src/protocol.rs`. The example above shows only the
+mandatory shape; read that module for the fields.
+
+**Response**
+
+Payload owned by `crates/eix-core/src/protocol.rs`; fetch it with the method or read the module.
+
 ### `session.undo`
 
 Undo the last turn, restoring snapshot files. Scope: `submit`. Mutating.
