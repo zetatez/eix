@@ -72,6 +72,7 @@ impl App {
             self.git_changes.queued_ops.clear();
             self.git_changes.force_push_retry = None;
             self.git_changes.stage_view = None;
+            self.git_changes.commit_view = None;
             self.clear_git_changes_geometry();
         }
     }
@@ -603,6 +604,8 @@ impl App {
             .title_bottom(Span::styled(
                 if self.git_changes.stage_view.is_some() {
                     " Space/s stage · u unstage · h/l hunk · a hunk select · v range · Esc back "
+                } else if self.git_changes.commit_view.is_some() {
+                    " j/k scroll · PgUp/PgDn page · g/G first/last · Esc back "
                 } else {
                     " Enter lines · o opens · Esc back to the session "
                 },
@@ -624,7 +627,18 @@ impl App {
                 }
                 (view.scroll, Some(view.cursor))
             }
-            None => (0, None),
+            // The commit reader scrolls the same way, minus the staging rules:
+            // its cursor only decides which lines are on screen.
+            None => match self.git_changes.commit_view.as_mut() {
+                Some(view) => {
+                    view.scroll = view.scroll.min(view.cursor);
+                    if view.cursor >= view.scroll + height {
+                        view.scroll = view.cursor + 1 - height;
+                    }
+                    (view.scroll, Some(view.cursor))
+                }
+                None => (0, None),
+            },
         };
         // `H`/`L` slide every line left by this many cells, so the part of a
         // long diff line the pane cannot show is still reachable.

@@ -60,6 +60,8 @@ impl App {
         self.git_changes.range_anchor = None;
         // A line cursor belongs to one file's diff; another panel has none.
         self.git_changes.stage_view = None;
+        // Same for a commit reader: the diff on screen belongs to another panel.
+        self.git_changes.commit_view = None;
         self.git_changes.band[panel.section().index()] = panel;
         self.git_changes.preview_due = None;
         self.restore_git_changes_row();

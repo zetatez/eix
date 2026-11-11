@@ -781,6 +781,9 @@ pub(super) struct GitChanges {
     /// Set while `Enter` on a change has handed the panes a line cursor over its
     /// diff, so a stage acts on one line instead of the whole file.
     stage_view: Option<StageView>,
+    /// Set while `Enter` on a commit has handed the panes that commit's diff,
+    /// read-only: the same pane a file's line cursor uses, without staging.
+    commit_view: Option<CommitView>,
     /// Open action menu, lazygit's `g`/`c`/`u`.
     menu: Option<GitChangesMenu>,
     /// Commit whose message the reword dialog is editing.
@@ -845,6 +848,18 @@ struct StageView {
     scroll: usize,
     /// Other end of a `v` range, like the file list's range select.
     anchor: Option<usize>,
+}
+
+/// Read-only cursor over one commit's diff, shown in the right pane.
+///
+/// The same shape as [`StageView`] minus staging: `Enter` on a commit row puts
+/// the pane here, so `j`/`k` scroll the commit instead of moving the list.
+struct CommitView {
+    hash: String,
+    /// Index into the preview's lines.
+    cursor: usize,
+    /// First line drawn; follows the cursor.
+    scroll: usize,
 }
 
 /// What the preview was built for. Panel-scoped so switching panels always
@@ -915,6 +930,7 @@ impl Default for GitChanges {
             preview_due: None,
             preview_stale: false,
             stage_view: None,
+            commit_view: None,
             menu: None,
             reword_target: None,
             pending_target: None,

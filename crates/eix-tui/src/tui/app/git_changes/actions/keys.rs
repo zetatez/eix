@@ -64,6 +64,11 @@ impl App {
         if self.git_changes.stage_view.is_some() && self.handle_stage_view_key(key) {
             return;
         }
+        // The commit reader sits in front of everything else too: `j`/`k` scroll
+        // the commit in the right pane rather than moving the commit list.
+        if self.git_changes.commit_view.is_some() && self.handle_commit_view_key(key) {
+            return;
+        }
         // `Ctrl-g` is the window's own toggle: the binding that opened it has to
         // close it too, or a full-frame window traps the chord that got you in.
         // The modal blocks above own their keys while they are open, so this
@@ -202,6 +207,12 @@ impl App {
                     if !self.enter_stage_view() {
                         self.open_git_changes_diff();
                     }
+                }
+                // A commit is read in the right pane under a read-only cursor,
+                // the way a file's `Enter` hands the pane its line cursor. No
+                // popup: the diff belongs beside the list, not on top of it.
+                Panel::Commits => {
+                    self.enter_commit_view();
                 }
                 _ => self.open_git_changes_diff(),
             },

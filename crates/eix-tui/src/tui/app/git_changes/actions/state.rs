@@ -512,6 +512,97 @@ impl App {
         true
     }
 
+    /// `Enter` on a commit: read it in the right pane under a read-only cursor.
+    ///
+    /// The commit-row twin of [`Self::enter_stage_view`]: the pane shows the
+    /// commit's diff and `j`/`k` scroll it, so the patch sits beside the commit
+    /// list instead of on top of it. Returns false when the cursor is not on a
+    /// commit, leaving `Enter` to the old full-text overlay.
+    pub(in crate::tui::app) fn enter_commit_view(&mut self) -> bool {
+        let Some(hash) = self
+            .git_changes
+            .commit_rows
+            .get(self.git_changes.cursor(Panel::Commits).selected)
+            .map(|row| row.hash.clone())
+        else {
+            return false;
+        };
+        // Re-entering the row already on screen keeps the scroll position; a
+        // different commit starts at the top because the lines are new.
+        let (cursor, scroll) = match self.git_changes.commit_view.as_ref() {
+            Some(view) if view.hash == hash => (view.cursor, view.scroll),
+            _ => (0, 0),
+        };
+        self.git_changes.stage_view = None;
+        self.git_changes.commit_view = Some(CommitView {
+            hash,
+            cursor,
+            scroll,
+        });
+        self.git_changes.preview_due = None;
+        self.git_changes.preview_stale = true;
+        self.refresh_git_changes_preview();
+        self.status = "commit · j/k scroll · PgUp/PgDn page · g/G first/last · Esc back".into();
+        true
+    }
+
+    /// Keys of the commit reader. Like the line cursor it is modal, so no key
+    /// reaches the commit list behind it.
+    pub(in crate::tui::app) fn handle_commit_view_key(&mut self, key: KeyEvent) -> bool {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Every other Ctrl chord (`Ctrl-g` included) belongs to the window:
+        // reading a commit must never trap the toggle that opened it.
+        const PAGE: usize = 10;
+        const HALF: usize = 5;
+        let (down, up) = match (ctrl, key.code) {
+            (true, KeyCode::Char('e')) => (HALF, 0),
+            (true, KeyCode::Char('y')) => (0, HALF),
+            (true, KeyCode::Char('f')) => (PAGE, 0),
+            (true, KeyCode::Char('b')) => (0, PAGE),
+            (true, _) => return false,
+            (false, KeyCode::PageDown) => (PAGE, 0),
+            (false, KeyCode::PageUp) => (0, PAGE),
+            _ => (0, 0),
+        };
+        let last = self
+            .git_changes
+            .preview
+            .as_ref()
+            .map(|preview| preview.view.lines.len().saturating_sub(1))
+            .unwrap_or(0);
+        enum Act {
+            Back,
+        }
+        let mut act = None;
+        let Some(view) = self.git_changes.commit_view.as_mut() else {
+            return false;
+        };
+        if down > 0 {
+            view.cursor = (view.cursor + down).min(last);
+        }
+        if up > 0 {
+            view.cursor = view.cursor.saturating_sub(up);
+        }
+        match key.code {
+            KeyCode::Char('j') | KeyCode::Down => view.cursor = (view.cursor + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => view.cursor = view.cursor.saturating_sub(1),
+            KeyCode::Char('g') => view.cursor = 0,
+            KeyCode::Char('G') => view.cursor = last,
+            // Esc and `q` are the file pane's way back; reusing them keeps one
+            // return gesture for both readers.
+            KeyCode::Esc | KeyCode::Char('q') => act = Some(Act::Back),
+            _ => {}
+        }
+        match act {
+            Some(Act::Back) => {
+                self.git_changes.commit_view = None;
+                self.status = "back to the commit list".into();
+            }
+            None => {}
+        }
+        true
+    }
+
     /// Keys of the line cursor. It is modal: everything that is not navigation
     /// stays here instead of reaching the file list behind it.
     pub(in crate::tui::app) fn handle_stage_view_key(&mut self, key: KeyEvent) -> bool {

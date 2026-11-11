@@ -427,7 +427,9 @@ pub(super) fn commit_preview(cwd: &Path, row: &CommitRow) -> (String, String, Op
     )
     .unwrap_or_default();
     let text = if patch.trim().is_empty() {
-        stat
+        // A merge or an empty commit has no patch to show. Say so explicitly:
+        // a bare header reads like a failed load.
+        format!("{stat}\n\n(this commit changes no files)")
     } else {
         format!("{stat}\n{patch}")
     };

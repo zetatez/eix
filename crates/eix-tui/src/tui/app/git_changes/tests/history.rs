@@ -1272,3 +1272,291 @@ fn the_git_window_opens_a_full_frame_with_no_prompt_box() {
     app.toggle_git_changes();
     assert!(app.git_changes.enabled, "the window opens again outside");
 }
+
+/// A checkout whose HEAD holds `lines` numbered lines, plus its sha.
+fn repo_with_a_long_commit(lines: usize) -> (std::path::PathBuf, String) {
+    let dir = scratch_repo();
+    let body: String = (1..=lines).map(|line| format!("line{line}\n")).collect();
+    std::fs::write(dir.join("long.txt"), body).unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    git(&["add", "long.txt"]);
+    git(&["commit", "-qm", "a long change"]);
+    let head = git_capture(&dir, &["rev-parse", "HEAD"])
+        .expect("HEAD")
+        .trim()
+        .to_string();
+    (dir, head)
+}
+
+/// Put `app` on the commits band with `rows`, the way opening the window does.
+fn commits_app(dir: &std::path::Path, rows: Vec<CommitRow>) -> App {
+    let mut app = app_with(Vec::new());
+    app.git_changes.cwd = Some(dir.to_path_buf());
+    app.git_changes.commit_rows = rows;
+    app.set_git_changes_enabled(true);
+    app.focus_git_changes();
+    app.select_panel(Panel::Commits);
+    app
+}
+
+fn commit_row(hash: &str, subject: &str) -> CommitRow {
+    CommitRow {
+        hash: hash.to_string(),
+        short: hash[..7.min(hash.len())].to_string(),
+        subject: subject.to_string(),
+        ..CommitRow::default()
+    }
+}
+
+#[test]
+fn enter_on_a_commit_reads_it_in_the_right_pane_instead_of_a_popup() {
+    let (dir, head) = repo_with_a_long_commit(3);
+    let mut app = commits_app(&dir, vec![commit_row(&head, "a long change")]);
+    let tx = tx();
+
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+
+    // No modal: the commit belongs in the pane beside the list.
+    assert!(app.text_view.is_none(), "Enter opened a popup");
+    let view = app
+        .git_changes
+        .commit_view
+        .as_ref()
+        .expect("the pane reads the commit");
+    assert_eq!(view.hash, head);
+    // The pane holds the commit's metadata and its patch.
+    let lines = preview_lines(&mut app);
+    assert!(
+        lines.iter().any(|line| line.contains("a long change")),
+        "the subject is in the pane: {lines:?}"
+    );
+    assert!(
+        lines.iter().any(|line| line.contains("+line1")),
+        "the patch is in the pane: {lines:?}"
+    );
+}
+
+#[test]
+fn the_commit_reader_scrolls_the_pane_and_leaves_the_list_selection() {
+    let (dir, head) = repo_with_a_long_commit(60);
+    let mut app = commits_app(
+        &dir,
+        vec![
+            commit_row(&head, "a long change"),
+            commit_row("0123456789abcdef", "older"),
+        ],
+    );
+    let tx = tx();
+    let selected_before = app.git_changes.cursor(Panel::Commits).selected;
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+
+    let backend = ratatui::backend::TestBackend::new(80, 14);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    assert_eq!(
+        app.git_changes.commit_view.as_ref().map(|view| view.scroll),
+        Some(0),
+        "a freshly opened commit starts at the top"
+    );
+
+    // `G` jumps to the last line; drawing then scrolls the pane to reach it.
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let (cursor, scroll) = app
+        .git_changes
+        .commit_view
+        .as_ref()
+        .map(|view| (view.cursor, view.scroll))
+        .expect("still reading");
+    assert!(cursor > 0);
+    assert!(scroll > 0, "the pane offset followed the cursor");
+
+    // `k` walks back up without touching the list behind it.
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.git_changes.commit_view.as_ref().map(|view| view.cursor),
+        Some(cursor - 1)
+    );
+    assert_eq!(
+        app.git_changes.cursor(Panel::Commits).selected,
+        selected_before,
+        "scrolling must not move the commit list"
+    );
+}
+
+#[test]
+fn esc_returns_to_the_commit_list_with_the_same_commit_selected() {
+    let (dir, head) = repo_with_a_long_commit(3);
+    let mut app = commits_app(
+        &dir,
+        vec![
+            commit_row(&head, "a long change"),
+            commit_row("0123456789abcdef", "older"),
+        ],
+    );
+    let tx = tx();
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+    let selected = app.git_changes.cursor(Panel::Commits).selected;
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.git_changes.commit_view.is_some());
+
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+
+    assert!(
+        app.git_changes.commit_view.is_none(),
+        "Esc leaves the commit"
+    );
+    assert!(app.git_changes.enabled, "Esc does not close the window");
+    assert_eq!(
+        app.git_changes.cursor(Panel::Commits).selected,
+        selected,
+        "the same commit stays under the cursor"
+    );
+}
+
+#[test]
+fn entering_a_second_commit_replaces_the_pane_and_keeps_reading() {
+    let (dir, head) = repo_with_a_long_commit(3);
+    let older = "0123456789abcdef0123456789abcdef01234567".to_string();
+    let mut app = commits_app(
+        &dir,
+        vec![
+            commit_row(&head, "a long change"),
+            commit_row(&older, "older"),
+        ],
+    );
+    let tx = tx();
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.git_changes
+            .commit_view
+            .as_ref()
+            .map(|view| view.hash.clone()),
+        Some(head.clone())
+    );
+
+    // Move down the list and read the other commit: the pane follows, and it is
+    // still the pane that owns the keys.
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    let view = app.git_changes.commit_view.as_ref().expect("reading again");
+    assert_eq!(view.hash, older);
+    assert_eq!(view.cursor, 0, "a different commit starts at the top");
+    assert!(app.text_view.is_none(), "no popup for the second commit");
+}
+
+#[test]
+fn an_empty_commit_says_so_instead_of_showing_a_blank_pane() {
+    let dir = scratch_repo();
+    let ok = std::process::Command::new("git")
+        .args(["commit", "--allow-empty", "-qm", "nothing at all"])
+        .current_dir(&dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "the empty commit failed");
+    let head = git_capture(&dir, &["rev-parse", "HEAD"])
+        .expect("HEAD")
+        .trim()
+        .to_string();
+    let (_, text, _) = commit_preview(&dir, &commit_row(&head, "nothing at all"));
+    assert!(
+        text.contains("changes no files"),
+        "an empty commit says so: {text}"
+    );
+}
+
+#[test]
+fn a_cjk_line_in_a_commit_keeps_its_width_in_the_pane() {
+    let dir = scratch_repo();
+    std::fs::write(dir.join("cjk.txt"), "日本語のテキストです\n").unwrap();
+    let git = |args: &[&str]| {
+        let ok = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&dir)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "git {args:?} failed");
+    };
+    git(&["add", "cjk.txt"]);
+    git(&["commit", "-qm", "add cjk"]);
+    let head = git_capture(&dir, &["rev-parse", "HEAD"])
+        .expect("HEAD")
+        .trim()
+        .to_string();
+    let mut app = commits_app(&dir, vec![commit_row(&head, "add cjk")]);
+    let tx = tx();
+    app.handle_git_changes_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    // The whole line survives: nothing is cut at a byte boundary.
+    let lines = preview_lines(&mut app);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("日本語のテキストです")),
+        "the CJK line is intact: {lines:?}"
+    );
+
+    // And it is drawn inside the pane rather than spilling past its border.
+    // The patch body sits below the stat, so scroll the pane onto that line
+    // first: the assertion is about drawing, not about what happens to fit.
+    let target = lines
+        .iter()
+        .position(|line| line.contains("日本語のテキストです"))
+        .expect("the CJK line");
+    let mut view = app.git_changes.commit_view.take().expect("reading");
+    view.cursor = target;
+    // Scroll onto it as well: the pane only follows a cursor that is off screen.
+    view.scroll = target;
+    app.git_changes.commit_view = Some(view);
+    let backend = ratatui::backend::TestBackend::new(80, 16);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let screen = screen_of(&terminal);
+    // A wide glyph occupies its cell plus a blank one, so compare the row with
+    // that padding ignored: what matters is that every character is there, in
+    // order, and that no byte was dropped on a boundary.
+    let row = screen
+        .lines()
+        .find(|line| line.contains('+'))
+        .unwrap_or_default();
+    let compact: String = row.chars().filter(|ch| !ch.is_whitespace()).collect();
+    assert!(
+        compact.contains("日本語のテキストです"),
+        "the pane drew the whole line: {row:?}"
+    );
+    // Every row fills exactly the terminal's cells. A wide glyph is drawn as
+    // itself plus one placeholder cell, so counting characters counts cells:
+    // the CJK line was fitted inside the pane instead of spilling past it.
+    for line in screen.lines().filter(|line| !line.is_empty()) {
+        assert_eq!(
+            line.chars().count(),
+            80,
+            "a row stays within the terminal: {line:?}"
+        );
+    }
+}
