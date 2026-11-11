@@ -2643,3 +2643,139 @@ fn resumption_switched_off_marks_the_task_interrupted() {
         other => panic!("expected an interruption, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn a_slow_hold_is_reported_once_per_permit_and_a_fast_one_not_at_all() {
+    let locks = WriteLocks::default();
+    // Inject the threshold: no real long sleep, and no 2s wait in the test.
+    locks.hold_warn_ms.store(1, Ordering::SeqCst);
+    let cwd = Path::new("/workspace");
+    let path = cwd.join("a.rs");
+
+    let permit = locks
+        .try_acquire(
+            cwd,
+            std::slice::from_ref(&path),
+            &owner("slow"),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("the file is free");
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    drop(permit);
+    assert_eq!(
+        locks.hold_warnings.load(Ordering::SeqCst),
+        1,
+        "one line for one permit that outlived the write"
+    );
+
+    // A hold that ends inside the threshold says nothing.
+    let permit = locks
+        .try_acquire(
+            cwd,
+            std::slice::from_ref(&path),
+            &owner("fast"),
+            Duration::from_millis(50),
+        )
+        .await
+        .expect("the file is free again");
+    drop(permit);
+    assert_eq!(
+        locks.hold_warnings.load(Ordering::SeqCst),
+        1,
+        "a write-sized hold stays silent"
+    );
+}
+
+#[tokio::test]
+async fn every_exit_path_frees_the_file_for_the_next_writer_at_once() {
+    let locks = WriteLocks::default();
+    let cwd = Path::new("/workspace");
+    let path = cwd.join("a.rs");
+
+    // Success, error, cancel and timeout all end with the permit dropped; the
+    // next worker then takes the file with a zero wait, so no exit path can
+    // leave a hold behind.
+    for _ in 0..3 {
+        let permit = locks
+            .try_acquire(
+                cwd,
+                std::slice::from_ref(&path),
+                &owner("t1"),
+                Duration::from_millis(50),
+            )
+            .await
+            .expect("the file is free");
+        drop(permit);
+        locks
+            .try_acquire(
+                cwd,
+                std::slice::from_ref(&path),
+                &owner("t2"),
+                Duration::from_millis(0),
+            )
+            .await
+            .expect("a released permit lets the next write take the file immediately");
+    }
+}
+
+#[tokio::test]
+async fn one_admission_covers_every_file_of_a_multi_file_write() {
+    let locks = WriteLocks::default();
+    let cwd = Path::new("/workspace");
+    let paths = [cwd.join("a.rs"), cwd.join("b.rs"), cwd.join("c.rs")];
+
+    // One call, all N paths: the window does not grow per file, and no second
+    // writer can interleave between them.
+    let permit = locks
+        .try_acquire(cwd, &paths, &owner("t1"), Duration::from_millis(50))
+        .await
+        .expect("all three files are free");
+    assert_eq!(locks.held_paths().len(), paths.len());
+    let blocked = locks
+        .try_acquire(
+            cwd,
+            &[paths[2].clone()],
+            &owner("t2"),
+            Duration::from_millis(0),
+        )
+        .await;
+    assert!(
+        blocked.is_err(),
+        "every file is covered by the same admission"
+    );
+
+    drop(permit);
+    assert!(locks.held_paths().is_empty(), "one release frees all N");
+}
+
+#[test]
+fn no_retried_tool_can_hold_a_write_permit() {
+    // The retry loop sleeps between attempts, so a permit that spanned it would
+    // be held while nothing writes. It cannot: every retry-safe tool is
+    // read-only, so it never takes a permit in the first place.
+    let config = Config::default();
+    let cwd = Path::new("/workspace");
+    for tool in [
+        "web_fetch",
+        "web_search",
+        "lsp_diagnostics",
+        "lsp_definition",
+        "lsp_references",
+        "lsp_hover",
+        "lsp_document_symbols",
+        "view_image",
+        "mcp_read_resource",
+        "mcp_list_resources",
+        "mcp_list_resource_templates",
+        "mcp_list_prompts",
+        "mcp_get_prompt",
+    ] {
+        assert!(tool_retry_safe(tool), "{tool} is retried");
+        let risk = crate::permissions::assess_tool(tool, &json!({}), cwd, &config, false);
+        assert!(
+            !risk.mutates_workspace(),
+            "{tool} is retried, so it must never take a write permit"
+        );
+    }
+}

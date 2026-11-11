@@ -370,13 +370,23 @@ impl Daemon {
     /// its output or a session id for `write_stdin`. The flag is true when the
     /// command was wrapped in `bwrap`, so the caller can offer an escalation
     /// retry after a sandbox denial.
-    pub(super) async fn exec_command(
+    ///
+    /// When `locks` is given, the permit is taken inside, immediately before
+    /// the spawn, and released the moment the command exits or yields: the
+    /// lock window is the subprocess lifetime and nothing around it — plan
+    /// resolution, cache invalidation, output formatting and the cache put all
+    /// run unlocked.
+    pub(super) async fn exec_command_locked(
         &self,
         session_id: &str,
         args: &Value,
+        locks: Option<(&Path, &LockOwner, &[PathBuf])>,
     ) -> (tools::ToolOutcome, bool) {
         let sandboxed = self.command_runs_sandboxed(session_id, args);
-        (self.exec_command_outcome(session_id, args).await, sandboxed)
+        (
+            self.exec_command_outcome(session_id, args, locks).await,
+            sandboxed,
+        )
     }
 
     /// Recompute only the sandbox decision for a command. `command_plan_with`
@@ -437,6 +447,7 @@ impl Daemon {
         &self,
         session_id: &str,
         args: &Value,
+        locks: Option<(&Path, &LockOwner, &[PathBuf])>,
     ) -> tools::ToolOutcome {
         let started = Instant::now();
         let command = args
@@ -533,6 +544,28 @@ impl Daemon {
             // Drop cached reads before running it, not after.
             self.read_cache.lock().await.invalidate();
         }
+        // The permit opens here and closes the moment the command stops or
+        // yields. Everything above — resolving the plan, the duplicate check,
+        // dropping cached reads — ran without it, and everything below reads
+        // and formats the output without it. The irreducible window for a
+        // command is the subprocess lifetime, and nothing else is inside it.
+        let mut permit = match locks {
+            Some((cwd, owner, paths)) => match self
+                .write_locks
+                .try_acquire(cwd, paths, owner, Duration::from_secs(2))
+                .await
+            {
+                Ok(permit) => Some(permit),
+                Err(err) => {
+                    return tools::ToolOutcome {
+                        ok: false,
+                        output: format!("{err:#}"),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    }
+                }
+            },
+            None => None,
+        };
         let info = match self.processes.start(session_id, command, plan).await {
             Ok(info) => info,
             Err(err) => {
@@ -543,11 +576,14 @@ impl Daemon {
                 }
             }
         };
-        if let Err(err) = self
+        let exited = self
             .processes
             .wait_for_exit(session_id, &info.id, wait)
-            .await
-        {
+            .await;
+        // The command has finished or yielded; release before its output is
+        // read, so a backgrounded server does not pin the path either.
+        drop(permit.take());
+        if let Err(err) = exited {
             return tools::ToolOutcome {
                 ok: false,
                 output: format!("{err:#}"),
@@ -1949,6 +1985,7 @@ impl Daemon {
     /// Offer to re-run a sandboxed `exec_command` outside the sandbox after its
     /// first attempt was denied by `bwrap`. The approval card is the same one
     /// used for a normal gated call, so the user sees the command that failed.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn escalate_exec(
         &self,
         session_id: &str,
@@ -1957,6 +1994,7 @@ impl Daemon {
         args: &Value,
         decision: &PermissionDecision,
         cancel: &AtomicBool,
+        locks: Option<(&std::path::Path, &LockOwner, &[PathBuf])>,
     ) -> Result<Escalated> {
         let reply = self
             .wait_for_approval(session_id, turn_id, call, args, decision, cancel)
@@ -1967,7 +2005,12 @@ impl Daemon {
         let mut escalated = args.clone();
         escalated["sandbox_permissions"] = json!("require_escalated");
         escalated["justification"] = json!("the bubblewrap sandbox blocked the command");
-        let (mut outcome, _) = self.exec_command(session_id, &escalated).await;
+        // The card is answered, so the re-run is a fresh command: its permit is
+        // taken inside the executor for the subprocess lifetime only, never
+        // while the user was deciding.
+        let mut outcome = self
+            .exec_command_outcome(session_id, &escalated, locks)
+            .await;
         outcome.output = format!(
             "[sandbox blocked this command; re-ran outside the sandbox after approval]\n{}",
             outcome.output

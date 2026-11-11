@@ -986,6 +986,11 @@ enum SnapshotTargets<'a> {
 /// stuck or gone, and the path is worth reclaiming rather than waiting on.
 const WRITE_LOCK_TTL: Duration = Duration::from_secs(10);
 
+/// A write that holds its files longer than this is worth one log line: with
+/// the permit wrapped around the write alone, a healthy hold is milliseconds,
+/// so crossing this means the window grew again.
+const WRITE_LOCK_HOLD_WARN: Duration = Duration::from_secs(2);
+
 /// One file's live lock.
 struct HeldLock {
     owner: LockOwner,
@@ -1007,6 +1012,12 @@ struct WriteLocks {
     held: std::sync::Mutex<HashMap<PathBuf, HeldLock>>,
     /// TTL override for tests; zero means [`WRITE_LOCK_TTL`].
     ttl_ms: AtomicUsize,
+    /// Override for the "held too long" line; zero means
+    /// [`WRITE_LOCK_HOLD_WARN`].
+    hold_warn_ms: AtomicUsize,
+    /// How many slow-hold lines were emitted, so a test can count them
+    /// without reading the daemon log.
+    hold_warnings: AtomicUsize,
 }
 
 /// Who holds a lock. The board and `task.list` report these, so the owner is
@@ -1023,11 +1034,31 @@ struct LockOwner {
 struct WritePermit<'a> {
     locks: &'a WriteLocks,
     paths: Vec<PathBuf>,
+    /// When the write was admitted, so the release can report the real window
+    /// and not just the fact that a lock existed.
+    since: Instant,
+}
+
+impl WritePermit<'_> {
+    /// How long this permit has been held. A healthy write is milliseconds;
+    /// anything longer means the window grew past the write again.
+    fn held_for(&self) -> Duration {
+        self.since.elapsed()
+    }
 }
 
 impl Drop for WritePermit<'_> {
     fn drop(&mut self) {
+        let held = self.held_for();
         self.locks.release(&self.paths);
+        if held >= self.locks.hold_warn() {
+            self.locks.hold_warnings.fetch_add(1, Ordering::SeqCst);
+            crate::log_warn!(
+                "eixd: write lock held for {}ms across {} file(s); the permit is meant to cover the write alone",
+                held.as_millis(),
+                self.paths.len()
+            );
+        }
     }
 }
 
@@ -1058,6 +1089,16 @@ impl WriteLocks {
     /// Emit a one-line warning this far into a hold, while it is still healthy.
     fn warn_after(&self) -> Duration {
         self.ttl() * 7 / 10
+    }
+
+    /// How long a permit may be held before the release reports it. Separate
+    /// from the TTL: the TTL reclaims a stuck holder, this surfaces a permit
+    /// that is being held far past the write it was meant to cover.
+    fn hold_warn(&self) -> Duration {
+        match self.hold_warn_ms.load(Ordering::SeqCst) {
+            0 => WRITE_LOCK_HOLD_WARN,
+            ms => Duration::from_millis(ms as u64),
+        }
     }
 
     /// Files currently locked, with their owner, for the task board.
@@ -1147,7 +1188,11 @@ impl WriteLocks {
 
     /// Build the permit for an admission that already succeeded.
     fn granted(&self, paths: Vec<PathBuf>) -> WritePermit<'_> {
-        WritePermit { locks: self, paths }
+        WritePermit {
+            locks: self,
+            paths,
+            since: Instant::now(),
+        }
     }
 
     /// Drop one reference to each path; the last one frees it.

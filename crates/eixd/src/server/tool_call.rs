@@ -1112,13 +1112,11 @@ impl Daemon {
             self.capture_snapshot(session_id, tool, call, &decision.risk, snapshot_targets)
                 .await?
         };
-        // Take the file locks only for the write itself: not while the user is
-        // approving, not while a snapshot is taken, and not while the worker
-        // thinks. Disjoint writes overlap; a busy file is retried briefly and
-        // then reported as retryable, naming the holder.
-        let mut write_permit = None;
-        // What to re-take if the write is paused for a human. Kept beside the
-        // permit so the escalation path can drop it and acquire it again.
+        // What the write needs, resolved here but taken later: the permit is
+        // acquired immediately before the write and released immediately after
+        // it, so nothing else — the approval wait, the snapshot, the model's
+        // thinking, `tool.started`, the retry backoff — runs while files are
+        // held.
         let mut lock_spec: Option<(LockOwner, Vec<PathBuf>)> = None;
         if denial.is_none() && decision.risk.mutates_workspace() && tool != "write_stdin" {
             let task_id = self
@@ -1132,13 +1130,7 @@ impl Daemon {
                 session_id: session.id.clone(),
             };
             let paths = known_paths.clone().unwrap_or_default();
-            let permit = self
-                .write_locks
-                .try_acquire(&session.cwd, &paths, &owner, Duration::from_secs(2))
-                .await?;
-            self.report_agent_lock(&session, tool, true);
             lock_spec = Some((owner, paths));
-            write_permit = Some(permit);
         }
         let mut sandboxed = false;
         let (mut ok, mut output, mut duration_ms) = match denial {
@@ -1160,13 +1152,49 @@ impl Daemon {
                     Some(handle) => handle.await.ok().flatten(),
                     None => None,
                 };
+                // The permit now covers the write alone. One `admit` per write
+                // (all N paths, sorted, all-or-nothing) — never one per file.
+                //
+                // A command is special: its permit is taken inside the executor
+                // around the subprocess lifetime only, so this outer permit is
+                // skipped for it. Everything else (patches, MCP/plugin tools) is
+                // wrapped here, since the call itself is the write.
+                let command_locks = (tool == "exec_command" && patch_ops.is_none())
+                    .then(|| {
+                        lock_spec
+                            .as_ref()
+                            .map(|(owner, paths)| (session.cwd.as_path(), owner, paths.as_slice()))
+                    })
+                    .flatten();
+                let write_permit = if command_locks.is_some() {
+                    None
+                } else {
+                    match lock_spec.as_ref() {
+                        Some((owner, paths)) => {
+                            let permit = self
+                                .write_locks
+                                .try_acquire(&session.cwd, paths, owner, Duration::from_secs(2))
+                                .await?;
+                            self.report_agent_lock(&session, tool, true);
+                            Some(permit)
+                        }
+                        None => None,
+                    }
+                };
                 let outcome = match prefetched {
                     Some(outcome) => outcome,
                     None => match patch_ops.as_deref() {
                         Some(ops) => tools::apply_patch_ops(ops).await,
                         None if tool == "exec_command" => {
-                            let (outcome, ran_sandboxed) =
-                                self.exec_command(session_id, &args).await;
+                            if command_locks.is_some() {
+                                self.report_agent_lock(&session, tool, true);
+                            }
+                            let (outcome, ran_sandboxed) = self
+                                .exec_command_locked(session_id, &args, command_locks)
+                                .await;
+                            if command_locks.is_some() {
+                                self.report_agent_lock(&session, tool, false);
+                            }
                             sandboxed = ran_sandboxed;
                             outcome
                         }
@@ -1200,6 +1228,12 @@ impl Daemon {
                         }
                     },
                 };
+                // The write is over. Release before the retry loop, which
+                // sleeps between attempts, and before any bookkeeping.
+                if write_permit.is_some() {
+                    drop(write_permit);
+                    self.report_agent_lock(&session, tool, false);
+                }
                 let outcome = self
                     .retry_safe_tool(session_id, tool, &args, outcome, cancel)
                     .await;
@@ -1218,25 +1252,22 @@ impl Daemon {
             && self.config.load().tools.sandbox == eix_core::SandboxMode::Auto
             && tools::sandbox_denial(&output)
         {
-            // Escalation waits on the user reading a card, which can take far
-            // longer than the TTL. A permit must not be held across that: the
-            // file would be reclaimed while the owner sat blocked, and the
-            // retried command would then write it unlocked. Release first, take
-            // it again for the retry.
-            if write_permit.take().is_some() {
-                self.report_agent_lock(&session, tool, false);
-            }
+            // Escalation waits on the user reading a card, so the permit is not
+            // held here at all: `escalate_exec` takes it again for the retried
+            // command alone, after the card is answered.
             let escalated = self
-                .escalate_exec(session_id, turn_id, call, &args, &decision, cancel)
+                .escalate_exec(
+                    session_id,
+                    turn_id,
+                    call,
+                    &args,
+                    &decision,
+                    cancel,
+                    lock_spec
+                        .as_ref()
+                        .map(|(owner, paths)| (session.cwd.as_path(), owner, paths.as_slice())),
+                )
                 .await?;
-            if let Some((owner, paths)) = lock_spec.clone() {
-                write_permit = Some(
-                    self.write_locks
-                        .try_acquire(&session.cwd, &paths, &owner, Duration::from_secs(2))
-                        .await?,
-                );
-                self.report_agent_lock(&session, tool, true);
-            }
             match escalated {
                 Escalated::Retried(retried) => {
                     ok = retried.ok;
@@ -1248,16 +1279,6 @@ impl Daemon {
                      outside the sandbox]",
                 ),
             }
-        }
-        // The write is over: release the file before any bookkeeping. Cache
-        // invalidation, the skill note and the LSP round-trips below can await,
-        // and a permit held across them would turn a millisecond write into a
-        // multi-source hold for no reason. A command that is still running
-        // releases here too: it was yielded as background work, so its guard
-        // must not pin the file for the life of a dev server or watcher.
-        if let Some(permit) = write_permit {
-            drop(permit);
-            self.report_agent_lock(&session, tool, false);
         }
         if ok && tool == "use_skill" {
             self.remember_skill(session_id, &args).await;
