@@ -36,9 +36,10 @@ pub use config::{
     MathConfig, McpConfig, McpServerConfig, MermaidConfig, ModelConfig, ModelInfo, ModelRole,
     ModelRolesConfig, ModelRoute, NotificationsConfig, PermissionAction, PermissionRule,
     ProjectsConfig, PromptProfile, ProviderConfig, ProviderKind, ProviderOAuthConfig,
-    ProviderSource, RepoIntegrationConfig, RuleSource, SandboxMode, ServerConfig, ThemeColor,
-    ThemeConfig, ThemePreset, ThemeSource, ToolsConfig, WorktreeConfig,
-    DEFAULT_MAX_PARALLEL_SUBAGENTS, SUBAGENT_CONCURRENCY_OPTIONS, THEME_INHERIT, THEME_PRESETS,
+    ProviderSource, RepoIntegrationConfig, RuleSource, SandboxMode, ServerConfig,
+    SessionNamingConfig, ThemeColor, ThemeConfig, ThemePreset, ThemeSource, ToolsConfig,
+    WorktreeConfig, DEFAULT_MAX_PARALLEL_SUBAGENTS, SUBAGENT_CONCURRENCY_OPTIONS, THEME_INHERIT,
+    THEME_PRESETS,
 };
 pub use context::{
     BudgetPlan, ContextCacheInfo, ContextEntryInfo, ContextLedgerResult, ContextSectorInfo, Sector,
@@ -118,8 +119,8 @@ pub use risk::{
     path_is_secret, CommandAnalysis, CommandSegment, RiskAssessment, RiskCategory, RiskLevel,
 };
 pub use session::{
-    IntegrationState, IntegrationStatus, InterruptPolicy, Session, SessionId, SessionMode,
-    SessionOrigin, SessionStatus,
+    IntegrationState, IntegrationStatus, InterruptPolicy, NameSource, Session, SessionId,
+    SessionMode, SessionOrigin, SessionStatus,
 };
 pub use skills::{available_prompt as available_skills_prompt, find_skill, load_skills, Skill};
 pub use text::truncate_ellipsis;

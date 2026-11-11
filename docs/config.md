@@ -276,6 +276,37 @@ in is refused with a message naming both modes. The mode is resolved once, when 
 created, so changing the coordinator afterwards does not alter a queued or running task. Existing
 sessions keep the mode already stored on them.
 
+### Session naming
+
+The first conversation always names a session: an unnamed row is useless in the picker, so that
+rename ignores the config below. What this section controls is the periodic **re**-name, which
+stops a title going stale as the work moves on.
+
+```toml
+[session]
+auto_rename = true   # false: keep the first-turn name and never re-name
+every_turns = 5      # re-name on turns 5, 10, 15, ...; 0 disables it
+```
+
+| Key           | Default | Meaning                                                        |
+| ---           | ---     | ---                                                            |
+| `auto_rename` | `true`  | Re-generate the session name as the work moves on              |
+| `every_turns` | `5`     | Completed turns between re-names; `0` disables the periodic one |
+
+The counter is per session and persisted, so a daemon restart does not reset the interval, and the
+re-names land on fixed turn numbers rather than shifting when an attempt fails. A failure to
+generate a name leaves the turn successful and keeps the old title. Titles are English ASCII with
+`-` between words, at most 32 characters, truncated at a word boundary.
+
+**Manual names win.** Renaming a session yourself (`/rename`, or `session.rename`) records the name
+as `manual` and stops the automatic renamer for that session. To hand the name back, rename once
+more with `source = "auto"`:
+
+```json
+{"method": "session.rename",
+ "params": {"session_id": "s1", "name": "auth work", "source": "auto"}}
+```
+
 ## 7. Context and compaction
 
 `[context]` sizes the request package: budget, compaction thresholds, tool-output and image

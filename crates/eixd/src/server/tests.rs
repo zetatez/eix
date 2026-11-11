@@ -1952,30 +1952,103 @@ fn auto_names_are_short_and_single_line() {
 }
 
 #[test]
-fn generated_names_keep_spaces_between_english_words() {
-    assert_eq!(sanitize_session_name("fix: auth_bug!"), "Fix Auth Bug");
-    assert_eq!(sanitize_session_name("  登录 / 修复  "), "登录修复");
-    assert_eq!(sanitize_session_name("Hello, world."), "Hello World");
-    assert_eq!(sanitize_session_name("Fix 登录 bug"), "Fix 登录 Bug");
-    assert_eq!(sanitize_session_name("iOS 26 build"), "iOS 26 Build");
+fn generated_names_are_ascii_with_dashes_between_words() {
+    assert_eq!(sanitize_session_name("fix: auth_bug!"), "Fix-Auth-Bug");
+    assert_eq!(sanitize_session_name("Hello, world."), "Hello-World");
+    assert_eq!(sanitize_session_name("iOS 26 build"), "iOS-26-Build");
     assert_eq!(sanitize_session_name("!!!"), "");
     assert_eq!(clean_generated_name("Session name: `FixAuth`"), "FixAuth");
     assert_eq!(
         clean_generated_name("Title: refactor cache"),
-        "Refactor Cache"
+        "Refactor-Cache"
     );
+    // Non-ASCII carries no ASCII letters, so it is dropped rather than echoed;
+    // the surrounding English words still form a readable title.
+    assert_eq!(sanitize_session_name("Fix 登录 bug"), "Fix-Bug");
+    assert_eq!(sanitize_session_name("  登录 / 修复  "), "");
+    // A run of whitespace is one separator, never a doubled dash, and the name
+    // never starts or ends with one.
+    assert_eq!(sanitize_session_name("  spaced   out  "), "Spaced-Out");
+    assert_eq!(sanitize_session_name("Café résumé"), "Cafe-Resume");
     let long = sanitize_session_name(&"x".repeat(80));
-    assert_eq!(long.chars().count(), 32);
-    assert!(long.chars().all(char::is_alphanumeric));
+    assert_eq!(
+        long.chars().count(),
+        32,
+        "an over-long word is cut at the max"
+    );
+    assert!(long.chars().all(|ch| ch.is_ascii_alphanumeric()));
     let words = sanitize_session_name(&"word ".repeat(20));
-    assert!(words.chars().count() <= 32);
-    assert!(!words.ends_with(' '));
+    assert!(words.chars().count() <= 32, "{words}");
+    assert!(!words.ends_with('-'), "{words}");
+    assert!(words
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'));
+    // Truncation stops at a word boundary instead of cutting one in half.
+    assert!(words.ends_with("Word"), "{words}");
+    // Accented Latin folds to ASCII, and a title with no Latin at all is empty
+    // rather than a partial byte sequence.
+    assert_eq!(sanitize_session_name("ééééé"), "Eeeee");
+    assert_eq!(sanitize_session_name("登录"), "");
+    assert_eq!(sanitize_session_name("登录 修复"), "");
 }
 
 #[test]
 fn default_names_fall_back_to_session() {
     assert_eq!(default_name(Path::new("/")), "session");
     assert_eq!(default_name(Path::new("/home/me/eix")), "eix");
+}
+
+#[test]
+fn naming_is_forced_on_the_first_turn_and_gated_afterwards() {
+    use super::auto_name::naming_due;
+
+    let config = eix_core::SessionNamingConfig::default();
+    assert!(config.auto_rename);
+    assert_eq!(config.every_turns, 5);
+
+    // A brand new session is unnamed, so the first turn names it even when the
+    // periodic switch is off: that rename is deliberately unconditional.
+    let mut session = Session::new("s1", "session", "/tmp");
+    assert!(needs_auto_name(&session));
+    assert!(naming_due(&session, &config, 1));
+    let off = eix_core::SessionNamingConfig {
+        auto_rename: false,
+        every_turns: 5,
+    };
+    assert!(
+        naming_due(&session, &off, 1),
+        "the first conversation is named whatever the config says"
+    );
+
+    // Once the namer has named it, only the interval applies: turns 1..4 are
+    // quiet, turn 5 re-names, turn 10 does again.
+    session.name = "Auth-Work".to_string();
+    session.name_source = eix_core::NameSource::Auto;
+    for turn in 1..5 {
+        assert!(!naming_due(&session, &config, turn), "turn {turn}");
+    }
+    assert!(naming_due(&session, &config, 5));
+    assert!(!naming_due(&session, &config, 6));
+    assert!(naming_due(&session, &config, 10));
+
+    // A hand-typed name is never overwritten, not even on the interval.
+    session.name_source = eix_core::NameSource::Manual;
+    assert!(!naming_due(&session, &config, 5));
+    assert!(!naming_due(&session, &config, 10));
+
+    // Renaming back with `source = "auto"` is the documented opt-back-in.
+    session.name_source = eix_core::NameSource::Auto;
+    assert!(naming_due(&session, &config, 10));
+
+    // A row from before the feature carries `initial` and is left alone: it may
+    // hold a name the user typed.
+    session.name_source = eix_core::NameSource::Initial;
+    assert!(!naming_due(&session, &config, 10));
+
+    // Sub-agents are named by their parent, never by this path.
+    let mut agent = Session::new("a1", "session", "/tmp");
+    agent.origin = SessionOrigin::Agent;
+    assert!(!naming_due(&agent, &config, 5));
 }
 
 #[test]

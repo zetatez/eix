@@ -236,6 +236,16 @@ task_timeout_secs = 0
 # coordinator's mode and may narrow it, never widen it. Existing sessions keep
 # the mode they already had.
 
+# --- Session naming ---------------------------------------------------------
+[session]
+# Re-generate a session's name as the work moves on. The first conversation
+# always names the session, whatever this says; this only controls the periodic
+# re-names that stop a stale title. `false` keeps the first-turn name.
+auto_rename = true
+# Turns between re-names, counted per session from its last rename and persisted
+# across restarts. 0 disables the periodic rename, like `auto_rename = false`.
+every_turns = 5
+
 # [integration.repos."/home/me/project"]
 # base = "main"
 # test = "cargo test"

@@ -759,6 +759,11 @@ pub struct BtwResult {
 pub struct RenameParams {
     pub session_id: SessionId,
     pub name: String,
+    /// Who owns the new name. Omitted (or `manual`) pins it: the periodic
+    /// auto-rename stops touching this session until the user renames again
+    /// with `source = "auto"`, which is the opt-back-in path.
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

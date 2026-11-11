@@ -1,45 +1,54 @@
 use super::*;
 
+/// Recent exchanges a periodic re-name reads. The first name reads the opening
+/// turns; a re-name reads the tail, which is where the stale title's subject
+/// has usually moved to.
+const PERIODIC_TRANSCRIPT_EXCHANGES: usize = 3;
+
 impl Daemon {
-    /// After the first user turn, ask the model for a short title and update
-    /// the session row. A manually renamed session is never overwritten.
+    /// Name the session, or re-name it once the configured gap has passed.
+    ///
+    /// The first name is unconditional: an unnamed session is useless in the
+    /// picker, and the interval only governs the periodic re-names that keep a
+    /// stale title in step with the work. A hand-typed name stops both paths
+    /// until the user renames again with `source = "auto"`.
     pub(super) async fn maybe_auto_name_session(&self, session_id: &str) {
         let Ok(session) = self.require_session(session_id) else {
             return;
         };
-        if session.origin == SessionOrigin::Agent || !needs_auto_name(&session) {
+        let config = self.config.load_full();
+        if session.origin == SessionOrigin::Agent
+            || session.name_source == eix_core::NameSource::Manual
+        {
+            return;
+        }
+        // Count this turn before judging, so the interval is measured in
+        // completed turns and survives a restart.
+        let completed = self.store.bump_auto_name_turns(session_id).unwrap_or(1);
+        let unnamed = needs_auto_name(&session);
+        if !naming_due(&session, &config.session, completed) {
             return;
         }
         let Ok(events) = self.store.events(session_id) else {
             return;
         };
-        let mut user_count = 0usize;
-        let mut first_user = String::new();
-        let mut transcript = String::new();
+        // One flat list of exchanges: the first name reads the opening turns,
+        // a periodic re-name reads the recent ones that made the title stale.
+        let mut messages: Vec<(bool, String)> = Vec::new();
         for event in &events {
             match event.kind {
                 EventKind::UserMessage => {
                     let Ok(message) = UserMessagePayload::deserialize(&event.payload) else {
                         continue;
                     };
-                    user_count += 1;
-                    if user_count > 2 {
-                        break;
-                    }
-                    if first_user.is_empty() {
-                        first_user = message.text.clone();
-                    }
                     let text = if message.text.trim().is_empty() {
                         "[image]".to_string()
                     } else {
                         cap_text(message.text.trim(), 1_500)
                     };
-                    transcript.push_str(&format!("User: {text}\n\n"));
+                    messages.push((true, text));
                 }
                 EventKind::AssistantMessage => {
-                    if user_count == 0 || user_count > 2 {
-                        continue;
-                    }
                     let Ok(message) =
                         eix_core::AssistantMessagePayload::deserialize(&event.payload)
                     else {
@@ -48,16 +57,32 @@ impl Daemon {
                     if message.text.trim().is_empty() {
                         continue;
                     }
-                    transcript.push_str(&format!(
-                        "Assistant: {}\n\n",
-                        cap_text(message.text.trim(), 1_500)
-                    ));
+                    messages.push((false, cap_text(message.text.trim(), 1_500)));
                 }
                 _ => {}
             }
         }
-        if user_count < 1 {
+        if !messages.iter().any(|(user, _)| *user) {
             return;
+        }
+        let first_user = messages
+            .iter()
+            .find(|(user, _)| *user)
+            .map(|(_, text)| text.clone())
+            .unwrap_or_default();
+        let chosen: Vec<&(bool, String)> = if unnamed {
+            messages.iter().take(4).collect()
+        } else {
+            let start = messages
+                .len()
+                .saturating_sub(PERIODIC_TRANSCRIPT_EXCHANGES * 2);
+            messages[start..].iter().collect()
+        };
+        let mut transcript = String::new();
+        for (user, text) in chosen {
+            transcript.push_str(if *user { "User: " } else { "Assistant: " });
+            transcript.push_str(text);
+            transcript.push_str("\n\n");
         }
         let fallback = sanitize_session_name(&auto_name(if first_user.trim().is_empty() {
             "session"
@@ -71,7 +96,22 @@ impl Daemon {
                 let name = clean_generated_name(&raw);
                 (!name.is_empty()).then_some(name)
             });
-        let name = generated.unwrap_or(fallback);
+        // The first name must exist even when the provider call fails; a
+        // periodic re-name is skipped instead, because the old title still
+        // works and a stale fallback would be worse than none.
+        let name = match generated {
+            Some(name) => name,
+            None if unnamed => fallback,
+            None => {
+                // Leave the counter alone: it counts the session's turns, so a
+                // failed attempt simply waits for the next fixed turn number
+                // instead of pulling the schedule forward.
+                crate::log_info!(
+                    "eixd: session {session_id} produced no session name; retrying at the next interval"
+                );
+                return;
+            }
+        };
         let name = if name.is_empty() {
             "session".to_string()
         } else {
@@ -81,10 +121,19 @@ impl Daemon {
         let Ok(latest) = self.require_session(session_id) else {
             return;
         };
-        if !needs_auto_name(&latest) {
+        if latest.name_source == eix_core::NameSource::Manual {
             return;
         }
-        if let Ok(Some(renamed)) = self.store.rename_session(session_id, &name) {
+        // The same title is not a change: write nothing and emit nothing. The
+        // counter keeps running, so the next attempt is still the next fixed
+        // turn number rather than every turn from here on.
+        if latest.name.trim() == name.trim() {
+            return;
+        }
+        if let Ok(Some(renamed)) =
+            self.store
+                .rename_session_from(session_id, &name, eix_core::NameSource::Auto)
+        {
             self.emit_session(&renamed);
         }
     }
@@ -99,7 +148,7 @@ impl Daemon {
         let route = config.route(&model);
         let messages = vec![
             ChatMessage::system(
-                "You name coding-agent sessions. Read the conversation and reply with only a short session title. Requirements: 2-6 words, at most 32 characters including spaces, use the main language the conversation is written in, separate English words with single spaces, no punctuation, no quotes, no markdown.",
+                "You name coding-agent sessions. Read the conversation and reply with only a short session title. Requirements: 2-6 words, at most 32 characters including spaces, always in English even when the conversation is in another language, separate words with single spaces, no punctuation, no quotes, no markdown, no emoji.",
             ),
             ChatMessage::user(format!(
                 "Conversation:\n\n{}\nReturn only the session title.",
@@ -114,4 +163,31 @@ impl Daemon {
             .ok()?;
         Some(completion.text)
     }
+}
+
+/// Whether a completed turn should (re-)name this session.
+///
+/// Split out from the daemon so the three rules that decide it are testable
+/// without a provider: an agent is never named, a hand-typed name is never
+/// overwritten, and the first name is unconditional while later ones follow the
+/// configured interval.
+pub(super) fn naming_due(
+    session: &Session,
+    config: &eix_core::SessionNamingConfig,
+    completed: i64,
+) -> bool {
+    if session.origin == SessionOrigin::Agent {
+        return false;
+    }
+    if session.name_source == eix_core::NameSource::Manual {
+        return false;
+    }
+    if needs_auto_name(session) {
+        // First conversation: forced, whatever the config says.
+        return true;
+    }
+    // Already named by the namer, so only the periodic path applies. A row from
+    // before the feature carries `initial` and is left alone: it may hold a name
+    // the user typed.
+    session.name_source == eix_core::NameSource::Auto && config.due(completed)
 }

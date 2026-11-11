@@ -1482,9 +1482,21 @@ impl Daemon {
                 if name.is_empty() {
                     return Err(rpc("invalid_params", "name must not be empty"));
                 }
+                // `source = "auto"` is the documented opt-back-in: it hands the
+                // name to the periodic renamer again. Anything else pins it.
+                let source = match params.source.as_deref() {
+                    Some("auto") => eix_core::NameSource::Auto,
+                    Some("initial") | Some("manual") | None => eix_core::NameSource::Manual,
+                    Some(other) => {
+                        return Err(rpc(
+                            "invalid_params",
+                            format!("unknown name source {other:?}; use auto or manual"),
+                        ))
+                    }
+                };
                 let session = self
                     .store
-                    .rename_session(&params.session_id, name)?
+                    .rename_session_from(&params.session_id, name, source)?
                     .ok_or_else(|| {
                         rpc(
                             "not_found",

@@ -2149,10 +2149,11 @@ impl Daemon {
             }
         };
         let updated = if follows_default && updated.name != default_name(&updated.cwd) {
-            match self
-                .store
-                .rename_session(&updated.id, &default_name(&updated.cwd))
-            {
+            match self.store.rename_session_from(
+                &updated.id,
+                &default_name(&updated.cwd),
+                eix_core::NameSource::Initial,
+            ) {
                 Ok(Some(renamed)) => renamed,
                 _ => updated,
             }

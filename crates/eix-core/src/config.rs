@@ -81,6 +81,9 @@ pub struct Config {
     /// Project coordination: how often a coordinator is asked to report.
     #[serde(default)]
     pub projects: ProjectsConfig,
+    /// Automatic session naming.
+    #[serde(default)]
+    pub session: SessionNamingConfig,
     /// Display-math image rendering. Values are TUI-side; the daemon ignores
     /// them.
     pub math: MathConfig,
@@ -144,6 +147,7 @@ impl Default for Config {
             images: ImagesConfig::default(),
             retention: RetentionConfig::default(),
             projects: ProjectsConfig::default(),
+            session: SessionNamingConfig::default(),
             math: MathConfig::default(),
             mermaid: MermaidConfig::default(),
             lsp: LspConfig::default(),
@@ -1936,12 +1940,79 @@ impl Default for RetentionConfig {
 /// The daemon never polls the board on its own: a task reports when it ends,
 /// and the coordinator reads the board at the start of any turn the user
 /// starts. The only clock left here is an optional stall guard.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProjectsConfig {
     /// Cancel a task whose worker turn has run longer than this. 0 disables the
     /// guard; cancellation is reported and the coordinator decides what to do.
     pub task_timeout_secs: u64,
+    /// Re-queue tasks that were running when the daemon died. On, a restart is
+    /// invisible to the work; off, those tasks are marked interrupted and the
+    /// coordinator decides what to do.
+    #[serde(default = "default_true")]
+    pub resume_on_restart: bool,
+    /// How many times a restart may re-queue the same task before it is marked
+    /// failed. Kept small: a task that kills the daemon must not loop forever.
+    #[serde(default = "default_max_resume_attempts")]
+    pub max_resume_attempts: u32,
+}
+
+fn default_max_resume_attempts() -> u32 {
+    1
+}
+
+impl Default for ProjectsConfig {
+    fn default() -> Self {
+        Self {
+            task_timeout_secs: 0,
+            resume_on_restart: true,
+            max_resume_attempts: default_max_resume_attempts(),
+        }
+    }
+}
+
+/// Automatic session naming.
+///
+/// The first conversation always names a session whatever this says: an
+/// unnamed session is useless in the picker. This section only controls the
+/// *periodic* re-naming that keeps a stale title in step with the work.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionNamingConfig {
+    /// Re-generate the session name as the work moves on. `false` keeps the
+    /// first-turn name only.
+    pub auto_rename: bool,
+    /// Turns between re-names, counted per session from the first rename and
+    /// persisted, so a restart does not reset the interval. `0` disables the
+    /// periodic rename exactly like `auto_rename = false`.
+    pub every_turns: u32,
+}
+
+/// Default gap between automatic re-names, in completed turns.
+pub const DEFAULT_AUTO_RENAME_EVERY_TURNS: u32 = 5;
+
+impl Default for SessionNamingConfig {
+    fn default() -> Self {
+        Self {
+            auto_rename: true,
+            every_turns: DEFAULT_AUTO_RENAME_EVERY_TURNS,
+        }
+    }
+}
+
+impl SessionNamingConfig {
+    /// Whether the `completed`-th turn of a session makes a re-name due.
+    ///
+    /// The count is monotonic for the session's life, so the re-names land on
+    /// exactly the same turn numbers however many attempts failed or produced
+    /// the same title: with `every_turns = 5` they are turns 5, 10, 15. The
+    /// first name is not decided here: it is unconditional.
+    pub fn due(&self, completed: i64) -> bool {
+        self.auto_rename
+            && self.every_turns > 0
+            && completed > 0
+            && completed % i64::from(self.every_turns) == 0
+    }
 }
 
 /// Display-math rendering settings for the TUI.
@@ -7439,5 +7510,65 @@ preamble = "\\newcommand{\\proj}{x}"
                 .any(|warning| warning.contains("math.preamble")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn session_naming_is_on_by_default_and_can_be_disabled() {
+        // Absent key: periodic re-naming is on, every 5 turns.
+        let config = Config::default();
+        assert!(config.session.auto_rename);
+        assert_eq!(config.session.every_turns, DEFAULT_AUTO_RENAME_EVERY_TURNS);
+
+        // The shipped template agrees with the struct default, so a reader of
+        // the example file sees the same numbers the code uses.
+        let template: Config = toml::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config.tmpl.toml"
+            ))
+            .expect("template"),
+        )
+        .expect("template parses");
+        assert_eq!(template.session.auto_rename, config.session.auto_rename);
+        assert_eq!(template.session.every_turns, config.session.every_turns);
+
+        // An explicit `false` disables the periodic rename.
+        let parsed: Config = toml::from_str(
+            r#"
+[session]
+auto_rename = false
+"#,
+        )
+        .unwrap();
+        assert!(!parsed.session.auto_rename);
+        assert!(!parsed.session.due(5));
+        assert!(!parsed.session.due(10));
+    }
+
+    #[test]
+    fn periodic_rename_lands_on_fixed_turn_numbers() {
+        let config = SessionNamingConfig {
+            auto_rename: true,
+            every_turns: 5,
+        };
+        // Nothing happens before the interval, and a turn of 0 is not a turn.
+        for turn in 0..5 {
+            assert!(!config.due(turn), "turn {turn} must not rename");
+        }
+        // Exactly on the interval, then again at twice it: the count is
+        // monotonic, so a failed attempt cannot shift the schedule.
+        assert!(config.due(5));
+        assert!(!config.due(6));
+        assert!(config.due(10));
+        assert!(!config.due(11));
+
+        // `every_turns = 0` disables the periodic path without touching the
+        // switch, which is the other documented way to turn it off.
+        let off = SessionNamingConfig {
+            auto_rename: true,
+            every_turns: 0,
+        };
+        assert!(!off.due(5));
+        assert!(!off.due(10));
     }
 }

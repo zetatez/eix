@@ -463,7 +463,8 @@ impl Daemon {
                 id: input_id,
                 tool: "input".to_string(),
                 summary,
-                created_ms: 0,
+                options,
+                created_ms,
                 queued: false,
             });
         }
@@ -1488,7 +1489,11 @@ impl Daemon {
             .ok_or_else(|| rpc("not_found", format!("unknown session {}", session.id)))?;
         let updated = if follows_default && updated.name != default_name(&updated.cwd) {
             self.store
-                .rename_session(&updated.id, &default_name(&updated.cwd))?
+                .rename_session_from(
+                    &updated.id,
+                    &default_name(&updated.cwd),
+                    eix_core::NameSource::Initial,
+                )?
                 .unwrap_or(updated)
         } else {
             updated

@@ -1363,47 +1363,88 @@ pub(super) fn auto_name(text: &str) -> String {
     }
 }
 
-/// Session titles are short labels: keep Unicode letters/digits, separate
-/// English words with a single space, and drop other punctuation. Chinese and
-/// other non-ASCII runs stay contiguous, so `登录 / 修复` becomes `登录修复`.
+/// Longest generated session name, in characters.
+pub(super) const SESSION_NAME_MAX: usize = 32;
+
+/// Session titles are short ASCII labels: words are separated by a single `-`,
+/// everything outside ASCII is dropped (or folded, for common accents), and
+/// the result never splits a word. `登录 / 修复` carries no ASCII, so it
+/// contributes nothing; the model is asked for an English title, and this is
+/// only the local fallback.
 pub(super) fn sanitize_session_name(text: &str) -> String {
-    const MAX: usize = 32;
-    let mut out = String::new();
-    let mut previous_ascii = false;
-    let mut has_word = false;
+    let mut name = String::new();
     for word in text.split(|ch: char| !ch.is_alphanumeric()) {
-        if word.is_empty() {
+        let folded: String = word.chars().filter_map(fold_ascii).collect();
+        if folded.is_empty() {
             continue;
         }
-        let ascii = word.chars().any(|ch| ch.is_ascii_alphanumeric());
-        if has_word && (ascii || previous_ascii) {
-            out.push(' ');
-        }
-        // Normalize all-lowercase English words to title case. Preserve mixed
-        // casing such as `iOS` and acronyms such as `API`.
-        let title_case = word
-            .chars()
-            .all(|ch| !ch.is_ascii_alphabetic() || ch.is_ascii_lowercase());
-        let mut first_alpha = true;
-        for ch in word.chars() {
-            if title_case && first_alpha && ch.is_ascii_alphabetic() {
-                out.push(ch.to_ascii_uppercase());
-                first_alpha = false;
-            } else {
-                if ch.is_ascii_alphabetic() {
-                    first_alpha = false;
-                }
-                out.push(ch);
+        let word = title_case_word(&folded);
+        // Truncate on a word boundary: a name that would overflow stops before
+        // the word that does not fit, so no character is ever cut in half.
+        let separator = usize::from(!name.is_empty());
+        let room = SESSION_NAME_MAX.saturating_sub(name.chars().count() + separator);
+        if word.chars().count() > room {
+            // A single word longer than the whole budget is the only thing to
+            // show, so cut it at the limit. `chars()` keeps this on a character
+            // boundary, never inside a multi-byte sequence.
+            if name.is_empty() {
+                name.extend(word.chars().take(SESSION_NAME_MAX));
             }
+            break;
         }
-        previous_ascii = ascii;
-        has_word = true;
-    }
-    let mut name: String = out.chars().take(MAX).collect();
-    while name.ends_with(' ') {
-        name.pop();
+        if !name.is_empty() {
+            name.push('-');
+        }
+        name.push_str(&word);
     }
     name
+}
+
+/// Fold a character to ASCII, or drop it. Letters outside Latin are dropped on
+/// purpose: the title is an ASCII label, and the model writes it in English.
+fn fold_ascii(ch: char) -> Option<char> {
+    if ch.is_ascii_alphanumeric() {
+        return Some(ch);
+    }
+    Some(match ch {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+        'è' | 'é' | 'ê' | 'ë' => 'e',
+        'ì' | 'í' | 'î' | 'ï' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' => 'u',
+        'ç' => 'c',
+        'ñ' => 'n',
+        'ß' => 's',
+        'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => 'A',
+        'È' | 'É' | 'Ê' | 'Ë' => 'E',
+        'Ì' | 'Í' | 'Î' | 'Ï' => 'I',
+        'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' => 'O',
+        'Ù' | 'Ú' | 'Û' | 'Ü' => 'U',
+        'Ç' => 'C',
+        'Ñ' => 'N',
+        _ => return None,
+    })
+}
+
+/// Capitalize an all-lowercase word; leave mixed casing (`iOS`, `API`) alone.
+fn title_case_word(word: &str) -> String {
+    let all_lower = word
+        .chars()
+        .all(|ch| !ch.is_ascii_alphabetic() || ch.is_ascii_lowercase());
+    if !all_lower {
+        return word.to_string();
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut first = true;
+    for ch in word.chars() {
+        if first && ch.is_ascii_alphabetic() {
+            out.push(ch.to_ascii_uppercase());
+            first = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Models occasionally wrap the answer in prose or quotes despite the prompt.

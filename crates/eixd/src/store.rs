@@ -13,8 +13,8 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use eix_core::{
     now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy,
-    ModeSource, Project, ProjectRole, Schedule, Session, SessionMode, SessionStatus, Task,
-    TaskState, WriteIntent,
+    ModeSource, NameSource, Project, ProjectRole, Schedule, Session, SessionMode, SessionStatus,
+    Task, TaskState, WriteIntent,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
@@ -532,6 +532,21 @@ impl Store {
         // it simply belongs to no project.
         add_column(&conn, "sessions", "project_id", "TEXT")?;
         add_column(&conn, "sessions", "role", "TEXT NOT NULL DEFAULT 'worker'")?;
+        // Where the current name came from and how many turns count towards the
+        // next periodic rename. `manual` suppresses auto-rename; the counter is
+        // persisted so the interval survives a daemon restart.
+        add_column(
+            &conn,
+            "sessions",
+            "name_source",
+            "TEXT NOT NULL DEFAULT 'initial'",
+        )?;
+        add_column(
+            &conn,
+            "sessions",
+            "auto_name_turns",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
         add_column(&conn, "tasks", "turn_id", "TEXT")?;
         add_column(&conn, "tasks", "read_only", "INTEGER NOT NULL DEFAULT 0")?;
         add_column(
@@ -604,8 +619,8 @@ impl Store {
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
                  mode, agent, interrupt, ask, archived, created_at, updated_at, last_access_at,
-                 project_id, role)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+                 project_id, role, name_source, auto_name_turns)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
             params![
                 session.id,
                 session.name,
@@ -628,6 +643,8 @@ impl Store {
                 session.updated_at,
                 session.project_id,
                 session.role.as_str(),
+                session.name_source.as_str(),
+                session.auto_name_turns,
             ],
         )?;
         Ok(())
@@ -864,7 +881,7 @@ impl Store {
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
                         parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                        interrupt, ask, project_id, role
+                        interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -980,7 +997,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
                     parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                    interrupt, ask, project_id, role
+                    interrupt, ask, project_id, role, name_source, auto_name_turns
              FROM sessions WHERE project_id = ?1
              ORDER BY updated_at DESC, created_at DESC",
         )?;
@@ -1002,7 +1019,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
                     parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                    interrupt, ask, project_id, role
+                    interrupt, ask, project_id, role, name_source, auto_name_turns
              FROM sessions
              WHERE worktree IS NOT NULL AND archived = 0 AND origin != 'agent'
              ORDER BY updated_at DESC, created_at DESC",
@@ -1491,11 +1508,11 @@ impl Store {
         let conn = self.read_conn();
         let sql = if include_archived {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
              FROM sessions ORDER BY updated_at DESC, created_at DESC"
         } else {
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
              FROM sessions WHERE archived = 0 ORDER BY updated_at DESC, created_at DESC"
         };
         let mut stmt = conn.prepare(sql)?;
@@ -1512,7 +1529,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1540,7 +1557,7 @@ impl Store {
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
                         parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
-                        interrupt, ask, project_id, role
+                        interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1562,7 +1579,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1584,7 +1601,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1606,7 +1623,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1627,7 +1644,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1648,7 +1665,7 @@ impl Store {
         Ok(conn
             .query_row(
                 "SELECT id, name, cwd, status, model, created_at, updated_at,
-                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                        parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
                  FROM sessions WHERE id = ?1",
                 params![id],
                 row_to_session,
@@ -1714,7 +1731,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
              FROM sessions
              WHERE last_access_at > 0 AND last_access_at < ?1 AND status <> 'running'
              ORDER BY last_access_at",
@@ -2435,16 +2452,44 @@ impl Store {
     }
 
     pub fn rename_session(&self, id: &str, name: &str) -> Result<Option<Session>> {
+        self.rename_session_from(id, name, NameSource::Auto)
+    }
+
+    /// Rename and record where the name came from.
+    ///
+    /// `auto_name_turns` is left alone on purpose: it counts the session's
+    /// completed turns, not the turns since the last rename, so a failed or
+    /// no-op attempt cannot shift the schedule off its fixed turn numbers.
+    pub fn rename_session_from(
+        &self,
+        id: &str,
+        name: &str,
+        source: NameSource,
+    ) -> Result<Option<Session>> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE sessions SET name = ?1, updated_at = ?2 WHERE id = ?3",
-            params![name, now_ms(), id],
+            "UPDATE sessions SET name = ?1, name_source = ?2, updated_at = ?3 WHERE id = ?4",
+            params![name, source.as_str(), now_ms(), id],
         )?;
         drop(conn);
         if changed == 0 {
             return Ok(None);
         }
         self.get_session(id)
+    }
+
+    /// Count one completed turn towards the next periodic rename.
+    pub fn bump_auto_name_turns(&self, id: &str) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE sessions SET auto_name_turns = auto_name_turns + 1 WHERE id = ?1",
+            params![id],
+        )?;
+        Ok(conn.query_row(
+            "SELECT auto_name_turns FROM sessions WHERE id = ?1",
+            params![id],
+            |row| row.get::<_, i64>(0),
+        )?)
     }
 
     pub fn set_status(&self, id: &str, status: SessionStatus) -> Result<Option<Session>> {
@@ -2854,7 +2899,7 @@ impl Store {
         let conn = self.read_conn();
         let mut stmt = conn.prepare(
             "SELECT id, name, cwd, status, model, created_at, updated_at,
-                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model, interrupt, ask, project_id, role, name_source, auto_name_turns
              FROM sessions WHERE status IN ('running', 'awaiting_approval', 'awaiting_input')",
         )?;
         let rows = stmt.query_map([], row_to_session)?;
@@ -3496,6 +3541,15 @@ fn row_to_session(row: &Row<'_>) -> rusqlite::Result<Session> {
             .get::<_, Option<String>>(18)?
             .and_then(|value| value.parse().ok())
             .unwrap_or_default(),
+        // A row written before the column existed reads as `initial`, which
+        // keeps the first-turn rename working for it.
+        name_source: row
+            .get::<_, Option<String>>(19)
+            .ok()
+            .flatten()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or_default(),
+        auto_name_turns: row.get::<_, Option<i64>>(20).ok().flatten().unwrap_or(0),
     })
 }
 
@@ -4831,6 +4885,66 @@ mod tests {
         let explicit = store.get_task("explicit").unwrap().expect("task");
         assert_eq!(explicit.mode, SessionMode::Full);
         assert_eq!(explicit.mode_source, ModeSource::Explicit);
+
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_rename_counter_and_name_source_survive_a_reopen() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "eix-store-auto-name-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eix.sqlite3");
+
+        {
+            let store = Store::open(&path).unwrap();
+            store.create_session(&session("s1")).unwrap();
+            // A fresh row is `initial` with a zero counter.
+            let fresh = store.get_session("s1").unwrap().unwrap();
+            assert_eq!(fresh.name_source, NameSource::Initial);
+            assert_eq!(fresh.auto_name_turns, 0);
+            assert_eq!(store.bump_auto_name_turns("s1").unwrap(), 1);
+            assert_eq!(store.bump_auto_name_turns("s1").unwrap(), 2);
+            // A rename records its source and leaves the turn counter alone, so
+            // the schedule stays on its fixed turn numbers.
+            let renamed = store
+                .rename_session_from("s1", "Auth-Work", NameSource::Auto)
+                .unwrap()
+                .expect("session");
+            assert_eq!(renamed.name_source, NameSource::Auto);
+            assert_eq!(renamed.auto_name_turns, 2);
+        }
+
+        // A restart must not reset either value.
+        let store = Store::open(&path).unwrap();
+        let reopened = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(reopened.name, "Auth-Work");
+        assert_eq!(reopened.name_source, NameSource::Auto);
+        assert_eq!(reopened.auto_name_turns, 2);
+
+        // A hand-typed name is recorded as manual, which is what stops the
+        // automatic renamer.
+        let manual = store
+            .rename_session_from("s1", "my own name", NameSource::Manual)
+            .unwrap()
+            .expect("session");
+        assert_eq!(manual.name_source, NameSource::Manual);
+        let reread = store.get_session("s1").unwrap().unwrap();
+        assert_eq!(reread.name_source, NameSource::Manual);
+
+        // Renaming back with `auto` is the documented opt-back-in.
+        let back = store
+            .rename_session_from("s1", "Auto-Again", NameSource::Auto)
+            .unwrap()
+            .expect("session");
+        assert_eq!(back.name_source, NameSource::Auto);
 
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);

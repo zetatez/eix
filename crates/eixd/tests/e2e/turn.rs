@@ -593,7 +593,7 @@ async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<
         let attached: AttachResult = client
             .request("session.attach", json!({"session_id": session_id}))
             .await?;
-        if attached.session.name == "Hello From Mock" {
+        if attached.session.name == "Hello-From-Mock" {
             renamed = Some(attached.session);
             break;
         }
@@ -605,7 +605,7 @@ async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<
         session
             .name
             .chars()
-            .all(|ch| ch.is_alphanumeric() || ch == ' '),
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-'),
         "{}",
         session.name
     );
