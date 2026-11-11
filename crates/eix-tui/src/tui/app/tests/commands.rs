@@ -275,13 +275,12 @@ fn subagents_only_open_through_the_command() {
     app.focus = Focus::Transcript;
     app.views[0].upsert_subagent("child-1".into(), "call-1".into(), "parent/scout-1".into());
 
-    // Subagents is low-frequency: no leader chord, only /subagents.
-    for ch in ['i'] {
-        app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
-        app.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE), &tx);
-        assert!(app.picker.is_none(), "leader+{ch} should stay free");
-        assert!(!app.pending_leader, "leader+{ch} should clear the prefix");
-    }
+    // Subagents is low-frequency: no leader chord, only /subagents. `leader p`
+    // belongs to the coordinator picker now, so `i` is the chord to prove free.
+    app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), &tx);
+    assert!(app.picker.is_none(), "leader+i should stay free");
+    assert!(!app.pending_leader, "leader+i should clear the prefix");
 }
 
 #[test]
