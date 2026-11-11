@@ -227,21 +227,30 @@ impl App {
             })
             .collect();
         items.sort_by(|a, b| a.session_name.cmp(&b.session_name));
-        self.inbox = Some(InboxView {
-            items,
-            cursor: 0,
-            loading: true,
-        });
         // Only a session that belongs to a project has a project-wide list to
         // ask for; otherwise the cached cards are all there is.
-        if let Some(project_id) = self
+        let asked = match self
             .focused_view()
             .and_then(|view| view.session.project_id.clone())
         {
-            let _ = tx.send(Command::InboxList { project_id });
-        } else if let Some(inbox) = self.inbox.as_mut() {
-            inbox.loading = false;
+            Some(project_id) => {
+                let _ = tx.send(Command::InboxList { project_id });
+                true
+            }
+            None => false,
+        };
+        if items.is_empty() && !asked {
+            // Nothing is cached and no project list is on its way, so no card
+            // can appear: say so instead of opening an empty dialog.
+            self.inbox = None;
+            self.status = "no pending approvals".into();
+            return;
         }
+        self.inbox = Some(InboxView {
+            items,
+            cursor: 0,
+            loading: asked,
+        });
         self.status = "approvals · Enter opens · y/n answer · Esc closes".into();
     }
 
