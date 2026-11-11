@@ -2661,7 +2661,7 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
             .iter()
             .map(|item| item.value.as_str())
             .collect::<Vec<_>>(),
-        vec!["fork", "revert", "rewind"]
+        vec!["fork", "revert", "revert-to", "rewind"]
     );
     assert_eq!(
         picker
@@ -2669,7 +2669,7 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
             .iter()
             .map(|item| item.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["fork", "revert", "rewind"]
+        vec!["fork", "revert", "revert to here", "rewind"]
     );
     assert!(picker.items.iter().all(|item| item.preview.is_none()));
     assert_eq!(app.pending_message_seq, Some(3));
