@@ -2,6 +2,7 @@ use super::*;
 
 mod files;
 mod history;
+mod toggles;
 mod window;
 
 fn change(path: &str, stage: Stage, code: char) -> FileChange {

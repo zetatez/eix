@@ -118,35 +118,6 @@ impl App {
         self.move_panel((page / 2).max(1) * direction);
     }
 
-    /// Stage every path the range covers. Already-staged rows are skipped, so a
-    /// range that straddles both halves does the useful thing instead of
-    /// failing on the first row.
-    pub(in crate::tui::app) fn stage_selected(&mut self) {
-        let Some(cwd) = self.git_changes.cwd.clone() else {
-            return;
-        };
-        let targets = self.target_paths();
-        if targets.is_empty() {
-            self.status = "pick a file or a directory to stage".into();
-            return;
-        }
-        let paths: Vec<String> = targets
-            .into_iter()
-            .filter(|(_, stage)| *stage != Stage::Staged)
-            .map(|(path, _)| path)
-            .collect();
-        if paths.is_empty() {
-            self.status = "already staged (u unstages it)".into();
-            return;
-        }
-        let label = Self::range_label(paths.len());
-        let mut args = vec!["add".into(), "--".into()];
-        args.extend(paths);
-        self.status = format!("staging {label}…");
-        self.clear_range_select();
-        self.run_git_changes_op(cwd, args);
-    }
-
     /// Take every staged path the range covers back out of the index.
     pub(in crate::tui::app) fn unstage_selected(&mut self) {
         let Some(cwd) = self.git_changes.cwd.clone() else {
@@ -176,6 +147,54 @@ impl App {
         args.extend(paths);
         self.status = format!("unstaging {label}…");
         self.clear_range_select();
+        self.run_git_changes_op(cwd, args);
+    }
+
+    /// `Space`: stage or unstage whatever the row stands for, the way lazygit's
+    /// stage key toggles. Anything still outside the index means "stage it";
+    /// only when everything the row covers already sits in the index does the
+    /// same key take it back out. A partially staged file therefore stages its
+    /// remaining worktree half first, and the next press empties the index.
+    ///
+    /// A directory row covers every path beneath it and follows the same rule
+    /// over that subtree: one file with an unstaged half stages the rest, and
+    /// only a fully staged subtree is unstaged.
+    pub(in crate::tui::app) fn toggle_stage_selected(&mut self) {
+        let Some(cwd) = self.git_changes.cwd.clone() else {
+            return;
+        };
+        let targets = self.stage_toggle_targets();
+        // An empty selection is not an error: there is simply nothing to act on.
+        if targets.is_empty() {
+            return;
+        }
+        let mut stage = Vec::new();
+        let mut unstage = Vec::new();
+        for (path, fully_staged) in targets {
+            if fully_staged {
+                unstage.push(path);
+            } else {
+                stage.push(path);
+            }
+        }
+        self.clear_range_select();
+        if !stage.is_empty() {
+            let label = Self::range_label(stage.len());
+            let mut args = vec!["add".into(), "--".into()];
+            args.extend(stage);
+            self.status = format!("staging {label}…");
+            self.run_git_changes_op(cwd, args);
+            return;
+        }
+        let label = Self::range_label(unstage.len());
+        // A repository without commits has no HEAD to reset against.
+        let mut args = if git_capture(&cwd, &["rev-parse", "--verify", "HEAD"]).is_some() {
+            vec!["reset".into(), "HEAD".into(), "--".into()]
+        } else {
+            vec!["rm".into(), "--cached".into(), "--".into()]
+        };
+        args.extend(unstage);
+        self.status = format!("unstaging {label}…");
         self.run_git_changes_op(cwd, args);
     }
 

@@ -222,7 +222,9 @@ impl App {
             // here: stage a change, check out a branch/commit/tag, or apply a
             // stash, depending on the focused panel.
             KeyCode::Char(' ') if !ctrl => match self.git_changes.panel {
-                Panel::Files => self.stage_selected(),
+                // A toggle, as in lazygit: a fully staged row is unstaged,
+                // anything else is staged.
+                Panel::Files => self.toggle_stage_selected(),
                 Panel::Worktrees => self.switch_to_selected_worktree(tx),
                 Panel::Branches => self.checkout_selected_branch(),
                 Panel::RemoteBranches => self.checkout_selected_remote_branch(),

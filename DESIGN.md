@@ -417,7 +417,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `<Space>s` | 内容 picker：搜索 workspace 文件内容，插入 `@path:line` |
 | `<Space>w` | 切换 `/stats` 侧栏（不抢键盘焦点） |
 | `<Space>m` | 按住听写，松开停止并转写（无按键释放事件时退化为按一下开、再按一下关） |
-| `<C-g>` | 切换 git 变更窗口：整个 frame 换成四个 band（files / branches / commits / stash）加 diff 预览 |
+| `<C-g>` | 切换 git 变更窗口：整个 frame 换成四个 band（files / branches / commits / stash）加 diff 预览；files 面板里 `Space` 与 lazygit 一样是 stage 开关（已全部暂存则取消暂存，否则暂存剩余部分，`u` 仍可单独取消暂存） |
 | `<Space>h` | 当前 session 的 user-input timeline |
 | `<Space>b` | 后台进程列表 |
 

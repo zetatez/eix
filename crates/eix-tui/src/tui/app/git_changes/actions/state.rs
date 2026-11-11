@@ -790,6 +790,46 @@ impl App {
         }
     }
 
+    /// Paths `Space` toggles, each with whether the whole path already sits in
+    /// the index. A file is checked on both halves so a half-staged file stages
+    /// rather than unstages; a directory covers every path beneath it, read from
+    /// the changes rather than the drawn rows so a folded directory toggles all
+    /// of its files.
+    pub(in crate::tui::app) fn stage_toggle_targets(&self) -> Vec<(String, bool)> {
+        let mut paths: Vec<String> = Vec::new();
+        let rows: Vec<usize> = match self.range_bounds() {
+            Some((first, last)) => (first..=last).collect(),
+            None => vec![self.git_changes.selected],
+        };
+        for index in rows {
+            for (path, _) in self.row_targets(index) {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+            .into_iter()
+            .map(|path| {
+                let within = |candidate: &str| {
+                    candidate == path
+                        || candidate
+                            .strip_prefix(path.as_str())
+                            .is_some_and(|rest| rest.starts_with('/'))
+                };
+                // Every change of every file below the path: an untracked or
+                // worktree half means there is something left to stage.
+                let fully_staged = self
+                    .git_changes
+                    .changes
+                    .iter()
+                    .filter(|change| within(&change.path))
+                    .all(|change| change.stage == Stage::Staged);
+                (path, fully_staged)
+            })
+            .collect()
+    }
+
     pub(in crate::tui::app) fn range_label(count: usize) -> String {
         if count == 1 {
             "1 change".into()
