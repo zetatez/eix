@@ -2001,6 +2001,23 @@ fn default_names_fall_back_to_session() {
 }
 
 #[test]
+fn a_git_commit_in_a_turn_is_detected_so_history_is_never_rewritten() {
+    use super::sessions::commit_in_command;
+
+    // Plain and flag-carrying forms are recognised.
+    assert!(commit_in_command("git commit -m done").is_some());
+    assert!(commit_in_command("git -C sub commit -m done").is_some());
+    assert!(commit_in_command("cd repo && git commit -am wip").is_some());
+    // Reading history is not writing it.
+    assert!(commit_in_command("git log --oneline").is_none());
+    assert!(commit_in_command("git status").is_none());
+    assert!(commit_in_command("cargo test").is_none());
+    // A miss only costs a skipped warning; a false positive would block a
+    // legitimate revert, so unrelated prose stays unrecognised.
+    assert!(commit_in_command("echo 'git commit' > notes.txt").is_none());
+}
+
+#[test]
 fn naming_is_forced_on_the_first_turn_and_gated_afterwards() {
     use super::auto_name::naming_due;
 

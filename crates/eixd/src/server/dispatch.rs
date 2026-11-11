@@ -316,6 +316,13 @@ impl Daemon {
                 let result = self.revert_turn(params).await?;
                 Ok(serde_json::to_value(result)?)
             }
+            // Destructive "revert to here": truncate the conversation, roll back
+            // the removed turns' files, and return the message for re-editing.
+            "session.revert_to" => {
+                let params: RevertToParams = parse_params(request.params.clone())?;
+                let result = self.revert_to(params).await?;
+                Ok(serde_json::to_value(result)?)
+            }
             "session.undo" | "session.redo" => {
                 let params: SessionRef = parse_params(request.params.clone())?;
                 if self.turns.lock().await.contains_key(&params.session_id) {

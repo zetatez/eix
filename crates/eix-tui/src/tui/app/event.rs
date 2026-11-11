@@ -1375,6 +1375,33 @@ impl App {
                     self.status = note;
                 }
             }
+            Event::RevertedTo {
+                session_id,
+                note,
+                message,
+            } => {
+                // The conversation was truncated in the store, so reattach to
+                // show the shorter history, and put the removed message back in
+                // the prompt (cursor at the end, insert mode) for editing.
+                if let Some(index) = self
+                    .views
+                    .iter()
+                    .position(|view| view.session.id == session_id)
+                {
+                    self.focus_pane(index);
+                    if !message.is_empty() {
+                        self.replace_prompt_text(&message);
+                        self.status = format!("{note} · input restored");
+                    } else {
+                        self.status = note;
+                    }
+                    self.pending_attach = Some(PendingAttach {
+                        session_id: session_id.clone(),
+                        slot: AttachSlot::Existing(index),
+                    });
+                    let _ = tx.send(Command::Attach(session_id));
+                }
+            }
             Event::WorkspaceDiff { result, staged } => {
                 // `/diff` opens the loading picker before the request. If the
                 // user already closed or replaced it, leave their overlay alone.

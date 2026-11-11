@@ -585,6 +585,11 @@ pub fn specs() -> Vec<MethodSpec> {
             P,
         ),
         u(
+            "session.revert_to",
+            "Drop a user message and everything after it, rolling back their files and returning the message for editing.",
+            P,
+        ),
+        u(
             "session.undo",
             "Undo the last turn, restoring snapshot files.",
             P,

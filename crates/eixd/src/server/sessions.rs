@@ -1887,6 +1887,170 @@ impl Daemon {
         Ok(result)
     }
 
+    /// Drop a user message and everything after it, roll back the files those
+    /// turns wrote, and hand the message back for editing.
+    ///
+    /// This is the destructive "revert to here": the removed range is hidden in
+    /// the store (`events.undone`), so a reload shows truncated history rather
+    /// than a filtered view. Files are rolled back turn by turn, newest first,
+    /// so each turn still sees the post-image it produced; a turn whose file was
+    /// edited since is skipped and listed rather than overwritten.
+    pub(super) async fn revert_to(&self, params: RevertToParams) -> Result<RevertToResult> {
+        let session = self.require_session(&params.session_id)?;
+
+        // Busy guard: a queued or running task would keep writing the files the
+        // user just asked to roll back.
+        let active = self.store.active_tasks_for_session(&session.id)?;
+        if !active.is_empty() {
+            let titles: Vec<&str> = active.iter().map(|task| task.title.as_str()).collect();
+            return Err(rpc(
+                "busy",
+                format!(
+                    "{} task(s) still run in this session ({}); cancel them first, then revert",
+                    active.len(),
+                    titles.join(", ")
+                ),
+            ));
+        }
+        if self.session_busy(&session).await {
+            return Err(rpc(
+                "busy",
+                format!(
+                    "session {} is {}; wait for the turn to end or cancel it, then revert",
+                    session.id,
+                    session.status.as_str()
+                ),
+            ));
+        }
+
+        // A message already gone is a clear no-op, not an error: the window it
+        // named was reverted (or undone) before.
+        let Some(event) = self.store.event_at(&session.id, params.at_seq)? else {
+            return Ok(RevertToResult {
+                at_seq: params.at_seq,
+                message: String::new(),
+                events_removed: 0,
+                files_reverted: 0,
+                not_rolled_back: Vec::new(),
+                already_gone: true,
+                commits: Vec::new(),
+                warnings: vec![format!(
+                    "e{} is no longer in this session; nothing was reverted",
+                    params.at_seq
+                )],
+            });
+        };
+        let message = serde_json::from_value::<UserMessagePayload>(event.payload)
+            .map(|payload| payload.text)
+            .unwrap_or_default();
+
+        // Commits are never rewritten. Two things count: a commit the
+        // integration queue already merged for this session, and a `git commit`
+        // the removed turns themselves ran. The first is a global fact about
+        // the session; the second only matters because the window contains it.
+        let mut commits = Vec::new();
+        if let Some(sha) = self.store.merged_commit_for_session(&session.id)? {
+            commits.push(sha);
+        }
+        for event in self.store.events_after_kind(
+            &session.id,
+            params.at_seq.saturating_sub(1),
+            EventKind::ToolCall,
+        )? {
+            let Ok(call) = serde_json::from_value::<ToolCallPayload>(event.payload) else {
+                continue;
+            };
+            if call.tool != "exec_command" {
+                continue;
+            }
+            let command = call
+                .arguments
+                .get("cmd")
+                .or_else(|| call.arguments.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(sha) = commit_in_command(command) {
+                commits.push(sha);
+            }
+        }
+        if !commits.is_empty() && !params.allow_commit_window {
+            return Err(rpc(
+                "commit_in_window",
+                format!(
+                    "the removed turns contain commit {}; eix never rewrites history. \
+                     Retry with allow_commit_window to truncate the conversation and leave \
+                     those files as they are",
+                    commits.join(", ")
+                ),
+            ));
+        }
+
+        // A window holding a commit truncates the conversation but leaves every
+        // file alone: rolling its files back would rewrite the tree underneath a
+        // commit, which eix never does.
+        let mut files_reverted = 0usize;
+        let mut not_rolled_back = Vec::new();
+        let mut warnings = Vec::new();
+        if commits.is_empty() {
+            // Roll back each removed turn, newest first: the later turn's files
+            // are still in the state that turn left, so its own three-way check
+            // is the one that decides, and the earlier turn then finds its own
+            // post-image.
+            let mut turns = Vec::new();
+            let mut seq = Some(params.at_seq);
+            while let Some(at) = seq {
+                turns.push(at);
+                seq = self.store.next_visible_user_turn(&session.id, at)?;
+            }
+            for at in turns.iter().rev() {
+                match self
+                    .revert_turn_files(&RevertTurnParams {
+                        session_id: session.id.clone(),
+                        at_seq: *at,
+                    })
+                    .await
+                {
+                    Ok(result) => {
+                        files_reverted += result.files_reverted;
+                        not_rolled_back.extend(result.warnings);
+                    }
+                    Err(err) => {
+                        // One unreadable turn must not abort the truncation: the
+                        // conversation still has to match what the user asked
+                        // for, and the file is reported instead of silently kept.
+                        not_rolled_back.push(format!("e{at}: {err:#}"));
+                    }
+                }
+            }
+        } else {
+            not_rolled_back.extend(commits.iter().map(|sha| {
+                format!("commit {sha} is in the removed window; its files were not touched")
+            }));
+            warnings.push(format!(
+                "commit {} was not rewritten; the conversation was truncated but its files were left as they are",
+                commits.join(", ")
+            ));
+        }
+
+        // Truncate only after the files are settled: a failure above leaves the
+        // conversation intact so the user can retry.
+        let _rewind_guard = self.rewind_lock.lock().await;
+        let round = self.store.next_rewind_round(&session.id)?;
+        let events_removed = self.store.rewind_to(&session.id, params.at_seq, round)?;
+        self.emit_session(&self.require_session(&session.id)?);
+
+        Ok(RevertToResult {
+            at_seq: params.at_seq,
+            message,
+            events_removed,
+            files_reverted,
+            not_rolled_back,
+            already_gone: false,
+            commits,
+            warnings,
+        })
+    }
+
     /// Append the transcript marker for a completed revert. This is chat
     /// metadata, so it does not change provider context or hide the turn.
     pub(super) fn record_revert(&self, session_id: &str, result: &RevertTurnResult) -> Result<()> {
@@ -2490,4 +2654,54 @@ impl Daemon {
             }),
         }
     }
+}
+
+/// A `git commit` inside a shell command, labelled for the revert report.
+///
+/// Only the command text survives in the log, not the object that command
+/// created, so the value names the command rather than a commit id. That is
+/// enough to refuse a revert: what matters is that history would have to be
+/// rewritten, not which sha it produced.
+pub(super) fn commit_in_command(command: &str) -> Option<String> {
+    // Only a segment that actually *is* a `git` invocation counts. Scanning
+    // the whole line would read `echo "git commit"` as a commit and refuse a
+    // legitimate revert, so each simple command is judged on its first word.
+    for segment in command.split(['\n', ';', '|', '&']) {
+        let words: Vec<&str> = segment
+            .split_whitespace()
+            .map(|word| word.trim_matches(|c: char| matches!(c, '"' | '\'' | '(' | ')')))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let Some(first) = words.first() else {
+            continue;
+        };
+        if *first != "git" && !first.ends_with("/git") {
+            continue;
+        }
+        // `git -C dir commit` and `git --no-pager commit` name the subcommand
+        // after any leading flags, and some of those flags take a value that
+        // must not be mistaken for it.
+        let mut index = 1;
+        while let Some(word) = words.get(index) {
+            if !word.starts_with('-') {
+                break;
+            }
+            let takes_value = matches!(
+                *word,
+                "-C" | "-c"
+                    | "--git-dir"
+                    | "--work-tree"
+                    | "--namespace"
+                    | "--exec-path"
+                    | "--super-prefix"
+            );
+            index += if takes_value { 2 } else { 1 };
+        }
+        if words.get(index) != Some(&"commit") {
+            continue;
+        }
+        let text: String = segment.trim().chars().take(80).collect();
+        return Some(format!("`{text}`"));
+    }
+    None
 }

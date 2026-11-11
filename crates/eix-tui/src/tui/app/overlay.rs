@@ -1336,6 +1336,12 @@ impl App {
                         let _ = tx.send(Command::RevertTurn { session_id, at_seq });
                         self.status = format!("reverting only e{at_seq}'s file changes…");
                     }
+                    // Destructive, so it asks first: the message, everything
+                    // after it and their file changes all go away.
+                    "revert-to" => {
+                        self.pending_message_seq = Some(at_seq);
+                        self.open_picker(PickerKind::RevertTo, tx);
+                    }
                     "fork" => self.fork_focused(tx, Some(at_seq)),
                     "rewind" => {
                         let scope = eix_core::RewindScope::Both;
@@ -1419,6 +1425,27 @@ impl App {
                     self.open_text_view(format!("diff · {value}"), &preview);
                     self.status = "diff · j/k scroll · Esc close".into();
                 }
+            }
+            // Destructive and confirmed: `cancel` is a real row so Esc is not
+            // the only way out of a mis-click.
+            PickerKind::RevertTo => {
+                let at_seq = self.pending_message_seq.take();
+                self.picker = None;
+                let (Some(at_seq), Some(value), Some(session_id)) =
+                    (at_seq, value, self.focused_session_id())
+                else {
+                    return;
+                };
+                if value != "revert-to" {
+                    self.status = "revert cancelled".into();
+                    return;
+                }
+                let _ = tx.send(Command::RevertTo {
+                    session_id,
+                    at_seq,
+                    allow_commit_window: false,
+                });
+                self.status = format!("reverting to e{at_seq}…");
             }
             // A help row is prose: there is nothing to insert or run, so
             // picking one just closes the list.
@@ -1634,6 +1661,14 @@ impl App {
                 "fork before a message · {} user message(s)",
                 picker.items.len() - 1
             );
+        } else if kind == PickerKind::RevertTo {
+            // Destructive, so the confirmation names what it deletes instead of
+            // asking a bare yes/no.
+            picker.set_items(revert_to_confirm_items(self.pending_message_seq));
+            self.status = match self.pending_message_seq {
+                Some(seq) => format!("revert to e{seq}? this removes it and everything after it"),
+                None => "revert: no user message selected".into(),
+            };
         } else if kind == PickerKind::MessageActions {
             let Some(seq) = self.pending_message_seq else {
                 self.status = "no user message selected".into();

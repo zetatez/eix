@@ -1765,10 +1765,10 @@ fn ctrl_r_no_longer_changes_the_interrupt_policy() {
 }
 
 #[test]
-fn message_action_dialog_fits_its_three_rows() {
+fn message_action_dialog_fits_its_four_rows() {
     let area = Rect::new(0, 0, 100, 40);
-    let compact = search_dialog_rect_fitting(area, 3);
-    assert_eq!(compact.height, 7, "borders, search line and three rows");
+    let compact = search_dialog_rect_fitting(area, 4);
+    assert_eq!(compact.height, 8, "borders, search line and four rows");
     assert!(compact.height < search_dialog_rect(area).height);
     assert_eq!(compact.width, search_dialog_rect(area).width);
 
@@ -1777,10 +1777,10 @@ fn message_action_dialog_fits_its_three_rows() {
     app.pending_message_seq = Some(3);
     app.open_picker(PickerKind::MessageActions, &tx);
     render_text(&mut app, area.width, area.height);
-    assert_eq!(app.picker_row_areas.len(), 3);
+    assert_eq!(app.picker_row_areas.len(), 4);
     let first = app.picker_row_areas[0].0;
     assert_eq!(first.y, compact.y + 3);
-    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 2);
+    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 3);
 }
 
 #[test]
@@ -1792,4 +1792,57 @@ fn openable_urls_reject_non_navigation_schemes() {
     assert!(!is_openable_url("javascript:alert(1)"));
     assert!(!is_openable_url("notes.md"));
     assert!(!is_openable_url("#section"));
+}
+
+#[test]
+fn a_reverted_message_returns_to_the_prompt_verbatim_for_editing() {
+    let mut app = app_with_panes(&["s1"]);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    // A plain (non-vim) prompt is the common case: text lands in insert mode.
+    app.input.enter_insert();
+
+    app.handle_event(
+        Event::RevertedTo {
+            session_id: "s1".into(),
+            note: "reverted to e3".into(),
+            message: "second turn\nwith a second line".into(),
+        },
+        &tx,
+    );
+
+    // Verbatim, not re-wrapped or trimmed, with the cursor after the last
+    // character so typing continues the text.
+    assert_eq!(app.input.text(), "second turn\nwith a second line");
+    assert_eq!(app.input.mode(), Mode::Insert);
+    assert!(!app.input.at_start(), "the cursor sits at the end");
+    assert!(app.status.contains("input restored"), "{}", app.status);
+
+    // A vim user who was in normal mode stays there: the refill does not force
+    // a mode on them, it hands the text back in the mode they type in.
+    let mut app = app_with_panes(&["s1"]);
+    app.input.enter_normal();
+    app.handle_event(
+        Event::RevertedTo {
+            session_id: "s1".into(),
+            note: "reverted to e3".into(),
+            message: "verbatim text".into(),
+        },
+        &tx,
+    );
+    assert_eq!(app.input.text(), "verbatim text");
+    assert_eq!(app.input.mode(), Mode::Normal);
+
+    // An empty message (the store had no text to hand back) still reattaches
+    // without wiping what the user was already typing.
+    let mut app = app_with_panes(&["s1"]);
+    app.input.set_text("half-typed");
+    app.handle_event(
+        Event::RevertedTo {
+            session_id: "s1".into(),
+            note: "reverted to e3".into(),
+            message: String::new(),
+        },
+        &tx,
+    );
+    assert_eq!(app.input.text(), "half-typed");
 }

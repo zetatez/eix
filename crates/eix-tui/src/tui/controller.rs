@@ -243,6 +243,13 @@ pub enum Command {
         session_id: String,
         at_seq: u64,
     },
+    /// Destructive "revert to here": truncate the conversation from this
+    /// message, roll back the removed turns' files, and refill the input.
+    RevertTo {
+        session_id: String,
+        at_seq: u64,
+        allow_commit_window: bool,
+    },
     /// Read the session's context token ledger for `/context`.
     ContextInfo {
         session_id: String,
@@ -448,6 +455,7 @@ impl Command {
             Self::Undo { redo: true, .. } => "redo",
             Self::Rewind { .. } => "rewind",
             Self::RevertTurn { .. } => "revert",
+            Self::RevertTo { .. } => "revert to here",
             Self::ContextInfo { .. } => "context",
             Self::Stats { .. } => "stats",
             Self::WorkspaceDiff { .. } => "diff",
@@ -647,6 +655,13 @@ pub enum Event {
         session_id: String,
         note: String,
     },
+    /// A message and everything after it were removed; `message` goes back into
+    /// the input box for editing.
+    RevertedTo {
+        session_id: String,
+        note: String,
+        message: String,
+    },
     WorkspaceDiff {
         result: eix_core::WorkspaceDiffResult,
         /// The request compared the index to HEAD instead of the working tree.
@@ -671,6 +686,8 @@ pub enum Event {
     },
     Todos(Vec<eix_core::TodoItem>),
     Tasks(eix_core::TaskList),
+    /// A project's coordinator, created on demand when it was missing.
+    Coordinator(eix_core::ProjectCoordinatorResult),
     ShellRan {
         ok: bool,
         output: String,
@@ -1502,6 +1519,59 @@ async fn dispatch(
                 note.push_str(&format!(" · {warning}"));
             }
             send(events, Event::Reverted { session_id, note })
+        }
+        Command::RevertTo {
+            session_id,
+            at_seq,
+            allow_commit_window,
+        } => {
+            let value = requester
+                .request(
+                    "session.revert_to",
+                    json!({
+                        "session_id": session_id,
+                        "at_seq": at_seq,
+                        "allow_commit_window": allow_commit_window,
+                    }),
+                )
+                .await?;
+            let result: eix_core::RevertToResult = decode(value)?;
+            if result.already_gone {
+                send(
+                    events,
+                    Event::RevertedTo {
+                        session_id,
+                        note: format!("e{} was already gone", result.at_seq),
+                        message: String::new(),
+                    },
+                )
+            } else {
+                let mut note = format!(
+                    "reverted to e{} · {} event(s) removed",
+                    result.at_seq, result.events_removed
+                );
+                if result.files_reverted > 0 {
+                    note.push_str(&format!(" · {} file(s) restored", result.files_reverted));
+                }
+                if !result.not_rolled_back.is_empty() {
+                    // Never silent: the user is told which files were left.
+                    note.push_str(&format!(
+                        " · not rolled back: {}",
+                        result.not_rolled_back.join("; ")
+                    ));
+                }
+                if let Some(warning) = result.warnings.first() {
+                    note.push_str(&format!(" · {warning}"));
+                }
+                send(
+                    events,
+                    Event::RevertedTo {
+                        session_id,
+                        note,
+                        message: result.message,
+                    },
+                )
+            }
         }
         Command::ContextInfo { session_id, all } => {
             let value = requester

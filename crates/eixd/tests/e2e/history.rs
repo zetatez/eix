@@ -375,6 +375,316 @@ async fn undo_and_redo_restore_workspace_files() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn revert_to_refuses_while_a_turn_is_still_running() -> anyhow::Result<()> {
+    let root = temp_dir("revert-to-busy");
+    let dir = root.join("workspace");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "alpha\nbeta\n")?;
+
+    // The second turn streams slowly, so the revert lands mid-turn.
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(two_line_patch_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = root.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "busy", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "first turn"}),
+        )
+        .await?;
+    assert_eq!(wait_turn(&mut client).await?, "done");
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let first = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::UserMessage)
+        .expect("user event")
+        .seq;
+    let after_first = std::fs::read_to_string(dir.join("out.txt"))?;
+
+    // A turn is running: the revert has to refuse and say what to do instead.
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "second turn"}),
+        )
+        .await?;
+    let error = client
+        .request_error(
+            "session.revert_to",
+            json!({"session_id": session_id, "at_seq": first}),
+        )
+        .await?;
+    assert_eq!(error, "busy");
+    // Nothing was truncated or rolled back.
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, after_first);
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        attached
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::UserMessage
+                && event.payload["text"] == "first turn")
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}
+
+/// Answers with one `git commit` shell call, then a final text.
+async fn git_commit_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let events = if used_tool(&value, "exec_command") {
+                final_text("done")
+            } else {
+                tool_call_events(
+                    "call_commit",
+                    "exec_command",
+                    "{\"cmd\":\"git commit -qam done\"}",
+                )
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn revert_to_never_rewrites_a_window_that_contains_a_commit() -> anyhow::Result<()> {
+    let root = temp_dir("revert-to-commit");
+    let dir = root.join("workspace");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "alpha\n")?;
+    assert!(git(&dir, &["init", "-q"]).status.success());
+    assert!(git(&dir, &["add", "."]).status.success());
+    assert!(git(&dir, &["commit", "-qm", "init"]).status.success());
+    std::fs::write(dir.join("out.txt"), "beta\n")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(git_commit_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = root.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "commit", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "commit the work"}),
+        )
+        .await?;
+    assert_eq!(wait_turn(&mut client).await?, "done");
+    let head = git(&dir, &["rev-parse", "HEAD"]).stdout;
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let at_seq = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::UserMessage)
+        .expect("user event")
+        .seq;
+
+    // Without explicit consent the whole revert stops: no truncation either.
+    let error = client
+        .request_error(
+            "session.revert_to",
+            json!({"session_id": session_id, "at_seq": at_seq}),
+        )
+        .await?;
+    assert_eq!(error, "commit_in_window");
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]).stdout, head);
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(attached
+        .events
+        .iter()
+        .any(|event| event.kind == EventKind::UserMessage));
+
+    // With consent it truncates the conversation but leaves the commit and its
+    // files exactly as they are.
+    let reverted: Value = client
+        .request(
+            "session.revert_to",
+            json!({
+                "session_id": session_id,
+                "at_seq": at_seq,
+                "allow_commit_window": true,
+            }),
+        )
+        .await?;
+    assert_eq!(reverted["message"], "commit the work");
+    assert_eq!(reverted["files_reverted"], 0, "{reverted}");
+    assert!(!reverted["commits"]
+        .as_array()
+        .unwrap_or(&Vec::new())
+        .is_empty());
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]).stdout, head);
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, "beta\n");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() -> anyhow::Result<()>
+{
+    let root = temp_dir("revert-to");
+    let dir = root.join("workspace");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "alpha\nbeta\n")?;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(two_line_patch_provider(listener));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = root.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "revert-to", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+
+    let mut user_seqs = Vec::new();
+    for text in ["first turn", "second turn"] {
+        client
+            .request::<SubmitResult>(
+                "prompt.submit",
+                json!({"session_id": session_id, "text": text}),
+            )
+            .await?;
+        assert_eq!(wait_turn(&mut client).await?, "done");
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        let user = attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::UserMessage)
+            .find(|event| event.payload["text"] == text)
+            .expect("user event");
+        user_seqs.push(user.seq);
+    }
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt"))?,
+        "ALPHA\nBETA\n"
+    );
+
+    // Revert to the second message: it and everything after it go away, its own
+    // write is rolled back, and the text comes back for editing.
+    let reverted: Value = client
+        .request(
+            "session.revert_to",
+            json!({"session_id": session_id, "at_seq": user_seqs[1]}),
+        )
+        .await?;
+    assert_eq!(reverted["at_seq"], user_seqs[1]);
+    assert_eq!(reverted["message"], "second turn");
+    assert_eq!(reverted["already_gone"], false);
+    assert!(
+        reverted["events_removed"].as_u64().unwrap_or(0) > 0,
+        "{reverted}"
+    );
+    assert_eq!(reverted["files_reverted"], 1, "{reverted}");
+    assert!(
+        reverted["not_rolled_back"]
+            .as_array()
+            .map(|rows| rows.is_empty())
+            .unwrap_or(true),
+        "{reverted}"
+    );
+    // Only the removed turn's write is undone; the first turn's stays.
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt"))?,
+        "ALPHA\nbeta\n"
+    );
+
+    // The store agrees after a reload: the message and its turn are gone.
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        !attached
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::UserMessage
+                && event.payload["text"] == "second turn"),
+        "the reverted message must not survive a reload"
+    );
+    assert!(attached.events.iter().any(|event| {
+        event.kind == EventKind::UserMessage && event.payload["text"] == "first turn"
+    }));
+
+    // A second revert of the same message is a no-op, not an error.
+    let again: Value = client
+        .request(
+            "session.revert_to",
+            json!({"session_id": session_id, "at_seq": user_seqs[1]}),
+        )
+        .await?;
+    assert_eq!(again["already_gone"], true, "{again}");
+    assert_eq!(again["events_removed"], 0);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("out.txt"))?,
+        "ALPHA\nbeta\n"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&root).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn revert_turn_keeps_later_turns_changes() -> anyhow::Result<()> {
     let root = temp_dir("revert-turn");
     let dir = root.join("workspace");

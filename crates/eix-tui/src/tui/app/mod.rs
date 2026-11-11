@@ -306,6 +306,11 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "undo one earlier request's file changes and append a revert marker",
         ),
         builtin(
+            "revert-to",
+            "[n|e<seq>]",
+            "delete a message and everything after it, roll back their files and put the text back in the prompt",
+        ),
+        builtin(
             "redo",
             "",
             "restore the most recently rewound turn and its files",
@@ -1492,6 +1497,8 @@ enum PickerKind {
     Rewind,
     /// Pick an earlier user turn whose file changes should be undone.
     Revert,
+    /// Confirm the destructive "revert to here" for one user message.
+    RevertTo,
     /// Pick what a rewind restores (conversation, files, or both).
     RewindScope,
     /// Browse installed skills, with a body preview.
@@ -1564,6 +1571,7 @@ impl PickerKind {
             | Self::Timeline
             | Self::Rewind
             | Self::Revert
+            | Self::RevertTo
             | Self::RewindScope
             | Self::Skills
             | Self::Themes
@@ -1615,6 +1623,7 @@ impl PickerKind {
             Self::Timeline => "timeline — user input history",
             Self::Rewind => "rewind — pick a checkpoint",
             Self::Revert => "revert — pick a user message to undo",
+            Self::RevertTo => "revert to here — delete this message and everything after it",
             Self::RewindScope => "rewind — what to restore",
             Self::Skills => "skills — preview and insert @mention",
             Self::Themes => "colorschemes — live preview",
@@ -1657,13 +1666,14 @@ impl PickerKind {
             Self::Timeline => "type to search · C-j/C-k or C-n/C-p · Enter jump · Esc close",
             Self::Rewind => "type to search · Enter choose checkpoint · Esc close",
             Self::Revert => "type to search · Enter undo this request's files · Esc close",
+            Self::RevertTo => "Enter confirm · Esc cancel",
             Self::RewindScope => "Enter rewind · ↑/↓ choose scope · Esc close",
             Self::Skills => "Enter insert @name · preview on the right · Esc close",
             Self::Themes => "Enter apply · ↑/↓ live preview · Esc cancel",
             Self::Mcp => "type to search · Space toggle · Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
-            Self::Todos => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
-            Self::Tasks => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
-            Self::Plugin => "type to search · Enter choose · Esc close",
+        Self::Todos => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
+        Self::Tasks => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
+        Self::Plugin => "type to search · Enter choose · Esc close",
             Self::Fork => "type to search · Enter fork before it · Esc close",
             Self::MessageActions => "Enter run · ↑/↓ choose an action · Esc close",
             Self::Effort => "Enter apply · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
@@ -3063,6 +3073,11 @@ fn message_action_picker_items() -> Vec<PickerItem> {
         ("fork", "fork", "copy the history before it into a new pane"),
         ("revert", "revert", "undo only this message's file changes"),
         (
+            "revert-to",
+            "revert to here",
+            "delete this message and everything after it",
+        ),
+        (
             "rewind",
             "rewind",
             "roll the conversation and files back to here",
@@ -3071,6 +3086,30 @@ fn message_action_picker_items() -> Vec<PickerItem> {
     .into_iter()
     .map(|(value, label, detail)| PickerItem::new(value).with_label(label).with_detail(detail))
     .collect()
+}
+
+/// Confirmation rows for the destructive "revert to here".
+///
+/// Cancel is a real row so Esc is not the only way out of a mis-click, and it
+/// comes first: Enter on a freshly opened list never destroys history.
+fn revert_to_confirm_items(at_seq: Option<u64>) -> Vec<PickerItem> {
+    let what = match at_seq {
+        Some(seq) => format!("delete e{seq} and everything after it"),
+        None => "delete this message and everything after it".to_string(),
+    };
+    vec![
+        PickerItem::new("cancel")
+            .with_label("cancel")
+            .with_detail("keep the conversation as it is"),
+        PickerItem::new("revert-to")
+            .with_label("revert to here")
+            .with_detail(format!("{what}; its file changes are rolled back"))
+            .with_preview(format!(
+                "{what}.\n\nThe message comes back in the input box for editing. \
+                 Files written by the removed turns are rolled back; a file edited \
+                 elsewhere is left alone and listed. A commit is never rewritten."
+            )),
+    ]
 }
 
 /// Rows for the `/colorscheme` picker. The first row clears the preset; built-in

@@ -419,6 +419,41 @@ impl App {
                 }
                 true
             }
+            "revert-to" => {
+                // Destructive, so it opens the confirmation list rather than
+                // deleting on Enter. With no argument it picks the newest turn.
+                let turns: Vec<u64> = self
+                    .focused_view()
+                    .map(|view| {
+                        timeline_picker_items(&view.events)
+                            .into_iter()
+                            .filter_map(|item| item.value.parse::<u64>().ok())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let at_seq = if args.is_empty() {
+                    turns.first().copied()
+                } else if let Some(seq) = args.strip_prefix('e') {
+                    seq.parse::<u64>().ok().filter(|seq| turns.contains(seq))
+                } else {
+                    args.parse::<usize>()
+                        .ok()
+                        .filter(|n| *n > 0)
+                        .and_then(|n| turns.get(n - 1).copied())
+                };
+                match at_seq {
+                    Some(at_seq) => {
+                        self.pending_message_seq = Some(at_seq);
+                        self.open_picker(PickerKind::RevertTo, tx);
+                    }
+                    None => {
+                        self.error = Some(format!(
+                            "no user message {args:?} · /revert-to needs a message to revert to"
+                        ));
+                    }
+                }
+                true
+            }
             "context" => {
                 let all = match args {
                     "" => Some(false),
