@@ -19,6 +19,7 @@ mod syntax;
 mod theme;
 mod transcript;
 pub(crate) mod voice;
+pub(crate) mod widgets;
 mod workspace;
 
 use std::io::{self, IsTerminal, Write};

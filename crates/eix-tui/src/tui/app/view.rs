@@ -452,6 +452,20 @@ impl App {
             + u16::from(borders.contains(Borders::BOTTOM));
         let inner_width = area.width.saturating_sub(border_cols) as usize;
         let inner_height = area.height.saturating_sub(border_rows) as usize;
+        // A coordinator pane shows its active workers in a tile strip above the
+        // transcript. The strip reserves its own rows here, so the header and
+        // the input line keep their geometry and only the conversation moves.
+        let worker_tiles = if self.views[index].session.is_coordinator() {
+            self.active_worker_tiles(self.views[index].session.project_id.as_deref())
+        } else {
+            Vec::new()
+        };
+        let strip_rows = crate::tui::widgets::blocks::strip_height(
+            worker_tiles.len(),
+            inner_width as u16,
+            crate::tui::widgets::blocks::max_rows(inner_height),
+        );
+        let inner_height = inner_height.saturating_sub(strip_rows as usize);
         // A formula that finished compiling since the last frame becomes an
         // image only after a re-layout. Use the previous viewport, since the
         // caches below are about to be refreshed.
@@ -679,6 +693,11 @@ impl App {
             title_style = title_style.add_modifier(Modifier::BOLD);
         }
         let mut block = Block::default().borders(borders);
+        if strip_rows > 0 {
+            // Reserve the strip's rows inside the frame instead of shrinking it,
+            // so the border and title stay where they were.
+            block = block.padding(Padding::new(0, 0, strip_rows, 0));
+        }
         if focused {
             block = block.border_set(glyphs::focus_border_set());
         }
@@ -731,6 +750,16 @@ impl App {
         }
         frame.render_widget(paragraph, area);
 
+        if strip_rows > 0 {
+            let band = Rect {
+                x: pane_inner.x,
+                y: pane_inner.y.saturating_sub(strip_rows),
+                width: pane_inner.width,
+                height: strip_rows,
+            };
+            self.draw_worker_strip(frame, &worker_tiles, band, theme);
+        }
+
         // Graphics protocols paint over cells, so draw them after the text
         // paragraph that reserved their placeholder rows.
         self.draw_math_images(frame, pane_inner, index, scroll, end);
@@ -748,6 +777,81 @@ impl App {
             if let Some(pending) = self.inputs.get(&session_id) {
                 draw_input_card(frame, area, pending, theme);
             }
+        }
+    }
+
+    /// Draw the active-worker tiles inside `area`, above the conversation.
+    ///
+    /// Worker sessions with queued or running work, deduplicated by session id
+    /// because `sessions` holds one row per session. Counts come from state this
+    /// view already has — the session's status and its queued prompts — so the
+    /// strip needs no request of its own and cannot disagree with the pane.
+    fn active_worker_tiles(
+        &self,
+        project_id: Option<&str>,
+    ) -> Vec<crate::tui::widgets::blocks::WorkerTile> {
+        self.sessions
+            .iter()
+            .filter(|session| !session.is_coordinator() && !session.is_agent() && !session.archived)
+            .filter(|session| match project_id {
+                Some(id) => session.project_id.as_deref() == Some(id),
+                None => true,
+            })
+            .filter_map(|session| {
+                let queued = self.queues.get(&session.id).map_or(0, |queue| queue.len());
+                let running = usize::from(session.status.is_busy());
+                (running + queued > 0).then(|| crate::tui::widgets::blocks::WorkerTile {
+                    id: short_id(&session.id).to_string(),
+                    name: session.name.clone(),
+                    running,
+                    queued,
+                })
+            })
+            .collect()
+    }
+
+    /// Draw the active-worker tiles inside `area`, above the conversation.
+    ///
+    /// One boxed tile per worker with its abbreviated id and task counts. A run
+    /// that does not fit ends in a `+K more` tile, so nothing spills into the
+    /// transcript below.
+    fn draw_worker_strip(
+        &self,
+        frame: &mut Frame,
+        tiles: &[crate::tui::widgets::blocks::WorkerTile],
+        area: Rect,
+        theme: Theme,
+    ) {
+        if area.height == 0 || area.width == 0 || tiles.is_empty() {
+            return;
+        }
+        // `area` is the band the caller already sized, so its rows are the
+        // budget. Re-deriving them from the pane height would under-count and
+        // drop the second row of a two-row strip.
+        let max_rows = (area.height / crate::tui::widgets::blocks::TILE_HEIGHT).max(1) as usize;
+        let (_, shown) = crate::tui::widgets::blocks::fit(tiles.len(), area.width, max_rows);
+        for (slot, rect) in crate::tui::widgets::blocks::tile_areas(tiles.len(), area, max_rows)
+            .into_iter()
+            .enumerate()
+        {
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(composer_pane_border(theme)))
+                .style(Style::default().bg(composer_background(theme)));
+            let inner = block.inner(rect);
+            frame.render_widget(block, rect);
+            let visible = slot < shown;
+            let text = if visible {
+                tiles[slot].line(crate::tui::widgets::blocks::tile_inner(rect.width))
+            } else {
+                crate::tui::widgets::blocks::more_label(tiles.len() - shown)
+            };
+            let style = if visible {
+                Style::default().fg(composer_text(theme))
+            } else {
+                Style::default().fg(composer_muted(theme))
+            };
+            frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), inner);
         }
     }
 
@@ -1182,4 +1286,184 @@ fn draw_retry_banner(frame: &mut Frame, area: Rect, retry: &RetryBanner, theme: 
     }
     frame.render_widget(Clear, rect);
     frame.render_widget(Paragraph::new(lines).style(style), rect);
+}
+
+#[cfg(test)]
+mod worker_strip_tests {
+    use super::*;
+    use crate::tui::widgets::blocks;
+
+    fn worker(id: &str, name: &str, status: SessionStatus, project: Option<&str>) -> Session {
+        let mut session = Session::new(id, name.to_string(), "/tmp");
+        session.status = status;
+        session.project_id = project.map(str::to_string);
+        session
+    }
+
+    /// Render the app and return the buffer plus the row the strip starts on.
+    fn render(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row_text(buffer: &ratatui::buffer::Buffer, y: u16) -> String {
+        (0..buffer.area.width)
+            .map(|x| buffer[(x, y)].symbol())
+            .collect()
+    }
+
+    fn coordinator_app(workers: &[Session]) -> App {
+        let mut app = App::new(None);
+        let mut lead = Session::new("coord0001", "lead", "/tmp");
+        lead.role = eix_core::ProjectRole::Coordinator;
+        lead.status = SessionStatus::Idle;
+        lead.project_id = Some("prj".into());
+        app.views.push(SessionView::new(lead, Vec::new()));
+        app.focused = 0;
+        app.connected = true;
+        // The strip reads `sessions`, the daemon's project-wide list.
+        app.sessions = workers.to_vec();
+        app
+    }
+
+    #[test]
+    fn two_active_workers_render_two_tiles_in_one_row() {
+        let workers = vec![
+            worker("aaaaaaaa1111", "alpha", SessionStatus::Running, Some("prj")),
+            worker("bbbbbbbb2222", "beta", SessionStatus::Running, Some("prj")),
+        ];
+        let mut app = coordinator_app(&workers);
+        let buffer = render(&mut app, 90, 24);
+        // The tile's content sits between its top and bottom border, so find the
+        // row carrying the id rather than assuming a fixed offset.
+        let content = (0..6)
+            .map(|y| row_text(&buffer, y))
+            .find(|row| row.contains("aaaaaaaa"))
+            .unwrap_or_else(|| {
+                let rows: Vec<String> = (0..6).map(|y| row_text(&buffer, y)).collect();
+                panic!("no tile content row: {rows:#?}")
+            });
+        assert!(
+            content.contains("bbbbbbbb"),
+            "both workers belong on one row: {content:?}"
+        );
+    }
+
+    #[test]
+    fn a_coordinator_with_no_active_workers_keeps_the_old_geometry() {
+        let mut app = coordinator_app(&[]);
+        let buffer = render(&mut app, 90, 24);
+        let text: String = (0..24).map(|y| row_text(&buffer, y)).collect();
+        assert!(!text.contains("more"), "no strip expected: {text:?}");
+        assert!(
+            !text.contains("aaaaaaaa"),
+            "nothing to show, nothing drawn: {text:?}"
+        );
+    }
+
+    #[test]
+    fn cjk_worker_names_stay_inside_their_tile() {
+        let workers = vec![worker(
+            "cccccccc3333",
+            "协调者工作",
+            SessionStatus::Running,
+            Some("prj"),
+        )];
+        let mut app = coordinator_app(&workers);
+        let buffer = render(&mut app, 90, 24);
+        // The tile is 22 cells wide including both borders. Find the content row
+        // and assert the name never pushes past the closing border: the cell at
+        // the tile's last column must be a border, not a name glyph.
+        let row = (0..6)
+            .map(|y| row_text(&buffer, y))
+            .find(|row| row.contains("cccccccc"))
+            .unwrap_or_else(|| {
+                let rows: Vec<String> = (0..6).map(|y| row_text(&buffer, y)).collect();
+                panic!("no CJK tile row: {rows:#?}")
+            });
+        // `find` returns a byte offset and the border glyphs are multi-byte, so
+        // convert to a cell index before comparing columns.
+        let cells: Vec<char> = row.chars().collect();
+        let id_cell = cells.iter().position(|cell| *cell == 'c').expect("id cell");
+        // The opening border is one cell left of the id; a tile is TILE_WIDTH
+        // cells wide, so the closing border is the last of them.
+        let close = id_cell - 1 + crate::tui::widgets::blocks::TILE_WIDTH as usize - 1;
+        assert!(
+            cells.get(close).is_some_and(|cell| *cell == '│'),
+            "the CJK name crossed the tile's right border: {row:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_widths_render_without_panicking() {
+        for width in [20u16, 40] {
+            let workers = vec![
+                worker("aaaaaaaa1111", "alpha", SessionStatus::Running, Some("prj")),
+                worker("bbbbbbbb2222", "beta", SessionStatus::Running, Some("prj")),
+            ];
+            let mut app = coordinator_app(&workers);
+            let _ = render(&mut app, width, 24);
+        }
+    }
+
+    #[test]
+    fn overflow_ends_in_a_more_tile() {
+        let workers: Vec<Session> = (0..9)
+            .map(|index| {
+                let id = format!("{index:08}xyz");
+                worker(&id, "w", SessionStatus::Running, Some("prj"))
+            })
+            .collect();
+        let mut app = coordinator_app(&workers);
+        let buffer = render(&mut app, 90, 24);
+        let strip: String = (1..7).map(|y| row_text(&buffer, y)).collect();
+        assert!(strip.contains("+"), "overflow marker missing: {strip:?}");
+    }
+
+    #[test]
+    fn a_non_coordinator_pane_has_no_strip() {
+        let workers = vec![worker(
+            "aaaaaaaa1111",
+            "alpha",
+            SessionStatus::Running,
+            Some("prj"),
+        )];
+        let mut app = App::new(None);
+        app.views.push(SessionView::new(
+            worker("plain0001", "plain", SessionStatus::Running, Some("prj")),
+            Vec::new(),
+        ));
+        app.focused = 0;
+        app.connected = true;
+        app.sessions = workers;
+        let buffer = render(&mut app, 90, 24);
+        let text: String = (0..24).map(|y| row_text(&buffer, y)).collect();
+        assert!(!text.contains("aaaaaaaa"), "only coordinators show workers");
+    }
+
+    #[test]
+    fn the_strip_only_counts_sessions_with_live_work() {
+        let workers = vec![
+            worker("busy0000111", "busy", SessionStatus::Running, Some("prj")),
+            worker("idle0000222", "idle", SessionStatus::Idle, Some("prj")),
+            worker(
+                "other000333",
+                "other",
+                SessionStatus::Running,
+                Some("other-prj"),
+            ),
+        ];
+        let app = coordinator_app(&workers);
+        let tiles = app.active_worker_tiles(Some("prj"));
+        assert_eq!(
+            tiles.len(),
+            1,
+            "only the live worker of this project: {tiles:?}"
+        );
+        assert_eq!(tiles[0].id, "busy0000");
+        assert_eq!(tiles[0].running, 1);
+        let _ = blocks::per_row(90);
+    }
 }
