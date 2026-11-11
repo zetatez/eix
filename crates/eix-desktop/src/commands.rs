@@ -154,6 +154,27 @@ pub const COMMANDS: &[CommandDef] = &[
         needs_arg: false,
     },
     CommandDef {
+        id: "terminal",
+        label: "Terminal panel",
+        hint: "run build, test and git commands",
+        slash: "terminal",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "worktree",
+        label: "Worktree",
+        hint: "create or remove a git worktree for this session",
+        slash: "worktree",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "settings",
+        label: "Settings",
+        hint: "theme, text size, default model and keys",
+        slash: "settings",
+        needs_arg: false,
+    },
+    CommandDef {
         id: "theme",
         label: "Toggle theme",
         hint: "dark · light",

@@ -284,9 +284,22 @@ pub enum Overlay {
     Export(ExportState),
     Fork(ForkState),
     Delete(String),
+    WorktreeRemove(WorktreeRemoveState),
     NewSession(NewSessionState),
     TextPrompt(TextPromptState),
     Image(ImageState),
+    Settings(SettingsState),
+}
+
+pub struct SettingsState {
+    pub default_model: String,
+    pub zoom: f32,
+}
+
+pub struct WorktreeRemoveState {
+    pub session_id: String,
+    pub name: String,
+    pub force: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -336,6 +349,7 @@ pub struct NewSessionState {
 pub enum TextAction {
     Rename,
     Cwd,
+    Worktree,
 }
 
 pub struct TextPromptState {
@@ -377,6 +391,10 @@ pub struct App {
     pub search_open: bool,
     pub draft_dirty: Option<(String, Instant)>,
     pub settings: Settings,
+    pub terminal: crate::terminal::Terminal,
+    pub zoom: f32,
+    /// Pasted images scheduled for deletion once the daemon has copied them.
+    pub pending_cleanup: Vec<(Instant, Vec<PathBuf>)>,
 }
 
 impl App {
@@ -389,13 +407,17 @@ impl App {
     ) -> Self {
         crate::theme::install_fonts(&cc.egui_ctx);
         let settings = crate::settings::load(&data_dir);
+        crate::mermaid::set_enabled(settings.mermaid);
         let theme = Theme::from_name(&settings.theme).unwrap_or_default();
         theme.apply(&cc.egui_ctx);
+        cc.egui_ctx.set_zoom_factor(settings.font_scale);
 
         let backend = Backend::spawn(endpoint.clone(), data_dir.clone(), config.clone());
         let new_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-
-        Self {
+        // Pasted images are transient composer files; the daemon copies them
+        // into the blob store on submit, so leftovers are safe to remove.
+        let cleanup = cleanup_paste_files(&data_dir);
+        let mut app = Self {
             backend,
             endpoint,
             data_dir,
@@ -421,14 +443,24 @@ impl App {
             model_cache: None,
             focus_composer: true,
             initial_session,
-            new_cwd,
+            new_cwd: new_cwd.clone(),
             palette_selected: 0,
             overlay_focus: true,
             search: String::new(),
             search_open: false,
             draft_dirty: None,
+            terminal: crate::terminal::Terminal::new(new_cwd),
+            zoom: settings.font_scale,
+            pending_cleanup: Vec::new(),
             settings,
+        };
+        if cleanup > 0 {
+            app.notice = Some((
+                format!("cleaned {cleanup} leftover pasted image(s)"),
+                Instant::now(),
+            ));
         }
+        app
     }
 
     pub fn reconnect(&mut self) {
@@ -499,7 +531,38 @@ impl App {
         self.settings.theme = self.theme.name().to_string();
         self.settings.sidebar = self.sidebar;
         self.settings.show_archived = self.show_archived;
+        self.settings.font_scale = self.zoom;
+        crate::mermaid::set_enabled(self.settings.mermaid);
         crate::settings::save(&self.data_dir, &self.settings);
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32, ctx: &egui::Context) {
+        let zoom = zoom.clamp(0.8, 1.4);
+        if (zoom - self.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        self.zoom = zoom;
+        self.settings.font_scale = zoom;
+        ctx.set_zoom_factor(zoom);
+        crate::settings::save(&self.data_dir, &self.settings);
+    }
+
+    pub fn open_settings(&mut self) {
+        self.overlay = Some(Overlay::Settings(SettingsState {
+            default_model: self.settings.default_model.clone().unwrap_or_default(),
+            zoom: self.zoom,
+        }));
+    }
+
+    pub fn open_new_session_in(&mut self, cwd: String, worktree: bool) {
+        self.overlay = Some(Overlay::NewSession(NewSessionState {
+            name: String::new(),
+            cwd,
+            model: self.settings.default_model.clone().unwrap_or_default(),
+            worktree,
+            mode: SessionMode::Build,
+        }));
+        self.overlay_focus = true;
     }
 
     pub fn toggle_theme(&mut self) {
@@ -543,6 +606,17 @@ impl App {
             text: String::new(),
         });
         let images = std::mem::take(&mut self.attachments);
+        let paste: Vec<PathBuf> = images
+            .iter()
+            .filter_map(|path| paste_path(&self.data_dir, path))
+            .collect();
+        if !paste.is_empty() {
+            // The daemon copies images into its blob store while handling the
+            // submit request, so a short delay avoids deleting the source
+            // before the request has read it.
+            self.pending_cleanup
+                .push((Instant::now() + Duration::from_secs(8), paste));
+        }
         self.backend.send(Command::Submit {
             session_id,
             text,
@@ -715,6 +789,38 @@ impl App {
             "theme" => {
                 self.toggle_theme();
             }
+            "settings" => self.open_settings(),
+            "terminal" => {
+                self.terminal.toggle();
+                if self.terminal.visible {
+                    self.set_notice("terminal panel opened · Ctrl+` toggles");
+                }
+            }
+            "worktree" => {
+                if let Some(view) = self.current.as_ref() {
+                    if view.session.worktree.is_some() {
+                        let name = view
+                            .session
+                            .worktree
+                            .as_ref()
+                            .and_then(|path| path.file_name())
+                            .map(|name| name.to_string_lossy().to_string())
+                            .unwrap_or_else(|| view.session.name.clone());
+                        self.overlay = Some(Overlay::WorktreeRemove(WorktreeRemoveState {
+                            session_id: view.session.id.clone(),
+                            name,
+                            force: false,
+                        }));
+                    } else {
+                        self.overlay = Some(Overlay::TextPrompt(TextPromptState {
+                            title: "Create worktree".into(),
+                            value: view.session.name.clone(),
+                            action: TextAction::Worktree,
+                        }));
+                        self.overlay_focus = true;
+                    }
+                }
+            }
             "help" => self.overlay = Some(Overlay::Help),
             "quit" => std::process::exit(0),
             _ => {}
@@ -791,10 +897,34 @@ impl App {
         self.overlay = Some(Overlay::NewSession(NewSessionState {
             name: name.trim().to_string(),
             cwd: self.new_cwd.display().to_string(),
-            model: String::new(),
+            model: self.settings.default_model.clone().unwrap_or_default(),
             worktree: false,
             mode: SessionMode::Build,
         }));
+    }
+
+    /// Remove an attachment from the composer, deleting transient pasted
+    /// images immediately instead of waiting for the submit cleanup.
+    pub fn remove_attachment(&mut self, index: usize) {
+        if index < self.attachments.len() {
+            let path = self.attachments.remove(index);
+            if let Some(path) = paste_path(&self.data_dir, &path) {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    fn cleanup_pending(&mut self) {
+        let now = Instant::now();
+        self.pending_cleanup.retain(|(deadline, paths)| {
+            if *deadline > now {
+                return true;
+            }
+            for path in paths {
+                let _ = std::fs::remove_file(path);
+            }
+            false
+        });
     }
 
     pub fn open_palette(&mut self, from_slash: bool) {
@@ -865,6 +995,7 @@ impl App {
                     .sort_by_key(|session| std::cmp::Reverse(session.updated_at));
                 if let Some(view) = self.current.as_ref() {
                     self.composer = self.drafts.remove(&view.session.id).unwrap_or_default();
+                    self.terminal.set_cwd(view.session.cwd.clone());
                 }
                 self.backend.send(Command::ContextInfo(id.clone()));
                 self.backend.send(Command::Approvals(Some(id.clone())));
@@ -879,6 +1010,8 @@ impl App {
                 self.upsert_session(session.clone());
                 if created {
                     self.select_session(&session.id);
+                } else if self.current_id() == Some(session.id.as_str()) {
+                    self.terminal.set_cwd(session.cwd.clone());
                 }
             }
             Event::Models(models) => {
@@ -1005,6 +1138,25 @@ impl App {
                 {
                     self.composer = text.clone();
                     self.drafts.insert(session_id, text);
+                }
+            }
+            Event::WorktreeCreated(session) => {
+                let id = session.id.clone();
+                self.upsert_session(session);
+                self.set_notice("worktree created");
+                self.backend.send(Command::Attach(id));
+            }
+            Event::WorktreeRemoved {
+                session_id,
+                removed,
+                message,
+            } => {
+                if removed {
+                    self.set_notice(message);
+                    self.backend.send(Command::RefreshSessions);
+                    self.backend.send(Command::Attach(session_id));
+                } else {
+                    self.set_error(message);
                 }
             }
             Event::Notification(notification) => self.notification(notification),
@@ -1561,6 +1713,32 @@ fn parse_interrupt(value: &str) -> Option<InterruptPolicy> {
     })
 }
 
+/// Delete leftover composer pastes at startup. The daemon stores submitted
+/// images as content-addressed blobs, so these transient files are disposable.
+fn cleanup_paste_files(data_dir: &std::path::Path) -> usize {
+    let dir = data_dir.join("attachments");
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("paste-") && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Resolve a composer attachment to a transient paste under the data dir.
+fn paste_path(data_dir: &std::path::Path, raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    let attachment_dir = data_dir.join("attachments");
+    let name = path.file_name()?.to_string_lossy();
+    (name.starts_with("paste-") && path.parent() == Some(attachment_dir.as_path())).then_some(path)
+}
+
 fn save_export(data_dir: &std::path::Path, name: &str, json: &str) -> std::io::Result<String> {
     let safe: String = name
         .chars()
@@ -1584,14 +1762,19 @@ fn save_export(data_dir: &std::path::Path, name: &str, json: &str) -> std::io::R
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_backend(ctx);
+        self.cleanup_pending();
+        let terminal_changed = self.terminal.poll();
         self.flush_draft();
         self.theme.apply(ctx);
         self.handle_shortcuts(ctx);
         self.draw(ctx);
         let interval = if self.current.as_ref().is_some_and(|view| view.is_running())
             || self.connection == Connection::Connecting
+            || self.terminal.running
         {
             Duration::from_millis(50)
+        } else if terminal_changed {
+            Duration::from_millis(16)
         } else {
             Duration::from_millis(250)
         };

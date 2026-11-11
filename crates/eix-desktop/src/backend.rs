@@ -105,6 +105,14 @@ pub enum Command {
         session_id: String,
         text: String,
     },
+    WorktreeCreate {
+        session_id: String,
+        name: Option<String>,
+    },
+    WorktreeRemove {
+        session_id: String,
+        force: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -148,6 +156,12 @@ pub enum Event {
     Draft {
         session_id: String,
         text: String,
+    },
+    WorktreeCreated(Session),
+    WorktreeRemoved {
+        session_id: String,
+        removed: bool,
+        message: String,
     },
     Notification(Notification),
     Error {
@@ -327,7 +341,7 @@ async fn dispatch(
         } => {
             let value = requester
                 .request(
-                    "session.submit",
+                    "prompt.submit",
                     json!({
                         "session_id": session_id,
                         "text": text,
@@ -340,7 +354,7 @@ async fn dispatch(
         }
         Command::Cancel(session_id) => {
             let value = requester
-                .request("session.cancel", json!({ "session_id": session_id }))
+                .request("prompt.cancel", json!({ "session_id": session_id }))
                 .await?;
             let _: eix_core::CancelResult = serde_json::from_value(value)?;
         }
@@ -610,6 +624,30 @@ async fn dispatch(
                     json!({ "session_id": session_id, "text": text }),
                 )
                 .await?;
+        }
+        Command::WorktreeCreate { session_id, name } => {
+            let value = requester
+                .request(
+                    "session.worktree.create",
+                    json!({ "session_id": session_id, "name": name }),
+                )
+                .await?;
+            let result: SessionResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::WorktreeCreated(result.session));
+        }
+        Command::WorktreeRemove { session_id, force } => {
+            let value = requester
+                .request(
+                    "session.worktree.remove",
+                    json!({ "session_id": session_id, "force": force }),
+                )
+                .await?;
+            let result: eix_core::WorktreeRemoveResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::WorktreeRemoved {
+                session_id,
+                removed: result.removed,
+                message: result.message,
+            });
         }
     }
     Ok(())

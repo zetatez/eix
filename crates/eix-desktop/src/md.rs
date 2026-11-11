@@ -835,6 +835,20 @@ fn is_table_separator(cell: &str) -> bool {
 }
 
 fn code_block(ui: &mut Ui, code: &str, language: &str, theme: &Theme) {
+    if language.eq_ignore_ascii_case("mermaid") {
+        match crate::mermaid::try_render(ui, code, theme) {
+            crate::mermaid::Outcome::Rendered => return,
+            crate::mermaid::Outcome::Unavailable(err) => {
+                draw_code(ui, code, language, theme, Some(&err));
+                return;
+            }
+            crate::mermaid::Outcome::NotMermaid => {}
+        }
+    }
+    draw_code(ui, code, language, theme, None);
+}
+
+fn draw_code(ui: &mut Ui, code: &str, language: &str, theme: &Theme, note: Option<&str>) {
     let code = code.trim_end_matches('\n');
     egui::Frame::new()
         .fill(theme.code_bg)
@@ -866,6 +880,16 @@ fn code_block(ui: &mut Ui, code: &str, language: &str, theme: &Theme) {
                     }
                 });
             });
+            if let Some(note) = note {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!("mermaid unavailable · {note}"))
+                            .size(10.0)
+                            .color(theme.warning),
+                    )
+                    .wrap(),
+                );
+            }
             let job = crate::syntax::code_job(
                 code,
                 language,

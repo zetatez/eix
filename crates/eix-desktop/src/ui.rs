@@ -30,6 +30,8 @@ struct Shortcuts {
     escape: bool,
     search: bool,
     details: bool,
+    settings: bool,
+    terminal: bool,
     focus_tab: Option<usize>,
 }
 
@@ -41,6 +43,7 @@ impl App {
         }
         self.draw_status(ctx);
         self.draw_composer(ctx);
+        self.draw_terminal(ctx);
         self.draw_transcript_panel(ctx);
         self.draw_overlays(ctx);
         self.draw_toast(ctx);
@@ -58,6 +61,8 @@ impl App {
                 escape: input.consume_key(Modifiers::NONE, Key::Escape),
                 search: input.consume_key(Modifiers::CTRL, Key::F),
                 details: input.consume_key(Modifiers::CTRL, Key::I),
+                settings: input.consume_key(Modifiers::CTRL, Key::Comma),
+                terminal: input.consume_key(Modifiers::CTRL, Key::Backtick),
                 focus_tab: None,
             };
             for (index, key) in [
@@ -120,6 +125,12 @@ impl App {
         }
         if keys.details {
             self.overlay = Some(Overlay::Details);
+        }
+        if keys.settings {
+            self.open_settings();
+        }
+        if keys.terminal {
+            self.terminal.toggle();
         }
         if let Some(index) = keys.focus_tab {
             let sessions: Vec<String> = self
@@ -254,6 +265,28 @@ impl App {
                             }
                             if ui.button("Context ledger").clicked() {
                                 action = Some("context");
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui.button("Terminal panel").clicked() {
+                                action = Some("terminal");
+                                ui.close_menu();
+                            }
+                            if self
+                                .current
+                                .as_ref()
+                                .is_some_and(|view| view.session.worktree.is_some())
+                            {
+                                if ui.button("Remove worktree").clicked() {
+                                    action = Some("worktree");
+                                    ui.close_menu();
+                                }
+                            } else if ui.button("Create worktree").clicked() {
+                                action = Some("worktree");
+                                ui.close_menu();
+                            }
+                            if ui.button("Settings").clicked() {
+                                action = Some("settings");
                                 ui.close_menu();
                             }
                             ui.separator();
@@ -432,6 +465,9 @@ impl App {
                 let list_height = (ui.available_height() - todo_room - 52.0).max(120.0);
 
                 let mut picked = None;
+                let mut new_session: Option<String> = None;
+                let mut new_worktree: Option<String> = None;
+                let mut remove_worktree: Option<(String, String)> = None;
                 ScrollArea::vertical()
                     .id_salt("eix-session-list")
                     .auto_shrink([false, false])
@@ -439,9 +475,9 @@ impl App {
                     .show(ui, |ui| {
                         let filter = self.sidebar_filter.trim().to_ascii_lowercase();
                         let width = ui.available_width();
-                        // Group by workspace so sessions from the same project sit
-                        // together; group order follows the most recently updated
-                        // session because `self.sessions` is already sorted.
+                        // Worktrees belong to their origin repository: group by
+                        // the repo root so the main checkout and each worktree
+                        // stay together, ordered by the newest session.
                         let mut groups: Vec<(String, Vec<&eix_core::Session>)> = Vec::new();
                         for session in &self.sessions {
                             if session.archived && !self.show_archived {
@@ -449,44 +485,81 @@ impl App {
                             }
                             if !filter.is_empty() {
                                 let haystack = format!(
-                                    "{} {} {}",
+                                    "{} {} {} {}",
                                     session.name,
                                     session.cwd.display(),
-                                    session.model.clone().unwrap_or_default()
+                                    session.model.clone().unwrap_or_default(),
+                                    session
+                                        .worktree
+                                        .as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_default()
                                 )
                                 .to_ascii_lowercase();
                                 if !haystack.contains(&filter) {
                                     continue;
                                 }
                             }
-                            let key = session.cwd.display().to_string();
+                            let key = group_key(session);
                             match groups.iter_mut().find(|(existing, _)| existing == &key) {
                                 Some((_, list)) => list.push(session),
                                 None => groups.push((key, vec![session])),
                             }
                         }
-                        let show_group_headers = groups.len() > 1;
                         for (cwd, sessions) in groups {
-                            if show_group_headers {
-                                ui.add_space(3.0);
-                                ui.horizontal(|ui| {
-                                    ui.add_space(2.0);
+                            ui.add_space(3.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new(project_name(&cwd))
+                                        .size(9.5)
+                                        .strong()
+                                        .color(self.theme.dim),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.menu_button(RichText::new("＋").size(12.5), |ui| {
+                                        ui.set_min_width(210.0);
+                                        if ui.button("New session here").clicked() {
+                                            new_session = Some(cwd.clone());
+                                            ui.close_menu();
+                                        }
+                                        if ui.button("New worktree session").clicked() {
+                                            new_worktree = Some(cwd.clone());
+                                            ui.close_menu();
+                                        }
+                                        let worktrees: Vec<&eix_core::Session> = sessions
+                                            .iter()
+                                            .copied()
+                                            .filter(|session| session.worktree.is_some())
+                                            .collect();
+                                        if !worktrees.is_empty() {
+                                            ui.separator();
+                                            for session in worktrees {
+                                                let name = worktree_name(session);
+                                                ui.horizontal(|ui| {
+                                                    if ui.button(format!("wt: {name}")).clicked() {
+                                                        picked = Some(session.id.clone());
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui.small_button("remove").clicked() {
+                                                        remove_worktree =
+                                                            Some((session.id.clone(), name));
+                                                        ui.close_menu();
+                                                    }
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("project actions · worktrees");
                                     ui.label(
-                                        RichText::new(project_name(&cwd))
+                                        RichText::new(sessions.len().to_string())
                                             .size(9.5)
-                                            .strong()
                                             .color(self.theme.dim),
                                     );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(
-                                            RichText::new(sessions.len().to_string())
-                                                .size(9.5)
-                                                .color(self.theme.dim),
-                                        );
-                                    });
                                 });
-                                ui.add_space(1.0);
-                            }
+                            });
+                            ui.add_space(1.0);
                             for session in sessions {
                                 let selected = self.current_id() == Some(session.id.as_str());
                                 let row = session_row(session, &self.theme, width - 22.0);
@@ -515,10 +588,36 @@ impl App {
                                 if response.clicked() {
                                     picked = Some(session.id.clone());
                                 }
+                                response.context_menu(|ui| {
+                                    if ui.button("Open").clicked() {
+                                        picked = Some(session.id.clone());
+                                        ui.close_menu();
+                                    }
+                                    if session.worktree.is_some()
+                                        && ui.button("Remove worktree").clicked()
+                                    {
+                                        remove_worktree =
+                                            Some((session.id.clone(), worktree_name(session)));
+                                        ui.close_menu();
+                                    }
+                                });
                                 ui.add_space(1.0);
                             }
                         }
                     });
+                if let Some(cwd) = new_session {
+                    self.open_new_session_in(cwd, false);
+                }
+                if let Some(cwd) = new_worktree {
+                    self.open_new_session_in(cwd, true);
+                }
+                if let Some((session_id, name)) = remove_worktree {
+                    self.overlay = Some(Overlay::WorktreeRemove(crate::app::WorktreeRemoveState {
+                        session_id,
+                        name,
+                        force: false,
+                    }));
+                }
                 if let Some(id) = picked {
                     self.select_session(&id);
                 }
@@ -680,6 +779,207 @@ impl App {
             });
     }
 
+    fn draw_terminal(&mut self, ctx: &egui::Context) {
+        if !self.terminal.visible {
+            return;
+        }
+        egui::TopBottomPanel::bottom("eix-terminal")
+            .resizable(true)
+            .default_height(220.0)
+            .height_range(120.0..=560.0)
+            .frame(
+                Frame::new()
+                    .fill(self.theme.panel)
+                    .inner_margin(Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.top() - 4.0,
+                    Stroke::new(1.0_f32, self.theme.border),
+                );
+                let mut quick: Option<&str> = None;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("TERMINAL")
+                            .size(10.0)
+                            .strong()
+                            .color(self.theme.muted),
+                    );
+                    ui.label(
+                        RichText::new(short_cwd(&self.terminal.cwd))
+                            .size(10.5)
+                            .monospace()
+                            .color(self.theme.dim),
+                    );
+                    if self.terminal.running {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("running")
+                                .size(10.5)
+                                .color(self.theme.warning),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("×").size(12.0).color(self.theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .on_hover_text("Close terminal (Ctrl+`)")
+                            .clicked()
+                        {
+                            self.terminal.visible = false;
+                        }
+                        if ui
+                            .add(
+                                Button::new(
+                                    RichText::new("clear").size(10.5).color(self.theme.dim),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.terminal.clear();
+                        }
+                        if self.terminal.running {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("stop")
+                                            .size(10.5)
+                                            .color(self.theme.danger),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.terminal.stop();
+                            }
+                        }
+                        ui.menu_button(
+                            RichText::new("quick").size(10.5).color(self.theme.dim),
+                            |ui| {
+                                for command in [
+                                    "git status --short",
+                                    "git diff",
+                                    "git log --oneline -12",
+                                    "cargo test",
+                                    "cargo check",
+                                ] {
+                                    if ui.button(command).clicked() {
+                                        quick = Some(command);
+                                        ui.close_menu();
+                                    }
+                                }
+                            },
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                let input_height = 30.0;
+                let output_height = (ui.available_height() - input_height - 8.0).max(40.0);
+                ScrollArea::vertical()
+                    .id_salt("eix-terminal-output")
+                    .stick_to_bottom(true)
+                    .auto_shrink([false, false])
+                    .max_height(output_height)
+                    .show(ui, |ui| {
+                        if self.terminal.lines.is_empty() {
+                            ui.label(
+                                RichText::new(
+                                    "Run build, test or git commands here. Ctrl+` toggles the panel.",
+                                )
+                                .size(11.0)
+                                .color(self.theme.dim),
+                            );
+                        }
+                        for line in &self.terminal.lines {
+                            let color = match line.kind {
+                                crate::terminal::Kind::Command => self.theme.accent,
+                                crate::terminal::Kind::Stdout => self.theme.text,
+                                crate::terminal::Kind::Stderr => self.theme.danger,
+                                crate::terminal::Kind::Exit => self.theme.dim,
+                            };
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&line.text)
+                                        .size(11.5)
+                                        .monospace()
+                                        .color(color),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("$")
+                            .size(12.0)
+                            .monospace()
+                            .color(self.theme.accent),
+                    );
+                    let response = ui.add(
+                        TextEdit::singleline(&mut self.terminal.input)
+                            .id(egui::Id::new("eix-terminal-input"))
+                            .hint_text("command")
+                            .font(TextStyle::Monospace)
+                            .desired_width(ui.available_width() - 54.0),
+                    );
+                    let enter = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(Key::Enter));
+                    if (enter
+                        || ui.input_mut(|input| {
+                            input.consume_key(Modifiers::NONE, Key::Enter)
+                        }))
+                        && !self.terminal.running
+                    {
+                        self.terminal.run();
+                        response.request_focus();
+                    } else if response.has_focus() {
+                        let up = ui.input_mut(|input| {
+                            input.consume_key(Modifiers::NONE, Key::ArrowUp)
+                        });
+                        let down = ui.input_mut(|input| {
+                            input.consume_key(Modifiers::NONE, Key::ArrowDown)
+                        });
+                        if up {
+                            self.terminal.history_prev();
+                        }
+                        if down {
+                            self.terminal.history_next();
+                        }
+                    }
+                    if ui
+                        .add(
+                            Button::new(
+                                RichText::new(if self.terminal.running {
+                                    "running…"
+                                } else {
+                                    "run"
+                                })
+                                .size(11.0)
+                                .color(self.theme.accent_text),
+                            )
+                            .fill(self.theme.accent)
+                            .corner_radius(6),
+                        )
+                        .clicked()
+                        && !self.terminal.running
+                    {
+                        self.terminal.run();
+                    }
+                });
+                if let Some(command) = quick {
+                    self.terminal.input = command.to_string();
+                    self.terminal.run();
+                }
+            });
+    }
+
     fn draw_slash_menu(&mut self, ui: &mut Ui) {
         let Some(query) = self.composer.strip_prefix('/') else {
             return;
@@ -809,6 +1109,7 @@ impl App {
         let enter = !overlay_open
             && !ime
             && !enter
+            && focused
             && ctx.input_mut(|input| {
                 input.consume_key(Modifiers::NONE, Key::Enter)
                     || input.consume_key(Modifiers::CTRL, Key::Enter)
@@ -876,7 +1177,7 @@ impl App {
                         });
                 }
                 if let Some(index) = remove {
-                    self.attachments.remove(index);
+                    self.remove_attachment(index);
                 }
             });
             ui.add_space(4.0);
@@ -1855,6 +2156,8 @@ impl App {
                                         ("Ctrl+/", "model picker"),
                                         ("Ctrl+F", "search the transcript"),
                                         ("Ctrl+I", "session details"),
+                                        ("Ctrl+`", "terminal panel"),
+                                        ("Ctrl+,", "settings"),
                                         ("Ctrl+1…9", "switch session"),
                                         ("Ctrl+.", "abort the running turn"),
                                         ("Esc", "close overlay / leave the composer"),
@@ -1884,6 +2187,9 @@ impl App {
                                         ("undo / redo", "roll turns and files back and forward"),
                                         ("fork", "copy the conversation into a new session"),
                                         ("export", "portable JSON, saved under the data dir"),
+                                        ("worktree", "create or remove a git worktree"),
+                                        ("terminal", "run build, test and git commands"),
+                                        ("settings", "theme, text size and defaults"),
                                     ],
                                 );
                                 help_section(
@@ -2416,6 +2722,290 @@ impl App {
                     self.overlay = Some(Overlay::NewSession(state));
                 }
             }
+            Some(Overlay::WorktreeRemove(mut state)) => {
+                let mut remove = false;
+                let mut keep = true;
+                egui::Window::new("Remove worktree")
+                    .id(egui::Id::new("eix-worktree-remove"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(500.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ui.label(
+                            RichText::new(format!("Remove worktree {}?", state.name))
+                                .size(14.0)
+                                .strong()
+                                .color(self.theme.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "The session and its history stay. Uncommitted files in the \
+                                 worktree are only discarded when force is enabled.",
+                            )
+                            .size(11.5)
+                            .color(self.theme.muted),
+                        );
+                        ui.add_space(6.0);
+                        ui.checkbox(
+                            &mut state.force,
+                            "Force removal (discard uncommitted files)",
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Remove").color(self.theme.accent_text),
+                                    )
+                                    .fill(self.theme.danger),
+                                )
+                                .clicked()
+                            {
+                                remove = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if remove {
+                    self.backend.send(Command::WorktreeRemove {
+                        session_id: state.session_id,
+                        force: state.force,
+                    });
+                    self.set_notice("removing worktree…");
+                } else if keep {
+                    self.overlay = Some(Overlay::WorktreeRemove(state));
+                }
+            }
+            Some(Overlay::Settings(mut state)) => {
+                let mut keep = true;
+                let mut dirty = false;
+                let mut zoom = state.zoom;
+                egui::Window::new("Settings")
+                    .id(egui::Id::new("eix-settings"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(620.0)
+                    .max_height(620.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("eix-settings-scroll")
+                            .max_height(540.0)
+                            .show(ui, |ui| {
+                                settings_heading(ui, &self.theme, "Appearance");
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Theme").size(12.0).color(self.theme.muted),
+                                    );
+                                    for name in ["light", "dark"] {
+                                        let active = self.theme.name() == name;
+                                        if ui
+                                            .selectable_label(
+                                                active,
+                                                RichText::new(name).size(12.0),
+                                            )
+                                            .clicked()
+                                            && !active
+                                        {
+                                            if let Some(theme) = Theme::from_name(name) {
+                                                self.theme = theme;
+                                                dirty = true;
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Text size")
+                                            .size(12.0)
+                                            .color(self.theme.muted),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut zoom, 0.8..=1.4)
+                                            .step_by(0.05)
+                                            .suffix("×"),
+                                    );
+                                    if ui.button("Reset").clicked() {
+                                        zoom = 1.0;
+                                    }
+                                });
+                                ui.checkbox(&mut self.sidebar, "Show the session sidebar");
+                                ui.checkbox(&mut self.show_archived, "Show archived sessions");
+                                ui.checkbox(
+                                    &mut self.settings.mermaid,
+                                    "Render mermaid diagrams (requires `mmdc`)",
+                                );
+
+                                ui.add_space(6.0);
+                                settings_heading(ui, &self.theme, "Defaults");
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Model for new sessions")
+                                            .size(12.0)
+                                            .color(self.theme.muted),
+                                    );
+                                    ui.add(
+                                        TextEdit::singleline(&mut state.default_model)
+                                            .hint_text("daemon default")
+                                            .desired_width(300.0),
+                                    );
+                                    if ui
+                                        .add(
+                                            Button::new(
+                                                RichText::new("use current")
+                                                    .size(10.5)
+                                                    .color(self.theme.dim),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Some(model) = self
+                                            .current
+                                            .as_ref()
+                                            .and_then(|view| view.session.model.clone())
+                                        {
+                                            state.default_model = model;
+                                        }
+                                    }
+                                });
+                                if let Some(models) = self.model_cache.as_ref() {
+                                    let mut pick: Option<String> = None;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label(
+                                            RichText::new("known:")
+                                                .size(10.5)
+                                                .color(self.theme.dim),
+                                        );
+                                        for model in models.models.iter().take(10) {
+                                            if ui
+                                                .add(
+                                                    Button::new(
+                                                        RichText::new(short_model(&model.id))
+                                                            .size(10.0)
+                                                            .color(self.theme.muted),
+                                                    )
+                                                    .frame(false),
+                                                )
+                                                .clicked()
+                                            {
+                                                pick = Some(model.id.clone());
+                                            }
+                                        }
+                                    });
+                                    if let Some(model) = pick {
+                                        state.default_model = model;
+                                    }
+                                }
+
+                                ui.add_space(6.0);
+                                settings_heading(ui, &self.theme, "Data");
+                                settings_row(
+                                    ui,
+                                    &self.theme,
+                                    "data dir",
+                                    &self.data_dir.display().to_string(),
+                                );
+                                settings_row(
+                                    ui,
+                                    &self.theme,
+                                    "config",
+                                    &self
+                                        .config
+                                        .as_ref()
+                                        .map(|path| path.display().to_string())
+                                        .unwrap_or_else(|| "daemon default".into()),
+                                );
+                                settings_row(ui, &self.theme, "settings file", "desktop.json");
+
+                                ui.add_space(6.0);
+                                settings_heading(ui, &self.theme, "Keyboard");
+                                for (key, action) in [
+                                    ("Ctrl+P", "command palette"),
+                                    ("Ctrl+N", "new session"),
+                                    ("Ctrl+B", "session sidebar"),
+                                    ("Ctrl+`", "terminal panel"),
+                                    ("Ctrl+,", "settings"),
+                                    ("Ctrl+F", "search transcript"),
+                                    ("Ctrl+/", "model picker"),
+                                    ("Ctrl+.", "abort turn"),
+                                    ("Esc", "close overlay"),
+                                ] {
+                                    ui.horizontal(|ui| {
+                                        ui.add_sized(
+                                            [120.0, 16.0],
+                                            Label::new(
+                                                RichText::new(key)
+                                                    .size(11.0)
+                                                    .monospace()
+                                                    .color(self.theme.text),
+                                            ),
+                                        );
+                                        ui.label(
+                                            RichText::new(action)
+                                                .size(11.0)
+                                                .color(self.theme.muted),
+                                        );
+                                    });
+                                }
+                            });
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Done").color(self.theme.accent_text),
+                                    )
+                                    .fill(self.theme.accent),
+                                )
+                                .clicked()
+                            {
+                                keep = false;
+                            }
+                            if ui.button("Reset appearance").clicked() {
+                                self.theme = Theme::light();
+                                zoom = 1.0;
+                                self.sidebar = true;
+                                self.show_archived = false;
+                                self.settings.mermaid = true;
+                                dirty = true;
+                            }
+                            ui.label(
+                                RichText::new("changes are saved to desktop.json")
+                                    .size(10.5)
+                                    .color(self.theme.dim),
+                            );
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if (zoom - self.zoom).abs() > f32::EPSILON {
+                    self.set_zoom(zoom, ctx);
+                    state.zoom = zoom;
+                    dirty = true;
+                }
+                let model = state.default_model.trim().to_string();
+                let model = (!model.is_empty()).then_some(model);
+                if model != self.settings.default_model {
+                    self.settings.default_model = model;
+                    dirty = true;
+                }
+                if dirty {
+                    self.persist_settings();
+                }
+                if keep {
+                    self.overlay = Some(Overlay::Settings(state));
+                }
+            }
             Some(Overlay::TextPrompt(mut state)) => {
                 let mut accept = false;
                 let mut keep = true;
@@ -2468,6 +3058,10 @@ impl App {
                                 TextAction::Cwd => Command::SetCwd {
                                     session_id: view.session.id.clone(),
                                     path: value,
+                                },
+                                TextAction::Worktree => Command::WorktreeCreate {
+                                    session_id: view.session.id.clone(),
+                                    name: Some(value),
                                 },
                             };
                             self.backend.send(command);
@@ -2696,6 +3290,31 @@ fn project_name(cwd: &str) -> String {
         })
 }
 
+fn group_key(session: &eix_core::Session) -> String {
+    if let Some(worktree) = session.worktree.as_ref() {
+        if worktree
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .is_some_and(|name| name == ".worktrees")
+        {
+            if let Some(root) = worktree.parent().and_then(|parent| parent.parent()) {
+                return root.display().to_string();
+            }
+        }
+    }
+    session.cwd.display().to_string()
+}
+
+fn worktree_name(session: &eix_core::Session) -> String {
+    session
+        .worktree
+        .as_ref()
+        .and_then(|path| path.file_name())
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| session.name.clone())
+}
+
 fn session_row(session: &eix_core::Session, theme: &Theme, width: f32) -> LayoutJob {
     let color = status_color(theme, session.status);
     let mut job = LayoutJob::default();
@@ -2713,7 +3332,15 @@ fn session_row(session: &eix_core::Session, theme: &Theme, width: f32) -> Layout
             ..Default::default()
         },
     );
-    let mut meta = short_cwd(&session.cwd);
+    let mut meta = if session.worktree.is_some() {
+        format!(
+            "wt: {} · {}",
+            worktree_name(session),
+            short_cwd(&session.cwd)
+        )
+    } else {
+        short_cwd(&session.cwd)
+    };
     if let Some(model) = session.model.as_deref() {
         meta = format!("{} · {}", short_model(model), meta);
     }
@@ -3000,6 +3627,34 @@ fn context_panel(ui: &mut Ui, theme: &Theme, context: &ContextLedgerResult) {
                 ui.end_row();
             }
         });
+}
+
+fn settings_heading(ui: &mut Ui, theme: &Theme, title: &str) {
+    ui.label(
+        RichText::new(title.to_ascii_uppercase())
+            .size(10.0)
+            .strong()
+            .color(theme.accent),
+    );
+    ui.add_space(2.0);
+}
+
+fn settings_row(ui: &mut Ui, theme: &Theme, label: &str, value: &str) {
+    ui.horizontal(|ui| {
+        ui.add_sized(
+            [120.0, 16.0],
+            Label::new(RichText::new(label).size(11.0).color(theme.dim)),
+        );
+        ui.add(
+            Label::new(
+                RichText::new(value)
+                    .size(11.0)
+                    .monospace()
+                    .color(theme.muted),
+            )
+            .wrap(),
+        );
+    });
 }
 
 fn help_section(ui: &mut Ui, theme: &Theme, title: &str, rows: &[(&str, &str)]) {
