@@ -809,6 +809,58 @@ impl Ledger {
         }
         (to >= from).then_some((from, to))
     }
+
+    /// Like [`auto_compact_range_tokens`], but caps how much history one
+    /// summary folds. Early pressure therefore produces several smaller
+    /// rolling summaries instead of one giant call. The cut still lands before
+    /// a user turn or tool step, so a tool call never loses its result.
+    pub fn auto_compact_range_tokens_segmented(
+        &self,
+        keep_tokens: usize,
+        max_tokens: usize,
+    ) -> Option<(u64, u64)> {
+        let (from, to) = self.auto_compact_range_tokens(keep_tokens)?;
+        if max_tokens == 0 {
+            return Some((from, to));
+        }
+        let mut tokens = 0usize;
+        let mut segment_end = None;
+        for entry in &self.entries {
+            let Some(seq) = entry.seq else {
+                continue;
+            };
+            if seq < from {
+                continue;
+            }
+            if seq > to {
+                break;
+            }
+            if !in_conversation(entry) {
+                continue;
+            }
+            tokens = tokens.saturating_add(entry.info.tokens);
+            // End immediately before the next turn/step so the range never
+            // splits an assistant tool call from its result.
+            let boundary = matches!(entry.info.kind.as_str(), "user" | "tool_step");
+            if boundary && seq > from {
+                let range_tokens = tokens.saturating_sub(entry.info.tokens);
+                if range_tokens > max_tokens && segment_end.is_some() {
+                    break;
+                }
+                segment_end = Some(seq.saturating_sub(1));
+                if range_tokens > max_tokens {
+                    break;
+                }
+            }
+        }
+        // The whole range already fits: keep the normal cut rather than
+        // stopping at an earlier boundary just because it exists.
+        if tokens <= max_tokens {
+            return Some((from, to));
+        }
+        let to = segment_end.unwrap_or(to).min(to).max(from);
+        (to >= from).then_some((from, to))
+    }
 }
 
 /// Build the stable prefix (system, instructions, skills, workspace, memory and
@@ -3466,6 +3518,35 @@ mod tests {
         events.push(assistant(11, "a5"));
         let ledger = Ledger::assemble("sys".into(), vec![], None, &events, 100_000);
         assert_eq!(ledger.auto_compact_range_tokens(0), Some((5, 9)));
+    }
+
+    #[test]
+    fn auto_compact_segments_a_large_prefix_at_turn_boundaries() {
+        let filler = "x".repeat(4_000);
+        let events = vec![
+            user(1, &format!("one {filler}")),
+            assistant(2, &format!("a1 {filler}")),
+            user(3, &format!("two {filler}")),
+            assistant(4, &format!("a2 {filler}")),
+            user(5, &format!("three {filler}")),
+            assistant(6, &format!("a3 {filler}")),
+            user(7, &format!("four {filler}")),
+            assistant(8, &format!("a4 {filler}")),
+        ];
+        let ledger = Ledger::assemble("sys".into(), vec![], None, &events, 1_000_000);
+        // Without a segment cap the first summary folds the two oldest turns.
+        assert_eq!(ledger.auto_compact_range_tokens(2_500), Some((1, 4)));
+        // A cap of roughly one turn stops before the second user turn instead
+        // of summarizing the whole prefix in one provider call.
+        assert_eq!(
+            ledger.auto_compact_range_tokens_segmented(2_500, 2_500),
+            Some((1, 2))
+        );
+        // A cap larger than the whole prefix leaves the normal range intact.
+        assert_eq!(
+            ledger.auto_compact_range_tokens_segmented(2_500, usize::MAX),
+            Some((1, 4))
+        );
     }
 
     #[test]

@@ -26,8 +26,8 @@ history and nothing else.
 budget_tokens = 0                 # 0 = use the model window
 reserve_tokens = 16384            # fixed headroom for the completion
 auto_compact = true
-auto_compact_threshold = 1.0      # 1.0 = compact at the budget
-auto_compact_keep_tokens = 0      # 0 = an eighth of the budget, floor 16000
+auto_compact_threshold = 0.85     # compact before the budget is reached
+auto_compact_keep_tokens = 0      # 0 = an eighth of the budget, 16000-24000
 tool_output_tokens = 0            # 0 = a sixty-fourth of the budget
 image_tokens = 1500
 instructions_files = ["AGENTS.md"]
@@ -58,8 +58,8 @@ at `clamp(budget/32, 4096, 16384)` tokens.
 | `budget_tokens` | Soft ceiling for one request; `0` (default) uses the model window minus `reserve_tokens`, falling back to 32k when the window is unknown. A configured value below 128,000 is raised to 128,000 |
 | `reserve_tokens` | Fixed headroom for the completion and estimate error (default 16,384); raised when the output budget needs more, capped at half of tiny windows |
 | `auto_compact` | Whether to summarise old history automatically before the window overflows |
-| `auto_compact_threshold` | Trigger ratio in (0, 1]; `1.0` (default) compacts when the untrimmed request reaches the budget, i.e. `window - reserve_tokens`; lower it to compact earlier |
-| `auto_compact_keep_tokens` | Budget of recent conversation kept **verbatim** outside the summary. `0` (default) follows the window: an eighth of the budget, floored at 16,000 and capped at half the budget. This is the primary retention control |
+| `auto_compact_threshold` | Trigger ratio in (0, 1]; `0.85` (default) compacts before the untrimmed request reaches the budget, i.e. `window - reserve_tokens`; lower it to compact earlier |
+| `auto_compact_keep_tokens` | Budget of recent conversation kept **verbatim** outside the summary. `0` (default) follows the window: an eighth of the budget, floored at 16,000 and capped at 24,000 (close to Codex's ~20k recent retention). This is the primary retention control |
 | `tool_output_tokens` | Cap on a single tool result entering the request. `0` (default) follows the window: a sixty-fourth of the budget, between 4,000 and 16,000. The full output stays in the event log |
 | `image_tokens` | Conservative per-image estimate, since vision pricing varies by model; overridable |
 
@@ -120,11 +120,15 @@ Automatic compaction is checked before each turn and after every tool batch. It 
 into a summary and keeps the most recent `auto_compact_keep_tokens` verbatim, with the newest user
 turn always retained.
 
-Rolling compaction is **incremental**: once a summary exists, the next automatic summary sends only
-the messages added since that compaction plus the previous summary, instead of replaying the whole
-session. The first compaction still sends the live conversation. Automatic attempts are not time
+Rolling compaction is **incremental and segmented**: once a summary exists, the next automatic
+summary sends only the messages added since that compaction plus the previous summary, instead of
+replaying the whole session. Each automatic attempt also folds at most about a quarter of the budget
+(clamped to 32k-128k), so early pressure produces several smaller summaries instead of one huge
+call. The first compaction still sends the live conversation. Automatic attempts are not time
 limited: if a summary frees little or fails, it is retried as soon as new messages or tool results
-arrive; `/compact` and context-length recovery run immediately regardless.
+arrive; `/compact` and context-length recovery run immediately regardless. When the provider cannot
+produce a usable summary, eix writes a deterministic rollover note instead, so the request shrinks
+without another failing summary call on every round; the full text stays in the event log.
 
 Both automatic and manual compaction are **asynchronous**. The turn keeps running while the summary
 model works; the `ContextCompacted` event is appended when it finishes, and the next ledger rebuild
@@ -153,13 +157,16 @@ named in the error when present). The result is stored
 in `<data>/model_limits.json`, keyed by endpoint and model, so later turns, sessions, and restarts
 reuse it. A small task never approaches the budget, so it neither grows the budget nor pays for a
 separate probe request. Set an explicit `budget_tokens` to cap spending or to compact earlier; a
-value above the window is clamped automatically, and an explicit budget or a reported window still
-overrides the learned value.
+value above the window is clamped automatically. An explicit budget or a reported window still wins
+over the learned value, but a budget learned from a real context-length failure is always applied as
+a ceiling: a provider that reports a window it does not actually accept therefore cannot make eix
+repeat the same overflow every turn.
 
 Auto-compaction compares the **untrimmed** request size with the effective budget. With the default
-`auto_compact_threshold = 1.0`, it starts when usage reaches `window - reserve_tokens` — the same
-threshold pi uses with its 16k reserve — and keeps the most recent 16k tokens verbatim. Lower the
-threshold to compact earlier, or raise `reserve_tokens` to leave more generation headroom.
+`auto_compact_threshold = 0.85`, it starts while the request still has about 15% of the budget free,
+so the summary runs before last-minute trimming and the newest 16k-24k tokens (roughly Codex's
+recent-message retention) stay verbatim. Lower the threshold to compact earlier, or raise
+`reserve_tokens` to leave more generation headroom.
 Summaries reuse the session model and the conversation prefix, which keeps provider prompt-cache
 hits high when the provider supports them.
 

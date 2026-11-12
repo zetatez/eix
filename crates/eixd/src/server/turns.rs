@@ -480,11 +480,17 @@ impl Daemon {
         context_tokens: Option<usize>,
     ) -> usize {
         let key = crate::context_limits::key(&route.endpoint, &route.model);
-        config.context.effective_budget_tokens_with_learned(
+        let budget = config.context.effective_budget_tokens_with_learned(
             self.context_limits.budget(&key),
             context_tokens,
             config.provider_runtime.max_output_tokens as usize,
-        )
+        );
+        // A known window is only an upper bound: a provider can advertise more
+        // than it accepts. Once a real request has failed, keep the budget at
+        // or below what was proven to work instead of repeating the error.
+        self.context_limits
+            .failure_budget(&key)
+            .map_or(budget, |failure| budget.min(failure))
     }
 
     /// Completion headroom withheld from a reported window. Mirrors the

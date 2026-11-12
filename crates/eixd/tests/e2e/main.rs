@@ -1478,52 +1478,6 @@ async fn plan_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
     }
 }
 
-async fn large_output_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
-    loop {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let bodies = Arc::clone(&bodies);
-        tokio::spawn(async move {
-            let Some(body) = read_http_body(&mut socket).await else {
-                return;
-            };
-            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            bodies.lock().await.push(body);
-
-            let has_tool_result = value["messages"]
-                .as_array()
-                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
-                .unwrap_or(false);
-            let chunk = if has_tool_result {
-                json!({
-                    "model": "mock-large",
-                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
-                })
-            } else {
-                let arguments =
-                    json!({"cmd": "cat big.txt", "max_output_tokens": 100_000}).to_string();
-                json!({
-                    "model": "mock-large",
-                    "choices": [{
-                        "delta": {
-                            "tool_calls": [{
-                                "index": 0,
-                                "id": "call_big",
-                                "type": "function",
-                                "function": {"name": "exec_command", "arguments": arguments},
-                            }]
-                        },
-                        "finish_reason": "tool_calls",
-                    }],
-                })
-            };
-            let events = format!("data: {chunk}\n\ndata: [DONE]\n\n");
-            write_sse(&mut socket, &events).await;
-        });
-    }
-}
-
 async fn verbose_summary_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {

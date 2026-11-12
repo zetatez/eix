@@ -225,91 +225,7 @@ async fn update_plan_tool_updates_the_session_task_list() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
-async fn pressure_prunes_tool_output_before_summarizing() -> anyhow::Result<()> {
-    let dir = temp_dir("prune-first");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("big.txt"), "0123456789abcdef\n".repeat(25_000))?;
-
-    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let mock = tokio::spawn(large_output_provider(listener, Arc::clone(&bodies)));
-
-    let mut config = Config::default();
-    config.default_provider_mut().base_url = format!("http://{addr}/v1");
-    config.default_provider_mut().model = "mock-large".to_string();
-    config.default_provider_mut().api_key = None;
-    config.provider_runtime.timeout_secs = 30;
-    config.context.instructions_files = Vec::new();
-    config.context.workspace_summary = false;
-    // The raw result is huge, so the ordinary build truncates it to 20k tokens.
-    config.tools.max_output_bytes = 400_000;
-    config.context.tool_output_tokens = 20_000;
-    // Pressure is certain before pruning and impossible after it: pruning
-    // leaves ~5k tokens of tool output against a 12.8k threshold.
-    config.context.budget_tokens = 16_000;
-
-    let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
-    let mut client = connect(&socket).await?;
-    let created: SessionResult = client
-        .request("session.create", json!({"name": "prune", "cwd": dir}))
-        .await?;
-    let session_id = created.session.id.clone();
-
-    let submitted: SubmitResult = client
-        .request(
-            "prompt.submit",
-            json!({"session_id": session_id, "text": "read the file"}),
-        )
-        .await?;
-    loop {
-        let notification = client.next_notification().await?;
-        if notification.method == "turn.completed"
-            && notification.params["turn_id"] == submitted.turn_id.as_str()
-        {
-            assert!(notification.params["error"].is_null());
-            break;
-        }
-    }
-
-    let attached: AttachResult = client
-        .request("session.attach", json!({"session_id": session_id}))
-        .await?;
-    assert!(
-        !attached
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::ContextCompacted),
-        "pruning should have relieved the pressure without a summary"
-    );
-
-    let bodies = bodies.lock().await;
-    assert_eq!(bodies.len(), 2, "a prune must not add a summary request");
-    let second: Value = serde_json::from_str(&bodies[1])?;
-    let tool = second["messages"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|message| message["role"] == "tool")
-        .expect("tool message");
-    let content = tool["content"].as_str().unwrap();
-    assert!(content.contains("truncated"), "{content}");
-    // The unpruned view is ~80KB; the pruned one is ~20KB plus a marker.
-    assert!(
-        content.len() < 30_000,
-        "tool output was not pruned: {} chars",
-        content.len()
-    );
-
-    daemon.abort();
-    mock.abort();
-    let _ = tokio::fs::remove_dir_all(&dir).await;
-    Ok(())
-}
-
-#[tokio::test]
-async fn a_summary_that_does_not_shrink_history_is_rejected() -> anyhow::Result<()> {
+async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> anyhow::Result<()> {
     let dir = temp_dir("no-shrink");
     std::fs::create_dir_all(&dir)?;
 
@@ -357,15 +273,35 @@ async fn a_summary_that_does_not_shrink_history_is_rejected() -> anyhow::Result<
         }
     }
 
+    // The summary runs beside the turn, so it may finish after the last
+    // `turn.completed`. Wait for its notification instead of assuming it
+    // already landed.
+    let mut compacted = None;
+    while compacted.is_none() {
+        let notification = client.next_notification().await?;
+        if notification.method == "context.compacted" {
+            compacted = Some(notification.params);
+        }
+    }
+    let compacted = compacted.expect("rollover compaction notification");
+    assert_eq!(compacted["auto"], true);
+
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
         .await?;
+    // A summary that is as large as the history it replaces would never free
+    // room. Instead of committing it (or retrying forever), the daemon keeps
+    // the segment out of the provider context with a deterministic rollover
+    // note; the full text stays in the event log.
+    let event = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::ContextCompacted)
+        .expect("rollover compaction event");
+    let summary_text = event.payload["summary"].as_str().expect("summary");
     assert!(
-        !attached
-            .events
-            .iter()
-            .any(|event| event.kind == EventKind::ContextCompacted),
-        "a non-shrinking summary must not be committed"
+        summary_text.contains("could not shrink the history enough"),
+        "{summary_text}"
     );
     let bodies = bodies.lock().await;
     assert!(

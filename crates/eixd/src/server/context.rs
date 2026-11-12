@@ -9,6 +9,42 @@ const LEDGER_INFO_MAX_AGE: Duration = Duration::from_secs(10);
 /// stale-entry sweep before inserting normally keeps this far below the cap.
 const LEDGER_INFO_CACHE_MAX: usize = 64;
 
+/// How much history one automatic summary may fold. Early pressure produces
+/// several smaller rolling summaries instead of one giant provider call, and
+/// the newest turns stay verbatim. The floor keeps very small windows from
+/// needing many summaries; the ceiling bounds the cost on very large windows.
+fn auto_compact_chunk_tokens(budget_tokens: usize, keep_tokens: usize) -> usize {
+    (budget_tokens / 4)
+        .clamp(32_000, 128_000)
+        .max(keep_tokens.saturating_mul(2))
+        .min(budget_tokens)
+        .max(1)
+}
+
+/// Deterministic replacement for a segment when the provider cannot produce a
+/// usable summary. This is the "roll over" fallback: the segment leaves the
+/// provider context, but the event log keeps the full text and the newest
+/// turns remain verbatim, so the task can continue without another failing
+/// summary call on every round.
+fn fallback_compaction_summary(
+    previous: Option<&str>,
+    messages: usize,
+    tokens: usize,
+    reason: &str,
+) -> String {
+    let note = format!(
+        "Automatic summarization {reason}. To keep the request inside the model window, the \
+         {messages} earlier messages (~{tokens} tokens) were removed from the provider context. \
+         Their full text remains in the event log, and spilled tool output is still readable. \
+         Continue from the retained recent turns and the current task list; verify any \
+         assumption that depended on the removed messages."
+    );
+    match previous.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(previous) => format!("{previous}\n\n---\n\n{note}"),
+        None => format!("{COMPACTION_PREFIX}\n\n{note}"),
+    }
+}
+
 /// Inputs that decide what [`Daemon::build_ledger`] would produce.
 #[derive(Clone, PartialEq, Eq)]
 struct LedgerFingerprint {
@@ -102,7 +138,6 @@ impl Daemon {
                 }
                 report.snapshots += self.snapshots.remove_session(&session.id);
                 self.remove_spill(&session.id);
-                self.clear_tool_output_cap(&session.id);
                 self.forget_finished_turn(&session.id);
                 self.todos.lock().await.remove(&session.id);
                 self.staging.clear_session(&session.id);
@@ -703,9 +738,9 @@ impl Daemon {
         scales.get(model).copied().unwrap_or(1.0)
     }
 
-    /// Per-result tool-output cap for this session. Starts at the configured
-    /// value and drops after a pressure prune so later rounds keep the smaller
-    /// results instead of re-inflating the request.
+    /// Per-result tool-output cap for this session. The value follows the
+    /// model window; pressure is handled by compaction, never by shrinking all
+    /// later tool results.
     pub(super) fn tool_output_cap(&self, session_id: &str) -> usize {
         let config = self.config.load();
         let budget = self.session_budget_hint(session_id).unwrap_or_else(|| {
@@ -713,15 +748,7 @@ impl Daemon {
                 .context
                 .effective_budget_tokens(None, config.provider_runtime.max_output_tokens as usize)
         });
-        let configured = config.context.tool_output_limit(budget).max(1);
-        let caps = match self.tool_caps.lock() {
-            Ok(caps) => caps,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        caps.get(session_id)
-            .copied()
-            .map(|cap| cap.min(configured))
-            .unwrap_or(configured)
+        config.context.tool_output_limit(budget).max(1)
     }
 
     /// Budget the session's model would get right now, without awaiting the
@@ -733,27 +760,16 @@ impl Daemon {
         let model = self.model_for_session(&session);
         let route = config.route(&model);
         let key = crate::context_limits::key(&route.endpoint, &route.model);
-        Some(config.context.effective_budget_tokens_with_learned(
+        let budget = config.context.effective_budget_tokens_with_learned(
             self.context_limits.budget(&key),
             route.context_tokens,
             config.provider_runtime.max_output_tokens as usize,
-        ))
-    }
-
-    pub(super) fn set_tool_output_cap(&self, session_id: &str, cap: usize) {
-        let mut caps = match self.tool_caps.lock() {
-            Ok(caps) => caps,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        caps.insert(session_id.to_string(), cap.max(1));
-    }
-
-    pub(super) fn clear_tool_output_cap(&self, session_id: &str) {
-        let mut caps = match self.tool_caps.lock() {
-            Ok(caps) => caps,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        caps.remove(session_id);
+        );
+        Some(
+            self.context_limits
+                .failure_budget(&key)
+                .map_or(budget, |failure| budget.min(failure)),
+        )
     }
 
     /// Feed provider-reported prompt usage back into the estimate. The observed
@@ -1007,7 +1023,11 @@ impl Daemon {
                 } else {
                     config.context.keep_tokens(info.budget_tokens)
                 };
-                match ledger.auto_compact_range_tokens(keep_tokens) {
+                let chunk_tokens = auto_compact_chunk_tokens(info.budget_tokens, keep_tokens);
+                let range = ledger
+                    .auto_compact_range_tokens_segmented(keep_tokens, chunk_tokens)
+                    .or_else(|| ledger.auto_compact_range_tokens_segmented(0, chunk_tokens));
+                match range {
                     Some(range) => range,
                     None => {
                         // Nothing older than the retention window is left to
@@ -1051,32 +1071,28 @@ impl Daemon {
             .as_deref()
             .map(str::trim)
             .filter(|text| !text.is_empty());
-        let summary = match explicit {
-            Some(text) => text.to_string(),
+        // A rolling auto-compaction already has a summary. It is passed once
+        // in the instruction instead of replaying the whole live conversation,
+        // which would pay for the same tokens again on every compaction.
+        let previous = if request.manual || request.force {
+            None
+        } else {
+            ledger.latest_summary()
+        };
+        let generated = match explicit {
+            Some(text) => Ok(text.to_string()),
             None if request.generate || !request.manual => {
-                // A rolling auto-compaction already has a summary. Send only
-                // the messages added since that compaction and pass the
-                // previous summary once, in the instruction: replaying the
-                // whole live conversation would pay for the same tokens again
-                // on every compaction and grow without bound. The first
-                // compaction has no previous summary, so it still sends the
-                // live conversation. Forced recovery uses the narrower
-                // prefix + range because the provider already rejected the
-                // full request once.
-                let previous = if request.manual || request.force {
-                    None
-                } else {
-                    ledger.latest_summary()
-                };
                 let incremental = previous.is_some();
                 let input = if request.force {
                     let mut input = ledger.prefix_before(from_seq);
                     input.extend(ledger.messages_in_range(from_seq, to_seq));
                     input
-                } else if incremental {
-                    ledger.messages_in_range(from_seq, to_seq)
                 } else {
-                    ledger.messages()
+                    // Summarize only the selected segment. Sending the whole
+                    // conversation here made a segmented compaction pay for
+                    // the retained tail on every call and pulled the newest
+                    // turns back into the summary.
+                    ledger.messages_in_range(from_seq, to_seq)
                 };
                 // An incremental request already carries the prior context in
                 // the summary, so tool schemas are dead weight.
@@ -1091,26 +1107,64 @@ impl Daemon {
                 // The summary instruction is appended as the last user turn
                 // by `summarize_messages`.
                 self.summarize_messages(session_id, input, previous.as_deref(), &tools, incremental)
-                    .await?
+                    .await
             }
-            None => "(the user compacted these messages; their text remains in the event log, \
-                     not in this request)"
-                .to_string(),
+            None => Ok(
+                "(the user compacted these messages; their text remains in the event log, \
+                        not in this request)"
+                    .to_string(),
+            ),
+        };
+        let mut summary = match generated {
+            Ok(summary) => summary,
+            // Summarization is best-effort. A provider error or an empty
+            // answer must not leave the request over budget while every later
+            // round pays for another failing call. Replace the segment with an
+            // explicit rollover summary instead; the original events remain in
+            // the log and the newest turns stay verbatim.
+            Err(err) if !request.manual => {
+                crate::log_warn!(
+                    "eixd: auto-compaction summary failed; using a rollover summary: {err:#}"
+                );
+                fallback_compaction_summary(
+                    previous.as_deref(),
+                    messages,
+                    tokens,
+                    "was unavailable",
+                )
+            }
+            Err(err) => return Err(err),
         };
 
         // A summary that barely shrinks the history would cost a provider call
-        // every round while freeing almost nothing, so keep the history and let
-        // trimming handle it. Tiny ranges are exempt: there the summary is
-        // dominated by fixed prose, and tests exercise exact compaction on them.
+        // every round while freeing almost nothing. Use the small deterministic
+        // rollover summary instead when it does shrink; otherwise keep the
+        // history and let the guard wait for new conversation. Tiny ranges are
+        // exempt: there the summary is dominated by fixed prose.
         if !request.manual {
             const MIN_SHRINK_TOKENS: usize = 256;
             let summary_tokens = crate::context::estimate_tokens(&summary);
             if tokens >= MIN_SHRINK_TOKENS && summary_tokens * 10 >= tokens * 9 {
-                crate::log_warn!(
-                    "eixd: auto-compaction skipped: summary ({summary_tokens} tokens) does not \
-                     shrink {tokens} tokens of history"
+                let fallback = fallback_compaction_summary(
+                    previous.as_deref(),
+                    messages,
+                    tokens,
+                    "could not shrink the history enough",
                 );
-                return Ok(false);
+                let fallback_tokens = crate::context::estimate_tokens(&fallback);
+                if fallback_tokens * 10 < tokens * 9 {
+                    crate::log_warn!(
+                        "eixd: auto-compaction summary ({summary_tokens} tokens) did not shrink \
+                         {tokens} tokens; using a rollover summary"
+                    );
+                    summary = fallback;
+                } else {
+                    crate::log_warn!(
+                        "eixd: auto-compaction skipped: summary ({summary_tokens} tokens) does \
+                         not shrink {tokens} tokens of history"
+                    );
+                    return Ok(false);
+                }
             }
         }
         let summary = if request.manual {
@@ -1138,11 +1192,6 @@ impl Daemon {
             // A deliberate compaction resets the automatic back-off; the next
             // attempt should be judged against the new, smaller context.
             self.clear_compaction_guard(session_id);
-        }
-        if !request.manual {
-            // The summary freed room; a reduced tool-output cap from an earlier
-            // prune would keep new results unnecessarily small.
-            self.clear_tool_output_cap(session_id);
         }
         self.emit_value(
             "context.compacted",
@@ -1269,30 +1318,15 @@ impl Daemon {
     }
 
     /// Bring the request back under `context.auto_compact_threshold` of the
-    /// budget. Pruning tool output is tried first because it is free and
-    /// reversible. When that is not enough, normal calls queue a background
-    /// summary and return immediately; the next ledger rebuild (the next tool
-    /// round or the next turn) loads the `ContextCompacted` event.
+    /// budget by summarizing history. Normal calls queue a background summary
+    /// and return immediately; the next ledger rebuild (the next tool round or
+    /// the next turn) loads the `ContextCompacted` event.
     ///
     /// `wait` is reserved for provider context-length recovery: the request
     /// has already failed, so it must be smaller before the retry and there is
     /// no next loop to defer to. Every other auto-compaction is asynchronous.
     ///
-    /// The returned flag means "the context was reduced, or a reduction was
-    /// queued".
-    #[allow(clippy::too_many_arguments)]
-    /// Bring the request back under `context.auto_compact_threshold` of the
-    /// budget. Pruning tool output is tried first because it is free and
-    /// reversible. When that is not enough, normal calls queue a background
-    /// summary and return immediately; the next ledger rebuild (the next tool
-    /// round or the next turn) loads the `ContextCompacted` event.
-    ///
-    /// `wait` is reserved for provider context-length recovery: the request
-    /// has already failed, so it must be smaller before the retry and there is
-    /// no next loop to defer to. Every other auto-compaction is asynchronous.
-    ///
-    /// The returned flag means "the context was reduced, or a reduction was
-    /// queued".
+    /// The returned flag means "a reduction was queued or applied".
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn auto_compact_if_needed(
         self: &Arc<Self>,
@@ -1316,31 +1350,6 @@ impl Daemon {
         if !force && !over_threshold {
             return (ledger, false);
         }
-        // Raw tool output is usually the bulk of a long session and it is
-        // recoverable (spill files, or just re-running the command), so shrink
-        // it before paying for a summary. A partial cut is not worth it: the
-        // summary would still run and pay both costs, so only keep the pruned
-        // ledger when it alone clears the threshold.
-        let configured = config.context.tool_output_tokens.max(1);
-        let cap = (configured / 4).max(1);
-        if cap < self.tool_output_cap(session_id) {
-            match self
-                .build_ledger_capped(session_id, tools, events, static_context, cap)
-                .await
-            {
-                Ok(pruned) => {
-                    let pruned_info = pruned.info();
-                    let relieved = (pruned_info.untrimmed_tokens as f64)
-                        <= threshold * pruned_info.budget_tokens as f64;
-                    if pruned_info.untrimmed_tokens < info.untrimmed_tokens && relieved {
-                        self.set_tool_output_cap(session_id, cap);
-                        self.emit_context(session_id, &pruned);
-                        return (pruned, true);
-                    }
-                }
-                Err(err) => crate::log_error!("eixd: pressure prune failed: {err:#}"),
-            }
-        }
         // A summary that did not free enough room, or a provider failure,
         // leaves the context over the threshold. Don't repeat it until new
         // conversation arrives. Manual compaction and forced recovery bypass
@@ -1356,7 +1365,15 @@ impl Daemon {
         } else {
             config.context.keep_tokens(info.budget_tokens)
         };
-        let Some((from_seq, to_seq)) = ledger.auto_compact_range_tokens(keep_tokens) else {
+        let chunk_tokens = auto_compact_chunk_tokens(info.budget_tokens, keep_tokens);
+        // Fold at most one segment per attempt so an early compaction stays a
+        // small, cache-friendly summary. If the retention window covers the
+        // whole conversation (a single very long turn), reclaim the oldest
+        // steps instead of falling back to request trimming.
+        let range = ledger
+            .auto_compact_range_tokens_segmented(keep_tokens, chunk_tokens)
+            .or_else(|| ledger.auto_compact_range_tokens_segmented(0, chunk_tokens));
+        let Some((from_seq, to_seq)) = range else {
             crate::log_warn!(
                 "eixd: auto-compaction skipped: no summarizable range ({} of {})",
                 info.untrimmed_tokens,
@@ -1489,7 +1506,6 @@ impl Daemon {
         }
         self.staging.clear_session(&params.session_id);
         self.remove_spill(&params.session_id);
-        self.clear_tool_output_cap(&params.session_id);
         self.clear_compaction_guard(&params.session_id);
         let ledger = self.build_ledger(&params.session_id).await?;
         self.emit_context(&params.session_id, &ledger);
@@ -1529,6 +1545,34 @@ mod tests {
             },
         );
         cache
+    }
+
+    #[test]
+    fn auto_compaction_segments_stay_bounded() {
+        // A small window still folds a useful segment but never more than the
+        // whole budget.
+        assert_eq!(auto_compact_chunk_tokens(64_000, 8_000), 32_000);
+        // Very large windows stop at the ceiling instead of summarizing
+        // hundreds of thousands of tokens in one call.
+        assert_eq!(auto_compact_chunk_tokens(2_000_000, 24_000), 128_000);
+        assert_eq!(auto_compact_chunk_tokens(4_000, 1_000), 4_000);
+        // Retention larger than the chunk still leaves the segment room for
+        // something new, but the budget is the hard limit.
+        assert_eq!(auto_compact_chunk_tokens(80_000, 100_000), 80_000);
+        assert_eq!(auto_compact_chunk_tokens(0, 0), 1);
+    }
+
+    #[test]
+    fn a_failed_summary_falls_back_to_a_rollover_note() {
+        let first = fallback_compaction_summary(None, 12, 40_000, "was unavailable");
+        assert!(first.starts_with(COMPACTION_PREFIX));
+        assert!(first.contains("12 earlier messages"));
+        assert!(first.contains("was unavailable"));
+        // A rolling compaction keeps the previous summary and appends the note
+        // instead of dropping the earlier context.
+        let rolling = fallback_compaction_summary(Some(&first), 3, 900, "did not shrink");
+        assert!(rolling.contains(&first));
+        assert!(rolling.contains("did not shrink"));
     }
 
     #[test]

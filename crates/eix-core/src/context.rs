@@ -87,10 +87,11 @@ impl BudgetPlan {
             + memory_tokens
             + history_tokens;
         let tools_tokens = budget.saturating_sub(fixed).max(budget / 4).max(1);
-        // Retention scales with the window; the absolute floor keeps a 128k
-        // session from compacting down to a couple of turns, and half the
-        // budget is the hard ceiling so compaction still frees something.
-        let keep_tokens = (budget / 8).clamp(16_000, 262_144).min(budget / 2).max(1);
+        // Retention scales with the window, but the ceiling keeps very large
+        // windows from carrying a huge verbatim tail after every compaction.
+        // Codex keeps roughly 20k tokens of recent user turns; a 16k-24k band
+        // is close to that while leaving room for a long recent tool step.
+        let keep_tokens = (budget / 8).clamp(16_000, 24_000).min(budget / 2).max(1);
         let summary_tokens = (budget / 64).clamp(3_000, 16_000);
         // Two percent of the budget in tokens, expressed in bytes (four ASCII
         // bytes per token), capped so a machine with hundreds of skills cannot
@@ -287,10 +288,10 @@ mod tests {
         assert!(large.system_tokens < large.budget_tokens / 100);
         // Same for the workspace listing: it is a top-level directory scan.
         assert!(large.workspace_tokens <= 8_192);
-        // Retention and the summary do scale, so a big window is not compacted
-        // back down to the 128k retention on every turn.
+        // Retention grows with the window up to a Codex-like ceiling; a 1M
+        // window must not carry a 128k verbatim tail after every compaction.
         assert_eq!(small.keep_tokens, 16_000);
-        assert_eq!(large.keep_tokens, 122_952);
+        assert_eq!(large.keep_tokens, 24_000);
         assert!(large.summary_tokens > small.summary_tokens);
         assert!(large.skill_catalog_bytes > small.skill_catalog_bytes);
         assert!(large.tool_output_tokens > small.tool_output_tokens);

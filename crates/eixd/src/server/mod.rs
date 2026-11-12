@@ -655,7 +655,6 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         temporary_modes: std::sync::Mutex::new(HashMap::new()),
         skill_tools: Mutex::new(HashMap::new()),
         token_scales: std::sync::Mutex::new(HashMap::new()),
-        tool_caps: std::sync::Mutex::new(HashMap::new()),
         compactions: std::sync::Mutex::new(HashMap::new()),
         compaction_guards: std::sync::Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(ModelCatalogCache::default()),
@@ -1464,10 +1463,6 @@ pub(crate) struct Daemon {
     /// provider-reported prompt usage. Starts at 1.0 and is updated with a
     /// bounded EWMA after each completed request.
     token_scales: std::sync::Mutex<HashMap<String, f64>>,
-    /// Per-session reduction of `context.tool_output_tokens` applied after a
-    /// pressure-triggered prune. In memory only: a restart rebuilds with the
-    /// configured cap, which at worst pays for another prune.
-    tool_caps: std::sync::Mutex<HashMap<SessionId, usize>>,
     /// Background compaction jobs. One model call runs per session; a request
     /// that arrives meanwhile is merged into the pending slot instead of
     /// starting a second call against the same conversation.
@@ -4030,6 +4025,10 @@ impl Daemon {
             route.context_tokens,
             config.provider_runtime.max_output_tokens as usize,
         );
+        let budget = self
+            .context_limits
+            .failure_budget(&key)
+            .map_or(budget, |failure| budget.min(failure));
         // The system prompt is never truncated: it states how the agent works,
         // and cutting it silently drops part of that contract. Report the size
         // here instead, so an oversized custom prompt or a large agent/ skill

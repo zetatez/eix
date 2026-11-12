@@ -98,6 +98,21 @@ impl ContextLimits {
             .filter(|budget| *budget >= MIN_BUDGET_TOKENS)
     }
 
+    /// Budget proven necessary by a failed request. Unlike [`budget`], this
+    /// never reflects upward probing: it is `Some` only after a real
+    /// context-length error, so a known (but misreported) model window can
+    /// still be lowered to what the endpoint actually accepts.
+    pub fn failure_budget(&self, key: &str) -> Option<usize> {
+        self.inner
+            .lock()
+            .expect("context limit mutex poisoned")
+            .models
+            .get(key)
+            .filter(|limit| limit.fail > 0)
+            .map(|limit| limit.budget)
+            .filter(|budget| *budget >= MIN_BUDGET_TOKENS)
+    }
+
     /// Record a request that succeeded. `demand` is the untrimmed context size
     /// the task wanted. Returns a larger budget when the context is close to
     /// the current one; a small task therefore never grows.
@@ -334,6 +349,27 @@ mod tests {
         assert_eq!(budget, 131_072 - 16_384);
         // A prior failure stops upward growth.
         assert_eq!(limits.observe_success(&key, 130_000, budget), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_failure_budget_is_kept_separate_from_probe_growth() {
+        let dir = temp_dir("failure-budget");
+        let limits = ContextLimits::load(&dir);
+        let key = key("http://localhost:1/v1", "model");
+        // Growth alone is not evidence that a known window is wrong.
+        let grown = limits
+            .observe_success(&key, 30_000, 32_000)
+            .expect("growth");
+        assert_eq!(limits.budget(&key), Some(grown));
+        assert_eq!(limits.failure_budget(&key), None);
+        // A real context-length error creates a ceiling that callers can apply
+        // even when the provider advertised a larger window.
+        let lowered = limits
+            .observe_failure(&key, 80_000, None, 16_384)
+            .expect("budget");
+        assert_eq!(limits.failure_budget(&key), Some(lowered));
+        assert!(lowered < 80_000);
         let _ = fs::remove_dir_all(dir);
     }
 

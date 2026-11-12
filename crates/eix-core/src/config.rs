@@ -1187,14 +1187,14 @@ pub struct ContextConfig {
     /// `budget_tokens`.
     pub auto_compact: bool,
     /// Fraction of `budget_tokens` that triggers auto-compaction (0, 1].
-    /// `1.0` (the default) compacts when the untrimmed request reaches the
-    /// budget, which is the model window minus `reserve_tokens`. Lower values
-    /// compact earlier.
+    /// `0.85` (the default) compacts well before the request reaches the
+    /// budget, so most of the work happens as a background summary instead of
+    /// last-minute trimming. Lower values compact earlier.
     pub auto_compact_threshold: f64,
     /// Approximate token budget for the newest conversation kept verbatim
     /// beside the summary. `0` (the default) follows the window: an eighth of
-    /// the budget, floored at 16k. A fixed number is still accepted, but a
-    /// constant leaves a 1M model with a 128k model's retention.
+    /// the budget, floored at 16k and capped at 24k so a 1M model does not
+    /// carry a 128k verbatim tail after every compaction.
     pub auto_compact_keep_tokens: usize,
     /// Maximum estimated tokens kept for one tool result in provider context.
     /// The full output remains in the event log; older/short results are left
@@ -1219,7 +1219,7 @@ impl Default for ContextConfig {
             instructions_files: vec!["AGENTS.md".to_string()],
             workspace_summary: true,
             auto_compact: true,
-            auto_compact_threshold: 1.0,
+            auto_compact_threshold: 0.85,
             auto_compact_keep_tokens: 0,
             tool_output_tokens: 0,
             image_tokens: 1_024,
@@ -5058,12 +5058,12 @@ persistent_mode = true
         assert_eq!(context.budget_tokens, 0, "zero means auto");
         assert_eq!(context.reserve_tokens, 16_384);
         assert!(context.auto_compact);
-        assert_eq!(context.auto_compact_threshold, 1.0);
+        assert_eq!(context.auto_compact_threshold, 0.85);
         // Zero means "follow the window": retention is derived per budget, so
         // a 1M model does not compact down to a 128k model's floor.
         assert_eq!(context.auto_compact_keep_tokens, 0);
         assert_eq!(context.keep_tokens(128_000), 16_000);
-        assert_eq!(context.keep_tokens(1_000_000), 125_000);
+        assert_eq!(context.keep_tokens(1_000_000), 24_000);
     }
 
     #[test]
@@ -5153,13 +5153,15 @@ persistent_mode = true
     }
 
     #[test]
-    fn auto_compaction_triggers_when_untrimmed_usage_reaches_the_budget() {
+    fn auto_compaction_triggers_before_the_full_budget() {
         let context = ContextConfig::default();
         let budget = context.effective_budget_tokens(Some(200_000), 8_192);
         assert_eq!(budget, 183_616);
-        // The default trigger is the budget itself, matching "window - 16k".
+        // Compaction starts with 15% of the budget still free. The summary
+        // then has room to run before any request would be trimmed.
         let trigger = (context.auto_compact_threshold * budget as f64) as usize;
-        assert_eq!(trigger, 183_616);
+        assert_eq!(trigger, 156_073);
+        assert!(trigger < budget);
     }
 
     #[test]

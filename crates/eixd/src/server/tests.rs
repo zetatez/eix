@@ -963,12 +963,11 @@ fn read_cache_key_ignores_scheduling_arguments() {
 #[test]
 fn pressure_notice_stays_below_the_trimmed_budget() {
     // The notice is compared against the *trimmed* request, which trimming
-    // always brings to <= 1.0 of the budget. A threshold above 1.0 (the old
-    // trigger + 0.02 at the default trigger of 1.0) could therefore never
-    // fire, so it is clamped below the budget instead.
+    // always brings to <= 1.0 of the budget. A threshold above 1.0 could
+    // therefore never fire, so it is clamped below the budget instead.
     let config = Config::default();
-    assert_eq!(config.context.auto_compact_threshold, 1.0);
-    assert_eq!(pressure_threshold(&config), 0.98);
+    assert_eq!(config.context.auto_compact_threshold, 0.85);
+    assert_eq!(pressure_threshold(&config), 0.87);
 
     let mut config = Config::default();
     config.context.auto_compact_threshold = 0.5;

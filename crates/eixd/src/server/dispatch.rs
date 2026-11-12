@@ -270,7 +270,6 @@ impl Daemon {
                 self.remove_spill(&params.session_id);
                 // Nothing can rewind to these bytes once the rows are gone.
                 self.snapshots.remove_session(&params.session_id);
-                self.clear_tool_output_cap(&params.session_id);
                 self.emit_value(
                     "session.deleted",
                     json!({ "session_id": params.session_id }),
@@ -297,7 +296,6 @@ impl Daemon {
                     self.forget_finished_turn(&params.session_id);
                     self.remove_spill(&params.session_id);
                     self.snapshots.remove_session(&params.session_id);
-                    self.clear_tool_output_cap(&params.session_id);
                     self.emit_value(
                         "session.deleted",
                         json!({ "session_id": params.session_id }),

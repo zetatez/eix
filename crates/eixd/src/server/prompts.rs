@@ -366,16 +366,15 @@ pub(super) const MAX_PLANNER_TOOL_ROUNDS: usize = 3;
 /// not history, and this text is re-sent on every tool round.
 pub(super) const MAX_PLANNER_NOTE_CHARS: usize = 6_000;
 
-/// Warn only after the compaction trigger. Auto-compaction fires when the
+/// Warn only after the compaction trigger. Auto-compaction fires before the
 /// untrimmed request reaches the budget (window minus the reserve); a note
 /// before that point makes the model wrap up while it still has room, and the
 /// summary never gets a chance to run. The note therefore means "compaction has
 /// not relieved this request yet", not "the window is nearly full".
 pub(super) fn pressure_threshold(config: &Config) -> f64 {
     // Stay below the budget: the notice is compared against the *trimmed*
-    // request, which trimming always brings to `<= 1.0`. A threshold above 1.0
-    // (the old `trigger + 0.02` at the default trigger of 1.0) therefore never
-    // fired in the normal path.
+    // request, which trimming always brings to `<= 1.0`. A threshold at or
+    // above 1.0 could therefore never fire in the normal path.
     (config.context.auto_compact_threshold + 0.02).clamp(0.0, 0.98)
 }
 
