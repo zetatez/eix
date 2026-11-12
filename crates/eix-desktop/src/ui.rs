@@ -147,22 +147,22 @@ impl App {
 
     fn draw_header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("eix-header")
-            .exact_height(60.0)
+            .exact_height(56.0)
             .frame(
                 Frame::new()
                     .fill(self.theme.panel)
-                    .inner_margin(Margin::symmetric(16, 9)),
+                    .inner_margin(Margin::symmetric(14, 6)),
             )
             .show(ctx, |ui| {
                 // Hairline separator rather than a heavy bordered bar.
                 let rect = ui.max_rect();
                 ui.painter().hline(
                     rect.x_range(),
-                    rect.bottom() + 8.0,
+                    rect.bottom() + 6.0,
                     Stroke::new(1.0_f32, self.theme.border),
                 );
                 ui.horizontal_centered(|ui| {
-                    if icon_button(ui, &self.theme, "☰", "Toggle sessions (Ctrl+B)").clicked() {
+                    if icon_button(ui, &self.theme, "☰", "Toggle threads (Ctrl+B)").clicked() {
                         self.toggle_sidebar();
                     }
                     ui.add_space(2.0);
@@ -171,7 +171,7 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new(&view.session.name)
-                                    .size(15.5)
+                                    .size(14.5)
                                     .strong()
                                     .color(self.theme.text),
                             );
@@ -179,19 +179,19 @@ impl App {
                                 status_dot(ui, &self.theme, view.session.status);
                                 ui.label(
                                     RichText::new(view.session.status.as_str())
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(self.theme.muted),
                                 );
-                                ui.label(RichText::new("·").size(11.0).color(self.theme.dim));
+                                ui.label(RichText::new("·").size(10.5).color(self.theme.dim));
                                 ui.label(
                                     RichText::new(short_cwd(&view.session.cwd))
-                                        .size(11.5)
+                                        .size(11.0)
                                         .color(self.theme.dim),
                                 );
                                 if let Some(note) = status_note(view) {
-                                    ui.label(RichText::new("·").size(11.0).color(self.theme.dim));
+                                    ui.label(RichText::new("·").size(10.5).color(self.theme.dim));
                                     ui.label(
-                                        RichText::new(note).size(11.5).color(self.theme.warning),
+                                        RichText::new(note).size(11.0).color(self.theme.warning),
                                     );
                                 }
                             });
@@ -200,13 +200,13 @@ impl App {
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("eix")
-                                    .size(17.0)
+                                    .size(16.0)
                                     .strong()
                                     .color(self.theme.text),
                             );
                             ui.label(
                                 RichText::new(connection_label(self.connection))
-                                    .size(11.5)
+                                    .size(11.0)
                                     .color(self.theme.muted),
                             );
                         });
@@ -223,8 +223,13 @@ impl App {
                                 .unwrap_or_default()
                         })
                         .unwrap_or_default();
-                    let header_context =
-                        self.current.as_ref().and_then(|view| view.context.clone());
+                    // Copy the two numbers instead of cloning the whole ledger
+                    // (which carries per-entry rows) on every frame.
+                    let header_context = self
+                        .current
+                        .as_ref()
+                        .and_then(|view| view.context.as_ref())
+                        .map(|context| (context.total_tokens, context.budget_tokens));
                     let mut open_models = false;
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -323,8 +328,8 @@ impl App {
                             self.set_mode(mode);
                         }
 
-                        if !header_model.is_empty() {
-                            if ui
+                        if !header_model.is_empty()
+                            && ui
                                 .add(
                                     Button::new(
                                         RichText::new(short_model(&header_model))
@@ -335,11 +340,10 @@ impl App {
                                 )
                                 .on_hover_text(format!("model: {header_model}"))
                                 .clicked()
-                            {
-                                open_models = true;
-                            }
+                        {
+                            open_models = true;
                         }
-                        context_chip(ui, &self.theme, header_context.as_ref());
+                        context_chip(ui, &self.theme, header_context);
                         if open_models {
                             self.open_models();
                         }
@@ -351,17 +355,17 @@ impl App {
     fn draw_sidebar(&mut self, ctx: &egui::Context) {
         egui::SidePanel::left("eix-sessions")
             .resizable(true)
-            .default_width(268.0)
+            .default_width(264.0)
             .width_range(210.0..=400.0)
             .frame(
                 Frame::new()
                     .fill(self.theme.panel)
-                    .inner_margin(Margin::symmetric(12, 12)),
+                    .inner_margin(Margin::symmetric(10, 10)),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui.painter().vline(
-                    rect.right() + 12.0,
+                    rect.right() + 10.0,
                     rect.y_range(),
                     Stroke::new(1.0_f32, self.theme.border),
                 );
@@ -369,56 +373,57 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("eix")
-                            .size(18.0)
+                            .size(16.0)
                             .strong()
                             .color(self.theme.text),
                     );
-                    ui.label(RichText::new("desktop").size(11.0).color(self.theme.dim));
+                    ui.label(RichText::new("desktop").size(10.5).color(self.theme.dim));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_button(ui, &self.theme, "×", "Hide sidebar").clicked() {
                             self.toggle_sidebar();
                         }
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
+                // A quiet, full-width "new thread" row reads as navigation
+                // rather than a call to action, matching the desktop client.
                 let new = ui.add_sized(
-                    [ui.available_width(), 34.0],
+                    [ui.available_width(), 32.0],
                     Button::new(
-                        RichText::new("＋  New session")
-                            .size(13.5)
-                            .color(self.theme.accent_text),
+                        RichText::new("＋  New thread")
+                            .size(13.0)
+                            .color(self.theme.text),
                     )
-                    .fill(self.theme.accent)
-                    .corner_radius(9),
+                    .fill(self.theme.card)
+                    .stroke(Stroke::new(1.0_f32, self.theme.border))
+                    .corner_radius(8),
                 );
                 if new.clicked() {
                     self.open_new_session("");
                 }
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
-                let filter = Frame::new()
-                    .fill(self.theme.card)
-                    .stroke(Stroke::new(1.0_f32, self.theme.border))
+                Frame::new()
+                    .fill(self.theme.raised)
                     .corner_radius(8)
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.add(
                             TextEdit::singleline(&mut self.sidebar_filter)
-                                .hint_text("Filter sessions…")
+                                .hint_text("Search threads…")
                                 .desired_width(f32::INFINITY)
                                 .frame(false),
                         );
                     });
-                let _ = filter;
-                ui.add_space(6.0);
+                ui.add_space(8.0);
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("SESSIONS")
-                            .size(10.5)
+                        RichText::new("THREADS")
+                            .size(10.0)
                             .strong()
-                            .color(self.theme.muted),
+                            .color(self.theme.dim),
                     );
                     let count = self
                         .sessions
@@ -427,7 +432,7 @@ impl App {
                         .count();
                     ui.label(
                         RichText::new(count.to_string())
-                            .size(10.5)
+                            .size(10.0)
                             .color(self.theme.dim),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -439,7 +444,7 @@ impl App {
                                     } else {
                                         "archived"
                                     })
-                                    .size(10.5)
+                                    .size(10.0)
                                     .color(self.theme.dim),
                                 )
                                 .frame(false),
@@ -507,14 +512,14 @@ impl App {
                             }
                         }
                         for (cwd, sessions) in groups {
-                            ui.add_space(3.0);
+                            ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.add_space(2.0);
                                 ui.label(
                                     RichText::new(project_name(&cwd))
-                                        .size(9.5)
+                                        .size(10.5)
                                         .strong()
-                                        .color(self.theme.dim),
+                                        .color(self.theme.muted),
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     ui.menu_button(RichText::new("＋").size(12.5), |ui| {
@@ -566,18 +571,18 @@ impl App {
                                 let response = ui.add(
                                     Button::new(row)
                                         .frame(false)
-                                        .corner_radius(9)
-                                        .min_size(Vec2::new(width, 52.0))
+                                        .corner_radius(8)
+                                        .min_size(Vec2::new(width, 46.0))
                                         .fill(if selected {
-                                            self.theme.accent_soft
+                                            self.theme.raised
                                         } else {
                                             Color32::TRANSPARENT
                                         }),
                                 );
                                 if selected {
                                     let bar = Rect::from_min_size(
-                                        response.rect.min + Vec2::new(0.0, 10.0),
-                                        Vec2::new(3.0, response.rect.height() - 20.0),
+                                        response.rect.min + Vec2::new(0.0, 11.0),
+                                        Vec2::new(2.5, response.rect.height() - 22.0),
                                     );
                                     ui.painter().rect_filled(
                                         bar,
@@ -659,17 +664,17 @@ impl App {
 
     fn draw_status(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("eix-status")
-            .exact_height(26.0)
+            .exact_height(24.0)
             .frame(
                 Frame::new()
                     .fill(self.theme.panel)
-                    .inner_margin(Margin::symmetric(16, 3)),
+                    .inner_margin(Margin::symmetric(14, 2)),
             )
             .show(ctx, |ui| {
                 let rect = ui.max_rect();
                 ui.painter().hline(
                     rect.x_range(),
-                    rect.top() - 3.0,
+                    rect.top() - 2.0,
                     Stroke::new(1.0_f32, self.theme.border),
                 );
                 ui.horizontal_centered(|ui| {
@@ -710,21 +715,21 @@ impl App {
                                 .size(10.5)
                                 .color(self.theme.dim),
                         );
-                        if self.current.as_ref().is_some_and(|view| !view.follow) {
-                            if ui
+                        if self.current.as_ref().is_some_and(|view| !view.follow)
+                            && ui
                                 .add(
                                     Button::new(
                                         RichText::new("↓ latest")
                                             .size(10.5)
                                             .color(self.theme.accent),
                                     )
-                                    .frame(false),
+                                    .frame(false)
+                                    .min_size(Vec2::new(0.0, 16.0)),
                                 )
                                 .clicked()
-                            {
-                                if let Some(view) = self.current.as_mut() {
-                                    view.follow = true;
-                                }
+                        {
+                            if let Some(view) = self.current.as_mut() {
+                                view.follow = true;
                             }
                         }
                     });
@@ -737,11 +742,11 @@ impl App {
             .frame(
                 Frame::new()
                     .fill(self.theme.bg)
-                    .inner_margin(Margin::symmetric(18, 10)),
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ctx, |ui| {
                 let total = ui.available_width();
-                let width = total.min(940.0);
+                let width = total.min(860.0);
                 let gutter = ((total - width) / 2.0).max(0.0);
                 ui.horizontal_top(|ui| {
                     ui.add_space(gutter);
@@ -845,8 +850,8 @@ impl App {
                         {
                             self.terminal.clear();
                         }
-                        if self.terminal.running {
-                            if ui
+                        if self.terminal.running
+                            && ui
                                 .add(
                                     Button::new(
                                         RichText::new("stop")
@@ -856,9 +861,8 @@ impl App {
                                     .frame(false),
                                 )
                                 .clicked()
-                            {
-                                self.terminal.stop();
-                            }
+                        {
+                            self.terminal.stop();
                         }
                         ui.menu_button(
                             RichText::new("quick").size(10.5).color(self.theme.dim),
@@ -1191,14 +1195,14 @@ impl App {
         Frame::new()
             .fill(self.theme.card)
             .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(14)
+            .corner_radius(12)
             .shadow(Shadow {
-                offset: [0, 4],
-                blur: 16,
+                offset: [0, 2],
+                blur: 10,
                 spread: 0,
                 color: self.theme.shadow,
             })
-            .inner_margin(Margin::symmetric(14, 10))
+            .inner_margin(Margin::symmetric(13, 9))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let rows = self.composer.lines().count().clamp(1, 8);
@@ -1206,17 +1210,15 @@ impl App {
                     TextEdit::multiline(&mut self.composer)
                         .id(Self::composer_id())
                         .hint_text(
-                            RichText::new(
-                                "Message eix…   / commands · @ files · drop or paste images",
-                            )
-                            .color(self.theme.dim),
+                            RichText::new("Message eix…   / commands · @ files · drop images")
+                                .color(self.theme.dim),
                         )
                         .desired_rows(rows)
                         .desired_width(f32::INFINITY)
                         .lock_focus(true)
                         .frame(false)
                         .interactive(!overlay_open)
-                        .font(TextStyle::Monospace),
+                        .font(TextStyle::Body),
                 );
                 if self.focus_composer {
                     response.request_focus();
@@ -1231,42 +1233,46 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let running = self.current.as_ref().is_some_and(|view| view.is_running());
-                    if running {
-                        if ui
-                            .add(
-                                Button::new(
-                                    RichText::new("■  Stop").size(12.5).color(self.theme.danger),
-                                )
-                                .fill(self.theme.danger.gamma_multiply(0.10))
-                                .corner_radius(8),
-                            )
-                            .on_hover_text("Abort the running turn (Ctrl+.)")
-                            .clicked()
-                        {
-                            self.abort();
-                        }
-                    } else {
-                        let enabled = !self.composer.trim().is_empty();
-                        let send = ui.add_enabled(
-                            enabled,
-                            Button::new(
-                                RichText::new("↑  Send")
-                                    .size(12.5)
-                                    .color(self.theme.accent_text),
-                            )
-                            .fill(self.theme.accent)
-                            .corner_radius(8),
-                        );
-                        if send.clicked() {
-                            self.submit(self.composer.clone());
-                        }
-                    }
                     ui.label(
                         RichText::new("Enter send · Shift+Enter newline")
                             .size(10.5)
                             .color(self.theme.dim),
                     );
+                    // Actions live on the trailing edge, like the desktop chat
+                    // clients this layout follows.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if running {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("■  Stop")
+                                            .size(12.5)
+                                            .color(self.theme.danger),
+                                    )
+                                    .fill(self.theme.danger.gamma_multiply(0.10))
+                                    .corner_radius(8),
+                                )
+                                .on_hover_text("Abort the running turn (Ctrl+.)")
+                                .clicked()
+                            {
+                                self.abort();
+                            }
+                        } else {
+                            let enabled = !self.composer.trim().is_empty();
+                            let send = ui.add_enabled(
+                                enabled,
+                                Button::new(
+                                    RichText::new("↑  Send")
+                                        .size(12.5)
+                                        .color(self.theme.accent_text),
+                                )
+                                .fill(self.theme.accent)
+                                .corner_radius(8),
+                            );
+                            if send.clicked() {
+                                self.submit(self.composer.clone());
+                            }
+                        }
                         if let Some(view) = self.current.as_ref() {
                             if let Some(context) = view.context.as_ref() {
                                 let percent = if context.budget_tokens == 0 {
@@ -1770,51 +1776,52 @@ impl App {
 
     fn draw_welcome(&mut self, ui: &mut Ui) {
         ui.vertical_centered(|ui| {
-            ui.add_space(96.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(120.0, 58.0),
-                Layout::top_down(Align::Center),
-                |ui| {
-                    Frame::new()
-                        .fill(self.theme.accent_soft)
-                        .corner_radius(18)
-                        .inner_margin(Margin::symmetric(20, 8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new("eix")
-                                    .size(30.0)
-                                    .strong()
-                                    .color(self.theme.accent),
-                            );
-                        });
-                },
-            );
-            ui.add_space(12.0);
+            ui.add_space(110.0);
+            Frame::new()
+                .fill(self.theme.card)
+                .stroke(Stroke::new(1.0_f32, self.theme.border))
+                .corner_radius(14)
+                .inner_margin(Margin::symmetric(18, 12))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new("eix")
+                            .size(26.0)
+                            .strong()
+                            .color(self.theme.text),
+                    );
+                });
+            ui.add_space(14.0);
             ui.label(
-                RichText::new("A calm desktop client for the same daemon as the TUI")
-                    .size(13.0)
+                RichText::new("What should we build?")
+                    .size(17.0)
+                    .color(self.theme.text),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new("Pick a thread on the left, or start a new one")
+                    .size(12.0)
                     .color(self.theme.muted),
             );
             ui.add_space(18.0);
             if ui
                 .add(
                     Button::new(
-                        RichText::new("＋  New session")
-                            .size(14.0)
+                        RichText::new("＋  New thread")
+                            .size(13.5)
                             .color(self.theme.accent_text),
                     )
                     .fill(self.theme.accent)
-                    .corner_radius(10)
-                    .min_size(Vec2::new(160.0, 36.0)),
+                    .corner_radius(9)
+                    .min_size(Vec2::new(150.0, 34.0)),
                 )
                 .clicked()
             {
                 self.open_new_session("");
             }
-            ui.add_space(10.0);
+            ui.add_space(14.0);
             ui.label(
-                RichText::new("Ctrl+N new · Ctrl+P commands · Ctrl+B sessions · F1 help")
-                    .size(11.0)
+                RichText::new("Ctrl+N new · Ctrl+P commands · Ctrl+B threads · F1 help")
+                    .size(10.5)
                     .color(self.theme.dim),
             );
         });
@@ -1822,7 +1829,7 @@ impl App {
 
     fn draw_overlays(&mut self, ctx: &egui::Context) {
         match self.overlay.take() {
-            None => return,
+            None => (),
             Some(Overlay::Palette(mut state)) => {
                 let mut chosen = None;
                 let mut keep = true;
@@ -3323,7 +3330,7 @@ fn session_row(session: &eix_core::Session, theme: &Theme, width: f32) -> Layout
         &session.name,
         0.0,
         egui::TextFormat {
-            font_id: FontId::proportional(13.5),
+            font_id: FontId::proportional(13.0),
             color: if session.archived {
                 theme.dim
             } else {
@@ -3348,7 +3355,7 @@ fn session_row(session: &eix_core::Session, theme: &Theme, width: f32) -> Layout
         &format!("\n{meta}"),
         0.0,
         egui::TextFormat {
-            font_id: FontId::proportional(10.5),
+            font_id: FontId::proportional(10.0),
             color: if session.status == SessionStatus::Idle {
                 theme.dim
             } else {
@@ -3428,45 +3435,39 @@ fn todo_card(ui: &mut Ui, theme: &Theme, todos: &[eix_core::TodoItem]) {
         });
 }
 
-fn context_chip(ui: &mut Ui, theme: &Theme, ledger: Option<&ContextLedgerResult>) {
-    let Some(ledger) = ledger else {
+fn context_chip(ui: &mut Ui, theme: &Theme, ledger: Option<(usize, usize)>) {
+    let Some((used, budget)) = ledger else {
         return;
     };
-    let fraction = if ledger.budget_tokens == 0 {
+    let fraction = if budget == 0 {
         0.0
     } else {
-        (ledger.total_tokens as f32 / ledger.budget_tokens as f32).clamp(0.0, 1.0)
+        (used as f32 / budget as f32).clamp(0.0, 1.0)
     };
     let color = if fraction > 0.9 {
         theme.danger
     } else if fraction > 0.75 {
         theme.warning
     } else {
-        theme.accent
+        theme.muted
     };
-    Frame::new()
-        .fill(theme.raised)
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(format!(
-                        "{} / {}",
-                        compact_tokens(ledger.total_tokens),
-                        compact_tokens(ledger.budget_tokens)
-                    ))
-                    .size(10.5)
-                    .color(color),
-                );
-                ui.add(
-                    egui::ProgressBar::new(fraction)
-                        .desired_width(40.0)
-                        .desired_height(4.0)
-                        .fill(color),
-                );
-            });
-        });
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new(format!(
+                "{} / {}",
+                compact_tokens(used),
+                compact_tokens(budget)
+            ))
+            .size(10.5)
+            .color(color),
+        );
+        ui.add(
+            egui::ProgressBar::new(fraction)
+                .desired_width(34.0)
+                .desired_height(3.0)
+                .fill(color),
+        );
+    });
 }
 
 fn risk_chip(ui: &mut Ui, theme: &Theme, risk: &str) {

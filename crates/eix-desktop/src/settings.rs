@@ -28,7 +28,7 @@ pub struct Settings {
 }
 
 fn default_theme() -> String {
-    "light".into()
+    "dark".into()
 }
 
 fn default_true() -> bool {

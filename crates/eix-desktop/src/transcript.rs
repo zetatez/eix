@@ -16,7 +16,7 @@ use eix_core::{
 };
 use serde_json::Value;
 
-use crate::app::{App, ImageState, View};
+use crate::app::{App, ImageState, View, TRANSCRIPT_WINDOW_STEP};
 use crate::backend::Command;
 use crate::md;
 use crate::theme::Theme;
@@ -41,9 +41,14 @@ impl App {
         }
 
         let total_width = ui.available_width();
-        let column = total_width.min(860.0);
+        let column = (total_width - 24.0).clamp(320.0, 860.0);
         let gutter = ((total_width - column) / 2.0).max(0.0);
-        let search = self.search.trim().to_ascii_lowercase();
+        let search = self.search.trim();
+        let search = if search.is_empty() {
+            String::new()
+        } else {
+            search.to_ascii_lowercase()
+        };
 
         ui.horizontal_top(|ui| {
             ui.add_space(gutter);
@@ -53,7 +58,7 @@ impl App {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(column);
-                    if let Some(goal) = view.goal.clone() {
+                    if let Some(goal) = view.goal.as_ref() {
                         Frame::new()
                             .fill(theme.accent_soft)
                             .corner_radius(10)
@@ -82,7 +87,7 @@ impl App {
                         let matches = view
                             .events
                             .iter()
-                            .filter(|event| event_matches(event, &search))
+                            .filter(|event| event_matches(&view, event, &search))
                             .count();
                         ui.label(
                             RichText::new(format!("{matches} matching event(s) · Esc clears"))
@@ -91,6 +96,15 @@ impl App {
                         );
                         ui.add_space(4.0);
                     }
+
+                    // Search must see the whole session, so the rolling window
+                    // only applies to the normal transcript.
+                    let total_events = view.events.len();
+                    let start = if search.is_empty() {
+                        total_events.saturating_sub(view.window)
+                    } else {
+                        0
+                    };
 
                     let scroll = ScrollArea::vertical()
                         .id_salt("eix-transcript")
@@ -114,6 +128,26 @@ impl App {
                                 }
                                 ui.add_space(4.0);
                             }
+                            if start > 0 && search.is_empty() {
+                                let hidden = start;
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!(
+                                                "↑  show {hidden} earlier event(s)"
+                                            ))
+                                            .size(11.0)
+                                            .color(theme.muted),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .clicked()
+                                {
+                                    view.window =
+                                        view.window.saturating_add(TRANSCRIPT_WINDOW_STEP);
+                                }
+                                ui.add_space(4.0);
+                            }
                             if view.events.is_empty() {
                                 ui.add_space(40.0);
                                 ui.vertical_centered(|ui| {
@@ -125,10 +159,40 @@ impl App {
                                 });
                                 ui.add_space(40.0);
                             }
-                            for event in &view.events {
-                                if !search.is_empty() && !event_matches(event, &search) {
+
+                            // Virtualize on measured heights: off-screen blocks
+                            // keep their space but skip widget construction and
+                            // text layout, which is where the frame time goes.
+                            if (view.heights_width - ui.available_width()).abs() > 0.5 {
+                                view.heights.clear();
+                                view.heights_width = ui.available_width();
+                            }
+                            let clip = ui.clip_rect();
+                            let overscan = 720.0;
+                            let width = ui.available_width();
+                            // A measured block includes the trailing item spacing
+                            // that the vertical layout already added, so a skipped
+                            // block must reserve that much less to keep the total
+                            // height (and therefore the scrollbar) exact.
+                            let spacing = ui.spacing().item_spacing.y;
+                            for event in &view.events[start..] {
+                                if !search.is_empty() && !event_matches(&view, event, &search) {
                                     continue;
                                 }
+                                let seq = event.seq;
+                                let top = ui.cursor().top();
+                                if let Some(height) = view.heights.get(&seq).copied() {
+                                    if top + height < clip.top() - overscan
+                                        || top > clip.bottom() + overscan
+                                    {
+                                        ui.allocate_space(Vec2::new(
+                                            width,
+                                            (height - spacing).max(0.0),
+                                        ));
+                                        continue;
+                                    }
+                                }
+                                let before = ui.cursor().top();
                                 draw_event(
                                     ui,
                                     expanded,
@@ -137,6 +201,14 @@ impl App {
                                     &self.data_dir,
                                     &mut open_image,
                                 );
+                                let height = (ui.cursor().top() - before).max(0.0);
+                                if view
+                                    .heights
+                                    .get(&seq)
+                                    .is_none_or(|old| (old - height).abs() > 0.5)
+                                {
+                                    view.heights.insert(seq, height);
+                                }
                             }
                             if !view.queued.is_empty() {
                                 ui.add_space(4.0);
@@ -196,6 +268,11 @@ impl App {
                         let max_offset =
                             (scroll.content_size.y - scroll.inner_rect.height()).max(0.0);
                         view.follow = scroll.state.offset.y >= max_offset - 6.0;
+                        // Back at the bottom: drop the extra history the window
+                        // accumulated while the user was reading above.
+                        if view.follow && view.window > crate::app::DEFAULT_TRANSCRIPT_WINDOW {
+                            view.window = crate::app::DEFAULT_TRANSCRIPT_WINDOW;
+                        }
                     }
                 },
             );
@@ -271,12 +348,15 @@ fn draw_images(
     });
 }
 
-fn event_matches(event: &Event, needle: &str) -> bool {
-    event
-        .payload
-        .to_string()
-        .to_ascii_lowercase()
-        .contains(needle)
+fn event_matches(view: &View, event: &Event, needle: &str) -> bool {
+    match view.search_text.get(&event.seq) {
+        Some(text) => text.contains(needle),
+        None => event
+            .payload
+            .to_string()
+            .to_ascii_lowercase()
+            .contains(needle),
+    }
 }
 
 fn draw_event(
@@ -298,9 +378,9 @@ fn draw_event(
             // apart from the assistant's prose.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 Frame::new()
-                    .fill(theme.accent_soft)
-                    .stroke(Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.20)))
-                    .corner_radius(12)
+                    .fill(theme.raised)
+                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .corner_radius(11)
                     .inner_margin(Margin::symmetric(13, 9))
                     .show(ui, |ui| {
                         ui.set_max_width(560.0);

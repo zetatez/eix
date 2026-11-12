@@ -30,11 +30,28 @@ pub enum Connection {
     Closed,
 }
 
+/// Events rendered at once by default. Longer sessions keep the newest slice
+/// and reveal the rest through the "show earlier" affordance, so a frame never
+/// lays out a thousand messages.
+pub const DEFAULT_TRANSCRIPT_WINDOW: usize = 200;
+/// How many more events each "show earlier" click adds.
+pub const TRANSCRIPT_WINDOW_STEP: usize = 200;
+
 pub struct View {
     pub session: Session,
     pub events: Vec<StoredEvent>,
     pub last_seq: u64,
     pub has_more: bool,
+    /// Lowercased payload text for each event, computed once so search does not
+    /// re-serialize the whole log on every frame.
+    pub search_text: HashMap<u64, String>,
+    /// Measured height of each rendered event block. Events outside the
+    /// viewport are allocated from this cache instead of being laid out again.
+    pub heights: HashMap<u64, f32>,
+    /// Column width the heights were measured at. A resize invalidates them.
+    pub heights_width: f32,
+    /// Number of trailing events kept in the render window.
+    pub window: usize,
     pub stream: Option<StreamState>,
     pub retry: Option<String>,
     pub status_note: String,
@@ -89,6 +106,10 @@ impl View {
             events,
             last_seq,
             has_more: attached.has_more,
+            search_text: HashMap::new(),
+            heights: HashMap::new(),
+            heights_width: 0.0,
+            window: DEFAULT_TRANSCRIPT_WINDOW,
             stream: None,
             retry: None,
             status_note: String::new(),
@@ -100,8 +121,20 @@ impl View {
             queued: attached.queued,
             todos: Vec::new(),
         };
+        view.reindex_search();
         view.restore_pending_cards();
         view
+    }
+
+    /// Build the per-event search index. Called once when events are loaded, and
+    /// incrementally afterwards, instead of re-serializing payloads each frame.
+    fn reindex_search(&mut self) {
+        self.search_text.clear();
+        self.search_text.reserve(self.events.len());
+        for event in &self.events {
+            self.search_text
+                .insert(event.seq, event.payload.to_string().to_ascii_lowercase());
+        }
     }
 
     fn restore_pending_cards(&mut self) {
@@ -151,6 +184,14 @@ impl View {
             return;
         }
         self.last_seq = self.last_seq.max(event.seq);
+        self.search_text
+            .insert(event.seq, event.payload.to_string().to_ascii_lowercase());
+        // While the user reads older history, keep the rendered window anchored:
+        // growing it with the log means appending an event never drops the
+        // oldest visible one and shifts the content under the cursor.
+        if !self.follow {
+            self.window = self.window.saturating_add(1);
+        }
         self.events.push(event);
     }
 
@@ -158,9 +199,15 @@ impl View {
         if older.is_empty() {
             return;
         }
+        let before = self.events.len();
         self.events.extend(older);
         self.events.sort_by_key(|event| event.seq);
         self.events.dedup_by_key(|event| event.seq);
+        // The render window counts back from the newest event. Without growing
+        // it by the number of newly inserted events, loading older history would
+        // leave the same tail visible and look like nothing happened.
+        self.window = self.window.saturating_add(self.events.len() - before);
+        self.reindex_search();
     }
 
     pub fn is_running(&self) -> bool {
@@ -377,6 +424,9 @@ pub struct App {
     pub sidebar_filter: String,
     pub show_archived: bool,
     pub theme: Theme,
+    /// Palette currently installed into the egui context. Re-applying the whole
+    /// style every frame is pure overhead, so `update` only does it on change.
+    pub applied_theme: Theme,
     pub notice: Option<(String, Instant)>,
     pub error: Option<String>,
     pub expanded: HashSet<String>,
@@ -436,6 +486,7 @@ impl App {
             sidebar_filter: String::new(),
             show_archived: settings.show_archived,
             theme,
+            applied_theme: theme,
             notice: None,
             error: None,
             expanded: HashSet::new(),
@@ -1765,7 +1816,10 @@ impl eframe::App for App {
         self.cleanup_pending();
         let terminal_changed = self.terminal.poll();
         self.flush_draft();
-        self.theme.apply(ctx);
+        if self.applied_theme != self.theme {
+            self.theme.apply(ctx);
+            self.applied_theme = self.theme;
+        }
         self.handle_shortcuts(ctx);
         self.draw(ctx);
         let interval = if self.current.as_ref().is_some_and(|view| view.is_running())

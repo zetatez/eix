@@ -34,8 +34,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("eix")
-            .with_inner_size([1120.0, 780.0])
-            .with_min_inner_size([680.0, 460.0]),
+            .with_inner_size([1240.0, 820.0])
+            .with_min_inner_size([720.0, 480.0]),
         ..Default::default()
     };
 

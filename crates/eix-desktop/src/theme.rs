@@ -1,9 +1,9 @@
 //! The desktop palette and egui styling.
 //!
-//! The default is a warm, near-white surface with a single indigo accent:
-//! white cards float on a paper background, borders stay hairline, and colour
-//! is reserved for state (running, waiting, errors). Dark mode keeps the same
-//! layout and hierarchy rather than inverting into a different design.
+//! The default follows the current Codex desktop look: a near-black canvas,
+//! a slightly lighter rail, neutral grey text, hairline borders and rounded
+//! controls. Colour is reserved for state (running, waiting, errors) and for
+//! the one interactive accent, rather than tinting large surfaces.
 
 use egui::{Color32, CornerRadius, FontFamily, FontId, Shadow, Stroke, TextStyle, Visuals};
 
@@ -30,7 +30,7 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Theme {
     pub mode: Mode,
     pub bg: Color32,
@@ -55,7 +55,7 @@ pub struct Theme {
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::light()
+        Self::dark()
     }
 }
 
@@ -63,46 +63,46 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             mode: Mode::Light,
-            bg: Color32::from_rgb(246, 245, 242),
-            panel: Color32::from_rgb(251, 250, 248),
+            bg: Color32::from_rgb(255, 255, 255),
+            panel: Color32::from_rgb(250, 250, 250),
             card: Color32::from_rgb(255, 255, 255),
-            raised: Color32::from_rgb(241, 239, 234),
-            border: Color32::from_rgb(226, 222, 214),
-            border_strong: Color32::from_rgb(205, 200, 190),
-            text: Color32::from_rgb(37, 39, 44),
-            muted: Color32::from_rgb(101, 106, 115),
-            dim: Color32::from_rgb(154, 158, 166),
-            accent: Color32::from_rgb(79, 70, 229),
+            raised: Color32::from_rgb(244, 244, 244),
+            border: Color32::from_rgb(229, 229, 229),
+            border_strong: Color32::from_rgb(209, 209, 209),
+            text: Color32::from_rgb(23, 23, 23),
+            muted: Color32::from_rgb(107, 107, 107),
+            dim: Color32::from_rgb(154, 154, 154),
+            accent: Color32::from_rgb(37, 99, 235),
             accent_text: Color32::from_rgb(255, 255, 255),
-            accent_soft: Color32::from_rgb(238, 237, 252),
-            success: Color32::from_rgb(28, 138, 84),
-            warning: Color32::from_rgb(176, 105, 8),
+            accent_soft: Color32::from_rgb(238, 243, 255),
+            success: Color32::from_rgb(18, 138, 84),
+            warning: Color32::from_rgb(169, 106, 0),
             danger: Color32::from_rgb(192, 54, 44),
-            code_bg: Color32::from_rgb(247, 246, 243),
-            shadow: Color32::from_rgba_premultiplied(30, 32, 40, 20),
+            code_bg: Color32::from_rgb(246, 246, 246),
+            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 18),
         }
     }
 
     pub fn dark() -> Self {
         Self {
             mode: Mode::Dark,
-            bg: Color32::from_rgb(20, 22, 26),
-            panel: Color32::from_rgb(25, 28, 33),
-            card: Color32::from_rgb(31, 35, 42),
-            raised: Color32::from_rgb(39, 44, 52),
-            border: Color32::from_rgb(51, 58, 69),
-            border_strong: Color32::from_rgb(69, 77, 90),
-            text: Color32::from_rgb(232, 235, 240),
-            muted: Color32::from_rgb(160, 168, 180),
-            dim: Color32::from_rgb(107, 116, 130),
-            accent: Color32::from_rgb(139, 135, 255),
-            accent_text: Color32::from_rgb(18, 19, 25),
-            accent_soft: Color32::from_rgb(43, 41, 82),
-            success: Color32::from_rgb(111, 214, 154),
-            warning: Color32::from_rgb(231, 183, 93),
+            bg: Color32::from_rgb(13, 13, 13),
+            panel: Color32::from_rgb(17, 17, 17),
+            card: Color32::from_rgb(23, 23, 23),
+            raised: Color32::from_rgb(31, 31, 31),
+            border: Color32::from_rgb(42, 42, 42),
+            border_strong: Color32::from_rgb(61, 61, 61),
+            text: Color32::from_rgb(236, 236, 236),
+            muted: Color32::from_rgb(163, 163, 163),
+            dim: Color32::from_rgb(115, 115, 115),
+            accent: Color32::from_rgb(126, 166, 255),
+            accent_text: Color32::from_rgb(13, 13, 13),
+            accent_soft: Color32::from_rgb(26, 36, 51),
+            success: Color32::from_rgb(111, 211, 154),
+            warning: Color32::from_rgb(224, 176, 96),
             danger: Color32::from_rgb(240, 122, 122),
-            code_bg: Color32::from_rgb(18, 20, 24),
-            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 70),
+            code_bg: Color32::from_rgb(10, 10, 10),
+            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
         }
     }
 
@@ -188,31 +188,31 @@ impl Theme {
         visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
         style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(11.0, 6.0);
-        style.spacing.interact_size.y = 26.0;
-        style.spacing.scroll.bar_width = 9.0;
+        style.spacing.item_spacing = egui::vec2(7.0, 5.0);
+        style.spacing.button_padding = egui::vec2(10.0, 5.0);
+        style.spacing.interact_size.y = 24.0;
+        style.spacing.scroll.bar_width = 8.0;
         style.spacing.scroll.floating = true;
         style.spacing.scroll.bar_inner_margin = 3.0;
         style.spacing.scroll.dormant_background_opacity = 0.0;
         style
             .text_styles
-            .insert(TextStyle::Body, FontId::new(14.5, FontFamily::Proportional));
+            .insert(TextStyle::Body, FontId::new(14.0, FontFamily::Proportional));
         style.text_styles.insert(
             TextStyle::Button,
-            FontId::new(13.5, FontFamily::Proportional),
+            FontId::new(13.0, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Small,
-            FontId::new(12.0, FontFamily::Proportional),
+            FontId::new(11.5, FontFamily::Proportional),
         );
         style.text_styles.insert(
             TextStyle::Monospace,
-            FontId::new(13.0, FontFamily::Monospace),
+            FontId::new(12.5, FontFamily::Monospace),
         );
         style.text_styles.insert(
             TextStyle::Heading,
-            FontId::new(21.0, FontFamily::Proportional),
+            FontId::new(20.0, FontFamily::Proportional),
         );
         ctx.set_style(style);
     }
