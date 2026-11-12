@@ -275,38 +275,19 @@ pub struct RewindToResult {
     pub warnings: Vec<String>,
 }
 
-/// `session.revert_turn`: undo only the file changes one user turn made,
-/// leaving later turns' changes in place. The conversation is untouched.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RevertTurnParams {
-    pub session_id: SessionId,
-    /// Sequence of the user message whose file changes are undone.
-    pub at_seq: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RevertTurnResult {
-    pub at_seq: u64,
-    /// Files whose turn-local changes were undone.
-    pub files_reverted: usize,
-    /// Files that could not be reverted safely (later edits, missing bytes).
-    pub files_skipped: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
-}
-
-/// `session.revert_to`: drop a user message and everything after it, roll back
-/// the file changes those turns made, and hand the message back for editing.
+/// `session.revert`: remove one user turn from the conversation and roll back
+/// only the file changes that turn made.
 ///
-/// Unlike [`RevertTurnParams`] this changes the conversation: the removed range
-/// is hidden in the store, so a reload shows truncated history rather than a
+/// The turn does not have to be the newest: later turns stay visible and keep
+/// their own file changes. The removed range is hidden in the store through the
+/// `events.undone` marker, so a reload shows the shortened history rather than a
 /// filtered view.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RevertToParams {
+pub struct RevertParams {
     pub session_id: SessionId,
-    /// Sequence of the user message to revert to (it is removed too).
+    /// Sequence of the user message whose turn is removed and rolled back.
     pub at_seq: u64,
-    /// Proceed even when the removed window contains a commit.
+    /// Proceed even when the turn contains a commit.
     ///
     /// Off by default: eix never rewrites history, so a caller that would roll
     /// back committed work has to say so explicitly.
@@ -315,22 +296,22 @@ pub struct RevertToParams {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RevertToResult {
+pub struct RevertResult {
     pub at_seq: u64,
     /// The removed user message, verbatim, for the input box.
     pub message: String,
-    /// Events hidden by the truncation.
+    /// True when the turn was already gone, so nothing changed.
+    #[serde(default)]
+    pub already_gone: bool,
+    /// Events hidden by removing the turn.
     #[serde(default)]
     pub events_removed: usize,
     #[serde(default)]
     pub files_reverted: usize,
-    /// Files deliberately left alone, each with the reason.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub not_rolled_back: Vec<String>,
-    /// True when the message was already gone, so nothing changed.
+    /// Files that could not be reverted safely (later edits, missing bytes).
     #[serde(default)]
-    pub already_gone: bool,
-    /// Commits found inside the removed window. Never rewritten.
+    pub files_skipped: usize,
+    /// Commits found inside the removed turn. Never rewritten.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub commits: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

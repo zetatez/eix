@@ -302,13 +302,8 @@ fn builtin_commands() -> Vec<CommandSpec> {
         ),
         builtin(
             "revert",
-            "",
-            "undo one earlier request's file changes and append a revert marker",
-        ),
-        builtin(
-            "revert-to",
             "[n|e<seq>]",
-            "delete a message and everything after it, roll back their files and put the text back in the prompt",
+            "remove one request, roll back only its file changes and put the text back in the prompt",
         ),
         builtin(
             "redo",
@@ -1497,8 +1492,8 @@ enum PickerKind {
     Rewind,
     /// Pick an earlier user turn whose file changes should be undone.
     Revert,
-    /// Confirm the destructive "revert to here" for one user message.
-    RevertTo,
+    /// Confirm removing one user turn before the daemon changes anything.
+    RevertConfirm,
     /// Pick what a rewind restores (conversation, files, or both).
     RewindScope,
     /// Browse installed skills, with a body preview.
@@ -1571,7 +1566,7 @@ impl PickerKind {
             | Self::Timeline
             | Self::Rewind
             | Self::Revert
-            | Self::RevertTo
+            | Self::RevertConfirm
             | Self::RewindScope
             | Self::Skills
             | Self::Themes
@@ -1623,7 +1618,7 @@ impl PickerKind {
             Self::Timeline => "timeline — user input history",
             Self::Rewind => "rewind — pick a checkpoint",
             Self::Revert => "revert — pick a user message to undo",
-            Self::RevertTo => "revert to here — delete this message and everything after it",
+            Self::RevertConfirm => "revert — remove this request and roll back its files",
             Self::RewindScope => "rewind — what to restore",
             Self::Skills => "skills — preview and insert @mention",
             Self::Themes => "colorschemes — live preview",
@@ -1666,7 +1661,7 @@ impl PickerKind {
             Self::Timeline => "type to search · C-j/C-k or C-n/C-p · Enter jump · Esc close",
             Self::Rewind => "type to search · Enter choose checkpoint · Esc close",
             Self::Revert => "type to search · Enter undo this request's files · Esc close",
-            Self::RevertTo => "Enter confirm · Esc cancel",
+            Self::RevertConfirm => "Enter confirm · Esc cancel",
             Self::RewindScope => "Enter rewind · ↑/↓ choose scope · Esc close",
             Self::Skills => "Enter insert @name · preview on the right · Esc close",
             Self::Themes => "Enter apply · ↑/↓ live preview · Esc cancel",
@@ -3073,11 +3068,10 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
 fn message_action_picker_items() -> Vec<PickerItem> {
     [
         ("fork", "fork", "copy the history before it into a new pane"),
-        ("revert", "revert", "undo only this message's file changes"),
         (
-            "revert-to",
-            "revert to here",
-            "delete this message and everything after it",
+            "revert",
+            "revert",
+            "remove this request and undo only its file changes",
         ),
         (
             "rewind",
@@ -3090,26 +3084,27 @@ fn message_action_picker_items() -> Vec<PickerItem> {
     .collect()
 }
 
-/// Confirmation rows for the destructive "revert to here".
+/// Confirmation rows for `/revert`.
 ///
 /// Cancel is a real row so Esc is not the only way out of a mis-click, and it
-/// comes first: Enter on a freshly opened list never destroys history.
-fn revert_to_confirm_items(at_seq: Option<u64>) -> Vec<PickerItem> {
+/// comes first: Enter on a freshly opened list never changes anything.
+fn revert_confirm_items(at_seq: Option<u64>) -> Vec<PickerItem> {
     let what = match at_seq {
-        Some(seq) => format!("delete e{seq} and everything after it"),
-        None => "delete this message and everything after it".to_string(),
+        Some(seq) => format!("remove e{seq}"),
+        None => "remove this request".to_string(),
     };
     vec![
         PickerItem::new("cancel")
             .with_label("cancel")
-            .with_detail("keep the conversation as it is"),
-        PickerItem::new("revert-to")
-            .with_label("revert to here")
-            .with_detail(format!("{what}; its file changes are rolled back"))
+            .with_detail("keep the conversation and files as they are"),
+        PickerItem::new("revert")
+            .with_label("revert")
+            .with_detail(format!("{what} and undo only its file changes"))
             .with_preview(format!(
-                "{what}.\n\nThe message comes back in the input box for editing. \
-                 Files written by the removed turns are rolled back; a file edited \
-                 elsewhere is left alone and listed. A commit is never rewritten."
+                "{what} from the conversation and roll back the files it changed. \
+                 Later requests stay visible and keep their own changes. The message \
+                 comes back in the input box for editing; a file edited elsewhere is \
+                 left alone and listed. A commit is never rewritten."
             )),
     ]
 }

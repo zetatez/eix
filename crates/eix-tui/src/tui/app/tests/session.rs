@@ -1304,10 +1304,10 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
         sent.len()
     );
 
-    // `revert to here` is destructive, so it opens a confirmation first and
-    // sends nothing until the confirm row is chosen.
+    // `revert` removes the turn, so it opens a confirmation first and sends
+    // nothing until the confirm row is chosen.
     click_transcript_line(&mut app, request_line, &tx);
-    app.picker.as_mut().unwrap().selected = 2;
+    app.picker.as_mut().unwrap().selected = 1;
     app.picker_enter(PickerKind::MessageActions, &tx);
     assert!(
         drain_commands(&mut rx).is_empty(),
@@ -1315,13 +1315,13 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
     );
     assert_eq!(
         app.picker.as_ref().map(|picker| picker.kind),
-        Some(PickerKind::RevertTo)
+        Some(PickerKind::RevertConfirm)
     );
     app.picker.as_mut().unwrap().selected = 1;
-    app.picker_enter(PickerKind::RevertTo, &tx);
+    app.picker_enter(PickerKind::RevertConfirm, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
-        Command::RevertTo {
+        Command::Revert {
             session_id,
             at_seq: 5,
             allow_commit_window: false,
@@ -1330,7 +1330,7 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
 
     // Rewind hides the message and everything after it, and restores files.
     click_transcript_line(&mut app, request_line, &tx);
-    app.picker.as_mut().unwrap().selected = 3;
+    app.picker.as_mut().unwrap().selected = 2;
     app.picker_enter(PickerKind::MessageActions, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,

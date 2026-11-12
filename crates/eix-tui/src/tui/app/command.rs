@@ -387,7 +387,7 @@ impl App {
             "revert" => {
                 if args.is_empty() {
                     self.open_picker(PickerKind::Revert, tx);
-                } else if let Some(session_id) = self.focused_session_id() {
+                } else if self.focused_session_id().is_some() {
                     let turns: Vec<u64> = self
                         .focused_view()
                         .map(|view| {
@@ -407,49 +407,16 @@ impl App {
                     };
                     match at_seq {
                         Some(at_seq) => {
-                            let _ = tx.send(Command::RevertTurn { session_id, at_seq });
-                            self.status = format!("reverting e{at_seq}…");
+                            // Destructive, so confirm even when the command
+                            // names the turn directly.
+                            self.pending_message_seq = Some(at_seq);
+                            self.open_picker(PickerKind::RevertConfirm, tx);
                         }
                         None => {
                             self.error = Some(format!(
                                 "no user message {args:?} · /revert opens the picker"
                             ));
                         }
-                    }
-                }
-                true
-            }
-            "revert-to" => {
-                // Destructive, so it opens the confirmation list rather than
-                // deleting on Enter. With no argument it picks the newest turn.
-                let turns: Vec<u64> = self
-                    .focused_view()
-                    .map(|view| {
-                        timeline_picker_items(&view.events)
-                            .into_iter()
-                            .filter_map(|item| item.value.parse::<u64>().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let at_seq = if args.is_empty() {
-                    turns.first().copied()
-                } else if let Some(seq) = args.strip_prefix('e') {
-                    seq.parse::<u64>().ok().filter(|seq| turns.contains(seq))
-                } else {
-                    args.parse::<usize>()
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .and_then(|n| turns.get(n - 1).copied())
-                };
-                match at_seq {
-                    Some(at_seq) => {
-                        self.pending_message_seq = Some(at_seq);
-                        self.open_picker(PickerKind::RevertTo, tx);
-                    }
-                    None => {
-                        self.error = Some(format!(
-                            "no user message {args:?} · /revert-to needs a message to revert to"
-                        ));
                     }
                 }
                 true

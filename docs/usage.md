@@ -171,6 +171,7 @@ references one still resolves.
 | `/new`  `/log`                                             | New session / reprint the transcript                                  |
 | `/model`  `/model-plan`                                    | Pin this session's execution / planning model (also used for auto-planning) |
 | `/rewind`  `/undo`  `/redo`                                | Checkpoint rollback for files and conversation                        |
+| `/revert`                                                  | Remove one request, undo only its file changes, keep later turns      |
 | `/context`  `/stats`  `/effort`                            | Context usage / toggle the charts sidebar / reasoning level           |
 | `/interrupt`                                               | How eagerly the agent may ask or interrupt you                        |
 | `/branch`  `/diff`  `/goal`  `/loop`  `/schedule`          | Branch, show the diff, long-running goals, loops, schedules           |

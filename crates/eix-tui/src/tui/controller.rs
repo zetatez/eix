@@ -238,14 +238,9 @@ pub enum Command {
         at_seq: u64,
         scope: eix_core::RewindScope,
     },
-    /// Undo only the file changes one user turn made.
-    RevertTurn {
-        session_id: String,
-        at_seq: u64,
-    },
-    /// Destructive "revert to here": truncate the conversation from this
-    /// message, roll back the removed turns' files, and refill the input.
-    RevertTo {
+    /// Remove one user turn, roll back only its file changes, and refill the
+    /// input. Later turns stay visible.
+    Revert {
         session_id: String,
         at_seq: u64,
         allow_commit_window: bool,
@@ -454,8 +449,7 @@ impl Command {
             Self::Undo { redo: false, .. } => "undo",
             Self::Undo { redo: true, .. } => "redo",
             Self::Rewind { .. } => "rewind",
-            Self::RevertTurn { .. } => "revert",
-            Self::RevertTo { .. } => "revert to here",
+            Self::Revert { .. } => "revert",
             Self::ContextInfo { .. } => "context",
             Self::Stats { .. } => "stats",
             Self::WorkspaceDiff { .. } => "diff",
@@ -650,14 +644,9 @@ pub enum Event {
         session_id: String,
         note: String,
     },
-    /// One turn's file changes were undone; the conversation is unchanged.
+    /// One turn was removed and its file changes were undone; `message` goes
+    /// back into the input box for editing.
     Reverted {
-        session_id: String,
-        note: String,
-    },
-    /// A message and everything after it were removed; `message` goes back into
-    /// the input box for editing.
-    RevertedTo {
         session_id: String,
         note: String,
         message: String,
@@ -1500,34 +1489,14 @@ async fn dispatch(
             }
             send(events, Event::Rewritten { session_id, note })
         }
-        Command::RevertTurn { session_id, at_seq } => {
-            let value = requester
-                .request(
-                    "session.revert_turn",
-                    json!({ "session_id": session_id, "at_seq": at_seq }),
-                )
-                .await?;
-            let result: eix_core::RevertTurnResult = decode(value)?;
-            let mut note = format!("reverted e{}", result.at_seq);
-            if result.files_reverted > 0 {
-                note.push_str(&format!(" · {} file(s) restored", result.files_reverted));
-            }
-            if result.files_skipped > 0 {
-                note.push_str(&format!(" · {} file(s) left as-is", result.files_skipped));
-            }
-            if let Some(warning) = result.warnings.first() {
-                note.push_str(&format!(" · {warning}"));
-            }
-            send(events, Event::Reverted { session_id, note })
-        }
-        Command::RevertTo {
+        Command::Revert {
             session_id,
             at_seq,
             allow_commit_window,
         } => {
             let value = requester
                 .request(
-                    "session.revert_to",
+                    "session.revert",
                     json!({
                         "session_id": session_id,
                         "at_seq": at_seq,
@@ -1535,11 +1504,11 @@ async fn dispatch(
                     }),
                 )
                 .await?;
-            let result: eix_core::RevertToResult = decode(value)?;
+            let result: eix_core::RevertResult = decode(value)?;
             if result.already_gone {
                 send(
                     events,
-                    Event::RevertedTo {
+                    Event::Reverted {
                         session_id,
                         note: format!("e{} was already gone", result.at_seq),
                         message: String::new(),
@@ -1547,25 +1516,21 @@ async fn dispatch(
                 )
             } else {
                 let mut note = format!(
-                    "reverted to e{} · {} event(s) removed",
+                    "reverted e{} · {} event(s) removed",
                     result.at_seq, result.events_removed
                 );
                 if result.files_reverted > 0 {
                     note.push_str(&format!(" · {} file(s) restored", result.files_reverted));
                 }
-                if !result.not_rolled_back.is_empty() {
-                    // Never silent: the user is told which files were left.
-                    note.push_str(&format!(
-                        " · not rolled back: {}",
-                        result.not_rolled_back.join("; ")
-                    ));
+                if result.files_skipped > 0 {
+                    note.push_str(&format!(" · {} file(s) left as-is", result.files_skipped));
                 }
                 if let Some(warning) = result.warnings.first() {
                     note.push_str(&format!(" · {warning}"));
                 }
                 send(
                     events,
-                    Event::RevertedTo {
+                    Event::Reverted {
                         session_id,
                         note,
                         message: result.message,

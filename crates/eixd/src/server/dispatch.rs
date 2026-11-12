@@ -311,16 +311,11 @@ impl Daemon {
                 let result = self.rewind_to(params).await?;
                 Ok(serde_json::to_value(result)?)
             }
-            "session.revert_turn" => {
-                let params: RevertTurnParams = parse_params(request.params.clone())?;
-                let result = self.revert_turn(params).await?;
-                Ok(serde_json::to_value(result)?)
-            }
-            // Destructive "revert to here": truncate the conversation, roll back
-            // the removed turns' files, and return the message for re-editing.
-            "session.revert_to" => {
-                let params: RevertToParams = parse_params(request.params.clone())?;
-                let result = self.revert_to(params).await?;
+            // Remove one user turn, roll back only its file changes, and return
+            // the message for re-editing. Later turns stay untouched.
+            "session.revert" => {
+                let params: RevertParams = parse_params(request.params.clone())?;
+                let result = self.revert(params).await?;
                 Ok(serde_json::to_value(result)?)
             }
             "session.undo" | "session.redo" => {

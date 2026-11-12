@@ -1,5 +1,13 @@
 use super::*;
 
+/// What reverting one turn's files changed. Shared by the internal rollback so
+/// the public result can add the conversation bookkeeping.
+struct TurnFileRevert {
+    files_reverted: usize,
+    files_skipped: usize,
+    warnings: Vec<String>,
+}
+
 impl Daemon {
     /// True while a turn is registered or the persisted status says so. The
     /// two disagree briefly around a turn boundary: `turn.completed` is emitted
@@ -1874,28 +1882,13 @@ impl Daemon {
         Ok(result)
     }
 
-    /// Undo only the file changes made by the turn that starts at `at_seq`,
-    /// then append a marker event. Like `git revert`, the original turn stays
-    /// in the log; the record only says what was undone.
-    pub(super) async fn revert_turn(&self, params: RevertTurnParams) -> Result<RevertTurnResult> {
-        let mut result = self.revert_turn_files(&params).await?;
-        if let Err(err) = self.record_revert(&params.session_id, &result) {
-            result
-                .warnings
-                .push(format!("could not record the revert: {err:#}"));
-        }
-        Ok(result)
-    }
-
-    /// Drop a user message and everything after it, roll back the files those
-    /// turns wrote, and hand the message back for editing.
+    /// Remove one user turn and roll back only the file changes it made.
     ///
-    /// This is the destructive "revert to here": the removed range is hidden in
-    /// the store (`events.undone`), so a reload shows truncated history rather
-    /// than a filtered view. Files are rolled back turn by turn, newest first,
-    /// so each turn still sees the post-image it produced; a turn whose file was
-    /// edited since is skipped and listed rather than overwritten.
-    pub(super) async fn revert_to(&self, params: RevertToParams) -> Result<RevertToResult> {
+    /// The turn does not have to be the newest: later turns stay visible and
+    /// keep their own changes. Files are rolled back before the history changes,
+    /// so a failure leaves the turn visible and the user can retry. The removed
+    /// range is hidden in the store, so a reload shows the shorter history.
+    pub(super) async fn revert(&self, params: RevertParams) -> Result<RevertResult> {
         let session = self.require_session(&params.session_id)?;
 
         // Busy guard: a queued or running task would keep writing the files the
@@ -1923,16 +1916,16 @@ impl Daemon {
             ));
         }
 
-        // A message already gone is a clear no-op, not an error: the window it
-        // named was reverted (or undone) before.
+        // A turn already gone is a clear no-op, not an error: it was reverted
+        // (or undone) before.
         let Some(event) = self.store.event_at(&session.id, params.at_seq)? else {
-            return Ok(RevertToResult {
+            return Ok(RevertResult {
                 at_seq: params.at_seq,
                 message: String::new(),
+                already_gone: true,
                 events_removed: 0,
                 files_reverted: 0,
-                not_rolled_back: Vec::new(),
-                already_gone: true,
+                files_skipped: 0,
                 commits: Vec::new(),
                 warnings: vec![format!(
                     "e{} is no longer in this session; nothing was reverted",
@@ -1940,23 +1933,35 @@ impl Daemon {
                 )],
             });
         };
+        if event.kind != EventKind::UserMessage {
+            return Err(rpc(
+                "invalid_params",
+                format!(
+                    "e{} is not a user turn in session {}",
+                    params.at_seq, session.id
+                ),
+            ));
+        }
         let message = serde_json::from_value::<UserMessagePayload>(event.payload)
             .map(|payload| payload.text)
             .unwrap_or_default();
 
-        // Commits are never rewritten. Two things count: a commit the
-        // integration queue already merged for this session, and a `git commit`
-        // the removed turns themselves ran. The first is a global fact about
-        // the session; the second only matters because the window contains it.
+        // The turn ends just before the next visible user message.
+        let next = self
+            .store
+            .next_visible_user_turn(&session.id, params.at_seq)?;
+
+        // Commits inside this turn are never rewritten. Check only this turn's
+        // window: later turns are not being removed.
         let mut commits = Vec::new();
-        if let Some(sha) = self.store.merged_commit_for_session(&session.id)? {
-            commits.push(sha);
-        }
         for event in self.store.events_after_kind(
             &session.id,
             params.at_seq.saturating_sub(1),
             EventKind::ToolCall,
         )? {
+            if next.is_some_and(|next| event.seq >= next) {
+                break;
+            }
             let Ok(call) = serde_json::from_value::<ToolCallPayload>(event.payload) else {
                 continue;
             };
@@ -1977,122 +1982,56 @@ impl Daemon {
             return Err(rpc(
                 "commit_in_window",
                 format!(
-                    "the removed turns contain commit {}; eix never rewrites history. \
-                     Retry with allow_commit_window to truncate the conversation and leave \
+                    "this turn contains commit {}; eix never rewrites history. \
+                     Retry with allow_commit_window to remove the turn and leave \
                      those files as they are",
                     commits.join(", ")
                 ),
             ));
         }
 
-        // A window holding a commit truncates the conversation but leaves every
-        // file alone: rolling its files back would rewrite the tree underneath a
-        // commit, which eix never does.
+        // Serialize with rewind/undo, and use one round for the file snapshot
+        // and the hidden events so a single `/redo` restores both.
+        let _rewind_guard = self.rewind_lock.lock().await;
+        let round = self.store.next_rewind_round(&session.id)?;
+
+        // A turn holding a commit is removed from the conversation but its
+        // files are left alone: rolling them back would rewrite the tree
+        // underneath a commit, which eix never does.
         let mut files_reverted = 0usize;
-        let mut not_rolled_back = Vec::new();
+        let mut files_skipped = 0usize;
         let mut warnings = Vec::new();
         if commits.is_empty() {
-            // Roll back each removed turn, newest first: the later turn's files
-            // are still in the state that turn left, so its own three-way check
-            // is the one that decides, and the earlier turn then finds its own
-            // post-image.
-            let mut turns = Vec::new();
-            let mut seq = Some(params.at_seq);
-            while let Some(at) = seq {
-                turns.push(at);
-                seq = self.store.next_visible_user_turn(&session.id, at)?;
-            }
-            for at in turns.iter().rev() {
-                match self
-                    .revert_turn_files(&RevertTurnParams {
-                        session_id: session.id.clone(),
-                        at_seq: *at,
-                    })
-                    .await
-                {
-                    Ok(result) => {
-                        files_reverted += result.files_reverted;
-                        not_rolled_back.extend(result.warnings);
-                    }
-                    Err(err) => {
-                        // One unreadable turn must not abort the truncation: the
-                        // conversation still has to match what the user asked
-                        // for, and the file is reported instead of silently kept.
-                        not_rolled_back.push(format!("e{at}: {err:#}"));
-                    }
-                }
-            }
+            let files = self
+                .revert_turn_files(&session.id, params.at_seq, round)
+                .await?;
+            files_reverted = files.files_reverted;
+            files_skipped = files.files_skipped;
+            warnings = files.warnings;
         } else {
-            not_rolled_back.extend(commits.iter().map(|sha| {
-                format!("commit {sha} is in the removed window; its files were not touched")
-            }));
             warnings.push(format!(
-                "commit {} was not rewritten; the conversation was truncated but its files were left as they are",
+                "commit {} was not rewritten; the turn was removed but its files were left as they are",
                 commits.join(", ")
             ));
         }
 
-        // Truncate only after the files are settled: a failure above leaves the
-        // conversation intact so the user can retry.
-        let _rewind_guard = self.rewind_lock.lock().await;
-        let round = self.store.next_rewind_round(&session.id)?;
-        let events_removed = self.store.rewind_to(&session.id, params.at_seq, round)?;
+        // Hide only this turn, leaving later turns visible. Done after the files
+        // are settled so a failure above leaves the conversation intact.
+        let events_removed = self
+            .store
+            .hide_range(&session.id, params.at_seq, next, round)?;
         self.emit_session(&self.require_session(&session.id)?);
 
-        Ok(RevertToResult {
+        Ok(RevertResult {
             at_seq: params.at_seq,
             message,
+            already_gone: false,
             events_removed,
             files_reverted,
-            not_rolled_back,
-            already_gone: false,
+            files_skipped,
             commits,
             warnings,
         })
-    }
-
-    /// Append the transcript marker for a completed revert. This is chat
-    /// metadata, so it does not change provider context or hide the turn.
-    pub(super) fn record_revert(&self, session_id: &str, result: &RevertTurnResult) -> Result<()> {
-        let prompt = self
-            .store
-            .event_at(session_id, result.at_seq)?
-            .and_then(|event| {
-                serde_json::from_value::<UserMessagePayload>(event.payload)
-                    .ok()
-                    .map(|payload| payload.text)
-            })
-            .map(|text| {
-                let text = text.trim();
-                if text.is_empty() {
-                    "[image]".to_string()
-                } else {
-                    eix_core::truncate_ellipsis(text.lines().next().unwrap_or(text), 80)
-                }
-            });
-        let mut text = match prompt {
-            Some(prompt) => format!("reverted e{} · \"{prompt}\"", result.at_seq),
-            None => format!("reverted e{}", result.at_seq),
-        };
-        if result.files_reverted > 0 {
-            text.push_str(&format!(" · {} file(s) restored", result.files_reverted));
-        } else {
-            text.push_str(" · no files changed");
-        }
-        if result.files_skipped > 0 {
-            text.push_str(&format!(" · {} file(s) left as-is", result.files_skipped));
-        }
-        let payload = payload(&RevertPayload {
-            at_seq: result.at_seq,
-            text,
-            files_reverted: result.files_reverted,
-            files_skipped: result.files_skipped,
-        });
-        let event = self
-            .store
-            .append_event(session_id, EventKind::Revert, payload)?;
-        self.emit_event(&event);
-        Ok(())
     }
 
     /// Undo only the file changes made by the turn that starts at `at_seq`.
@@ -2100,31 +2039,29 @@ impl Daemon {
     /// Later turns are left alone: the turn's diff is rebuilt from its
     /// snapshots and reverse-applied hunk by hunk, and any hunk that no longer
     /// matches the current file is skipped with a warning.
-    pub(super) async fn revert_turn_files(
+    async fn revert_turn_files(
         &self,
-        params: &RevertTurnParams,
-    ) -> Result<RevertTurnResult> {
-        let session = self.require_session(&params.session_id)?;
+        session_id: &str,
+        at_seq: u64,
+        round: i64,
+    ) -> Result<TurnFileRevert> {
+        let session = self.require_session(session_id)?;
         if session.status.is_busy() {
             return Err(rpc(
                 "busy",
                 format!("session {} is {}", session.id, session.status.as_str()),
             ));
         }
-        if !self
-            .store
-            .is_visible_user_turn(&session.id, params.at_seq)?
-        {
+        if !self.store.is_visible_user_turn(&session.id, at_seq)? {
             return Err(rpc(
                 "invalid_params",
                 format!(
-                    "e{} is not a visible user turn in session {}",
-                    params.at_seq, session.id
+                    "e{at_seq} is not a visible user turn in session {}",
+                    session.id
                 ),
             ));
         }
-        let mut result = RevertTurnResult {
-            at_seq: params.at_seq,
+        let mut result = TurnFileRevert {
             files_reverted: 0,
             files_skipped: 0,
             warnings: Vec::new(),
@@ -2136,9 +2073,7 @@ impl Daemon {
             return Ok(result);
         }
 
-        let next = self
-            .store
-            .next_visible_user_turn(&session.id, params.at_seq)?;
+        let next = self.store.next_visible_user_turn(&session.id, at_seq)?;
         let end = next.unwrap_or(u64::MAX);
 
         // Snapshots taken before this turn's writes, oldest first. The first
@@ -2147,11 +2082,7 @@ impl Daemon {
         let mut skipped_files = 0usize;
         for event in self
             .store
-            .events_after_kind_async(
-                &session.id,
-                params.at_seq.saturating_sub(1),
-                EventKind::Snapshot,
-            )
+            .events_after_kind_async(&session.id, at_seq.saturating_sub(1), EventKind::Snapshot)
             .await?
         {
             if event.seq >= end {
@@ -2186,8 +2117,8 @@ impl Daemon {
         }
         if pre_files.is_empty() {
             result.warnings.push(format!(
-                "no snapshots cover e{}; its files changed outside tool calls and were left as they are",
-                params.at_seq
+                "no snapshots cover e{at_seq}; its files changed outside tool calls and were left as they are",
+
             ));
             return Ok(result);
         }
@@ -2200,7 +2131,7 @@ impl Daemon {
         let mut post_files: BTreeMap<PathBuf, (String, bool)> = BTreeMap::new();
         let after = match next {
             Some(seq) => seq.saturating_sub(1),
-            None => params.at_seq,
+            None => at_seq,
         };
         for event in self
             .store
@@ -2331,10 +2262,9 @@ impl Daemon {
             return Ok(result);
         }
 
-        // Serialize with rewind/undo so the redo snapshot and round line up,
-        // then capture the current tree before changing it.
-        let _rewind_guard = self.rewind_lock.lock().await;
-        let round = self.store.next_rewind_round(&session.id)?;
+        // The caller holds the rewind lock and chose the round, so the redo
+        // snapshot lines up with the hidden events. Capture the current tree
+        // before changing it.
         let (redo_snapshot, capture_warning) = {
             let _guard = self.snapshot_lock.lock().await;
             let call_id = format!("revert-{}", Uuid::new_v4());

@@ -1179,35 +1179,15 @@ mandatory shape; read that module for the fields.
 
 Payload owned by `crates/eix-core/src/protocol.rs`; fetch it with the method or read the module.
 
-### `session.revert_turn`
+### `session.revert`
 
-Undo only the file changes one user turn made. Scope: `submit`. Mutating.
-
-```bash
-curl -s "$EIX/rpc" \
-  -H "Authorization: Bearer $EIX_TOKEN" \
-  -H 'content-type: application/json' \
-  -d '{"id":1,"jsonrpc":"2.0","method":"session.revert_turn","params":{}}'
-```
-
-**Parameters**
-
-Not declared here: the payload is owned by `crates/eix-core/src/protocol.rs`. The example above shows only the
-mandatory shape; read that module for the fields.
-
-**Response**
-
-Payload owned by `crates/eix-core/src/protocol.rs`; fetch it with the method or read the module.
-
-### `session.revert_to`
-
-Drop a user message and everything after it, rolling back their files and returning the message for editing. Scope: `submit`. Mutating.
+Remove one user turn, roll back only its file changes, and return the message for editing; later turns stay untouched. Scope: `submit`. Mutating.
 
 ```bash
 curl -s "$EIX/rpc" \
   -H "Authorization: Bearer $EIX_TOKEN" \
   -H 'content-type: application/json' \
-  -d '{"id":1,"jsonrpc":"2.0","method":"session.revert_to","params":{}}'
+  -d '{"id":1,"jsonrpc":"2.0","method":"session.revert","params":{}}'
 ```
 
 **Parameters**

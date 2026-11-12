@@ -1290,7 +1290,7 @@ fn revert_command_searches_user_history_and_reverts_one_turn() {
     assert!(picker.items[0].label.contains("third request"));
     assert!(!drain_commands(&mut rx)
         .iter()
-        .any(|command| matches!(command, Command::RevertTurn { .. })));
+        .any(|command| matches!(command, Command::Revert { .. })));
 
     // Typing searches the prompt text, not just the sequence number.
     app.picker.as_mut().unwrap().query = "second".into();
@@ -1299,11 +1299,23 @@ fn revert_command_searches_user_history_and_reverts_one_turn() {
     app.picker.as_mut().unwrap().selected = 0;
     app.picker_enter(PickerKind::Revert, &tx);
 
+    // The turn is removed, so the picker only asks for confirmation first.
+    assert!(drain_commands(&mut rx).is_empty());
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::RevertConfirm)
+    );
+    assert_eq!(app.pending_message_seq, Some(3));
+    app.status.clear();
+    app.picker.as_mut().unwrap().selected = 1;
+    app.picker_enter(PickerKind::RevertConfirm, &tx);
+
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
-        Command::RevertTurn {
+        Command::Revert {
             session_id,
             at_seq: 3,
+            ..
         } if session_id == "s1"
     )));
     assert!(app.picker.is_none());
@@ -1315,25 +1327,39 @@ fn revert_command_accepts_a_sequence_or_history_index() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
 
-    // The second-newest user message is e3.
+    // The second-newest user message is e3. Naming it still confirms first.
     assert!(app.handle_command_text("/revert 2", &tx, true));
+    assert!(!drain_commands(&mut rx)
+        .iter()
+        .any(|command| matches!(command, Command::Revert { .. })));
+    assert_eq!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::RevertConfirm)
+    );
+    assert_eq!(app.pending_message_seq, Some(3));
+    app.picker.as_mut().unwrap().selected = 1;
+    app.picker_enter(PickerKind::RevertConfirm, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
-        Command::RevertTurn {
+        Command::Revert {
             session_id,
             at_seq: 3,
+            ..
         } if session_id == "s1"
     )));
 
     assert!(app.handle_command_text("/revert e1", &tx, true));
+    assert_eq!(app.pending_message_seq, Some(1));
+    app.picker.as_mut().unwrap().selected = 1;
+    app.picker_enter(PickerKind::RevertConfirm, &tx);
     assert!(drain_commands(&mut rx)
         .iter()
-        .any(|command| matches!(command, Command::RevertTurn { at_seq: 1, .. })));
+        .any(|command| matches!(command, Command::Revert { at_seq: 1, .. })));
 
     assert!(app.handle_command_text("/revert 99", &tx, true));
     assert!(!drain_commands(&mut rx)
         .iter()
-        .any(|command| matches!(command, Command::RevertTurn { .. })));
+        .any(|command| matches!(command, Command::Revert { .. })));
     assert!(app
         .error
         .as_deref()

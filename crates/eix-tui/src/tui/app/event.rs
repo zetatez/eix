@@ -1368,21 +1368,14 @@ impl App {
                 }
                 self.open_or_focus_session_id(result.session.id, tx);
             }
-            Event::Reverted { session_id, note } => {
-                // Only the working tree changed, so the transcript stays as it
-                // is and the panes do not need to reattach.
-                if self.views.iter().any(|view| view.session.id == session_id) {
-                    self.status = note;
-                }
-            }
-            Event::RevertedTo {
+            Event::Reverted {
                 session_id,
                 note,
                 message,
             } => {
-                // The conversation was truncated in the store, so reattach to
-                // show the shorter history, and put the removed message back in
-                // the prompt (cursor at the end, insert mode) for editing.
+                // The turn was removed from the store, so reattach to show the
+                // shorter history, and put the removed message back in the
+                // prompt (cursor at the end, insert mode) for editing.
                 if let Some(index) = self
                     .views
                     .iter()

@@ -580,13 +580,8 @@ pub fn specs() -> Vec<MethodSpec> {
             P,
         ),
         u(
-            "session.revert_turn",
-            "Undo only the file changes one user turn made.",
-            P,
-        ),
-        u(
-            "session.revert_to",
-            "Drop a user message and everything after it, rolling back their files and returning the message for editing.",
+            "session.revert",
+            "Remove one user turn, roll back only its file changes, and return the message for editing; later turns stay untouched.",
             P,
         ),
         u(
@@ -2183,7 +2178,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 110, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 109, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

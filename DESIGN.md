@@ -151,14 +151,16 @@ running 为逐帧旋转的 opencode
   `restored = false` 表示有快照恢复失败或文件缺失；被保留策略 prune 的旧快照、快照上限之外的大文件、
   以及 eix 之外的改动都无法察觉，`warnings` 里逐条说明，绝不假装成功。
 - busy 的 session 拒绝 rewind（`session_busy`）。
-- **turn 级 revert**：`session.revert_turn {session_id, at_seq}` 只撤销 `at_seq` 这一条提问引入的
-  文件改动，保留后续 turn 的改动与全部对话。daemon 用该 turn 内的快照还原 pre-image，用「之后
-  第一个提到该文件的快照」还原 turn 结束时的 post-image，再把 `pre -> post` 的 diff 反向套用到
-  当前文件；hunk 在当前文件里不再唯一匹配（后续改动重叠）时跳过并告警，绝不覆盖。
+- **turn 级 revert**：`session.revert {session_id, at_seq}` 删除 `at_seq` 这一条提问及其回复，
+  并只撤销该 turn 引入的文件改动；该 turn 不必是最后一条，后续 turn 及其文件改动全部保留。
+  daemon 用该 turn 内的快照还原 pre-image，用「之后第一个提到该文件的快照」还原 turn 结束时的
+  post-image，再把 `pre -> post` 的 diff 反向套用到当前文件；hunk 在当前文件里不再唯一匹配
+  （后续改动重叠）时跳过并告警，绝不覆盖。对话通过 `events.undone` 隐藏，重新加载后仍是被删短
+  的历史。被删的 user message 原文随结果返回，TUI 放回输入框供编辑。
   写文件前先抓整个工作区快照并记录 undo round，`/redo` 可恢复。旧 turn 的快照被 prune 后无法 revert。
-- `/revert` 打开可搜索的用户输入历史 picker，选中某条后调用 `session.revert_turn`。它像
-  `git revert` 一样**只追加记录**：原 user message 与后续对话都不隐藏，daemon 追加一条
-  `revert` 事件作为标记（payload 含 `at_seq` 与摘要），transcript 显示 `↩ reverted eN · "…"`。
+- `/revert` 打开可搜索的用户输入历史 picker，选中某条后先确认，再调用 `session.revert`。
+  包含 commit 的 turn 默认拒绝回退文件（`commit_in_window`），显式 `allow_commit_window` 才只删
+  对话、不动文件；eix 永不改写历史。
 - 已实现（2026-10-18）：`session.fork` 仅复制历史，`session.rewind` 组合 fork + 快照回滚；
   CLI `eix rewind [--session ID] [--at SEQ] [--name NAME]` 走 rewind，`F` / `f` 仍是纯 fork。
   fork 默认共享源工作区；只有显式 `worktree: true` / `--worktree` 才同时起 worktree（见下）。
@@ -832,7 +834,7 @@ system 一行是唯一的例外：系统提示**从不截断**。它描述 agent
 
 - `hello`（版本握手）
 - `auth {token}`（仅 TCP：必须是第一个请求）
-- `session.list|create|attach|detach|rename|archive|delete|fork|rewind|revert_turn`
+- `session.list|create|attach|detach|rename|archive|delete|fork|rewind|revert`
 - `session.export|import`、`session.timeline|rewind_to|undo|redo|todos`
 - `session.diff`、`doctor.report`、`config.reload`、`context.info`
 - `session.worktree.create {session_id, name?}`
@@ -1074,7 +1076,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/archive` | 归档当前 session（从 picker/列表隐藏，事件保留） |
 | `/delete` | 立即删除当前 session（不再二次确认） |
 | `/rewind [n\|both\|chat\|files]` | 回滚到第 n 个 user turn（从最新倒数）或 `e<seq>`：`both` 隐藏对话并回滚工作区文件，`chat` 只隐藏对话，`files` 只恢复文件；不带参数打开 checkpoint picker，选中后再选范围。`/undo` 是兼容别名 |
-| `/revert [n\|e\<seq>]` | 打开可搜索的用户输入历史 picker，选中后只撤销该次提问引入的文件改动，后续提问与全部对话保留；追加 `revert` 标记事件（不改写历史）。带参数时直接按倒数序号或 `e<seq>` 定位 |
+| `/revert [n\|e\<seq>]` | 打开可搜索的用户输入历史 picker，选中并确认后删除该次提问及其回复，只回退它引入的文件改动；后续提问与全部对话保留，原文放回输入框。带参数时直接按倒数序号或 `e<seq>` 定位并确认 |
 | `/redo` | 恢复最近一次 rewind 隐藏的对话和/或文件 |
 | `/context [all]` | 在 overlay 中显示 token 总量/预算、各 sector 占用和自动裁剪数；`all` 附带逐条 entry |
 | `/effort [low\|medium\|high]` | 不带参数打开 low/medium/high picker 并预选当前档位；带参数直接设置当前 session 的 reasoning effort |

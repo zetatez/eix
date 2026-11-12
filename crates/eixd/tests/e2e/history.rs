@@ -375,8 +375,8 @@ async fn undo_and_redo_restore_workspace_files() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn revert_to_refuses_while_a_turn_is_still_running() -> anyhow::Result<()> {
-    let root = temp_dir("revert-to-busy");
+async fn revert_refuses_while_a_turn_is_still_running() -> anyhow::Result<()> {
+    let root = temp_dir("revert-busy");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "alpha\nbeta\n")?;
@@ -427,7 +427,7 @@ async fn revert_to_refuses_while_a_turn_is_still_running() -> anyhow::Result<()>
         .await?;
     let error = client
         .request_error(
-            "session.revert_to",
+            "session.revert",
             json!({"session_id": session_id, "at_seq": first}),
         )
         .await?;
@@ -477,8 +477,8 @@ async fn git_commit_provider(listener: TcpListener) {
 }
 
 #[tokio::test]
-async fn revert_to_never_rewrites_a_window_that_contains_a_commit() -> anyhow::Result<()> {
-    let root = temp_dir("revert-to-commit");
+async fn revert_never_rewrites_a_turn_that_contains_a_commit() -> anyhow::Result<()> {
+    let root = temp_dir("revert-commit");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "alpha\n")?;
@@ -501,7 +501,10 @@ async fn revert_to_never_rewrites_a_window_that_contains_a_commit() -> anyhow::R
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "commit", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "revert-commit", "cwd": dir}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 
@@ -524,10 +527,10 @@ async fn revert_to_never_rewrites_a_window_that_contains_a_commit() -> anyhow::R
         .expect("user event")
         .seq;
 
-    // Without explicit consent the whole revert stops: no truncation either.
+    // Without explicit consent the whole revert stops: nothing is removed.
     let error = client
         .request_error(
-            "session.revert_to",
+            "session.revert",
             json!({"session_id": session_id, "at_seq": at_seq}),
         )
         .await?;
@@ -541,11 +544,11 @@ async fn revert_to_never_rewrites_a_window_that_contains_a_commit() -> anyhow::R
         .iter()
         .any(|event| event.kind == EventKind::UserMessage));
 
-    // With consent it truncates the conversation but leaves the commit and its
-    // files exactly as they are.
+    // With consent it removes the turn but leaves the commit and its files
+    // exactly as they are.
     let reverted: Value = client
         .request(
-            "session.revert_to",
+            "session.revert",
             json!({
                 "session_id": session_id,
                 "at_seq": at_seq,
@@ -569,9 +572,8 @@ async fn revert_to_never_rewrites_a_window_that_contains_a_commit() -> anyhow::R
 }
 
 #[tokio::test]
-async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() -> anyhow::Result<()>
-{
-    let root = temp_dir("revert-to");
+async fn revert_removes_the_turn_rolls_back_files_and_returns_the_message() -> anyhow::Result<()> {
+    let root = temp_dir("revert-last");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "alpha\nbeta\n")?;
@@ -590,7 +592,7 @@ async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() 
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "revert-to", "cwd": dir}))
+        .request("session.create", json!({"name": "revert-last", "cwd": dir}))
         .await?;
     let session_id = created.session.id.clone();
 
@@ -623,7 +625,7 @@ async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() 
     // write is rolled back, and the text comes back for editing.
     let reverted: Value = client
         .request(
-            "session.revert_to",
+            "session.revert",
             json!({"session_id": session_id, "at_seq": user_seqs[1]}),
         )
         .await?;
@@ -635,13 +637,7 @@ async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() 
         "{reverted}"
     );
     assert_eq!(reverted["files_reverted"], 1, "{reverted}");
-    assert!(
-        reverted["not_rolled_back"]
-            .as_array()
-            .map(|rows| rows.is_empty())
-            .unwrap_or(true),
-        "{reverted}"
-    );
+    assert_eq!(reverted["files_skipped"], 0, "{reverted}");
     // Only the removed turn's write is undone; the first turn's stays.
     assert_eq!(
         std::fs::read_to_string(dir.join("out.txt"))?,
@@ -667,7 +663,7 @@ async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() 
     // A second revert of the same message is a no-op, not an error.
     let again: Value = client
         .request(
-            "session.revert_to",
+            "session.revert",
             json!({"session_id": session_id, "at_seq": user_seqs[1]}),
         )
         .await?;
@@ -685,8 +681,8 @@ async fn revert_to_truncates_history_rolls_back_files_and_returns_the_message() 
 }
 
 #[tokio::test]
-async fn revert_turn_keeps_later_turns_changes() -> anyhow::Result<()> {
-    let root = temp_dir("revert-turn");
+async fn revert_removes_one_turn_and_keeps_later_turns() -> anyhow::Result<()> {
+    let root = temp_dir("revert-middle");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "alpha\nbeta\n")?;
@@ -705,7 +701,10 @@ async fn revert_turn_keeps_later_turns_changes() -> anyhow::Result<()> {
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "revert-turn", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "revert-middle", "cwd": dir}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 
@@ -734,14 +733,21 @@ async fn revert_turn_keeps_later_turns_changes() -> anyhow::Result<()> {
         "ALPHA\nBETA\n"
     );
 
-    // Undo only the first turn: the second turn's line stays as it is.
+    // Remove only the first turn: its files go back, the second turn's line
+    // stays as it is.
     let reverted: Value = client
         .request(
-            "session.revert_turn",
+            "session.revert",
             json!({"session_id": session_id, "at_seq": user_seqs[0]}),
         )
         .await?;
     assert_eq!(reverted["at_seq"], user_seqs[0]);
+    assert_eq!(reverted["message"], "first turn");
+    assert_eq!(reverted["already_gone"], false);
+    assert!(
+        reverted["events_removed"].as_u64().unwrap_or(0) > 0,
+        "{reverted}"
+    );
     assert_eq!(reverted["files_reverted"], 1, "{reverted}");
     assert_eq!(reverted["files_skipped"], 0, "{reverted}");
     assert_eq!(
@@ -749,41 +755,46 @@ async fn revert_turn_keeps_later_turns_changes() -> anyhow::Result<()> {
         "alpha\nBETA\n"
     );
 
-    // The conversation is untouched: both user messages are still visible.
+    // Only that turn disappeared: the second turn and its files stay visible.
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
         .await?;
+    assert!(
+        !attached
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::UserMessage
+                && event.payload["text"] == "first turn"),
+        "the reverted turn must not survive a reload"
+    );
     assert!(attached.events.iter().any(
         |event| event.kind == EventKind::UserMessage && event.payload["text"] == "second turn"
     ));
-    // Like `git revert`, the only new record is an append-only marker.
-    let marker = attached
-        .events
-        .iter()
-        .find(|event| event.kind == EventKind::Revert)
-        .expect("revert marker");
-    assert_eq!(marker.payload["at_seq"], user_seqs[0]);
-    assert_eq!(marker.payload["files_reverted"], 1);
-    assert_eq!(marker.payload["files_skipped"], 0);
-    let text = marker.payload["text"].as_str().unwrap_or_default();
-    assert!(text.contains("first turn"), "{text}");
-    assert!(text.contains("1 file(s) restored"), "{text}");
+
+    // One redo restores both the hidden turn and the files it rolled back.
+    let _: Value = client
+        .request("session.redo", json!({"session_id": session_id}))
+        .await?;
     assert_eq!(
-        marker.seq,
+        std::fs::read_to_string(dir.join("out.txt"))?,
+        "ALPHA\nBETA\n"
+    );
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
         attached
             .events
             .iter()
-            .map(|event| event.seq)
-            .max()
-            .unwrap_or(0),
-        "the marker must be appended at the end"
+            .any(|event| event.kind == EventKind::UserMessage
+                && event.payload["text"] == "first turn")
     );
 
     // Reverting an assistant event is not a turn checkpoint.
     assert!(client
         .request::<Value>(
-            "session.revert_turn",
-            json!({"session_id": session_id, "at_seq": user_seqs[0] + 1}),
+            "session.revert",
+            json!({"session_id": session_id, "at_seq": user_seqs[1] + 1}),
         )
         .await
         .is_err());

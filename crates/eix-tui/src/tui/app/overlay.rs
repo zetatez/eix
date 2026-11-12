@@ -1303,17 +1303,11 @@ impl App {
                 let Some(value) = value else {
                     return;
                 };
-                self.picker = None;
-                let Some(session_id) = self.focused_session_id() else {
-                    return;
-                };
                 match value.parse::<u64>() {
                     Ok(seq) => {
-                        let _ = tx.send(Command::RevertTurn {
-                            session_id,
-                            at_seq: seq,
-                        });
-                        self.status = format!("reverting e{seq}…");
+                        // Destructive, so ask before removing the turn.
+                        self.pending_message_seq = Some(seq);
+                        self.open_picker(PickerKind::RevertConfirm, tx);
                     }
                     Err(_) => self.error = Some("invalid user message".into()),
                 }
@@ -1341,15 +1335,11 @@ impl App {
                     return;
                 };
                 match action.as_str() {
+                    // Destructive, so it asks first: the turn is removed and
+                    // only its file changes are rolled back.
                     "revert" => {
-                        let _ = tx.send(Command::RevertTurn { session_id, at_seq });
-                        self.status = format!("reverting only e{at_seq}'s file changes…");
-                    }
-                    // Destructive, so it asks first: the message, everything
-                    // after it and their file changes all go away.
-                    "revert-to" => {
                         self.pending_message_seq = Some(at_seq);
-                        self.open_picker(PickerKind::RevertTo, tx);
+                        self.open_picker(PickerKind::RevertConfirm, tx);
                     }
                     "fork" => self.fork_focused(tx, Some(at_seq)),
                     "rewind" => {
@@ -1437,7 +1427,7 @@ impl App {
             }
             // Destructive and confirmed: `cancel` is a real row so Esc is not
             // the only way out of a mis-click.
-            PickerKind::RevertTo => {
+            PickerKind::RevertConfirm => {
                 let at_seq = self.pending_message_seq.take();
                 self.picker = None;
                 let (Some(at_seq), Some(value), Some(session_id)) =
@@ -1445,16 +1435,16 @@ impl App {
                 else {
                     return;
                 };
-                if value != "revert-to" {
+                if value != "revert" {
                     self.status = "revert cancelled".into();
                     return;
                 }
-                let _ = tx.send(Command::RevertTo {
+                let _ = tx.send(Command::Revert {
                     session_id,
                     at_seq,
                     allow_commit_window: false,
                 });
-                self.status = format!("reverting to e{at_seq}…");
+                self.status = format!("reverting e{at_seq}…");
             }
             // A help row is prose: there is nothing to insert or run, so
             // picking one just closes the list.
@@ -1670,12 +1660,14 @@ impl App {
                 "fork before a message · {} user message(s)",
                 picker.items.len() - 1
             );
-        } else if kind == PickerKind::RevertTo {
-            // Destructive, so the confirmation names what it deletes instead of
+        } else if kind == PickerKind::RevertConfirm {
+            // Destructive, so the confirmation names what it removes instead of
             // asking a bare yes/no.
-            picker.set_items(revert_to_confirm_items(self.pending_message_seq));
+            picker.set_items(revert_confirm_items(self.pending_message_seq));
             self.status = match self.pending_message_seq {
-                Some(seq) => format!("revert to e{seq}? this removes it and everything after it"),
+                Some(seq) => {
+                    format!("revert e{seq}? this removes the turn and rolls back its files")
+                }
                 None => "revert: no user message selected".into(),
             };
         } else if kind == PickerKind::MessageActions {

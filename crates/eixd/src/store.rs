@@ -1922,6 +1922,32 @@ impl Store {
         Ok(count)
     }
 
+    /// Hide every visible event in `start..end` under `round`. `None` hides
+    /// through the end of the log. Used to remove one turn without touching the
+    /// turns that follow it.
+    pub fn hide_range(&self, id: &str, start: u64, end: Option<u64>, round: i64) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let count = match end {
+            Some(end) => tx.execute(
+                "UPDATE events SET undone = ?1
+                 WHERE session_id = ?2 AND seq >= ?3 AND seq < ?4 AND undone = 0",
+                params![round, id, start, end],
+            )?,
+            None => tx.execute(
+                "UPDATE events SET undone = ?1
+                 WHERE session_id = ?2 AND seq >= ?3 AND undone = 0",
+                params![round, id, start],
+            )?,
+        };
+        tx.execute(
+            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
+            params![now_ms(), id],
+        )?;
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Restore the most recent rewind batch.
     pub fn redo_last_undo(&self, id: &str) -> Result<Option<usize>> {
         let Some(round) = self.last_rewind_round(id)? else {

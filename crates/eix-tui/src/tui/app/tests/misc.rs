@@ -1765,10 +1765,10 @@ fn ctrl_r_no_longer_changes_the_interrupt_policy() {
 }
 
 #[test]
-fn message_action_dialog_fits_its_four_rows() {
+fn message_action_dialog_fits_its_three_rows() {
     let area = Rect::new(0, 0, 100, 40);
-    let compact = search_dialog_rect_fitting(area, 4);
-    assert_eq!(compact.height, 8, "borders, search line and four rows");
+    let compact = search_dialog_rect_fitting(area, 3);
+    assert_eq!(compact.height, 7, "borders, search line and three rows");
     assert!(compact.height < search_dialog_rect(area).height);
     assert_eq!(compact.width, search_dialog_rect(area).width);
 
@@ -1777,10 +1777,10 @@ fn message_action_dialog_fits_its_four_rows() {
     app.pending_message_seq = Some(3);
     app.open_picker(PickerKind::MessageActions, &tx);
     render_text(&mut app, area.width, area.height);
-    assert_eq!(app.picker_row_areas.len(), 4);
+    assert_eq!(app.picker_row_areas.len(), 3);
     let first = app.picker_row_areas[0].0;
     assert_eq!(first.y, compact.y + 3);
-    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 3);
+    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 2);
 }
 
 #[test]
@@ -1802,7 +1802,7 @@ fn a_reverted_message_returns_to_the_prompt_verbatim_for_editing() {
     app.input.enter_insert();
 
     app.handle_event(
-        Event::RevertedTo {
+        Event::Reverted {
             session_id: "s1".into(),
             note: "reverted to e3".into(),
             message: "second turn\nwith a second line".into(),
@@ -1822,7 +1822,7 @@ fn a_reverted_message_returns_to_the_prompt_verbatim_for_editing() {
     let mut app = app_with_panes(&["s1"]);
     app.input.enter_normal();
     app.handle_event(
-        Event::RevertedTo {
+        Event::Reverted {
             session_id: "s1".into(),
             note: "reverted to e3".into(),
             message: "verbatim text".into(),
@@ -1837,7 +1837,7 @@ fn a_reverted_message_returns_to_the_prompt_verbatim_for_editing() {
     let mut app = app_with_panes(&["s1"]);
     app.input.set_text("half-typed");
     app.handle_event(
-        Event::RevertedTo {
+        Event::Reverted {
             session_id: "s1".into(),
             note: "reverted to e3".into(),
             message: String::new(),
