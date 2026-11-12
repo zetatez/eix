@@ -41,7 +41,9 @@ impl App {
         }
 
         let total_width = ui.available_width();
-        let column = (total_width - 48.0).clamp(320.0, 780.0);
+        // Use nearly the full pane on wide windows: the previous 780px cap left
+        // large empty gutters. Long lines are still easy to scan up to ~1280px.
+        let column = (total_width - 72.0).clamp(360.0, 1280.0);
         let gutter = ((total_width - column) / 2.0).max(0.0);
         let search = self.search.trim();
         let search = if search.is_empty() {
@@ -112,52 +114,65 @@ impl App {
                         .stick_to_bottom(view.follow)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            ui.add_space(8.0);
                             if view.has_more && search.is_empty() {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("↑  load older events")
-                                                .size(11.0)
-                                                .color(theme.muted),
+                                ui.vertical_centered(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("↑  Load older")
+                                                    .size(10.5)
+                                                    .color(theme.muted),
+                                            )
+                                            .fill(theme.raised.gamma_multiply(0.6))
+                                            .corner_radius(7),
                                         )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    load_older = true;
-                                }
+                                        .clicked()
+                                    {
+                                        load_older = true;
+                                    }
+                                });
                                 ui.add_space(4.0);
                             }
                             if start > 0 && search.is_empty() {
                                 let hidden = start;
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new(format!(
-                                                "↑  show {hidden} earlier event(s)"
-                                            ))
-                                            .size(11.0)
-                                            .color(theme.muted),
+                                ui.vertical_centered(|ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("↑  Show {hidden} earlier"))
+                                                    .size(10.5)
+                                                    .color(theme.muted),
+                                            )
+                                            .fill(theme.raised.gamma_multiply(0.6))
+                                            .corner_radius(7),
                                         )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    view.window =
-                                        view.window.saturating_add(TRANSCRIPT_WINDOW_STEP);
-                                }
+                                        .clicked()
+                                    {
+                                        view.window =
+                                            view.window.saturating_add(TRANSCRIPT_WINDOW_STEP);
+                                    }
+                                });
                                 ui.add_space(4.0);
                             }
                             if view.events.is_empty() {
-                                ui.add_space(40.0);
+                                ui.add_space(56.0);
                                 ui.vertical_centered(|ui| {
+                                    ui.label(RichText::new("◇").size(24.0).color(theme.dim));
+                                    ui.add_space(6.0);
                                     ui.label(
-                                        RichText::new("new session — send a prompt to begin")
-                                            .size(12.0)
+                                        RichText::new("Ready when you are")
+                                            .size(13.0)
+                                            .color(theme.muted),
+                                    );
+                                    ui.add_space(3.0);
+                                    ui.label(
+                                        RichText::new("Send a prompt below to begin this thread")
+                                            .size(11.0)
                                             .color(theme.dim),
                                     );
                                 });
-                                ui.add_space(40.0);
+                                ui.add_space(56.0);
                             }
 
                             // Virtualize on measured heights: off-screen blocks
@@ -373,17 +388,19 @@ fn draw_event(
             let Some(payload) = decode::<UserMessagePayload>(&event.payload) else {
                 return;
             };
-            ui.add_space(10.0);
+            ui.add_space(16.0);
             // Right-aligned bubble, like a chat client: the user's voice sits
             // apart from the assistant's prose.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 Frame::new()
-                    .fill(theme.raised)
-                    .stroke(Stroke::new(1.0_f32, theme.border))
+                    .fill(theme.accent_soft)
+                    .stroke(Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.22)))
                     .corner_radius(11)
                     .inner_margin(Margin::symmetric(13, 9))
                     .show(ui, |ui| {
-                        ui.set_max_width(560.0);
+                        // Chat-style bubble, but wide enough to use the column
+                        // instead of stranding the text in a narrow strip.
+                        ui.set_max_width((ui.available_width() * 0.8).clamp(320.0, 960.0));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                             if ui
                                 .add(
@@ -1090,6 +1107,7 @@ fn hunk_summary(ui: &mut Ui, theme: &Theme, hunks: &[HunkInfo]) {
 }
 
 fn meta_line(ui: &mut Ui, theme: &Theme, color: Color32, tag: &str, text: &str) {
+    ui.add_space(7.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new("•").size(8.0).color(color));
         ui.label(RichText::new(tag).size(10.5).strong().color(color));

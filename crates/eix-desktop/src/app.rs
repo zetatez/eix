@@ -739,7 +739,7 @@ impl App {
             return;
         }
         let Some(view) = self.current.as_ref() else {
-            self.set_error("no session is open; press Ctrl+N to create one");
+            self.set_error("no thread is open; press Ctrl+N to create one");
             return;
         };
         let session_id = view.session.id.clone();
@@ -841,7 +841,7 @@ impl App {
                 if let Some(view) = self.current.as_ref() {
                     if argument.trim().is_empty() {
                         self.overlay = Some(Overlay::TextPrompt(TextPromptState {
-                            title: "Rename session".into(),
+                            title: "Rename thread".into(),
                             value: view.session.name.clone(),
                             action: TextAction::Rename,
                         }));
@@ -877,9 +877,9 @@ impl App {
                         archived,
                     });
                     self.set_notice(if archived {
-                        "session archived"
+                        "thread archived"
                     } else {
-                        "session restored"
+                        "thread restored"
                     });
                 }
             }
@@ -933,7 +933,7 @@ impl App {
                 if let Some(view) = self.current.as_ref() {
                     let id = view.session.id.clone();
                     self.backend.send(Command::Export(id));
-                    self.set_notice("exporting session…");
+                    self.set_notice("exporting thread…");
                 }
             }
             "theme" => {
@@ -1249,7 +1249,7 @@ impl App {
             Event::Forked(session) => {
                 let id = session.id.clone();
                 self.upsert_session(session);
-                self.set_notice("session forked");
+                self.set_notice("thread forked");
                 self.select_session(&id);
             }
             Event::Diff { session_id, result } => {
@@ -1270,7 +1270,7 @@ impl App {
                         .current
                         .as_ref()
                         .map(|view| view.session.name.clone())
-                        .unwrap_or_else(|| "session".into());
+                        .unwrap_or_else(|| "thread".into());
                     let saved = save_export(&self.data_dir, &name, &json).ok();
                     if let Some(path) = saved.as_deref() {
                         self.set_notice(format!("exported to {path}"));
