@@ -25,6 +25,10 @@ pub struct Settings {
     /// Render ```mermaid fences with `mmdc` instead of plain code.
     #[serde(default = "default_true")]
     pub mermaid: bool,
+    /// Project keys collapsed in the rail. Kept here so the layout survives a
+    /// restart without teaching the daemon about local view state.
+    #[serde(default)]
+    pub collapsed_projects: Vec<String>,
 }
 
 fn default_theme() -> String {
@@ -48,6 +52,7 @@ impl Default for Settings {
             font_scale: default_font_scale(),
             default_model: None,
             mermaid: true,
+            collapsed_projects: Vec::new(),
         }
     }
 }

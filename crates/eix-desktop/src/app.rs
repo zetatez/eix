@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use eix_core::{
     ApprovalInfo, ApprovalRequiredPayload, AttachResult, ContextLedgerResult, Endpoint,
     Event as StoredEvent, EventKind, Goal, HelloResult, HunkInfo, InputQuestion,
-    InputRequiredPayload, InterruptPolicy, ModelInfo, ModelListResult, Session, SessionMode,
-    SessionStatus, TodoItem, WorkspaceDiffResult,
+    InputRequiredPayload, InterruptPolicy, ModelInfo, ModelListResult, Project, Session,
+    SessionMode, SessionStatus, TodoItem, WorkspaceDiffResult,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -333,6 +333,7 @@ pub enum Overlay {
     Delete(String),
     WorktreeRemove(WorktreeRemoveState),
     NewSession(NewSessionState),
+    OpenProject(ProjectPickerState),
     TextPrompt(TextPromptState),
     Image(ImageState),
     Settings(SettingsState),
@@ -393,6 +394,38 @@ pub struct NewSessionState {
     pub mode: SessionMode,
 }
 
+/// A tiny directory browser. Starting a thread in a directory is how a project
+/// comes into existence, so picking the folder is the project entry point.
+pub struct ProjectPickerState {
+    pub path: PathBuf,
+    /// Subdirectories of `path`, sorted for display.
+    pub entries: Vec<PathBuf>,
+    pub error: Option<String>,
+}
+
+impl ProjectPickerState {
+    pub fn refresh(&mut self) {
+        self.entries.clear();
+        self.error = None;
+        match std::fs::read_dir(&self.path) {
+            Ok(read) => {
+                for entry in read.flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        self.entries.push(path);
+                    }
+                }
+                self.entries.sort_by_key(|path| {
+                    path.file_name()
+                        .map(|name| name.to_string_lossy().to_lowercase())
+                        .unwrap_or_default()
+                });
+            }
+            Err(err) => self.error = Some(err.to_string()),
+        }
+    }
+}
+
 pub enum TextAction {
     Rename,
     Cwd,
@@ -413,6 +446,11 @@ pub struct App {
     pub connection: Connection,
     pub hello: Option<HelloResult>,
     pub sessions: Vec<Session>,
+    /// Projects reported by `session.list`. Empty on daemons that predate
+    /// projects, in which case the rail groups sessions by working directory.
+    pub projects: Vec<Project>,
+    /// Project keys whose thread list is collapsed. Persisted per machine.
+    pub collapsed_projects: HashSet<String>,
     pub current: Option<View>,
     pub drafts: HashMap<String, String>,
     pub composer: String,
@@ -475,6 +513,12 @@ impl App {
             connection: Connection::Connecting,
             hello: None,
             sessions: Vec::new(),
+            projects: Vec::new(),
+            collapsed_projects: settings
+                .collapsed_projects
+                .iter()
+                .cloned()
+                .collect::<HashSet<_>>(),
             current: None,
             drafts: HashMap::new(),
             composer: String::new(),
@@ -583,6 +627,7 @@ impl App {
         self.settings.sidebar = self.sidebar;
         self.settings.show_archived = self.show_archived;
         self.settings.font_scale = self.zoom;
+        self.settings.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
         crate::mermaid::set_enabled(self.settings.mermaid);
         crate::settings::save(&self.data_dir, &self.settings);
     }
@@ -614,6 +659,59 @@ impl App {
             mode: SessionMode::Build,
         }));
         self.overlay_focus = true;
+    }
+
+    /// Open the new-thread dialog in the current project root, or in the
+    /// process directory when nothing is open yet.
+    pub fn open_new_thread(&mut self) {
+        let cwd = self
+            .current
+            .as_ref()
+            .and_then(|view| {
+                self.project_for(&view.session)
+                    .map(|project| project.root.clone())
+                    .or_else(|| Some(view.session.cwd.display().to_string()))
+            })
+            .or_else(|| self.projects.first().map(|project| project.root.clone()))
+            .unwrap_or_else(|| self.new_cwd.display().to_string());
+        self.open_new_session_in(cwd, false);
+    }
+
+    /// Open the directory browser at the current project (or the home folder).
+    pub fn open_project_picker(&mut self) {
+        let start = self
+            .current
+            .as_ref()
+            .map(|view| view.session.cwd.clone())
+            .or_else(|| {
+                self.projects
+                    .first()
+                    .map(|project| PathBuf::from(&project.root))
+            })
+            .or_else(home_dir)
+            .unwrap_or_else(|| self.new_cwd.clone());
+        let mut state = ProjectPickerState {
+            path: start,
+            entries: Vec::new(),
+            error: None,
+        };
+        state.refresh();
+        self.overlay = Some(Overlay::OpenProject(state));
+        self.overlay_focus = true;
+    }
+
+    /// Navigate an open picker. No-op when another overlay is showing.
+    pub fn picker_enter(&mut self, path: PathBuf) {
+        if let Some(Overlay::OpenProject(state)) = self.overlay.as_mut() {
+            state.path = path;
+            state.refresh();
+        }
+    }
+
+    /// The project a session belongs to, when the daemon reports one.
+    pub fn project_for(&self, session: &Session) -> Option<&Project> {
+        let id = session.project_id.as_deref()?;
+        self.projects.iter().find(|project| project.id == id)
     }
 
     pub fn toggle_theme(&mut self) {
@@ -690,6 +788,7 @@ impl App {
     pub fn run_command(&mut self, id: &str, argument: &str) {
         match id {
             "new" => self.open_new_session(argument),
+            "open" => self.open_project_picker(),
             "sessions" => {
                 self.sidebar = true;
                 self.overlay = None;
@@ -1020,8 +1119,9 @@ impl App {
                 self.connection = Connection::Ready;
                 self.backend.send(Command::RefreshSessions);
             }
-            Event::Sessions(sessions) => {
+            Event::Sessions { sessions, projects } => {
                 self.sessions = sessions;
+                self.projects = projects;
                 self.sort_sessions();
                 if self.current.is_none() {
                     let wanted = self
@@ -1843,3 +1943,10 @@ impl eframe::App for App {
 // Silence unused imports that are part of the public state surface.
 #[allow(dead_code)]
 fn _keep_types(_: ModelListResult, _: HunkInfo, _: Instant) {}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
+        .map(PathBuf::from)
+}

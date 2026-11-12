@@ -11,7 +11,7 @@ use std::sync::mpsc as std_mpsc;
 use anyhow::Result;
 use eix_core::{
     ApprovalDecision, ApprovalInfo, ApprovalListResult, ApprovalScope, AttachResult,
-    ContextLedgerResult, Endpoint, HelloResult, ModelListResult, Notification, Session,
+    ContextLedgerResult, Endpoint, HelloResult, ModelListResult, Notification, Project, Session,
     SessionList, SessionMode, SessionResult, TodoItem, UndoResult, WorkspaceDiffResult,
 };
 use serde_json::{json, Value};
@@ -118,7 +118,10 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     Hello(HelloResult),
-    Sessions(Vec<Session>),
+    Sessions {
+        sessions: Vec<Session>,
+        projects: Vec<Project>,
+    },
     Attached(Box<AttachResult>),
     Session(Session),
     Models(ModelListResult),
@@ -300,7 +303,10 @@ async fn dispatch(
         Command::RefreshSessions => {
             let value = requester.request("session.list", Value::Null).await?;
             let list: SessionList = serde_json::from_value(value)?;
-            let _ = events.send(Event::Sessions(list.sessions));
+            let _ = events.send(Event::Sessions {
+                sessions: list.sessions,
+                projects: list.projects,
+            });
         }
         Command::Attach(session_id) => {
             let value = requester

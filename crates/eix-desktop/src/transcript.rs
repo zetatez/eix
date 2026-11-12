@@ -41,7 +41,7 @@ impl App {
         }
 
         let total_width = ui.available_width();
-        let column = (total_width - 24.0).clamp(320.0, 860.0);
+        let column = (total_width - 48.0).clamp(320.0, 780.0);
         let gutter = ((total_width - column) / 2.0).max(0.0);
         let search = self.search.trim();
         let search = if search.is_empty() {

@@ -28,6 +28,13 @@ pub const COMMANDS: &[CommandDef] = &[
         needs_arg: false,
     },
     CommandDef {
+        id: "open",
+        label: "Open project",
+        hint: "browse folders and start a thread there",
+        slash: "open",
+        needs_arg: false,
+    },
+    CommandDef {
         id: "model",
         label: "Model",
         hint: "pin a model for this session",
