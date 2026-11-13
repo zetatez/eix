@@ -24,6 +24,8 @@ pub fn max_rows(inner_height: usize) -> usize {
 /// One worker session as the grid shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerTile {
+    /// Full session id, so a click can open the tile's session.
+    pub session_id: String,
     /// Abbreviated session id.
     pub id: String,
     /// Session name, clipped to the tile.
@@ -156,6 +158,7 @@ mod tests {
 
     fn tile(id: &str, running: usize, queued: usize) -> WorkerTile {
         WorkerTile {
+            session_id: id.to_string(),
             id: id.to_string(),
             name: format!("worker-{id}"),
             running,

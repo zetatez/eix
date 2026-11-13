@@ -74,6 +74,7 @@ impl App {
             last_seen_status: "connecting…".into(),
             pending_history: None,
             pane_areas: Vec::new(),
+            worker_tile_areas: Vec::new(),
             tab_areas: Vec::new(),
             picker_row_areas: Vec::new(),
             integrations: HashMap::new(),

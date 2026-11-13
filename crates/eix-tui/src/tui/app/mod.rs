@@ -2623,6 +2623,9 @@ pub struct App {
     pending_history: Option<(String, u64)>,
     /// Pane rectangles from the last draw, used to pick a focus direction.
     pane_areas: Vec<Rect>,
+    /// Visible coordinator worker tiles from the last draw, as `(rect, session
+    /// id)`. A click on one opens that worker's session in a new pane.
+    worker_tile_areas: Vec<(Rect, String)>,
     /// Tab-strip hit boxes from the last draw, keyed by view index.
     tab_areas: Vec<(Rect, usize)>,
     /// Visible picker rows from the last draw, as `(rect, filtered index)`.

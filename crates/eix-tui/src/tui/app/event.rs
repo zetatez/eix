@@ -283,6 +283,14 @@ impl App {
         if self.overlay_closed() && self.git_changes_mouse(mouse) {
             return;
         }
+        // A click on a coordinator's worker tile opens that worker in a new
+        // pane, like clicking a subagent card opens the child session.
+        if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
+            if let Some(session_id) = self.worker_tile_at(x, y) {
+                self.open_or_focus_session_id(session_id, tx);
+                return;
+            }
+        }
         let pane = self.pane_at(x, y).filter(|index| *index < self.views.len());
         if let Some(index) = pane {
             match mouse.kind {
@@ -545,6 +553,19 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    /// Session id of the worker tile under the cursor, if any.
+    fn worker_tile_at(&self, x: u16, y: u16) -> Option<String> {
+        self.worker_tile_areas
+            .iter()
+            .find(|(rect, _)| {
+                x >= rect.x
+                    && x < rect.x.saturating_add(rect.width)
+                    && y >= rect.y
+                    && y < rect.y.saturating_add(rect.height)
+            })
+            .map(|(_, session_id)| session_id.clone())
     }
 
     /// Open a transcript link with the desktop handler. Only the schemes

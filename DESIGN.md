@@ -445,7 +445,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 
 | 键 | 行为 |
 | --- | --- |
-| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；滚轮滚动转录 |
+| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session；滚轮滚动转录 |
 | `j/k`、`PgUp/PgDn`、`<C-u>` / `<C-f>` / `<C-b>`、`gg/G` | 滚动（`Ctrl-D` 保留给退出） |
 | `/`、`n` / `N` | 搜索 transcript |
 | `za`、`zR` / `zM` | 折叠当前 / 全部 |
@@ -1035,7 +1035,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 操作 | 功能 |
 | --- | --- |
-| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
+| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
 | 拖拽选择 | 复制转录文本，右上角显示 `Copied N chars` |
 | 滚轮 | 滚动转录 |
 

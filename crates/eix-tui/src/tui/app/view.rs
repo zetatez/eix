@@ -363,6 +363,7 @@ impl App {
     }
 
     pub(super) fn draw_panes(&mut self, frame: &mut Frame, area: Rect) {
+        self.worker_tile_areas.clear();
         if self.views.is_empty() {
             self.pane_areas.clear();
             self.draw_empty_pane(frame, area);
@@ -757,7 +758,8 @@ impl App {
                 width: pane_inner.width,
                 height: strip_rows,
             };
-            self.draw_worker_strip(frame, &worker_tiles, band, theme);
+            let hits = self.draw_worker_strip(frame, &worker_tiles, band, theme);
+            self.worker_tile_areas.extend(hits);
         }
 
         // Graphics protocols paint over cells, so draw them after the text
@@ -801,6 +803,7 @@ impl App {
                 let queued = self.queues.get(&session.id).map_or(0, |queue| queue.len());
                 let running = usize::from(session.status.is_busy());
                 (running + queued > 0).then(|| crate::tui::widgets::blocks::WorkerTile {
+                    session_id: session.id.clone(),
                     id: short_id(&session.id).to_string(),
                     name: session.name.clone(),
                     running,
@@ -814,16 +817,18 @@ impl App {
     ///
     /// One boxed tile per worker with its abbreviated id and task counts. A run
     /// that does not fit ends in a `+K more` tile, so nothing spills into the
-    /// transcript below.
+    /// transcript below. Returns the visible tiles' hit boxes so a click can
+    /// open the session they stand for.
     fn draw_worker_strip(
         &self,
         frame: &mut Frame,
         tiles: &[crate::tui::widgets::blocks::WorkerTile],
         area: Rect,
         theme: Theme,
-    ) {
+    ) -> Vec<(Rect, String)> {
+        let mut hits = Vec::new();
         if area.height == 0 || area.width == 0 || tiles.is_empty() {
-            return;
+            return hits;
         }
         // `area` is the band the caller already sized, so its rows are the
         // budget. Re-deriving them from the pane height would under-count and
@@ -842,6 +847,7 @@ impl App {
             frame.render_widget(block, rect);
             let visible = slot < shown;
             let text = if visible {
+                hits.push((rect, tiles[slot].session_id.clone()));
                 tiles[slot].line(crate::tui::widgets::blocks::tile_inner(rect.width))
             } else {
                 crate::tui::widgets::blocks::more_label(tiles.len() - shown)
@@ -853,6 +859,7 @@ impl App {
             };
             frame.render_widget(Paragraph::new(Line::from(Span::styled(text, style))), inner);
         }
+        hits
     }
 
     /// Paint display-math images that intersect the visible transcript window.
@@ -1349,6 +1356,44 @@ mod worker_strip_tests {
             content.contains("bbbbbbbb"),
             "both workers belong on one row: {content:?}"
         );
+    }
+
+    #[test]
+    fn clicking_a_worker_tile_opens_that_session_in_a_new_pane() {
+        let workers = vec![
+            worker("aaaaaaaa1111", "alpha", SessionStatus::Running, Some("prj")),
+            worker("bbbbbbbb2222", "beta", SessionStatus::Running, Some("prj")),
+        ];
+        let mut app = coordinator_app(&workers);
+        // One draw publishes the tile hit boxes a click resolves against.
+        let _ = render(&mut app, 90, 24);
+        let (rect, id) = app
+            .worker_tile_areas
+            .first()
+            .cloned()
+            .expect("a tile for the running worker");
+        assert_eq!(id, "aaaaaaaa1111");
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let click = MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x + 2,
+            row: rect.y + 1,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_mouse(click, &tx);
+
+        assert!(matches!(
+            app.pending_attach,
+            Some(PendingAttach {
+                slot: AttachSlot::New,
+                ..
+            })
+        ));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::Attach(attached)) if attached == "aaaaaaaa1111"
+        ));
     }
 
     #[test]
