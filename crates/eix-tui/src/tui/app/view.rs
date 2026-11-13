@@ -955,7 +955,7 @@ impl App {
                 .style(Style::default().bg(composer_background(theme)));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
-            let (top, detail) = tile.lines(crate::tui::widgets::blocks::tile_inner(rect.width));
+            let content = tile.lines(crate::tui::widgets::blocks::tile_inner(rect.width));
             let title_style = Style::default().fg(composer_text(theme));
             let detail_style = if tile.attention {
                 Style::default().fg(composer_warn(theme))
@@ -964,10 +964,14 @@ impl App {
             } else {
                 Style::default().fg(composer_muted(theme))
             };
-            let lines = vec![
-                Line::from(Span::styled(top, title_style)),
-                Line::from(Span::styled(detail, detail_style)),
-            ];
+            let lines: Vec<Line> = content
+                .into_iter()
+                .enumerate()
+                .map(|(row, text)| {
+                    let style = if row == 0 { title_style } else { detail_style };
+                    Line::from(Span::styled(text, style))
+                })
+                .collect();
             frame.render_widget(Paragraph::new(lines), inner);
             hits.push((rect, tile.session_id.clone()));
         }
@@ -1679,7 +1683,14 @@ mod worker_strip_tests {
             },
         );
         let buffer = render(&mut app, 90, 24);
-        let strip: String = (1..6).map(|y| row_text(&buffer, y)).collect();
+        let (tile, _) = app.worker_tile_areas.first().cloned().expect("a tile");
+        assert_eq!(
+            tile.height,
+            crate::tui::widgets::blocks::TILE_HEIGHT,
+            "the tile carries four content rows plus its borders"
+        );
+        assert_eq!(tile.height, 6);
+        let strip: String = (1..7).map(|y| row_text(&buffer, y)).collect();
         assert!(
             strip.contains("apply_patch src/lib.rs"),
             "the tile hides the running step: {strip:?}"

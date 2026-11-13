@@ -11,8 +11,10 @@ use ratatui::layout::Rect;
 
 /// Most workers that share the row at once; more scroll instead of shrinking.
 pub const MAX_COLUMNS: usize = 5;
-/// Two content rows plus the top and bottom border.
-pub const TILE_HEIGHT: u16 = 4;
+/// Content rows inside a tile: the title row plus three activity rows.
+pub const TILE_CONTENT_ROWS: usize = 4;
+/// Four content rows plus the top and bottom border.
+pub const TILE_HEIGHT: u16 = TILE_CONTENT_ROWS as u16 + 2;
 /// One blank column between tiles, so borders never touch.
 pub const GAP: u16 = 1;
 
@@ -53,12 +55,12 @@ impl WorkerTile {
         }
     }
 
-    /// The tile's two content lines, already clipped to its inner width.
+    /// The tile's content lines, already clipped to its inner width.
     ///
     /// The id never shrinks: it is how a reader matches a tile to a session.
-    /// The second line carries the live activity, which is the reason the tile
-    /// is taller than the title row.
-    pub fn lines(&self, inner: usize) -> (String, String) {
+    /// The remaining rows carry the live activity, wrapped so a long tool or
+    /// approval description stays readable instead of being cut at the border.
+    pub fn lines(&self, inner: usize) -> Vec<String> {
         let counts = self.counts();
         let room = inner.saturating_sub(glyphs::width(&counts) + 1);
         let id = glyphs::truncate(&self.id, room);
@@ -70,11 +72,42 @@ impl WorkerTile {
             text.push_str(&glyphs::truncate(&self.name, name_room));
         }
         let pad = inner.saturating_sub(glyphs::width(&text) + glyphs::width(&counts));
-        (
-            format!("{text}{}{counts}", " ".repeat(pad)),
-            glyphs::truncate(&self.detail, inner),
-        )
+        let mut lines = vec![format!("{text}{}{counts}", " ".repeat(pad))];
+        lines.extend(wrap(&self.detail, inner, TILE_CONTENT_ROWS - 1));
+        lines.resize(TILE_CONTENT_ROWS, String::new());
+        lines
     }
+}
+
+/// Pack `text` into at most `rows` lines of `width` cells.
+///
+/// Breaks at a space when one fits, so a tool or path is not sliced mid-word,
+/// and ellipsizes the final row when the text is longer than the space.
+fn wrap(text: &str, width: usize, rows: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if rows == 0 || width == 0 {
+        return lines;
+    }
+    let mut rest = text.trim();
+    while lines.len() < rows && !rest.is_empty() {
+        if glyphs::width(rest) <= width || lines.len() + 1 == rows {
+            lines.push(glyphs::truncate(rest, width));
+            break;
+        }
+        let mut taken = glyphs::take(rest, width);
+        if let Some(space) = taken.rfind(' ') {
+            if !taken[..space].trim().is_empty() {
+                taken.truncate(space);
+            }
+        }
+        if taken.is_empty() {
+            break;
+        }
+        let consumed = taken.len();
+        lines.push(taken);
+        rest = rest[consumed..].trim_start();
+    }
+    lines
 }
 
 /// Width of each visible column and how many tiles fit without scrolling.
@@ -233,15 +266,28 @@ mod tests {
         let mut worker = tile("abcd1234", 1, 0);
         worker.name = "协调者工作".into();
         let inner = tile_inner(14);
-        let (top, detail) = worker.lines(inner);
-        assert!(
-            glyphs::width(&top) <= inner,
-            "title overflowed its tile: {top:?}"
-        );
-        assert!(
-            glyphs::width(&detail) <= inner,
-            "detail overflowed its tile: {detail:?}"
-        );
+        let lines = worker.lines(inner);
+        assert_eq!(lines.len(), TILE_CONTENT_ROWS);
+        for line in &lines {
+            assert!(
+                glyphs::width(line) <= inner,
+                "line overflowed its tile: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tile_is_six_rows_tall_and_shows_four_content_rows() {
+        let mut worker = tile("abcd1234", 1, 0);
+        worker.detail =
+            "apply_patch crates/eix-tui/src/tui/widgets/blocks.rs and run cargo test".into();
+        let lines = worker.lines(12);
+        assert_eq!(TILE_HEIGHT, 6, "four content rows plus two borders");
+        assert_eq!(lines.len(), TILE_CONTENT_ROWS);
+        assert!(lines[0].contains("abcd1234"));
+        // A long activity wraps onto the remaining rows instead of being cut.
+        assert!(lines[1..].iter().any(|line| line.contains("crates/eix")));
+        assert!(lines.iter().all(|line| glyphs::width(line) <= 12));
     }
 
     #[test]
