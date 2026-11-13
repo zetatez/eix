@@ -277,7 +277,7 @@ pub(super) fn stable_system_prompt(
             }
         }
     }
-    if session.origin != SessionOrigin::Agent {
+    if session.origin != SessionOrigin::Agent && !session.is_coordinator() {
         let subagents: Vec<String> = agents
             .iter()
             .filter(|agent| agent.role.can_subagent() && !agent.description.is_empty())
@@ -423,6 +423,11 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          already depends on. Do not repeat the worker's investigation or verification, and do \
          not narrate tool output. Your reply is for the user: short, factual and about outcome, \
          risk and the next decision; the detailed agent run belongs in the worker transcript.\n\
+         Maintain project memory with `memory action=add` for durable facts that outlive this \
+         conversation: conventions, build or test quirks, and recurring verification commands. \
+         Use `action=replace` with a unique `old` fragment to correct a note, and `clear` only when \
+         the user asks. Keep it short and factual; never store task status or secrets — use \
+         `report` for what is currently running or blocked.\n\
          Make each task end-to-end. The worker should inspect, implement, verify and report in one \
          turn, so put the goal, relevant context, constraints, acceptance criteria and verification \
          commands in the body instead of staging a read-only probe, then a decision, then an edit. \
@@ -632,5 +637,50 @@ pub(super) fn plan_turn_file(
                 None => TurnFilePlan::Skip("later changes overlap this turn's edits"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "eix-prompts-{label}-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(dir.join(".eix/agents")).unwrap();
+        std::fs::write(
+            dir.join(".eix/agents/reviewer.md"),
+            "---\ndescription: Review changes\nrole: subagent\n---\n\nFind bugs.\n",
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_coordinator_prompt_does_not_advertise_spawn_agent() {
+        let cwd = temp_dir("coordinator");
+        let config = Config::default();
+        let mut coordinator = Session::new("coordinator", "coordinator", &cwd);
+        coordinator.role = eix_core::ProjectRole::Coordinator;
+        let prompt = stable_system_prompt(&config, "test/model", &coordinator, None);
+        assert!(
+            !prompt.contains("Sub-agents available to `spawn_agent`"),
+            "{prompt}"
+        );
+
+        // A normal session still gets the delegation catalog.
+        let worker = Session::new("worker", "worker", &cwd);
+        let worker_prompt = stable_system_prompt(&config, "test/model", &worker, None);
+        assert!(
+            worker_prompt.contains("Sub-agents available to `spawn_agent`"),
+            "{worker_prompt}"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }

@@ -582,7 +582,7 @@ impl Daemon {
         let session_rules = self.session_rules(&session).await;
         let directives = session_directives(&config, &session, mode, tools, &session_rules);
         let sections = Sections {
-            skills: (!mode.is_chat() && !resources.skills.is_empty())
+            skills: (!mode.is_chat() && !session.is_coordinator() && !resources.skills.is_empty())
                 .then(|| resources.skills.clone()),
             memory,
             tasks,
@@ -674,7 +674,7 @@ impl Daemon {
         let session_rules = self.session_rules(&session).await;
         let directives = session_directives(&config, &session, mode, tools, &session_rules);
         let sections = Sections {
-            skills: (!mode.is_chat() && !resources.skills.is_empty())
+            skills: (!mode.is_chat() && !session.is_coordinator() && !resources.skills.is_empty())
                 .then(|| resources.skills.clone()),
             memory,
             tasks,

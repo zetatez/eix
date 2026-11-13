@@ -448,6 +448,7 @@ const COORDINATOR_TOOLS: &[&str] = &[
     "search_workspace",
     "view_image",
     "exec_command",
+    "memory",
     "update_plan",
     "get_context_remaining",
     "request_user_input",
@@ -4171,6 +4172,7 @@ mod tests {
             "search_workspace",
             "view_image",
             "exec_command",
+            "memory",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),
@@ -4182,7 +4184,6 @@ mod tests {
             "apply_patch",
             "write_stdin",
             "spawn_agent",
-            "memory",
             "ready",
             "tool_search",
         ] {
@@ -4192,8 +4193,8 @@ mod tests {
             );
         }
         // The routing and file-inspection tools are coordinator-only; shared
-        // helpers and the read-only shell stay callable elsewhere, so the guard
-        // list and the schema list cannot be confused.
+        // helpers, the read-only shell and memory stay callable elsewhere, so
+        // the guard list and the schema list cannot be confused.
         for tool in [
             "spawn_task",
             "route_task",
@@ -4215,6 +4216,7 @@ mod tests {
             "get_context_remaining",
             "view_image",
             "exec_command",
+            "memory",
         ] {
             assert!(!is_coordinator_only(tool), "{tool}");
         }

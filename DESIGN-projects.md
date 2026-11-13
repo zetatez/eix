@@ -295,9 +295,12 @@ struct Task {
   可搜索、可开 pane、可对话；不再按 agent 规则隐藏。
 - **工具面收窄**：路由工具 `spawn_task` / `route_task` / `cancel_task` / `list_tasks` /
   `task_report` / `update_task` / `spawn_worker` / `report` / `answer_approval` /
-  `answer_question`，共享的 `update_plan` / `get_context_remaining` /
+  `answer_question`，状态与记忆工具 `update_plan` / `get_context_remaining` / `memory` /
   `request_user_input`，以及受控只读面 `read_file` / `search_workspace` /
-  `view_image` / `exec_command`。不给 `apply_patch` 或 `write_stdin`——从工具定义层杜绝它改代码。
+  `view_image` / `exec_command`。不给 `apply_patch`、`write_stdin`、`spawn_agent` 或
+  `use_skill`——从工具定义层杜绝它改代码、绕过任务板或自行加载执行性 skill。
+  协调者用 `memory` 维护项目级持久事实（约定、构建/测试怪癖、常用验证命令），用
+  `report` 记录当前任务状态；二者职责分开。
   协调者的 `exec_command` 在服务端用命令分类器硬门校验，只允许可证明只读且无副作用的命令，
   不是仅靠 prompt；`read_file` / `search_workspace` 有输出上限并跳过秘密路径。
   插件工具与 MCP 元工具也不进入协调者的工具面：插件可以携带写文件的工具，MCP 的
@@ -305,7 +308,8 @@ struct Task {
   协调者还使用独立的 role prompt，而不是 Plan 模式的通用指令；Plan 仅作为只读沙箱上限，
   不会触发 planning pass，也不会切到 `plan` 模型。只读面用于核对报告里说不清的路径、符号或
   截断内容，不用于重复 worker 的调查和验证；协调者的回复面向人并保持简洁，详细的 agent
-  运行过程留在 worker transcript 里。
+  运行过程留在 worker transcript 里。协调者 prompt 不列出 `spawn_agent` 的 sub-agents，
+  也不注入 available skills 目录：这两项能力不在它的工具面内，列出来只会诱导无效调用。
 - **提交契约可闭环**：`spawn_task` / `route_task` 返回 `{task_id, state, session_id?}`，
   失败返回 `{error: {code, message}}`。容量检查（项目是否有 worker）在落盘之前完成，
   `spawn_task` 失败不留下行；同一标题 + 同一 write set（或同一 `conflict_group` + 同一
