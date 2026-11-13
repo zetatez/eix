@@ -5505,6 +5505,8 @@ persistent_mode = true
             "desert",
             "dark-catppuccin",
             "light-catppuccin",
+            "light-one",
+            "dark-one",
             "light-eink-mono",
             "dark-tokyo",
             "light-breakers",
