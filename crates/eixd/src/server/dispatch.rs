@@ -168,6 +168,20 @@ impl Daemon {
                 projects: self.store.list_projects()?,
                 counts: self.project_counts().await?,
             })?),
+            // Remove the grouping row only. Threads, event logs and files are
+            // untouched; sessions are detached so they fall back to cwd groups.
+            "project.delete" => {
+                let params: eix_core::ProjectRef = parse_params(request.params.clone())?;
+                let deleted = self.store.delete_project(&params.project_id)?;
+                if !deleted {
+                    return Err(rpc("not_found", "unknown project"));
+                }
+                self.emit_value(
+                    "project.deleted",
+                    json!({ "project_id": params.project_id }),
+                );
+                Ok(json!({ "deleted": true }))
+            }
             // Explicit fallback for a project whose coordinator was deleted or
             // never created. Idempotent: an existing coordinator is reused.
             "project.coordinator" => {

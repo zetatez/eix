@@ -189,6 +189,20 @@ pub const COMMANDS: &[CommandDef] = &[
         needs_arg: false,
     },
     CommandDef {
+        id: "text-larger",
+        label: "Conversation text larger",
+        hint: "increase transcript font size",
+        slash: "larger",
+        needs_arg: false,
+    },
+    CommandDef {
+        id: "text-smaller",
+        label: "Conversation text smaller",
+        hint: "decrease transcript font size",
+        slash: "smaller",
+        needs_arg: false,
+    },
+    CommandDef {
         id: "help",
         label: "Help",
         hint: "keys, commands and mouse actions",

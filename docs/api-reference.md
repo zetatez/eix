@@ -439,6 +439,38 @@ curl -s -X GET "$EIX/api/v1/projects" \
   -H "Authorization: Bearer $EIX_TOKEN"
 ```
 
+### `project.delete`
+
+Delete a project's grouping row only; its threads and files stay. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"project.delete","params":{"project_id":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `project_id` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "deleted": false
+}
+```
+
+**REST**: `DELETE /api/v1/projects/{project_id}` → `200`
+
+```bash
+curl -s -X DELETE "$EIX/api/v1/projects/$PROJECT_ID" \
+  -H "Authorization: Bearer $EIX_TOKEN"
+```
+
 ### `project.coordinator`
 
 Return the project's coordinator session, creating it when missing. Scope: `submit`. Mutating.

@@ -796,6 +796,9 @@ async fn rest_route(
         ("GET", ["projects"]) => call("project.list", json!({}))
             .await
             .map(|value| (200, value, String::new())),
+        ("DELETE", ["projects", id]) => call("project.delete", json!({ "project_id": id }))
+            .await
+            .map(|value| (200, value, String::new())),
         ("GET", ["projects", id, "inbox"]) => call("project.inbox", json!({ "project_id": id }))
             .await
             .map(|value| (200, value, String::new())),
@@ -877,6 +880,7 @@ fn rest_allow(route: &[&str]) -> Option<String> {
         ["sessions", _, "prompts"] => "POST, DELETE",
         ["sessions", _, "wait"] | ["sessions", _, "approvals", _] => "POST",
         ["projects"] => "GET",
+        ["projects", _] => "DELETE",
         ["projects", _, "inbox"] => "GET",
         ["projects", _, "coordinator"] => "POST",
         ["projects", _, "tasks"] => "GET, POST",

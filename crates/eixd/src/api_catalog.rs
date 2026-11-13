@@ -272,6 +272,17 @@ pub fn specs() -> Vec<MethodSpec> {
         )
         .rest("GET", "/api/v1/projects", 200),
         d(
+            "project.delete",
+            "Delete a project's grouping row only; its threads and files stay.",
+            obj(
+                &["project_id"],
+                json!({ "project_id": { "type": "string" } }),
+            ),
+            flag("deleted"),
+            P,
+        )
+        .rest("DELETE", "/api/v1/projects/{project_id}", 200),
+        d(
             "project.coordinator",
             "Return the project's coordinator session, creating it when missing.",
             obj(
@@ -2178,7 +2189,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 109, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 110, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

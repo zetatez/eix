@@ -27,7 +27,7 @@ impl App {
         let Some(mut view) = self.current.take() else {
             return;
         };
-        let theme = self.theme;
+        let theme = self.theme.scaled(self.transcript_scale);
         let expanded = &mut self.expanded;
         let mut load_older = false;
         let mut open_image = None;
@@ -69,7 +69,7 @@ impl App {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(if goal.done { "GOAL ✓" } else { "GOAL" })
-                                            .size(10.5)
+                                            .size(theme.size(10.5))
                                             .strong()
                                             .color(if goal.done {
                                                 theme.success
@@ -78,7 +78,9 @@ impl App {
                                             }),
                                     );
                                     ui.label(
-                                        RichText::new(&goal.text).size(12.0).color(theme.text),
+                                        RichText::new(&goal.text)
+                                            .size(theme.size(12.0))
+                                            .color(theme.text),
                                     );
                                 });
                             });
@@ -93,7 +95,7 @@ impl App {
                             .count();
                         ui.label(
                             RichText::new(format!("{matches} matching event(s) · Esc clears"))
-                                .size(10.5)
+                                .size(theme.size(10.5))
                                 .color(theme.dim),
                         );
                         ui.add_space(4.0);
@@ -121,7 +123,7 @@ impl App {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new("↑  Load older")
-                                                    .size(10.5)
+                                                    .size(theme.size(10.5))
                                                     .color(theme.muted),
                                             )
                                             .fill(theme.raised.gamma_multiply(0.6))
@@ -141,7 +143,7 @@ impl App {
                                         .add(
                                             egui::Button::new(
                                                 RichText::new(format!("↑  Show {hidden} earlier"))
-                                                    .size(10.5)
+                                                    .size(theme.size(10.5))
                                                     .color(theme.muted),
                                             )
                                             .fill(theme.raised.gamma_multiply(0.6))
@@ -158,17 +160,19 @@ impl App {
                             if view.events.is_empty() {
                                 ui.add_space(56.0);
                                 ui.vertical_centered(|ui| {
-                                    ui.label(RichText::new("◇").size(24.0).color(theme.dim));
+                                    ui.label(
+                                        RichText::new("◇").size(theme.size(24.0)).color(theme.dim),
+                                    );
                                     ui.add_space(6.0);
                                     ui.label(
                                         RichText::new("Ready when you are")
-                                            .size(13.0)
+                                            .size(theme.size(13.0))
                                             .color(theme.muted),
                                     );
                                     ui.add_space(3.0);
                                     ui.label(
                                         RichText::new("Send a prompt below to begin this thread")
-                                            .size(11.0)
+                                            .size(theme.size(11.0))
                                             .color(theme.dim),
                                     );
                                 });
@@ -243,7 +247,7 @@ impl App {
                                     ui.spinner();
                                     ui.label(
                                         RichText::new("eix is writing…")
-                                            .size(11.5)
+                                            .size(theme.size(11.5))
                                             .color(theme.muted),
                                     );
                                 });
@@ -353,7 +357,7 @@ fn draw_images(
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!("▧ {name}"))
-                                    .size(10.5)
+                                    .size(theme.size(10.5))
                                     .color(theme.muted),
                             );
                         });
@@ -405,7 +409,9 @@ fn draw_event(
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("copy").size(9.5).color(theme.dim),
+                                        RichText::new("copy")
+                                            .size(theme.size(9.5))
+                                            .color(theme.dim),
                                     )
                                     .frame(false),
                                 )
@@ -470,14 +476,16 @@ fn draw_event(
             }
             ui.horizontal(|ui| {
                 if !meta.is_empty() {
-                    ui.label(RichText::new(meta).size(10.0).color(theme.dim));
+                    ui.label(RichText::new(meta).size(theme.size(10.0)).color(theme.dim));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !payload.text.trim().is_empty()
                         && ui
                             .add(
-                                egui::Button::new(RichText::new("copy").size(9.5).color(theme.dim))
-                                    .frame(false),
+                                egui::Button::new(
+                                    RichText::new("copy").size(theme.size(9.5)).color(theme.dim),
+                                )
+                                .frame(false),
                             )
                             .on_hover_text("copy this message")
                             .clicked()
@@ -512,16 +520,16 @@ fn draw_event(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("▸").size(10.0).color(theme.dim));
+                        ui.label(RichText::new("▸").size(theme.size(10.0)).color(theme.dim));
                         ui.label(
                             RichText::new(&payload.tool)
                                 .monospace()
-                                .size(12.0)
+                                .size(theme.size(12.0))
                                 .color(theme.accent),
                         );
                         ui.label(
                             RichText::new(argument_hint(&payload.arguments))
-                                .size(10.5)
+                                .size(theme.size(10.5))
                                 .color(theme.muted),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -529,7 +537,7 @@ fn draw_event(
                                 .add(
                                     egui::Button::new(
                                         RichText::new(if want { "hide" } else { "args" })
-                                            .size(10.0)
+                                            .size(theme.size(10.0))
                                             .color(theme.dim),
                                     )
                                     .frame(false),
@@ -573,19 +581,19 @@ fn draw_event(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("PATCH")
-                                .size(10.0)
+                                .size(theme.size(10.0))
                                 .strong()
                                 .color(theme.warning),
                         );
                         ui.label(
                             RichText::new(&payload.path)
                                 .monospace()
-                                .size(11.5)
+                                .size(theme.size(11.5))
                                 .color(theme.text),
                         );
                         ui.label(
                             RichText::new(&payload.summary)
-                                .size(10.5)
+                                .size(theme.size(10.5))
                                 .color(theme.muted),
                         );
                         if payload.diff.is_some()
@@ -593,7 +601,7 @@ fn draw_event(
                                 .add(
                                     egui::Button::new(
                                         RichText::new(if want { "hide diff" } else { "show diff" })
-                                            .size(10.0)
+                                            .size(theme.size(10.0))
                                             .color(theme.dim),
                                     )
                                     .frame(false),
@@ -633,11 +641,16 @@ fn draw_event(
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(label).size(10.0).strong().color(color));
+                        ui.label(
+                            RichText::new(label)
+                                .size(theme.size(10.0))
+                                .strong()
+                                .color(color),
+                        );
                         ui.label(
                             RichText::new(&payload.path)
                                 .monospace()
-                                .size(11.5)
+                                .size(theme.size(11.5))
                                 .color(theme.text),
                         );
                         if payload.diff.is_some()
@@ -645,7 +658,7 @@ fn draw_event(
                                 .add(
                                     egui::Button::new(
                                         RichText::new(if want { "hide diff" } else { "diff" })
-                                            .size(10.0)
+                                            .size(theme.size(10.0))
                                             .color(theme.dim),
                                     )
                                     .frame(false),
@@ -656,7 +669,11 @@ fn draw_event(
                         }
                     });
                     if let Some(message) = payload.message.as_deref() {
-                        ui.label(RichText::new(message).size(10.5).color(theme.muted));
+                        ui.label(
+                            RichText::new(message)
+                                .size(theme.size(10.5))
+                                .color(theme.muted),
+                        );
                     }
                     if want {
                         if let Some(diff) = payload.diff.as_deref() {
@@ -750,7 +767,7 @@ fn draw_event(
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("CONTEXT COMPACTED")
-                                .size(9.5)
+                                .size(theme.size(9.5))
                                 .strong()
                                 .color(theme.accent),
                         );
@@ -760,14 +777,14 @@ fn draw_event(
                                 payload.messages,
                                 compact_tokens(payload.tokens)
                             ))
-                            .size(10.5)
+                            .size(theme.size(10.5))
                             .color(theme.muted),
                         );
                         if ui
                             .add(
                                 egui::Button::new(
                                     RichText::new(if want { "hide" } else { "summary" })
-                                        .size(10.0)
+                                        .size(theme.size(10.0))
                                         .color(theme.dim),
                                 )
                                 .frame(false),
@@ -933,19 +950,23 @@ fn draw_event(
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new("ERROR")
-                            .size(10.0)
+                            .size(theme.size(10.0))
                             .strong()
                             .color(theme.danger),
                     );
                     ui.add(
-                        Label::new(RichText::new(&payload.message).size(12.5).color(theme.text))
-                            .wrap()
-                            .selectable(true),
+                        Label::new(
+                            RichText::new(&payload.message)
+                                .size(theme.size(12.5))
+                                .color(theme.text),
+                        )
+                        .wrap()
+                        .selectable(true),
                     );
                     if payload.interrupted {
                         ui.label(
                             RichText::new("the turn was interrupted by a daemon restart")
-                                .size(10.5)
+                                .size(theme.size(10.5))
                                 .color(theme.muted),
                         );
                     }
@@ -1019,7 +1040,7 @@ fn tool_result(
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("●").size(7.0).color(color));
+                ui.label(RichText::new("●").size(theme.size(7.0)).color(color));
                 ui.label(
                     RichText::new(if payload.denied {
                         "denied"
@@ -1028,20 +1049,20 @@ fn tool_result(
                     } else {
                         "failed"
                     })
-                    .size(10.5)
+                    .size(theme.size(10.5))
                     .strong()
                     .color(color),
                 );
                 ui.label(
                     RichText::new(&payload.tool)
                         .monospace()
-                        .size(11.0)
+                        .size(theme.size(11.0))
                         .color(theme.muted),
                 );
                 if let Some(duration) = payload.duration_ms {
                     ui.label(
                         RichText::new(format!("{duration} ms"))
-                            .size(10.0)
+                            .size(theme.size(10.0))
                             .color(theme.dim),
                     );
                 }
@@ -1049,8 +1070,10 @@ fn tool_result(
                     if !payload.output.is_empty()
                         && ui
                             .add(
-                                egui::Button::new(RichText::new("copy").size(9.5).color(theme.dim))
-                                    .frame(false),
+                                egui::Button::new(
+                                    RichText::new("copy").size(theme.size(9.5)).color(theme.dim),
+                                )
+                                .frame(false),
                             )
                             .clicked()
                     {
@@ -1061,7 +1084,7 @@ fn tool_result(
                             .add(
                                 egui::Button::new(
                                     RichText::new(if want { "collapse" } else { "expand" })
-                                        .size(9.5)
+                                        .size(theme.size(9.5))
                                         .color(theme.dim),
                                 )
                                 .frame(false),
@@ -1077,7 +1100,7 @@ fn tool_result(
                     Label::new(
                         RichText::new(&preview)
                             .monospace()
-                            .size(11.0)
+                            .size(theme.size(11.0))
                             .color(theme.text),
                     )
                     .wrap()
@@ -1087,7 +1110,7 @@ fn tool_result(
             if let Some(spill) = payload.spill.as_deref() {
                 ui.label(
                     RichText::new(format!("full output: {spill}"))
-                        .size(10.0)
+                        .size(theme.size(10.0))
                         .color(theme.dim),
                 );
             }
@@ -1101,7 +1124,7 @@ fn hunk_summary(ui: &mut Ui, theme: &Theme, hunks: &[HunkInfo]) {
     }
     ui.label(
         RichText::new(format!("{} hunk(s)", hunks.len()))
-            .size(10.0)
+            .size(theme.size(10.0))
             .color(theme.dim),
     );
 }
@@ -1109,9 +1132,18 @@ fn hunk_summary(ui: &mut Ui, theme: &Theme, hunks: &[HunkInfo]) {
 fn meta_line(ui: &mut Ui, theme: &Theme, color: Color32, tag: &str, text: &str) {
     ui.add_space(7.0);
     ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new("•").size(8.0).color(color));
-        ui.label(RichText::new(tag).size(10.5).strong().color(color));
-        ui.label(RichText::new(text).size(10.5).color(theme.muted));
+        ui.label(RichText::new("•").size(theme.size(8.0)).color(color));
+        ui.label(
+            RichText::new(tag)
+                .size(theme.size(10.5))
+                .strong()
+                .color(color),
+        );
+        ui.label(
+            RichText::new(text)
+                .size(theme.size(10.5))
+                .color(theme.muted),
+        );
     });
 }
 
@@ -1119,7 +1151,7 @@ fn fold_toggle(ui: &mut Ui, theme: &Theme, open: bool, label: &str) -> bool {
     ui.add(
         egui::Button::new(
             RichText::new(format!("{} {label}", if open { "▾" } else { "▸" }))
-                .size(10.5)
+                .size(theme.size(10.5))
                 .color(theme.dim),
         )
         .frame(false),

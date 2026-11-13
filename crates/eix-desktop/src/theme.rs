@@ -30,9 +30,12 @@ impl Mode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
     pub mode: Mode,
+    /// Scale applied to text drawn inside the transcript/markdown tree.
+    /// The rest of the shell keeps its compact size.
+    pub text_scale: f32,
     pub bg: Color32,
     pub panel: Color32,
     pub card: Color32,
@@ -63,6 +66,7 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             mode: Mode::Light,
+            text_scale: 1.0,
             bg: Color32::from_rgb(252, 252, 253),
             panel: Color32::from_rgb(248, 248, 250),
             card: Color32::from_rgb(255, 255, 255),
@@ -86,6 +90,7 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             mode: Mode::Dark,
+            text_scale: 1.0,
             bg: Color32::from_rgb(11, 12, 14),
             panel: Color32::from_rgb(15, 16, 19),
             card: Color32::from_rgb(20, 22, 26),
@@ -111,6 +116,29 @@ impl Theme {
             Mode::Dark => Self::light(),
             Mode::Light => Self::dark(),
         }
+    }
+
+    /// A copy whose transcript text scales without touching shell chrome.
+    pub fn scaled(mut self, scale: f32) -> Self {
+        self.text_scale = if scale.is_finite() {
+            scale.clamp(0.8, 1.8)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    /// Scale an explicit pixel size used inside the conversation.
+    pub fn size(&self, base: f32) -> f32 {
+        base * self.text_scale
+    }
+
+    pub fn proportional(&self, base: f32) -> FontId {
+        FontId::proportional(self.size(base))
+    }
+
+    pub fn monospace(&self, base: f32) -> FontId {
+        FontId::monospace(self.size(base))
     }
 
     pub fn name(&self) -> &'static str {

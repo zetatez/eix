@@ -19,6 +19,10 @@ pub struct Settings {
     /// this between 0.8 and 1.4 so the window never becomes unusable.
     #[serde(default = "default_font_scale")]
     pub font_scale: f32,
+    /// Extra scale for the conversation transcript only, so the rail and
+    /// composer keep their compact size while history can grow.
+    #[serde(default = "default_transcript_scale")]
+    pub transcript_scale: f32,
     /// Model prefilled in the new-session dialog. Empty means daemon default.
     #[serde(default)]
     pub default_model: Option<String>,
@@ -43,6 +47,10 @@ fn default_font_scale() -> f32 {
     1.0
 }
 
+fn default_transcript_scale() -> f32 {
+    1.0
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -50,6 +58,7 @@ impl Default for Settings {
             sidebar: true,
             show_archived: false,
             font_scale: default_font_scale(),
+            transcript_scale: default_transcript_scale(),
             default_model: None,
             mermaid: true,
             collapsed_projects: Vec::new(),
@@ -64,6 +73,10 @@ impl Settings {
             self.font_scale = default_font_scale();
         }
         self.font_scale = self.font_scale.clamp(0.8, 1.4);
+        if !self.transcript_scale.is_finite() {
+            self.transcript_scale = default_transcript_scale();
+        }
+        self.transcript_scale = self.transcript_scale.clamp(0.8, 1.8);
         self.default_model = self
             .default_model
             .take()

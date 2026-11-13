@@ -331,6 +331,7 @@ pub enum Overlay {
     Export(ExportState),
     Fork(ForkState),
     Delete(String),
+    DeleteProject(String),
     WorktreeRemove(WorktreeRemoveState),
     NewSession(NewSessionState),
     OpenProject(ProjectPickerState),
@@ -342,6 +343,7 @@ pub enum Overlay {
 pub struct SettingsState {
     pub default_model: String,
     pub zoom: f32,
+    pub transcript_scale: f32,
 }
 
 pub struct WorktreeRemoveState {
@@ -462,6 +464,8 @@ pub struct App {
     pub sidebar_filter: String,
     pub show_archived: bool,
     pub theme: Theme,
+    /// Extra scale for conversation text only (settings slider).
+    pub transcript_scale: f32,
     /// Palette currently installed into the egui context. Re-applying the whole
     /// style every frame is pure overhead, so `update` only does it on change.
     pub applied_theme: Theme,
@@ -530,6 +534,7 @@ impl App {
             sidebar_filter: String::new(),
             show_archived: settings.show_archived,
             theme,
+            transcript_scale: settings.transcript_scale,
             applied_theme: theme,
             notice: None,
             error: None,
@@ -627,6 +632,7 @@ impl App {
         self.settings.sidebar = self.sidebar;
         self.settings.show_archived = self.show_archived;
         self.settings.font_scale = self.zoom;
+        self.settings.transcript_scale = self.transcript_scale;
         self.settings.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
         crate::mermaid::set_enabled(self.settings.mermaid);
         crate::settings::save(&self.data_dir, &self.settings);
@@ -647,7 +653,23 @@ impl App {
         self.overlay = Some(Overlay::Settings(SettingsState {
             default_model: self.settings.default_model.clone().unwrap_or_default(),
             zoom: self.zoom,
+            transcript_scale: self.transcript_scale,
         }));
+    }
+
+    /// Bump the conversation text scale and drop cached heights, since every
+    /// measured event changes size with the font.
+    pub fn adjust_transcript_scale(&mut self, delta: f32) {
+        let next = (self.transcript_scale + delta).clamp(0.8, 1.8);
+        if (next - self.transcript_scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.transcript_scale = next;
+        if let Some(view) = self.current.as_mut() {
+            view.heights.clear();
+        }
+        self.set_notice(format!("conversation text {:.0}%", next * 100.0));
+        self.persist_settings();
     }
 
     pub fn open_new_session_in(&mut self, cwd: String, worktree: bool) {
@@ -940,6 +962,8 @@ impl App {
                 self.toggle_theme();
             }
             "settings" => self.open_settings(),
+            "text-larger" => self.adjust_transcript_scale(0.05),
+            "text-smaller" => self.adjust_transcript_scale(-0.05),
             "terminal" => {
                 self.terminal.toggle();
                 if self.terminal.visible {
@@ -1134,6 +1158,11 @@ impl App {
                         self.select_session(&id);
                     }
                 }
+            }
+            Event::ProjectDeleted(project_id) => {
+                self.projects.retain(|project| project.id != project_id);
+                self.collapsed_projects.remove(&project_id);
+                self.set_notice("project removed · threads and files kept");
             }
             Event::Attached(attached) => {
                 let attached = *attached;

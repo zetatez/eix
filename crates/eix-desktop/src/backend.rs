@@ -85,6 +85,7 @@ pub enum Command {
         archived: bool,
     },
     Delete(String),
+    DeleteProject(String),
     Approvals(Option<String>),
     Todos(String),
     Undo(String),
@@ -122,6 +123,7 @@ pub enum Event {
         sessions: Vec<Session>,
         projects: Vec<Project>,
     },
+    ProjectDeleted(String),
     Attached(Box<AttachResult>),
     Session(Session),
     Models(ModelListResult),
@@ -530,6 +532,18 @@ async fn dispatch(
             requester
                 .request("session.delete", json!({ "session_id": session_id }))
                 .await?;
+        }
+        Command::DeleteProject(project_id) => {
+            requester
+                .request("project.delete", json!({ "project_id": project_id }))
+                .await?;
+            let _ = events.send(Event::ProjectDeleted(project_id));
+            let value = requester.request("session.list", Value::Null).await?;
+            let list: SessionList = serde_json::from_value(value)?;
+            let _ = events.send(Event::Sessions {
+                sessions: list.sessions,
+                projects: list.projects,
+            });
         }
         Command::Approvals(session_id) => {
             let value = requester

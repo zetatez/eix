@@ -5,10 +5,7 @@
 //! fenced code, inline code/emphasis and inline LaTeX. Unknown syntax is shown
 //! literally instead of being hidden.
 
-use egui::{
-    text::LayoutJob, Color32, FontFamily, FontId, Label, RichText, Stroke, TextFormat,
-    TextWrapMode, Ui,
-};
+use egui::{text::LayoutJob, Color32, Label, RichText, Stroke, TextFormat, TextWrapMode, Ui};
 
 use crate::theme::Theme;
 
@@ -124,7 +121,7 @@ fn line_block(ui: &mut Ui, line: &str, theme: &Theme) {
         };
         let body = trimmed.trim_start_matches('#').trim_start();
         let body = math_plain(body);
-        ui.add(Label::new(RichText::new(body).size(size).color(theme.text)).wrap());
+        ui.add(Label::new(RichText::new(body).size(theme.size(size)).color(theme.text)).wrap());
         ui.add_space(2.0);
         return;
     }
@@ -405,7 +402,7 @@ fn inline_flow(
             ui,
             prefix,
             TextFormat {
-                font_id: FontId::new(14.5, FontFamily::Proportional),
+                font_id: theme.proportional(14.5),
                 color,
                 ..Default::default()
             },
@@ -429,7 +426,7 @@ fn inline_flow(
                         ui,
                         &math_text(&latex),
                         TextFormat {
-                            font_id: FontId::new(12.5, FontFamily::Monospace),
+                            font_id: theme.monospace(12.5),
                             color: theme.accent,
                             background: theme.accent_soft,
                             ..Default::default()
@@ -459,9 +456,9 @@ fn segments(text: &str, theme: &Theme, body_color: Color32) -> Vec<Segment> {
             }
             let mut format = TextFormat {
                 font_id: if code {
-                    FontId::new(12.5, FontFamily::Monospace)
+                    theme.monospace(12.5)
                 } else {
-                    FontId::new(14.5, FontFamily::Proportional)
+                    theme.proportional(14.5)
                 },
                 color: if code { theme.accent } else { body_color },
                 background: if code {
@@ -590,7 +587,7 @@ fn inline_job(
             prefix,
             0.0,
             TextFormat {
-                font_id: FontId::new(14.5, FontFamily::Proportional),
+                font_id: theme.proportional(14.5),
                 color,
                 ..Default::default()
             },
@@ -646,7 +643,7 @@ fn inline_job(
                     );
                     let rendered = math_text(&raw);
                     let format = TextFormat {
-                        font_id: FontId::new(12.5, FontFamily::Monospace),
+                        font_id: theme.monospace(12.5),
                         color: theme.accent,
                         background: theme.accent_soft,
                         ..Default::default()
@@ -724,7 +721,7 @@ fn inline_job(
             text,
             0.0,
             TextFormat {
-                font_id: FontId::new(14.5, FontFamily::Proportional),
+                font_id: theme.proportional(14.5),
                 color: body_color,
                 ..Default::default()
             },
@@ -747,9 +744,9 @@ fn flush(
     }
     let mut format = TextFormat {
         font_id: if code {
-            FontId::new(12.5, FontFamily::Monospace)
+            theme.monospace(12.5)
         } else {
-            FontId::new(14.5, FontFamily::Proportional)
+            theme.proportional(14.5)
         },
         color: if code { theme.accent } else { body_color },
         background: if code {
@@ -800,7 +797,7 @@ fn table(ui: &mut Ui, lines: &[&str], theme: &Theme, id: usize, salt: u64) {
                                         ui.add(
                                             Label::new(
                                                 RichText::new(cell)
-                                                    .size(12.5)
+                                                    .size(theme.size(12.5))
                                                     .strong()
                                                     .color(theme.text),
                                             )
@@ -864,14 +861,16 @@ fn draw_code(ui: &mut Ui, code: &str, language: &str, theme: &Theme, note: Optio
                     } else {
                         language
                     })
-                    .size(10.0)
+                    .size(theme.size(10.0))
                     .color(theme.dim),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .add(
-                            egui::Button::new(RichText::new("copy").size(9.5).color(theme.dim))
-                                .frame(false),
+                            egui::Button::new(
+                                RichText::new("copy").size(theme.size(9.5)).color(theme.dim),
+                            )
+                            .frame(false),
                         )
                         .on_hover_text("copy this block")
                         .clicked()
@@ -884,7 +883,7 @@ fn draw_code(ui: &mut Ui, code: &str, language: &str, theme: &Theme, note: Optio
                 ui.add(
                     Label::new(
                         RichText::new(format!("mermaid unavailable · {note}"))
-                            .size(10.0)
+                            .size(theme.size(10.0))
                             .color(theme.warning),
                     )
                     .wrap(),
@@ -1345,7 +1344,15 @@ pub fn plain(ui: &mut Ui, text: &str, theme: &Theme, color: Color32) {
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.add(Label::new(RichText::new(text).monospace().size(12.0).color(color)).wrap());
+            ui.add(
+                Label::new(
+                    RichText::new(text)
+                        .monospace()
+                        .size(theme.size(12.0))
+                        .color(color),
+                )
+                .wrap(),
+            );
         });
 }
 

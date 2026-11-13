@@ -149,11 +149,11 @@ impl App {
     fn draw_header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("eix-header")
             .show_separator_line(false)
-            .exact_height(56.0)
+            .exact_height(40.0)
             .frame(
                 Frame::new()
                     .fill(self.theme.panel)
-                    .inner_margin(Margin::symmetric(14, 6)),
+                    .inner_margin(Margin::symmetric(12, 3)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -163,52 +163,50 @@ impl App {
                     ui.add_space(2.0);
 
                     if let Some(view) = self.current.as_ref() {
-                        ui.vertical(|ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(project) = self.project_for(&view.session) {
-                                    ui.label(
-                                        RichText::new(&project.name)
-                                            .size(12.5)
-                                            .color(self.theme.muted),
-                                    );
-                                    ui.label(RichText::new("›").size(12.0).color(self.theme.dim));
-                                }
-                                ui.label(
-                                    RichText::new(&view.session.name)
-                                        .size(14.5)
-                                        .strong()
-                                        .color(self.theme.text),
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                status_pill(ui, &self.theme, view.session.status);
-                                ui.label(
-                                    RichText::new(short_cwd(&view.session.cwd))
-                                        .size(10.5)
-                                        .color(self.theme.dim),
-                                );
-                                if let Some(note) = status_note(view) {
-                                    ui.label(RichText::new("·").size(10.5).color(self.theme.dim));
-                                    ui.label(
-                                        RichText::new(note).size(10.5).color(self.theme.warning),
-                                    );
-                                }
-                            });
-                        });
-                    } else {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new("eix")
-                                    .size(16.0)
+                        if let Some(project) = self.project_for(&view.session) {
+                            let width = ui.available_width().min(120.0);
+                            ui.add_sized(
+                                [width, 18.0],
+                                Label::new(
+                                    RichText::new(&project.name)
+                                        .size(12.0)
+                                        .color(self.theme.muted),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&project.root);
+                            ui.label(RichText::new("›").size(11.5).color(self.theme.dim));
+                        }
+                        let title_width = (ui.available_width() - 330.0).max(72.0);
+                        ui.add_sized(
+                            [title_width, 20.0],
+                            Label::new(
+                                RichText::new(&view.session.name)
+                                    .size(13.5)
                                     .strong()
                                     .color(self.theme.text),
-                            );
-                            ui.label(
-                                RichText::new(connection_label(self.connection))
-                                    .size(11.0)
-                                    .color(self.theme.muted),
-                            );
-                        });
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(short_cwd(&view.session.cwd));
+                        ui.add_space(4.0);
+                        let pill = status_pill(ui, &self.theme, view.session.status);
+                        if let Some(note) = status_note(view) {
+                            pill.on_hover_text(note);
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("eix")
+                                .size(14.0)
+                                .strong()
+                                .color(self.theme.text),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(connection_label(self.connection))
+                                .size(11.0)
+                                .color(self.theme.muted),
+                        );
                     }
 
                     let header_model = self
@@ -235,7 +233,7 @@ impl App {
                         // Overflow menu keeps destructive and less-frequent
                         // actions out of the primary chrome.
                         let mut action: Option<&str> = None;
-                        ui.menu_button(RichText::new("⋯").size(18.0), |ui| {
+                        ui.menu_button(RichText::new("⋯").size(17.0), |ui| {
                             ui.set_min_width(190.0);
                             if ui.button("Thread details").clicked() {
                                 action = Some("details");
@@ -310,8 +308,8 @@ impl App {
                             .unwrap_or(SessionMode::Build);
                         let previous = mode;
                         egui::ComboBox::from_id_salt("eix-mode")
-                            .selected_text(RichText::new(mode.label()).size(12.0))
-                            .width(76.0)
+                            .selected_text(RichText::new(mode.label()).size(11.5))
+                            .width(72.0)
                             .show_ui(ui, |ui| {
                                 for option in [
                                     SessionMode::Chat,
@@ -332,7 +330,7 @@ impl App {
                                 .add(
                                     Button::new(
                                         RichText::new(short_model(&header_model))
-                                            .size(11.0)
+                                            .size(10.5)
                                             .color(self.theme.muted),
                                     )
                                     .frame(false)
@@ -514,6 +512,9 @@ impl App {
                 let mut new_worktree: Option<String> = None;
                 let mut remove_worktree: Option<(String, String)> = None;
                 let mut toggle_collapse: Option<String> = None;
+                let mut delete_project: Option<String> = None;
+                let mut delete_session: Option<String> = None;
+                let mut archive_session: Option<(String, bool)> = None;
 
                 ScrollArea::vertical()
                     .id_salt("eix-session-list")
@@ -606,6 +607,22 @@ impl App {
                                     toggle_collapse = Some(group.key.clone());
                                     ui.close_menu();
                                 }
+                                if group.is_project {
+                                    ui.separator();
+                                    if ui
+                                        .button(
+                                            RichText::new("Delete project…")
+                                                .color(self.theme.danger),
+                                        )
+                                        .on_hover_text(
+                                            "Forget this project; threads and files stay",
+                                        )
+                                        .clicked()
+                                    {
+                                        delete_project = Some(group.key.clone());
+                                        ui.close_menu();
+                                    }
+                                }
                             });
 
                             if collapsed {
@@ -633,11 +650,35 @@ impl App {
                                             picked = Some(session.id.clone());
                                             ui.close_menu();
                                         }
+                                        if ui
+                                            .button(if session.archived {
+                                                "Unarchive"
+                                            } else {
+                                                "Archive"
+                                            })
+                                            .clicked()
+                                        {
+                                            archive_session =
+                                                Some((session.id.clone(), !session.archived));
+                                            ui.close_menu();
+                                        }
                                         if session.worktree.is_some()
                                             && ui.button("Remove worktree").clicked()
                                         {
                                             remove_worktree =
                                                 Some((session.id.clone(), worktree_name(session)));
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .button(
+                                                RichText::new("Delete thread…")
+                                                    .color(self.theme.danger),
+                                            )
+                                            .on_hover_text("Remove the log, keep every file")
+                                            .clicked()
+                                        {
+                                            delete_session = Some(session.id.clone());
                                             ui.close_menu();
                                         }
                                     });
@@ -665,6 +706,18 @@ impl App {
                         self.collapsed_projects.insert(key);
                     }
                     self.persist_settings();
+                }
+                if let Some(project_id) = delete_project {
+                    self.overlay = Some(Overlay::DeleteProject(project_id));
+                }
+                if let Some(session_id) = delete_session {
+                    self.overlay = Some(Overlay::Delete(session_id));
+                }
+                if let Some((session_id, archived)) = archive_session {
+                    self.backend.send(Command::Archive {
+                        session_id,
+                        archived,
+                    });
                 }
                 if let Some(id) = picked {
                     self.select_session(&id);
@@ -757,6 +810,7 @@ impl App {
                 name: project.name.clone(),
                 root: project.root.clone(),
                 sessions,
+                is_project: true,
             });
         }
         let known: HashSet<&str> = self
@@ -786,6 +840,7 @@ impl App {
                 root: key.clone(),
                 key,
                 sessions,
+                is_project: false,
             });
         }
         groups.sort_by_key(|group| {
@@ -2754,7 +2809,7 @@ impl App {
                         );
                         ui.label(
                             RichText::new(
-                                "This removes the thread and its event log from the daemon. It cannot be undone.",
+                                "Removes this thread and its event log from the daemon. Files in the workspace are untouched.",
                             )
                             .size(11.5)
                             .color(self.theme.muted),
@@ -2790,6 +2845,68 @@ impl App {
                     self.set_notice("thread deleted");
                 } else if keep {
                     self.overlay = Some(Overlay::Delete(session_id));
+                }
+            }
+            Some(Overlay::DeleteProject(project_id)) => {
+                let mut keep = true;
+                let mut confirm = false;
+                egui::Window::new("Delete project")
+                    .id(egui::Id::new("eix-delete-project"))
+                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                    .min_width(460.0)
+                    .collapsible(false)
+                    .resizable(false)
+                    .show(ctx, |ui| {
+                        let name = self
+                            .projects
+                            .iter()
+                            .find(|project| project.id == project_id)
+                            .map(|project| project.name.clone())
+                            .unwrap_or_else(|| project_id.clone());
+                        ui.label(
+                            RichText::new(format!("Forget project “{name}”?"))
+                                .size(14.0)
+                                .color(self.theme.text),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(
+                            RichText::new(
+                                "Only the project grouping and its routing metadata are removed. \
+                                 Threads, event logs and every file in the workspace stay; the \
+                                 threads simply fall back to their folder.",
+                            )
+                            .size(11.5)
+                            .color(self.theme.muted),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    Button::new(
+                                        RichText::new("Forget project").color(Color32::WHITE),
+                                    )
+                                    .fill(self.theme.danger),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                keep = false;
+                            }
+                        });
+                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            keep = false;
+                        }
+                    });
+                if confirm {
+                    self.projects.retain(|project| project.id != project_id);
+                    self.collapsed_projects.remove(&project_id);
+                    self.backend
+                        .send(Command::DeleteProject(project_id.clone()));
+                    self.set_notice("removing project…");
+                } else if keep {
+                    self.overlay = Some(Overlay::DeleteProject(project_id));
                 }
             }
             Some(Overlay::NewSession(mut state)) => {
@@ -3099,6 +3216,7 @@ impl App {
                 let mut keep = true;
                 let mut dirty = false;
                 let mut zoom = state.zoom;
+                let mut transcript = state.transcript_scale;
                 egui::Window::new("Settings")
                     .id(egui::Id::new("eix-settings"))
                     .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
@@ -3147,6 +3265,26 @@ impl App {
                                     if ui.button("Reset").clicked() {
                                         zoom = 1.0;
                                     }
+                                });
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Conversation size")
+                                            .size(12.0)
+                                            .color(self.theme.muted),
+                                    );
+                                    ui.add(
+                                        egui::Slider::new(&mut transcript, 0.8..=1.8)
+                                            .step_by(0.05)
+                                            .suffix("×"),
+                                    );
+                                    if ui.button("Reset").clicked() {
+                                        transcript = 1.0;
+                                    }
+                                    ui.label(
+                                        RichText::new("transcript text only")
+                                            .size(10.0)
+                                            .color(self.theme.dim),
+                                    );
                                 });
                                 ui.checkbox(&mut self.sidebar, "Show the thread sidebar");
                                 ui.checkbox(&mut self.show_archived, "Show archived threads");
@@ -3303,6 +3441,15 @@ impl App {
                 if (zoom - self.zoom).abs() > f32::EPSILON {
                     self.set_zoom(zoom, ctx);
                     state.zoom = zoom;
+                    dirty = true;
+                }
+                if (transcript - self.transcript_scale).abs() > f32::EPSILON {
+                    self.transcript_scale = transcript;
+                    state.transcript_scale = transcript;
+                    if let Some(view) = self.current.as_mut() {
+                        // Measured event heights depend on the font size.
+                        view.heights.clear();
+                    }
                     dirty = true;
                 }
                 let model = state.default_model.trim().to_string();
@@ -3534,6 +3681,9 @@ struct SidebarGroup {
     name: String,
     root: String,
     sessions: Vec<usize>,
+    /// True only for rows backed by a daemon project; loose cwd groups have no
+    /// project row to delete.
+    is_project: bool,
 }
 
 fn sidebar_matches(session: &eix_core::Session, filter: &str) -> bool {
@@ -3742,19 +3892,20 @@ fn status_color(theme: &Theme, status: SessionStatus) -> Color32 {
     }
 }
 
-fn status_pill(ui: &mut Ui, theme: &Theme, status: SessionStatus) {
+fn status_pill(ui: &mut Ui, theme: &Theme, status: SessionStatus) -> egui::Response {
     let color = status_color(theme, status);
     Frame::new()
         .fill(color.gamma_multiply(0.12))
-        .corner_radius(10)
-        .inner_margin(Margin::symmetric(8, 2))
+        .corner_radius(9)
+        .inner_margin(Margin::symmetric(7, 1))
         .show(ui, |ui| {
             ui.label(
                 RichText::new(format!("{} {}", status.symbol(), status.as_str()))
-                    .size(10.5)
+                    .size(10.0)
                     .color(color),
             );
-        });
+        })
+        .response
 }
 
 fn status_note(view: &View) -> Option<String> {

@@ -705,6 +705,28 @@ impl Store {
             .optional()?)
     }
 
+    /// Delete only the project row and its routing metadata. Sessions, their
+    /// event logs and every file in the workspace stay untouched: the threads
+    /// simply fall back to being grouped by their working directory.
+    pub fn delete_project(&self, id: &str) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE sessions SET project_id = NULL WHERE project_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM tasks WHERE project_id = ?1", params![id])?;
+        tx.execute("DELETE FROM task_leases WHERE project_id = ?1", params![id])?;
+        tx.execute(
+            "DELETE FROM project_status WHERE project_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM path_owners WHERE project_id = ?1", params![id])?;
+        let changed = tx.execute("DELETE FROM projects WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(changed > 0)
+    }
+
     /// Bind the oldest unbound running task of `session_id` to `turn_id`.
     ///
     /// A dispatched prompt can wait behind the session's current turn, so the
@@ -5302,6 +5324,40 @@ mod tests {
             .unwrap();
         assert_ne!(other.id, first.id);
         assert_eq!(store.list_projects().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn deleting_a_project_keeps_sessions_and_drops_routing_rows() {
+        let store = Store::in_memory().unwrap();
+        let project = store
+            .upsert_project("/tmp/eix-del", "dir", "eix-del")
+            .unwrap();
+        store.create_session(&session("worker")).unwrap();
+        store
+            .set_session_project("worker", Some(&project.id), ProjectRole::Worker)
+            .unwrap();
+        store
+            .record_path_owner(&project.id, "src/a.rs", "worker")
+            .unwrap();
+        store.set_project_status(&project.id, "note").unwrap();
+
+        assert!(store.delete_project(&project.id).unwrap());
+        assert!(store.get_project(&project.id).unwrap().is_none());
+        assert!(store.list_projects().unwrap().is_empty());
+        assert_eq!(
+            store.get_session("worker").unwrap().unwrap().project_id,
+            None,
+            "the thread survives and falls back to cwd grouping"
+        );
+        assert!(store
+            .path_owners(&project.id, "src/a.rs")
+            .unwrap()
+            .is_empty());
+        assert!(store.project_status(&project.id).unwrap().is_none());
+        assert!(
+            !store.delete_project(&project.id).unwrap(),
+            "deleting twice reports a miss instead of failing"
+        );
     }
 
     #[test]
