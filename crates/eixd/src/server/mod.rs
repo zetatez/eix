@@ -117,6 +117,34 @@ const MAX_WAIT_SECS: u64 = 24 * 60 * 60;
 /// "never give up", which cannot be told apart from a task that fails forever.
 const MAX_TASK_ATTEMPTS: i64 = 3;
 
+/// How much of a worker's final message is kept as its task report. The base
+/// contract asks for under 40 lines, so this fits a normal end-to-end report
+/// without cutting the verification tail; only runaway answers are trimmed.
+const MAX_TASK_REPORT_CHARS: usize = 8_000;
+
+/// Reports inlined into one coordinator wake. A larger batch is relayed in
+/// consecutive turns instead of silently dropping the oldest results.
+const MAX_REPORTS_PER_WAKE: usize = 16;
+
+/// Bound a worker's final message for storage and relay, marking any cut.
+///
+/// This is the text the coordinator summarizes, so trimming it silently would
+/// turn an incomplete report into a confident one. The marker tells the model
+/// (and the user) that the tail exists and where to find it.
+fn task_report_text(text: &str) -> String {
+    let text = text.trim();
+    let total = text.chars().count();
+    if total > MAX_TASK_REPORT_CHARS {
+        format!(
+            "{}…\n[report truncated after {MAX_TASK_REPORT_CHARS} of {total} chars; open the \
+             worker session for the full turn]",
+            text.chars().take(MAX_TASK_REPORT_CHARS).collect::<String>()
+        )
+    } else {
+        text.to_string()
+    }
+}
+
 /// Bound fan-out for one read-only tool batch, including `exec_command` lines
 /// that passed the read-only risk check.
 const PARALLEL_TOOL_CONCURRENCY: usize = 16;
@@ -1947,9 +1975,17 @@ impl Daemon {
                 .unwrap_or_else(|| Ok(Vec::new()))
             {
                 // The worker's last answer is its report. Capture it once and
-                // attach it to every task this turn carried.
+                // attach it to every task this turn carried. A failed turn
+                // keeps both the failure reason and whatever the worker had
+                // written: the partial evidence often explains the failure.
+                let last = self
+                    .store
+                    .last_assistant_text(session_id)
+                    .ok()
+                    .flatten()
+                    .filter(|text| !text.trim().is_empty());
                 let result = if failed {
-                    params
+                    let reason = params
                         .get("error")
                         .and_then(Value::as_str)
                         .map(str::to_string)
@@ -1959,18 +1995,18 @@ impl Daemon {
                                 .and_then(Value::as_bool)
                                 .filter(|cancelled| *cancelled)
                                 .map(|_| "turn was cancelled".to_string())
-                        })
-                } else {
-                    self.store.last_assistant_text(session_id).ok().flatten()
-                };
-                let result = result.map(|text| {
-                    let text = text.trim();
-                    if text.chars().count() > 1_200 {
-                        format!("{}…", text.chars().take(1_200).collect::<String>())
-                    } else {
-                        text.to_string()
+                        });
+                    match (reason, last) {
+                        (Some(reason), Some(last)) => {
+                            Some(format!("{reason}\n\nworker's last message:\n{}", last.trim()))
+                        }
+                        (Some(reason), None) => Some(reason),
+                        (None, last) => last,
                     }
-                });
+                } else {
+                    last
+                };
+                let result = result.map(|text| task_report_text(&text));
                 for task in tasks {
                     // A task that did not finish goes back to the queue so
                     // routing can try another worker; only a task that has
@@ -3506,7 +3542,7 @@ impl Daemon {
             }
             return Ok(());
         }
-        let (text, reported_through) = self.coordinator_wake_text(project_id, reason).await?;
+        let (text, reported_through, more) = self.coordinator_wake_text(project_id, reason).await?;
         let submitted = self
             .submit_or_queue(SubmitParams {
                 session_id: coordinator.id.clone(),
@@ -3529,6 +3565,12 @@ impl Daemon {
                 if let Ok(mut reported) = self.project_reported.lock() {
                     reported.insert(project_id.to_string(), reported_through);
                 }
+                // A batch larger than one prompt is relayed in consecutive
+                // turns. The wake loop parks this one behind the turn that just
+                // started and replays it when that turn ends.
+                if more {
+                    let _ = self.project_wake.send((project_id.to_string(), reason));
+                }
             }
             Err(err) => crate::log_error!(
                 "eixd: coordinator wake submit failed: {}",
@@ -3548,7 +3590,7 @@ impl Daemon {
         &self,
         project_id: &str,
         reason: WakeReason,
-    ) -> Result<(String, i64)> {
+    ) -> Result<(String, i64, bool)> {
         let since = self
             .project_reported
             .lock()
@@ -3564,21 +3606,31 @@ impl Daemon {
             .filter(|task| task.state.is_terminal())
             .filter(|task| task.finished_at.unwrap_or(0) > since)
             .collect();
-        fresh.sort_by_key(|task| std::cmp::Reverse(task.finished_at.unwrap_or(0)));
-        fresh.truncate(8);
+        // Relay in completion order. If a batch is too large for one turn, this
+        // keeps the oldest reports and leaves the newer ones above
+        // `reported_through`, so the follow-up wake cannot skip them.
+        fresh.sort_by_key(|task| task.finished_at.unwrap_or(0));
+        let more = fresh.len() > MAX_REPORTS_PER_WAKE;
+        fresh.truncate(MAX_REPORTS_PER_WAKE);
         let mut text = match reason {
             WakeReason::Report => {
                 "Finished work follows. The worker's report is the evidence; the daemon already \
                  checked the write scope, so do not inspect the repository, call `list_tasks`, or \
                  spawn a verification task. Summarize each task below separately, one summary per \
-                 task, then stop."
+                 task, then stop. The user never saw these reports: your message is their only \
+                 view. Preserve the outcome, what changed (files or areas), the verification \
+                 commands and their exit status, and any real blocker or follow-up. Keep concrete \
+                 facts and numbers, do not paste the raw report, invent details, or present a \
+                 partial or failed result as done."
                     .to_string()
             }
             WakeReason::Act => {
                 "Task work needs a decision. The results are below; use them instead of \
                  re-reading the board. Do not re-run the worker's commands or spawn a task whose \
                  only job is to verify them. Act only if the result shows a real failure, an \
-                 out-of-scope write, or a decision the worker could not make."
+                 out-of-scope write, or a decision the worker could not make. Tell the user what \
+                 failed, the evidence, and the smallest next step; keep unrelated successful work \
+                 out of the decision."
                     .to_string()
             }
         };
@@ -3667,7 +3719,7 @@ impl Daemon {
             .filter_map(|task| task.finished_at)
             .max()
             .unwrap_or(since);
-        Ok((text, reported_through))
+        Ok((text, reported_through, more))
     }
 
     /// Render what a coordinator needs to decide what to do next.
@@ -3782,11 +3834,22 @@ impl Daemon {
                     ));
                 }
                 if let Some(result) = task.result_summary.as_deref() {
-                    let line = result.lines().next().unwrap_or_default().trim();
-                    let line: String = line.chars().take(240).collect();
-                    if !line.is_empty() {
-                        out.push_str(&format!("\n  result: {line}"));
+                    let mut preview = result
+                        .lines()
+                        .filter(|line| !line.trim().is_empty())
+                        .take(3)
+                        .map(str::trim)
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if preview.chars().count() > 400 {
+                        preview = preview.chars().take(400).collect::<String>() + "…";
                     }
+                    if !preview.is_empty() {
+                        out.push_str(&format!("\n  result: {preview}"));
+                    }
+                }
+                if !task.commands.is_empty() {
+                    out.push_str(&format!("\n  verification: {}", task.commands.join(" · ")));
                 }
             }
         }

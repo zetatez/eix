@@ -2789,6 +2789,7 @@ async fn await_answer_returns_the_answer_of_a_resolved_card() {
             decision: eix_core::ApprovalDecision::Approve,
             reason: None,
             patch_ops: None,
+            hunks: None,
             scope: eix_core::ApprovalScope::Once,
         })
         .expect("the receiver is still alive");
@@ -2852,6 +2853,29 @@ fn rollback_refuses_paths_that_escape_the_workspace() {
     assert!(escapes_workspace(Path::new("/etc/passwd")));
     assert!(escapes_workspace(Path::new("../outside.rs")));
     assert!(escapes_workspace(Path::new("a/../../outside.rs")));
+}
+
+#[test]
+fn a_long_worker_report_keeps_its_evidence_and_says_when_it_was_cut() {
+    // A report of a few thousand chars is normal for end-to-end work; it must
+    // survive whole instead of being clipped at the old 1200-char limit.
+    let long = format!(
+        "outcome: done\nchanges: crates/eixd/src/server/mod.rs\n{}",
+        "verification: cargo test -p eixd, exit 0\n".repeat(200)
+    );
+    let kept = task_report_text(&long);
+    assert!(kept.starts_with("outcome: done"));
+    assert!(long.chars().count() > MAX_TASK_REPORT_CHARS);
+    assert!(kept.chars().count() > MAX_TASK_REPORT_CHARS);
+    assert!(kept.contains("report truncated after"), "{kept}");
+    assert!(
+        kept.contains("open the worker session for the full turn"),
+        "{kept}"
+    );
+
+    // A report under the cap is stored verbatim, without a marker.
+    let short = "outcome: done\nverification: cargo test, exit 0";
+    assert_eq!(task_report_text(short), short);
 }
 
 #[test]

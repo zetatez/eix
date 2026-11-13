@@ -322,7 +322,9 @@ struct Task {
   成功、失败、取消都写入项目事件并唤醒空闲协调者；任务板展示 queued/running 之外的
   最近 Done/Failed/Cancelled 及结果。`Done` 仍表示「worker turn 正常结束」。实际写入超出
   声明的 write_set（或只读任务发生写入）时，`result_summary` 追加 scope 警告并在完成通知中
-  标记，作为兜底审计。
+  标记，作为兜底审计。worker prompt 要求最终消息自包含（outcome / changes / verification /
+  notes），因为协调者只看到这一条；报告最多保留 8000 字符，超过时保留原文并显式标注截断位置和
+  worker session，绝不让协调者把残缺报告当成完整证据。
 - **队列自驱**：`spawn_task` 创建的任务带 `auto_dispatch`，由后台 dispatcher 在租约释放或
   依赖满足后自动继续派发；它自己不轮询进度。`task.create` 默认不开，保留手动派发语义。
 - **只在终态汇报，不按定时器轮询**：任务进入终态时先写入项目事件；`Done` 只在项目没有
@@ -337,6 +339,10 @@ struct Task {
   任务结束前就已开始，注入的任务板看不到新结果，报告就永久丢失，只能等用户下次开口。
 - **汇报 turn 自带结果，且不能派生验证**：自动唤醒的 prompt 不再只说「看任务板」，而是把本批
   终态任务的 `result_summary`、状态、声明命令和 session 直接内联，协调者不需要再 `list_tasks`。
+  每批最多内联 16 份报告，超出时按完成时间先旧后新分批发 wake，并在上一轮结束后自动续投，避免
+  旧报告被静默丢弃。汇报 prompt 明确：用户没看过 worker 原文，协调者的消息就是唯一汇报；逐任务
+  给出 outcome、改动、验证命令与退出码、真实 blocker/follow-up，不粘贴原文、不虚构、不把部分
+  完成或失败说成成功。
   干净 `Done` 的唤醒是 **report-only turn**：daemon 通过 `report_only_turns` 记录该 turn，
   代码直接拒绝 `list_tasks`、`spawn_task`、`route_task`、`update_task`、`cancel_task`、
   `spawn_worker`，只能把已有报告转述给用户后结束。写集越界、失败、取消则走可决策的 `Act`

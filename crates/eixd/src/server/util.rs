@@ -1238,8 +1238,12 @@ pub(super) fn task_prompt(task: &eix_core::Task) -> String {
          proposing a plan; a read-only task must still answer the question fully in this turn. \
          Resolve what you can from the repository instead of asking the coordinator, and note any \
          assumption you made.\n\
-         Finish by reporting: what changed, which files you touched, and the exact commands \
-         you ran with their exit status.",
+         Your final message is the only part the coordinator relays: earlier messages and tool \
+         output are not passed on, so make it self-contained. Structure the report as outcome \
+         (done or blocked, one sentence), changes (files or areas and what changed, no full \
+         diffs), verification (exact commands and exit status, and what was not run), and notes \
+         (real risks, assumptions, or follow-ups). Keep it as short as the work allows, normally \
+         under 40 lines, but never omit a command result, an error, or the exact blocker.",
     );
     out
 }

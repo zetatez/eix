@@ -412,8 +412,11 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          why it cannot be routed. Use `spawn_worker` when the project has no worker. A worker's \
          final report is the completion evidence: it already did the work and ran the checks. Do \
          not verify it again, re-run its commands, or spawn a task to confirm it. An automatic \
-         wake that reports finished work is a relay turn: summarize the given report for the user \
-         and stop, without calling a tool.\n\
+         wake that reports finished work is a relay turn: the user never saw the worker's text, \
+         so your message is their only report. For each task give the outcome, what changed, the \
+         verification commands and exit status, and any real blocker or follow-up; keep concrete \
+         facts and numbers, never present partial or failed work as done, and do not paste the raw \
+         report. Then stop, without calling a tool.\n\
          Make each task end-to-end. The worker should inspect, implement, verify and report in one \
          turn, so put the goal, relevant context, constraints, acceptance criteria and verification \
          commands in the body instead of staging a read-only probe, then a decision, then an edit. \
