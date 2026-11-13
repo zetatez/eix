@@ -129,7 +129,7 @@ pub fn tile_areas(count: usize, area: Rect, scroll: usize) -> Vec<Rect> {
             // Let the last tile of a narrow row take the leftover cells instead
             // of running past the edge.
             let width = width.min(area.right().saturating_sub(x));
-            (width > 0).then(|| Rect {
+            (width > 0).then_some(Rect {
                 x,
                 y: area.y,
                 width,

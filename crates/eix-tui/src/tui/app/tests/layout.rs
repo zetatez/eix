@@ -747,7 +747,7 @@ fn tab_layout_renders_all_tabs_but_only_the_active_pane() {
         .expect("tab strip");
     let prompt_top = tab_row + 1;
     assert!(lines[prompt_top].contains('╭'), "{rendered}");
-    assert!(status_bar_row(&rendered).contains("Build ·"), "{rendered}");
+    assert!(status_bar_row(&rendered).contains("Full  ·"), "{rendered}");
 }
 
 #[test]
@@ -1785,7 +1785,10 @@ fn prompt_border_stays_below_the_draft_inside_the_box() {
     assert!(!lines[bottom_row - 1].contains("Build"), "{rendered}");
     assert!(!lines[bottom_row - 1].contains("deepseek"), "{rendered}");
     let status_row = status_bar_row(&rendered);
-    assert!(status_row.contains(" I · Build ·"), "{rendered}");
+    assert!(
+        status_row.contains(" I ") && status_row.contains("Full"),
+        "{rendered}"
+    );
     assert!(status_row.contains("deepseek-v4.1-flash"), "{rendered}");
     assert!(status_row.contains("llmgate"), "{rendered}");
     assert!(status_row.contains("· high"), "{rendered}");
@@ -1814,7 +1817,7 @@ fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     app.connected = true;
 
     let empty = render_text(&mut app, 80, 20);
-    assert!(empty.contains("Build · ⠋"), "{empty}");
+    assert!(empty.contains("Full  · ⠋"), "{empty}");
     assert!(!empty.contains("eixd"), "no footer brand: {empty}");
     assert!(!empty.contains("/cmds"), "no footer hints: {empty}");
     assert!(empty.contains("1 ⠋ prompt polish"), "{empty}");
@@ -1841,8 +1844,8 @@ fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     let status_bar = status_bar_row(&empty);
     assert!(!lines[top_border].contains("~/git/eix"), "{empty}");
     assert!(!lines[prompt_bottom - 1].contains(" N "), "{empty}");
-    assert!(!lines[prompt_bottom - 1].contains("Build"), "{empty}");
-    assert!(status_bar.contains(" N · Build ·"), "{empty}");
+    assert!(!lines[prompt_bottom - 1].contains("Full"), "{empty}");
+    assert!(status_bar.contains(" N · Full  ·"), "{empty}");
     assert!(status_bar.contains("~/git/eix"), "{empty}");
     assert!(!lines[prompt_bottom - 1].contains("gpt-5"), "{empty}");
     assert!(status_bar.contains("gpt-5"), "{empty}");

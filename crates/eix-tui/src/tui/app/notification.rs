@@ -1102,9 +1102,49 @@ impl App {
                     }
                 }
             }
+            "memory.suggested" => {
+                let Some(text) = notification.params.get("text").and_then(Value::as_str) else {
+                    return;
+                };
+                let session_id = notification
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let source = notification
+                    .params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sub-agent");
+                if text.trim().is_empty() {
+                    return;
+                }
+                self.memory_suggestion = Some(MemorySuggestion {
+                    session_id: session_id.to_string(),
+                    text: text.to_string(),
+                    source: source.to_string(),
+                });
+                self.status = format!("{source} suggested a memory note · y keep · n discard");
+            }
             "stream.lagged" => {
+                // The broadcast queue overflowed, so this pane may be missing
+                // events. Ask for only the delta after its newest stored seq;
+                // a full re-attach would discard the rendered transcript.
+                for view in &self.views {
+                    if view.events.is_empty() {
+                        // An attach is still in flight; it carries the tail.
+                        continue;
+                    }
+                    let after_seq = view.events.iter().map(|event| event.seq).max().unwrap_or(0);
+                    let _ = tx.send(Command::Resync {
+                        session_id: view.session.id.clone(),
+                        after_seq,
+                    });
+                }
                 if let Some(skipped) = notification.params.get("skipped") {
-                    self.status = format!("dropped {skipped} notifications");
+                    self.status = format!("dropped {skipped} notifications · resyncing");
+                } else {
+                    self.status = "dropped notifications · resyncing".into();
                 }
             }
             // Dictation arrives as events rather than as a request result, so a

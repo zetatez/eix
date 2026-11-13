@@ -9,21 +9,27 @@
 //! The session defaults to a fresh `build` session in the current directory,
 //! which keeps `eix exec "..."` safe to run from a shell. `--session`/`--last`
 //! continue an existing conversation instead.
+//!
+//! Exit codes are stable for scripts:
+//! `0` success, `1` usage/config error, `2` a tool approval was denied,
+//! `3` the turn failed, `4` the wall clock ran out, `5` the final answer did
+//! not match `--output-schema`.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use eix_core::{
-    ApprovalDecision, ApprovalScope, AssistantMessagePayload, AttachResult, Endpoint, Event,
-    EventKind, InterruptPolicy, Session, SessionList, SubmitResult,
+    ApprovalDecision, ApprovalScope, AssistantMessagePayload, AttachResult, Config, Endpoint,
+    Event, EventKind, InterruptPolicy, Session, SessionList, SubmitResult,
 };
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use crate::client::ensure_endpoint;
+use crate::client::ensure_endpoint_with_overrides;
 use crate::tui::net::{NetEvent, Requester};
 
 /// What to do when the daemon asks to run a tool.
@@ -49,6 +55,31 @@ impl AskPolicy {
     }
 }
 
+/// A failure with a stable process exit code. `main` downcasts to it so
+/// scripts can distinguish "the agent said no" from "the turn crashed".
+#[derive(Debug)]
+pub struct ExecExit {
+    pub code: u8,
+    pub message: String,
+}
+
+impl ExecExit {
+    fn new(code: u8, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for ExecExit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for ExecExit {}
+
 pub struct ExecOptions {
     pub endpoint: Endpoint,
     pub data_dir: PathBuf,
@@ -63,6 +94,13 @@ pub struct ExecOptions {
     pub ask: AskPolicy,
     pub json: bool,
     pub output: Option<PathBuf>,
+    pub images: Vec<String>,
+    /// Wall-clock limit for the whole run, in seconds.
+    pub timeout: Option<u64>,
+    /// JSON Schema the final answer must satisfy.
+    pub schema: Option<PathBuf>,
+    /// `-c key=value` config overrides for a daemon this process starts.
+    pub overrides: Vec<String>,
 }
 
 pub async fn run(opts: ExecOptions) -> Result<()> {
@@ -74,16 +112,33 @@ pub async fn run(opts: ExecOptions) -> Result<()> {
     }
 
     let mut prompt = opts.prompt.clone().unwrap_or_default();
+    if prompt.trim() == "-" && !io::stdin().is_terminal() {
+        prompt.clear();
+    }
     if prompt.trim().is_empty() && !io::stdin().is_terminal() {
         io::stdin()
             .read_to_string(&mut prompt)
             .context("cannot read prompt from stdin")?;
     }
     if prompt.trim().is_empty() {
-        bail!("usage: eix exec [--json] [-o FILE] [--ephemeral] [--ask MODE] [--last] PROMPT");
+        bail!(
+            "usage: eix exec [--json] [-o FILE] [--timeout SECS] [--ephemeral] [--ask MODE] PROMPT"
+        );
     }
 
-    ensure_endpoint(&opts.endpoint, &opts.data_dir, opts.config.as_deref()).await?;
+    let schema = match opts.schema.as_deref() {
+        Some(path) => Some(load_schema(path)?),
+        None => None,
+    };
+    preflight(&opts)?;
+
+    ensure_endpoint_with_overrides(
+        &opts.endpoint,
+        &opts.data_dir,
+        opts.config.as_deref(),
+        &opts.overrides,
+    )
+    .await?;
     let (requester, mut events) = Requester::connect(&opts.endpoint).await?;
 
     let session = resolve_session(&requester, &opts).await?;
@@ -106,45 +161,45 @@ pub async fn run(opts: ExecOptions) -> Result<()> {
         }));
     }
 
-    let submit: SubmitResult = serde_json::from_value(
-        requester
-            .request(
-                "prompt.submit",
-                json!({
-                    "session_id": session.id,
-                    "text": prompt.trim(),
-                    "images": [],
-                }),
-            )
-            .await?,
-    )?;
+    let mut prompt = prompt.trim().to_string();
+    if let Some(schema) = schema.as_ref() {
+        prompt = schema_prompt(&prompt, schema);
+    }
 
-    let mut state = TurnState {
-        session_id: session.id.to_string(),
-        turn_id: submit.turn_id.clone(),
-        json: opts.json,
-        ask: opts.ask,
-        final_text: None,
-        streamed: String::new(),
-        cancelled: false,
-        error: None,
+    // One turn, plus at most one corrective round for `--output-schema`.
+    let mut corrected = false;
+    let (outcome, text, schema_error) = loop {
+        let images = if corrected {
+            Vec::new()
+        } else {
+            opts.images.clone()
+        };
+        let outcome =
+            run_turn(&requester, &mut events, &opts, &session.id, &prompt, images).await?;
+        let text = match outcome.final_text.clone() {
+            Some(text) => text,
+            None => fallback_answer(&requester, &session.id)
+                .await?
+                .unwrap_or_default(),
+        };
+        let mut schema_error = None;
+        if let Some(schema) = schema.as_ref() {
+            if let Err(err) = validate(schema, &text) {
+                if !corrected && !outcome.cancelled && outcome.error.is_none() && !outcome.timed_out
+                {
+                    // Hand the model its own output and the exact violation,
+                    // then validate the corrected answer.
+                    corrected = true;
+                    prompt = correction_prompt(&text, schema, &err);
+                    continue;
+                }
+                schema_error = Some(err);
+            }
+        }
+        break (outcome, text, schema_error);
     };
 
-    while state.error.is_none() {
-        let notification = match next_event(&mut events).await? {
-            Some(notification) => notification,
-            None => break,
-        };
-        if state.handle(&requester, notification).await? {
-            break;
-        }
-    }
-
-    if state.final_text.is_none() {
-        state.final_text = fallback_answer(&requester, &session.id).await?;
-    }
-    let text = state.final_text.unwrap_or_default();
-
+    let denied = outcome.denied;
     if let Some(path) = opts.output.as_deref() {
         write_output(path, &text)?;
     }
@@ -152,8 +207,11 @@ pub async fn run(opts: ExecOptions) -> Result<()> {
         emit_json(json!({
             "type": "final",
             "text": text,
-            "cancelled": state.cancelled,
-            "error": state.error,
+            "cancelled": outcome.cancelled,
+            "error": outcome.error,
+            "denied": denied,
+            "timed_out": outcome.timed_out,
+            "schema_error": schema_error,
         }));
     } else if opts.output.is_none() && !text.is_empty() {
         print!("{text}");
@@ -166,10 +224,220 @@ pub async fn run(opts: ExecOptions) -> Result<()> {
         delete_session(&requester, &session.id).await;
     }
 
-    match state.error {
-        Some(error) => bail!("{error}"),
-        None => Ok(()),
+    if outcome.timed_out {
+        return Err(ExecExit::new(
+            4,
+            format!("exec timed out after {}s", opts.timeout.unwrap_or_default()),
+        )
+        .into());
     }
+    if let Some(error) = outcome.error {
+        return Err(ExecExit::new(3, error).into());
+    }
+    if let Some(error) = schema_error {
+        return Err(ExecExit::new(5, format!("answer does not match schema: {error}")).into());
+    }
+    if denied > 0 {
+        return Err(ExecExit::new(2, format!("{denied} tool approval(s) were denied")).into());
+    }
+    Ok(())
+}
+
+async fn run_turn(
+    requester: &Requester,
+    events: &mut mpsc::Receiver<NetEvent>,
+    opts: &ExecOptions,
+    session_id: &str,
+    prompt: &str,
+    images: Vec<String>,
+) -> Result<TurnState> {
+    let submit: SubmitResult = serde_json::from_value(
+        requester
+            .request(
+                "prompt.submit",
+                json!({
+                    "session_id": session_id,
+                    "text": prompt,
+                    "images": images,
+                }),
+            )
+            .await?,
+    )?;
+    let mut state = TurnState {
+        session_id: session_id.to_string(),
+        turn_id: submit.turn_id.clone(),
+        json: opts.json,
+        ask: opts.ask,
+        final_text: None,
+        streamed: String::new(),
+        cancelled: false,
+        error: None,
+        denied: 0,
+        timed_out: false,
+    };
+    match opts
+        .timeout
+        .map(|secs| tokio::time::Instant::now() + Duration::from_secs(secs))
+    {
+        Some(deadline) => {
+            match tokio::time::timeout_at(deadline, drive(requester, events, &mut state)).await {
+                Ok(result) => result?,
+                Err(_) => {
+                    state.timed_out = true;
+                    let _ = requester
+                        .request("prompt.cancel", json!({ "session_id": session_id }))
+                        .await;
+                }
+            }
+        }
+        None => drive(requester, events, &mut state).await?,
+    }
+    Ok(state)
+}
+
+fn schema_prompt(prompt: &str, schema: &Value) -> String {
+    format!(
+        "{prompt}\n\nReturn your final answer as a single JSON value that satisfies this JSON \
+         schema. Do not wrap it in Markdown fences or add commentary.\n\n{}",
+        serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string())
+    )
+}
+
+fn correction_prompt(answer: &str, schema: &Value, error: &str) -> String {
+    format!(
+        "The previous answer did not satisfy the required JSON schema: {error}\n\nSchema:\n{}\n\n\
+         Previous answer:\n{answer}\n\nReply with only a corrected JSON value.",
+        serde_json::to_string_pretty(schema).unwrap_or_else(|_| schema.to_string())
+    )
+}
+
+fn load_schema(path: &Path) -> Result<Value> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read schema {}", path.display()))?;
+    let value: Value = serde_json::from_str(&text)
+        .with_context(|| format!("schema {} is not valid JSON", path.display()))?;
+    if !value.is_object() {
+        bail!("schema {} must be a JSON object", path.display());
+    }
+    Ok(value)
+}
+
+/// A deliberately small subset of JSON Schema: enough for the structured
+/// outputs scripts ask for, without pulling a validator dependency into the
+/// CLI. Unknown keywords are ignored, so a richer schema still works for the
+/// parts this checks (type / required / properties / items / enum).
+fn validate(schema: &Value, text: &str) -> Result<(), String> {
+    let trimmed = text.trim();
+    let unwrapped = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .and_then(|rest| rest.strip_suffix("```"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+    let value: Value = serde_json::from_str(unwrapped).map_err(|err| format!("not JSON: {err}"))?;
+    validate_value(schema, &value, "$")
+}
+
+fn validate_value(schema: &Value, value: &Value, path: &str) -> Result<(), String> {
+    if let Some(kind) = schema.get("type").and_then(Value::as_str) {
+        let ok = match kind {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "number" => value.is_number(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "boolean" => value.is_boolean(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("{path}: expected {kind}, found {}", kind_of(value)));
+        }
+    }
+    if let Some(options) = schema.get("enum").and_then(Value::as_array) {
+        if !options.contains(value) {
+            return Err(format!(
+                "{path}: value is not one of the allowed enum values"
+            ));
+        }
+    }
+    match value {
+        Value::Object(map) => {
+            if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                for key in required.iter().filter_map(Value::as_str) {
+                    if !map.contains_key(key) {
+                        return Err(format!("{path}: missing required property {key:?}"));
+                    }
+                }
+            }
+            if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
+                for (key, child) in properties {
+                    if let Some(value) = map.get(key) {
+                        validate_value(child, value, &format!("{path}.{key}"))?;
+                    }
+                }
+            }
+        }
+        Value::Array(items) => {
+            if let Some(child) = schema.get("items") {
+                for (index, value) in items.iter().enumerate() {
+                    validate_value(child, value, &format!("{path}[{index}]"))?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn kind_of(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(number) if number.as_i64().is_some() || number.as_u64().is_some() => {
+            "integer"
+        }
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Catch the most common first-run failure before starting a turn (and before
+/// paying for a provider request). A local endpoint may legitimately have no
+/// key, so that is only a warning.
+fn preflight(opts: &ExecOptions) -> Result<()> {
+    let (config, _) = Config::load_relaxed_with_overrides(opts.config.as_deref(), &opts.overrides)?;
+    if opts.model.is_none()
+        && config.default_provider().model.trim().is_empty()
+        && config.models.is_empty()
+    {
+        bail!("no model configured; set `model` in the config or pass --model");
+    }
+    if config.api_key().is_none() && config.chat_endpoint().starts_with("https://") {
+        eprintln!(
+            "[exec] warning: no API key configured; the provider may reject the request (run `eix doctor`)"
+        );
+    }
+    Ok(())
+}
+
+async fn drive(
+    requester: &Requester,
+    events: &mut mpsc::Receiver<NetEvent>,
+    state: &mut TurnState,
+) -> Result<()> {
+    while state.error.is_none() && !state.timed_out {
+        let notification = match next_event(events).await? {
+            Some(notification) => notification,
+            None => break,
+        };
+        if state.handle(requester, notification).await? {
+            break;
+        }
+    }
+    Ok(())
 }
 
 struct TurnState {
@@ -181,6 +449,8 @@ struct TurnState {
     streamed: String,
     cancelled: bool,
     error: Option<String>,
+    denied: usize,
+    timed_out: bool,
 }
 
 impl TurnState {
@@ -246,6 +516,9 @@ impl TurnState {
                     .get("denied")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                if denied {
+                    self.denied += 1;
+                }
                 let label = if denied {
                     "denied"
                 } else if ok {
@@ -332,7 +605,7 @@ impl TurnState {
         }
     }
 
-    async fn answer_approval(&self, requester: &Requester, params: &Value) {
+    async fn answer_approval(&mut self, requester: &Requester, params: &Value) {
         let approval_id = params
             .get("approval_id")
             .and_then(Value::as_str)
@@ -348,6 +621,9 @@ impl TurnState {
         } else {
             ApprovalDecision::Deny
         };
+        if !allow {
+            self.denied += 1;
+        }
         self.progress(&format!(
             "approval {}: {summary}",
             if allow { "allowed" } else { "denied" }
@@ -554,7 +830,8 @@ async fn delete_session(requester: &Requester, session_id: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::AskPolicy;
+    use super::{validate, AskPolicy};
+    use serde_json::json;
 
     #[test]
     fn ask_policy_parses_the_documented_values() {
@@ -563,5 +840,23 @@ mod tests {
         assert_eq!(AskPolicy::parse("never"), Some(AskPolicy::Never));
         assert_eq!(AskPolicy::parse("auto"), Some(AskPolicy::Allow));
         assert_eq!(AskPolicy::parse("sometimes"), None);
+    }
+
+    #[test]
+    fn schema_validation_covers_the_common_keywords() {
+        let schema = json!({
+            "type": "object",
+            "required": ["summary", "count"],
+            "properties": {
+                "summary": {"type": "string"},
+                "count": {"type": "integer"},
+                "items": {"type": "array", "items": {"type": "string"}}
+            }
+        });
+        assert!(validate(&schema, r#"{"summary":"ok","count":2}"#).is_ok());
+        assert!(validate(&schema, "```json\n{\"summary\":\"ok\",\"count\":2}\n```").is_ok());
+        assert!(validate(&schema, r#"{"summary":"ok"}"#).is_err());
+        assert!(validate(&schema, r#"{"summary":"ok","count":"two"}"#).is_err());
+        assert!(validate(&schema, "not json").is_err());
     }
 }

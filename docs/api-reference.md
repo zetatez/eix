@@ -2880,6 +2880,60 @@ curl -s "$EIX/rpc" \
 }
 ```
 
+### `picker.record`
+
+Remember an accepted picker row (file frecency). Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"picker.record","params":{"kind":"string","session_id":"string","value":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `kind` | string | yes |  |
+| `session_id` | string | yes |  |
+| `value` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "ok": false
+}
+```
+
+### `memory.accept`
+
+Write a staged sub-agent memory note into the shared memory. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"memory.accept","params":{"session_id":"string","text":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `session_id` | string | yes |  |
+| `text` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "chars": 0,
+  "ok": false
+}
+```
+
 ### `lsp.workspace`
 
 LSP diagnostics for the session workspace. Scope: `read`. Read-only.

@@ -1497,6 +1497,33 @@ pub fn specs() -> Vec<MethodSpec> {
             PK,
         ),
         d(
+            "picker.record",
+            "Remember an accepted picker row (file frecency).",
+            obj(
+                &["session_id", "kind", "value"],
+                json!({
+                    "session_id": { "type": "string" },
+                    "kind": { "type": "string" },
+                    "value": { "type": "string" }
+                }),
+            ),
+            obj(&[], json!({ "ok": { "type": "boolean" } })),
+            PK,
+        ),
+        d(
+            "memory.accept",
+            "Write a staged sub-agent memory note into the shared memory.",
+            obj(
+                &["session_id", "text"],
+                json!({ "session_id": { "type": "string" }, "text": { "type": "string" } }),
+            ),
+            obj(
+                &[],
+                json!({ "ok": { "type": "boolean" }, "chars": { "type": "integer" } }),
+            ),
+            "crates/eixd/src/server/dispatch.rs",
+        ),
+        d(
             "lsp.workspace",
             "LSP diagnostics for the session workspace.",
             obj(
@@ -2189,7 +2216,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 110, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 112, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

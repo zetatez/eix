@@ -121,7 +121,18 @@ pub async fn ensure_daemon(
     data_dir: &Path,
     config: Option<&Path>,
 ) -> Result<Client> {
-    ensure_endpoint(endpoint, data_dir, config).await?;
+    ensure_daemon_with_overrides(endpoint, data_dir, config, &[]).await
+}
+
+/// [`ensure_daemon`] with `-c key=value` overrides forwarded to a daemon that
+/// this process has to start.
+pub async fn ensure_daemon_with_overrides(
+    endpoint: &Endpoint,
+    data_dir: &Path,
+    config: Option<&Path>,
+    overrides: &[String],
+) -> Result<Client> {
+    ensure_endpoint_with_overrides(endpoint, data_dir, config, overrides).await?;
     Client::connect(endpoint).await
 }
 
@@ -131,19 +142,34 @@ pub async fn ensure_endpoint(
     data_dir: &Path,
     config: Option<&Path>,
 ) -> Result<()> {
+    ensure_endpoint_with_overrides(endpoint, data_dir, config, &[]).await
+}
+
+/// [`ensure_endpoint`] with config overrides for a daemon this process starts.
+pub async fn ensure_endpoint_with_overrides(
+    endpoint: &Endpoint,
+    data_dir: &Path,
+    config: Option<&Path>,
+    overrides: &[String],
+) -> Result<()> {
     match endpoint {
-        Endpoint::Unix(socket) => ensure_running(socket, data_dir, config).await,
+        Endpoint::Unix(socket) => ensure_running(socket, data_dir, config, overrides).await,
         Endpoint::Tcp { .. } => Ok(()),
     }
 }
 
 /// Make sure a daemon is listening, without opening a protocol client.
-pub async fn ensure_running(socket: &Path, data_dir: &Path, config: Option<&Path>) -> Result<()> {
+pub async fn ensure_running(
+    socket: &Path,
+    data_dir: &Path,
+    config: Option<&Path>,
+    overrides: &[String],
+) -> Result<()> {
     if UnixStream::connect(socket).await.is_ok() {
         return Ok(());
     }
 
-    spawn_daemon(socket, data_dir, config)?;
+    spawn_daemon(socket, data_dir, config, overrides)?;
 
     let mut last_error = None;
     for _ in 0..150 {
@@ -168,7 +194,12 @@ pub async fn ensure_running(socket: &Path, data_dir: &Path, config: Option<&Path
     }
 }
 
-fn spawn_daemon(socket: &Path, data_dir: &Path, config: Option<&Path>) -> Result<()> {
+fn spawn_daemon(
+    socket: &Path,
+    data_dir: &Path,
+    config: Option<&Path>,
+    overrides: &[String],
+) -> Result<()> {
     fs::create_dir_all(data_dir)
         .with_context(|| format!("cannot create data dir {}", data_dir.display()))?;
     #[cfg(unix)]
@@ -210,6 +241,9 @@ fn spawn_daemon(socket: &Path, data_dir: &Path, config: Option<&Path>) -> Result
 
     if let Some(config) = config {
         command.arg("--config").arg(config);
+    }
+    for value in overrides {
+        command.arg("--set").arg(value);
     }
 
     #[cfg(unix)]

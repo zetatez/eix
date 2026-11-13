@@ -185,6 +185,39 @@ pub fn bwrap_args(
     args
 }
 
+/// Run a trivial command through the same `bwrap` invocation the daemon uses.
+///
+/// `bwrap_available()` only proves the binary exists; user namespaces can still
+/// be disabled or the mounts can fail. `eix sandbox check` reports this probe
+/// separately so a green "available" line is not mistaken for a working jail.
+pub fn probe(workspace: &Path) -> Result<(), String> {
+    if !bwrap_available() {
+        return Err(unavailable_reason().to_string());
+    }
+    let args = bwrap_args(workspace, workspace, false, &[], &[], &[]);
+    let output = std::process::Command::new("bwrap")
+        .args(&args)
+        .arg("--")
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg("printf eix-sandbox-ok")
+        .output()
+        .map_err(|err| format!("cannot run bwrap: {err}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr
+            .lines()
+            .rev()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("bwrap exited unsuccessfully");
+        return Err(detail.trim().to_string());
+    }
+    if !String::from_utf8_lossy(&output.stdout).contains("eix-sandbox-ok") {
+        return Err("sandbox probe produced no output".to_string());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

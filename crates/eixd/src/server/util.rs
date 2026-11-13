@@ -807,6 +807,17 @@ pub(super) fn project_name(root: &Path) -> String {
         .unwrap_or_else(|| root.display().to_string())
 }
 
+/// Whether a sub-agent name is a review task. Custom agents follow the same
+/// convention as the built-in `review` skill, so a `reviewer` / `code-review`
+/// agent can use the cheaper `review` model without any extra config.
+pub(super) fn is_review_agent(name: &str) -> bool {
+    name.rsplit(['/', ':'])
+        .next()
+        .unwrap_or(name)
+        .to_ascii_lowercase()
+        .contains("review")
+}
+
 /// Route a turn to its task role. Sub-agents are always execution (the same
 /// model as normal work), even if their parent is in Plan mode; other sessions
 /// use `plan` only while Plan mode is active.

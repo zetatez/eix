@@ -1883,6 +1883,16 @@ impl Daemon {
     /// `execute` role.
     fn model_for_session(&self, session: &Session) -> String {
         let config = self.config.load();
+        // A review sub-agent gets the dedicated `review` model when one is
+        // configured; no explicit session/agent pin overrides it here because
+        // the pin was already applied when the sub-agent was created.
+        if session.origin == SessionOrigin::Agent
+            && session.agent.as_deref().is_some_and(util::is_review_agent)
+        {
+            if let Some(model) = config.role_model(ModelRole::Review) {
+                return model.to_string();
+            }
+        }
         let role = if session.is_coordinator() {
             // A coordinator routes work; it is not a planning turn even though
             // Plan mode supplies its read-only sandbox ceiling.

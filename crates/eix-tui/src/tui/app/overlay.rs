@@ -1137,6 +1137,20 @@ impl App {
             PickerKind::Files | PickerKind::Grep => {
                 if let Some(value) = value {
                     self.picker = None;
+                    // Remember the row so recent files sort above path order
+                    // the next time the picker opens.
+                    if let Some(session_id) = self.focused_session_id() {
+                        let kind = if kind == PickerKind::Files {
+                            "files"
+                        } else {
+                            "grep"
+                        };
+                        let _ = tx.send(Command::RecordPicker {
+                            session_id,
+                            kind: kind.to_string(),
+                            value: value.clone(),
+                        });
+                    }
                     self.insert_prompt(&format!("@{value}"));
                 }
             }

@@ -325,7 +325,17 @@ eix exec --json -o answer.txt "review this diff"   # JSONL events; answer also i
 eix exec --session 3f9 "what changed?"             # continue a specific session
 eix exec --last "what changed?"                    # continue the most recently used session
 eix exec --ephemeral --ask allow "run the tests"   # throwaway session, auto-approve tools
+eix exec --timeout 120 "run the full test suite"   # give up after two minutes
+eix exec --schema answer.json "list the touched crates"  # require a JSON answer
+eix exec --image screenshot.png "what is wrong here?"
+echo "explain this patch" | eix exec -              # read the prompt from stdin
 ```
+
+`--timeout SECS` bounds the whole run (the turn is cancelled and the command exits 4).
+`--schema FILE` asks the model for JSON matching the schema, makes one corrective round when
+the answer does not validate, and exits 5 if it still fails. Supported keywords: `type`,
+`required`, `properties`, `items`, and `enum`; Markdown fences around the JSON are stripped.
+`--image PATH` (repeatable) attaches an image, and a prompt of `-` reads stdin.
 
 A new `build` session in the current directory is created unless `--session ID` or `--last` is
 given. `--ask` controls tool approvals:
@@ -341,6 +351,10 @@ object per line (`session`, `event`, `tool`, `approval`, `usage`, `final`). `--e
 the session after the turn (and only works with a new session). `--mode`, `--model`, and `--cwd`
 apply when the session is created.
 
+Exit codes are stable for scripts: `0` success, `1` usage/config error, `2` a tool approval was
+denied, `3` the turn failed, `4` the timeout expired, and `5` the final answer did not satisfy
+`--schema`.
+
 ## 6. Remote access and multiple clients
 
 The daemon exposes both HTTP and TCP entry points, authenticated by pairing tokens.
@@ -348,6 +362,11 @@ The daemon exposes both HTTP and TCP entry points, authenticated by pairing toke
 ```sh
 eix pair --name laptop         # mint a one-time pairing code
 eix --tcp 127.0.0.1:7777 --token <TOKEN> tui
+
+# On the new machine: redeem the code and store the token for later runs.
+eix client claim 4F2A-9C11 --server http://127.0.0.1:7777 --name desktop
+eix --tcp 127.0.0.1:7777 tui   # picks up the stored token automatically
+eix client forget              # remove the stored token
 ```
 
 `--tcp` / `--token` also work through the environment variables `EIX_TCP` / `EIX_TCP_TOKEN`.
@@ -392,6 +411,10 @@ Model placement, download verification, `args` semantics, and troubleshooting ar
 3. `.eix/config.toml` in each ancestor directory: the nearer to the current directory, the
 higher the priority.
 
+`-c key=value` (alias `--set`) applies after every file layer, is repeatable, and accepts dotted
+paths: `-c model=qwen3 -c server.tcp=127.0.0.1:7777`. The value is parsed as TOML when possible,
+otherwise as a plain string. When `eix` starts the daemon itself, the overrides are forwarded to it.
+
 Tables merge and arrays replace. The project layer is treated as untrusted: `{env:}` / `{file:}`
 expansion does not apply, and executable-policy tables (`plugins`, `integration`, `worktree`, and
 `lsp`) are stripped with a warning, since those belong in the global config only.
@@ -401,7 +424,7 @@ expansion does not apply, and executable-policy tables (`plugins`, `integration`
 | Section                                | Contents                                                                                                                                         |
 | ---                                    | ---                                                                                                                                              |
 | `[providers.*]` / `[provider_runtime]` | Model endpoints, credentials, timeouts, retries                                                                                                  |
-| `[models]` / `[model_roles]`           | Model catalog; which model `plan` / `execute` use                                                                                                |
+| `[models]` / `[model_roles]`           | Model catalog; which model `plan` / `execute` / `review` use                                                                                     |
 | `[tools]`                              | Sandbox, network allowlist, snapshots, parallel sub-agent count, allow/ask/deny rules                                                            |
 | `[context]`                            | Token budget, compaction threshold, `AGENTS.md` and other instruction files                                                                      |
 | `[integration]` / `[worktree]`         | Integration queue and worktree policy                                                                                                            |

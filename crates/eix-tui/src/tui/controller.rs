@@ -31,6 +31,22 @@ pub enum Command {
     List,
     ListIntegrations,
     Attach(String),
+    /// Fetch only events after `after_seq` to fill a notification gap.
+    Resync {
+        session_id: String,
+        after_seq: u64,
+    },
+    /// Make a staged memory note durable after the user accepts it.
+    MemoryAccept {
+        session_id: String,
+        text: String,
+    },
+    /// Remember an accepted file row so the picker can rank it as recent.
+    RecordPicker {
+        session_id: String,
+        kind: String,
+        value: String,
+    },
     InputHistory {
         session_id: String,
         since: i64,
@@ -408,6 +424,9 @@ impl Command {
             Self::List => "list",
             Self::ListIntegrations => "integrations",
             Self::Attach(_) => "attach",
+            Self::Resync { .. } => "resync",
+            Self::RecordPicker { .. } => "picker",
+            Self::MemoryAccept { .. } => "memory",
             Self::LoadHistory { .. } | Self::InputHistory { .. } => "history",
             Self::Create { .. } => "create",
             Self::CreateWorktree { .. } => "worktree",
@@ -494,6 +513,12 @@ pub enum Event {
     ),
     Integrations(Vec<IntegrationState>),
     Attached(AttachResult),
+    /// Events missed after `stream.lagged`, appended without rebuilding the
+    /// pane or replaying the whole transcript.
+    Resynced {
+        session_id: String,
+        events: Vec<eix_core::Event>,
+    },
     /// An older page of stored events, ready to prepend to a pane.
     InputHistory {
         session_id: String,
@@ -879,6 +904,70 @@ async fn dispatch(
                 )
                 .await?;
             send(events, Event::Attached(decode(value)?))
+        }
+        Command::MemoryAccept { session_id, text } => {
+            requester
+                .request(
+                    "memory.accept",
+                    json!({ "session_id": session_id, "text": text }),
+                )
+                .await?;
+            Ok(())
+        }
+        Command::RecordPicker {
+            session_id,
+            kind,
+            value,
+        } => {
+            // Best-effort: failing to update frecency must not disturb the
+            // prompt the user just inserted.
+            let _ = requester
+                .request(
+                    "picker.record",
+                    json!({
+                        "session_id": session_id,
+                        "kind": kind,
+                        "value": value,
+                    }),
+                )
+                .await;
+            Ok(())
+        }
+        Command::Resync {
+            session_id,
+            after_seq,
+        } => {
+            let mut cursor = after_seq;
+            let mut missed = Vec::new();
+            loop {
+                let value = requester
+                    .request(
+                        "session.events",
+                        json!({
+                            "session_id": session_id,
+                            "after_seq": cursor,
+                            "limit": HISTORY_PAGE_EVENTS,
+                        }),
+                    )
+                    .await?;
+                let result: EventsResult = decode(value)?;
+                let next = result.events.last().map(|event| event.seq);
+                missed.extend(result.events);
+                if !result.has_more {
+                    break;
+                }
+                let next = next
+                    .filter(|seq| *seq > cursor)
+                    .context("resync did not advance")?;
+                cursor = next;
+            }
+            send(
+                events,
+                Event::Resynced {
+                    session_id,
+                    events: missed,
+                },
+            )
         }
         Command::InputHistory { session_id, since } => {
             let mut inputs = Vec::new();

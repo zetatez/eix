@@ -107,6 +107,15 @@ pub struct PickerParams {
     pub limit: Option<u32>,
 }
 
+/// `picker.record`: remember that a row was accepted. Currently used for file
+/// frecency so the files the user opens rise above plain path order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PickerRecordParams {
+    pub session_id: SessionId,
+    pub kind: String,
+    pub value: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PickerResult {
     pub kind: String,

@@ -806,6 +806,20 @@ impl App {
                     }
                 }
             }
+            Event::Resynced { session_id, events } => {
+                if let Some(index) = self
+                    .views
+                    .iter()
+                    .position(|view| view.session.id == session_id)
+                {
+                    let added = self.views[index].merge_events(events);
+                    self.status = if added == 0 {
+                        "resynced: no missed events".into()
+                    } else {
+                        format!("resynced: {added} missed event(s)")
+                    };
+                }
+            }
             Event::HistoryPage {
                 session_id,
                 events,
@@ -1890,6 +1904,32 @@ impl App {
                 KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('Q')
             ) {
                 self.config_problem = None;
+            }
+            return;
+        }
+        // A staged sub-agent note is an approval-style card: keep it or drop
+        // it before the next keystroke reaches the prompt.
+        if let Some(suggestion) = self.memory_suggestion.take() {
+            match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    let _ = tx.send(Command::MemoryAccept {
+                        session_id: suggestion.session_id,
+                        text: suggestion.text,
+                    });
+                    self.status = "memory note kept".into();
+                }
+                KeyCode::Esc
+                | KeyCode::Char('n')
+                | KeyCode::Char('N')
+                | KeyCode::Char('q')
+                | KeyCode::Char('Q') => {
+                    self.status = "memory note discarded".into();
+                }
+                _ => {
+                    // Any other key dismisses the card instead of typing into
+                    // the prompt behind it.
+                    self.status = "memory note discarded".into();
+                }
             }
             return;
         }

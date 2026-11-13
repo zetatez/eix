@@ -214,6 +214,7 @@ and listed first.
 | ---       | ---                                                                    |
 | `execute` | Normal turns and exploration sub-agents                                |
 | `plan`    | Plan mode; falls back to the session's `/model` pin, then to `execute` |
+| `review`  | Review sub-agents (names containing `review`); falls back to the session model, then `execute` |
 
 When the `plan` role (or a session's `/model-plan` pin) names a different model from the
 executor, eix also uses it for an automatic read-only planning pass on complex prompts. The pass
@@ -457,13 +458,10 @@ Kanagawa uses [Wave](https://github.com/rebelot/kanagawa.nvim), and PaperColor u
 and mint accents. [Zenwritten Dark](https://github.com/mcchrish/zenbones.nvim) keeps syntax
 monochrome and reserves red/green for errors and diffs.
 Modus, Ayu, Everforest, Kanagawa, PaperColor, Vesper, Zenwritten, Cornell, Ocean, Solarized,
-Gruvbox, PeachPuff and Molokai adapt some text colors for readability; all seven text slots in
-each of these presets have at least 4.5:1 contrast against their background. Molokai
-([tomasr/molokai](https://github.com/tomasr/molokai)) keeps the scheme's near-black `#1b1d1e` page
-and off-white `#f8f8f2` ink with its yellow, cyan and green accents; the grey comment and the pink
-statement are lifted one step so both clear 4.5:1. The two Ocean presets are the other way round
-from Cornell: the light page is sea foam with deep-water ink, the dark page is deep water with
-foam-bright ink, so the pair reads as the same swell under sun and at night.
+Gruvbox and PeachPuff adapt some text colors for readability; all seven text slots in each of
+these presets have at least 4.5:1 contrast against their background. The two Ocean presets are the
+other way round from Cornell: the light page is sea foam with deep-water ink, the dark page is deep
+water with foam-bright ink, so the pair reads as the same swell under sun and at night.
 `preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.

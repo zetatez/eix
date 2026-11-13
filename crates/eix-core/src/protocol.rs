@@ -506,11 +506,17 @@ pub struct SessionRef {
 /// `session.attach`: replay a session. When `tail` is set only the newest
 /// events are returned, so very long sessions open quickly; older pages can be
 /// fetched with `session.events` and `before_seq`.
+///
+/// `since_seq` asks only for events newer than a sequence the caller already
+/// holds. A reconnecting client that remembers its last `seq` gets a resync
+/// delta instead of replaying the transcript it already rendered.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AttachParams {
     pub session_id: SessionId,
     #[serde(default)]
     pub tail: Option<usize>,
+    #[serde(default)]
+    pub since_seq: Option<u64>,
 }
 
 /// `session.wait`: block until a session stops working. An orchestrator that

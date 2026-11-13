@@ -14,6 +14,7 @@ use eix_core::{
     KIND_FILES, KIND_GIT, KIND_GREP, KIND_IMAGES, KIND_REWIND_PREVIEW, KIND_SESSION_PREVIEW,
     KIND_WORKTREES,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -38,6 +39,109 @@ const SESSION_PREVIEW_EVENTS: usize = 120;
 /// Cap one message so a single long answer cannot crowd out the rest.
 const SESSION_PREVIEW_TEXT_CHARS: usize = 800;
 const SESSION_PREVIEW_LINES: usize = 400;
+
+/// How quickly a file stops being "recent". A week is long enough to keep a
+/// file near the top across a few sessions without pinning it forever.
+const FRECENCY_HALF_LIFE_MS: f64 = 7.0 * 24.0 * 60.0 * 60.0 * 1000.0;
+/// Keep the on-disk table small; thousands of stale paths would make every
+/// picker open read and sort a file nobody looks at.
+const FRECENCY_MAX_ENTRIES: usize = 2_000;
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct FrecencyFile {
+    #[serde(default)]
+    entries: BTreeMap<String, FrecencyEntry>,
+}
+
+#[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
+struct FrecencyEntry {
+    score: f64,
+    last_ms: i64,
+}
+
+impl FrecencyFile {
+    fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match serde_json::to_string(self) {
+            Ok(text) => {
+                let _ = std::fs::write(path, text);
+            }
+            Err(err) => crate::log_info!("eixd: cannot encode picker frecency: {err}"),
+        }
+    }
+
+    fn score(&self, path: &Path) -> f64 {
+        let key = path.to_string_lossy();
+        self.entries
+            .get(key.as_ref())
+            .map(|entry| entry.score)
+            .unwrap_or(0.0)
+    }
+
+    fn record(&mut self, path: &Path, now_ms: i64) {
+        let key = path.to_string_lossy().to_string();
+        let entry = self.entries.entry(key).or_insert_with(|| FrecencyEntry {
+            score: 0.0,
+            last_ms: now_ms,
+        });
+        let age = now_ms.saturating_sub(entry.last_ms).max(0) as f64;
+        entry.score = entry.score * 0.5f64.powf(age / FRECENCY_HALF_LIFE_MS) + 1.0;
+        entry.last_ms = now_ms;
+        self.prune();
+    }
+
+    fn prune(&mut self) {
+        if self.entries.len() <= FRECENCY_MAX_ENTRIES {
+            return;
+        }
+        let mut ranked: Vec<(String, f64)> = self
+            .entries
+            .iter()
+            .map(|(key, entry)| (key.clone(), entry.score))
+            .collect();
+        ranked.sort_by(|left, right| {
+            right
+                .1
+                .partial_cmp(&left.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        ranked.truncate(FRECENCY_MAX_ENTRIES / 2);
+        let keep: std::collections::BTreeSet<String> =
+            ranked.into_iter().map(|(key, _)| key).collect();
+        self.entries.retain(|key, _| keep.contains(key));
+    }
+}
+
+fn frecency_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("picker-frecency.json")
+}
+
+/// Record that a file picker row was accepted. Frecency is advisory: failures
+/// are logged and must never break navigation.
+pub async fn record_use(data_dir: &Path, cwd: &Path, value: &str) {
+    let path = frecency_path(data_dir);
+    let target = cwd.join(value);
+    let now = eix_core::now_ms();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut frecency = FrecencyFile::load(&path);
+        frecency.record(&target, now);
+        frecency.save(&path);
+    })
+    .await;
+    if let Err(err) = result {
+        crate::log_info!("eixd: cannot record picker use: {err}");
+    }
+}
 
 fn clamp_rows(limit: Option<u32>) -> usize {
     limit.unwrap_or(DEFAULT_ROWS).clamp(1, MAX_ROWS as u32) as usize
@@ -65,13 +169,22 @@ fn lower(query: Option<&str>) -> Option<String> {
 }
 
 /// List files under `cwd`, skipping the same derived directories as snapshots.
-pub async fn files(cwd: &Path, query: Option<&str>, limit: Option<u32>) -> PickerResult {
+pub async fn files(
+    cwd: &Path,
+    query: Option<&str>,
+    limit: Option<u32>,
+    data_dir: Option<&Path>,
+) -> PickerResult {
     let root = cwd.to_path_buf();
     let needle = lower(query);
     let limit = clamp_rows(limit);
-    let items = tokio::task::spawn_blocking(move || walk_files(&root, needle.as_deref(), limit))
-        .await
-        .unwrap_or_default();
+    // `None` keeps tests and non-daemon callers on plain path order.
+    let frecency = data_dir.map(|dir| FrecencyFile::load(&frecency_path(dir)));
+    let items = tokio::task::spawn_blocking(move || {
+        walk_files(&root, needle.as_deref(), limit, frecency.as_ref())
+    })
+    .await
+    .unwrap_or_default();
     PickerResult {
         kind: KIND_FILES.to_string(),
         items,
@@ -170,7 +283,12 @@ fn format_size(bytes: u64) -> String {
     }
 }
 
-fn walk_files(root: &Path, needle: Option<&str>, limit: usize) -> Vec<PickerItem> {
+fn walk_files(
+    root: &Path,
+    needle: Option<&str>,
+    limit: usize,
+    frecency: Option<&FrecencyFile>,
+) -> Vec<PickerItem> {
     let mut items = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -212,10 +330,30 @@ fn walk_files(root: &Path, needle: Option<&str>, limit: usize) -> Vec<PickerItem
                     continue;
                 }
             }
-            items.push(PickerItem::new(value).with_preview(path.display().to_string()));
+            let mut item = PickerItem::new(value).with_preview(path.display().to_string());
+            if let Some(frecency) = frecency {
+                let score = frecency.score(&path);
+                if score > 0.0 {
+                    // The detail column doubles as a stable sort key: recent
+                    // files rise to the top without hiding the path.
+                    item.detail = Some(format!("recent · {:.1}", score.min(9.9)));
+                }
+            }
+            items.push(item);
         }
     }
-    items.sort_by(|left, right| left.value.cmp(&right.value));
+    items.sort_by(|left, right| {
+        let left_score = frecency
+            .map(|frecency| frecency.score(&root.join(&left.value)))
+            .unwrap_or(0.0);
+        let right_score = frecency
+            .map(|frecency| frecency.score(&root.join(&right.value)))
+            .unwrap_or(0.0);
+        right_score
+            .partial_cmp(&left_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.value.cmp(&right.value))
+    });
     items
 }
 
@@ -762,18 +900,48 @@ mod tests {
         std::fs::write(dir.join(".git/config"), "secret").unwrap();
         std::fs::write(dir.join("target/debug"), "binary").unwrap();
 
-        let result = files(&dir, None, None).await;
+        let result = files(&dir, None, None, None).await;
         let values: Vec<&str> = result.items.iter().map(|i| i.value.as_str()).collect();
         assert_eq!(values, vec!["src/main.rs"]);
         assert_eq!(result.kind, KIND_FILES);
         assert!(result.items[0].preview.is_some());
 
-        let filtered = files(&dir, Some("MAIN"), None).await;
+        let filtered = files(&dir, Some("MAIN"), None, None).await;
         assert_eq!(filtered.items.len(), 1);
-        let missing = files(&dir, Some("nope"), None).await;
+        let missing = files(&dir, Some("nope"), None, None).await;
         assert!(missing.items.is_empty());
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[tokio::test]
+    async fn recently_used_files_sort_before_path_order() {
+        let dir = temp_dir("frecency");
+        let data = temp_dir("frecency-data");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/aaa.rs"), "").unwrap();
+        std::fs::write(dir.join("src/zzz.rs"), "").unwrap();
+
+        // With no history the picker stays alphabetical.
+        let plain = files(&dir, None, None, Some(&data)).await;
+        let values: Vec<&str> = plain.items.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(values, vec!["src/aaa.rs", "src/zzz.rs"]);
+
+        let now = eix_core::now_ms();
+        let mut frecency = FrecencyFile::default();
+        frecency.record(&dir.join("src/zzz.rs"), now);
+        frecency.save(&frecency_path(&data));
+
+        let ranked = files(&dir, None, None, Some(&data)).await;
+        let values: Vec<&str> = ranked.items.iter().map(|i| i.value.as_str()).collect();
+        assert_eq!(values, vec!["src/zzz.rs", "src/aaa.rs"]);
+        assert!(ranked.items[0]
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.starts_with("recent ·")));
+
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&data).ok();
     }
 
     #[tokio::test]
@@ -850,7 +1018,7 @@ mod tests {
         for index in 0..10 {
             std::fs::write(dir.join(format!("file-{index}.txt")), "").unwrap();
         }
-        let result = files(&dir, None, Some(3)).await;
+        let result = files(&dir, None, Some(3), None).await;
         assert_eq!(result.items.len(), 3);
         std::fs::remove_dir_all(&dir).ok();
     }

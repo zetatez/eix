@@ -810,26 +810,26 @@ fn tab_and_shift_tab_cycle_modes_but_never_switch_sessions() {
     app.focus = Focus::Transcript;
 
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-    assert_eq!(app.views[0].session.mode, SessionMode::Auto);
-    match rx.try_recv().expect("set auto mode") {
+    assert_eq!(app.views[0].session.mode, SessionMode::Chat);
+    match rx.try_recv().expect("set chat mode") {
         Command::SetMode {
             session_id, mode, ..
         } => {
             assert_eq!(session_id, "s1");
-            assert_eq!(mode, SessionMode::Auto);
+            assert_eq!(mode, SessionMode::Chat);
         }
         _ => panic!("unexpected command"),
     }
 
     app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), &tx);
     assert_eq!(app.focused, 0, "Shift-Tab never switches sessions");
-    assert_eq!(app.views[0].session.mode, SessionMode::Build);
-    match rx.try_recv().expect("set build mode") {
+    assert_eq!(app.views[0].session.mode, SessionMode::Full);
+    match rx.try_recv().expect("set full mode") {
         Command::SetMode {
             session_id, mode, ..
         } => {
             assert_eq!(session_id, "s1");
-            assert_eq!(mode, SessionMode::Build);
+            assert_eq!(mode, SessionMode::Full);
         }
         _ => panic!("unexpected command"),
     }
@@ -978,14 +978,14 @@ fn tab_and_shift_tab_cycle_every_session_mode() {
     let mut app = app_with_panes(&["s1"]);
     app.focus = Focus::Transcript;
 
-    // The default is Build; Tab walks forward through the full ring.
-    assert_eq!(app.views[0].session.mode, SessionMode::Build);
+    // The default is Full; Tab walks forward through the full ring.
+    assert_eq!(app.views[0].session.mode, SessionMode::Full);
     for expected in [
-        SessionMode::Auto,
-        SessionMode::Full,
         SessionMode::Chat,
         SessionMode::Plan,
         SessionMode::Build,
+        SessionMode::Auto,
+        SessionMode::Full,
     ] {
         app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
         assert_eq!(app.views[0].session.mode, expected);
@@ -995,14 +995,14 @@ fn tab_and_shift_tab_cycle_every_session_mode() {
         }
     }
 
-    // Shift-Tab mirrors the ring: Build → Plan → Chat → Full → Auto → Build.
+    // Shift-Tab mirrors the ring: Full → Auto → Build → Plan → Chat → Full.
     // Terminals encode it as either BackTab or Shift+Tab; both must work.
     for (step, expected) in [
+        SessionMode::Auto,
+        SessionMode::Build,
         SessionMode::Plan,
         SessionMode::Chat,
         SessionMode::Full,
-        SessionMode::Auto,
-        SessionMode::Build,
     ]
     .into_iter()
     .enumerate()
@@ -1035,8 +1035,12 @@ fn status_bar_keeps_workspace_metadata_when_narrow() {
     let rendered = render_text(&mut app, 40, 20);
     let bar = status_bar_row(&rendered);
     assert!(bar.contains("/tmp · main"), "{bar}");
-    assert!(bar.contains("Build ·"), "{bar}");
-    assert!(glyphs::width(bar) <= 40, "{bar}");
+    assert!(bar.contains("Full  ·"), "{bar}");
+    assert!(
+        glyphs::width(bar) <= 40,
+        "width={} {bar}",
+        glyphs::width(bar)
+    );
 }
 
 #[test]
@@ -1089,20 +1093,20 @@ fn status_feedback_uses_top_right_toasts() {
     app.status = "retrying 2/5".into();
     let text = render_text(&mut app, 80, 20);
     let bar = status_bar_row(&text);
-    assert!(bar.contains("Build ·"), "{bar}");
+    assert!(bar.contains("Full  ·"), "{bar}");
     assert!(!bar.contains("retrying 2/5"), "{bar}");
     assert!(bar.contains("gpt-5"), "{bar}");
 
     // The primary group is ordered Vim mode → agent mode → model →
     // provider → reasoning, and cwd stays pinned to the right edge.
-    assert!(bar.trim_start().starts_with("N · Build ·"), "{bar}");
+    assert!(bar.trim_start().starts_with("N · Full  ·"), "{bar}");
     let vim_mode = bar.find('N').unwrap();
-    let build = bar.find("Build").unwrap();
+    let full = bar.find("Full").unwrap();
     let model = bar.find("gpt-5").unwrap();
     let provider = bar.find("openai").unwrap();
     let reasoning = bar.find("medium").unwrap();
     assert!(
-        vim_mode < build && build < model && model < provider && provider < reasoning,
+        vim_mode < full && full < model && model < provider && provider < reasoning,
         "{bar}"
     );
     assert!(bar.trim_end().ends_with("/tmp"), "{bar}");
@@ -1130,7 +1134,7 @@ fn status_feedback_uses_top_right_toasts() {
     app.focus = Focus::Transcript;
     let text = render_text(&mut app, 80, 20);
     let bar = status_bar_row(&text);
-    assert!(bar.trim_start().starts_with("N · Build ·"), "{text}");
+    assert!(bar.trim_start().starts_with("N · Full  ·"), "{text}");
 }
 
 #[test]
@@ -1414,4 +1418,99 @@ fn an_unchanged_queue_does_not_rebuild_the_tail() {
         first,
         "an unchanged queue must not grow the tail"
     );
+}
+
+#[test]
+fn a_lagged_stream_requests_only_the_missing_events() {
+    let mut app = app_with_panes(&["s1"]);
+    app.views[0].events.push(eix_core::Event::new(
+        "s1",
+        7,
+        EventKind::UserMessage,
+        serde_json::json!({ "text": "hi" }),
+    ));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.notification(
+        eix_core::Notification::new("stream.lagged", serde_json::json!({ "skipped": 3 })),
+        &tx,
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Resync {
+            session_id,
+            after_seq,
+        }) if session_id == "s1" && after_seq == 7
+    ));
+    assert!(app.status.contains("resyncing"), "{}", app.status);
+}
+
+#[test]
+fn a_resync_appends_only_new_events() {
+    let mut app = app_with_panes(&["s1"]);
+    app.views[0].events.push(eix_core::Event::new(
+        "s1",
+        2,
+        EventKind::UserMessage,
+        serde_json::json!({ "text": "old" }),
+    ));
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.handle_event(
+        Event::Resynced {
+            session_id: "s1".into(),
+            events: vec![
+                eix_core::Event::new(
+                    "s1",
+                    2,
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": "old" }),
+                ),
+                eix_core::Event::new(
+                    "s1",
+                    3,
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": "new" }),
+                ),
+            ],
+        },
+        &tx,
+    );
+    let seqs: Vec<u64> = app.views[0].events.iter().map(|event| event.seq).collect();
+    assert_eq!(seqs, vec![2, 3]);
+}
+
+#[test]
+fn a_staged_memory_note_can_be_kept_or_discarded() {
+    let mut app = app_with_panes(&["s1"]);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.notification(
+        eix_core::Notification::new(
+            "memory.suggested",
+            serde_json::json!({
+                "session_id": "s1",
+                "text": "build needs a warm cache",
+                "source": "reviewer",
+            }),
+        ),
+        &tx,
+    );
+    assert!(app.memory_suggestion.is_some());
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), &tx);
+    assert!(app.memory_suggestion.is_none());
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::MemoryAccept { session_id, text })
+            if session_id == "s1" && text == "build needs a warm cache"
+    ));
+
+    app.notification(
+        eix_core::Notification::new(
+            "memory.suggested",
+            serde_json::json!({ "session_id": "s1", "text": "flaky test" }),
+        ),
+        &tx,
+    );
+    app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE), &tx);
+    assert!(app.memory_suggestion.is_none());
+    assert!(rx.try_recv().is_err());
 }

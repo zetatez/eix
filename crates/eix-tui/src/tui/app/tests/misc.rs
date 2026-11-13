@@ -537,7 +537,7 @@ fn reason_prompt_uses_its_own_dialog_above_the_composer() {
         .find(|line| !line.trim().is_empty())
         .expect("status bar below the reason dialog");
     assert!(
-        next.contains("Build"),
+        next.contains("Full"),
         "unexpected row: {next:?}\n{rendered}"
     );
 }
@@ -1604,7 +1604,7 @@ fn prompt_errors_render_in_a_dialog_not_the_input_header() {
     app.error = Some("provider returned 500".into());
 
     let text = render_text(&mut app, 80, 20);
-    assert!(text.contains("Build ·"), "{text}");
+    assert!(text.contains("Full  ·"), "{text}");
     assert!(!text.contains("error: provider returned 500"), "{text}");
     assert!(text.contains(" error "), "{text}");
     assert!(text.contains("provider returned 500"), "{text}");

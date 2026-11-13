@@ -1559,7 +1559,7 @@ fn command_line_is_visible_by_default() {
     assert!(lines.last().unwrap().trim().is_empty(), "{text}");
     assert!(!lines.last().unwrap().contains(':'), "{text}");
     assert!(
-        status_bar_row(&text).trim_start().starts_with("N · Build"),
+        status_bar_row(&text).trim_start().starts_with("N · Full"),
         "{text}"
     );
 }
@@ -1577,7 +1577,7 @@ fn command_line_renders_below_the_status_bar() {
     let lines: Vec<&str> = text.lines().collect();
     assert_eq!(lines.last().unwrap().trim_end(), ":model");
     assert!(
-        status_bar_row(&text).trim_start().starts_with("C · Build"),
+        status_bar_row(&text).trim_start().starts_with("C · Full"),
         "{text}"
     );
 
@@ -1586,7 +1586,7 @@ fn command_line_renders_below_the_status_bar() {
     let lines: Vec<&str> = text.lines().collect();
     assert!(lines.last().unwrap().trim().is_empty(), "{text}");
     assert!(
-        status_bar_row(&text).trim_start().starts_with("N · Build"),
+        status_bar_row(&text).trim_start().starts_with("N · Full"),
         "{text}"
     );
     assert!(!lines.last().unwrap().contains(":model"), "{text}");

@@ -1459,8 +1459,8 @@ fn perm_command_opens_a_searchable_picker() {
         .expect("picker")
         .items
         .iter()
-        .find(|item| item.value == "build")
-        .expect("build row");
+        .find(|item| item.value == "full")
+        .expect("full row");
     assert!(current.label.contains("(current)"), "{:?}", current.label);
 
     app.picker.as_mut().expect("picker").query = "full".into();

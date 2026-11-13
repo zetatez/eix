@@ -1277,13 +1277,21 @@ impl Daemon {
                 // wanted". `updated_at` cannot stand in for it because a
                 // scheduled prompt bumps that while nobody is watching.
                 self.store.touch_session_access(&params.session_id)?;
-                let (events, has_more) = match params.tail {
-                    Some(tail) => {
+                let (events, has_more) = match params.since_seq {
+                    Some(since_seq) => (
                         self.store
-                            .events_before_async(&params.session_id, u64::MAX, tail)
-                            .await?
-                    }
-                    None => (self.store.events_async(&params.session_id).await?, false),
+                            .events_after_async(&params.session_id, since_seq)
+                            .await?,
+                        false,
+                    ),
+                    None => match params.tail {
+                        Some(tail) => {
+                            self.store
+                                .events_before_async(&params.session_id, u64::MAX, tail)
+                                .await?
+                        }
+                        None => (self.store.events_async(&params.session_id).await?, false),
+                    },
                 };
                 let queued = self
                     .store
@@ -1335,6 +1343,33 @@ impl Daemon {
                 let info = self.context_info_cached(&params.session_id).await?;
                 Ok(serde_json::to_value(info)?)
             }
+            "memory.accept" => {
+                let session_id = request
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rpc("invalid_params", "memory.accept needs `session_id`"))?;
+                let text = request
+                    .params
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| rpc("invalid_params", "memory.accept needs `text`"))?;
+                let session = self.require_session(session_id)?;
+                let stored = self.memory.append(&session.cwd, text).await?;
+                Ok(json!({ "ok": true, "chars": stored.chars().count() }))
+            }
+            "picker.record" => {
+                let params: eix_core::picker::PickerRecordParams =
+                    parse_params(request.params.clone())?;
+                if matches!(
+                    params.kind.as_str(),
+                    eix_core::KIND_FILES | eix_core::KIND_GREP
+                ) {
+                    let session = self.require_session(&params.session_id)?;
+                    crate::picker::record_use(&self.data_dir, &session.cwd, &params.value).await;
+                }
+                Ok(json!({ "ok": true }))
+            }
             "picker.query" => {
                 let params: PickerParams = parse_params(request.params.clone())?;
                 if !eix_core::is_data_kind(&params.kind) {
@@ -1352,8 +1387,13 @@ impl Daemon {
                 let session = self.require_session(session_id)?;
                 let result = match params.kind.as_str() {
                     eix_core::KIND_FILES => {
-                        crate::picker::files(&session.cwd, params.query.as_deref(), params.limit)
-                            .await
+                        crate::picker::files(
+                            &session.cwd,
+                            params.query.as_deref(),
+                            params.limit,
+                            Some(&self.data_dir),
+                        )
+                        .await
                     }
                     eix_core::KIND_GREP => {
                         crate::picker::grep(&session.cwd, params.query.as_deref(), params.limit)

@@ -815,6 +815,26 @@ impl SessionView {
         }
     }
 
+    /// Append events newer than the newest one already held. Used after a
+    /// dropped-notification gap: the pane keeps its rendered history and only
+    /// gains the missed tail instead of being rebuilt from scratch.
+    fn merge_events(&mut self, events: Vec<SessionEvent>) -> usize {
+        let newest = self.events.iter().map(|event| event.seq).max().unwrap_or(0);
+        let before = self.events.len();
+        for event in events {
+            if event.seq > newest {
+                self.events.push(event);
+            }
+        }
+        let added = self.events.len() - before;
+        if added > 0 {
+            self.events_rev = self.events_rev.wrapping_add(1);
+            self.history_cache = None;
+            self.text_lines_valid = false;
+        }
+        added
+    }
+
     /// Drop everything `/clear` removes: stored events, subagent cards, render
     /// caches, streaming tail, folds, selection and scroll position. The
     /// session metadata itself is kept.
@@ -2732,6 +2752,9 @@ pub struct App {
     /// `error` because a successful request clears that one, and a setting
     /// that was ignored is exactly the kind of report that must survive.
     config_problem: Option<String>,
+    /// A staged memory note from a sub-agent. It already reached the parent
+    /// model; this card is the user's one-key chance to keep it durable.
+    memory_suggestion: Option<MemorySuggestion>,
     /// The error dialog ended the session: dismissing it quits instead of
     /// returning to a UI that can no longer reach the daemon.
     quit_on_dismiss: bool,
@@ -3328,6 +3351,13 @@ fn agent_picker_items(agents: &[eix_core::AgentSpec]) -> Vec<PickerItem> {
 
 /// Value prefix of a hunk row in the diff picker: the row stages its hunk.
 const DIFF_HUNK_PREFIX: &str = "<hunk>";
+/// A staged memory note waiting for a keep/discard decision.
+struct MemorySuggestion {
+    session_id: String,
+    text: String,
+    source: String,
+}
+
 /// Same, for a row that would unstage: `/diff staged` reads the index.
 const DIFF_HUNK_STAGED_PREFIX: &str = "<hunk-staged>";
 /// Separates the file path from the hunk number inside a hunk row's value. A

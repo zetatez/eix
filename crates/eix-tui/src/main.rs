@@ -28,10 +28,30 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use eix_tui::client::{ensure_daemon, Client};
+use eix_tui::client::Client;
 
 #[tokio::main]
-async fn main() -> Result<()> {
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        // `eix exec` reports stable exit codes; other failures are usage or
+        // runtime errors, which share code 1.
+        Err(err) => match err.downcast_ref::<eix_tui::exec::ExecExit>() {
+            Some(exit) => {
+                if !exit.message.is_empty() {
+                    eprintln!("error: {}", exit.message);
+                }
+                std::process::ExitCode::from(exit.code)
+            }
+            None => {
+                eprintln!("error: {err:#}");
+                std::process::ExitCode::from(1)
+            }
+        },
+    }
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse()?;
     match cli.command.clone() {
         Command::Help => {
@@ -48,6 +68,7 @@ async fn main() -> Result<()> {
         Command::Model(cmd) => model_command(&cli, cmd).await,
         Command::Provider(cmd) => provider_command(&cli, cmd).await,
         Command::Pair(cmd) => pair_command(&cli, cmd).await,
+        Command::Client(cmd) => client_command(&cli, cmd).await,
         Command::Acp => {
             acp::run(
                 cli.endpoint.clone(),
@@ -85,6 +106,9 @@ async fn main() -> Result<()> {
             ask,
             json,
             output,
+            timeout,
+            schema,
+            images,
         } => {
             eix_tui::exec::run(eix_tui::exec::ExecOptions {
                 endpoint: cli.endpoint.clone(),
@@ -100,11 +124,16 @@ async fn main() -> Result<()> {
                 ask,
                 json,
                 output,
+                images,
+                timeout,
+                schema,
+                overrides: cli.overrides.clone(),
             })
             .await
         }
         Command::Tui { session } => {
-            let config = Config::load(cli.config_path.as_deref()).unwrap_or_default();
+            let config = Config::load_with_overrides(cli.config_path.as_deref(), &cli.overrides)
+                .unwrap_or_default();
             tui::run(
                 cli.endpoint.clone(),
                 cli.data_dir.clone(),
@@ -162,6 +191,8 @@ struct Cli {
     socket: PathBuf,
     data_dir: PathBuf,
     config_path: Option<PathBuf>,
+    /// `-c key=value` overrides, forwarded to the daemon and applied locally.
+    overrides: Vec<String>,
     /// Resolved transport: Unix socket or TCP remote.
     endpoint: Endpoint,
     command: Command,
@@ -212,6 +243,9 @@ enum Command {
         ask: eix_tui::exec::AskPolicy,
         json: bool,
         output: Option<PathBuf>,
+        timeout: Option<u64>,
+        schema: Option<PathBuf>,
+        images: Vec<String>,
     },
     Log {
         session: Option<String>,
@@ -316,6 +350,7 @@ enum Command {
     Model(ModelCmd),
     Provider(ProviderCmd),
     Pair(PairCmd),
+    Client(ClientCmd),
     Acp,
     Doctor {
         json: bool,
@@ -441,6 +476,18 @@ enum PairCmd {
     Revoke { id: String },
 }
 
+/// Actions for a remote client: redeem a pairing code and store the token.
+#[derive(Clone)]
+enum ClientCmd {
+    Claim {
+        code: String,
+        server: Option<String>,
+        name: Option<String>,
+    },
+    /// Remove the stored remote token.
+    Forget,
+}
+
 #[derive(Clone)]
 enum WorktreeCmd {
     List,
@@ -456,6 +503,7 @@ impl Cli {
         let mut socket = None;
         let mut data_dir = None;
         let mut config_path = None;
+        let mut overrides: Vec<String> = Vec::new();
         let mut tcp: Option<String> = std::env::var("EIX_TCP").ok();
         let mut token: Option<String> = std::env::var("EIX_TCP_TOKEN").ok();
 
@@ -476,6 +524,9 @@ impl Cli {
                 }
                 "--config" => {
                     config_path = Some(PathBuf::from(take_value(&mut args, i, "--config")?));
+                }
+                "-c" | "--set" => {
+                    overrides.push(take_value(&mut args, i, "--set")?);
                 }
                 "--tcp" => {
                     tcp = Some(take_value(&mut args, i, "--tcp")?);
@@ -509,11 +560,19 @@ impl Cli {
         };
 
         let socket = socket.unwrap_or_else(core_config::socket_path);
+        let data_dir = data_dir.unwrap_or_else(core_config::data_dir);
+        // A claimed remote token is a fallback, never an override: an explicit
+        // `--token` or EIX_TCP_TOKEN still wins.
+        let token = token.or_else(|| match tcp.as_deref() {
+            Some(_) => read_remote_token(&data_dir),
+            None => None,
+        });
         let endpoint = Endpoint::new(socket.clone(), tcp, token);
         Ok(Self {
             socket,
-            data_dir: data_dir.unwrap_or_else(core_config::data_dir),
+            data_dir,
             config_path,
+            overrides,
             endpoint,
             command,
         })
@@ -532,13 +591,20 @@ impl Cli {
             socket,
             data_dir: data_dir.unwrap_or_else(core_config::data_dir),
             config_path,
+            overrides: Vec::new(),
             endpoint,
             command: Command::Help,
         }
     }
 
     async fn connect(&self) -> Result<Client> {
-        ensure_daemon(&self.endpoint, &self.data_dir, self.config_path.as_deref()).await
+        eix_tui::client::ensure_daemon_with_overrides(
+            &self.endpoint,
+            &self.data_dir,
+            self.config_path.as_deref(),
+            &self.overrides,
+        )
+        .await
     }
 }
 
@@ -630,6 +696,19 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
             let model = take_flag(&mut args, "--model")?;
             let cwd = take_flag(&mut args, "--cwd")?.map(PathBuf::from);
             let session = take_flag(&mut args, "--session")?;
+            let timeout = match take_flag(&mut args, "--timeout")? {
+                Some(value) => Some(
+                    value
+                        .parse::<u64>()
+                        .with_context(|| format!("--timeout expects seconds, got {value:?}"))?,
+                ),
+                None => None,
+            };
+            let schema = take_flag(&mut args, "--schema")?.map(PathBuf::from);
+            let mut images = Vec::new();
+            while let Some(image) = take_flag(&mut args, "--image")? {
+                images.push(image);
+            }
             let prompt = if args.is_empty() {
                 None
             } else {
@@ -646,6 +725,9 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
                 ask,
                 json,
                 output,
+                timeout,
+                schema,
+                images,
             })
         }
         "log" => {
@@ -1169,6 +1251,27 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
                 other => {
                     bail!("usage: eix pair [--name LABEL] | list | revoke <id> (got {other:?})")
                 }
+            }
+        }
+        "client" => {
+            let sub = if args.first().is_some_and(|arg| !arg.starts_with('-')) {
+                args.remove(0)
+            } else {
+                "claim".to_string()
+            };
+            match sub.as_str() {
+                "claim" => {
+                    let code = args
+                        .first()
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("usage: eix client claim <CODE>"))?;
+                    args.remove(0);
+                    let server = take_flag(&mut args, "--server")?;
+                    let name = take_flag(&mut args, "--name")?;
+                    Ok(Command::Client(ClientCmd::Claim { code, server, name }))
+                }
+                "forget" | "logout" => Ok(Command::Client(ClientCmd::Forget)),
+                other => bail!("usage: eix client claim <CODE> | forget (got {other:?})"),
             }
         }
         "help" => Ok(Command::Help),
@@ -3120,6 +3223,92 @@ async fn reload_mcp(cli: &Cli) {
     }
 }
 
+fn remote_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("remote-token")
+}
+
+fn read_remote_token(data_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(remote_token_path(data_dir))
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+fn write_remote_token(data_dir: &Path, token: &str) -> Result<()> {
+    std::fs::create_dir_all(data_dir)
+        .with_context(|| format!("cannot create data dir {}", data_dir.display()))?;
+    let path = remote_token_path(data_dir);
+    std::fs::write(&path, token).with_context(|| format!("cannot write {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).ok();
+    }
+    Ok(())
+}
+
+/// Redeem a one-time pairing code over HTTP and keep the token for later
+/// `--tcp` connections. `forget` removes it without touching the daemon.
+async fn client_command(cli: &Cli, cmd: ClientCmd) -> Result<()> {
+    match cmd {
+        ClientCmd::Claim { code, server, name } => {
+            let server = server
+                .or_else(|| match &cli.endpoint {
+                    Endpoint::Tcp { addr, .. } => Some(format!("http://{addr}")),
+                    Endpoint::Unix(_) => None,
+                })
+                .context("eix client claim needs --server http://host:port (or --tcp)")?;
+            let server = if server.contains("://") {
+                server
+            } else {
+                format!("http://{server}")
+            };
+            let url = format!("{}/pair", server.trim_end_matches('/'));
+            let label = name.unwrap_or_else(|| "paired client".to_string());
+            let response = reqwest::Client::new()
+                .post(&url)
+                .json(&json!({ "code": code, "name": label }))
+                .send()
+                .await
+                .with_context(|| format!("cannot reach {url}"))?;
+            let status = response.status();
+            let body: Value = response.json().await.unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                bail!("pairing failed (HTTP {status}): {body}");
+            }
+            let token = body
+                .get("token")
+                .and_then(Value::as_str)
+                .context("pairing response did not include a token")?;
+            write_remote_token(&cli.data_dir, token)?;
+            let client = body
+                .get("client")
+                .and_then(|client| client.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("client");
+            println!(
+                "paired {client} · token stored in {} · reconnect with --tcp {}",
+                remote_token_path(&cli.data_dir).display(),
+                server
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+            );
+            Ok(())
+        }
+        ClientCmd::Forget => {
+            let path = remote_token_path(&cli.data_dir);
+            match std::fs::remove_file(&path) {
+                Ok(()) => println!("removed {}", path.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    println!("no stored remote token")
+                }
+                Err(err) => bail!("cannot remove {}: {err}", path.display()),
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Create, list and revoke paired remote clients. Pairing codes are minted by
 /// the local daemon and redeemed over HTTP (or another transport) for a durable
 /// token; only the token's hash is stored.
@@ -3215,6 +3404,14 @@ async fn daemon(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn probe_writable_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|err| format!("cannot create: {err}"))?;
+    let path = dir.join(format!(".eix-doctor-{}", std::process::id()));
+    std::fs::write(&path, b"ok").map_err(|err| format!("cannot write: {err}"))?;
+    std::fs::remove_file(&path).map_err(|err| format!("cannot remove probe file: {err}"))?;
+    Ok(())
+}
+
 async fn doctor(cli: &Cli, json: bool) -> Result<()> {
     let mut lines: Vec<String> = Vec::new();
     let mut report = serde_json::Map::new();
@@ -3253,6 +3450,33 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
                 " (missing; run `cargo build`)"
             }
         ));
+    }
+
+    // Probes that would otherwise surface mid-turn: can the state directory
+    // be written, and does a real sandboxed command start?
+    let data_probe = probe_writable_dir(&cli.data_dir);
+    lines.push(match &data_probe {
+        Ok(()) => format!("data ok  {}", cli.data_dir.display()),
+        Err(err) => format!("data bad {}: {err}", cli.data_dir.display()),
+    });
+    report.insert("data_dir_writable".into(), json!(data_probe.is_ok()));
+    if let Err(err) = &data_probe {
+        report.insert("data_dir_error".into(), json!(err));
+    }
+    let sandbox_probe = if core_sandbox::bwrap_available() {
+        std::env::current_dir()
+            .map_err(|err| err.to_string())
+            .and_then(|cwd| core_sandbox::probe(&cwd))
+    } else {
+        Err(core_sandbox::unavailable_reason().to_string())
+    };
+    lines.push(match &sandbox_probe {
+        Ok(()) => "sandbox  probe ok".to_string(),
+        Err(err) => format!("sandbox  probe unavailable: {err}"),
+    });
+    report.insert("sandbox_probe_ok".into(), json!(sandbox_probe.is_ok()));
+    if let Err(err) = &sandbox_probe {
+        report.insert("sandbox_probe_error".into(), json!(err));
     }
 
     let config = Config::load_relaxed(cli.config_path.as_deref());
@@ -3476,7 +3700,15 @@ async fn sandbox_check(cli: &Cli, json: bool) -> Result<()> {
         eix_core::SandboxMode::Off => false,
         eix_core::SandboxMode::Auto | eix_core::SandboxMode::Required => available,
     };
-    let ok = mode != eix_core::SandboxMode::Required || available;
+    // `bwrap_available()` is only a binary check; actually start the jail so
+    // a disabled user namespace or a bad mount shows up here, not mid-turn.
+    let probe = if available {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        core_sandbox::probe(&cwd)
+    } else {
+        Err(core_sandbox::unavailable_reason().to_string())
+    };
+    let ok = probe.is_ok() && (mode != eix_core::SandboxMode::Required || available);
     let report = json!({
         "ok": ok,
         "platform": std::env::consts::OS,
@@ -3484,6 +3716,8 @@ async fn sandbox_check(cli: &Cli, json: bool) -> Result<()> {
         "bwrap_available": available,
         "status": core_sandbox::status(),
         "enabled": enabled,
+        "probe_ok": probe.is_ok(),
+        "probe_error": match &probe { Ok(()) => Value::Null, Err(err) => json!(err) },
         "unavailable_reason": if available { Value::Null } else { json!(core_sandbox::unavailable_reason()) },
         "network": config.tools.sandbox_network,
         "read_paths": config.tools.sandbox_read_paths,
@@ -3508,6 +3742,11 @@ async fn sandbox_check(cli: &Cli, json: bool) -> Result<()> {
         );
         if !available {
             println!("reason   {}", core_sandbox::unavailable_reason());
+        } else {
+            match &probe {
+                Ok(()) => println!("probe    ok (a command runs inside the jail)"),
+                Err(err) => println!("probe    failed: {err}"),
+            }
         }
         println!(
             "network  {}",
@@ -3528,6 +3767,9 @@ async fn sandbox_check(cli: &Cli, json: bool) -> Result<()> {
         println!("env      remove {} pattern(s)", config.tools.env_deny.len());
     }
     if !ok {
+        if let Err(err) = &probe {
+            bail!("sandbox probe failed: {err}");
+        }
         bail!(
             "tools.sandbox = \"required\" but {}",
             core_sandbox::unavailable_reason()
@@ -3577,6 +3819,7 @@ fn completion(shell: &str) -> Result<()> {
         "provider",
         "model",
         "pair",
+        "client",
         "acp",
         "exec",
         "sandbox",
@@ -3590,7 +3833,7 @@ fn completion(shell: &str) -> Result<()> {
         "bash" => println!(
             r#"_eix() {{
     local cur="${{COMP_WORDS[COMP_CWORD]}}"
-    COMPREPLY=( $(compgen -W "{words} --socket --data-dir --config --tcp --token --json --session --help" -- "$cur") )
+    COMPREPLY=( $(compgen -W "{words} --socket --data-dir --config --set --tcp --token --json --session --timeout --schema --image --help" -- "$cur") )
 }}
 complete -F _eix eix"#
         ),
@@ -3603,8 +3846,12 @@ _eix() {{
         '--socket[daemon socket]:path:_files' \
         '--data-dir[state directory]:path:_files' \
         '--config[config file]:path:_files' \
+        '--set[config override]:key=value:' \
         '--json[json output]' \
-        '--session[session id prefix]:id:'
+        '--session[session id prefix]:id:' \
+        '--timeout[exec wall clock limit]:secs:' \
+        '--schema[exec output schema]:path:_files' \
+        '--image[exec image attachment]:path:_files'
     _describe 'command' commands
 }}
 _eix "$@""#
@@ -4404,11 +4651,17 @@ COMMANDS:
     pair [--name LABEL]        mint a one-time code for a new remote client
     pair list [--json]         list paired clients
     pair revoke <id>           revoke a paired client
+    client claim CODE [--server URL] [--name LABEL]
+                               redeem a pairing code and store the remote token
+    client forget              remove the stored remote token
     acp                        run the Agent Client Protocol adapter on stdio
     exec [--json] [-o FILE] [--ephemeral] [--session ID | --last]
-         [--ask deny|allow|never] [--mode M] [--model M] [--cwd DIR] PROMPT
+         [--ask deny|allow|never] [--mode M] [--model M] [--cwd DIR]
+         [--timeout SECS] [--schema FILE] [--image PATH]... PROMPT
                                one-shot non-interactive run: final answer on stdout,
-                               progress on stderr (JSONL with --json)
+                               progress on stderr (JSONL with --json). PROMPT may be
+                               `-` to read stdin. Exit: 0 ok, 1 usage/config,
+                               2 denied, 3 turn failed, 4 timeout, 5 schema mismatch
     sandbox check [--json]     show the effective sandbox policy without a daemon
     doctor [--json]            diagnose config, paths and daemon
     completion <bash|zsh|fish>
@@ -4421,6 +4674,8 @@ OPTIONS:
                         macOS: ~/Library/Caches/eix/eix.sock)
     --data-dir <path>   state directory (default: ~/.local/share/eix)
     --config <path>     config file (default: ~/.config/eix/config.toml)
+    -c, --set KEY=VALUE override one config value (repeatable; dotted keys,
+                        e.g. -c model=qwen3 -c server.tcp=127.0.0.1:7777)
     --tcp <host:port>   connect to a remote daemon instead of the socket
     --token <token>     remote token (or EIX_TCP / EIX_TCP_TOKEN)
 
@@ -4660,6 +4915,35 @@ mod tests {
         }
         assert!(parse_command("pair".to_string(), vec!["revoke".to_string()]).is_err());
         assert!(parse_command("pair".to_string(), vec!["nope".to_string()]).is_err());
+    }
+
+    #[test]
+    fn client_claim_parses_code_server_and_name() {
+        match parse_command(
+            "client".to_string(),
+            vec![
+                "claim".to_string(),
+                "ABCD-1234".to_string(),
+                "--server".to_string(),
+                "http://127.0.0.1:7777".to_string(),
+                "--name".to_string(),
+                "laptop".to_string(),
+            ],
+        )
+        .unwrap()
+        {
+            Command::Client(ClientCmd::Claim { code, server, name }) => {
+                assert_eq!(code, "ABCD-1234");
+                assert_eq!(server.as_deref(), Some("http://127.0.0.1:7777"));
+                assert_eq!(name.as_deref(), Some("laptop"));
+            }
+            _ => panic!("expected client claim"),
+        }
+        match parse_command("client".to_string(), vec!["forget".to_string()]).unwrap() {
+            Command::Client(ClientCmd::Forget) => {}
+            _ => panic!("expected client forget"),
+        }
+        assert!(parse_command("client".to_string(), Vec::new()).is_err());
     }
 
     #[test]

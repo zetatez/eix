@@ -128,6 +128,9 @@ impl App {
         if self.config_problem.is_some() {
             self.draw_config_dialog(frame, area);
         }
+        if self.memory_suggestion.is_some() {
+            self.draw_memory_dialog(frame, area);
+        }
         // Above the panes but below the dialogs: a dictation in progress must
         // not hide an error the user has to answer.
         self.draw_voice_wave(frame, area, chunks[1]);
@@ -1112,6 +1115,23 @@ impl App {
             "config",
             problem,
             " Esc / Enter close ",
+            composer_warn(self.theme),
+        );
+    }
+
+    /// Approval-style card for a staged memory note. `y` writes it to the
+    /// shared memory; `n` / Esc drops it.
+    pub(super) fn draw_memory_dialog(&self, frame: &mut Frame, area: Rect) {
+        let Some(suggestion) = self.memory_suggestion.as_ref() else {
+            return;
+        };
+        let text = format!("{}\n\n— {}", suggestion.text.trim(), suggestion.source);
+        self.draw_notice_dialog(
+            frame,
+            area,
+            "memory",
+            &text,
+            " y keep · n / Esc discard ",
             composer_warn(self.theme),
         );
     }

@@ -106,6 +106,7 @@ impl App {
             voice_wave: VecDeque::new(),
             error: None,
             config_problem: None,
+            memory_suggestion: None,
             quit_on_dismiss: false,
             connected: false,
             tick: 0,

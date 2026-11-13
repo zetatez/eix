@@ -1739,6 +1739,9 @@ pub enum ModelRole {
     Plan,
     /// Normal reads/writes and exploration sub-agents.
     Execute,
+    /// Review sub-agents (names containing `review`). Falls back to the
+    /// session's normal model, then [`execute`](Self::Execute).
+    Review,
 }
 
 /// Per-task model selection. Values use the same ids as `/model`
@@ -1752,6 +1755,9 @@ pub struct ModelRolesConfig {
     /// Shared default for normal work and exploration sub-agents. Falls back
     /// to the daemon default model.
     pub execute: Option<String>,
+    /// Model for review sub-agents (`review`, `reviewer`, `code-review`, ...).
+    /// Falls back to the session's normal model, then `execute`.
+    pub review: Option<String>,
 }
 
 impl ModelRolesConfig {
@@ -1767,6 +1773,7 @@ impl ModelRolesConfig {
         match role {
             ModelRole::Plan => clean(self.plan.as_ref()),
             ModelRole::Execute => clean(self.execute.as_ref()),
+            ModelRole::Review => clean(self.review.as_ref()),
         }
     }
 }
@@ -2593,7 +2600,38 @@ impl Config {
         Self::load_for_relaxed(path, &cwd)
     }
 
+    /// [`load`](Self::load) with `-c key=value` overrides applied last. Each
+    /// override uses a dotted TOML path (`model`, `server.tcp`,
+    /// `providers.openai.model`); the value is parsed as TOML, falling back
+    /// to a plain string so quoting is optional for the common case.
+    pub fn load_with_overrides(
+        path: Option<&Path>,
+        overrides: &[String],
+    ) -> Result<Self, ConfigError> {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let config = Self::build_for_with_overrides(path, &cwd, overrides)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Relaxed counterpart of [`load_with_overrides`](Self::load_with_overrides).
+    pub fn load_relaxed_with_overrides(
+        path: Option<&Path>,
+        overrides: &[String],
+    ) -> Result<(Self, Vec<String>), ConfigError> {
+        let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::build_for_with_overrides(path, &cwd, overrides)?.settle()
+    }
+
     fn build_for(path: Option<&Path>, cwd: &Path) -> Result<Self, ConfigError> {
+        Self::build_for_with_overrides(path, cwd, &[])
+    }
+
+    fn build_for_with_overrides(
+        path: Option<&Path>,
+        cwd: &Path,
+        overrides: &[String],
+    ) -> Result<Self, ConfigError> {
         let mut explicit_path = None;
         let mut watch_paths = Vec::new();
         let mut merged = toml::Value::Table(toml::map::Map::new());
@@ -2643,6 +2681,8 @@ impl Config {
                 watch_paths.push(candidate);
             }
         }
+
+        apply_overrides(&mut merged, overrides)?;
 
         // Migrate the old single `[provider]` table into the unified provider
         // map. New configs should use `[providers.<name>] default = true`.
@@ -3726,6 +3766,7 @@ impl Config {
         for (role, selection) in [
             ("plan", self.model_roles.plan.as_deref()),
             ("execute", self.model_roles.execute.as_deref()),
+            ("review", self.model_roles.review.as_deref()),
         ] {
             let Some(selection) = selection.map(str::trim).filter(|model| !model.is_empty()) else {
                 continue;
@@ -4855,6 +4896,74 @@ pub fn daemon_log_path() -> PathBuf {
     data_dir().join("eixd.log")
 }
 
+/// Apply `-c key=value` overrides to the merged config table. A dotted key
+/// writes into nested tables (`providers.openai.model`); a value that parses
+/// as TOML keeps its type, otherwise it is a plain string.
+fn apply_overrides(merged: &mut toml::Value, overrides: &[String]) -> Result<(), ConfigError> {
+    for item in overrides {
+        let Some((key, raw)) = item.split_once('=') else {
+            return Err(ConfigError::Invalid(format!(
+                "config override {item:?} must be key=value"
+            )));
+        };
+        let key = key.trim();
+        if key.is_empty() {
+            return Err(ConfigError::Invalid(format!(
+                "config override {item:?} has an empty key"
+            )));
+        }
+        let raw = raw.trim();
+        let value = parse_toml_scalar(raw).unwrap_or_else(|| toml::Value::String(raw.to_string()));
+        set_toml_path(merged, key, value)?;
+    }
+    Ok(())
+}
+
+/// Parse one TOML value (`42`, `true`, `"text"`, `[1, 2]`, `{ a = 1 }`).
+/// Wrapping it in `v = ...` lets a whole-document parser handle scalars too.
+fn parse_toml_scalar(raw: &str) -> Option<toml::Value> {
+    let document = format!("v = {raw}");
+    let table: toml::Table = document.parse().ok()?;
+    table.get("v").cloned()
+}
+
+fn set_toml_path(
+    root: &mut toml::Value,
+    path: &str,
+    value: toml::Value,
+) -> Result<(), ConfigError> {
+    let parts: Vec<&str> = path.split('.').filter(|part| !part.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(ConfigError::Invalid(format!(
+            "config override path {path:?} is empty"
+        )));
+    }
+    let mut current = root;
+    for part in &parts[..parts.len() - 1] {
+        let table = current.as_table_mut().ok_or_else(|| {
+            ConfigError::Invalid(format!(
+                "config override {path:?} crosses a non-table value"
+            ))
+        })?;
+        current = table
+            .entry((*part).to_string())
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
+    }
+    let table = current.as_table_mut().ok_or_else(|| {
+        ConfigError::Invalid(format!(
+            "config override {path:?} crosses a non-table value"
+        ))
+    })?;
+    table.insert(
+        parts
+            .last()
+            .expect("path has at least one part")
+            .to_string(),
+        value,
+    );
+    Ok(())
+}
+
 /// Prefer the per-user runtime dir (tmpfs), which is the right lifetime for a
 /// socket. Linux distributions such as Arch normally set `XDG_RUNTIME_DIR`.
 /// macOS has no runtime dir, so use the per-user cache dir instead; this keeps
@@ -4880,6 +4989,37 @@ pub fn socket_path() -> PathBuf {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn config_overrides_apply_dotted_paths_and_types() {
+        let mut root: toml::Value =
+            toml::from_str("[server]\ntcp = \"old\"\n[providers.openai]\nmodel = \"old\"\n")
+                .expect("seed config");
+        apply_overrides(
+            &mut root,
+            &[
+                "model=m1".into(),
+                "server.tcp=127.0.0.1:7777".into(),
+                "providers.openai.model=gpt-5".into(),
+                "context.budget_tokens=42000".into(),
+                "theme.preset=\"midnight\"".into(),
+            ],
+        )
+        .expect("overrides apply");
+        assert_eq!(root["model"].as_str(), Some("m1"));
+        assert_eq!(root["server"]["tcp"].as_str(), Some("127.0.0.1:7777"));
+        assert_eq!(root["providers"]["openai"]["model"].as_str(), Some("gpt-5"));
+        assert_eq!(root["context"]["budget_tokens"].as_integer(), Some(42000));
+        assert_eq!(root["theme"]["preset"].as_str(), Some("midnight"));
+    }
+
+    #[test]
+    fn config_overrides_reject_malformed_values() {
+        let mut root: toml::Value = toml::from_str("model = \"old\"").expect("seed config");
+        assert!(apply_overrides(&mut root, &["no-equals".into()]).is_err());
+        assert!(apply_overrides(&mut root, &["=1".into()]).is_err());
+        assert!(apply_overrides(&mut root, &["model.nested=1".into()]).is_err());
+    }
 
     /// Point the global config lookup at a scratch directory.
     ///
@@ -5101,6 +5241,7 @@ model = "base"
 [model_roles]
 plan = "local/planner#high"
 execute = "local/worker"
+review = "local/reviewer"
 "#,
         )
         .expect("parse");
@@ -5110,6 +5251,7 @@ execute = "local/worker"
             Some("local/planner#high")
         );
         assert_eq!(config.role_model(ModelRole::Execute), Some("local/worker"));
+        assert_eq!(config.role_model(ModelRole::Review), Some("local/reviewer"));
     }
 
     #[test]
@@ -5117,9 +5259,11 @@ execute = "local/worker"
         let roles = ModelRolesConfig {
             plan: Some("local/planner".into()),
             execute: Some("  ".into()),
+            review: Some("local/reviewer".into()),
         };
         assert_eq!(roles.model(ModelRole::Plan), Some("local/planner"));
         assert_eq!(roles.model(ModelRole::Execute), None);
+        assert_eq!(roles.model(ModelRole::Review), Some("local/reviewer"));
     }
 
     #[test]
@@ -5363,6 +5507,7 @@ persistent_mode = true
             "light-eink-mono",
             "dark-tokyo",
             "light-breakers",
+            "dark-molokai",
         ] {
             assert!(theme_preset(old).is_none(), "{old} should be gone");
         }
@@ -5378,12 +5523,7 @@ persistent_mode = true
     fn the_new_light_and_dark_pairs_resolve_to_their_palette() {
         // The two gruvbox/solarized light halves complete pairs whose dark
         // half already shipped.
-        for name in [
-            "light-solarized",
-            "light-gruvbox",
-            "light-peachpuff",
-            "dark-molokai",
-        ] {
+        for name in ["light-solarized", "light-gruvbox", "light-peachpuff"] {
             let preset = theme_preset(name).unwrap_or_else(|| panic!("{name} is missing"));
             assert_eq!(preset.name, name);
             assert!(
@@ -5520,7 +5660,6 @@ persistent_mode = true
             "light-solarized",
             "light-gruvbox",
             "light-peachpuff",
-            "dark-molokai",
         ] {
             let preset = theme_preset(name).expect("new preset resolves");
             let mut config = Config::default();

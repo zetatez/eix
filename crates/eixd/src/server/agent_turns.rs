@@ -1813,10 +1813,21 @@ impl Daemon {
         let mut child = Session::new(Uuid::new_v4().to_string(), name.clone(), parent.cwd.clone());
         // Sub-agents share the parent's normal (explore/execute) model, never
         // the Plan-mode model. The agent's own `model:` still wins.
+        let role = if agent
+            .as_ref()
+            .is_some_and(|agent| super::util::is_review_agent(&agent.name))
+        {
+            ModelRole::Review
+        } else {
+            ModelRole::Execute
+        };
         child.model = agent
             .as_ref()
             .and_then(|agent| agent.model.clone())
             .or_else(|| parent.model.clone())
+            .or_else(|| config.role_model(role).map(str::to_string))
+            // A review agent without its own `review` model still falls back
+            // to the shared executor model, not the daemon default.
             .or_else(|| config.role_model(ModelRole::Execute).map(str::to_string));
         drop(config);
         child.agent = agent.as_ref().map(|agent| agent.name.clone());
@@ -1861,6 +1872,19 @@ impl Daemon {
         // result is the natural handover point: show them once, then remove the
         // file so a later turn does not resurrect a decision already made.
         let staged = self.memory.take_staging(&parent.cwd).await;
+        // Surface the candidates as an approval-style card too: the note still
+        // feeds the model, but the user now gets a one-key way to make it
+        // durable instead of relying on the parent model to re-add it.
+        if let Some(text) = staged.as_deref() {
+            self.emit_value(
+                "memory.suggested",
+                json!({
+                    "session_id": parent.id,
+                    "text": text,
+                    "source": child.name,
+                }),
+            );
+        }
         // Siblings can run concurrently, so a drain may pick up notes from another
         // child too; each note carries its own author tag.
         let staged = staged.map(|text| {

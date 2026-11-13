@@ -852,31 +852,31 @@ fn prompt_normal_mode_tab_cycles_modes() {
     app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
 
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-    assert_eq!(app.views[0].session.mode, SessionMode::Auto);
+    assert_eq!(app.views[0].session.mode, SessionMode::Chat);
     // The mode lives in the status bar, not in the transient app status.
     assert_eq!(app.status, "ready");
-    match rx.try_recv().expect("set auto mode") {
+    match rx.try_recv().expect("set chat mode") {
         Command::SetMode {
             session_id,
             mode,
             temporary,
         } => {
             assert_eq!(session_id, "s1");
-            assert_eq!(mode, SessionMode::Auto);
+            assert_eq!(mode, SessionMode::Chat);
             assert!(!temporary);
         }
         _ => panic!("unexpected command"),
     }
 
     app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
-    assert_eq!(app.views[0].session.mode, SessionMode::Full);
+    assert_eq!(app.views[0].session.mode, SessionMode::Plan);
     assert_eq!(app.status, "ready");
-    match rx.try_recv().expect("set full mode") {
+    match rx.try_recv().expect("set plan mode") {
         Command::SetMode {
             session_id, mode, ..
         } => {
             assert_eq!(session_id, "s1");
-            assert_eq!(mode, SessionMode::Full);
+            assert_eq!(mode, SessionMode::Plan);
         }
         _ => panic!("unexpected command"),
     }
@@ -895,16 +895,16 @@ fn prompt_normal_mode_shift_tab_cycles_backward() {
     app.status = "ready".into();
     app.handle_input_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
 
-    // Build → Plan → Chat. The reverse walk stays available from the
+    // Full → Auto → Build. The reverse walk stays available from the
     // prompt without a round-trip through the transcript.
     for (key, expected) in [
         (
             KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
-            SessionMode::Plan,
+            SessionMode::Auto,
         ),
         (
             KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
-            SessionMode::Chat,
+            SessionMode::Build,
         ),
     ] {
         app.handle_input_key(key, &tx);
