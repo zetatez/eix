@@ -1498,12 +1498,7 @@ impl Daemon {
         decision: &PermissionDecision,
         cancel: &AtomicBool,
     ) -> Result<ApprovalReply> {
-        let deny = |reason: &str| ApprovalReply {
-            decision: ApprovalDecision::Deny,
-            reason: Some(reason.to_string()),
-            patch_ops: None,
-            scope: ApprovalScope::Once,
-        };
+        let deny = |reason: &str| denial(reason);
         let tool = call.function.name.as_str();
         if cancel.load(Ordering::SeqCst) {
             return Ok(deny("turn cancelled"));
@@ -1665,10 +1660,7 @@ impl Daemon {
         )
         .await?;
 
-        let mut reply = tokio::select! {
-            reply = receiver => reply.unwrap_or_else(|_| deny("approval channel closed")),
-            _ = wait_for_cancel(cancel) => deny("turn cancelled"),
-        };
+        let mut reply = await_answer(receiver, cancel).await;
         reply.patch_ops = patch_ops;
         if reply.decision == ApprovalDecision::Always {
             // "Session" scope covers the session family: a rule granted while
@@ -2076,5 +2068,34 @@ impl Daemon {
             "cancelled": false,
             "error": message,
         }));
+    }
+}
+
+/// The one denial shape the approval path produces: a one-shot `Deny` carrying
+/// the reason shown on the card. Extracted so the wait and the cancellation
+/// cleanup produce byte-identical replies.
+pub(super) fn denial(reason: &str) -> ApprovalReply {
+    ApprovalReply {
+        decision: ApprovalDecision::Deny,
+        reason: Some(reason.to_string()),
+        patch_ops: None,
+        scope: ApprovalScope::Once,
+    }
+}
+
+/// Block until the card is answered or the turn is cancelled.
+///
+/// The two exits are the whole contract: a closed channel counts as a denial
+/// (the daemon dropped the card), and cancellation wins the race the moment it
+/// is set, so a cancelled turn never waits on a human. `oneshot::Receiver` is
+/// single-use, so an already-answered card resolves on the first poll and never
+/// hangs.
+pub(super) async fn await_answer(
+    receiver: oneshot::Receiver<ApprovalReply>,
+    cancel: &AtomicBool,
+) -> ApprovalReply {
+    tokio::select! {
+        reply = receiver => reply.unwrap_or_else(|_| denial("approval channel closed")),
+        _ = wait_for_cancel(cancel) => denial("turn cancelled"),
     }
 }

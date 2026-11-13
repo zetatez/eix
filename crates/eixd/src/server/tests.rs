@@ -2778,3 +2778,115 @@ fn no_retried_tool_can_hold_a_write_permit() {
         );
     }
 }
+
+#[tokio::test]
+async fn await_answer_returns_the_answer_of_a_resolved_card() {
+    use super::tooling::await_answer;
+
+    let (sender, receiver) = oneshot::channel();
+    sender
+        .send(ApprovalReply {
+            decision: eix_core::ApprovalDecision::Approve,
+            reason: None,
+            patch_ops: None,
+            scope: eix_core::ApprovalScope::Once,
+        })
+        .expect("the receiver is still alive");
+    let cancel = AtomicBool::new(false);
+    let reply = await_answer(receiver, &cancel).await;
+    assert_eq!(reply.decision, eix_core::ApprovalDecision::Approve);
+    assert!(reply.reason.is_none());
+}
+
+#[tokio::test]
+async fn await_answer_returns_cancellation_instead_of_waiting_for_a_human() {
+    use super::tooling::await_answer;
+
+    // Nothing will ever answer this card; only the cancel flag can end it.
+    let (_sender, receiver) = oneshot::channel();
+    let cancel = AtomicBool::new(true);
+    let reply = tokio::time::timeout(Duration::from_secs(5), await_answer(receiver, &cancel))
+        .await
+        .expect("a cancelled turn must not keep waiting");
+    assert_eq!(reply.decision, eix_core::ApprovalDecision::Deny);
+    assert_eq!(reply.reason.as_deref(), Some("turn cancelled"));
+}
+
+#[tokio::test]
+async fn await_answer_does_not_hang_when_the_card_is_already_gone() {
+    use super::tooling::await_answer;
+
+    // The daemon dropped the card: the channel is closed, not pending.
+    let (sender, receiver) = oneshot::channel();
+    drop(sender);
+    let cancel = AtomicBool::new(false);
+    let reply = tokio::time::timeout(Duration::from_secs(5), await_answer(receiver, &cancel))
+        .await
+        .expect("a closed channel resolves at once");
+    assert_eq!(reply.decision, eix_core::ApprovalDecision::Deny);
+    assert_eq!(reply.reason.as_deref(), Some("approval channel closed"));
+}
+
+#[test]
+fn turn_window_selection_takes_only_snapshots_inside_the_removed_range() {
+    use super::sessions::snapshot_in_turn_window;
+
+    // The turn runs from its user message up to the next one; a snapshot at
+    // the boundary belongs to the later turn.
+    assert!(snapshot_in_turn_window(10, 20));
+    assert!(snapshot_in_turn_window(19, 20));
+    assert!(!snapshot_in_turn_window(20, 20));
+    assert!(!snapshot_in_turn_window(21, 20));
+    // The newest turn has no successor, so everything after it is in range.
+    assert!(snapshot_in_turn_window(u64::MAX - 1, u64::MAX));
+}
+
+#[test]
+fn rollback_refuses_paths_that_escape_the_workspace() {
+    use super::sessions::escapes_workspace;
+
+    assert!(!escapes_workspace(Path::new("crates/eixd/src/server.rs")));
+    assert!(!escapes_workspace(Path::new("./a/b.rs")));
+    // Absolute and parent-escaping paths are refused, so a stale snapshot
+    // entry can never write outside the checkout.
+    assert!(escapes_workspace(Path::new("/etc/passwd")));
+    assert!(escapes_workspace(Path::new("../outside.rs")));
+    assert!(escapes_workspace(Path::new("a/../../outside.rs")));
+}
+
+#[test]
+fn report_assembly_lists_files_left_alone_and_caps_the_warning_flood() {
+    use super::sessions::{finish_turn_revert, TurnFileRevert};
+
+    // A partial failure: two files were skipped and each said why.
+    let mut result = TurnFileRevert {
+        files_reverted: 1,
+        files_skipped: 2,
+        warnings: vec![
+            "a.rs: edited after the turn".to_string(),
+            "b.rs: cannot be read from snapshot s1".to_string(),
+        ],
+    };
+    finish_turn_revert(&mut result, 3);
+    assert_eq!(result.files_reverted, 1);
+    assert_eq!(result.files_skipped, 2);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|line| line.contains("a.rs") || line.contains("b.rs")));
+    // The never-captured count is reported too, so the list is complete.
+    assert!(result
+        .warnings
+        .iter()
+        .any(|line| line.contains("3 file(s)")));
+
+    // A flood is capped and the remainder is summarised, not dropped silently.
+    let mut flooded = TurnFileRevert {
+        files_reverted: 0,
+        files_skipped: 30,
+        warnings: (0..30).map(|i| format!("f{i}.rs: skipped")).collect(),
+    };
+    finish_turn_revert(&mut flooded, 0);
+    assert_eq!(flooded.warnings.len(), 21, "20 lines plus the summary");
+    assert!(flooded.warnings[20].contains("10 more warning(s)"));
+}

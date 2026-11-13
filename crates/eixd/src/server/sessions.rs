@@ -2,10 +2,18 @@ use super::*;
 
 /// What reverting one turn's files changed. Shared by the internal rollback so
 /// the public result can add the conversation bookkeeping.
-struct TurnFileRevert {
-    files_reverted: usize,
-    files_skipped: usize,
-    warnings: Vec<String>,
+pub(super) struct TurnFileRevert {
+    pub(super) files_reverted: usize,
+    pub(super) files_skipped: usize,
+    pub(super) warnings: Vec<String>,
+}
+
+/// The snapshots covering one user turn, split by which side of the turn they
+/// belong to. Selection is separated from rollback so each half is testable.
+struct TurnRevertSources {
+    pre_files: std::collections::BTreeMap<PathBuf, (String, bool)>,
+    post_files: std::collections::BTreeMap<PathBuf, (String, bool)>,
+    skipped_files: usize,
 }
 
 impl Daemon {
@@ -2073,6 +2081,33 @@ impl Daemon {
             return Ok(result);
         }
 
+        let Some(sources) = self
+            .turn_revert_sources(&session, at_seq, &mut result)
+            .await?
+        else {
+            return Ok(result);
+        };
+        if !self
+            .apply_turn_revert(&session, round, &sources, &mut result)
+            .await?
+        {
+            return Ok(result);
+        }
+        finish_turn_revert(&mut result, sources.skipped_files);
+        Ok(result)
+    }
+
+    /// Where a turn's pre- and post-images come from: the snapshots taken
+    /// inside `[at_seq, next user turn)`.
+    ///
+    /// Returns `None` when no snapshot covers the turn, after recording why —
+    /// the caller then returns the accumulated result unchanged.
+    async fn turn_revert_sources(
+        &self,
+        session: &Session,
+        at_seq: u64,
+        result: &mut TurnFileRevert,
+    ) -> Result<Option<TurnRevertSources>> {
         let next = self.store.next_visible_user_turn(&session.id, at_seq)?;
         let end = next.unwrap_or(u64::MAX);
 
@@ -2085,7 +2120,7 @@ impl Daemon {
             .events_after_kind_async(&session.id, at_seq.saturating_sub(1), EventKind::Snapshot)
             .await?
         {
-            if event.seq >= end {
+            if !snapshot_in_turn_window(event.seq, end) {
                 break;
             }
             let Ok(snapshot) = serde_json::from_value::<SnapshotPayload>(event.payload) else {
@@ -2120,7 +2155,7 @@ impl Daemon {
                 "no snapshots cover e{at_seq}; its files changed outside tool calls and were left as they are",
 
             ));
-            return Ok(result);
+            return Ok(None);
         }
 
         // A later snapshot's pre-image is the file's content just before that
@@ -2168,15 +2203,33 @@ impl Daemon {
             }
         }
 
+        Ok(Some(TurnRevertSources {
+            pre_files,
+            post_files,
+            skipped_files,
+        }))
+    }
+
+    /// Apply one turn's reverse diff to the workspace.
+    ///
+    /// Returns `false` when there is nothing to do, after recording why.
+    async fn apply_turn_revert(
+        &self,
+        session: &Session,
+        round: i64,
+        sources: &TurnRevertSources,
+        result: &mut TurnFileRevert,
+    ) -> Result<bool> {
+        let TurnRevertSources {
+            pre_files,
+            post_files,
+            skipped_files,
+        } = sources;
         // Plan every write before touching the workspace, so a conflict in one
         // file cannot leave the others half-reverted.
         let mut plan: Vec<(PathBuf, TurnFilePlan)> = Vec::new();
-        for (path, (snapshot_id, existed)) in &pre_files {
-            if path.is_absolute()
-                || path
-                    .components()
-                    .any(|part| matches!(part, std::path::Component::ParentDir))
-            {
+        for (path, (snapshot_id, existed)) in pre_files {
+            if escapes_workspace(path) {
                 result.files_skipped += 1;
                 result
                     .warnings
@@ -2254,12 +2307,12 @@ impl Daemon {
             }
         }
         if plan.is_empty() {
-            if skipped_files > 0 {
+            if *skipped_files > 0 {
                 result.warnings.push(format!(
                     "{skipped_files} file(s) were too large or excluded and were never captured"
                 ));
             }
-            return Ok(result);
+            return Ok(false);
         }
 
         // The caller holds the rewind lock and chose the round, so the redo
@@ -2319,19 +2372,7 @@ impl Daemon {
                 TurnFilePlan::Unchanged | TurnFilePlan::Skip(_) => {}
             }
         }
-        if skipped_files > 0 {
-            result.warnings.push(format!(
-                "{skipped_files} file(s) were too large or excluded and were never captured"
-            ));
-        }
-        if result.warnings.len() > 20 {
-            let extra = result.warnings.len() - 20;
-            result.warnings.truncate(20);
-            result
-                .warnings
-                .push(format!("… and {extra} more warning(s)"));
-        }
-        Ok(result)
+        Ok(true)
     }
 
     /// `/undo`: hide the newest visible user turn and roll back its files.
@@ -2634,4 +2675,42 @@ pub(super) fn commit_in_command(command: &str) -> Option<String> {
         return Some(format!("`{text}`"));
     }
     None
+}
+
+/// Close a turn revert: note files that were never captured, then cap the
+/// warning list so one bad turn cannot flood the transcript.
+pub(super) fn finish_turn_revert(result: &mut TurnFileRevert, skipped_files: usize) {
+    if skipped_files > 0 {
+        result.warnings.push(format!(
+            "{skipped_files} file(s) were too large or excluded and were never captured"
+        ));
+    }
+    if result.warnings.len() > 20 {
+        let extra = result.warnings.len() - 20;
+        result.warnings.truncate(20);
+        result
+            .warnings
+            .push(format!("… and {extra} more warning(s)"));
+    }
+}
+
+/// Whether a snapshot at `seq` was taken inside the turn window that ends at
+/// `end` (the next visible user turn, or `u64::MAX` for the newest turn).
+///
+/// Selection is a separate step from rollback so "which snapshots belong to
+/// this turn" can be asserted without a workspace.
+pub(super) fn snapshot_in_turn_window(seq: u64, end: u64) -> bool {
+    seq < end
+}
+
+/// Whether a rollback target would land outside the session's workspace.
+///
+/// An absolute path or any `..` component is refused: the snapshot store keys
+/// files relative to the checkout, so such a path is either malicious or a
+/// stale entry from another tree.
+pub(super) fn escapes_workspace(path: &Path) -> bool {
+    path.is_absolute()
+        || path
+            .components()
+            .any(|part| matches!(part, std::path::Component::ParentDir))
 }
