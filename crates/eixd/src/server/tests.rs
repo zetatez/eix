@@ -2857,8 +2857,8 @@ fn rollback_refuses_paths_that_escape_the_workspace() {
 
 #[test]
 fn a_long_worker_report_keeps_its_evidence_and_says_when_it_was_cut() {
-    // A report of a few thousand chars is normal for end-to-end work; it must
-    // survive whole instead of being clipped at the old 1200-char limit.
+    // A report of a few thousand chars is normal for end-to-end work; the
+    // stored copy stays whole, and only the inline excerpt is bounded.
     let long = format!(
         "outcome: done\nchanges: crates/eixd/src/server/mod.rs\n{}",
         "verification: cargo test -p eixd, exit 0\n".repeat(200)
@@ -2868,12 +2868,9 @@ fn a_long_worker_report_keeps_its_evidence_and_says_when_it_was_cut() {
     assert!(long.chars().count() > MAX_TASK_REPORT_CHARS);
     assert!(kept.chars().count() > MAX_TASK_REPORT_CHARS);
     assert!(kept.contains("report truncated after"), "{kept}");
-    assert!(
-        kept.contains("open the worker session for the full turn"),
-        "{kept}"
-    );
+    assert!(kept.contains("task_report"), "{kept}");
 
-    // A report under the cap is stored verbatim, without a marker.
+    // A report under the cap is inlined verbatim, without a marker.
     let short = "outcome: done\nverification: cargo test, exit 0";
     assert_eq!(task_report_text(short), short);
 }

@@ -198,6 +198,9 @@ per-file `WriteLocks` 保证写集不冲突；git 索引操作由 `index_lock` �
 
 判不出来（分类器给出 `ExecUnknown`）时按写任务处理：偏保守，不会误并行。
 
+协调者的只读 `exec_command` 复用同一判据，但作为服务端硬门：命令被分类器判为只读才执行，
+否则直接拒绝，不经过审批卡；隐藏子命令、命令替换和 `/dev/null` 之外的重定向同样拒绝。
+
 ### 5.5 同一功能需求必须串行
 
 只比路径不够：同一个文件里改两个不同函数，路径相等但字节区间不相交，可以并行；
@@ -290,12 +293,19 @@ struct Task {
   下一次建 session 或显式创建时再补一个。
 - **在全局 session 列表中可见**（与 §10 一致）：协调者是普通 session，带 `◆` 标记，
   可搜索、可开 pane、可对话；不再按 agent 规则隐藏。
-- **工具面收窄**：`spawn_task` / `route_task` / `cancel_task` / `list_tasks` /
-  `update_task` / `spawn_worker` / `report`。不给 `apply_patch`，不给 `exec_command`——从工具定义层杜绝它改代码。
+- **工具面收窄**：路由工具 `spawn_task` / `route_task` / `cancel_task` / `list_tasks` /
+  `task_report` / `update_task` / `spawn_worker` / `report` / `answer_approval` /
+  `answer_question`，共享的 `update_plan` / `get_context_remaining` /
+  `request_user_input`，以及受控只读面 `read_file` / `search_workspace` /
+  `view_image` / `exec_command`。不给 `apply_patch` 或 `write_stdin`——从工具定义层杜绝它改代码。
+  协调者的 `exec_command` 在服务端用命令分类器硬门校验，只允许可证明只读且无副作用的命令，
+  不是仅靠 prompt；`read_file` / `search_workspace` 有输出上限并跳过秘密路径。
   插件工具与 MCP 元工具也不进入协调者的工具面：插件可以携带写文件的工具，MCP 的
   `tool_search` 还能把延迟工具翻出来，二者都会绕开这条承诺。
   协调者还使用独立的 role prompt，而不是 Plan 模式的通用指令；Plan 仅作为只读沙箱上限，
-  不会触发 planning pass，也不会切到 `plan` 模型。
+  不会触发 planning pass，也不会切到 `plan` 模型。只读面用于核对报告里说不清的路径、符号或
+  截断内容，不用于重复 worker 的调查和验证；协调者的回复面向人并保持简洁，详细的 agent
+  运行过程留在 worker transcript 里。
 - **提交契约可闭环**：`spawn_task` / `route_task` 返回 `{task_id, state, session_id?}`，
   失败返回 `{error: {code, message}}`。容量检查（项目是否有 worker）在落盘之前完成，
   `spawn_task` 失败不留下行；同一标题 + 同一 write set（或同一 `conflict_group` + 同一

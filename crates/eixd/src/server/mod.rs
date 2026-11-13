@@ -126,18 +126,17 @@ const MAX_TASK_REPORT_CHARS: usize = 8_000;
 /// consecutive turns instead of silently dropping the oldest results.
 const MAX_REPORTS_PER_WAKE: usize = 16;
 
-/// Bound a worker's final message for storage and relay, marking any cut.
+/// Bound a worker's final message for wake and board excerpts, marking any cut.
 ///
-/// This is the text the coordinator summarizes, so trimming it silently would
-/// turn an incomplete report into a confident one. The marker tells the model
-/// (and the user) that the tail exists and where to find it.
-fn task_report_text(text: &str) -> String {
+/// The stored report keeps the whole text so `task_report` can return it; this
+/// helper only bounds the copies inlined into a coordinator turn or the board.
+pub(super) fn task_report_text(text: &str) -> String {
     let text = text.trim();
     let total = text.chars().count();
     if total > MAX_TASK_REPORT_CHARS {
         format!(
-            "{}…\n[report truncated after {MAX_TASK_REPORT_CHARS} of {total} chars; open the \
-             worker session for the full turn]",
+            "{}…\n[report truncated after {MAX_TASK_REPORT_CHARS} of {total} chars; use \
+             `task_report` with this task id for the full text]",
             text.chars().take(MAX_TASK_REPORT_CHARS).collect::<String>()
         )
     } else {
@@ -2009,16 +2008,20 @@ impl Daemon {
                                 .map(|_| "turn was cancelled".to_string())
                         });
                     match (reason, last) {
-                        (Some(reason), Some(last)) => {
-                            Some(format!("{reason}\n\nworker's last message:\n{}", last.trim()))
-                        }
+                        (Some(reason), Some(last)) => Some(format!(
+                            "{reason}\n\nworker's last message:\n{}",
+                            last.trim()
+                        )),
                         (Some(reason), None) => Some(reason),
                         (None, last) => last,
                     }
                 } else {
                     last
                 };
-                let result = result.map(|text| task_report_text(&text));
+                // Store the report unfiltered: the board and wake inline a
+                // bounded excerpt, while `task_report` can return this text
+                // whole when the coordinator needs a detail the excerpt cut.
+                let result = result.map(|text| text.trim().to_string());
                 for task in tasks {
                     // A task that did not finish goes back to the queue so
                     // routing can try another worker; only a task that has
@@ -3647,14 +3650,19 @@ impl Daemon {
             }
         };
         for task in &fresh {
-            text.push_str(&format!("\n\n[{}] {}", task.state.as_str(), task.title));
+            text.push_str(&format!(
+                "\n\n[{}] {} · task id {}",
+                task.state.as_str(),
+                task.title,
+                task.id
+            ));
             if let Some(reason) = task.blocked_reason.as_deref() {
                 text.push_str(&format!("\n  blocked: {reason}"));
             }
             match task.result_summary.as_deref() {
                 Some(result) if !result.trim().is_empty() => {
                     text.push_str("\n  report: ");
-                    text.push_str(result.trim());
+                    text.push_str(&task_report_text(result));
                 }
                 _ => text.push_str("\n  report: (the worker returned no written report)"),
             }

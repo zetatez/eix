@@ -110,7 +110,9 @@ pub fn assess_tool(
         | "lsp_references"
         | "lsp_hover"
         | "lsp_document_symbols"
-        | "view_image" => {
+        | "view_image"
+        | "read_file"
+        | "search_workspace" => {
             let raw = args
                 .get("path")
                 .and_then(Value::as_str)

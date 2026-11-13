@@ -359,26 +359,6 @@ pub static THEME_PRESETS: &[ThemePreset] = &[
         stripe: None,
     },
     ThemePreset {
-        name: "dark-molokai",
-        description: "Vim Molokai (readability adapted)",
-        // tomasr/molokai colors/molokai.vim: Black #1b1d1e page, OffWhite
-        // #f8f8f2 ink, Grey #75715e comments, Yellow #e6db74 strings,
-        // Cyan #66d9ef functions, Green #a6e22e identifiers, orange #fd971f
-        // operators and Pink #f92672 statements.
-        // Grey is only 3.5:1 on the page and Pink sits at 4.5:1, so both are
-        // lifted one step; the other hues already clear 4.5:1 unchanged.
-        background: Some("#1b1d1e"),
-        normal: Some("#f8f8f2"),
-        comment: Some("#98937c"),
-        string: Some("#e6db74"),
-        function: Some("#66d9ef"),
-        error: Some("#fb3f7e"),
-        diff_add: Some("#a6e22e"),
-        diff_delete: Some("#fb3f7e"),
-        panel: Some("#293739"),
-        stripe: None,
-    },
-    ThemePreset {
         name: "dark-monokai",
         description: "Sublime Text Monokai",
         background: Some("#272822"),

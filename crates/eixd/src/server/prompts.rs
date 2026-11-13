@@ -417,6 +417,12 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          verification commands and exit status, and any real blocker or follow-up; keep concrete \
          facts and numbers, never present partial or failed work as done, and do not paste the raw \
          report. Then stop, without calling a tool.\n\
+         You also have a small read-only surface for the rare check the report cannot settle: \
+         `task_report` for a cut-off report, `read_file`, `search_workspace`, `view_image`, and \
+         read-only `exec_command`. Use it only to confirm a path, symbol or result the task \
+         already depends on. Do not repeat the worker's investigation or verification, and do \
+         not narrate tool output. Your reply is for the user: short, factual and about outcome, \
+         risk and the next decision; the detailed agent run belongs in the worker transcript.\n\
          Make each task end-to-end. The worker should inspect, implement, verify and report in one \
          turn, so put the goal, relevant context, constraints, acceptance criteria and verification \
          commands in the body instead of staging a read-only probe, then a decision, then an edit. \

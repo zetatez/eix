@@ -118,11 +118,42 @@ impl Daemon {
                     | "update_task"
                     | "cancel_task"
                     | "spawn_worker"
+                    | "read_file"
+                    | "search_workspace"
+                    | "exec_command"
             )
         {
             let output = "This turn was started automatically to report work that is already \
-                          finished. Do not inspect the board, route new work, or spawn a \
-                          verification task; summarize the report above and stop."
+                          finished. Do not inspect the board, read files, or run commands; summarize \
+                          the report above and stop."
+                .to_string();
+            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.emit_value(
+                "tool.completed",
+                json!({
+                    "session_id": session_id,
+                    "turn_id": turn_id,
+                    "call_id": call.id,
+                    "tool": tool,
+                    "ok": false,
+                    "denied": true,
+                    "duration_ms": 0,
+                }),
+            );
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
+        // A coordinator gets shell access for inspection only. The schema is
+        // shared with every session, so the server has to prove the command
+        // read-only before the permission pipeline can see it; an unknown
+        // command is a write risk, not a reason to ask the user.
+        if session.is_coordinator()
+            && tool == "exec_command"
+            && !tools::command_is_read_only(&args, &session.cwd)
+        {
+            let output = "The coordinator may run only read-only commands (no redirection except \
+                          /dev/null, no writes, no network, no hidden subcommands). Describe the \
+                          inspection in a task for a worker instead."
                 .to_string();
             self.record_tool_result(session_id, call, false, true, &output, 0)?;
             self.emit_value(
@@ -540,7 +571,10 @@ impl Daemon {
                                     "session_id": task.session_id,
                                     "conflict_group": task.conflict_group,
                                     "blocked_reason": task.blocked_reason,
-                                    "result": task.result_summary,
+                                    "result": task
+                                        .result_summary
+                                        .as_deref()
+                                        .map(super::task_report_text),
                                     "commands": task.commands,
                                     "depends_on": task.depends_on,
                                     "write_set": task
@@ -552,6 +586,38 @@ impl Daemon {
                             })
                             .collect();
                         serde_json::to_string(&json!({"tasks": rows}))?
+                    }
+                    "task_report" => {
+                        let task_id = args
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .context("task_report needs a task_id")?;
+                        let task = self
+                            .store
+                            .get_task(task_id)?
+                            .filter(|task| task.project_id == project_id)
+                            .ok_or_else(|| rpc("not_found", "unknown task"))?;
+                        serde_json::to_string(&json!({
+                            "task_id": task.id,
+                            "title": task.title,
+                            "state": task.state.as_str(),
+                            "attempts": task.attempts,
+                            "session_id": task.session_id,
+                            "blocked_reason": task.blocked_reason,
+                            "commands": task.commands,
+                            "write_set": task
+                                .write_set
+                                .iter()
+                                .map(|intent| intent.path.to_string_lossy().to_string())
+                                .collect::<Vec<_>>(),
+                            "report": task.result_summary,
+                        }))?
+                    }
+                    "read_file" => {
+                        tools::read_file(&args, &session.cwd, &self.tool_config(&session))?
+                    }
+                    "search_workspace" => {
+                        tools::search_workspace(&args, &session.cwd, &self.tool_config(&session))?
                     }
                     "update_task" => {
                         let task_id = args

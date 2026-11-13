@@ -128,6 +128,46 @@ pub fn command_lock_paths(args: &Value, cwd: &Path, config: &Config) -> Option<V
     (!paths.is_empty()).then_some(paths)
 }
 
+/// True when a shell line is proven read-only, for callers that must never
+/// execute a write. Unlike the permission pipeline, this is a hard gate: a
+/// segment the analyzer cannot prove read-only, a hidden subcommand, or a
+/// redirection to anything but `/dev/null` all fail.
+pub fn command_is_read_only(args: &Value, cwd: &Path) -> bool {
+    let Some(command) = args
+        .get("cmd")
+        .or_else(|| args.get("command"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    if command.trim().is_empty() {
+        return false;
+    }
+    let analysis = eix_core::risk::analyze_command(command);
+    let hides_a_command = |text: &str| text.contains("$(") || text.contains('`');
+    if analysis.dynamic
+        || hides_a_command(command)
+        || analysis
+            .segments
+            .iter()
+            .any(|segment| hides_a_command(&segment.raw))
+    {
+        return false;
+    }
+    if analysis.segments.is_empty()
+        || !analysis
+            .segments
+            .iter()
+            .all(|segment| eix_core::risk::assess_command(&segment.raw, cwd).is_read_only())
+    {
+        return false;
+    }
+    analysis
+        .redirections
+        .iter()
+        .all(|target| target == "/dev/null")
+}
+
 /// Single source of truth for tool policy. Definitions stay separate because
 /// they are large JSON schemas, but every list/approval decision derives from
 /// this table so a new tool cannot silently drift between them.
@@ -184,6 +224,17 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec {
         name: "view_image",
         subagent_allowed: true,
+        parallel_safe: true,
+    },
+    ToolSpec {
+        name: "read_file",
+        // Coordinator-only; the schema is filtered out of every other list.
+        subagent_allowed: false,
+        parallel_safe: true,
+    },
+    ToolSpec {
+        name: "search_workspace",
+        subagent_allowed: false,
         parallel_safe: true,
     },
     ToolSpec {
@@ -252,6 +303,11 @@ const TOOL_SPECS: &[ToolSpec] = &[
         name: "list_tasks",
         subagent_allowed: false,
         parallel_safe: false,
+    },
+    ToolSpec {
+        name: "task_report",
+        subagent_allowed: false,
+        parallel_safe: true,
     },
     ToolSpec {
         name: "update_task",
@@ -382,11 +438,16 @@ const COORDINATOR_TOOLS: &[&str] = &[
     "route_task",
     "cancel_task",
     "list_tasks",
+    "task_report",
     "update_task",
     "spawn_worker",
     "report",
     "answer_approval",
     "answer_question",
+    "read_file",
+    "search_workspace",
+    "view_image",
+    "exec_command",
     "update_plan",
     "get_context_remaining",
     "request_user_input",
@@ -405,11 +466,14 @@ pub fn is_coordinator_only(tool: &str) -> bool {
             | "route_task"
             | "cancel_task"
             | "list_tasks"
+            | "task_report"
             | "update_task"
             | "spawn_worker"
             | "report"
             | "answer_approval"
             | "answer_question"
+            | "read_file"
+            | "search_workspace"
     )
 }
 
@@ -525,6 +589,20 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                     json!({"type": "object", "properties": {}}),
                 ),
                 ToolDefinition::function(
+                    "task_report",
+                    "Read one task's complete worker report by id. The wake and the board show a \
+                     bounded excerpt; use this only when the user asks for a detail the excerpt \
+                     cut off. It returns the stored report unchanged, plus the task state and \
+                     declared verification commands. Do not use it to re-check finished work.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "task_id": {"type": "string", "description": "Task id from `spawn_task` or the task board."}
+                        },
+                        "required": ["task_id"]
+                    }),
+                ),
+                ToolDefinition::function(
                     "update_task",
                     "Change a queued task before it runs: title, body, write set, read set, commands, \
                      conflict group, or priority. Running and finished tasks cannot be edited; \
@@ -632,6 +710,40 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                             }
                         },
                         "required": ["session_id", "input_id", "answers"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "read_file",
+                    "Read a workspace text file. Use it only to confirm a path, symbol or \
+                     configuration the worker's report depends on; the worker already inspected \
+                     the code it changed. Returns line-numbered text with a bounded window; pass \
+                     `start_line` to continue past the cut. Refuses binary files and secret paths.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string", "description": "Workspace-relative file path."},
+                            "start_line": {"type": "integer", "minimum": 1, "description": "First line to return (default 1)."},
+                            "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 400)."}
+                        },
+                        "required": ["path"]
+                    }),
+                ),
+                ToolDefinition::function(
+                    "search_workspace",
+                    "Search the workspace text files with a regular expression. Use it only when a \
+                     worker's report names a symbol or file you cannot place; do not repeat the \
+                     worker's investigation. Returns `path:line: text` with a bounded result set \
+                     and skips binary and secret files.",
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": "string", "description": "Regular expression to match in each line."},
+                            "path": {"type": "string", "description": "Workspace-relative file or directory (default: workspace root)."},
+                            "include": {"type": "string", "description": "Optional glob filter such as `*.rs` or `src/**/*.toml`."},
+                            "case_sensitive": {"type": "boolean", "description": "Match case exactly (default false)."},
+                            "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matching lines to return (default 100)."}
+                        },
+                        "required": ["pattern"]
                     }),
                 ),
             ]
@@ -1172,6 +1284,15 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             format!("cancel_task {}", truncate(id, 12))
         }
         "list_tasks" => "list_tasks".to_string(),
+        "task_report" => {
+            let id = optional_string(args, "task_id").unwrap_or_default();
+            format!("task_report {}", truncate(id, 12))
+        }
+        "read_file" => format!("read_file {}", string_arg(args, "path")),
+        "search_workspace" => {
+            let pattern = string_arg(args, "pattern");
+            format!("search_workspace: {}", truncate(&pattern, 80))
+        }
         "update_task" => {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("update_task {}", truncate(id, 12))
@@ -3535,6 +3656,282 @@ pub fn resolve_path_in(cwd: &Path, raw: &str, config: &Config) -> Result<PathBuf
     resolve_path_inner(cwd, raw, Some(config))
 }
 
+const MAX_READ_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_READ_FILE_CHARS: usize = 60_000;
+const MAX_READ_LINE_CHARS: usize = 2_000;
+const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_SEARCH_FILES: usize = 50_000;
+const MAX_SEARCH_LINE_CHARS: usize = 300;
+const SKIPPED_SEARCH_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "target",
+    "node_modules",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".next",
+    ".cache",
+];
+
+/// Read one workspace text file for a coordinator.
+///
+/// The result is line-numbered and bounded: an end-to-end worker report rarely
+/// needs more than a function or a few configuration lines, and a coordinator
+/// must not pull a whole generated file into its own context.
+pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
+    let raw = args
+        .get("path")
+        .and_then(Value::as_str)
+        .context("read_file needs a path")?;
+    if eix_core::path_is_secret(raw) {
+        bail!("refusing to read a secret path: {raw}");
+    }
+    let path = resolve_path_in(cwd, raw, config)?;
+    let meta =
+        std::fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if !meta.is_file() {
+        bail!(
+            "{} is not a regular file; use search_workspace or exec_command",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_READ_FILE_BYTES {
+        bail!(
+            "{} is {} bytes; the read_file limit is {MAX_READ_FILE_BYTES}",
+            path.display(),
+            meta.len()
+        );
+    }
+    let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        bail!(
+            "{} looks binary; use view_image for images or exec_command for other formats",
+            path.display()
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| anyhow!("{} is not valid UTF-8; use exec_command", path.display()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let start = args
+        .get("start_line")
+        .and_then(Value::as_u64)
+        .unwrap_or(1)
+        .max(1) as usize;
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .unwrap_or(400)
+        .clamp(1, 2_000) as usize;
+    if total == 0 {
+        return Ok(format!("{} is empty", display(&path, cwd)));
+    }
+    if start > total {
+        return Ok(format!(
+            "{} has {total} line(s); start_line {start} is past the end",
+            display(&path, cwd)
+        ));
+    }
+    let end = start.saturating_add(limit).saturating_sub(1).min(total);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for (index, line) in lines.iter().enumerate().take(end).skip(start - 1) {
+        let mut line = *line;
+        if line.chars().count() > MAX_READ_LINE_CHARS {
+            line = &line[..line
+                .char_indices()
+                .nth(MAX_READ_LINE_CHARS)
+                .map(|(index, _)| index)
+                .unwrap_or(line.len())];
+        }
+        let rendered = format!("{}\t{}\n", index + 1, line.trim_end());
+        if used + rendered.chars().count() > MAX_READ_FILE_CHARS {
+            out.push_str(&format!(
+                "[output stopped after {MAX_READ_FILE_CHARS} chars; pass start_line={} to continue]\n",
+                index + 1
+            ));
+            return Ok(out);
+        }
+        used += rendered.chars().count();
+        out.push_str(&rendered);
+    }
+    if end < total {
+        out.push_str(&format!(
+            "[showing lines {start}-{end} of {total}; pass start_line={} to continue]\n",
+            end + 1
+        ));
+    }
+    Ok(out)
+}
+
+/// Search workspace text files with a regex, as a bounded read-only tool.
+///
+/// It deliberately walks the tree itself instead of shelling out: a coordinator
+/// should not need `rg` installed, and the walk can skip binary and secret files
+/// that an unconstrained shell search would read.
+pub fn search_workspace(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|pattern| !pattern.is_empty())
+        .context("search_workspace needs a pattern")?;
+    let case_sensitive = args
+        .get("case_sensitive")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let regex = regex::RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+        .with_context(|| format!("invalid search pattern {pattern:?}"))?;
+    let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
+    let root = resolve_path_in(cwd, raw, config)?;
+    let include = args
+        .get("include")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|include| !include.is_empty())
+        .map(glob::Pattern::new)
+        .transpose()
+        .context("invalid include glob")?;
+    let max_results = args
+        .get("max_results")
+        .and_then(Value::as_u64)
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+    let mut results = Vec::new();
+    let mut scanned = 0usize;
+    if root.is_file() {
+        search_file(
+            &root,
+            cwd,
+            include.as_ref(),
+            &regex,
+            max_results,
+            &mut results,
+        )?;
+    } else {
+        walk_search(
+            &root,
+            cwd,
+            include.as_ref(),
+            &regex,
+            max_results,
+            &mut scanned,
+            &mut results,
+        )?;
+    }
+    if results.is_empty() {
+        return Ok(format!("no matches for {pattern:?}"));
+    }
+    let hit_limit = results.len() >= max_results;
+    let mut out = results.join("\n");
+    if hit_limit {
+        out.push_str(&format!(
+            "\n[stopped after {max_results} matches; narrow the pattern or path]"
+        ));
+    }
+    Ok(out)
+}
+
+fn search_file(
+    path: &Path,
+    cwd: &Path,
+    include: Option<&glob::Pattern>,
+    regex: &regex::Regex,
+    max_results: usize,
+    results: &mut Vec<String>,
+) -> Result<()> {
+    let relative = display(path, cwd);
+    if eix_core::path_is_secret(&relative) {
+        return Ok(());
+    }
+    if let Some(include) = include {
+        if !include_matches(include, path, &relative) {
+            return Ok(());
+        }
+    }
+    if std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > MAX_SEARCH_FILE_BYTES {
+        return Ok(());
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return Ok(());
+    };
+    if bytes.iter().take(8192).any(|byte| *byte == 0) {
+        return Ok(());
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(());
+    };
+    for (index, line) in text.lines().enumerate() {
+        if results.len() >= max_results {
+            break;
+        }
+        if regex.is_match(line) {
+            results.push(format!(
+                "{relative}:{}: {}",
+                index + 1,
+                truncate(line.trim_end(), MAX_SEARCH_LINE_CHARS)
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn walk_search(
+    dir: &Path,
+    cwd: &Path,
+    include: Option<&glob::Pattern>,
+    regex: &regex::Regex,
+    max_results: usize,
+    scanned: &mut usize,
+    results: &mut Vec<String>,
+) -> Result<()> {
+    if results.len() >= max_results || *scanned >= MAX_SEARCH_FILES {
+        return Ok(());
+    }
+    let mut entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries.flatten().collect(),
+        Err(_) => return Ok(()),
+    };
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        if results.len() >= max_results || *scanned >= MAX_SEARCH_FILES {
+            return Ok(());
+        }
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_symlink() {
+            continue;
+        }
+        if file_type.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if SKIPPED_SEARCH_DIRS.contains(&name.as_ref()) {
+                continue;
+            }
+            walk_search(&path, cwd, include, regex, max_results, scanned, results)?;
+        } else if file_type.is_file() {
+            *scanned += 1;
+            search_file(&path, cwd, include, regex, max_results, results)?;
+        }
+    }
+    Ok(())
+}
+
+fn include_matches(include: &glob::Pattern, path: &Path, relative: &str) -> bool {
+    if include.as_str().contains('/') {
+        include.matches_path(Path::new(relative))
+    } else {
+        path.file_name()
+            .is_some_and(|name| include.matches(&name.to_string_lossy()))
+    }
+}
+
 fn resolve_path_inner(cwd: &Path, raw: &str, config: Option<&Config>) -> Result<PathBuf> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -3754,7 +4151,7 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_sees_routing_tools_and_nothing_that_edits() {
+    fn a_coordinator_sees_routing_tools_and_only_read_only_inspection() {
         let names: Vec<String> = coordinator_definitions_for(true)
             .iter()
             .map(|tool| tool.function.name.clone())
@@ -3764,53 +4161,136 @@ mod tests {
             "route_task",
             "cancel_task",
             "list_tasks",
+            "task_report",
             "update_task",
             "spawn_worker",
             "report",
             "answer_approval",
             "answer_question",
+            "read_file",
+            "search_workspace",
+            "view_image",
+            "exec_command",
         ] {
             assert!(
                 names.iter().any(|name| name == expected),
                 "{expected}: {names:?}"
             );
         }
-        // The point of the narrowed face: no editing, no shell, no sub-agents.
+        // The point of the narrowed face: no editing, no writes, no sub-agents.
         for forbidden in [
             "apply_patch",
-            "exec_command",
             "write_stdin",
             "spawn_agent",
             "memory",
             "ready",
+            "tool_search",
         ] {
             assert!(
                 !names.iter().any(|name| name == forbidden),
                 "{forbidden} must not reach a coordinator: {names:?}"
             );
         }
-        // The routing tools are coordinator-only; the shared helpers are
-        // not, so the guard list and the schema list cannot be confused.
+        // The routing and file-inspection tools are coordinator-only; shared
+        // helpers and the read-only shell stay callable elsewhere, so the guard
+        // list and the schema list cannot be confused.
         for tool in [
             "spawn_task",
             "route_task",
             "cancel_task",
             "list_tasks",
+            "task_report",
             "update_task",
             "spawn_worker",
             "report",
             "answer_approval",
             "answer_question",
+            "read_file",
+            "search_workspace",
         ] {
             assert!(is_coordinator_only(tool), "{tool}");
         }
-        for tool in ["update_plan", "get_context_remaining"] {
+        for tool in [
+            "update_plan",
+            "get_context_remaining",
+            "view_image",
+            "exec_command",
+        ] {
             assert!(!is_coordinator_only(tool), "{tool}");
         }
         // With questions off the question tool disappears too.
         assert!(!coordinator_definitions_for(false)
             .iter()
             .any(|tool| tool.function.name == "request_user_input"));
+    }
+
+    #[test]
+    fn coordinator_shell_gate_accepts_only_proven_reads() {
+        let cwd = temp_cwd("readonly-gate");
+        for command in [
+            "cat Cargo.toml",
+            "grep -rn TODO crates",
+            "git status",
+            "git diff --cached",
+            "ls -la 2>/dev/null",
+        ] {
+            assert!(
+                command_is_read_only(&json!({"cmd": command}), &cwd),
+                "{command} must pass the coordinator read-only gate"
+            );
+        }
+        for command in [
+            "touch out.txt",
+            "cat Cargo.toml > out.txt",
+            "rm -rf target",
+            "git commit -m x",
+            "cargo test",
+            "echo $(rm x)",
+            "curl https://example.com",
+        ] {
+            assert!(
+                !command_is_read_only(&json!({"cmd": command}), &cwd),
+                "{command} must fail the coordinator read-only gate"
+            );
+        }
+    }
+
+    #[test]
+    fn read_file_returns_a_bounded_line_window() {
+        let cwd = temp_cwd("read-file");
+        std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        let output = read_file(
+            &json!({"path": "a.txt", "start_line": 2, "limit": 2}),
+            &cwd,
+            &Config::default(),
+        )
+        .unwrap();
+        assert!(output.contains("2\ttwo"), "{output}");
+        assert!(output.contains("3\tthree"), "{output}");
+        assert!(!output.contains("4\tfour"), "{output}");
+        assert!(output.contains("start_line=4"), "{output}");
+
+        // A secret path is refused before any bytes are read.
+        std::fs::write(cwd.join(".env"), "TOKEN=1\n").unwrap();
+        assert!(read_file(&json!({"path": ".env"}), &cwd, &Config::default()).is_err());
+    }
+
+    #[test]
+    fn search_workspace_honours_include_and_skips_secret_files() {
+        let cwd = temp_cwd("search-workspace");
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/lib.rs"), "fn target() {}\n").unwrap();
+        std::fs::write(cwd.join("src/other.txt"), "target in text\n").unwrap();
+        std::fs::write(cwd.join(".env"), "target=secret\n").unwrap();
+        let output = search_workspace(
+            &json!({"pattern": "target", "include": "*.rs"}),
+            &cwd,
+            &Config::default(),
+        )
+        .unwrap();
+        assert!(output.contains("src/lib.rs:1:"), "{output}");
+        assert!(!output.contains("other.txt"), "{output}");
+        assert!(!output.contains(".env"), "{output}");
     }
 
     #[test]
