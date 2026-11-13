@@ -1048,7 +1048,9 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "spawn_agent",
-            "Delegate a focused task to a sub-agent; returns its answer. Children share your workspace and permission mode; approvals appear on your UI.",
+            "Delegate a focused, independent task to a sub-agent so it runs in parallel; returns \
+             its answer. Give the complete task because the child sees only this prompt. Children \
+             share your workspace and permission mode; approvals appear on your UI.",
             json!({
                 "type": "object",
                 "properties": {

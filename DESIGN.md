@@ -753,7 +753,8 @@ system 一行是唯一的例外：系统提示**从不截断**。它描述 agent
   precision（新项目放开、存量代码外科手术式）、脏工作区与意外改动保护、AGENTS.md 作用域、
   不重复读已 patch 的文件；规划沿用 codex 的门槛（多阶段或模糊任务，跳过直接任务和单步计划）。
   同时借鉴 OpenCode 的紧凑写法：Harness 上下文（`<environment>`/`<tasks>` 不是用户消息）、
-  分组工具调用的简短 preamble、未要求不 spawn sub-agent、破坏性操作先问、超出请求不自行扩权，
+  分组工具调用的简短 preamble、独立工作主动用 sub-agent 并行加速（给全任务、避免重复非幂等外写）而不是
+  只在用户点名时使用、破坏性操作先问、超出请求不自行扩权，
   以及“最终答复先给结果、自包含”。Communication 约定 review 先列 findings、最终答复四段且
   <70 行；Continuity 约定压缩后继续，以及“无新请求时只收尾不发明工作”。
 - 基座不写死工具清单：`tool_note` 根据本次请求实际发送的 schema 生成 `## Tools`，只描述
