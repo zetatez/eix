@@ -5511,6 +5511,7 @@ persistent_mode = true
             "dark-tokyo",
             "light-breakers",
             "dark-molokai",
+            "dark-kanagawa",
         ] {
             assert!(theme_preset(old).is_none(), "{old} should be gone");
         }
@@ -5652,7 +5653,6 @@ persistent_mode = true
             "dark-everforest",
             "light-ayu",
             "dark-ayu",
-            "dark-kanagawa",
             "light-papercolor",
             "dark-vesper",
             "dark-zenwritten",

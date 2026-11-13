@@ -300,22 +300,6 @@ pub static THEME_PRESETS: &[ThemePreset] = &[
         stripe: None,
     },
     ThemePreset {
-        name: "dark-kanagawa",
-        description: "Kanagawa Wave (readability adapted)",
-        // rebelot/kanagawa.nvim lua/kanagawa/colors.lua, Wave palette.
-        // Lift comments and diff text; diff slots are foregrounds, not fills.
-        background: Some("#1f1f28"),
-        normal: Some("#dcd7ba"),
-        comment: Some("#96958b"),
-        string: Some("#98bb6c"),
-        function: Some("#7e9cd8"),
-        error: Some("#ff5d62"),
-        diff_add: Some("#90ad82"),
-        diff_delete: Some("#e46876"),
-        panel: Some("#2a2a37"),
-        stripe: None,
-    },
-    ThemePreset {
         name: "light-modus",
         description: "Modus Operandi",
         // protesilaos/modus-themes modus-themes.el, standard palettes.

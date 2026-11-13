@@ -452,13 +452,12 @@ The authoritative list of built-in presets is the comment block above `[theme]` 
 Modus uses the standard [Operandi / Vivendi palettes](https://github.com/protesilaos/modus-themes).
 Everforest uses the [Medium backgrounds](https://github.com/sainnhe/everforest), and
 Ayu uses [Light / Dark, not Mirage](https://github.com/ayu-theme/ayu-colors).
-Kanagawa uses [Wave](https://github.com/rebelot/kanagawa.nvim), and PaperColor uses the
-[default light palette](https://github.com/NLKNguyen/papercolor-theme).
+PaperColor uses the [default light palette](https://github.com/NLKNguyen/papercolor-theme).
 [Vesper](https://github.com/raunofreiberg/vesper) uses a neutral black background with warm peach
 and mint accents. [Zenwritten Dark](https://github.com/mcchrish/zenbones.nvim) keeps syntax
 monochrome and reserves red/green for errors and diffs.
-Modus, Ayu, Everforest, Kanagawa, PaperColor, Vesper, Zenwritten, Cornell, Ocean, Solarized,
-Gruvbox and PeachPuff adapt some text colors for readability; all seven text slots in each of
+Modus, Ayu, Everforest, PaperColor, Vesper, Zenwritten, Cornell, Ocean, Solarized, Gruvbox and
+PeachPuff adapt some text colors for readability; all seven text slots in each of
 these presets have at least 4.5:1 contrast against their background. The two Ocean presets are the
 other way round from Cornell: the light page is sea foam with deep-water ink, the dark page is deep
 water with foam-bright ink, so the pair reads as the same swell under sun and at night.
