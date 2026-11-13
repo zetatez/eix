@@ -1084,8 +1084,8 @@ pub use theme_data::{ThemePreset, THEME_PRESETS};
 ///
 /// Names are `<light|dark>-<scheme>`: the brightness prefix decides how the
 /// palette is used, the scheme is the family (`dark-github`, `light-github`,
-/// `dark-gruvbox`, …). Variants collapse into their family, so Catppuccin
-/// Latte is `light-catppuccin`. Older names such as `github-dark` or
+/// `dark-gruvbox`, …). Variants collapse into their family, so Gruvbox Light
+/// is `light-gruvbox`. Older names such as `github-dark`, `gruvbox-light` or
 /// `catppuccin-latte` are intentionally gone.
 pub fn theme_preset(name: &str) -> Option<&'static ThemePreset> {
     let normalized = normalize_theme_name(name);
@@ -5504,6 +5504,7 @@ persistent_mode = true
             "zellner",
             "desert",
             "dark-catppuccin",
+            "light-catppuccin",
             "light-eink-mono",
             "dark-tokyo",
             "light-breakers",

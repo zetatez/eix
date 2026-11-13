@@ -78,20 +78,6 @@ pub static THEME_PRESETS: &[ThemePreset] = &[
         stripe: None,
     },
     ThemePreset {
-        name: "light-catppuccin",
-        description: "Catppuccin Latte",
-        background: Some("#eff1f5"),
-        normal: Some("#4c4f69"),
-        comment: Some("#8c8fa1"),
-        string: Some("#df8e1d"),
-        function: Some("#1e66f5"),
-        error: Some("#d20f39"),
-        diff_add: Some("#40a02b"),
-        diff_delete: Some("#d20f39"),
-        panel: Some("#e6e9ef"),
-        stripe: None,
-    },
-    ThemePreset {
         name: "light-cornell",
         description: "Cornell Notes (cold white paper, soft ink)",
         // A cold white page with white cue panels, the way a Cornell sheet
