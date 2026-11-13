@@ -18,7 +18,7 @@ use eix_core::{
     HunkInfo, InputAnsweredPayload, InputQuestion, InputRequiredPayload, IntegrationState,
     IntegrationStatus, InterruptPolicy, ModelInfo, PatchProposedPayload, PickerItem, ProcessInfo,
     ProcessList, ProcessOutput, ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult,
-    TodoItem, ToolResultPayload, UserMessagePayload, THEME_PRESETS,
+    TodoItem, ToolCallPayload, ToolResultPayload, UserMessagePayload, THEME_PRESETS,
 };
 use ratatui::buffer::CellDiffOption;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -1967,6 +1967,21 @@ struct PendingInput {
     editing: bool,
 }
 
+/// The step a worker is on, as the coordinator's tile shows it.
+///
+/// Only the newest tool call matters: it is what the worker is doing now. The
+/// start time keeps the tile honest when the call has been running for a while
+/// without finishing, and `done` stops the elapsed clock once the result lands.
+#[derive(Debug, Clone)]
+struct WorkerActivity {
+    call_id: String,
+    /// One-line tool summary, already rendered for humans.
+    summary: String,
+    started: Instant,
+    /// `None` while the call runs, `Some(ok)` once its result arrived.
+    done: Option<bool>,
+}
+
 impl PendingInput {
     fn new(input_id: String, call_id: String, questions: Vec<InputQuestion>) -> Self {
         let count = questions.len();
@@ -2631,6 +2646,17 @@ pub struct App {
     /// Visible coordinator worker tiles from the last draw, as `(rect, session
     /// id)`. A click on one opens that worker's session in a new pane.
     worker_tile_areas: Vec<(Rect, String)>,
+    /// Worker-strip rectangles from the last draw, keyed by coordinator session.
+    /// The wheel slides the row horizontally when it cannot show every worker.
+    worker_strip_areas: Vec<(Rect, String)>,
+    /// Horizontal offset of each coordinator's worker strip. Nonzero only when
+    /// the workers do not fit the pane width.
+    worker_strip_scroll: HashMap<String, usize>,
+    /// Worker tile under the cursor, so it can draw a hover border.
+    worker_tile_hover: Option<String>,
+    /// Live activity for every worker, keyed by session id. Fed from the
+    /// daemon's broadcast events even when the worker has no pane open.
+    worker_activity: HashMap<String, WorkerActivity>,
     /// Tab-strip hit boxes from the last draw, keyed by view index.
     tab_areas: Vec<(Rect, usize)>,
     /// Visible picker rows from the last draw, as `(rect, filtered index)`.
@@ -5851,6 +5877,17 @@ fn repaint_overlay(frame: &mut Frame, rect: Rect) {
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// Compact age for a worker tile: `42s`, `3m`, `1h`.
+fn short_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m", secs / 60)
+    } else {
+        format!("{}h", secs / 3_600)
+    }
 }
 
 /// Cheap identity of the queued prompts for [`TailKey`].

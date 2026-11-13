@@ -3,6 +3,42 @@
 use super::*;
 
 impl App {
+    /// Track the newest tool call of every session for the worker tiles.
+    ///
+    /// The daemon broadcasts every session's events, so a worker with no pane
+    /// open still reports its current step. Matching `call_id` keeps a late
+    /// result from an older parallel call from overwriting the step now
+    /// running.
+    fn note_worker_activity(&mut self, event: &SessionEvent) {
+        match event.kind {
+            EventKind::ToolCall => {
+                if let Ok(call) = serde_json::from_value::<ToolCallPayload>(event.payload.clone()) {
+                    self.worker_activity.insert(
+                        event.session_id.clone(),
+                        WorkerActivity {
+                            call_id: call.call_id,
+                            summary: tool_call_summary(&call.tool, &call.arguments),
+                            started: Instant::now(),
+                            done: None,
+                        },
+                    );
+                }
+            }
+            EventKind::ToolResult => {
+                if let Ok(result) =
+                    serde_json::from_value::<ToolResultPayload>(event.payload.clone())
+                {
+                    if let Some(activity) = self.worker_activity.get_mut(&event.session_id) {
+                        if activity.call_id == result.call_id {
+                            activity.done = Some(result.ok);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn notification(
         &mut self,
         notification: eix_core::Notification,
@@ -294,6 +330,9 @@ impl App {
             "session.event" => {
                 if let Ok(event) = serde_json::from_value::<SessionEvent>(notification.params) {
                     let id = event.session_id.clone();
+                    // Keep the worker strip current even when this session has
+                    // no pane open.
+                    self.note_worker_activity(&event);
                     // Any persisted event means the session was used, even if
                     // it is not currently open in a pane.
                     self.created_sessions.remove(&id);
@@ -925,6 +964,8 @@ impl App {
                     }
                     // A question cannot outlive its turn.
                     self.inputs.remove(&done.session_id);
+                    // The step the tile showed ended with the turn.
+                    self.worker_activity.remove(&done.session_id);
                     // Nor can a backoff: the turn is over, so no attempt is
                     // waiting any more.
                     self.retries.remove(&done.session_id);

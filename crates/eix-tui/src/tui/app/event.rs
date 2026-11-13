@@ -283,6 +283,41 @@ impl App {
         if self.overlay_closed() && self.git_changes_mouse(mouse) {
             return;
         }
+        // The worker strip slides horizontally when the pane cannot show every
+        // worker. The wheel over the strip reaches hidden tiles without opening
+        // a pane; a strip that fits has no nonzero offset to move.
+        if matches!(
+            mouse.kind,
+            MouseEventKind::ScrollUp
+                | MouseEventKind::ScrollDown
+                | MouseEventKind::ScrollLeft
+                | MouseEventKind::ScrollRight
+        ) {
+            let strip = self.worker_strip_areas.iter().find(|(rect, _)| {
+                x >= rect.x
+                    && x < rect.x.saturating_add(rect.width)
+                    && y >= rect.y
+                    && y < rect.y.saturating_add(rect.height)
+            });
+            if let Some((_, coordinator)) = strip {
+                let entry = self
+                    .worker_strip_scroll
+                    .entry(coordinator.clone())
+                    .or_insert(0);
+                *entry = match mouse.kind {
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollLeft => {
+                        (*entry).saturating_sub(1)
+                    }
+                    _ => (*entry).saturating_add(1),
+                };
+                return;
+            }
+        }
+        // Hover marks the tile a click would open. Terminals that do not report
+        // motion simply leave the border quiet.
+        if matches!(mouse.kind, MouseEventKind::Moved) {
+            self.worker_tile_hover = self.worker_tile_at(x, y);
+        }
         // A click on a coordinator's worker tile opens that worker in a new
         // pane, like clicking a subagent card opens the child session.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
@@ -2447,6 +2482,8 @@ impl App {
             KeyAction::PrevSession => self.cycle_session(-1, tx),
             KeyAction::PaneNext => self.run_action("pane-next", tx),
             KeyAction::PanePrev => self.run_action("pane-prev", tx),
+            KeyAction::WorkersNext => self.run_action("workers-next", tx),
+            KeyAction::WorkersPrev => self.run_action("workers-prev", tx),
             KeyAction::ScrollDown => self.scroll_focused(1),
             KeyAction::ScrollUp => self.scroll_focused(-1),
             KeyAction::PageDown => self.scroll_focused(10),

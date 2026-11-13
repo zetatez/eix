@@ -364,7 +364,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   其他可见反馈的失败、后台 attention、复制确认和 `/reload` 完成显示在右上角浮动通知中，
   多条可同时堆叠、最新一条在上方，不占用 statusline 中部。
 - 焦点：`<` / `>`（`Shift+,` / `Shift+.`）线性切换 pane；转录区按 `i` 聚焦输入并进入 insert；
-  `Ctrl-1` … `Ctrl-9` 直接跳到对应 session。聚焦 pane 使用
+  `Ctrl-1` … `Ctrl-9` 直接跳到对应 session。协调者顶部 worker 磁贴条放不下全部 worker 时，
+  `[` / `]`（或磁贴条上的滚轮、触摸板横向滚动）左右滑动；能放下时不移动。聚焦 pane 使用
   更亮的虚线边框、聚焦 session 名加粗并带下划线；非聚焦 pane 保持低对比实线灰，attention 仍用警示色。
   后台 session 的 turn 正常结束时，其 tab / pane 标题改用成功色并追加 `•`，直到用户聚焦该
   pane 才清除；失败和取消不置位（分别由 attention 标记和用户主动中断表达）。
@@ -445,7 +446,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 
 | 键 | 行为 |
 | --- | --- |
-| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session；滚轮滚动转录 |
+| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；协调者顶部的活跃 worker 磁贴显示当前工具与耗时，hover 高亮，点击在新 pane 打开该 session；worker 多到当前 pane 宽度放不下时，在磁贴条上滚动滚轮可左右滑动；滚轮滚动转录 |
 | `j/k`、`PgUp/PgDn`、`<C-u>` / `<C-f>` / `<C-b>`、`gg/G` | 滚动（`Ctrl-D` 保留给退出） |
 | `/`、`n` / `N` | 搜索 transcript |
 | `za`、`zR` / `zM` | 折叠当前 / 全部 |
@@ -1035,9 +1036,9 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 操作 | 功能 |
 | --- | --- |
-| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
+| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session（磁贴显示当前工具与耗时并支持 hover 高亮）；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
 | 拖拽选择 | 复制转录文本，右上角显示 `Copied N chars` |
-| 滚轮 | 滚动转录 |
+| 滚轮 | 滚动转录；在协调者 worker 磁贴条上滚动时，worker 超出当前 pane 宽度则左右滑动磁贴 |
 
 #### prompt 命令
 

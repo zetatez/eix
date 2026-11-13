@@ -1886,6 +1886,8 @@ impl App {
             }
             "pane-prev" => self.cycle_pane(-1),
             "pane-next" => self.cycle_pane(1),
+            "workers-prev" => self.slide_worker_strip(-1),
+            "workers-next" => self.slide_worker_strip(1),
             "layout-horizontal" => self.set_layout(PaneLayout::Horizontal),
             "layout-tabby" => self.set_layout(PaneLayout::Tabby),
             "layout-fibonacci" | "fibonacci" => self.set_layout(PaneLayout::Fibonacci),

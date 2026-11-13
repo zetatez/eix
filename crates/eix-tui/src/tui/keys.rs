@@ -31,6 +31,10 @@ pub enum KeyAction {
     PrevSession,
     PaneNext,
     PanePrev,
+    /// Slide a coordinator's overflowing worker strip one tile back.
+    WorkersPrev,
+    /// Slide it one tile forward.
+    WorkersNext,
     ScrollDown,
     ScrollUp,
     PageDown,
@@ -93,6 +97,8 @@ impl KeyAction {
             "prev_session" => Self::PrevSession,
             "pane_next" | "next_pane" => Self::PaneNext,
             "pane_prev" | "prev_pane" => Self::PanePrev,
+            "workers_prev" | "worker_prev" => Self::WorkersPrev,
+            "workers_next" | "worker_next" => Self::WorkersNext,
             "scroll_down" => Self::ScrollDown,
             "scroll_up" => Self::ScrollUp,
             "page_down" => Self::PageDown,
@@ -467,6 +473,10 @@ fn default_bindings() -> Vec<Binding> {
     push_direct(&mut bindings, KeyAction::PageDown, "C-f", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PanePrev, "<", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PaneNext, ">", KeyScope::Normal);
+    // A coordinator's worker row slides with the bracket keys when it cannot
+    // show every tile; the wheel over the strip does the same.
+    push_direct(&mut bindings, KeyAction::WorkersPrev, "[", KeyScope::Normal);
+    push_direct(&mut bindings, KeyAction::WorkersNext, "]", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::CycleMode, "Tab", KeyScope::Normal);
     push_direct(
         &mut bindings,

@@ -1,24 +1,25 @@
 //! The active-worker block grid at the top of a coordinator pane.
 //!
-//! One fixed-width tile per worker session with a queued or running task. Tiles
-//! wrap by measured width, and a run that does not fit ends in a `+K more` tile
-//! instead of spilling into the transcript.
+//! One tile per worker session with a queued or running task. Tiles share the
+//! pane width up to a readable cap; when the row cannot hold every worker at
+//! its minimum width, the strip scrolls horizontally instead of wrapping or
+//! hiding workers behind a `+K more` marker.
 
 use crate::tui::glyphs;
 use ratatui::layout::Rect;
 
-/// Outer tile width, borders included.
-pub const TILE_WIDTH: u16 = 22;
-/// One content row plus the top and bottom border.
-pub const TILE_HEIGHT: u16 = 3;
+/// Narrowest a tile may become before the row starts scrolling.
+pub const MIN_TILE_WIDTH: u16 = 26;
+/// A single worker stops growing here so it never spans the whole pane.
+pub const MAX_TILE_WIDTH: u16 = 40;
+/// Two content rows plus the top and bottom border.
+pub const TILE_HEIGHT: u16 = 4;
 /// One blank column between tiles, so borders never touch.
 pub const GAP: u16 = 1;
-/// Most tile rows a pane may give up; the conversation keeps the rest.
-pub const MAX_ROWS: usize = 2;
 
 /// Tile rows this pane can spare while keeping at least one transcript line.
 pub fn max_rows(inner_height: usize) -> usize {
-    (inner_height.saturating_sub(1) / TILE_HEIGHT as usize).min(MAX_ROWS)
+    usize::from(inner_height > TILE_HEIGHT as usize)
 }
 
 /// One worker session as the grid shows it.
@@ -34,6 +35,13 @@ pub struct WorkerTile {
     pub running: usize,
     /// Tasks of this session still queued.
     pub queued: usize,
+    /// Whether the worker is running; drives the tile border colour.
+    pub busy: bool,
+    /// Whether the worker is waiting on the user (approval or question).
+    pub attention: bool,
+    /// What the worker is doing now: the current tool, elapsed time or the
+    /// approval it is blocked on. Clipped to the tile when drawn.
+    pub detail: String,
 }
 
 impl WorkerTile {
@@ -46,10 +54,13 @@ impl WorkerTile {
         }
     }
 
-    /// The tile's one content line, already clipped to its inner width.
-    pub fn line(&self, inner: usize) -> String {
+    /// The tile's two content lines, already clipped to its inner width.
+    ///
+    /// The id never shrinks: it is how a reader matches a tile to a session.
+    /// The second line carries the live activity, which is the reason the tile
+    /// is taller than the title row.
+    pub fn lines(&self, inner: usize) -> (String, String) {
         let counts = self.counts();
-        // The id never shrinks: it is how a reader matches a tile to a session.
         let room = inner.saturating_sub(glyphs::width(&counts) + 1);
         let id = glyphs::truncate(&self.id, room);
         let used = glyphs::width(&id);
@@ -60,91 +71,72 @@ impl WorkerTile {
             text.push_str(&glyphs::truncate(&self.name, name_room));
         }
         let pad = inner.saturating_sub(glyphs::width(&text) + glyphs::width(&counts));
-        format!("{text}{}{counts}", " ".repeat(pad))
+        (
+            format!("{text}{}{counts}", " ".repeat(pad)),
+            glyphs::truncate(&self.detail, inner),
+        )
     }
 }
 
-/// How many tiles fit side by side in `width`.
-pub fn per_row(width: u16) -> usize {
-    if width < TILE_WIDTH {
-        return 1;
-    }
-    let step = TILE_WIDTH + GAP;
-    ((width + GAP) / step).max(1) as usize
-}
-
-/// Rows needed for `count` tiles at `width`, and how many actually fit.
-///
-/// Returns `(rows, shown)`: `shown < count` means the last row ends in a
-/// `+K more` tile, so the caller renders `shown` tiles plus that marker.
-pub fn fit(count: usize, width: u16, max_rows: usize) -> (usize, usize) {
-    if count == 0 || max_rows == 0 {
+/// Width shared by the tiles and how many fit without scrolling.
+fn metrics(count: usize, width: u16) -> (u16, usize) {
+    if count == 0 || width == 0 {
         return (0, 0);
     }
-    let per_row = per_row(width);
-    let rows = count.div_ceil(per_row);
-    if rows <= max_rows {
-        return (rows, count);
+    let count = u16::try_from(count).unwrap_or(u16::MAX);
+    let share = width.saturating_sub(count.saturating_sub(1) * GAP) / count;
+    if share >= MIN_TILE_WIDTH {
+        // Every worker fits: widen the tiles up to the readable cap.
+        (share.min(MAX_TILE_WIDTH), count as usize)
+    } else {
+        // The row cannot hold them all, so pin the width and scroll.
+        let visible = ((width + GAP) / (MIN_TILE_WIDTH + GAP)).max(1) as usize;
+        (MIN_TILE_WIDTH, visible.min(count as usize))
     }
-    // The final row must carry the `+K more` tile, so it holds one fewer.
-    let shown = per_row * (max_rows - 1) + per_row.saturating_sub(1);
-    (max_rows, shown.min(count))
 }
 
-/// Height the strip occupies for `count` tiles, zero when there is nothing.
+/// How many tiles fit on the row without scrolling.
+pub fn visible_tiles(count: usize, width: u16) -> usize {
+    metrics(count, width).1
+}
+
+/// Widest first index the strip can scroll to.
+pub fn max_scroll(count: usize, width: u16) -> usize {
+    count.saturating_sub(visible_tiles(count, width))
+}
+
+/// Height the strip occupies for `count` tiles, zero when nothing is shown.
 pub fn strip_height(count: usize, width: u16, max_rows: usize) -> u16 {
-    let (rows, _) = fit(count, width, max_rows);
-    if rows == 0 {
-        return 0;
+    if count == 0 || max_rows == 0 || width == 0 {
+        0
+    } else {
+        TILE_HEIGHT
     }
-    rows as u16 * TILE_HEIGHT
 }
 
-/// Rectangles for the visible tiles, plus the `+K more` tile when clipped.
-pub fn tile_areas(count: usize, area: Rect, max_rows: usize) -> Vec<Rect> {
-    let (rows, shown) = fit(count, area.width, max_rows);
-    if rows == 0 {
+/// Rectangles for the tiles visible from `scroll` onward.
+pub fn tile_areas(count: usize, area: Rect, scroll: usize) -> Vec<Rect> {
+    let (width, visible) = metrics(count, area.width);
+    if visible == 0 {
         return Vec::new();
     }
-    let per_row = per_row(area.width);
-    let mut areas = Vec::new();
-    for slot in 0..shown {
-        let row = slot / per_row;
-        let column = slot % per_row;
-        // Let the last tile of a narrow row take the leftover cells instead of
-        // running past the edge.
-        let x = area.x + column as u16 * (TILE_WIDTH + GAP);
-        let width = TILE_WIDTH.min(area.right().saturating_sub(x));
-        if width == 0 {
-            break;
-        }
-        areas.push(Rect {
-            x,
-            y: area.y + row as u16 * TILE_HEIGHT,
-            width,
-            height: TILE_HEIGHT,
-        });
-    }
-    if shown < count {
-        let row = shown / per_row;
-        let column = shown % per_row;
-        let x = area.x + column as u16 * (TILE_WIDTH + GAP);
-        let width = TILE_WIDTH.min(area.right().saturating_sub(x));
-        if width > 0 {
-            areas.push(Rect {
+    let scroll = scroll.min(count.saturating_sub(visible));
+    let end = (scroll + visible).min(count);
+    (scroll..end)
+        .enumerate()
+        .filter_map(|(slot, _)| {
+            let x = area.x + slot as u16 * (width + GAP);
+            // Let the last tile of a narrow row take the leftover cells instead
+            // of running past the edge.
+            let width = width.min(area.right().saturating_sub(x));
+            (width > 0).then(|| Rect {
                 x,
-                y: area.y + row as u16 * TILE_HEIGHT,
+                y: area.y,
                 width,
                 height: TILE_HEIGHT,
-            });
-        }
-    }
-    areas
-}
-
-/// Text for the `+K more` tile.
-pub fn more_label(hidden: usize) -> String {
-    format!("+{hidden} more")
+            })
+        })
+        .collect()
 }
 
 /// Inner width of a tile, borders removed.
@@ -163,72 +155,82 @@ mod tests {
             name: format!("worker-{id}"),
             running,
             queued,
+            busy: running > 0,
+            attention: false,
+            detail: "cargo test · 3s".into(),
         }
     }
 
     #[test]
-    fn a_wide_row_holds_several_tiles_and_never_exceeds_the_width() {
-        // 70 cells fits three 22-wide tiles with their gaps.
-        assert_eq!(per_row(70), 3);
+    fn a_wide_row_shares_its_width_and_keeps_every_tile_on_one_row() {
+        // 70 cells for two 34-wide tiles plus the gap: both fit, no scroll.
         let area = Rect::new(0, 0, 70, 9);
-        let areas = tile_areas(2, area, 3);
+        let areas = tile_areas(2, area, 0);
         assert_eq!(areas.len(), 2, "two workers, two tiles");
-        assert_eq!(areas[0].y, areas[1].y, "both sit on the first row");
+        assert_eq!(areas[0].y, areas[1].y, "both sit on the one strip row");
         assert!(areas.iter().all(|rect| rect.right() <= area.right()));
+        assert_eq!(visible_tiles(2, 70), 2);
+        assert_eq!(max_scroll(2, 70), 0);
     }
 
     #[test]
-    fn five_tiles_at_three_per_row_wrap_into_three_then_two() {
-        let area = Rect::new(0, 0, 70, 12);
-        let areas = tile_areas(5, area, 4);
-        assert_eq!(areas.len(), 5);
-        let first_row = areas.iter().filter(|r| r.y == area.y).count();
-        assert_eq!(first_row, 3, "three tiles on the first row");
-        assert_eq!(areas.len() - first_row, 2, "then two");
+    fn overflowing_workers_keep_their_minimum_width_and_scroll() {
+        // Nine workers cannot fit at 26 cells each in 70 cells.
+        assert_eq!(visible_tiles(9, 70), 2);
+        assert_eq!(max_scroll(9, 70), 7);
+        let areas = tile_areas(9, Rect::new(0, 0, 70, 9), 0);
+        assert_eq!(areas.len(), 2, "only the first window is drawn");
+        assert_eq!(areas[0].width, MIN_TILE_WIDTH);
     }
 
     #[test]
-    fn narrow_widths_put_one_tile_per_row_and_do_not_panic() {
-        for width in [1u16, 20] {
-            let area = Rect::new(0, 0, width, 9);
-            let areas = tile_areas(3, area, 3);
-            assert!(!areas.is_empty(), "width {width} rendered nothing");
-            for (index, rect) in areas.iter().enumerate() {
-                assert!(rect.right() <= area.right(), "width {width} overflowed");
-                if index > 0 {
-                    assert!(rect.y > areas[index - 1].y || rect.height == 0);
-                }
-            }
-        }
+    fn scrolling_moves_the_window_without_running_past_the_end() {
+        let area = Rect::new(0, 0, 70, 9);
+        let first = tile_areas(9, area, 0);
+        let last = tile_areas(9, area, 7);
+        assert_eq!(first.len(), last.len(), "the window keeps its width");
+        assert_eq!(
+            first[0].x, last[0].x,
+            "tiles slide their content, not their slot"
+        );
+        assert!(last.iter().all(|rect| rect.right() <= area.right()));
+        // Past the end the offset clamps instead of drawing empty slots.
+        assert_eq!(tile_areas(9, area, usize::MAX), last);
     }
 
     #[test]
     fn no_workers_reserves_no_height() {
-        assert_eq!(strip_height(0, 70, 3), 0);
-        assert!(tile_areas(0, Rect::new(0, 0, 70, 9), 3).is_empty());
-    }
-
-    #[test]
-    fn a_clipped_run_ends_in_a_more_tile_with_the_right_count() {
-        // Nine tiles, two rows of three: five show, four hide.
-        let (rows, shown) = fit(9, 70, 2);
-        assert_eq!(rows, 2);
-        assert_eq!(shown, 5);
-        assert_eq!(more_label(9 - shown), "+4 more");
-        // The marker gets its own rectangle after the visible tiles.
-        let areas = tile_areas(9, Rect::new(0, 0, 70, 6), 2);
-        assert_eq!(areas.len(), 6, "five tiles plus the marker");
+        assert_eq!(strip_height(0, 70, 1), 0);
+        assert!(tile_areas(0, Rect::new(0, 0, 70, 9), 0).is_empty());
     }
 
     #[test]
     fn a_cjk_name_stays_inside_the_tile() {
         let mut worker = tile("abcd1234", 1, 0);
         worker.name = "协调者工作".into();
-        let inner = tile_inner(TILE_WIDTH);
+        let inner = tile_inner(MIN_TILE_WIDTH);
+        let (top, detail) = worker.lines(inner);
         assert!(
-            glyphs::width(&worker.line(inner)) <= inner,
-            "content overflowed its tile: {:?}",
-            worker.line(inner)
+            glyphs::width(&top) <= inner,
+            "title overflowed its tile: {top:?}"
         );
+        assert!(
+            glyphs::width(&detail) <= inner,
+            "detail overflowed its tile: {detail:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_widths_do_not_panic_and_never_scroll_backwards() {
+        for width in [1u16, 20, MIN_TILE_WIDTH] {
+            let area = Rect::new(0, 0, width, 9);
+            for scroll in [0usize, 3, usize::MAX] {
+                let areas = tile_areas(3, area, scroll);
+                assert!(!areas.is_empty(), "width {width} rendered nothing");
+                for rect in &areas {
+                    assert!(rect.right() <= area.right(), "width {width} overflowed");
+                }
+            }
+        }
     }
 }
