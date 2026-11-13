@@ -1,17 +1,16 @@
 //! The active-worker block grid at the top of a coordinator pane.
 //!
-//! One tile per worker session with a queued or running task. Tiles share the
-//! pane width up to a readable cap; when the row cannot hold every worker at
-//! its minimum width, the strip scrolls horizontally instead of wrapping or
-//! hiding workers behind a `+K more` marker.
+//! One tile per worker session with a queued or running task. The row always
+//! fills the pane width: up to five workers split it into equal columns, and
+//! beyond five the columns stay at one fifth each while the strip scrolls
+//! horizontally instead of wrapping or hiding workers behind a `+K more`
+//! marker.
 
 use crate::tui::glyphs;
 use ratatui::layout::Rect;
 
-/// Narrowest a tile may become before the row starts scrolling.
-pub const MIN_TILE_WIDTH: u16 = 26;
-/// A single worker stops growing here so it never spans the whole pane.
-pub const MAX_TILE_WIDTH: u16 = 40;
+/// Most workers that share the row at once; more scroll instead of shrinking.
+pub const MAX_COLUMNS: usize = 5;
 /// Two content rows plus the top and bottom border.
 pub const TILE_HEIGHT: u16 = 4;
 /// One blank column between tiles, so borders never touch.
@@ -78,21 +77,26 @@ impl WorkerTile {
     }
 }
 
-/// Width shared by the tiles and how many fit without scrolling.
-fn metrics(count: usize, width: u16) -> (u16, usize) {
+/// Width of each visible column and how many tiles fit without scrolling.
+///
+/// Up to `MAX_COLUMNS` workers share the whole width, with the remainder going
+/// to the leading columns. A row too narrow for that many columns falls back to
+/// as many as fit, so every visible tile keeps at least one cell.
+fn metrics(count: usize, width: u16) -> (Vec<u16>, usize) {
     if count == 0 || width == 0 {
-        return (0, 0);
+        return (Vec::new(), 0);
     }
-    let count = u16::try_from(count).unwrap_or(u16::MAX);
-    let share = width.saturating_sub(count.saturating_sub(1) * GAP) / count;
-    if share >= MIN_TILE_WIDTH {
-        // Every worker fits: widen the tiles up to the readable cap.
-        (share.min(MAX_TILE_WIDTH), count as usize)
-    } else {
-        // The row cannot hold them all, so pin the width and scroll.
-        let visible = ((width + GAP) / (MIN_TILE_WIDTH + GAP)).max(1) as usize;
-        (MIN_TILE_WIDTH, visible.min(count as usize))
-    }
+    // width >= columns * 1 + (columns - 1) * GAP
+    let max_fit = ((width + GAP) / (1 + GAP)).max(1) as usize;
+    let columns = count.min(MAX_COLUMNS).min(max_fit);
+    let gaps = (columns.saturating_sub(1)) as u16 * GAP;
+    let available = width.saturating_sub(gaps);
+    let base = available / columns as u16;
+    let remainder = (available % columns as u16) as usize;
+    let widths = (0..columns)
+        .map(|slot| base + u16::from(slot < remainder))
+        .collect();
+    (widths, columns)
 }
 
 /// How many tiles fit on the row without scrolling.
@@ -116,25 +120,25 @@ pub fn strip_height(count: usize, width: u16, max_rows: usize) -> u16 {
 
 /// Rectangles for the tiles visible from `scroll` onward.
 pub fn tile_areas(count: usize, area: Rect, scroll: usize) -> Vec<Rect> {
-    let (width, visible) = metrics(count, area.width);
+    let (widths, visible) = metrics(count, area.width);
     if visible == 0 {
         return Vec::new();
     }
     let scroll = scroll.min(count.saturating_sub(visible));
     let end = (scroll + visible).min(count);
+    let mut x = area.x;
     (scroll..end)
         .enumerate()
-        .filter_map(|(slot, _)| {
-            let x = area.x + slot as u16 * (width + GAP);
-            // Let the last tile of a narrow row take the leftover cells instead
-            // of running past the edge.
-            let width = width.min(area.right().saturating_sub(x));
-            (width > 0).then_some(Rect {
+        .map(|(slot, _)| {
+            let width = widths[slot];
+            let rect = Rect {
                 x,
                 y: area.y,
                 width,
                 height: TILE_HEIGHT,
-            })
+            };
+            x = x.saturating_add(width).saturating_add(GAP);
+            rect
         })
         .collect()
 }
@@ -162,32 +166,52 @@ mod tests {
     }
 
     #[test]
-    fn a_wide_row_shares_its_width_and_keeps_every_tile_on_one_row() {
-        // 70 cells for two 34-wide tiles plus the gap: both fit, no scroll.
+    fn a_wide_row_fills_the_width_and_splits_it_evenly() {
+        // 70 cells for two tiles and one gap: 35 + 1 + 34.
         let area = Rect::new(0, 0, 70, 9);
         let areas = tile_areas(2, area, 0);
         assert_eq!(areas.len(), 2, "two workers, two tiles");
         assert_eq!(areas[0].y, areas[1].y, "both sit on the one strip row");
-        assert!(areas.iter().all(|rect| rect.right() <= area.right()));
+        assert_eq!(
+            areas.iter().map(|rect| rect.width).collect::<Vec<_>>(),
+            vec![35, 34],
+            "the row uses every cell and the remainder goes to the first tile"
+        );
+        assert_eq!(areas[1].right(), area.right(), "the row reaches the edge");
         assert_eq!(visible_tiles(2, 70), 2);
         assert_eq!(max_scroll(2, 70), 0);
     }
 
     #[test]
-    fn overflowing_workers_keep_their_minimum_width_and_scroll() {
-        // Nine workers cannot fit at 26 cells each in 70 cells.
-        assert_eq!(visible_tiles(9, 70), 2);
-        assert_eq!(max_scroll(9, 70), 7);
+    fn five_workers_split_the_whole_width() {
+        let areas = tile_areas(5, Rect::new(0, 0, 70, 9), 0);
+        assert_eq!(areas.len(), 5, "five columns fit");
+        assert_eq!(
+            areas.iter().map(|rect| rect.width).collect::<Vec<_>>(),
+            vec![14, 13, 13, 13, 13],
+        );
+        assert_eq!(visible_tiles(5, 70), 5);
+        assert_eq!(max_scroll(5, 70), 0);
+    }
+
+    #[test]
+    fn more_than_five_workers_keep_fifth_columns_and_scroll() {
+        // Nine workers stay at 1/5 width; only five are on screen at a time.
+        assert_eq!(visible_tiles(9, 70), 5);
+        assert_eq!(max_scroll(9, 70), 4);
         let areas = tile_areas(9, Rect::new(0, 0, 70, 9), 0);
-        assert_eq!(areas.len(), 2, "only the first window is drawn");
-        assert_eq!(areas[0].width, MIN_TILE_WIDTH);
+        assert_eq!(areas.len(), 5, "only the first window is drawn");
+        assert_eq!(
+            areas.iter().map(|rect| rect.width).collect::<Vec<_>>(),
+            vec![14, 13, 13, 13, 13],
+        );
     }
 
     #[test]
     fn scrolling_moves_the_window_without_running_past_the_end() {
         let area = Rect::new(0, 0, 70, 9);
         let first = tile_areas(9, area, 0);
-        let last = tile_areas(9, area, 7);
+        let last = tile_areas(9, area, 4);
         assert_eq!(first.len(), last.len(), "the window keeps its width");
         assert_eq!(
             first[0].x, last[0].x,
@@ -208,7 +232,7 @@ mod tests {
     fn a_cjk_name_stays_inside_the_tile() {
         let mut worker = tile("abcd1234", 1, 0);
         worker.name = "协调者工作".into();
-        let inner = tile_inner(MIN_TILE_WIDTH);
+        let inner = tile_inner(14);
         let (top, detail) = worker.lines(inner);
         assert!(
             glyphs::width(&top) <= inner,
@@ -222,7 +246,7 @@ mod tests {
 
     #[test]
     fn narrow_widths_do_not_panic_and_never_scroll_backwards() {
-        for width in [1u16, 20, MIN_TILE_WIDTH] {
+        for width in [1u16, 2, 3, 20, 70] {
             let area = Rect::new(0, 0, width, 9);
             for scroll in [0usize, 3, usize::MAX] {
                 let areas = tile_areas(3, area, scroll);

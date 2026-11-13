@@ -914,9 +914,10 @@ impl App {
 
     /// Draw the active-worker tiles inside `area`, above the conversation.
     ///
-    /// Tiles share the row up to a readable width; when the row cannot hold
-    /// every worker, only the window starting at `scroll` is drawn. Returns the
-    /// visible tiles' hit boxes so a click can open the session they stand for.
+    /// The row fills `area` width: up to five workers split it into equal
+    /// columns, and any beyond that stay at one fifth while only the window
+    /// starting at `scroll` is drawn. Returns the visible tiles' hit boxes so a
+    /// click can open the session they stand for.
     fn draw_worker_strip(
         &self,
         frame: &mut Frame,
