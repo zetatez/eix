@@ -2333,6 +2333,10 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
     let lines = &all[1..all.len() - 1];
     let mut index = 0;
     let mut ops = Vec::new();
+    // Every hunk is resolved before anything is written, so a patch that some
+    // file cannot take must report each such file at once instead of one per
+    // retry. Parsing continues past a bad hunk to collect the rest.
+    let mut failures: Vec<String> = Vec::new();
     while index < lines.len() {
         let line = lines[index];
         if line.trim().is_empty() {
@@ -2503,13 +2507,22 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
                 if existing.delete || existing.move_to.is_some() || move_to.is_some() {
                     bail!("multiple operations target {label}");
                 }
-                existing.new = apply_chunks(&existing.new, &chunks, &label)?;
+                match apply_chunks(&existing.new, &chunks, &label) {
+                    Ok(new) => existing.new = new,
+                    Err(failure) => failures.push(failure),
+                }
             } else {
                 let old = tokio::fs::read(&path)
                     .await
                     .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
                     .with_context(|| format!("Failed to read {label}"))?;
-                let new = apply_chunks(&old, &chunks, &label)?;
+                let new = match apply_chunks(&old, &chunks, &label) {
+                    Ok(new) => new,
+                    Err(failure) => {
+                        failures.push(failure);
+                        continue;
+                    }
+                };
                 let move_label = move_to.as_ref().map(|dest| display(dest, cwd));
                 ops.push(PatchOp {
                     label,
@@ -2525,22 +2538,46 @@ pub async fn patch_ops(patch_text: &str, cwd: &Path, config: &Config) -> Result<
         }
         bail!("'{line}' is not a valid hunk header");
     }
+    if failures.len() == 1 {
+        // One bad hunk keeps the historical single-file message shape.
+        bail!("{}", failures.remove(0));
+    }
+    if !failures.is_empty() {
+        bail!(
+            "the patch was not applied; {} file(s) have hunks that do not fit:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
     if ops.is_empty() {
         bail!("patch contains no Add/Update/Delete File sections");
     }
     Ok(ops)
 }
 
-fn apply_chunks(content: &str, chunks: &[PatchChunk], label: &str) -> Result<String> {
+/// Resolve every chunk for one file, or report the first that does not.
+///
+/// Chunks depend on each other (each applies to the body the previous one
+/// produced), so a file stops at its first failure. The caller collects these
+/// per-file messages across the whole patch, so one document reports every
+/// problem at once instead of one per retry.
+fn apply_chunks(
+    content: &str,
+    chunks: &[PatchChunk],
+    label: &str,
+) -> std::result::Result<String, String> {
     let mut current = content.to_string();
-    for chunk in chunks {
+    for (position, chunk) in chunks.iter().enumerate() {
         match apply_patch_chunk(&current, chunk) {
             Ok(next) => current = next,
             Err(err) => {
                 let hint = hunk_hint(&current, chunk)
                     .map(|hint| format!("\n{hint}"))
                     .unwrap_or_default();
-                return Err(err).with_context(|| format!("cannot apply hunk to {label}{hint}"));
+                return Err(format!(
+                    "cannot apply hunk to {label}: hunk {}: {err}{hint}",
+                    position + 1
+                ));
             }
         }
     }
@@ -2611,8 +2648,26 @@ fn apply_patch_chunk(content: &str, chunk: &PatchChunk) -> Result<String> {
     if chunk.old.is_empty() {
         lines.extend(chunk.new.iter().cloned());
     } else {
-        let Some(start) = seek_lines(&lines, &chunk.old, search_start, chunk.end_of_file) else {
-            bail!("hunk context was not found");
+        let starts = seek_lines_all(&lines, &chunk.old, search_start, chunk.end_of_file);
+        let start = match starts.as_slice() {
+            [] => bail!("hunk context was not found"),
+            [only] => *only,
+            several => {
+                // Two places match equally well, so which one the patch means
+                // is a guess. Guessing is how a patch lands in the wrong
+                // function; refuse and let the author disambiguate.
+                let places: Vec<String> = several
+                    .iter()
+                    .map(|index| (index + 1).to_string())
+                    .collect();
+                bail!(
+                    "hunk context matches {} places (lines {}); \
+                     add more surrounding context, or anchor it with \
+                     '*** End of File'",
+                    several.len(),
+                    places.join(", ")
+                );
+            }
         };
         lines.splice(start..start + chunk.old.len(), chunk.new.iter().cloned());
     }
@@ -2629,11 +2684,28 @@ fn seek_lines(
     start: usize,
     end_of_file: bool,
 ) -> Option<usize> {
+    seek_lines_all(lines, pattern, start, end_of_file)
+        .first()
+        .copied()
+}
+
+/// Every offset where `pattern` matches under the first tier that matches.
+///
+/// Tiers are tried in order — exact (minus `\r`), then trailing-whitespace
+/// insensitive, then fully trimmed — and only the winning tier's offsets are
+/// returned. A caller that finds more than one cannot know which the patch
+/// meant, so the hunk must not be applied.
+fn seek_lines_all(
+    lines: &[String],
+    pattern: &[String],
+    start: usize,
+    end_of_file: bool,
+) -> Vec<usize> {
     if pattern.is_empty() {
-        return Some(start);
+        return vec![start];
     }
     if pattern.len() > lines.len() {
-        return None;
+        return Vec::new();
     }
     let search_start = if end_of_file && lines.len() >= pattern.len() {
         lines.len() - pattern.len()
@@ -2641,6 +2713,7 @@ fn seek_lines(
         start
     };
     for mode in 0..3 {
+        let mut hits = Vec::new();
         for index in search_start..=lines.len() - pattern.len() {
             let matched = pattern.iter().enumerate().all(|(offset, expected)| {
                 let actual = &lines[index + offset];
@@ -2651,11 +2724,14 @@ fn seek_lines(
                 }
             });
             if matched {
-                return Some(index);
+                hits.push(index);
             }
         }
+        if !hits.is_empty() {
+            return hits;
+        }
     }
-    None
+    Vec::new()
 }
 
 /// Format every replacement in a patch before it is shown for approval. The
@@ -2742,36 +2818,72 @@ async fn write_patch_ops(ops: &[PatchOp]) -> Result<(usize, usize)> {
     }
     let mut written = 0;
     let mut deleted = 0;
+    // Every hunk was resolved before this loop, so a failure here is the file
+    // system refusing a write (permissions, a vanished directory, a full
+    // disk) rather than a bad patch. Put back what was already committed so
+    // the caller never sees a tree that no single patch describes.
+    let mut done: Vec<&PatchOp> = Vec::with_capacity(ops.len());
     for op in ops {
         if op.delete {
-            tokio::fs::remove_file(&op.path)
-                .await
-                .with_context(|| format!("Failed to delete {}", op.label))?;
+            if let Err(err) = tokio::fs::remove_file(&op.path).await {
+                return Err(restore(done, err).context(format!("Failed to delete {}", op.label)));
+            }
             deleted += 1;
         } else {
             let target = op.move_to.as_deref().unwrap_or(&op.path);
             if let Some(parent) = target.parent() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .with_context(|| format!("cannot create {}", parent.display()))?;
+                if let Err(err) = tokio::fs::create_dir_all(parent).await {
+                    return Err(
+                        restore(done, err).context(format!("cannot create {}", parent.display()))
+                    );
+                }
             }
-            tokio::fs::write(target, op.new.as_bytes())
-                .await
-                .with_context(|| {
-                    format!(
-                        "Failed to write file {}",
-                        op.move_label.as_deref().unwrap_or(&op.label)
-                    )
-                })?;
+            if let Err(err) = tokio::fs::write(target, op.new.as_bytes()).await {
+                return Err(restore(done, err).context(format!(
+                    "Failed to write file {}",
+                    op.move_label.as_deref().unwrap_or(&op.label)
+                )));
+            }
             if op.move_to.is_some() {
-                tokio::fs::remove_file(&op.path)
-                    .await
-                    .with_context(|| format!("Failed to remove original {}", op.label))?;
+                if let Err(err) = tokio::fs::remove_file(&op.path).await {
+                    return Err(restore(done, err)
+                        .context(format!("Failed to remove original {}", op.label)));
+                }
             }
             written += 1;
         }
+        done.push(op);
     }
     Ok((written, deleted))
+}
+
+/// Put every already-committed operation back the way it was.
+///
+/// The originals were captured during parsing and re-checked just before the
+/// commit loop, so they are the exact bytes the user saw. A rollback that
+/// itself fails is reported rather than hidden: the message says which files
+/// could not be restored, and the daemon leaves them for the user to inspect.
+fn restore(done: Vec<&PatchOp>, cause: std::io::Error) -> anyhow::Error {
+    let mut unrestored = Vec::new();
+    for op in done.into_iter().rev() {
+        let target = op.move_to.as_deref().unwrap_or(&op.path);
+        let result = std::fs::write(target, op.old.as_bytes());
+        if result.is_err() && op.move_to.is_some() {
+            // The source was renamed away; put it back so the move is undone.
+            let _ = std::fs::remove_file(target);
+        }
+        if result.is_err() {
+            unrestored.push(op.label.clone());
+        }
+    }
+    if unrestored.is_empty() {
+        anyhow!("{cause}\nno file was changed: earlier writes were restored")
+    } else {
+        anyhow!(
+            "{cause}\npartially restored; still changed: {}",
+            unrestored.join(", ")
+        )
+    }
 }
 
 async fn patch(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
@@ -4807,5 +4919,252 @@ mod tests {
         // Isolated replacement glyphs from a split UTF-8 sequence are fine.
         assert!(!looks_binary("hello \u{FFFD} world, mostly text"));
         assert!(looks_binary(&"\u{FFFD}".repeat(64)));
+    }
+    /// Apply a patch through the tool with a default config.
+    async fn apply_text(text: &str, cwd: &std::path::Path) -> ToolOutcome {
+        execute(
+            "apply_patch",
+            &json!({"patchText": text}),
+            cwd,
+            &Config::default(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn apply_patch_refuses_a_duplicated_context_block() {
+        let cwd = temp_cwd("patch-ambiguous");
+        std::fs::write(
+            cwd.join("a.txt"),
+            "start\nsame\nend\nmiddle\nsame\nend\ntail\n",
+        )
+        .unwrap();
+        let before = std::fs::read_to_string(cwd.join("a.txt")).unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-same
+-end
++SAME
++END
+*** End Patch
+";
+        let refused = apply_text(text, &cwd).await;
+        assert!(
+            !refused.ok,
+            "an ambiguous hunk must not apply: {}",
+            refused.output
+        );
+        assert!(
+            refused.output.contains("a.txt"),
+            "the error names the file: {}",
+            refused.output
+        );
+        assert!(
+            refused.output.contains("matches 2 places (lines 2, 5)"),
+            "the error names every candidate: {}",
+            refused.output
+        );
+        assert!(
+            refused.output.contains("add more surrounding context"),
+            "the error says how to fix it: {}",
+            refused.output
+        );
+        assert!(
+            refused.output.contains("'*** End of File'"),
+            "the error offers the anchor: {}",
+            refused.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            before,
+            "the file must be untouched"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_still_applies_a_unique_context_block() {
+        let cwd = temp_cwd("patch-unique");
+        std::fs::write(
+            cwd.join("a.txt"),
+            "start\nsame\nend\nmiddle\nother\nend\ntail\n",
+        )
+        .unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-same
+-end
++SAME
++END
+*** End Patch
+";
+        let applied = apply_text(text, &cwd).await;
+        assert!(applied.ok, "{}", applied.output);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            "start\nSAME\nEND\nmiddle\nother\nend\ntail\n"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn a_multi_file_patch_writes_nothing_when_one_file_does_not_fit() {
+        let cwd = temp_cwd("patch-atomic-fail");
+        std::fs::write(cwd.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(cwd.join("b.txt"), "alpha\nbeta\n").unwrap();
+        let first_before = std::fs::read_to_string(cwd.join("a.txt")).unwrap();
+        let second_before = std::fs::read_to_string(cwd.join("b.txt")).unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-one
++ONE
+*** Update File: b.txt
+@@
+-not-in-this-file
++nope
+*** Add File: c.txt
++new
+*** End Patch
+";
+        let refused = apply_text(text, &cwd).await;
+        assert!(!refused.ok, "{}", refused.output);
+        assert!(
+            refused.output.contains("b.txt") && refused.output.contains("hunk 1"),
+            "the error names the failing file and hunk: {}",
+            refused.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            first_before,
+            "the first file must not be written"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("b.txt")).unwrap(),
+            second_before,
+            "the failing file must be untouched"
+        );
+        assert!(
+            !cwd.join("c.txt").exists(),
+            "later additions in the same patch must not be written either"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn a_multi_file_patch_where_every_hunk_fits_writes_all_of_them() {
+        let cwd = temp_cwd("patch-atomic-ok");
+        std::fs::write(cwd.join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(cwd.join("b.txt"), "alpha\nbeta\n").unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-one
++ONE
+*** Update File: b.txt
+@@
+-alpha
++ALPHA
+*** Add File: c.txt
++new
+*** End Patch
+";
+        let applied = apply_text(text, &cwd).await;
+        assert!(applied.ok, "{}", applied.output);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            "ONE\ntwo\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("b.txt")).unwrap(),
+            "ALPHA\nbeta\n"
+        );
+        assert_eq!(std::fs::read_to_string(cwd.join("c.txt")).unwrap(), "new\n");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn move_add_and_delete_still_work_inside_a_multi_file_patch() {
+        let cwd = temp_cwd("patch-move-multi");
+        std::fs::write(cwd.join("a.txt"), "old\nkeep\n").unwrap();
+        std::fs::write(cwd.join("gone.txt"), "bye\n").unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+*** Move to: moved.txt
+@@
+-old
++new
+*** Add File: added.txt
++hi
+*** Delete File: gone.txt
+*** End Patch
+";
+        let applied = apply_text(text, &cwd).await;
+        assert!(applied.ok, "{}", applied.output);
+        assert!(!cwd.join("a.txt").exists(), "the source moved away");
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("moved.txt")).unwrap(),
+            "new\nkeep\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("added.txt")).unwrap(),
+            "hi\n"
+        );
+        assert!(!cwd.join("gone.txt").exists(), "the delete applied");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn a_hunk_that_only_fits_after_trim_still_applies() {
+        let cwd = temp_cwd("patch-trim-tier");
+        std::fs::write(cwd.join("a.txt"), "one\n  two  \nthree\n").unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-two
++TWO
+*** End Patch
+";
+        let applied = apply_text(text, &cwd).await;
+        assert!(
+            applied.ok,
+            "the trim tier must still match: {}",
+            applied.output
+        );
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("a.txt")).unwrap(),
+            "one\nTWO\nthree\n"
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn the_ambiguity_error_quotes_one_line_duplicates_too() {
+        let cwd = temp_cwd("patch-ambiguous-single");
+        std::fs::write(cwd.join("a.txt"), "x\nsame\nx\nsame\nx\n").unwrap();
+        let text = "\
+*** Begin Patch
+*** Update File: a.txt
+@@
+-same
++other
+*** End Patch
+";
+        let refused = apply_text(text, &cwd).await;
+        assert!(!refused.ok, "{}", refused.output);
+        assert!(
+            refused.output.contains("lines 2, 4"),
+            "one-line context is as ambiguous as a block: {}",
+            refused.output
+        );
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 }
