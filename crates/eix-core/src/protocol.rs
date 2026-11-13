@@ -165,7 +165,7 @@ pub struct CreateSessionParams {
     /// (or the daemon's cwd) to be inside a git work tree.
     #[serde(default)]
     pub worktree: Option<bool>,
-    /// Session execution mode. Defaults to `build`.
+    /// Session execution mode. Defaults to `full`.
     #[serde(default)]
     pub mode: Option<SessionMode>,
     /// Custom primary agent name. `None` uses the default prompt.

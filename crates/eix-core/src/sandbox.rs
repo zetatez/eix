@@ -74,12 +74,17 @@ fn is_executable(path: &Path) -> bool {
 ///
 /// `read_paths` are mounted read-only individually (toolchain caches by
 /// default). The whole home directory is deliberately not mounted.
+///
+/// `protected` are paths inside the writable roots that stay read-only (for
+/// example `.git` or `.ssh`). They are bound after the workspace so the later
+/// mount wins; missing paths are skipped.
 pub fn bwrap_args(
     workspace: &Path,
     chdir: &Path,
     network: bool,
     read_paths: &[PathBuf],
     writable_roots: &[PathBuf],
+    protected: &[PathBuf],
 ) -> Vec<OsString> {
     let mut args: Vec<OsString> = [
         "--die-with-parent",
@@ -146,6 +151,16 @@ pub fn bwrap_args(
     args.push("--bind".into());
     args.push(workspace.as_os_str().to_owned());
     args.push(workspace.as_os_str().to_owned());
+    // Protected paths are re-bound read-only *after* the writable workspace so
+    // the more specific mount wins: a command can still read `.git`, but a
+    // rewrite of its contents fails instead of silently corrupting the repo.
+    for path in protected {
+        if path.exists() {
+            args.push("--ro-bind".into());
+            args.push(path.as_os_str().to_owned());
+            args.push(path.as_os_str().to_owned());
+        }
+    }
     args.push("--chdir".into());
     args.push(chdir.as_os_str().to_owned());
     args.push("--setenv".into());
@@ -191,6 +206,7 @@ mod tests {
             true,
             std::slice::from_ref(&cache),
             &[],
+            &[],
         ));
         assert!(
             args.windows(2)
@@ -233,6 +249,7 @@ mod tests {
             true,
             &[],
             &[],
+            &[],
         ));
         assert!(
             args.windows(2)
@@ -253,6 +270,7 @@ mod tests {
             true,
             &[],
             &[],
+            &[],
         ));
         let ro_binds = args.iter().filter(|arg| *arg == "--ro-bind-try").count();
         assert_eq!(ro_binds, READ_ONLY_PATHS.len(), "{args:?}");
@@ -270,6 +288,7 @@ mod tests {
             false,
             &[],
             &[],
+            &[],
         ));
         assert!(args.iter().any(|arg| arg == "--unshare-net"), "{args:?}");
     }
@@ -284,10 +303,55 @@ mod tests {
             true,
             &[],
             std::slice::from_ref(&root),
+            &[],
         ));
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--bind", "/tmp/eix-sandbox-test-root"]),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn protected_paths_are_rebound_read_only_after_the_workspace() {
+        let workspace = PathBuf::from("/tmp/eix-sandbox-protected-test");
+        let git = workspace.join(".git");
+        let _ = std::fs::create_dir_all(&git);
+        let args = text(&bwrap_args(
+            &workspace,
+            &workspace,
+            true,
+            &[],
+            &[],
+            std::slice::from_ref(&git),
+        ));
+        let workspace_bind = args
+            .windows(2)
+            .position(|pair| pair == ["--bind", "/tmp/eix-sandbox-protected-test"])
+            .expect("workspace bind");
+        let protected = args
+            .windows(2)
+            .position(|pair| pair == ["--ro-bind", "/tmp/eix-sandbox-protected-test/.git"])
+            .expect("protected read-only bind");
+        assert!(
+            protected > workspace_bind,
+            "the later mount must win: {args:?}"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn missing_protected_paths_are_skipped() {
+        let args = text(&bwrap_args(
+            Path::new("/w"),
+            Path::new("/w"),
+            true,
+            &[],
+            &[],
+            std::slice::from_ref(&PathBuf::from("/w/does-not-exist")),
+        ));
+        assert!(
+            !args.iter().any(|arg| arg == "/w/does-not-exist"),
             "{args:?}"
         );
     }

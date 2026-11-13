@@ -147,6 +147,7 @@ fn hunk(index: usize, header: &str, lines: &[&str]) -> HunkInfo {
         index,
         header: header.to_string(),
         lines: lines.iter().map(|line| line.to_string()).collect(),
+        path: None,
     }
 }
 fn app_with_hunks(hunks: Vec<HunkInfo>) -> App {

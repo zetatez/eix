@@ -142,7 +142,8 @@ impl Staging {
             .with_context(|| format!("cannot create {}", dir.display()))?;
         let path = self.patch_path(&patch);
         let bytes = serde_json::to_vec(&patch)?;
-        std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+        crate::fsutil::write_atomic(&path, &bytes)
+            .with_context(|| format!("cannot write {}", path.display()))?;
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -177,7 +178,8 @@ impl Staging {
         let updated = patch.clone();
         let path = self.patch_path(&updated);
         let bytes = serde_json::to_vec(&updated)?;
-        std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))?;
+        crate::fsutil::write_atomic(&path, &bytes)
+            .with_context(|| format!("cannot write {}", path.display()))?;
         Ok(Some(updated))
     }
 

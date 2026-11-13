@@ -1860,6 +1860,8 @@ struct ApprovalReply {
     reason: Option<String>,
     /// Formatted patch operations captured when the diff was shown.
     patch_ops: Option<Vec<tools::PatchOp>>,
+    /// Flat hunk indexes the user kept. `None` means the whole change.
+    hunks: Option<Vec<usize>>,
     /// Where an "Always" decision is remembered.
     scope: ApprovalScope,
 }
@@ -4536,6 +4538,7 @@ impl Daemon {
                     decision: ApprovalDecision::Deny,
                     reason: Some("the daemon restarted; the task is being resumed".into()),
                     patch_ops: None,
+                    hunks: None,
                     scope: ApprovalScope::Once,
                 },
                 "restart",

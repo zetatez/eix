@@ -1067,11 +1067,13 @@ impl Daemon {
             );
         }
         let mut patch_ops: Option<Vec<tools::PatchOp>> = None;
+        let mut selected_hunks: Option<Vec<usize>> = None;
         if denial.is_none() && decision.action == PermissionAction::Ask {
             let reply = self
                 .wait_for_approval(session_id, turn_id, call, &args, &decision, cancel)
                 .await?;
             patch_ops = reply.patch_ops;
+            selected_hunks = reply.hunks.filter(|hunks| !hunks.is_empty());
             if reply.decision == ApprovalDecision::Deny {
                 denial = Some(reply.reason.unwrap_or_else(|| "denied by user".to_string()));
             }
@@ -1184,7 +1186,13 @@ impl Daemon {
                 let outcome = match prefetched {
                     Some(outcome) => outcome,
                     None => match patch_ops.as_deref() {
-                        Some(ops) => tools::apply_patch_ops(ops).await,
+                        Some(ops) => match selected_hunks.as_deref() {
+                            Some(selected) => {
+                                tools::apply_patch_ops_selected(ops, selected, &self.config.load())
+                                    .await
+                            }
+                            None => tools::apply_patch_ops(ops).await,
+                        },
                         None if tool == "exec_command" => {
                             if command_locks.is_some() {
                                 self.report_agent_lock(&session, tool, true);
@@ -1339,7 +1347,14 @@ impl Daemon {
             // the tool call itself still finishes normally.
             if !path.trim().is_empty() {
                 let reason = decision.reason.clone();
-                self.record_auto_patch(session_id, call, &path, &reason, auto_diff.as_deref())?;
+                self.record_auto_patch(
+                    session_id,
+                    call,
+                    &path,
+                    &reason,
+                    auto_diff.as_deref(),
+                    selected_hunks.as_deref().unwrap_or_default(),
+                )?;
             }
         }
 

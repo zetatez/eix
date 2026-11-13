@@ -601,7 +601,7 @@ daemon 追加 `input_required` 事件、广播 `input.required`、把 session �
 权限按四层处理，层与层之间没有隐式跳过：
 
 1. **执行模式**：session 的 `chat` / `plan` / `build` / `auto` / `full`，存于
-   `sessions.mode`（旧库从 `(permission, agent)` 自动迁移，默认 `build`；改名前的
+   `sessions.mode`（旧库从 `(permission, agent)` 自动迁移，新会话默认 `full`；改名前的
    `bypass` 值一次性改写为 `full`，不留解析别名）。`session.create`
    可带 `mode`；`session.mode` 可在运行时切换，`temporary: true` 只存内存并在事件日志
    留下 `mode` 事件，daemon 重启后回到持久值。子 agent 永远按只读处理。

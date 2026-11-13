@@ -78,8 +78,19 @@ The sandbox applies to `exec_command` only and is configured under `[tools]`:
 | --- | --- | --- |
 | `sandbox` | `"auto"` | `auto` uses bubblewrap when present and runs directly otherwise; `required` fails without a sandbox; `off` disables it |
 | `sandbox_network` | `false` | Whether the sandbox may reach the network |
-| `sandbox_read_paths` | empty | Extra read-only mounts, `~` supported; the whole home directory is not mounted by default |
+| `sandbox_read_paths` | tool caches | Extra read-only mounts, `~` supported; the whole home directory is not mounted by default |
 | `sandbox_writable_roots` | empty | Extra writable paths, resolved relative to the workspace; the workspace itself is always writable |
+| `sandbox_protected_paths` | `.git`, `.eix`, `.agents`, `.codex`, `.aws`, `.ssh` | Workspace paths re-bound read-only after the workspace, so a command cannot rewrite repo metadata or credentials |
+| `env_deny` | `*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD` | Inherited environment names (case-insensitive globs) removed before `exec_command` starts |
+
+Protected paths only apply inside the sandbox. A command that is escalated (or a `full` session)
+runs on the host and sees no bubblewrap mounts at all, so the same paths are unprotected there.
+`env_deny` is applied to every `exec_command`, sandboxed or not, because the shell does not need
+the daemon's credentials.
+
+Tool writes (`apply_patch`, staged writes, snapshot restores) replace files via a flushed temp file
+and an atomic rename, so an interrupted write leaves either the old or the new bytes rather than a
+truncated file.
 
 `auto` is best effort and not an isolation guarantee: with no bubblewrap installed, commands run
 directly on the host. Use `required` when you need a hard guarantee, since it prefers failing over

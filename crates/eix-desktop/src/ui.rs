@@ -1606,10 +1606,13 @@ impl App {
                                 .color(self.theme.muted),
                         );
                         for (index, hunk) in card.hunks.iter().enumerate() {
-                            ui.checkbox(
-                                &mut card.selected[index],
-                                RichText::new(&hunk.header).size(11.5),
-                            );
+                            let label = match hunk.path.as_deref() {
+                                Some(path) if !path.is_empty() => {
+                                    format!("{path} · {}", hunk.header)
+                                }
+                                _ => hunk.header.clone(),
+                            };
+                            ui.checkbox(&mut card.selected[index], RichText::new(label).size(11.5));
                         }
                     }
                     if card.diff.is_some() && !card.metadata_only {

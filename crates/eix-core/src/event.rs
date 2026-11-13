@@ -240,6 +240,10 @@ pub struct HunkInfo {
     pub index: usize,
     pub header: String,
     pub lines: Vec<String>,
+    /// File the hunk belongs to, for a multi-file patch. `None` for the
+    /// single-file write plans that predate multi-file review.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
 }
 
 /// A write that has been staged in the session's shadow workspace. The bytes

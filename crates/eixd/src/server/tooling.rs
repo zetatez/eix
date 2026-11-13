@@ -21,6 +21,7 @@ impl Daemon {
         path: &str,
         reason: &str,
         diff: Option<&str>,
+        hunks: &[usize],
     ) -> Result<()> {
         let patch_id = Uuid::new_v4().to_string();
         let event = self.store.append_event(
@@ -32,7 +33,7 @@ impl Daemon {
                 path: path.to_string(),
                 applied: true,
                 conflict: false,
-                hunks: Vec::new(),
+                hunks: hunks.to_vec(),
                 snapshot_id: None,
                 diff: diff.map(str::to_string),
                 message: Some(reason.to_string()),
@@ -48,6 +49,7 @@ impl Daemon {
                 "path": path,
                 "applied": true,
                 "auto": true,
+                "hunks": hunks,
             }),
         );
         Ok(())
@@ -1585,7 +1587,10 @@ impl Daemon {
                 diagnostics.truncate(3);
             }
         }
-        let hunks: Vec<eix_core::HunkInfo> = Vec::new();
+        let hunks = patch_ops
+            .as_deref()
+            .map(|ops| tools::patch_hunks(ops, &config))
+            .unwrap_or_default();
         let (responder, receiver) = oneshot::channel();
         // Full is the user's blanket opt-in: escalating a command (or matching
         // an explicit ask rule) there may still be remembered for the session
@@ -1921,6 +1926,7 @@ impl Daemon {
             decision: ApprovalDecision::Deny,
             reason: Some(reason.to_string()),
             patch_ops: None,
+            hunks: None,
             scope: ApprovalScope::Once,
         };
         if let Some(pending) = displayed {
@@ -2079,6 +2085,7 @@ pub(super) fn denial(reason: &str) -> ApprovalReply {
         decision: ApprovalDecision::Deny,
         reason: Some(reason.to_string()),
         patch_ops: None,
+        hunks: None,
         scope: ApprovalScope::Once,
     }
 }

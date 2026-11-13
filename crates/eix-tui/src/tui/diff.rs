@@ -197,7 +197,12 @@ pub(super) fn rows(hunks: &[HunkInfo], diff: Option<&str>) -> Vec<DiffRow> {
         for (index, hunk) in hunks.iter().enumerate() {
             rows.push(DiffRow::Hunk {
                 index: Some(index),
-                header: hunk.header.clone(),
+                header: match hunk.path.as_deref() {
+                    Some(path) if !path.is_empty() => {
+                        format!("{path} · {}", hunk.header)
+                    }
+                    _ => hunk.header.clone(),
+                },
             });
             let body = hunk_body(hunk);
             let (old_start, new_start) = parse_header(&hunk.header)
@@ -824,6 +829,7 @@ mod tests {
             index: 0,
             header: header.to_string(),
             lines,
+            path: None,
         }
     }
 

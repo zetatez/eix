@@ -471,7 +471,7 @@ impl Capture<'_> {
             self.skipped += 1;
             return true;
         }
-        match std::fs::write(&target, &bytes) {
+        match crate::fsutil::write_atomic(&target, &bytes) {
             Ok(()) => {
                 self.files += 1;
                 self.bytes += bytes.len() as u64;
@@ -820,7 +820,8 @@ fn safe_relative(path: &Path) -> Option<&Path> {
 fn write_manifest(dir: &Path, manifest: &Manifest) -> Result<()> {
     let bytes = serde_json::to_vec(manifest)?;
     let path = dir.join("manifest.json");
-    std::fs::write(&path, bytes).with_context(|| format!("cannot write {}", path.display()))
+    crate::fsutil::write_atomic(&path, &bytes)
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 fn prune_dir(root: &Path, session_id: &str, keep: usize) -> usize {

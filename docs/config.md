@@ -46,7 +46,7 @@ Dropped entirely:
 | `tools.sandbox`                                                                       | Picks the isolation mode                       |
 | `tools.sandbox_network`                                                               | Lets sandboxed commands reach the network      |
 | `tools.max_output_bytes`, `tools.command_timeout_secs`                                | Raises resource limits                         |
-| `external_directory`, `sandbox_read_paths`, `sandbox_writable_roots`, `network_allow` | Widens filesystem or network reach             |
+| `external_directory`, `sandbox_read_paths`, `sandbox_writable_roots`, `sandbox_protected_paths`, `env_deny`, `network_allow` | Widens filesystem or network reach |
 
 Three keys are conditional rather than dropped outright, because tightening is always allowed:
 
@@ -252,8 +252,10 @@ action = "deny"
 | `sandbox`                    | `auto`       | `auto` (bwrap when present), `required`, `off`             |
 | `sandbox_network`            | `false`      | Let sandboxed commands reach the network                   |
 | `snapshots`                  | `true`       | Rollback snapshots before mutating tools                   |
-| `sandbox_read_paths`         | empty        | Read-only mounts, `~` supported; add toolchain caches here |
+| `sandbox_read_paths`         | tool caches  | Read-only mounts, `~` supported; add toolchain caches here |
 | `sandbox_writable_roots`     | empty        | Extra writable paths                                       |
+| `sandbox_protected_paths`    | agent dirs   | Workspace paths kept read-only even when the workspace is writable |
+| `env_deny`                   | secret globs | Inherited env vars removed from `exec_command` (case-insensitive globs) |
 | `external_directory`         | empty        | Paths outside the workspace that tools may touch           |
 | `network_allow`              | empty        | Allowed hosts for web tools; empty means unrestricted      |
 

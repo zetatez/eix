@@ -175,6 +175,8 @@ sandbox_network = false
 snapshots = true
 # sandbox_read_paths = ["~/.cargo", "~/.rustup", "~/.cache", "~/.npm"]
 # sandbox_writable_roots = ["../shared"]
+# sandbox_protected_paths = [".git", ".eix", ".agents", ".codex", ".aws", ".ssh"]
+# env_deny = ["*_KEY", "*_SECRET", "*_TOKEN", "*_PASSWORD"]
 # external_directory = ["/tmp/shared", "~/.cache/eix/**"]
 # network_allow = ["docs.rs", "*.github.com"]   # empty = unrestricted web
 

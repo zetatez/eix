@@ -99,7 +99,7 @@ fork, rewind, export, and multi-client sync are all just log reads.
 by several panes (or several clients) at once.
 
 **Execution mode**: `chat` / `plan` / `build` / `auto` / `full`, deciding what tools may do and when
-approval is needed. `build` is the default. `chat` answers from general knowledge and the web without
+approval is needed. `full` is the default. `chat` answers from general knowledge and the web without
 reading or writing the workspace. `auto` keeps the `build` capabilities and adds a static risk
 screen: only asks the analyzer flags as risky go to the intent model for review, so statically
 low-risk asks still reach you and secrets, destructive effects, plugins and privilege escalation
@@ -260,6 +260,7 @@ eix ls [--archived]      # list
 eix new [--name N] [--cwd P] [--model M] [--worktree|--shared] [--mode M]
 eix chat [--session ID]     # plain-text interaction (no TUI)
 eix send [--session ID] "..."  # send once and stream the reply
+eix exec [OPTIONS] PROMPT     # one-shot run: answer on stdout, progress on stderr
 eix log [--session ID]    # print the persisted transcript
 eix rename [--session ID] NAME
 eix abort [--session ID]
@@ -307,8 +308,38 @@ Mechanics (directory conventions, rebase-conflict backups, base branch resolutio
 eix status [--json]       # daemon and session summary; --json feeds status bars
 eix pick [--query Q] [--limit N] # id<TAB>name<TAB>status<TAB>cwd, for rofi or fzf
 eix doctor             # config, path, and daemon diagnostics
+eix doctor --json      # the same diagnostics as structured JSON
+eix sandbox check [--json] # effective sandbox policy, without starting a daemon
+eix completion bash|zsh|fish # print a shell completion script
 eix daemon             # start or attach and print status
 ```
+
+### Non-interactive runs (`eix exec`)
+
+`eix exec` is the script-friendly form: exactly one turn runs, the final assistant text is written
+to stdout (or `-o FILE`), and progress goes to stderr.
+
+```sh
+eix exec "summarize the error in build.log"
+eix exec --json -o answer.txt "review this diff"   # JSONL events; answer also in the final line
+eix exec --session 3f9 "what changed?"             # continue a specific session
+eix exec --last "what changed?"                    # continue the most recently used session
+eix exec --ephemeral --ask allow "run the tests"   # throwaway session, auto-approve tools
+```
+
+A new `build` session in the current directory is created unless `--session ID` or `--last` is
+given. `--ask` controls tool approvals:
+
+| value | behaviour |
+| ----- | --------- |
+| `deny` (default) | every approval is denied; the model is told why |
+| `allow` | approvals are granted once, without asking |
+| `never` | `session.interrupt = never`; the daemon does not ask at all |
+
+Questions from the model are answered with the recommended (first) option. `--json` emits one
+object per line (`session`, `event`, `tool`, `approval`, `usage`, `final`). `--ephemeral` deletes
+the session after the turn (and only works with a new session). `--mode`, `--model`, and `--cwd`
+apply when the session is created.
 
 ## 6. Remote access and multiple clients
 
@@ -415,7 +446,7 @@ in [plugins.md](./plugins.md) and [plugin-dylib.md](./plugin-dylib.md).
 
 | Layer           | Mechanism                                                                                                                                                                     |
 | ---             | ---                                                                                                                                                                           |
-| Mode            | `chat` has no file or shell access; `plan` is read-only; `build` is the default; `auto` adds a static risk screen plus a model review for flagged asks; `full` is the loosest |
+| Mode            | `chat` has no file or shell access; `plan` is read-only; `full` is the default; `auto` adds a static risk screen plus a model review for flagged asks; `full` is the loosest |
 | Sandbox         | `bwrap` restricts filesystem and network; `[tools] sandbox = "required"` enforces it                                                                                          |
 | Risk assessment | Judged per call; low and medium-risk workspace patches apply directly                                                                                                         |
 | Approval        | Per-hunk for high-risk patches; a snapshot precedes `exec_command`                                                                                                            |

@@ -768,7 +768,7 @@ curl -s "$EIX/rpc" \
 | --- | --- | --- | --- |
 | `agent` | string | no |  |
 | `cwd` | string | no |  |
-| `mode` | string | no | Defaults to build |
+| `mode` | string | no | Defaults to full |
 | `model` | string | no |  |
 | `name` | string | no |  |
 | `worktree` | boolean | no |  |

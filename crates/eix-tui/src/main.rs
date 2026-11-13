@@ -39,7 +39,9 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Daemon => daemon(&cli).await,
-        Command::Doctor => doctor(&cli).await,
+        Command::Doctor { json } => doctor(&cli, json).await,
+        Command::SandboxCheck { json } => sandbox_check(&cli, json).await,
+        Command::Completion { shell } => completion(&shell),
         Command::Mcp(cmd) => mcp_command(&cli, cmd).await,
         Command::Plugin(cmd) => plugin_command(&cli, cmd).await,
         Command::Auth(cmd) => auth_command(&cli, cmd).await,
@@ -72,6 +74,35 @@ async fn main() -> Result<()> {
             text,
             images,
         } => send(&cli, session, text, images).await,
+        Command::Exec {
+            prompt,
+            session,
+            last,
+            mode,
+            model,
+            cwd,
+            ephemeral,
+            ask,
+            json,
+            output,
+        } => {
+            eix_tui::exec::run(eix_tui::exec::ExecOptions {
+                endpoint: cli.endpoint.clone(),
+                data_dir: cli.data_dir.clone(),
+                config: cli.config_path.clone(),
+                prompt,
+                session,
+                last,
+                mode,
+                model,
+                cwd,
+                ephemeral,
+                ask,
+                json,
+                output,
+            })
+            .await
+        }
         Command::Tui { session } => {
             let config = Config::load(cli.config_path.as_deref()).unwrap_or_default();
             tui::run(
@@ -169,6 +200,18 @@ enum Command {
         session: Option<String>,
         text: String,
         images: Vec<String>,
+    },
+    Exec {
+        prompt: Option<String>,
+        session: Option<String>,
+        last: bool,
+        mode: Option<String>,
+        model: Option<String>,
+        cwd: Option<PathBuf>,
+        ephemeral: bool,
+        ask: eix_tui::exec::AskPolicy,
+        json: bool,
+        output: Option<PathBuf>,
     },
     Log {
         session: Option<String>,
@@ -274,7 +317,15 @@ enum Command {
     Provider(ProviderCmd),
     Pair(PairCmd),
     Acp,
-    Doctor,
+    Doctor {
+        json: bool,
+    },
+    SandboxCheck {
+        json: bool,
+    },
+    Completion {
+        shell: String,
+    },
     Daemon,
     Help,
 }
@@ -563,6 +614,40 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
                 images,
             })
         }
+        "exec" => {
+            let json = take_switch(&mut args, "--json");
+            let ephemeral = take_switch(&mut args, "--ephemeral");
+            let last = take_switch(&mut args, "--last");
+            let output = take_flag(&mut args, "--output")?
+                .or(take_flag(&mut args, "-o")?)
+                .map(PathBuf::from);
+            let ask = match take_flag(&mut args, "--ask")? {
+                Some(value) => eix_tui::exec::AskPolicy::parse(&value)
+                    .ok_or_else(|| anyhow::anyhow!("--ask must be one of deny, allow, never"))?,
+                None => eix_tui::exec::AskPolicy::Deny,
+            };
+            let mode = take_flag(&mut args, "--mode")?;
+            let model = take_flag(&mut args, "--model")?;
+            let cwd = take_flag(&mut args, "--cwd")?.map(PathBuf::from);
+            let session = take_flag(&mut args, "--session")?;
+            let prompt = if args.is_empty() {
+                None
+            } else {
+                Some(args.join(" "))
+            };
+            Ok(Command::Exec {
+                prompt,
+                session,
+                last,
+                mode,
+                model,
+                cwd,
+                ephemeral,
+                ask,
+                json,
+                output,
+            })
+        }
         "log" => {
             let session = take_flag(&mut args, "--session")?;
             let session = session.or_else(|| args.first().cloned());
@@ -787,7 +872,32 @@ fn parse_command(name: String, mut args: Vec<String>) -> Result<Command> {
                 .ok_or_else(|| anyhow::anyhow!("usage: eix kill <process>"))?;
             Ok(Command::Kill { process })
         }
-        "doctor" => Ok(Command::Doctor),
+        "doctor" => {
+            let json = take_switch(&mut args, "--json");
+            Ok(Command::Doctor { json })
+        }
+        "sandbox" => {
+            let sub = args
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: eix sandbox check [--json]"))?;
+            if sub != "check" {
+                bail!("usage: eix sandbox check [--json]");
+            }
+            args.remove(0);
+            let json = take_switch(&mut args, "--json");
+            Ok(Command::SandboxCheck { json })
+        }
+        "completion" => {
+            let shell = args
+                .first()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("usage: eix completion <bash|zsh|fish>"))?;
+            if !matches!(shell.as_str(), "bash" | "zsh" | "fish") {
+                bail!("usage: eix completion <bash|zsh|fish>");
+            }
+            Ok(Command::Completion { shell })
+        }
         "auth" => {
             let sub = if args.first().is_some_and(|arg| !arg.starts_with('-')) {
                 args.remove(0)
@@ -3105,14 +3215,22 @@ async fn daemon(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
-async fn doctor(cli: &Cli) -> Result<()> {
+async fn doctor(cli: &Cli, json: bool) -> Result<()> {
     let mut lines: Vec<String> = Vec::new();
+    let mut report = serde_json::Map::new();
     lines.push(format!("socket   {}", cli.socket.display()));
     lines.push(format!("data     {}", cli.data_dir.display()));
+    report.insert("socket".into(), json!(cli.socket.display().to_string()));
+    report.insert("data_dir".into(), json!(cli.data_dir.display().to_string()));
     let config_path = cli
         .config_path
         .clone()
         .unwrap_or_else(core_config::default_config_path);
+    report.insert(
+        "config_path".into(),
+        json!(config_path.display().to_string()),
+    );
+    report.insert("config_exists".into(), json!(config_path.exists()));
     lines.push(format!(
         "config   {}{}",
         config_path.display(),
@@ -3124,6 +3242,8 @@ async fn doctor(cli: &Cli) -> Result<()> {
     ));
     if let Ok(exe) = std::env::current_exe() {
         let eixd = exe.with_file_name("eixd");
+        report.insert("eixd_path".into(), json!(eixd.display().to_string()));
+        report.insert("eixd_exists".into(), json!(eixd.exists()));
         lines.push(format!(
             "eixd     {}{}",
             eixd.display(),
@@ -3159,6 +3279,22 @@ async fn doctor(cli: &Cli) -> Result<()> {
             None
         }
     };
+
+    report.insert(
+        "daemon".into(),
+        match &hello {
+            Some(hello) => json!({
+                "reachable": true,
+                "version": hello.version,
+                "pid": hello.pid,
+                "protocol": hello.protocol,
+                "sessions": hello.sessions,
+                "model": hello.model,
+                "base_url": hello.base_url,
+            }),
+            None => json!({ "reachable": false }),
+        },
+    );
 
     match &config {
         Ok((config, warnings)) => {
@@ -3265,11 +3401,41 @@ async fn doctor(cli: &Cli) -> Result<()> {
                     "off"
                 }
             ));
+            report.insert(
+                "config".into(),
+                json!({
+                    "loaded": true,
+                    "warnings": warnings,
+                    "security_warnings": config.security_warnings,
+                    "model": model,
+                    "api": config.chat_endpoint(),
+                    "api_key_present": config.api_key().is_some(),
+                    "sandbox": {
+                        "mode": config.tools.sandbox.as_str(),
+                        "bwrap_available": core_sandbox::bwrap_available(),
+                        "status": core_sandbox::status(),
+                        "network": config.tools.sandbox_network,
+                        "protected_paths": config.tools.sandbox_protected_paths,
+                    },
+                    "snapshots": config.tools.snapshots,
+                    "auto_apply_workspace_edits": config.tools.auto_apply_workspace_edits,
+                    "rules": config.tools.rules.len(),
+                    "context_budget": budget,
+                    "agents_md": agents,
+                    "workspace_summary": config.context.workspace_summary,
+                }),
+            );
             for warning in &config.security_warnings {
                 lines.push(format!("warning  {warning}"));
             }
         }
-        Err(err) => lines.push(format!("warning  cannot load config: {err:#}")),
+        Err(err) => {
+            report.insert(
+                "config".into(),
+                json!({ "loaded": false, "error": format!("{err:#}") }),
+            );
+            lines.push(format!("warning  cannot load config: {err:#}"));
+        }
     }
 
     if let Some(hello) = hello {
@@ -3280,8 +3446,179 @@ async fn doctor(cli: &Cli) -> Result<()> {
         lines.push(format!("sessions {}", hello.sessions));
     }
 
+    if json {
+        report.insert(
+            "warnings".into(),
+            json!(lines
+                .iter()
+                .filter_map(|line| line.strip_prefix("warning  "))
+                .collect::<Vec<_>>()),
+        );
+        println!("{}", serde_json::to_string_pretty(&Value::Object(report))?);
+        return Ok(());
+    }
     let colors = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     print!("{}", tui::doctor::DoctorReport::parse(&lines).ansi(colors));
+    Ok(())
+}
+
+/// Report the effective sandbox policy without starting the daemon. This is
+/// the same local config surface `doctor` reads, so it is safe in CI and works
+/// before the first daemon start.
+async fn sandbox_check(cli: &Cli, json: bool) -> Result<()> {
+    let config = match Config::load_relaxed(cli.config_path.as_deref()) {
+        Ok((config, _)) => config,
+        Err(err) => bail!("cannot load config: {err:#}"),
+    };
+    let available = core_sandbox::bwrap_available();
+    let mode = config.tools.sandbox;
+    let enabled = match mode {
+        eix_core::SandboxMode::Off => false,
+        eix_core::SandboxMode::Auto | eix_core::SandboxMode::Required => available,
+    };
+    let ok = mode != eix_core::SandboxMode::Required || available;
+    let report = json!({
+        "ok": ok,
+        "platform": std::env::consts::OS,
+        "mode": mode.as_str(),
+        "bwrap_available": available,
+        "status": core_sandbox::status(),
+        "enabled": enabled,
+        "unavailable_reason": if available { Value::Null } else { json!(core_sandbox::unavailable_reason()) },
+        "network": config.tools.sandbox_network,
+        "read_paths": config.tools.sandbox_read_paths,
+        "writable_roots": config.tools.sandbox_writable_roots,
+        "protected_paths": config.tools.sandbox_protected_paths,
+        "env_deny": config.tools.env_deny,
+        "home": core_sandbox::home_dir().map(|path| path.display().to_string()),
+        "spill_dir": eix_core::config::spill_dir().display().to_string(),
+        "cwd": std::env::current_dir().ok().map(|path| path.display().to_string()),
+    });
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        println!("sandbox  {} ({})", mode.as_str(), core_sandbox::status());
+        println!(
+            "enabled  {}",
+            if enabled {
+                "yes"
+            } else {
+                "no (commands run on the host)"
+            }
+        );
+        if !available {
+            println!("reason   {}", core_sandbox::unavailable_reason());
+        }
+        println!(
+            "network  {}",
+            if config.tools.sandbox_network {
+                "allowed"
+            } else {
+                "blocked"
+            }
+        );
+        println!(
+            "protect  {}",
+            if config.tools.sandbox_protected_paths.is_empty() {
+                "(none)".to_string()
+            } else {
+                config.tools.sandbox_protected_paths.join(", ")
+            }
+        );
+        println!("env      remove {} pattern(s)", config.tools.env_deny.len());
+    }
+    if !ok {
+        bail!(
+            "tools.sandbox = \"required\" but {}",
+            core_sandbox::unavailable_reason()
+        );
+    }
+    Ok(())
+}
+
+/// Print a completion script. The command list mirrors `print_help`; flags are
+/// intentionally only the global ones, so the script stays correct when a
+/// subcommand grows an option.
+fn completion(shell: &str) -> Result<()> {
+    let commands = [
+        "tui",
+        "chat",
+        "send",
+        "ls",
+        "new",
+        "mode",
+        "log",
+        "rename",
+        "abort",
+        "approve",
+        "deny",
+        "answer",
+        "approvals",
+        "status",
+        "pick",
+        "ps",
+        "tail",
+        "kill",
+        "fork",
+        "rewind",
+        "delete",
+        "archive",
+        "export",
+        "import",
+        "timeline",
+        "undo",
+        "redo",
+        "worktree",
+        "ready",
+        "integrate",
+        "mcp",
+        "plugin",
+        "auth",
+        "provider",
+        "model",
+        "pair",
+        "acp",
+        "exec",
+        "sandbox",
+        "doctor",
+        "completion",
+        "daemon",
+        "help",
+    ];
+    let words = commands.join(" ");
+    match shell {
+        "bash" => println!(
+            r#"_eix() {{
+    local cur="${{COMP_WORDS[COMP_CWORD]}}"
+    COMPREPLY=( $(compgen -W "{words} --socket --data-dir --config --tcp --token --json --session --help" -- "$cur") )
+}}
+complete -F _eix eix"#
+        ),
+        "zsh" => println!(
+            r#"#compdef eix
+_eix() {{
+    local -a commands
+    commands=({words})
+    _arguments \
+        '--socket[daemon socket]:path:_files' \
+        '--data-dir[state directory]:path:_files' \
+        '--config[config file]:path:_files' \
+        '--json[json output]' \
+        '--session[session id prefix]:id:'
+    _describe 'command' commands
+}}
+_eix "$@""#
+        ),
+        "fish" => {
+            println!("complete -c eix -f -n '__fish_use_subcommand' -a '{words}'");
+            println!("complete -c eix -l socket -r -d 'daemon socket'");
+            println!("complete -c eix -l data-dir -r -d 'state directory'");
+            println!("complete -c eix -l config -r -d 'config file'");
+            println!("complete -c eix -l session -r -d 'session id prefix'");
+            println!("complete -c eix -l json -d 'json output'");
+        }
+        _ => bail!("usage: eix completion <bash|zsh|fish>"),
+    }
     Ok(())
 }
 
@@ -4068,7 +4405,14 @@ COMMANDS:
     pair list [--json]         list paired clients
     pair revoke <id>           revoke a paired client
     acp                        run the Agent Client Protocol adapter on stdio
-    doctor                     diagnose config, paths and daemon
+    exec [--json] [-o FILE] [--ephemeral] [--session ID | --last]
+         [--ask deny|allow|never] [--mode M] [--model M] [--cwd DIR] PROMPT
+                               one-shot non-interactive run: final answer on stdout,
+                               progress on stderr (JSONL with --json)
+    sandbox check [--json]     show the effective sandbox policy without a daemon
+    doctor [--json]            diagnose config, paths and daemon
+    completion <bash|zsh|fish>
+                               print a shell completion script
     daemon                     start/attach the daemon and print its status
     help                       show this help
 
@@ -4100,7 +4444,10 @@ EXAMPLES:
     eix integrate continue 4f2a9c11
     eix plugin pack examples/plugins/echo
     eix plugin install examples/plugins/echo --allow-unsigned
-    eix --tcp 127.0.0.1:7777 --token \"$EIX_TOKEN\" ls"
+    eix --tcp 127.0.0.1:7777 --token \"$EIX_TOKEN\" ls
+    eix exec --json -o answer.txt 'summarize this repository'
+    eix sandbox check --json
+    eval \"$(eix completion bash)\""
     );
 }
 

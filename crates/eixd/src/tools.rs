@@ -1431,7 +1431,7 @@ impl WritePlan {
                 .await
                 .with_context(|| format!("cannot create {}", display(parent, &self.path)))?;
         }
-        tokio::fs::write(&self.path, content.as_bytes())
+        crate::fsutil::write_atomic_async(&self.path, content.as_bytes())
             .await
             .with_context(|| format!("cannot write {}", self.label))?;
         Ok(format!("wrote {} bytes to {}", content.len(), self.label))
@@ -1484,6 +1484,7 @@ pub fn build_plan(
                     index,
                     header,
                     lines,
+                    path: None,
                 },
             });
         }
@@ -2799,6 +2800,171 @@ pub async fn apply_patch_ops(ops: &[PatchOp]) -> ToolOutcome {
     }
 }
 
+/// Apply only the hunks whose flat indexes are in `selected`. Unselected
+/// hunks keep the pre-patch bytes, and a file with no selected hunk is not
+/// touched at all. Deletions and moves are all-or-nothing (one selectable
+/// entry each): deselecting them leaves the original in place.
+pub async fn apply_patch_ops_selected(
+    ops: &[PatchOp],
+    selected: &[usize],
+    config: &Config,
+) -> ToolOutcome {
+    let started = Instant::now();
+    let selected_ops = match select_patch_ops(ops, selected, config) {
+        Ok(ops) => ops,
+        Err(err) => {
+            return ToolOutcome {
+                ok: false,
+                output: format!("{err:#}"),
+                duration_ms: elapsed_ms(started),
+            }
+        }
+    };
+    if selected_ops.is_empty() {
+        return ToolOutcome {
+            ok: true,
+            output: "no hunks selected; no file changed".to_string(),
+            duration_ms: elapsed_ms(started),
+        };
+    }
+    let mut outcome = apply_patch_ops(&selected_ops).await;
+    outcome.duration_ms = elapsed_ms(started);
+    outcome
+}
+
+/// One selectable hunk per entry, in patch order. Multi-file patches get a
+/// flat index across files; `path` names the file so the review card can
+/// show which file a checkbox belongs to.
+pub fn patch_hunks(ops: &[PatchOp], config: &Config) -> Vec<HunkInfo> {
+    let mut out: Vec<HunkInfo> = Vec::new();
+    for op in ops {
+        if op.delete || op.move_to.is_some() {
+            out.push(whole_op_hunk(out.len(), op));
+            continue;
+        }
+        if op.old.len() > 2_000_000 || op.new.len() > 2_000_000 {
+            // No per-hunk diff is cheap enough to render, so offer the file
+            // as one entry. Skipping it entirely would silently apply a file
+            // the user never saw.
+            out.push(whole_op_hunk(out.len(), op));
+            continue;
+        }
+        let plan = build_plan(
+            op.path.clone(),
+            op.label.clone(),
+            op.old.clone(),
+            op.new.clone(),
+            config,
+        );
+        for mut info in plan.hunk_infos() {
+            info.index = out.len();
+            info.path = Some(op.label.clone());
+            out.push(info);
+        }
+    }
+    out
+}
+
+fn whole_op_hunk(index: usize, op: &PatchOp) -> HunkInfo {
+    let header = if op.delete {
+        format!("@@ delete {} @@", op.label)
+    } else if op.move_to.is_some() {
+        format!(
+            "@@ rename {} -> {} @@",
+            op.label,
+            op.move_label.as_deref().unwrap_or("?")
+        )
+    } else {
+        format!("@@ whole {} @@", op.label)
+    };
+    HunkInfo {
+        index,
+        header: header.clone(),
+        lines: vec![header],
+        path: Some(op.label.clone()),
+    }
+}
+
+enum HunkSelection {
+    /// A delete, move, or file too large to diff: one checkbox, and the whole
+    /// operation is applied only when that entry is selected.
+    Whole,
+    Plan(WritePlan),
+}
+
+/// Rewrite `ops` so only the selected hunks are written. Fails closed on an
+/// out-of-range index, because silently dropping part of a selection would
+/// apply a different patch from the one the user approved.
+pub fn select_patch_ops(
+    ops: &[PatchOp],
+    selected: &[usize],
+    config: &Config,
+) -> Result<Vec<PatchOp>> {
+    if selected.is_empty() {
+        return Ok(ops.to_vec());
+    }
+    let kinds: Vec<HunkSelection> = ops
+        .iter()
+        .map(|op| {
+            if op.delete
+                || op.move_to.is_some()
+                || op.old.len() > 2_000_000
+                || op.new.len() > 2_000_000
+            {
+                HunkSelection::Whole
+            } else {
+                HunkSelection::Plan(build_plan(
+                    op.path.clone(),
+                    op.label.clone(),
+                    op.old.clone(),
+                    op.new.clone(),
+                    config,
+                ))
+            }
+        })
+        .collect();
+    let total: usize = kinds
+        .iter()
+        .map(|kind| match kind {
+            HunkSelection::Whole => 1,
+            HunkSelection::Plan(plan) => plan.hunks.len(),
+        })
+        .sum();
+    if let Some(bad) = selected.iter().copied().find(|index| *index >= total) {
+        bail!("hunk index {bad} is out of range; the patch has {total} selectable hunk(s)");
+    }
+
+    let mut out = Vec::with_capacity(ops.len());
+    let mut offset = 0;
+    for (op, kind) in ops.iter().zip(kinds) {
+        match kind {
+            HunkSelection::Whole => {
+                if selected.contains(&offset) {
+                    out.push(op.clone());
+                }
+                offset += 1;
+            }
+            HunkSelection::Plan(plan) => {
+                let count = plan.hunks.len();
+                let local: Vec<usize> = (0..count)
+                    .filter(|index| selected.contains(&(offset + index)))
+                    .collect();
+                offset += count;
+                if count == 0 || local.len() == count {
+                    out.push(op.clone());
+                } else if local.is_empty() {
+                    // Whole file unselected: leave it exactly as it is.
+                } else {
+                    let mut op = op.clone();
+                    op.new = plan.apply(Some(&local));
+                    out.push(op);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 async fn write_patch_ops(ops: &[PatchOp]) -> Result<(usize, usize)> {
     // Validate every source before writing anything.
     for op in ops {
@@ -2838,7 +3004,7 @@ async fn write_patch_ops(ops: &[PatchOp]) -> Result<(usize, usize)> {
                     );
                 }
             }
-            if let Err(err) = tokio::fs::write(target, op.new.as_bytes()).await {
+            if let Err(err) = crate::fsutil::write_atomic_async(target, op.new.as_bytes()).await {
                 return Err(restore(done, err).context(format!(
                     "Failed to write file {}",
                     op.move_label.as_deref().unwrap_or(&op.label)
@@ -2867,7 +3033,7 @@ fn restore(done: Vec<&PatchOp>, cause: std::io::Error) -> anyhow::Error {
     let mut unrestored = Vec::new();
     for op in done.into_iter().rev() {
         let target = op.move_to.as_deref().unwrap_or(&op.path);
-        let result = std::fs::write(target, op.old.as_bytes());
+        let result = crate::fsutil::write_atomic(target, op.old.as_bytes());
         if result.is_err() && op.move_to.is_some() {
             // The source was renamed away; put it back so the move is undone.
             let _ = std::fs::remove_file(target);
@@ -2913,6 +3079,8 @@ pub struct CommandPlan {
     /// Extra environment for this command only. Project conventions use it to
     /// point parallel worktrees at one build directory.
     pub env: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    /// Inherited variables removed before the shell starts (`tools.env_deny`).
+    pub env_remove: Vec<std::ffi::OsString>,
     /// Whether the plan wraps the command in `bwrap`. The daemon uses this to
     /// tell a sandbox denial apart from an ordinary command failure.
     pub sandboxed: bool,
@@ -3039,9 +3207,28 @@ impl CommandPlan {
     pub fn command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.args).current_dir(&self.cwd);
+        for key in &self.env_remove {
+            cmd.env_remove(key);
+        }
+        // Per-command overrides win over the inherited-environment filter.
         cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
         cmd
     }
+}
+
+/// Whether an inherited variable matches one of the `tools.env_deny` globs.
+/// Matching is case-insensitive: env names are conventionally upper-case, but
+/// a mixed-case `gh_token` must not slip through.
+fn env_denied(patterns: &[String], key: &std::ffi::OsStr) -> bool {
+    let Some(key) = key.to_str() else {
+        return false;
+    };
+    let key = key.to_ascii_uppercase();
+    patterns.iter().any(|pattern| {
+        glob::Pattern::new(&pattern.to_ascii_uppercase())
+            .map(|pattern| pattern.matches(&key))
+            .unwrap_or(false)
+    })
 }
 
 fn expand_sandbox_path(value: &str, workspace: &Path) -> PathBuf {
@@ -3129,6 +3316,14 @@ pub fn command_plan_with(
     let shell = options.shell();
     let login = options.login();
     let shell_flag = if login { "-lc" } else { "-c" };
+    let env_remove: Vec<std::ffi::OsString> = if config.tools.env_deny.is_empty() {
+        Vec::new()
+    } else {
+        std::env::vars_os()
+            .map(|(key, _)| key)
+            .filter(|key| env_denied(&config.tools.env_deny, key))
+            .collect()
+    };
 
     let mut argv: Vec<std::ffi::OsString> = Vec::new();
     if sandboxed {
@@ -3176,12 +3371,19 @@ pub fn command_plan_with(
             }
         }
         argv.push("bwrap".into());
+        let protected: Vec<PathBuf> = config
+            .tools
+            .sandbox_protected_paths
+            .iter()
+            .map(|path| expand_sandbox_path(path, &workspace))
+            .collect();
         argv.extend(sandbox::bwrap_args(
             &workspace,
             &command_cwd,
             config.tools.sandbox_network || options.additional_network,
             &read_paths,
             &writable_roots,
+            &protected,
         ));
     }
     argv.push(shell.into());
@@ -3201,6 +3403,7 @@ pub fn command_plan_with(
             args: vec!["-qefc".into(), script.into(), "/dev/null".into()],
             cwd: command_cwd,
             env: Vec::new(),
+            env_remove,
             sandboxed,
         });
     }
@@ -3211,6 +3414,7 @@ pub fn command_plan_with(
         args: argv,
         cwd: command_cwd,
         env: Vec::new(),
+        env_remove,
         sandboxed,
     })
 }
@@ -4238,6 +4442,55 @@ mod tests {
         let _ = std::fs::remove_dir_all(&cwd);
     }
 
+    #[test]
+    fn selected_hunks_span_files_and_fail_closed_on_bad_indexes() {
+        let config = Config::default();
+        let op = |path: &str, old: &str, new: &str| PatchOp {
+            path: PathBuf::from(path),
+            label: path.to_string(),
+            old: old.to_string(),
+            new: new.to_string(),
+            delete: false,
+            move_to: None,
+            move_label: None,
+        };
+        let original = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\ntwelve\nthirteen\nfourteen\nfifteen\nsixteen\nseventeen\neighteen\nnineteen\ntwenty\n";
+        let edited = original
+            .replace("two", "TWO")
+            .replace("eighteen", "EIGHTEEN");
+        let ops = vec![
+            op("/w/a.txt", original, &edited),
+            op("/w/b.txt", "x\ny\n", "X\nY\n"),
+        ];
+        let hunks = patch_hunks(&ops, &config);
+        assert_eq!(hunks.len(), 3, "{hunks:?}");
+        assert_eq!(hunks[0].path.as_deref(), Some("/w/a.txt"));
+
+        // Keep only the first hunk of a.txt: b.txt is left untouched and the
+        // second edit in a.txt reverts to the original line.
+        let selected = select_patch_ops(&ops, &[0], &config).expect("selection");
+        assert_eq!(selected.len(), 1);
+        assert!(selected[0].new.contains("TWO"));
+        assert!(!selected[0].new.contains("EIGHTEEN"));
+
+        // Keeping every hunk is the whole patch.
+        assert_eq!(
+            select_patch_ops(&ops, &[0, 1, 2], &config)
+                .expect("selection")
+                .len(),
+            2
+        );
+        // An index the card never offered is refused, not ignored.
+        assert!(select_patch_ops(&ops, &[3], &config).is_err());
+        // An empty selection means the caller asked for the whole change.
+        assert_eq!(
+            select_patch_ops(&ops, &[], &config)
+                .expect("selection")
+                .len(),
+            2
+        );
+    }
+
     #[tokio::test]
     async fn plan_detects_a_changed_file() {
         let cwd = temp_cwd("guard");
@@ -4392,6 +4645,31 @@ mod tests {
         )
         .expect("plan");
         assert_ne!(plan.program, "bwrap");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn command_plan_removes_denied_environment_names() {
+        let cwd = temp_cwd("plan-env");
+        let mut config = Config::default();
+        config.tools.sandbox = SandboxMode::Off;
+        config.tools.env_deny = vec!["PA*".to_string(), "*_TOKEN".to_string()];
+        let plan = command_plan("printf hi", None, &cwd, None, &config).expect("plan");
+        assert!(
+            plan.env_remove
+                .iter()
+                .any(|key| key == std::ffi::OsStr::new("PATH")),
+            "{:?}",
+            plan.env_remove
+        );
+        assert!(env_denied(
+            &["*_TOKEN".to_string()],
+            std::ffi::OsStr::new("gh_token")
+        ));
+        assert!(!env_denied(
+            &["*_TOKEN".to_string()],
+            std::ffi::OsStr::new("TOKENIZER")
+        ));
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

@@ -429,7 +429,7 @@ pub fn specs() -> Vec<MethodSpec> {
                     "cwd": { "type": "string" },
                     "model": { "type": "string" },
                     "worktree": { "type": "boolean" },
-                    "mode": { "type": "string", "description": "Defaults to build" },
+                    "mode": { "type": "string", "description": "Defaults to full" },
                     "agent": { "type": "string" }
                 }),
             ),

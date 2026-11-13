@@ -154,6 +154,7 @@ impl Daemon {
                         decision,
                         reason,
                         patch_ops: None,
+                        hunks: hunks.clone(),
                         scope,
                     },
                     outcome,
@@ -2353,7 +2354,7 @@ impl Daemon {
                             continue;
                         }
                     }
-                    match tokio::fs::write(&target, bytes).await {
+                    match crate::fsutil::write_atomic_async(&target, &bytes).await {
                         Ok(()) => result.files_reverted += 1,
                         Err(err) => {
                             result.files_skipped += 1;

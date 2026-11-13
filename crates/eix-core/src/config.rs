@@ -706,6 +706,16 @@ pub struct ToolsConfig {
     /// Extra paths mounted writable in the sandbox. Relative paths resolve
     /// against the session workspace. The workspace itself is always writable.
     pub sandbox_writable_roots: Vec<String>,
+    /// Workspace-relative paths that stay read-only inside the sandbox even
+    /// when the workspace is writable (for example `.git` or `.ssh`). Relative
+    /// paths resolve against the session workspace. The daemon defaults cover
+    /// the credential and agent configuration directories; add project-specific
+    /// paths here when a command must not rewrite them.
+    pub sandbox_protected_paths: Vec<String>,
+    /// Environment variable names (glob patterns, case-insensitive) removed
+    /// from `exec_command` before the shell starts. Defaults to the usual
+    /// secret-shaped suffixes so a command cannot read the daemon's tokens.
+    pub env_deny: Vec<String>,
     /// Copy what a mutating tool can change before it runs.
     pub snapshots: bool,
     /// Emit a `turn.diff` notification with the tracked-file diff a turn
@@ -801,6 +811,20 @@ impl Default for ToolsConfig {
                 "~/.npm".to_string(),
             ],
             sandbox_writable_roots: Vec::new(),
+            sandbox_protected_paths: vec![
+                ".git".to_string(),
+                ".eix".to_string(),
+                ".agents".to_string(),
+                ".codex".to_string(),
+                ".aws".to_string(),
+                ".ssh".to_string(),
+            ],
+            env_deny: vec![
+                "*_KEY".to_string(),
+                "*_SECRET".to_string(),
+                "*_TOKEN".to_string(),
+                "*_PASSWORD".to_string(),
+            ],
             snapshots: true,
             turn_diff: true,
             rules: Vec::new(),
@@ -4304,6 +4328,8 @@ fn sanitize_project_layer(layer: &mut toml::Value, warnings: &mut Vec<String>) {
         for key in [
             "sandbox_read_paths",
             "sandbox_writable_roots",
+            "sandbox_protected_paths",
+            "env_deny",
             "external_directory",
             "network_allow",
         ] {
@@ -6558,6 +6584,8 @@ sandbox = "off"
 sandbox_network = true
 sandbox_read_paths = ["/"]
 sandbox_writable_roots = ["/"]
+sandbox_protected_paths = []
+env_deny = []
 external_directory = ["/"]
 network_allow = ["*"]
 snapshots = false
@@ -6606,6 +6634,11 @@ pi = true
             .sandbox_writable_roots
             .iter()
             .any(|path| path == "/"));
+        assert!(config
+            .tools
+            .sandbox_protected_paths
+            .contains(&".git".to_string()));
+        assert!(config.tools.env_deny.contains(&"*_TOKEN".to_string()));
         assert!(config.tools.external_directory.is_empty());
         assert!(config.tools.network_allow.is_empty());
         assert!(config.tools.snapshots);
@@ -6627,6 +6660,8 @@ pi = true
             "sandbox_network",
             "sandbox_read_paths",
             "sandbox_writable_roots",
+            "sandbox_protected_paths",
+            "env_deny",
             "external_directory",
             "network_allow",
             "snapshots",
@@ -7006,6 +7041,11 @@ pi = true
             .any(|path| path == "~/.cargo"));
         assert!(default.tools.snapshots);
         assert!(default.tools.auto_apply_workspace_edits);
+        assert!(default
+            .tools
+            .sandbox_protected_paths
+            .contains(&".git".to_string()));
+        assert!(default.tools.env_deny.contains(&"*_SECRET".to_string()));
         assert_eq!(default.tools.max_parallel_subagents, 32);
         assert!(default.integration.auto_commit);
         assert!(!default.integration.auto_ready);
