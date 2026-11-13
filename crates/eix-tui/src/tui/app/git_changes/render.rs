@@ -673,7 +673,7 @@ pub(super) fn commit_line(
         "  "
     };
     let date = truncate(&row.date, width / 3);
-    let hash_width = glyphs::width(marker) + row.short.chars().count() + 1;
+    let hash_width = glyphs::width(marker) + glyphs::width(&row.short) + 1;
     let date_width = glyphs::width(date.as_str()) + usize::from(!date.is_empty());
     let room = width.saturating_sub(hash_width + date_width).max(1);
     let mut spans = Vec::with_capacity(4);

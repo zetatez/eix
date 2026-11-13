@@ -1728,7 +1728,8 @@ impl App {
                             // The daemon still considered the turn busy (the
                             // completion notification and the turns map race).
                             // Put it back at the head and retry on the next tick.
-                            self.queues.entry(session_id).or_default().push_front(
+                            self.queues.entry(session_id).or_default().insert(
+                                0,
                                 transcript::QueuedPrompt {
                                     text,
                                     cancelled: false,

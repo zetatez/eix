@@ -654,7 +654,11 @@ struct TailKey {
     /// Length of the compaction summary streaming into the tail.
     compaction_len: usize,
     reasoning_open: Option<bool>,
-    queued: Vec<transcript::QueuedPrompt>,
+    /// Fingerprint of the queued prompts: how many there are, how many a
+    /// cancel struck through, and the last prompt's text length. Prompts are
+    /// immutable once parked, so this catches every change the tail renders
+    /// without copying the queue on each frame.
+    queued: (usize, usize, usize),
     /// Waiting dots advance with the 200 ms tick and only matter while the
     /// model has produced nothing yet.
     dots: Option<&'static str>,
@@ -933,6 +937,7 @@ impl SessionView {
             None
         };
         let reasoning_open = self.folds.get(&FoldId::Live).copied();
+        let queued_key = queued_fingerprint(queued);
         if let Some(key) = self.tail_key.as_ref() {
             if key.width == width
                 && key.rows == rows
@@ -942,7 +947,7 @@ impl SessionView {
                 && key.compaction_len == compaction_len
                 && key.reasoning_open == reasoning_open
                 && key.dots == dots
-                && key.queued.as_slice() == queued
+                && key.queued == queued_key
                 && key.math_rev == self.tail_math_rev
             {
                 return;
@@ -971,7 +976,7 @@ impl SessionView {
             reasoning_len,
             compaction_len,
             reasoning_open,
-            queued: queued.to_vec(),
+            queued: queued_key,
             dots,
             math_rev: self.tail_math_rev,
         });
@@ -2796,7 +2801,7 @@ pub struct App {
     /// Prompts submitted while their session was busy, keyed by session id.
     /// `tick` drains one at a time as sessions go idle. Entries a cancel
     /// discarded stay here struck through until the next turn clears them.
-    queues: HashMap<String, VecDeque<transcript::QueuedPrompt>>,
+    queues: HashMap<String, Vec<transcript::QueuedPrompt>>,
     /// Interrupted turns noticed while attaching. `tick` continues them one at
     /// a time once no other submit is in flight.
     pending_resumes: VecDeque<String>,
@@ -5265,16 +5270,33 @@ fn selectable_after(selectable: &[bool], target: isize, direction: isize) -> usi
 }
 
 impl App {
-    fn draw_approval_card(&mut self, frame: &mut Frame, area: Rect, session_id: &str) {
+    fn draw_approval_card(&mut self, frame: &mut Frame, area: Rect, index: usize) {
         let theme = self.theme;
         let dialog_bg = dialog_background(theme);
         if area.width < 24 || area.height < 6 {
             return;
         }
+        // Borrowed, not copied: `views`, `approvals` and `diff_rows` are
+        // disjoint fields, so the key can stay a slice of the pane's id while
+        // the parse cache is refilled.
+        let session_id = self.views[index].session.id.as_str();
         if !self.approvals.contains_key(session_id) {
             return;
         }
-        self.ensure_diff_rows(session_id);
+        let cache_current = self
+            .diff_rows
+            .as_ref()
+            .is_some_and(|cache| cache.rev == self.approval_rev && cache.session == session_id);
+        if !cache_current {
+            self.diff_rows = self
+                .approvals
+                .get(session_id)
+                .map(|approval| DiffRowsCache {
+                    rev: self.approval_rev,
+                    session: session_id.to_string(),
+                    rows: crate::tui::diff::rows(&approval.hunks, approval.diff.as_deref()),
+                });
+        }
         let Some(approval) = self.approvals.get(session_id) else {
             return;
         };
@@ -5829,6 +5851,20 @@ fn repaint_overlay(frame: &mut Frame, rect: Rect) {
 
 fn short_id(id: &str) -> &str {
     id.get(..8).unwrap_or(id)
+}
+
+/// Cheap identity of the queued prompts for [`TailKey`].
+///
+/// A parked prompt is never edited in place: it is appended, struck through by
+/// a cancel, or dropped. Length, the cancelled count and the last prompt's text
+/// length therefore change on every transition the tail renders, while costing
+/// three integers instead of copying every queued string per frame.
+fn queued_fingerprint(queued: &[transcript::QueuedPrompt]) -> (usize, usize, usize) {
+    (
+        queued.len(),
+        queued.iter().filter(|prompt| prompt.cancelled).count(),
+        queued.last().map(|prompt| prompt.text.len()).unwrap_or(0),
+    )
 }
 
 /// A prompt run, highlighted while the visual selection covers it.

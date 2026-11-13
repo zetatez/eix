@@ -79,14 +79,12 @@ fn append_node(out: &mut String, node: &eix_core::UiNode, plugin: &str, id: &str
             }
         }
         eix_core::UiNode::Table { columns, rows } => {
-            let mut widths: Vec<usize> = columns
-                .iter()
-                .map(|column| column.chars().count())
-                .collect();
+            let mut widths: Vec<usize> =
+                columns.iter().map(|column| glyphs::width(column)).collect();
             for row in rows {
                 for (index, cell) in row.iter().enumerate() {
                     if let Some(width) = widths.get_mut(index) {
-                        *width = (*width).max(cell.chars().count());
+                        *width = (*width).max(glyphs::width(cell));
                     }
                 }
             }
@@ -95,7 +93,7 @@ fn append_node(out: &mut String, node: &eix_core::UiNode, plugin: &str, id: &str
                 for (index, cell) in row.iter().enumerate() {
                     let width = widths.get(index).copied().unwrap_or(0);
                     out.push_str(cell);
-                    out.push_str(&" ".repeat(width.saturating_sub(cell.chars().count()) + 2));
+                    out.push_str(&" ".repeat(width.saturating_sub(glyphs::width(cell)) + 2));
                 }
                 out.push('\n');
             };
@@ -225,5 +223,67 @@ fn field_value(field: &eix_core::UiField) -> String {
         field.placeholder.clone()
     } else {
         value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(columns: &[&str], rows: &[&[&str]]) -> String {
+        render_ui_node(
+            &eix_core::UiNode::Table {
+                columns: columns.iter().map(|cell| cell.to_string()).collect(),
+                rows: rows
+                    .iter()
+                    .map(|row| row.iter().map(|cell| cell.to_string()).collect())
+                    .collect(),
+            },
+            "plugin",
+            "panel",
+        )
+    }
+
+    /// Display column where the cell introduced by `marker` starts.
+    ///
+    /// Rows are trimmed at the right, so equal line widths prove nothing; the
+    /// column a cell starts on is what a char-count width gets wrong.
+    fn cell_start(line: &str, marker: &str) -> usize {
+        let at = line
+            .find(marker)
+            .unwrap_or_else(|| panic!("{marker:?} missing from {line:?}"));
+        glyphs::width(&line[..at])
+    }
+
+    #[test]
+    fn a_cjk_cell_widens_its_column_by_display_width() {
+        // `名前` is two characters but four cells; `name` is four cells in four
+        // characters. Counting characters sizes the column at 2, so the ASCII
+        // row starts its second cell two cells left of the header's.
+        let rendered = table(&["名前", "H"], &[&["name", "R"]]);
+        let lines: Vec<&str> = rendered.lines().collect();
+        assert_eq!(
+            cell_start(lines[0], "H"),
+            cell_start(lines[2], "R"),
+            "a wide header and a wide row cell must put column two on one cell:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn a_mixed_table_keeps_its_columns_aligned() {
+        let rendered = table(
+            &["id", "名前", "n"],
+            &[&["1", "値", "x"], &["22", "ascii", "y"]],
+        );
+        let lines: Vec<&str> = rendered.lines().collect();
+        let starts = [
+            cell_start(lines[0], "n"),
+            cell_start(lines[2], "x"),
+            cell_start(lines[3], "y"),
+        ];
+        assert!(
+            starts.windows(2).all(|pair| pair[0] == pair[1]),
+            "column three must start on one cell in every row: {starts:?}\n{rendered}"
+        );
     }
 }

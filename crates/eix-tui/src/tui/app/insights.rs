@@ -665,7 +665,7 @@ pub(super) fn report(data: &Data, theme: Theme, width: usize) -> Vec<Line<'stati
         let tail_col = data
             .tools
             .iter()
-            .map(|tool| duration(tool.ms).chars().count())
+            .map(|tool| glyphs::width(&duration(tool.ms)))
             .max()
             .unwrap_or(1);
         let (name_col, bars) = ranked_columns(width, tail_col, roomy);

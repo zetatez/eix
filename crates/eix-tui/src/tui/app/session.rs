@@ -597,7 +597,7 @@ impl App {
         tx: &UnboundedSender<Command>,
     ) {
         let queue = self.queues.entry(session_id.clone()).or_default();
-        queue.push_back(transcript::QueuedPrompt {
+        queue.push(transcript::QueuedPrompt {
             text: text.to_string(),
             cancelled: false,
         });
@@ -641,14 +641,10 @@ impl App {
         else {
             return;
         };
-        let Some(text) = self
-            .queues
-            .get_mut(&session_id)
-            .and_then(|queue| queue.remove(index))
-            .map(|prompt| prompt.text)
-        else {
+        let Some(queue) = self.queues.get_mut(&session_id) else {
             return;
         };
+        let text = queue.remove(index).text;
         self.send_prompt(&session_id, &text, tx, false, Vec::new());
     }
 
@@ -664,11 +660,13 @@ impl App {
     /// edit or resend it, including rows a cancel struck through.
     pub(super) fn take_queued(&mut self, session_id: &str, index: usize) -> Option<(String, bool)> {
         let queue = self.queues.get_mut(session_id)?;
-        let prompt = queue.remove(index)?;
+        let prompt = queue.get(index)?;
+        let prompt = (prompt.text.clone(), prompt.cancelled);
+        queue.remove(index);
         if queue.is_empty() {
             self.queues.remove(session_id);
         }
-        Some((prompt.text, prompt.cancelled))
+        Some(prompt)
     }
 
     /// Cancel discards everything parked behind `session_id`. The texts stay in
@@ -698,10 +696,13 @@ impl App {
             self.queues
                 .entry(session_id.to_string())
                 .or_default()
-                .push_front(transcript::QueuedPrompt {
-                    text,
-                    cancelled: true,
-                });
+                .insert(
+                    0,
+                    transcript::QueuedPrompt {
+                        text,
+                        cancelled: true,
+                    },
+                );
             dropped += 1;
         }
         dropped

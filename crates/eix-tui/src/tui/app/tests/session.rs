@@ -1357,3 +1357,61 @@ fn fork_with_a_name_still_forks_everything() {
         } if name == "feature"
     )));
 }
+
+#[test]
+fn the_queued_fingerprint_tracks_only_real_changes() {
+    let prompt = |text: &str, cancelled: bool| crate::tui::transcript::QueuedPrompt {
+        text: text.to_string(),
+        cancelled,
+    };
+
+    // Same content, separately built: the tail key must not churn.
+    let first = vec![prompt("a", false), prompt("bb", false)];
+    let second = vec![prompt("a", false), prompt("bb", false)];
+    assert_eq!(
+        queued_fingerprint(&first),
+        queued_fingerprint(&second),
+        "identical queues must compare equal"
+    );
+
+    // Appending changes the fingerprint, so the tail re-renders.
+    let mut grown = first.clone();
+    grown.push(prompt("ccc", false));
+    assert_ne!(queued_fingerprint(&first), queued_fingerprint(&grown));
+
+    // A cancel strikes a prompt through in place; the count catches it even
+    // though the queue is the same length.
+    let mut cancelled = first.clone();
+    cancelled[0].cancelled = true;
+    assert_ne!(queued_fingerprint(&first), queued_fingerprint(&cancelled));
+
+    // An empty queue has its own identity and never equals a non-empty one.
+    assert_eq!(queued_fingerprint(&[]), (0, 0, 0));
+    assert_ne!(queued_fingerprint(&[]), queued_fingerprint(&first));
+}
+
+#[test]
+fn an_unchanged_queue_does_not_rebuild_the_tail() {
+    let mut app = app_with_panes(&["s1"]);
+    app.views[0].session.status = SessionStatus::Running;
+    let queued = vec![crate::tui::transcript::QueuedPrompt {
+        text: "later".into(),
+        cancelled: false,
+    }];
+
+    app.views[0].ensure_tail(40, 10, app.theme, 0, &queued);
+    let first = app.views[0].tail.lines.len();
+
+    // Same inputs, borrowed slice rebuilt from the same source: the cache key
+    // matches, so `ensure_tail` returns before re-rendering.
+    let again = vec![crate::tui::transcript::QueuedPrompt {
+        text: "later".into(),
+        cancelled: false,
+    }];
+    app.views[0].ensure_tail(40, 10, app.theme, 0, &again);
+    assert_eq!(
+        app.views[0].tail.lines.len(),
+        first,
+        "an unchanged queue must not grow the tail"
+    );
+}

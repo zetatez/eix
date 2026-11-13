@@ -1337,7 +1337,7 @@ fn cancelling_a_turn_discards_its_queue_and_keeps_it_struck_through() {
         &tx,
     );
     assert!(
-        app.queues.get("s1").is_none_or(VecDeque::is_empty),
+        app.queues.get("s1").is_none_or(Vec::is_empty),
         "a new turn clears the cancelled rows"
     );
 }

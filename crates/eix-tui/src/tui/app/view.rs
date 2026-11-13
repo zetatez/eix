@@ -429,11 +429,10 @@ impl App {
             return;
         }
         let focused = index == self.focused;
-        let session_id = self.views[index].session.id.clone();
         let attention = !focused
             && (self.views[index].session.status.needs_attention()
-                || self.approvals.contains_key(&session_id)
-                || self.inputs.contains_key(&session_id));
+                || self.approvals.contains_key(&self.views[index].session.id)
+                || self.inputs.contains_key(&self.views[index].session.id));
         let unread = !focused && self.views[index].unread;
         let theme = self.theme;
         let borders = match self.effective_layout(area) {
@@ -496,12 +495,15 @@ impl App {
         // is safe even though the budget is process-global.
         math_image::set_viewport_rows(image_rows);
         self.views[index].ensure_history(inner_width.max(1), image_rows, theme);
-        let queued: Vec<transcript::QueuedPrompt> = self
+        // Borrow the queue instead of copying it: `queues` and `views` are
+        // separate fields, so the tail can read one while the view is drawn.
+        let queued = self
             .queues
-            .get(&session_id)
-            .map(|queue| queue.iter().cloned().collect())
-            .unwrap_or_default();
-        self.views[index].ensure_tail(inner_width.max(1), image_rows, theme, self.tick, &queued);
+            .get(&self.views[index].session.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let tick = self.tick;
+        self.views[index].ensure_tail(inner_width.max(1), image_rows, theme, tick, queued);
         let history_len = self.views[index]
             .history_cache
             .as_ref()
@@ -557,7 +559,7 @@ impl App {
                         self.pending_history = view
                             .events
                             .first()
-                            .map(|event| (session_id.clone(), event.seq));
+                            .map(|event| (view.session.id.clone(), event.seq));
                     } else {
                         view.history_jump = None;
                         self.status = format!("e{seq} is no longer available");
@@ -579,7 +581,7 @@ impl App {
             {
                 view.events
                     .first()
-                    .map(|event| (session_id.clone(), event.seq))
+                    .map(|event| (view.session.id.clone(), event.seq))
             } else {
                 None
             }
@@ -615,7 +617,7 @@ impl App {
             highlight_selection_window(&mut lines, &selection, scroll);
         }
         if let Some(search) = self.transcript_search.as_ref() {
-            if search.session_id == session_id {
+            if search.session_id == self.views[index].session.id {
                 for (offset, line) in lines.iter_mut().enumerate() {
                     let absolute = scroll + offset;
                     if !search.matches.contains(&absolute) {
@@ -770,13 +772,21 @@ impl App {
         // otherwise frozen on the last attempt's tail. It sits inside the
         // transcript, above the border, so it reads as part of the turn
         // without becoming one of its lines.
-        if let Some(retry) = self.retries.get(&session_id) {
+        if let Some(retry) = self.retries.get(self.views[index].session.id.as_str()) {
             draw_retry_banner(frame, pane_inner, retry, theme);
         }
 
         if focused {
-            self.draw_approval_card(frame, area, &session_id);
-            if let Some(pending) = self.inputs.get(&session_id) {
+            // Keyed by pane index, not by a copied id: the card lookup borrows
+            // `views` and the cache update borrows `card_diff`, which are
+            // disjoint fields, so nothing has to own the id per frame.
+            if self
+                .approvals
+                .contains_key(self.views[index].session.id.as_str())
+            {
+                self.draw_approval_card(frame, area, index);
+            }
+            if let Some(pending) = self.inputs.get(self.views[index].session.id.as_str()) {
                 draw_input_card(frame, area, pending, theme);
             }
         }
