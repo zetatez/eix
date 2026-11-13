@@ -713,4 +713,99 @@ mod tests {
         assert!(session.cwd_matches(&cwd));
         assert!(!session.cwd_matches(&std::env::temp_dir().join("eix-other-cwd")));
     }
+
+    /// Every enum's `FromStr` and its serde name must agree.
+    ///
+    /// The `FromStr` impls are written by hand and serde's names come from the
+    /// derive, so renaming a variant on one side only would silently split DB
+    /// parsing from wire parsing. Rather than threading a shared table through
+    /// serde (which needs a hand-written `Serialize` per enum and would lose the
+    /// `rename_all` declaration), the invariant is enforced here: for the full
+    /// variant set, the serde name, `as_str()` and `FromStr` all agree.
+    #[test]
+    fn every_enum_parses_its_serde_name_and_its_own_label() {
+        macro_rules! agree {
+            ($ty:ty, [$($variant:expr),+ $(,)?]) => {{
+                let all: &[$ty] = &[$($variant),+];
+                for variant in all {
+                    let name = serde_json::to_value(variant)
+                        .expect("serde serialises the variant")
+                        .as_str()
+                        .expect("the serde name is a string")
+                        .to_string();
+                    assert_eq!(
+                        variant.as_str(),
+                        name,
+                        "{}: as_str and the serde name disagree",
+                        std::any::type_name::<$ty>()
+                    );
+                    assert_eq!(
+                        name.parse::<$ty>().ok().as_ref(),
+                        Some(variant),
+                        "{name:?} does not parse back to the variant it names"
+                    );
+                    // And the wire form round-trips through serde too.
+                    let decoded: $ty =
+                        serde_json::from_str(&format!("\"{name}\"")).expect("serde parses it");
+                    assert_eq!(&decoded, variant, "{name:?} does not decode");
+                }
+            }};
+        }
+
+        agree!(
+            SessionStatus,
+            [
+                SessionStatus::Idle,
+                SessionStatus::Running,
+                SessionStatus::AwaitingApproval,
+                SessionStatus::AwaitingInput,
+                SessionStatus::Error,
+                SessionStatus::Paused,
+            ]
+        );
+        agree!(
+            InterruptPolicy,
+            [
+                InterruptPolicy::Always,
+                InterruptPolicy::Focused,
+                InterruptPolicy::Never,
+            ]
+        );
+        agree!(
+            SessionOrigin,
+            [
+                SessionOrigin::User,
+                SessionOrigin::Fork,
+                SessionOrigin::Agent,
+            ]
+        );
+        agree!(
+            SessionMode,
+            [
+                SessionMode::Chat,
+                SessionMode::Plan,
+                SessionMode::Build,
+                SessionMode::Auto,
+                SessionMode::Full,
+            ]
+        );
+        agree!(
+            IntegrationStatus,
+            [
+                IntegrationStatus::Pending,
+                IntegrationStatus::Ready,
+                IntegrationStatus::Syncing,
+                IntegrationStatus::Rebasing,
+                IntegrationStatus::Repairing,
+                IntegrationStatus::Testing,
+                IntegrationStatus::Merging,
+                IntegrationStatus::Merged,
+                IntegrationStatus::Retrying,
+            ]
+        );
+        agree!(
+            NameSource,
+            [NameSource::Initial, NameSource::Auto, NameSource::Manual,]
+        );
+    }
 }

@@ -4876,6 +4876,78 @@ mod tests {
         assert!(config.lsp.auto_install);
     }
 
+    /// The shipped template and the config reference must agree.
+    ///
+    /// Three places carry the same defaults by hand: this file, the template and
+    /// `docs/config.md`. This pins the two that are meant to be one-to-one: every
+    /// key the template sets under a documented table has a reference row, and
+    /// every qualified reference row names a key the template ships.
+    ///
+    /// Limitation: a default that exists only in `Config::default()` and in
+    /// neither the template nor the reference is invisible here. The template is
+    /// what an operator copies, so it is the surface this test treats as the
+    /// source of truth.
+    #[test]
+    fn the_template_and_the_config_reference_document_the_same_keys() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let template = std::fs::read_to_string(root.join("config.tmpl.toml"))
+            .expect("config.tmpl.toml ships with the workspace");
+        let docs = std::fs::read_to_string(root.join("docs/config.md"))
+            .expect("docs/config.md ships with the workspace");
+        let parsed: toml::Value = toml::from_str(&template).expect("the template is valid TOML");
+
+        // Tables the reference documents field by field. The rest are described
+        // in prose or on their own page (`[keys]`, `[lsp.servers.*]`, `[voice]`,
+        // `[integration]`), where a bare name match would assert nothing.
+        const TABLED: [&str; 6] = [
+            "compations",
+            "projects",
+            "provider_runtime",
+            "providers.llmgate",
+            "session",
+            "tools",
+        ];
+
+        for table in TABLED {
+            let value = table
+                .split('.')
+                .try_fold(&parsed, |value, part| value.get(part))
+                .unwrap_or_else(|| panic!("the template has no [{table}] table"));
+            for key in value.as_table().expect("a table").keys() {
+                assert!(
+                    docs.contains(&format!("`{key}`")),
+                    "{table}.{key} ships in config.tmpl.toml but docs/config.md has no row for it"
+                );
+            }
+        }
+
+        // The other direction: a qualified row must name a key the template
+        // really ships, so a renamed option cannot leave a stale row behind.
+        // `compations.<key>` is the documented placeholder, not a real option.
+        for line in docs.lines().filter(|line| line.starts_with("| `")) {
+            let rest = line.trim_start_matches("| `");
+            let Some(end) = rest.find('`') else {
+                continue;
+            };
+            let key = &rest[..end];
+            let Some((table, leaf)) = key.rsplit_once('.') else {
+                continue;
+            };
+            if !TABLED.contains(&table) || leaf == "<key>" {
+                continue;
+            }
+            let present = table
+                .split('.')
+                .try_fold(&parsed, |value, part| value.get(part))
+                .and_then(|value| value.get(leaf))
+                .is_some();
+            assert!(
+                present,
+                "docs/config.md documents {key} but config.tmpl.toml has no such key"
+            );
+        }
+    }
+
     #[test]
     fn the_retired_sidebar_table_still_sets_the_git_changes_window() {
         let config: Config =

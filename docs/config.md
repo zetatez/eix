@@ -290,6 +290,7 @@ max_resume_attempts = 1    # restarts may re-queue the same task this many times
 
 | Key                   | Default | Meaning                                                            |
 | ---                   | ---     | ---                                                                |
+| `task_timeout_secs`   | `0`     | Cancel a task whose worker turn runs longer than this; `0` is off   |
 | `resume_on_restart`   | `true`  | Re-queue tasks that were running when the daemon died              |
 | `max_resume_attempts` | `1`     | Restart re-queues allowed per task before it is marked failed      |
 
