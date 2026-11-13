@@ -923,16 +923,20 @@ version = "0.0.0"
 name = "eix-core"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "dirs",
  "regex",
+ "reqwest",
  "ring",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
+ "tokio",
  "toml",
  "toml_edit 0.22.27",
+ "uuid",
 ]
 
 [[package]]
@@ -998,7 +1002,6 @@ dependencies = [
  "crossterm 0.28.1",
  "dirs",
  "eix-core",
- "eixd",
  "futures-util",
  "image",
  "libc",

@@ -15,9 +15,9 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::McpServerConfig;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use eix_core::McpServerConfig;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, WWW_AUTHENTICATE};
 use reqwest::Url;
 use serde::{Deserialize, Serialize};

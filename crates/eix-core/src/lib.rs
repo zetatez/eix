@@ -6,13 +6,16 @@
 
 pub mod agents;
 pub mod asr;
+pub mod auth;
 pub mod commands;
 pub mod compat;
 pub mod config;
 pub mod context;
 pub mod event;
+pub mod log;
 pub mod message;
 pub mod model_meta;
+pub mod oauth;
 pub mod opener;
 pub mod picker;
 pub mod plugin;

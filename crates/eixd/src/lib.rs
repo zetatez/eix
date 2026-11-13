@@ -8,20 +8,17 @@
 
 pub mod api_catalog;
 pub mod asr;
-pub mod auth;
 pub mod blob;
 pub mod classifier;
 pub mod context;
 pub mod context_limits;
 pub mod http;
 pub mod integration;
-pub mod log;
 pub mod lsp;
 mod lsp_install;
 pub mod mcp;
 pub mod memory;
 pub mod model_catalog;
-pub mod oauth;
 pub mod permissions;
 pub mod picker;
 pub mod plugin;
@@ -35,5 +32,14 @@ pub mod staging;
 pub mod store;
 pub mod tools;
 pub mod worktree;
+
+// Credential storage and leveled logging live in `eix-core` so a frontend can
+// read them without linking the daemon. Re-exported here so the daemon's own
+// `crate::auth` / `crate::oauth` / `crate::log_info!` paths keep working and
+// there is exactly one implementation.
+pub use eix_core::auth;
+pub use eix_core::log;
+pub use eix_core::oauth;
+pub use eix_core::{log_debug, log_error, log_info, log_warn};
 
 pub use server::run;

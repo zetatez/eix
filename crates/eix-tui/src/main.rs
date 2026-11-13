@@ -2461,7 +2461,7 @@ if __name__ == "__main__":
 "#;
 
 async fn mcp_command(cli: &Cli, cmd: McpCmd) -> Result<()> {
-    let store = eixd::oauth::Store::new(cli.data_dir.join("oauth").join("mcp"));
+    let store = eix_core::oauth::Store::new(cli.data_dir.join("oauth").join("mcp"));
     match cmd {
         McpCmd::Auth { server, no_browser } => {
             let config = Config::load(cli.config_path.as_deref())?;
@@ -2474,7 +2474,7 @@ async fn mcp_command(cli: &Cli, cmd: McpCmd) -> Result<()> {
                 );
             }
             let token = store
-                .authorize(&server, spec, eixd::oauth::AuthOptions { no_browser })
+                .authorize(&server, spec, eix_core::oauth::AuthOptions { no_browser })
                 .await?;
             println!(
                 "authorized {server}; token saved to {}",
@@ -2500,7 +2500,7 @@ async fn mcp_command(cli: &Cli, cmd: McpCmd) -> Result<()> {
 /// Store an API key or run OAuth for one provider, and inspect credentials.
 /// The daemon reads the credential files on demand, so no reload is required.
 async fn auth_command(cli: &Cli, cmd: AuthCmd) -> Result<()> {
-    let store = eixd::auth::Store::under_data_dir(&cli.data_dir);
+    let store = eix_core::auth::Store::under_data_dir(&cli.data_dir);
     let config = Config::load(cli.config_path.as_deref())?;
     match cmd {
         AuthCmd::Login {
@@ -2597,7 +2597,7 @@ async fn auth_command(cli: &Cli, cmd: AuthCmd) -> Result<()> {
 
 /// Same precedence as the daemon: inline key, environment, then the store.
 fn credential_source(
-    store: &eixd::auth::Store,
+    store: &eix_core::auth::Store,
     key: &str,
     spec: &eix_core::ProviderConfig,
 ) -> (bool, String) {
@@ -2619,8 +2619,8 @@ fn credential_source(
         Ok(Some(credential)) if credential.available() => (
             true,
             match credential.kind {
-                eixd::auth::CredentialKind::ApiKey => "store:api-key",
-                eixd::auth::CredentialKind::OAuth => "store:oauth",
+                eix_core::auth::CredentialKind::ApiKey => "store:api-key",
+                eix_core::auth::CredentialKind::OAuth => "store:oauth",
             }
             .to_string(),
         ),
@@ -2771,7 +2771,7 @@ async fn model_command(cli: &Cli, cmd: ModelCmd) -> Result<()> {
 /// A preset supplies the endpoint, protocol and a suggested model, so the
 /// common case is one command plus the key.
 async fn provider_command(cli: &Cli, cmd: ProviderCmd) -> Result<()> {
-    let store = eixd::auth::Store::under_data_dir(&cli.data_dir);
+    let store = eix_core::auth::Store::under_data_dir(&cli.data_dir);
     let config = Config::load(cli.config_path.as_deref())?;
     match cmd {
         ProviderCmd::Presets { json } => {
