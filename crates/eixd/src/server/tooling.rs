@@ -1596,7 +1596,11 @@ impl Daemon {
         // an explicit ask rule) there may still be remembered for the session
         // so the same request does not come back every turn. Other modes keep
         // the one-shot gate for anything that had to force an ask.
-        let allow_always = decision.risk.level <= eix_core::RiskLevel::Medium
+        // A card raised by `approval = "ask"` is answered once: the policy said
+        // every unruled request needs a human, so offering "always" here would
+        // quietly turn the policy off for the rest of the session.
+        let allow_always = config.tools.approval != eix_core::ApprovalPolicy::Ask
+            && decision.risk.level <= eix_core::RiskLevel::Medium
             && (!decision.force_ask || mode.allows_unruled_asks());
         let risk_categories: Vec<String> = decision
             .risk
@@ -1604,6 +1608,13 @@ impl Daemon {
             .iter()
             .map(|category| category.as_str().to_string())
             .collect();
+        // The card must say why a request the mode would allow is still asking.
+        // The policy reason is the only one that is not a risk finding, so it
+        // goes last and only when the policy is what raised the card.
+        let mut reasons = decision.risk.reasons.clone();
+        if config.tools.approval == eix_core::ApprovalPolicy::Ask {
+            reasons.push(decision.reason.clone());
+        }
         let scopes = if allow_always {
             vec![
                 "once".to_string(),
@@ -1649,7 +1660,7 @@ impl Daemon {
                     hunks: hunks.clone(),
                     risk: decision.risk.level.as_str().to_string(),
                     risk_categories: risk_categories.clone(),
-                    reasons: decision.risk.reasons.clone(),
+                    reasons,
                     rule: decision.rule_id().map(str::to_string),
                     rule_source: decision.rule_source().as_str().to_string(),
                     sandbox,

@@ -171,6 +171,7 @@ max_output_bytes = 20000
 command_timeout_secs = 60
 max_parallel_subagents = 32          # 2/4/8/16/32/64/128/256
 sandbox = "auto"                     # auto | required | off
+approval = "auto"                    # auto | ask | deny; ask keeps a card even in full mode
 sandbox_network = false
 snapshots = true
 # sandbox_read_paths = ["~/.cargo", "~/.rustup", "~/.cache", "~/.npm"]

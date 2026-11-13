@@ -34,8 +34,8 @@ pub use agents::{find_agent, load_agents, AgentRole, AgentSpec};
 pub use commands::{expand as expand_command, load_commands, CustomCommand};
 pub use config::{
     load_cli_config, models_endpoint, normalize_theme_name, subagent_concurrency_supported,
-    theme_name_is_inherit, theme_preset, CliConfig, CompatConfig, Config, ConfigError,
-    ContextConfig, CustomTheme, FormatterConfig, FormattersConfig, GitChangesConfig,
+    theme_name_is_inherit, theme_preset, ApprovalPolicy, CliConfig, CompatConfig, Config,
+    ConfigError, ContextConfig, CustomTheme, FormatterConfig, FormattersConfig, GitChangesConfig,
     GitChangesPosition, GlyphMode, ImagesConfig, IntegrationConfig, LspConfig, LspServerConfig,
     MathConfig, McpConfig, McpServerConfig, MermaidConfig, ModelConfig, ModelInfo, ModelRole,
     ModelRolesConfig, ModelRoute, NotificationsConfig, PermissionAction, PermissionRule,

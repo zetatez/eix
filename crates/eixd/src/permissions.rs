@@ -17,7 +17,9 @@ use std::path::Path;
 use eix_core::risk::{
     assess_command, assess_read_path, assess_write_path, RiskAssessment, RiskCategory, RiskLevel,
 };
-use eix_core::{Config, PermissionAction, PermissionRule, RuleSource, SandboxMode, SessionMode};
+use eix_core::{
+    ApprovalPolicy, Config, PermissionAction, PermissionRule, RuleSource, SandboxMode, SessionMode,
+};
 use serde_json::Value;
 
 /// Internal capability ceiling derived from [`SessionMode`]. Not part of the
@@ -533,6 +535,23 @@ pub fn decide(
         && !risk.hard_deny
         && risk.level <= RiskLevel::Medium;
     let (action, force_ask, reason) = match default {
+        // The approval policy is orthogonal to the mode and is consulted before
+        // it: `ask` keeps the request even when the mode would allow it, and
+        // `deny` refuses it. `auto` (the default) falls through to the mode
+        // arms below, so an unset key changes nothing.
+        PermissionAction::Ask if config.tools.approval == ApprovalPolicy::Ask => (
+            PermissionAction::Ask,
+            true,
+            format!(
+                "approval policy is `ask`; {} would allow this request",
+                capability_label(capability)
+            ),
+        ),
+        PermissionAction::Ask if config.tools.approval == ApprovalPolicy::Deny => (
+            PermissionAction::Deny,
+            false,
+            "approval policy `deny` refuses unruled requests".to_string(),
+        ),
         PermissionAction::Ask if workspace_edit => (
             PermissionAction::Allow,
             false,
@@ -573,6 +592,19 @@ pub fn decide(
                 .cloned()
                 .unwrap_or_else(|| "runs inside the sandbox".to_string()),
         ),
+        PermissionAction::Sandbox if config.tools.approval == ApprovalPolicy::Ask => (
+            PermissionAction::Ask,
+            true,
+            format!(
+                "approval policy is `ask`; {} would run this unsandboxed",
+                capability_label(capability)
+            ),
+        ),
+        PermissionAction::Sandbox if config.tools.approval == ApprovalPolicy::Deny => (
+            PermissionAction::Deny,
+            false,
+            "approval policy `deny` refuses unruled requests".to_string(),
+        ),
         PermissionAction::Sandbox if mode.allows_unsandboxed_exec() => (
             PermissionAction::Allow,
             false,
@@ -599,6 +631,19 @@ fn auto_allow_reason(mode: SessionMode) -> String {
     match mode {
         SessionMode::Full => "session mode full allows unruled asks".to_string(),
         _ => "session mode allows unruled asks".to_string(),
+    }
+}
+
+/// The capability a request would use, named for a card's "why it asks" line.
+///
+/// `approval = "ask"` overrides a capability that would otherwise allow the
+/// request, so the card has to say which capability is being handed out.
+fn capability_label(capability: Capability) -> &'static str {
+    match capability {
+        Capability::Chat => "chat mode",
+        Capability::ReadOnly => "read-only mode",
+        Capability::WorkspaceWrite => "workspace-write mode",
+        Capability::Full => "full mode",
     }
 }
 
@@ -1480,5 +1525,190 @@ mod tests {
         );
         assert_eq!(decision.action, PermissionAction::Ask, "{decision:?}");
         assert!(decision.force_ask);
+    }
+
+    /// `approval = "ask"` keeps a card for a request the mode would allow.
+    ///
+    /// This is the point of the key: `Full` grants the capability (external
+    /// writes, unsandboxed exec) without also granting "never ask".
+    #[test]
+    fn approval_ask_keeps_a_card_that_full_mode_would_have_allowed() {
+        let mut config = config();
+        config.tools.approval = ApprovalPolicy::Ask;
+        for (tool, args) in [
+            ("apply_patch", patch("out.txt")),
+            ("apply_patch", patch("outside.txt")),
+            ("exec_command", json!({"cmd": "git push"})),
+            ("exec_command", json!({"cmd": "rm -f build/out"})),
+        ] {
+            let decision = decide(
+                tool,
+                &args,
+                Path::new("/tmp/eix-perm"),
+                &config,
+                SessionMode::Full,
+                &[],
+                false,
+            );
+            assert_eq!(
+                decision.action,
+                PermissionAction::Ask,
+                "{tool}: {decision:?}"
+            );
+            // The card must not offer "always": the policy asked for a human on
+            // every unruled request, and the daemon refuses to persist one.
+            assert!(decision.force_ask, "{tool}: {decision:?}");
+            // The reason names the policy and the capability it overrides.
+            assert!(
+                decision.reason.contains("approval policy is `ask`"),
+                "{tool}: {}",
+                decision.reason
+            );
+            assert!(
+                decision.reason.contains("full mode"),
+                "{tool}: {}",
+                decision.reason
+            );
+        }
+    }
+
+    /// The default policy is `auto`, so an unset key changes nothing at all.
+    #[test]
+    fn approval_auto_leaves_full_mode_auto_allow_untouched() {
+        let config = config();
+        assert_eq!(config.tools.approval, ApprovalPolicy::Auto);
+        for (tool, args) in [
+            ("apply_patch", patch("out.txt")),
+            ("apply_patch", patch("/tmp/eix-perm-outside.txt")),
+            ("exec_command", json!({"cmd": "git push"})),
+            ("exec_command", json!({"cmd": "rm -f build/out"})),
+        ] {
+            let decision = decide(
+                tool,
+                &args,
+                Path::new("/tmp/eix-perm"),
+                &config,
+                SessionMode::Full,
+                &[],
+                false,
+            );
+            assert_eq!(
+                decision.action,
+                PermissionAction::Allow,
+                "{tool}: {decision:?}"
+            );
+        }
+    }
+
+    /// An explicit `allow` rule is a decision, not an unruled request, so the
+    /// policy does not turn it back into a card.
+    #[test]
+    fn approval_ask_does_not_reopen_an_explicit_allow_rule() {
+        let mut config = config();
+        config.tools.approval = ApprovalPolicy::Ask;
+        config.tools.rules = vec![PermissionRule {
+            tool: "exec_command".into(),
+            command: Some(vec!["git".into(), "push".into()]),
+            action: PermissionAction::Allow,
+            ..PermissionRule::default()
+        }];
+        let decision = decide(
+            "exec_command",
+            &json!({"cmd": "git push origin main"}),
+            cwd(),
+            &config,
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(decision.action, PermissionAction::Allow, "{decision:?}");
+        assert!(decision.rule.is_some(), "{decision:?}");
+    }
+
+    /// A deny rule is unaffected by the policy: it is not an unruled request.
+    #[test]
+    fn approval_ask_does_not_soften_an_explicit_deny_rule() {
+        let mut config = config();
+        config.tools.approval = ApprovalPolicy::Ask;
+        config.tools.rules = vec![PermissionRule {
+            tool: "exec_command".into(),
+            command: Some(vec!["git".into(), "push".into()]),
+            action: PermissionAction::Deny,
+            ..PermissionRule::default()
+        }];
+        let decision = decide(
+            "exec_command",
+            &json!({"cmd": "git push origin main"}),
+            cwd(),
+            &config,
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(decision.action, PermissionAction::Deny, "{decision:?}");
+    }
+
+    /// The policy never widens capability: `Chat` still cannot write.
+    #[test]
+    fn approval_policy_does_not_widen_the_capability_ceiling() {
+        let mut config = config();
+        config.tools.approval = ApprovalPolicy::Auto;
+        let decision = decide(
+            "apply_patch",
+            &patch("out.txt"),
+            Path::new("/tmp/eix-perm"),
+            &config,
+            SessionMode::Chat,
+            &[],
+            false,
+        );
+        assert_eq!(decision.action, PermissionAction::Deny, "{decision:?}");
+    }
+
+    /// `deny` refuses an unruled request instead of showing a card.
+    #[test]
+    fn approval_deny_removes_the_card_for_an_unruled_request() {
+        let mut config = config();
+        config.tools.approval = ApprovalPolicy::Deny;
+        let decision = decide(
+            "exec_command",
+            &json!({"cmd": "git push"}),
+            cwd(),
+            &config,
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(decision.action, PermissionAction::Deny, "{decision:?}");
+        assert!(decision.reason.contains("approval policy"), "{decision:?}");
+    }
+
+    /// `Build` and `Auto` keep their own screening with the default policy.
+    #[test]
+    fn approval_auto_leaves_build_and_auto_unchanged() {
+        let config = config();
+        // Build applies an in-workspace edit without a card, as before.
+        let build = decide(
+            "apply_patch",
+            &patch("out.txt"),
+            Path::new("/tmp/eix-perm"),
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(build.action, PermissionAction::Allow, "{build:?}");
+        // Auto still hands an unruled ask to the classifier path rather than
+        // allowing it outright.
+        let auto = decide(
+            "exec_command",
+            &json!({"cmd": "git push"}),
+            cwd(),
+            &config,
+            SessionMode::Auto,
+            &[],
+            false,
+        );
+        assert_eq!(auto.action, PermissionAction::Ask, "{auto:?}");
     }
 }

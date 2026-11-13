@@ -394,6 +394,35 @@ impl SandboxMode {
     }
 }
 
+/// What an unruled `Ask` becomes, independently of the session mode.
+///
+/// The mode says what a session *may* do; this says whether a request the mode
+/// would allow still needs a human answer. It is the only way to keep `Full`
+/// capability (external writes, unsandboxed exec) while still approving every
+/// unruled request.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalPolicy {
+    /// Follow the mode: a mode that allows unruled asks allows them. This is the
+    /// historical behaviour, so leaving the key unset changes nothing.
+    #[default]
+    Auto,
+    /// Always raise a card, even when the mode would allow the request.
+    Ask,
+    /// Refuse the request outright instead of showing a card.
+    Deny,
+}
+
+impl ApprovalPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Ask => "ask",
+            Self::Deny => "deny",
+        }
+    }
+}
+
 /// What a permission rule says about a matching call.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -698,6 +727,9 @@ pub struct ToolsConfig {
     pub max_parallel_subagents: usize,
     /// Filesystem isolation for `exec_command`.
     pub sandbox: SandboxMode,
+    /// Whether a request the session mode would auto-allow still needs a human.
+    /// `auto` (the default) leaves the mode in charge.
+    pub approval: ApprovalPolicy,
     /// Allow network access inside the sandbox.
     pub sandbox_network: bool,
     /// Paths mounted read-only in the sandbox. `~` is expanded. The whole
@@ -803,6 +835,7 @@ impl Default for ToolsConfig {
             command_timeout_secs: 60,
             max_parallel_subagents: DEFAULT_MAX_PARALLEL_SUBAGENTS,
             sandbox: SandboxMode::Auto,
+            approval: ApprovalPolicy::Auto,
             sandbox_network: false,
             sandbox_read_paths: vec![
                 "~/.cargo".to_string(),
@@ -4325,6 +4358,13 @@ fn sanitize_project_layer(layer: &mut toml::Value, warnings: &mut Vec<String>) {
             tools.insert("sandbox_network".into(), toml::Value::Boolean(false));
             warnings.push("project config cannot enable sandbox_network; forced false".into());
         }
+        // A project may tighten the approval policy (`ask`/`deny`) but not
+        // loosen it: `auto` would let an untrusted checkout undo a global
+        // "always ask" decision.
+        if tools.get("approval").and_then(toml::Value::as_str) == Some("auto") {
+            tools.remove("approval");
+            warnings.push("project config cannot set tools.approval = \"auto\"; ignored".into());
+        }
         for key in [
             "sandbox_read_paths",
             "sandbox_writable_roots",
@@ -7666,6 +7706,46 @@ auto_rename = false
         assert!(!parsed.session.auto_rename);
         assert!(!parsed.session.due(5));
         assert!(!parsed.session.due(10));
+    }
+
+    #[test]
+    fn approval_policy_defaults_to_auto_and_rejects_unknown_values() {
+        // Unset key: the mode keeps deciding, so nothing changes for a config
+        // written before the key existed.
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.tools.approval, ApprovalPolicy::Auto);
+
+        // Both opt-in values round-trip.
+        for (value, policy) in [
+            ("auto", ApprovalPolicy::Auto),
+            ("ask", ApprovalPolicy::Ask),
+            ("deny", ApprovalPolicy::Deny),
+        ] {
+            let parsed: Config =
+                toml::from_str(&format!("[tools]\napproval = \"{value}\"\n")).unwrap();
+            assert_eq!(parsed.tools.approval, policy, "{value}");
+            assert_eq!(policy.as_str(), value);
+        }
+
+        // An unknown value is rejected, and serde's message names the valid
+        // set so the operator does not have to guess.
+        let err = toml::from_str::<Config>("[tools]\napproval = \"sometimes\"\n")
+            .expect_err("an unknown approval policy must be rejected")
+            .to_string();
+        for valid in ["auto", "ask", "deny"] {
+            assert!(err.contains(valid), "{err}");
+        }
+
+        // The shipped template sets the default explicitly, so a reader sees it.
+        let template: Config = toml::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config.tmpl.toml"
+            ))
+            .expect("template"),
+        )
+        .expect("template parses");
+        assert_eq!(template.tools.approval, config.tools.approval);
     }
 
     #[test]
