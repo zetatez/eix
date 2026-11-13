@@ -6,7 +6,7 @@
 mod app;
 mod controller;
 mod diff;
-pub(crate) mod doctor;
+pub mod doctor;
 mod editor;
 mod glyphs;
 mod keys;

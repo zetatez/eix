@@ -4,14 +4,28 @@ version.workspace = true
 edition.workspace = true
 license-file.workspace = true
 
+[features]
+default = ["cli"]
+# The `eix` binary's `auth login` and `mcp auth` commands read and write the
+# daemon's credential files, so they link `eixd`. Those stores are daemon-owned
+# (the daemon's provider and MCP code reads the same files), which is why they
+# are not moved into `eix-core`. The library target never touches them, so
+# building it with `--no-default-features` leaves `eixd` out of the graph.
+cli = ["dep:eixd"]
+
+[lib]
+name = "eix_tui"
+path = "src/lib.rs"
+
 [[bin]]
 name = "eix"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
 anyhow = { workspace = true }
 eix-core = { path = "../eix-core" }
-eixd = { path = "../eixd" }
+eixd = { path = "../eixd", optional = true }
 # Keep ratatui on the same crossterm as the rest of the TUI, and skip the
 # backend/underline features we do not use: their weak optional deps would
 # still be locked and would pull in a second sha2/block-buffer generation.

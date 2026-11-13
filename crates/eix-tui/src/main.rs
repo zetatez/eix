@@ -4,9 +4,8 @@
 //! Phase 0 commands are intentionally small: create/list sessions, send a
 //! prompt, stream the answer, inspect the persisted transcript, abort.
 
-mod acp;
-mod client;
-mod tui;
+// The library owns these modules; the binary is a thin CLI over it.
+use eix_tui::{acp, tui};
 
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -29,7 +28,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-use client::{ensure_daemon, Client};
+use eix_tui::client::{ensure_daemon, Client};
 
 #[tokio::main]
 async fn main() -> Result<()> {

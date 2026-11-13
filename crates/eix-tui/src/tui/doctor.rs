@@ -32,7 +32,7 @@ pub(crate) enum Row {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DoctorReport {
+pub struct DoctorReport {
     rows: Vec<Row>,
     warnings: usize,
     label_width: usize,
@@ -53,7 +53,7 @@ pub(crate) struct Palette {
 impl DoctorReport {
     /// Group flat `label value` lines into sections. Values keep their internal
     /// whitespace; only the first run of whitespace separates the label.
-    pub(crate) fn parse(lines: &[String]) -> Self {
+    pub fn parse(lines: &[String]) -> Self {
         let mut buckets: Vec<(&'static str, Vec<(String, String)>)> = SECTIONS
             .iter()
             .map(|section| (*section, Vec::new()))
@@ -145,7 +145,7 @@ impl DoctorReport {
     }
 
     /// CLI rendering with optional ANSI colors.
-    pub(crate) fn ansi(&self, colors: bool) -> String {
+    pub fn ansi(&self, colors: bool) -> String {
         let mut out = String::new();
         for row in &self.rows {
             out.push_str(&self.plain_row(row, colors));
