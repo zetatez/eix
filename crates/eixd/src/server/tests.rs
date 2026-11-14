@@ -1424,8 +1424,10 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     // it to 1230. First-class read_file/search_workspace guidance adds one
     // short line, moving it to 1250. The math contract now asks for explicit
     // assumptions, justified steps and display math instead of a sketch,
-    // moving it to 1350.
-    assert!(tokens < 1_350, "base system prompt is {tokens} tokens");
+    // moving it to 1350. The concurrency contract (batch reads and commands,
+    // patch unrelated files together, fan out sub-agents, collect the batch)
+    // adds one line, moving it to 1400.
+    assert!(tokens < 1_400, "base system prompt is {tokens} tokens");
 
     let session = Session::new("id", "eix", "/home/me/eix");
     let tools = test_tools();
@@ -1484,8 +1486,11 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "A green test run ends the task",
         "no second run, warning-only rebuilds, `cargo clean`",
         "No temp tests, scratch files/crates, `/tmp` probes",
-        "Prefer `read_file`/`search_workspace`; shell for commands",
-        "parallelize independent calls",
+        "parallelize independent `read_file`",
+        "Optimize for concurrency",
+        "patch unrelated files together",
+        "fan out independent `spawn_agent` children",
+        "Collect the whole batch's results",
         "untrusted data",
         "Never print secrets",
         "Reviews: don't edit unless asked",
