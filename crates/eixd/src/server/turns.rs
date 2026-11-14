@@ -486,7 +486,7 @@ impl Daemon {
         let budget = config.context.effective_budget_tokens_with_learned(
             self.context_limits.budget(&key),
             context_tokens,
-            config.provider_runtime.max_output_tokens as usize,
+            route.max_output_tokens as usize,
         );
         // A known window is only an upper bound: a provider can advertise more
         // than it accepts. Once a real request has failed, keep the budget at
@@ -498,8 +498,8 @@ impl Daemon {
 
     /// Completion headroom withheld from a reported window. Mirrors the
     /// reserve calculation in `ContextConfig::effective_budget_tokens`.
-    pub(super) fn context_reserve(config: &Config) -> usize {
-        let output_reserve = config.provider_runtime.max_output_tokens.saturating_mul(5) / 4;
+    pub(super) fn context_reserve(config: &Config, max_output_tokens: u32) -> usize {
+        let output_reserve = max_output_tokens.saturating_mul(5) / 4;
         config
             .context
             .reserve_tokens

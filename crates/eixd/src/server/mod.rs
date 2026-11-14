@@ -137,9 +137,10 @@ const MAX_ANSWER_CONTINUATIONS: u32 = 8;
 
 /// Consecutive continuation rounds that add no visible text. A reasoning model
 /// can spend a whole output budget thinking and still be cut, so one silent
-/// round is worth another attempt (the next one asks it to lower its effort).
-/// Past this the model is not making progress and the cut is marked.
-const MAX_EMPTY_ANSWER_CONTINUATIONS: u32 = 2;
+/// round is worth another attempt (the next one turns reasoning off for
+/// OpenAI-compatible routes). Past this the model is not making progress and
+/// the cut is marked.
+const MAX_EMPTY_ANSWER_CONTINUATIONS: u32 = 3;
 
 /// Bound a worker's final message for wake and board excerpts, marking any cut.
 ///

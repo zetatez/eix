@@ -390,8 +390,6 @@ pub enum StreamDelta<'a> {
 pub struct Provider {
     client: reqwest::Client,
     model: String,
-    /// Completion budget for protocols that require one.
-    max_output_tokens: u32,
     /// API keys and OAuth tokens stored with `eix auth login`.
     credentials: crate::auth::Store,
     /// Random per-provider salt for reversible secret placeholders. It never
@@ -477,7 +475,6 @@ impl Provider {
         Ok(Self {
             client,
             model: config.default_model().to_string(),
-            max_output_tokens: config.provider_runtime.max_output_tokens,
             credentials,
             redaction_salt: uuid::Uuid::new_v4().to_string(),
         })
@@ -567,7 +564,7 @@ impl Provider {
         }
 
         let model = route.model.as_str();
-        let mut body = openai_body(messages, route, tools, self.max_output_tokens)?;
+        let mut body = openai_body(messages, route, tools, route.max_output_tokens)?;
         let response = match self.openai_request(route, &body, cancel).await {
             // Strict gateways reject parameters that other models accept. When
             // the failure names a parameter we added, retry once without it
@@ -751,7 +748,7 @@ impl Provider {
             return Err(ProviderError::Cancelled);
         }
         let model = route.model.as_str();
-        let body = anthropic_body(messages, route, model, tools, self.max_output_tokens)?;
+        let body = anthropic_body(messages, route, model, tools, route.max_output_tokens)?;
         let mut request = self
             .client
             .post(&route.endpoint)
@@ -835,7 +832,7 @@ impl Provider {
             messages,
             model,
             tools,
-            self.max_output_tokens,
+            route.max_output_tokens,
             route.reasoning_effort.as_deref(),
         )?;
         let url = gemini_stream_endpoint(&route.endpoint, model);
@@ -3020,6 +3017,7 @@ mod tests {
             output_cost: None,
             cache_read_cost: None,
             context_tokens: None,
+            max_output_tokens: 8_192,
         }
     }
 
@@ -3150,6 +3148,7 @@ mod tests {
             output_cost: None,
             cache_read_cost: None,
             context_tokens: None,
+            max_output_tokens: 8_192,
         };
         let body = anthropic_body(
             &messages,
@@ -3220,6 +3219,7 @@ mod tests {
             output_cost: None,
             cache_read_cost: None,
             context_tokens: None,
+            max_output_tokens: 8_192,
         };
         let body = anthropic_body(
             &messages,

@@ -809,12 +809,15 @@ system 一行是唯一的例外：系统提示**从不截断**。它描述 agent
   `abort`，不会留下后台工作。事件仍由正常批次路径统一记录。
 - **输出上限截断的纯文本回答**：provider 以 `finish_reason=length` 结束时，正文可能停在句子中间或
   未闭合的 `$$` / 代码围栏里；TUI 会把这段残缺文本当成已完成的 turn 渲染，图就“消失”了。提高
-  `max_output_tokens` 只是推迟同一问题（reasoning 也计入输出预算），daemon 因此**续写**而不是重答：
+  `max_output_tokens` 只是推迟同一问题（reasoning 也计入输出预算；`[[models]]` 可按模型覆盖该值，
+  reasoning 模型应给得比普通 chat 模型更大），daemon 因此**续写**而不是重答：
   把已输出片段作为模型自己的 assistant 消息附加到下一次请求，再给一条 transient 提醒要求“从断点
   继续、不要重复”，让每轮都拿到新的输出预算，客户端流不重置；最终 assistant 消息是各轮片段拼接
   的完整文本。被截断的一轮若把预算花在 reasoning 上（`reasoning_tokens > 0`），续写请求会把
-  reasoning effort 降到 `low`（路由使用默认档位时；用户显式选了档位则尊重用户选择），否则模型每一轮都会重新推导同一
-  个计划，正文几乎不增长。最多续写 8 轮；连续 2 轮没有产出任何可见文本时提前停止（模型没有进展）；
+  reasoning effort 降到 `low`；若那一轮连一个可见字符都没产出，OpenAI 兼容路由改发
+  `reasoning_effort = "none"`，让下一轮预算全部用于正文（路由使用默认档位时；用户显式选了档位则
+  尊重用户选择）。否则模型每一轮都会重新推导同一个计划，正文几乎不增长。最多续写 8 轮；
+  连续 3 轮没有产出任何可见文本时提前停止（模型没有进展）；
   仍被截断时在正文末尾追加
   `…[reply truncated at the output token limit; ask again for the rest]`，绝不把残片当成完整回答。
 - **沙箱拒绝后的升级重试**：`exec_command` 在 `SandboxMode::Auto` 下被 `bwrap` 拒绝（`bwrap:`
@@ -1733,7 +1736,7 @@ eix 不提供内置 Neovim 前端。Neovim 插件是普通 daemon client，通�
 | kind | 请求 | 认证头 | 备注 |
 | --- | --- | --- | --- |
 | `openai` | `POST <base>/chat/completions`，SSE | `Authorization: Bearer` | 沿用原 adapter |
-| `anthropic` | `POST <base>/v1/messages`，SSE | `x-api-key` + `anthropic-version` | system 独立字段、`tool_result` 合并进 user、`max_tokens` 取 `provider_runtime.max_output_tokens` |
+| `anthropic` | `POST <base>/v1/messages`，SSE | `x-api-key` + `anthropic-version` | system 独立字段、`tool_result` 合并进 user、`max_tokens` 取路由的 `max_output_tokens`（`[[models]]` 覆盖优先，否则 `provider_runtime`） |
 | `gemini` | `POST <base>/v1beta/models/<model>:streamGenerateContent?alt=sse` | `x-goog-api-key` | `functionCall` / `functionResponse` 转换、Gemini 不接受的 JSON Schema 关键字剔除、`thought` 映射 reasoning |
 
 模型目录按同样协议读取 `/models`：Anthropic 用 `data[].id/display_name`，Gemini 用

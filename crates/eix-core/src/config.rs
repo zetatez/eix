@@ -1808,6 +1808,11 @@ pub struct ModelConfig {
     pub cache_read_cost: Option<f64>,
     /// Advertised context window, when known.
     pub context_tokens: Option<usize>,
+    /// Completion budget for this model, overriding
+    /// `provider_runtime.max_output_tokens`. Reasoning models spend this same
+    /// budget on hidden reasoning, so they usually need a larger ceiling than
+    /// plain chat models.
+    pub max_output_tokens: Option<u32>,
     /// Variants accepted as `id#variant` (for example `high`, `medium`, `low`).
     pub variants: Vec<String>,
 }
@@ -2458,6 +2463,9 @@ pub struct ModelRoute {
     pub cache_read_cost: Option<f64>,
     /// Advertised context window for this model, when known.
     pub context_tokens: Option<usize>,
+    /// Completion budget sent to the provider: the model override when set,
+    /// otherwise `provider_runtime.max_output_tokens`.
+    pub max_output_tokens: u32,
 }
 
 /// Default `reasoning_effort` for a model that did not pick a variant.
@@ -3352,6 +3360,14 @@ impl Config {
                 "provider_runtime.max_output_tokens must be > 0".into(),
             ));
         }
+        for model in &self.models {
+            if model.max_output_tokens == Some(0) {
+                return Err(ConfigError::Invalid(format!(
+                    "models.{}.max_output_tokens must be > 0",
+                    model.id
+                )));
+            }
+        }
         for (name, provider) in &self.providers {
             let Some(oauth) = &provider.oauth else {
                 continue;
@@ -4125,6 +4141,7 @@ impl Config {
             input_cost: Option<f64>,
             output_cost: Option<f64>,
             context_tokens: Option<usize>,
+            max_output_tokens: u32,
         }
 
         let configured = self.models.iter().find(|model| model.id.trim() == base_id);
@@ -4183,6 +4200,9 @@ impl Config {
                 input_cost: model.input_cost,
                 output_cost: model.output_cost,
                 context_tokens: model.context_tokens,
+                max_output_tokens: model
+                    .max_output_tokens
+                    .unwrap_or(self.provider_runtime.max_output_tokens),
             }
         } else if !base_id.is_empty() && base_id == default_id {
             Resolved {
@@ -4194,6 +4214,7 @@ impl Config {
                 input_cost: None,
                 output_cost: None,
                 context_tokens: self.provider_runtime.context_tokens,
+                max_output_tokens: self.provider_runtime.max_output_tokens,
             }
         } else if let Some((provider_key, model_id)) = base_id.split_once('/') {
             if provider_key == "default" && !self.providers.contains_key("default") {
@@ -4206,6 +4227,7 @@ impl Config {
                     input_cost: None,
                     output_cost: None,
                     context_tokens: self.provider_runtime.context_tokens,
+                    max_output_tokens: self.provider_runtime.max_output_tokens,
                 }
             } else if let Some(provider) = self.providers.get(provider_key) {
                 Resolved {
@@ -4217,6 +4239,7 @@ impl Config {
                     input_cost: None,
                     output_cost: None,
                     context_tokens: None,
+                    max_output_tokens: self.provider_runtime.max_output_tokens,
                 }
             } else {
                 // Unknown ids keep the old behavior: send them verbatim to
@@ -4230,6 +4253,7 @@ impl Config {
                     input_cost: None,
                     output_cost: None,
                     context_tokens: self.provider_runtime.context_tokens,
+                    max_output_tokens: self.provider_runtime.max_output_tokens,
                 }
             }
         } else {
@@ -4246,6 +4270,7 @@ impl Config {
                 input_cost: None,
                 output_cost: None,
                 context_tokens: self.provider_runtime.context_tokens,
+                max_output_tokens: self.provider_runtime.max_output_tokens,
             }
         };
 
@@ -4278,6 +4303,7 @@ impl Config {
                         .map(|cost| cost * DEFAULT_CACHE_READ_RATIO)
                 }),
             context_tokens: resolved.context_tokens,
+            max_output_tokens: resolved.max_output_tokens,
         }
     }
 
@@ -5486,6 +5512,7 @@ persistent_mode = true
             output_cost: Some(15.0),
             cache_read_cost: None,
             context_tokens: None,
+            max_output_tokens: 8_192,
         };
         // 1M prompt tokens without a cache hit: the plain input rate.
         let full = route.cost(1_000_000, 0).unwrap();
@@ -6642,6 +6669,30 @@ api_key_env = "OPENAI_API_KEY"
         assert_eq!(raw.model, "openrouter/some-model");
         assert_eq!(raw.endpoint, config.chat_endpoint());
         assert_eq!(raw.api_key.as_deref(), Some("default-key"));
+    }
+
+    #[test]
+    fn a_model_overrides_the_global_output_budget() {
+        let mut config = Config::default();
+        config.provider_runtime.max_output_tokens = 8_192;
+        let provider = config.default_provider_key().to_string();
+        config.models = vec![ModelConfig {
+            id: "reasoner".into(),
+            provider: Some(provider),
+            model: Some("deepseek-reasoner".into()),
+            max_output_tokens: Some(32_768),
+            ..ModelConfig::default()
+        }];
+
+        assert_eq!(config.route("reasoner").max_output_tokens, 32_768);
+        assert_eq!(
+            config.route("plain/model").max_output_tokens,
+            8_192,
+            "a model without an override keeps the runtime budget"
+        );
+
+        config.models[0].max_output_tokens = Some(0);
+        assert!(config.validate().is_err(), "zero output budget is invalid");
     }
 
     #[test]

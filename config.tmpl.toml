@@ -129,7 +129,8 @@ retry_attempts = 8
 retry_base_ms = 250
 retry_max_secs = 20
 retry_window_secs = 180          # keep auto-recovering transient failures for 3 min
-max_output_tokens = 8192         # required by Anthropic / Gemini
+max_output_tokens = 8192         # required by Anthropic / Gemini; per-model
+                                 # [[models]] max_output_tokens overrides it
 # context_tokens = 128000
 # system_prompt = "You are eix..."
 # prompt_profile = "concise"         # default | concise
@@ -147,6 +148,7 @@ max_output_tokens = 8192         # required by Anthropic / Gemini
 # input_cost = 1.25                  # USD / 1M tokens
 # output_cost = 10.0
 # context_tokens = 400000
+# max_output_tokens = 16384           # overrides provider_runtime for this model
 
 # [[models]]
 # id = "anthropic-fast"
@@ -154,6 +156,7 @@ max_output_tokens = 8192         # required by Anthropic / Gemini
 # kind = "anthropic"
 # model = "claude-haiku-4"
 # context_tokens = 200000
+# max_output_tokens = 32768
 
 # Per-role defaults: execute | plan.
 # `execute` is shared by normal turns and exploration sub-agents. `plan`

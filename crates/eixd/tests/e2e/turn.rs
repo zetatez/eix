@@ -1115,10 +1115,21 @@ async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text() -> anyhow::R
         }
     }
 
-    // One silent cut and a single retry with a lowered effort: a model that
+    // One silent cut and two retries with a lowered effort: a model that
     // keeps spending the whole budget on reasoning is not making progress, so
     // the loop stops instead of burning rounds.
-    assert_eq!(bodies.lock().await.len(), 2);
+    assert_eq!(bodies.lock().await.len(), 3);
+    let requests = bodies.lock().await.clone();
+    assert!(
+        !requests[0].contains("reasoning_effort"),
+        "the first request runs on the route default: {}",
+        requests[0]
+    );
+    assert!(
+        requests[1].contains(r#""reasoning_effort":"none""#)
+            && requests[2].contains(r#""reasoning_effort":"none""#),
+        "a silent cut turns reasoning off for the rescue rounds: {requests:?}"
+    );
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
         .await?;

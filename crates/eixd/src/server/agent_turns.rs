@@ -667,7 +667,20 @@ impl Daemon {
             let request_route = if cut_answer_reasoned && uses_default_effort {
                 continued_route = {
                     let mut lowered = route.clone();
-                    lowered.reasoning_effort = Some("low".to_string());
+                    // A cut round that produced no visible text already spent
+                    // a whole budget planning. Ask OpenAI-compatible servers
+                    // to turn reasoning off for the rescue round so the next
+                    // budget goes to the answer; other protocols keep the
+                    // milder `low` step.
+                    lowered.reasoning_effort = Some(
+                        if empty_answer_continuations > 0
+                            && route.kind == eix_core::ProviderKind::OpenAi
+                        {
+                            "none".to_string()
+                        } else {
+                            "low".to_string()
+                        },
+                    );
                     lowered
                 };
                 &continued_route
@@ -841,7 +854,7 @@ impl Daemon {
                             && context_recoveries < 2 =>
                     {
                         context_recoveries += 1;
-                        let reserve = Self::context_reserve(&config);
+                        let reserve = Self::context_reserve(&config, route.max_output_tokens);
                         if let Some(budget) = self.context_limits.observe_failure(
                             &limit_key,
                             estimated_prompt as u64,
@@ -1085,9 +1098,10 @@ impl Daemon {
                              short enough to close."
                                 .to_string()
                         } else {
-                            "Your previous attempt hit the output token limit before producing an \
-                             answer. Answer now, concisely: skip further reasoning, lead with the \
-                             result, and keep any figure short enough to close."
+                            "Your previous attempts hit the output token limit before producing \
+                             an answer. Stop reasoning and write the final answer now: no further \
+                             analysis, no plan, lead with the result, and keep any figure short \
+                             enough to close."
                                 .to_string()
                         });
                         continue;
