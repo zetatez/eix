@@ -133,7 +133,13 @@ const MAX_REPORTS_PER_WAKE: usize = 16;
 /// previous message and the model continues it, so each round gets a fresh
 /// output budget and the final message is the concatenation. The cap bounds a
 /// model that never stops; past it the cut is marked in the text.
-const MAX_ANSWER_CONTINUATIONS: u32 = 4;
+const MAX_ANSWER_CONTINUATIONS: u32 = 8;
+
+/// Consecutive continuation rounds that add no visible text. A reasoning model
+/// can spend a whole output budget thinking and still be cut, so one silent
+/// round is worth another attempt (the next one asks it to lower its effort).
+/// Past this the model is not making progress and the cut is marked.
+const MAX_EMPTY_ANSWER_CONTINUATIONS: u32 = 2;
 
 /// Bound a worker's final message for wake and board excerpts, marking any cut.
 ///

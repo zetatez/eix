@@ -988,6 +988,15 @@ async fn daemon_continues_an_answer_cut_by_the_output_limit() -> anyhow::Result<
         "{}",
         bodies[1]
     );
+    // The first request uses the configured default. Because that response
+    // spent its budget on reasoning, the continuation asks for a lower effort
+    // so it can transcribe instead of re-deriving the plan.
+    assert!(!bodies[0].contains("reasoning_effort"), "{}", bodies[0]);
+    assert!(
+        bodies[1].contains("\"reasoning_effort\":\"low\""),
+        "{}",
+        bodies[1]
+    );
     drop(bodies);
 
     daemon.abort();
@@ -1041,7 +1050,7 @@ async fn daemon_caps_continuations_and_marks_a_still_truncated_answer() -> anyho
 
     // One initial answer plus the capped continuations; the fragment is kept,
     // never passed off as complete.
-    assert_eq!(bodies.lock().await.len(), 5);
+    assert_eq!(bodies.lock().await.len(), 9);
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
         .await?;
@@ -1051,7 +1060,74 @@ async fn daemon_caps_continuations_and_marks_a_still_truncated_answer() -> anyho
         .find(|event| event.kind == EventKind::AssistantMessage)
         .expect("assistant event");
     let stored = assistant.payload["text"].as_str().unwrap();
-    assert_eq!(stored.matches("chunk ").count(), 5, "{stored}");
+    assert_eq!(stored.matches("chunk ").count(), 9, "{stored}");
+    assert!(
+        stored.ends_with("[reply truncated at the output token limit; ask again for the rest]"),
+        "{stored}"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text() -> anyhow::Result<()> {
+    let dir = temp_dir("silent-truncation");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(reasoning_only_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "silent", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "think it through"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break;
+        }
+    }
+
+    // One silent cut and a single retry with a lowered effort: a model that
+    // keeps spending the whole budget on reasoning is not making progress, so
+    // the loop stops instead of burning rounds.
+    assert_eq!(bodies.lock().await.len(), 2);
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let assistant = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("assistant event");
+    let stored = assistant.payload["text"].as_str().unwrap();
     assert!(
         stored.ends_with("[reply truncated at the output token limit; ask again for the rest]"),
         "{stored}"

@@ -1125,6 +1125,10 @@ async fn truncated_answer_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<
             let events = if first {
                 concat!(
                     "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"content\":\"half an answer\\n\\n```mermaid\"},\"finish_reason\":\"length\"}]}\n\n",
+                    // Most of the first budget went to reasoning: the
+                    // continuation should lower the effort so the rest of the
+                    // answer fits.
+                    "data: {\"model\":\"mock-length\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8192,\"total_tokens\":8202,\"completion_tokens_details\":{\"reasoning_tokens\":7311}}}\n\n",
                     "data: [DONE]\n\n",
                 )
             } else {
@@ -1153,6 +1157,29 @@ async fn endless_truncated_provider(listener: TcpListener, bodies: Arc<Mutex<Vec
             bodies.lock().await.push(body);
             let events = concat!(
                 "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"content\":\"chunk \"},\"finish_reason\":\"length\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            write_sse(&mut socket, events).await;
+        });
+    }
+}
+
+/// Spends the whole output budget on reasoning and never emits visible text,
+/// to prove the continuation loop stops instead of retrying forever.
+async fn reasoning_only_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body);
+            let events = concat!(
+                "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking in circles\"},\"finish_reason\":\"length\"}]}\n\n",
+                "data: {\"model\":\"mock-length\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8192,\"total_tokens\":8202,\"completion_tokens_details\":{\"reasoning_tokens\":8192}}}\n\n",
                 "data: [DONE]\n\n",
             );
             write_sse(&mut socket, events).await;

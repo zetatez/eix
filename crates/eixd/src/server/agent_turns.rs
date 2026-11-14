@@ -522,6 +522,12 @@ impl Daemon {
         // finally stored.
         let mut truncated_answer = String::new();
         let mut answer_continuations = 0u32;
+        let mut empty_answer_continuations = 0u32;
+        // Whether the cut response spent output tokens on reasoning. Such a
+        // model re-derives the whole plan every continuation round, and the
+        // fresh budget is gone before the visible answer grows. The next
+        // request lowers its effort so it transcribes instead of re-thinking.
+        let mut cut_answer_reasoned = false;
         // Worktree state at turn start. `git stash create` writes a dangling
         // commit without touching the index or working tree, so the diff at
         // the end describes this turn rather than every local edit.
@@ -648,6 +654,29 @@ impl Daemon {
             let request_tools = tools.as_slice();
 
             let provider = self.provider.load_full();
+            // A continuation only has to transcribe the rest of an answer the
+            // model already planned. When the cut response spent output tokens
+            // on reasoning, keeping the default effort spends the next budget
+            // the same way and the answer crawls or stalls at the cap. Lower it
+            // for continuation rounds when the route runs on its default effort;
+            // a level the user picked explicitly is respected.
+            let uses_default_effort = route.reasoning_effort.is_none()
+                || (route.reasoning_effort.as_deref() == Some("medium")
+                    && route.kind != eix_core::ProviderKind::OpenAi);
+            let continued_route;
+            let request_route = if cut_answer_reasoned && uses_default_effort {
+                continued_route = {
+                    let mut lowered = route.clone();
+                    lowered.reasoning_effort = Some("low".to_string());
+                    lowered
+                };
+                &continued_route
+            } else {
+                &route
+            };
+            // The flag describes the response that asked for *this* request.
+            // A later tool round must not inherit the lowered effort.
+            cut_answer_reasoned = false;
             let mut attempt = 0u32;
             // Every failure class draws on its own budget, so a flaky network
             // cannot spend the retries that a rate limit or a depleted quota
@@ -681,7 +710,7 @@ impl Daemon {
                 let outcome = provider
                     .stream_chat(
                         &messages,
-                        &route,
+                        request_route,
                         request_tools,
                         cancel.as_ref(),
                         |delta| {
@@ -1033,17 +1062,32 @@ impl Daemon {
                 if completion.finish_reason.as_deref() == Some("length") {
                     let had_text = !completion.text.trim().is_empty();
                     truncated_answer.push_str(&completion.text);
-                    if answer_continuations < MAX_ANSWER_CONTINUATIONS {
+                    // A reasoning model can burn the whole fresh budget without
+                    // emitting a character. Remember it so the next request
+                    // lowers its effort, and stop if even that makes no progress.
+                    cut_answer_reasoned = completion
+                        .usage
+                        .as_ref()
+                        .is_some_and(|usage| usage.reasoning_tokens > 0);
+                    if had_text {
+                        empty_answer_continuations = 0;
+                    } else {
+                        empty_answer_continuations += 1;
+                    }
+                    if answer_continuations < MAX_ANSWER_CONTINUATIONS
+                        && empty_answer_continuations < MAX_EMPTY_ANSWER_CONTINUATIONS
+                    {
                         answer_continuations += 1;
                         notices.push(if had_text {
                             "Your previous reply was cut off by the output token limit. Continue \
                              from the exact point where it stopped: do not repeat or re-introduce \
-                             what you already wrote, and keep any figure short enough to close."
+                             what you already wrote, do not re-derive the plan, and keep any figure \
+                             short enough to close."
                                 .to_string()
                         } else {
                             "Your previous attempt hit the output token limit before producing an \
-                             answer. Answer now, concisely: lead with the result and keep any figure \
-                             short enough to close."
+                             answer. Answer now, concisely: skip further reasoning, lead with the \
+                             result, and keep any figure short enough to close."
                                 .to_string()
                         });
                         continue;
