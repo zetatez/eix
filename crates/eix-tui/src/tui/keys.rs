@@ -87,7 +87,7 @@ impl KeyAction {
             "grep" => Self::Grep,
             "stats" | "status" => Self::Stats,
             "model" | "models" => Self::Models,
-            "git" | "worktrees" | "branches" => Self::Git,
+            "git" => Self::Git,
             "processes" | "ps" => Self::Processes,
             "inbox" | "approvals" => Self::Inbox,
             "fork" => Self::Fork,
@@ -843,8 +843,8 @@ mod tests {
             binds.leader_action(key(KeyCode::Char('h'), KeyModifiers::NONE)),
             Some(KeyAction::Timeline)
         );
-        // The git picker has no chord of its own: `/git` opens it, and
-        // `Ctrl-g` belongs to the git window.
+        // The git picker has no chord of its own: bind the `git` action to a
+        // leader chord to reach it, and `Ctrl-g` belongs to the git window.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('G'), KeyModifiers::SHIFT)),
             None

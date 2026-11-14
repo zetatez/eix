@@ -614,8 +614,8 @@ files = "leader f"
 # `leader s` searches file contents; `leader w` toggles the `/stats` sidebar.
 grep = "leader s"
 stats = "leader w"
-# The worktree/branch picker has no default chord: `/git` opens it. Binding
-# `git` to a leader chord takes that key from whatever else uses it.
+# The worktree/branch picker has no default chord and no slash command.
+# Binding `git` to a leader chord takes that key from whatever else uses it.
 timeline = "leader h"
 processes = "leader b"
 inbox = "leader a"

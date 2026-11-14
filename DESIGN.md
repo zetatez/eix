@@ -477,7 +477,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   - 入口：`<Space>o`（sessions，已打开则聚焦，否则开新 pane）、`<Space>h`（timeline）、
     `<Space>f`（files）、`<Space>s`（grep，文件内容）、`Ctrl-P`（commands，命令面板；转录区与输入框
     normal 模式都可用）、prompt 内 `@`（files）、`/grep [query]`、`Eix pick` 经独立前端选择；
-    git 变更窗口走 `<C-g>`，`/git` 打开的是 worktrees / branches picker。
+    git 变更窗口走 `<C-g>`；worktrees / branches picker 没有斜杠命令和默认按键，需要时把
+    `git` action 绑到某个键。
   - provider 由 daemon 的 `picker.query {kind}` 提供：`files`（workspace 相对路径）、`images`
     （按 png/jpg/jpeg/gif/webp 过滤的 workspace 图片，默认最多 5000 行）、`grep`
     （大小写不敏感的字面量内容搜索，返回 `path:line`，跳过二进制/派生目录/4 MiB 以上文件）、`git`
@@ -1076,7 +1077,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/projects` | 按工作目录浏览 session：项目按最新 session 时间倒序，进入项目后可在目录内搜索并选择 session |
 | `/fzf` | 文件 picker，选中后插入 `@path`（旧名 `/files` 仍可用） |
 | `/grep [query]` | 内容 picker：搜索 workspace 文件内容，选中后插入 `@path:line`；可直接带初始查询 |
-| `/git` | git picker：worktrees + branches，选中后插入 worktree 路径或分支名（旧名 `/worktrees`、`/branches` 仍可用） |
+| ~~`/git`~~ | 已移除；worktrees / branches picker 改为把 `git` action 绑到自定义按键 |
 | `/processes` / `/approvals` | 背景进程列表 / 审批收件箱 |
 | `/abort` | 中止运行（同时丢弃该 session 的排队 prompt） |
 | `/model [id]` | 打开可搜索的模型 picker：合并默认 provider 的 model、所有 `providers.*` 自动拉取的 `/models` 和 `models:`（含变体行）；直接 `/model provider/model#variant` 可固定到某个模型 |

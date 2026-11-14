@@ -292,10 +292,6 @@ impl App {
                 self.open_grep_picker(args, tx);
                 true
             }
-            "git" => {
-                self.open_picker(PickerKind::Git, tx);
-                true
-            }
             "processes" => {
                 self.open_processes(tx);
                 true

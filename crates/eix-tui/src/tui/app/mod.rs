@@ -177,8 +177,6 @@ fn builtin_prompt(name: &str, args: &str, description: &str, template: &str) -> 
 /// canonical command.
 const COMMAND_ALIASES: &[(&str, &str)] = &[
     ("quit", "q"),
-    ("worktrees", "git"),
-    ("branches", "git"),
     ("undo", "rewind"),
     ("files", "fzf"),
     ("status", "stats"),
@@ -216,11 +214,6 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "grep",
             "[query]",
             "search file contents and insert @path:line",
-        ),
-        builtin(
-            "git",
-            "",
-            "browse worktrees and branches, insert a path or name",
         ),
         builtin("processes", "", "list and inspect background processes"),
         builtin(
@@ -3732,7 +3725,7 @@ impl CommandCategory {
 /// and plugin actions) fall into `custom`.
 fn command_category(name: &str) -> CommandCategory {
     match name {
-        "help" | "fzf" | "grep" | "git" | "sessions" | "abort" | "perm" => CommandCategory::Common,
+        "help" | "fzf" | "grep" | "sessions" | "abort" | "perm" => CommandCategory::Common,
         "diff" | "image" => CommandCategory::Files,
         "btw" | "clear" | "compact" | "context" | "stats" | "goal" | "init" | "loop" | "redo"
         | "rewind" | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
@@ -4139,10 +4132,6 @@ const HELP_SECTIONS: &[HelpSection] = &[
             HelpEntry {
                 key: "/grep",
                 description: "search file contents and insert @path:line (/grep query)",
-            },
-            HelpEntry {
-                key: "/git",
-                description: "search git worktrees and branches, insert a path or name",
             },
             HelpEntry {
                 key: "/abort",

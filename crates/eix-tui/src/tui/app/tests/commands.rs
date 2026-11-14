@@ -1151,6 +1151,27 @@ fn projects_picker_drills_into_scoped_sessions_and_opens_one() {
 }
 
 #[test]
+fn project_drill_down_leads_with_the_coordinator() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    // The coordinator is older than both workers, but the scoped picker puts
+    // it first so the project opens on its entry point.
+    let mut coordinator = Session::new("c1", "coordinator", "/tmp/eix-project-a");
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    coordinator.updated_at = 1_000;
+    let mut newest = Session::new("a2", "alpha-new", "/tmp/eix-project-a");
+    newest.updated_at = 3_000;
+    let mut older = Session::new("a1", "alpha-old", "/tmp/eix-project-a");
+    older.updated_at = 2_000;
+    app.sessions = vec![older, newest, coordinator];
+
+    app.open_picker(PickerKind::Projects, &tx);
+    app.picker_enter(PickerKind::Projects, &tx);
+
+    assert_eq!(app.picker_filtered(), vec![2, 1, 0]);
+}
+
+#[test]
 fn projects_command_opens_the_project_picker() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
@@ -1970,6 +1991,38 @@ fn cancel_is_no_longer_a_prompt_command() {
         "expected /cancel to be unknown, got {:?}",
         app.error
     );
+}
+
+#[test]
+fn git_picker_is_no_longer_a_prompt_command() {
+    let removed = ["git", "worktrees", "branches"];
+    for name in removed {
+        assert_eq!(command_alias(name), None, "/{name} still has an alias");
+    }
+    let names: Vec<String> = builtin_commands()
+        .into_iter()
+        .map(|spec| spec.name)
+        .collect();
+    for name in removed {
+        assert!(
+            !names.iter().any(|command| command == name),
+            "/{name} is still registered"
+        );
+    }
+
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    for name in removed {
+        app.error = None;
+        assert!(app.handle_prompt_command(&format!("/{name}"), &tx));
+        assert!(
+            app.error
+                .as_deref()
+                .is_some_and(|error| error.contains(&format!("unknown command /{name}"))),
+            "expected /{name} to be unknown, got {:?}",
+            app.error
+        );
+    }
 }
 
 #[test]

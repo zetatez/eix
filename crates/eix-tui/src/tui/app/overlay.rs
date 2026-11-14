@@ -1869,7 +1869,7 @@ impl App {
             "fzf" => self.open_picker(PickerKind::Files, tx),
             "image" | "images" => self.open_picker(PickerKind::Images, tx),
             "grep" => self.open_grep_picker("", tx),
-            "git" | "worktrees" | "branches" => self.open_picker(PickerKind::Git, tx),
+            "git" => self.open_picker(PickerKind::Git, tx),
             "model" => self.open_picker(PickerKind::Models, tx),
             "agents" => self.open_picker(PickerKind::Agents, tx),
             "subagents" => self.open_subagents(tx),

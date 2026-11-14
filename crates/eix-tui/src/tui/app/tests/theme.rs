@@ -341,12 +341,15 @@ fn command_palette_filters_across_label_value_and_detail() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.open_picker(PickerKind::Commands, &tx);
-    for c in "git worktrees".chars() {
+    for c in "compact history".chars() {
         app.handle_picker_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE), &tx);
     }
     let filtered = app.picker_filtered();
     assert_eq!(filtered.len(), 1);
-    assert_eq!(app.picker.as_ref().unwrap().items[filtered[0]].value, "git");
+    assert_eq!(
+        app.picker.as_ref().unwrap().items[filtered[0]].value,
+        "compact"
+    );
 }
 
 #[test]
