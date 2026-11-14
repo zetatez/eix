@@ -168,12 +168,18 @@ impl App {
                 .into_iter()
                 .filter(|&index| in_scope(&self.sessions[index]))
                 .collect();
-            // A project drill-down is ordered like `/projects`: newest first.
+            // A project drill-down leads with its coordinator, then orders the
+            // rest newest first like `/projects`.
             if scope.is_some() {
                 visible.sort_by(|a, b| {
                     self.sessions[*b]
-                        .updated_at
-                        .cmp(&self.sessions[*a].updated_at)
+                        .is_coordinator()
+                        .cmp(&self.sessions[*a].is_coordinator())
+                        .then_with(|| {
+                            self.sessions[*b]
+                                .updated_at
+                                .cmp(&self.sessions[*a].updated_at)
+                        })
                         .then_with(|| self.sessions[*a].name.cmp(&self.sessions[*b].name))
                         .then_with(|| self.sessions[*a].id.cmp(&self.sessions[*b].id))
                 });
