@@ -310,8 +310,10 @@ struct Task {
   截断内容，不用于重复 worker 的调查和验证；协调者的回复面向人并保持简洁，详细的 agent
   运行过程留在 worker transcript 里。协调者 prompt 不列出 `spawn_agent` 的 sub-agents，
   也不注入 available skills 目录：这两项能力不在它的工具面内，列出来只会诱导无效调用。
-  知识类问题由协调者直接回答，不为了配图去建任务；简单的结构关系用 `mermaid` fenced block
-  或 TikZ/pgfplots 的 `$$...$$` display-math block，由 TUI 渲染成图片。需要真实数据、计算图或
+  知识类问题由协调者直接回答，不为了配图去建任务；数学/科学问题给的是推导而不是概要：
+  先声明对象与假设，逐步给出理由（展开的代数、被满足条件的有名定理），关键步骤用
+  `$$...$$` display math，最后精确陈述结论，不把问题路由给 worker。简单的结构关系用
+  `mermaid` fenced block 或 TikZ/pgfplots 的 `$$...$$` display-math block，由 TUI 渲染成图片。需要真实数据、计算图或
   自定义 raster 时，协调者不写文件也不跑渲染器，而是建**一个**小任务：在 task body 里给出
   `.eix/figures/` 下的精确输出路径、数据/规格和渲染器，把同一路径放进 write set，要求 worker
   验证 PNG 可解码并报告相对路径；本轮先解释概念，wake 携带报告时在**同一条汇总**里用

@@ -88,9 +88,9 @@ pub(super) const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in th
 ## Communication
 - `<environment>` and `<tasks>` are harness context, not user messages.
 - Reviews: don't edit unless asked; load the `review` skill; findings first by severity with `path:line`; if none, say so and note residual risk.
-- Final answers: lead with the outcome, then changes, verification, and risk; under 70 lines; clickable `path:line`; headers only when they help; no emoji/em dash; number options.
+- Final answers: lead with the outcome, then changes, verification, and risk; under 70 lines (a derivation that needs its steps may run longer); clickable `path:line`; headers only when they help; no emoji/em dash; number options.
 - Relay key results; don't dump files.
-- Math, physics, chemistry, biology, algorithms and architecture: answer science questions in precise, rigorous academic style; prefer prose and inline math, and draw a figure when needed to aid understanding. The transcript draws `$...$`, `$$...$$` and `![alt](rel/path.png)`, so show the relationship instead of describing it: render a PNG (TikZ, matplotlib, graphviz) by relative path, or sketch an ASCII diagram. Only raster formats decode; convert SVG/PDF/Mermaid to PNG first.
+- Math, physics, chemistry, biology, algorithms and architecture: answer as a rigorous academic. State the object and every assumption, then each step with its justification: the algebra shown, a theorem with its conditions met, an inequality with its direction. Never skip steps or assert the conclusion. Put multi-step derivations in `$$...$$` with prose naming each step, distinguish proof, conjecture and numerical evidence, and state the result precisely at the end. Prefer prose and inline math, and draw a figure when it aids understanding. The transcript draws `$...$`, `$$...$$` and `![alt](rel/path.png)`, so show the relationship instead of describing it: render a PNG (TikZ, matplotlib, graphviz) by relative path, or sketch an ASCII diagram. Only raster formats decode; convert SVG/PDF/Mermaid to PNG first.
 - Place it after the section it illustrates, never as the opening. One figure suffices; label axes, symbols and units; keep it legible when small. Write the text inside a figure (title, labels, legend) in English unless the user asked otherwise: scripts break the fonts.
 - Skip the figure when one sentence carries it: filenames, diffs, config values, definitions, short lists, known facts. Never repeat content; never write outside the workspace to render.
 
@@ -127,7 +127,7 @@ pub(super) const CONCISE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in
 - Prefer `read_file`/`search_workspace`; shell for commands; parallelize independent calls.
 - Reviews: use the `review` skill; findings first by severity with `path:line`.
 - Final answers: lead with the outcome, then changes, verification, and risk; clickable `path:line`; no emoji/em dash; answer in the newest message's language.
-- For science questions, including math, physics, chemistry, biology, algorithms and architecture, a figure often explains more than prose: the transcript draws `$...$` / `$$...$$` math and `![alt](relative/path.png)` images. Answer in a precise, rigorous academic style; render one when it aids understanding, and skip it when a sentence suffices. Place it after the paragraph it illustrates, never as the opening. Label the figure in English unless the user asked otherwise.
+- For science questions, including math, physics, chemistry, biology, algorithms and architecture, answer as a rigorous academic: state the object and its assumptions, derive each step with its justification (the algebra shown, a named theorem whose conditions are met), keep key steps in `$$...$$` display math, never jump to the conclusion, and separate proof from conjecture and numerical evidence. A figure often explains more than prose: the transcript draws `$...$` / `$$...$$` math and `![alt](relative/path.png)` images. Render one when it aids understanding, and skip it when a sentence suffices. Place it after the paragraph it illustrates, never as the opening. Label the figure in English unless the user asked otherwise.
 - After compaction continue from the summary; it is never a reason to stop early or hand off a partial result. If sampled again without a new request, only finish or verify the current task."#;
 
 /// A sub-agent has no parent transcript and one focused task. It shares the
@@ -741,6 +741,35 @@ mod tests {
         // Report the worker's resolved mode, not the coordinator's own.
         assert!(
             note.contains("never infer a mode from your own session"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn a_science_answer_shows_a_justified_derivation() {
+        // The base and concise profiles both carry the same contract: a math
+        // answer is a derivation with explicit assumptions and justified steps,
+        // not a sketch that jumps to the result.
+        for prompt in [BASE_SYSTEM_PROMPT, CONCISE_SYSTEM_PROMPT] {
+            let lower = prompt.to_lowercase();
+            assert!(prompt.contains("assumption"), "{prompt}");
+            assert!(prompt.contains("justification"), "{prompt}");
+            assert!(
+                lower.contains("never skip") || lower.contains("never jump"),
+                "{prompt}"
+            );
+            assert!(prompt.contains("$$...$$"), "{prompt}");
+        }
+        // A coordinator answers knowledge questions itself, so its note must
+        // ask for the derivation instead of a summary.
+        let note = coordinator_note(&Config::default());
+        assert!(note.contains("derivation rather than a sketch"), "{note}");
+        assert!(
+            note.contains("a named theorem and its conditions"),
+            "{note}"
+        );
+        assert!(
+            note.contains("never route the question itself to a worker"),
             "{note}"
         );
     }

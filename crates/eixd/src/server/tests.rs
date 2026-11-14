@@ -1422,8 +1422,10 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     // anti-survey contract ("never answer a request for work with
     // inspection alone") reinforces the escalating pressure notices, moving
     // it to 1230. First-class read_file/search_workspace guidance adds one
-    // short line, moving it to 1250.
-    assert!(tokens < 1_250, "base system prompt is {tokens} tokens");
+    // short line, moving it to 1250. The math contract now asks for explicit
+    // assumptions, justified steps and display math instead of a sketch,
+    // moving it to 1350.
+    assert!(tokens < 1_350, "base system prompt is {tokens} tokens");
 
     let session = Session::new("id", "eix", "/home/me/eix");
     let tools = test_tools();
@@ -1556,7 +1558,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         &[],
     );
     assert!(concise_prompt.contains("Treat requirements as acceptance criteria"));
-    assert!(concise_prompt.contains("a figure often explains more than prose"));
+    assert!(concise_prompt.contains("often explains more than prose"));
     assert!(concise_prompt.contains("skip it when a sentence suffices"));
     assert!(concise_prompt.contains("Label the figure in English"));
     assert!(concise_prompt.contains("Mode: Build"));
