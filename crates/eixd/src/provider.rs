@@ -400,6 +400,65 @@ pub struct Provider {
     redaction_salt: String,
 }
 
+/// Build the OpenAI-compatible request body. Kept separate from the streaming
+/// call so the parameter set (completion budget, reasoning, tools) is testable
+/// without a live server.
+fn openai_body(
+    messages: &[ChatMessage],
+    route: &ModelRoute,
+    tools: &[ToolDefinition],
+    max_output_tokens: u32,
+) -> Result<Value, ProviderError> {
+    let wire_messages: Vec<Value> = messages.iter().map(ChatMessage::to_wire).collect();
+    let mut body = json!({
+        "model": route.model.as_str(),
+        "messages": wire_messages,
+        "stream": true,
+        // Ask OpenAI-compatible servers to include the final usage chunk.
+        // Without it many gateways only report tokens for some steps, which
+        // makes cache-hit and token accounting impossible.
+        "stream_options": {"include_usage": true},
+    });
+    // OpenAI-compatible servers default to a small completion budget when none
+    // is sent, which silently cuts a long tool call at `finish_reason:
+    // "length"`. Send the configured ceiling explicitly.
+    if max_output_tokens > 0 {
+        body["max_completion_tokens"] = json!(max_output_tokens);
+    }
+    if let Some(effort) = &route.reasoning_effort {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if !tools.is_empty() {
+        body["tools"] = serde_json::to_value(tools)
+            .map_err(|e| ProviderError::Config(format!("cannot encode tools: {e}")))?;
+        body["tool_choice"] = json!("auto");
+    }
+    Ok(body)
+}
+
+/// Rewrite `body` after a 400 that names a parameter we added. Returns true
+/// when the retry is worth sending, false when the error is unrelated.
+fn openai_relax_unsupported(body: &mut Value, error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    let mut changed = false;
+    if lowered.contains("max_completion_tokens") {
+        if let Some(object) = body.as_object_mut() {
+            if let Some(tokens) = object.remove("max_completion_tokens") {
+                object.insert("max_tokens".into(), tokens);
+                changed = true;
+            }
+        }
+    }
+    if lowered.contains("reasoning_effort") {
+        if let Some(object) = body.as_object_mut() {
+            if object.remove("reasoning_effort").is_some() {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 impl Provider {
     pub fn new(config: &Config, data_dir: &std::path::Path) -> Result<Self, ProviderError> {
         Self::with_store(config, crate::auth::Store::under_data_dir(data_dir))
@@ -508,33 +567,28 @@ impl Provider {
         }
 
         let model = route.model.as_str();
-        let wire_messages: Vec<Value> = messages.iter().map(ChatMessage::to_wire).collect();
-        let mut body = json!({
-            "model": model,
-            "messages": wire_messages,
-            "stream": true,
-            // Ask OpenAI-compatible servers to include the final usage chunk.
-            // Without it many gateways only report tokens for some steps, which
-            // makes cache-hit and token accounting impossible.
-            "stream_options": {"include_usage": true},
-        });
-        if let Some(effort) = &route.reasoning_effort {
-            body["reasoning_effort"] = json!(effort);
-        }
-        if !tools.is_empty() {
-            body["tools"] = serde_json::to_value(tools)
-                .map_err(|e| ProviderError::Config(format!("cannot encode tools: {e}")))?;
-            body["tool_choice"] = json!("auto");
-        }
-        let mut request = self
-            .client
-            .post(&route.endpoint)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .json(&body);
-        if let Some(secret) = self.auth_secret(route).await {
-            request = apply_auth(request, route.kind, secret);
-        }
-        let response = send_request(request, cancel).await?;
+        let mut body = openai_body(messages, route, tools, self.max_output_tokens)?;
+        let response = match self.openai_request(route, &body, cancel).await {
+            // Strict gateways reject parameters that other models accept. When
+            // the failure names a parameter we added, retry once without it
+            // instead of failing the whole turn on a cosmetic mismatch.
+            Err(ProviderError::Api {
+                status: 400,
+                body: error,
+                retry_after_secs,
+            }) => {
+                if openai_relax_unsupported(&mut body, &error) {
+                    self.openai_request(route, &body, cancel).await?
+                } else {
+                    return Err(ProviderError::Api {
+                        status: 400,
+                        body: error,
+                        retry_after_secs,
+                    });
+                }
+            }
+            other => other?,
+        };
 
         let is_sse = response
             .headers()
@@ -663,6 +717,23 @@ impl Provider {
             return Some(crate::auth::Secret::ApiKey(key.to_string()));
         }
         self.credentials.secret(&route.provider).await
+    }
+
+    async fn openai_request(
+        &self,
+        route: &ModelRoute,
+        body: &Value,
+        cancel: &AtomicBool,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut request = self
+            .client
+            .post(&route.endpoint)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .json(body);
+        if let Some(secret) = self.auth_secret(route).await {
+            request = apply_auth(request, route.kind, secret);
+        }
+        send_request(request, cancel).await
     }
 
     async fn stream_anthropic<F>(
@@ -2950,6 +3021,47 @@ mod tests {
             cache_read_cost: None,
             context_tokens: None,
         }
+    }
+
+    #[test]
+    fn openai_body_sends_a_completion_budget_and_relaxes_it_on_request() {
+        let route = test_route(ProviderKind::OpenAi, "gpt-5");
+        let messages = vec![ChatMessage::user("hello")];
+        let body = openai_body(&messages, &route, &[tool_definition()], 8_192).unwrap();
+        assert_eq!(body["max_completion_tokens"], json!(8_192));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert_eq!(body["stream_options"]["include_usage"], json!(true));
+        assert_eq!(body["tool_choice"], json!("auto"));
+
+        // A zero budget omits the field instead of sending 0, which some
+        // servers read as "no output allowed".
+        let unbounded = openai_body(&messages, &route, &[], 0).unwrap();
+        assert!(unbounded.get("max_completion_tokens").is_none());
+        assert!(unbounded.get("tools").is_none());
+
+        // A 400 naming `max_completion_tokens` retries with the older spelling.
+        let mut retry = body.clone();
+        assert!(openai_relax_unsupported(
+            &mut retry,
+            r#"{"error":{"message":"Unsupported parameter: max_completion_tokens"}}"#
+        ));
+        assert!(retry.get("max_completion_tokens").is_none());
+        assert_eq!(retry["max_tokens"], json!(8_192));
+        assert_eq!(retry["tools"], body["tools"]);
+
+        // A 400 naming `reasoning_effort` drops only that field.
+        let mut retry = body.clone();
+        assert!(openai_relax_unsupported(
+            &mut retry,
+            "reasoning_effort is not supported for this model"
+        ));
+        assert!(retry.get("reasoning_effort").is_none());
+        assert_eq!(retry["max_completion_tokens"], json!(8_192));
+
+        // An unrelated 400 must not trigger a second request.
+        let mut retry = body.clone();
+        assert!(!openai_relax_unsupported(&mut retry, "invalid api key"));
+        assert_eq!(retry, body);
     }
 
     #[test]

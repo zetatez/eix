@@ -2460,6 +2460,32 @@ pub struct ModelRoute {
     pub context_tokens: Option<usize>,
 }
 
+/// Default `reasoning_effort` for a model that did not pick a variant.
+///
+/// Sending `medium` to every OpenAI-compatible endpoint makes strict servers
+/// return 400 for ordinary chat models. Gate the default on model families
+/// that actually expose the parameter; explicit variants bypass this.
+fn default_reasoning_effort(kind: ProviderKind, model: &str) -> Option<&'static str> {
+    match kind {
+        ProviderKind::OpenAi => {
+            let model = model.to_ascii_lowercase();
+            // A gateway often prefixes the vendor (`openai/gpt-5`).
+            let model = model.rsplit('/').next().unwrap_or(&model);
+            let reasoning = model.starts_with("o1")
+                || model.starts_with("o3")
+                || model.starts_with("o4")
+                || model.starts_with("gpt-5")
+                || model.starts_with("gpt-6")
+                || model.contains("reason")
+                || model.contains("thinking");
+            reasoning.then_some("medium")
+        }
+        // These protocols have a model-specific reasoning/thinking field that
+        // ignores unknown effort levels, so the default is safe.
+        ProviderKind::Anthropic | ProviderKind::DeepSeek | ProviderKind::Gemini => Some("medium"),
+    }
+}
+
 impl ModelRoute {
     /// Estimated USD cost for one completion, when pricing is configured.
     /// Cached prompt tokens are billed at `cache_read_cost` instead of the full
@@ -4223,13 +4249,14 @@ impl Config {
             }
         };
 
-        // Reasoning defaults to medium. The TUI uses the reserved `#none`
-        // variant to mean "do not send reasoning_effort at all", which keeps
-        // the empty Ctrl-T step distinct from the default.
+        // Reasoning defaults to medium only for models that are known to accept it;
+        // other OpenAI-compatible servers reject the field with a 400. An
+        // explicit `#low`/`#high` variant is always sent, and the provider
+        // layer retries once without it if the server disagrees.
         let reasoning_effort = match variant {
             Some(variant) if variant.eq_ignore_ascii_case("none") => None,
             Some(variant) => Some(variant),
-            None => Some("medium".to_string()),
+            None => default_reasoning_effort(resolved.kind, &resolved.model).map(str::to_string),
         };
 
         ModelRoute {
@@ -6002,10 +6029,15 @@ base_url = "http://127.0.0.1:11434/v1"
         assert_eq!(route.api_key.as_deref(), Some("router-key"));
         assert_eq!(route.reasoning_effort.as_deref(), Some("high"));
 
-        // Unspecified reasoning defaults to medium; the reserved `#none`
-        // selection omits reasoning_effort entirely.
+        // Unspecified reasoning defaults to medium for reasoning-capable models;
+        // ordinary chat models omit it, because strict servers reject the field.
+        // The reserved `#none` selection omits reasoning_effort entirely.
         let default_effort = config.route("openrouter/openai/gpt-5");
         assert_eq!(default_effort.reasoning_effort.as_deref(), Some("medium"));
+        let reasoning_openai = config.route("gpt-5");
+        assert_eq!(reasoning_openai.reasoning_effort.as_deref(), Some("medium"));
+        let plain_openai = config.route("gpt-4o-mini");
+        assert_eq!(plain_openai.reasoning_effort, None);
         let no_effort = config.route("openrouter/openai/gpt-5#none");
         assert_eq!(no_effort.reasoning_effort, None);
 
