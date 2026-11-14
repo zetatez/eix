@@ -1349,11 +1349,16 @@ impl App {
                     return;
                 };
                 match action.as_str() {
-                    // Destructive, so it asks first: the turn is removed and
-                    // only its file changes are rolled back.
+                    // The click already names the turn, so run it immediately;
+                    // another confirmation picker would make the user select
+                    // the same message twice.
                     "revert" => {
-                        self.pending_message_seq = Some(at_seq);
-                        self.open_picker(PickerKind::RevertConfirm, tx);
+                        let _ = tx.send(Command::Revert {
+                            session_id,
+                            at_seq,
+                            allow_commit_window: false,
+                        });
+                        self.status = format!("reverting e{at_seq}…");
                     }
                     "fork" => self.fork_focused(tx, Some(at_seq)),
                     "rewind" => {

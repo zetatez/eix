@@ -2726,19 +2726,10 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
     assert!(picker.items.iter().all(|item| item.preview.is_none()));
     assert_eq!(app.pending_message_seq, Some(3));
 
-    // `revert` removes the turn, so it opens a confirmation first.
+    // `revert` runs immediately for the clicked turn: the message action
+    // already identified the target, so there is no second picker.
     app.picker.as_mut().unwrap().selected = 1;
     app.picker_enter(PickerKind::MessageActions, &tx);
-    assert!(drain_commands(&mut rx).is_empty());
-    assert_eq!(
-        app.picker.as_ref().map(|picker| picker.kind),
-        Some(PickerKind::RevertConfirm)
-    );
-    assert_eq!(app.pending_message_seq, Some(3));
-
-    // Confirming sends the single revert request.
-    app.picker.as_mut().unwrap().selected = 1;
-    app.picker_enter(PickerKind::RevertConfirm, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
         Command::Revert {
@@ -2807,12 +2798,16 @@ fn clicking_a_picker_row_runs_it_directly() {
     };
     app.handle_mouse(mouse, &tx);
 
-    assert!(drain_commands(&mut rx).is_empty());
-    assert_eq!(
-        app.picker.as_ref().map(|picker| picker.kind),
-        Some(PickerKind::RevertConfirm)
-    );
-    assert_eq!(app.pending_message_seq, Some(3));
+    assert!(drain_commands(&mut rx).iter().any(|command| matches!(
+        command,
+        Command::Revert {
+            session_id,
+            at_seq: 3,
+            allow_commit_window: false,
+        } if session_id == "s1"
+    )));
+    assert!(app.picker.is_none());
+    assert_eq!(app.pending_message_seq, None);
 }
 
 #[test]
