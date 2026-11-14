@@ -191,7 +191,7 @@ fn image_block(
 
     // Figures stay inside a comfortable measure: a full-width image would
     // shout louder than the prose it illustrates.
-    let max_width = ui.available_width().min(820.0).max(120.0);
+    let max_width = ui.available_width().clamp(120.0, 820.0);
     let size = crate::images::fit(loaded.size, max_width, 440.0);
     ui.add_space(4.0);
     let response = ui
