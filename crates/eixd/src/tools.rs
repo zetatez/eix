@@ -375,64 +375,33 @@ pub fn is_optional(tool: &str) -> bool {
     spec(tool).is_some_and(|spec| spec.optional)
 }
 
-/// Tools a project coordinator may call.
-///
-/// The coordinator routes and reports; it never edits. Withholding the editing
-/// schemas means it cannot even try, which is stronger than a mode ceiling that
-/// a later permission rule could widen.
-pub fn is_coordinator_tool(tool: &str) -> bool {
-    spec(tool).is_some_and(|spec| spec.face != ToolFace::Normal)
-}
-
-/// Tools only a coordinator may call: everything in its face that ordinary
-/// sessions also have is filtered out.
+/// Tools only a coordinator may call.
 pub fn is_coordinator_only(tool: &str) -> bool {
     spec(tool).is_some_and(|spec| spec.face == ToolFace::CoordinatorOnly)
 }
 
-/// Schemas for a coordinator turn: routing and reporting only.
-pub fn coordinator_definitions_for(asks: bool) -> Arc<[ToolDefinition]> {
+/// Schemas for a coordinator turn: the same list a normal session sees, plus
+/// the routing and reporting tools. The role is enforced by the prompt, not by
+/// withholding capabilities: a leader that cannot inspect or run anything
+/// cannot judge a report or recover from a stuck task.
+pub fn coordinator_definitions_for(approvals: bool, asks: bool) -> Arc<[ToolDefinition]> {
     // The routing schemas are not in `definitions()`: every other session pays
     // for its tool list on each request, and none of them can call these.
-    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 2]> = OnceLock::new();
+    static VARIANTS: OnceLock<[Arc<[ToolDefinition]>; 4]> = OnceLock::new();
     let variants = VARIANTS.get_or_init(|| {
         std::array::from_fn(|index| {
-            let asks = index == 1;
-            coordinator_only_definitions()
+            let approvals = index & 1 != 0;
+            let asks = index & 2 != 0;
+            turn_definitions_for(approvals, asks)
                 .iter()
                 .cloned()
-                .chain(
-                    definitions()
-                        .iter()
-                        .filter(|tool| is_coordinator_tool(&tool.function.name))
-                        .cloned()
-                        .map(|mut tool| {
-                            // The coordinator's shell is a read-only inspection
-                            // surface, not the worker shell. Say so in the schema
-                            // it actually receives; the gate rejects interpreters
-                            // and writes, and the model should not try them.
-                            if tool.function.name == "exec_command" {
-                                tool.function.description =
-                                    COORDINATOR_EXEC_DESCRIPTION.to_string();
-                            }
-                            tool
-                        }),
-                )
-                .filter(|tool| asks || tool.function.name != "request_user_input")
+                .chain(coordinator_only_definitions().iter().cloned())
                 .collect::<Vec<_>>()
                 .into()
         })
     });
-    Arc::clone(&variants[usize::from(asks)])
+    Arc::clone(&variants[usize::from(approvals) | (usize::from(asks) << 1)])
 }
-
-/// What a coordinator's `exec_command` schema says. The handler is shared with
-/// workers, but a coordinator's shell is a read-only inspection surface.
-const COORDINATOR_EXEC_DESCRIPTION: &str =
-    "Run one proven read-only filesystem or git command for inspection (ls, cat, head, rg, git \
-     status, git diff). The coordinator cannot write, redirect (except /dev/null), use the \
-     network, or start an interpreter such as python, node or `sh -c`; those calls are denied. \
-     Inspect an image with `view_image`; route any other check to a worker task.";
 
 /// Schemas only a coordinator ever sees.
 fn coordinator_only_definitions() -> Vec<ToolDefinition> {
@@ -4267,11 +4236,25 @@ mod tests {
     }
 
     #[test]
-    fn a_coordinator_sees_routing_tools_and_only_read_only_inspection() {
-        let names: Vec<String> = coordinator_definitions_for(true)
+    fn a_coordinator_sees_every_normal_tool_plus_routing() {
+        let normal: Vec<String> = turn_definitions_for(true, true)
             .iter()
             .map(|tool| tool.function.name.clone())
             .collect();
+        let coordinator_tools = coordinator_definitions_for(true, true);
+        let names: Vec<String> = coordinator_tools
+            .iter()
+            .map(|tool| tool.function.name.clone())
+            .collect();
+        // Same capabilities as any session: withholding editing or the shell
+        // would keep the leader from judging, unblocking or recovering work.
+        for tool in &normal {
+            assert!(
+                names.contains(tool),
+                "{tool} must reach a coordinator: {names:?}"
+            );
+        }
+        // Plus the routing and reporting face.
         for expected in [
             "spawn_task",
             "route_task",
@@ -4283,78 +4266,34 @@ mod tests {
             "report",
             "answer_approval",
             "answer_question",
-            "read_file",
-            "search_workspace",
-            "view_image",
-            "exec_command",
-            "web_fetch",
-            "web_search",
-            "memory",
         ] {
             assert!(
-                names.iter().any(|name| name == expected),
+                names.contains(&expected.to_string()),
                 "{expected}: {names:?}"
             );
+            assert!(is_coordinator_only(expected), "{expected}");
         }
-        // The point of the narrowed face: no editing, no writes, no sub-agents.
-        for forbidden in [
+        for tool in [
             "apply_patch",
             "write_stdin",
-            "spawn_agent",
-            "ready",
+            "exec_command",
             "tool_search",
-        ] {
-            assert!(
-                !names.iter().any(|name| name == forbidden),
-                "{forbidden} must not reach a coordinator: {names:?}"
-            );
-        }
-        // Its shell schema must describe the restricted surface, or the model
-        // assumes the worker shell and tries interpreters that the gate denies.
-        let coordinator_tools = coordinator_definitions_for(true);
-        let exec = coordinator_tools
-            .iter()
-            .find(|tool| tool.function.name == "exec_command")
-            .expect("coordinator exec_command");
-        assert!(exec.function.description.contains("read-only"));
-        assert!(exec.function.description.contains("interpreter"));
-        assert!(exec.function.description.contains("view_image"));
-        // The routing tools are coordinator-only; shared helpers, the read-only
-        // inspection tools, the read-only shell and memory stay callable
-        // elsewhere, so the guard list and the schema list cannot be confused.
-        for tool in [
-            "spawn_task",
-            "route_task",
-            "cancel_task",
-            "list_tasks",
-            "task_report",
-            "update_task",
-            "spawn_worker",
-            "report",
-            "answer_approval",
-            "answer_question",
-        ] {
-            assert!(is_coordinator_only(tool), "{tool}");
-        }
-        for tool in [
-            "update_plan",
-            "get_context_remaining",
-            "view_image",
             "read_file",
             "search_workspace",
-            "exec_command",
-            "memory",
+            "use_skill",
         ] {
+            assert!(names.contains(&tool.to_string()), "{tool}: {names:?}");
             assert!(!is_coordinator_only(tool), "{tool}");
         }
+        assert_eq!(names.len(), normal.len() + 10);
         // With questions off the question tool disappears too.
-        assert!(!coordinator_definitions_for(false)
+        assert!(!coordinator_definitions_for(true, false)
             .iter()
             .any(|tool| tool.function.name == "request_user_input"));
     }
 
     #[test]
-    fn coordinator_shell_gate_accepts_only_proven_reads() {
+    fn the_read_only_classifier_accepts_only_proven_reads() {
         let cwd = temp_cwd("readonly-gate");
         for command in [
             "cat Cargo.toml",
@@ -4365,7 +4304,7 @@ mod tests {
         ] {
             assert!(
                 command_is_read_only(&json!({"cmd": command}), &cwd),
-                "{command} must pass the coordinator read-only gate"
+                "{command} must pass the read-only classifier"
             );
         }
         for command in [
@@ -4379,7 +4318,7 @@ mod tests {
         ] {
             assert!(
                 !command_is_read_only(&json!({"cmd": command}), &cwd),
-                "{command} must fail the coordinator read-only gate"
+                "{command} must fail the read-only classifier"
             );
         }
     }

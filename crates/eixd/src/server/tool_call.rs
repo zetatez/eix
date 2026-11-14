@@ -146,35 +146,6 @@ impl Daemon {
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
-        // A coordinator gets shell access for inspection only. The schema is
-        // shared with every session, so the server has to prove the command
-        // read-only before the permission pipeline can see it; an unknown
-        // command is a write risk, not a reason to ask the user.
-        if session.is_coordinator()
-            && tool == "exec_command"
-            && !tools::command_is_read_only(&args, &session.cwd)
-        {
-            let output = "The coordinator may run only read-only commands (no redirection except \
-                          /dev/null, no writes, no network, no hidden subcommands, no \
-                          interpreters such as python or node). Use `view_image` for an image; \
-                          describe any other inspection in a task for a worker instead."
-                .to_string();
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
-            self.emit_value(
-                "tool.completed",
-                json!({
-                    "session_id": session_id,
-                    "turn_id": turn_id,
-                    "call_id": call.id,
-                    "tool": tool,
-                    "ok": false,
-                    "denied": true,
-                    "duration_ms": 0,
-                }),
-            );
-            messages.push(ChatMessage::tool(call.id.clone(), output));
-            return Ok(());
-        }
         // A coordinator already received the board at the start of this turn.
         // A second read in the same turn is polling, not new information; refuse
         // it so the model ends the turn and waits for a terminal-state wake.
