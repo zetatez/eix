@@ -223,6 +223,7 @@ impl App {
                                     &theme,
                                     event,
                                     &self.data_dir,
+                                    &view.session.cwd,
                                     &mut open_image,
                                 );
                                 let height = (ui.cursor().top() - before).max(0.0);
@@ -271,12 +272,19 @@ impl App {
                                     }
                                 }
                                 if !stream.text.trim().is_empty() {
-                                    md::markdown(
+                                    let media = md::Media {
+                                        cwd: &view.session.cwd,
+                                        data_dir: &self.data_dir,
+                                    };
+                                    if let Some(state) = md::markdown(
                                         ui,
                                         &stream.text,
                                         &theme,
                                         md::salt(&stream.turn_id),
-                                    );
+                                        Some(media),
+                                    ) {
+                                        open_image = open_image.or(Some(state));
+                                    }
                                 } else {
                                     ui.label(RichText::new("▍").color(theme.accent));
                                 }
@@ -389,9 +397,11 @@ fn draw_event(
     theme: &Theme,
     event: &Event,
     data_dir: &Path,
+    cwd: &Path,
     open_image: &mut Option<ImageState>,
 ) {
     let key = format!("event:{}", event.seq);
+    let media = md::Media { cwd, data_dir };
     match event.kind {
         EventKind::UserMessage => {
             let Some(payload) = decode::<UserMessagePayload>(&event.payload) else {
@@ -405,10 +415,18 @@ fn draw_event(
             let pad = 15.0;
             let max_width = (ui.available_width() * 0.8).clamp(280.0, 960.0);
             let font = theme.proportional(14.5);
+            // Standalone image lines render as figures, not text: measure only
+            // the prose, and give an image-only prompt a readable base width.
+            let mut has_image = false;
             let text_width = payload
                 .text
                 .lines()
                 .map(|line| {
+                    let line = line.trim();
+                    if md::image_line(line).is_some() {
+                        has_image = true;
+                        return 0.0_f32;
+                    }
                     ui.fonts(|fonts| {
                         fonts
                             .layout_no_wrap(line.to_owned(), font.clone(), theme.text)
@@ -416,8 +434,10 @@ fn draw_event(
                             .x
                     })
                 })
-                .fold(0.0_f32, f32::max);
-            let content_width = (text_width + 12.0).clamp(120.0, max_width - pad * 2.0);
+                .fold(if payload.images.is_empty() { 0.0 } else { 620.0 }, f32::max);
+            let base = if has_image { 620.0 } else { 0.0 };
+            let content_width =
+                (text_width.max(base) + 12.0).clamp(120.0, max_width - pad * 2.0);
             let bubble_width = content_width + pad * 2.0;
             // Anchor the bubble to the right edge with an explicit rect. The
             // right-to-left layout helper makes any nested frame inherit the
@@ -438,7 +458,11 @@ fn draw_event(
                         .inner_margin(Margin::symmetric(pad as i8, 11))
                         .show(ui, |ui| {
                             ui.set_width(content_width);
-                            md::markdown(ui, &payload.text, theme, event.seq);
+                            if let Some(state) =
+                                md::markdown(ui, &payload.text, theme, event.seq, Some(media))
+                            {
+                                *open_image = open_image.take().or(Some(state));
+                            }
                             if !payload.images.is_empty() {
                                 ui.add_space(4.0);
                                 draw_images(
@@ -494,7 +518,11 @@ fn draw_event(
                 }
             }
             if !payload.text.trim().is_empty() {
-                md::markdown(ui, &payload.text, theme, event.seq);
+                if let Some(state) =
+                    md::markdown(ui, &payload.text, theme, event.seq, Some(media))
+                {
+                    *open_image = open_image.take().or(Some(state));
+                }
             }
             let mut meta = String::new();
             if !payload.model.is_empty() {
@@ -831,7 +859,9 @@ fn draw_event(
                         }
                     });
                     if want {
-                        md::markdown(ui, summary, theme, event.seq);
+                        if let Some(state) = md::markdown(ui, summary, theme, event.seq, None) {
+                            *open_image = open_image.take().or(Some(state));
+                        }
                     }
                 });
             ui.add_space(5.0);

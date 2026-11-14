@@ -5,8 +5,13 @@
 //! fenced code, inline code/emphasis and inline LaTeX. Unknown syntax is shown
 //! literally instead of being hidden.
 
-use egui::{text::LayoutJob, Color32, Label, RichText, Stroke, TextFormat, TextWrapMode, Ui};
+use std::path::{Path, PathBuf};
 
+use egui::{
+    text::LayoutJob, Color32, Frame, Label, Margin, RichText, Stroke, TextFormat, TextWrapMode, Ui,
+};
+
+use crate::app::ImageState;
 use crate::theme::Theme;
 
 /// Derive a stable per-widget salt. Tables in different messages often share
@@ -18,11 +23,30 @@ pub fn salt(value: impl std::hash::Hash) -> u64 {
     hasher.finish()
 }
 
-pub fn markdown(ui: &mut Ui, text: &str, theme: &Theme, salt: u64) {
+/// Where a message's images resolve from, and where their click goes.
+#[derive(Clone, Copy)]
+pub struct Media<'a> {
+    /// Working directory of the session the message belongs to.
+    pub cwd: &'a Path,
+    /// Daemon data directory (attachment fallbacks live here).
+    pub data_dir: &'a Path,
+}
+
+/// Render a message. Returns the image the user clicked, if any, so the
+/// caller can open the viewer without threading a mutable borrow through the
+/// whole markdown tree.
+pub fn markdown(
+    ui: &mut Ui,
+    text: &str,
+    theme: &Theme,
+    salt: u64,
+    media: Option<Media<'_>>,
+) -> Option<ImageState> {
     let lines: Vec<&str> = text.lines().collect();
     let mut code = String::new();
     let mut code_language = String::new();
     let mut in_code = false;
+    let mut clicked_image = None;
     let mut i = 0;
 
     while i < lines.len() {
@@ -47,6 +71,20 @@ pub fn markdown(ui: &mut Ui, text: &str, theme: &Theme, salt: u64) {
             i += 1;
             continue;
         }
+        if let Some((alt, target)) = image_line(trimmed) {
+            match media {
+                Some(media) => {
+                    if let Some(state) = image_block(ui, alt, target, theme, media) {
+                        clicked_image = clicked_image.or(Some(state));
+                    }
+                }
+                // Reasoning and tool arguments have no media context; show the
+                // path literally instead of pretending the image is there.
+                None => line_block(ui, line, theme),
+            }
+            i += 1;
+            continue;
+        }
         if trimmed.starts_with('|') {
             let start = i;
             while i < lines.len() && lines[i].trim_start().starts_with('|') {
@@ -65,6 +103,141 @@ pub fn markdown(ui: &mut Ui, text: &str, theme: &Theme, salt: u64) {
     if in_code && !code.is_empty() {
         code_block(ui, &code, &code_language, theme);
     }
+    clicked_image
+}
+
+/// A line that is nothing but one Markdown image: `![alt](path)`.
+///
+/// Inline images mixed into prose are rare in model answers and would fight
+/// the text-flow layout, so only standalone lines are lifted into a figure.
+pub fn image_line(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("![")?;
+    let (alt, rest) = rest.split_once("](")?;
+    let (target, tail) = rest.split_once(')')?;
+    if !tail.trim().is_empty() {
+        return None;
+    }
+    let target = target.trim();
+    // Drop an optional `"title"` after the path.
+    let target = if target.starts_with('<') {
+        target
+            .strip_prefix('<')
+            .and_then(|rest| rest.split_once('>'))
+            .map(|(path, _)| path)
+            .unwrap_or(target)
+    } else {
+        target.split_whitespace().next().unwrap_or(target)
+    };
+    if target.is_empty() {
+        return None;
+    }
+    Some((alt.trim(), target))
+}
+
+fn image_block(
+    ui: &mut Ui,
+    alt: &str,
+    target: &str,
+    theme: &Theme,
+    media: Media<'_>,
+) -> Option<ImageState> {
+    let remote = target.starts_with("http://") || target.starts_with("https://");
+    let path = if remote {
+        None
+    } else {
+        resolve_image_path(media, target)
+    };
+    let loaded = path
+        .as_deref()
+        .and_then(|path| crate::images::file(ui.ctx(), path));
+    let Some(loaded) = loaded else {
+        // Missing file or remote URL: a quiet chip with the target, so the
+        // message still reads instead of leaving a broken-image glyph.
+        let label = if alt.is_empty() {
+            file_name(target)
+        } else {
+            alt.to_owned()
+        };
+        ui.add_space(3.0);
+        Frame::new()
+            .fill(theme.raised)
+            .stroke(Stroke::new(1.0_f32, theme.border))
+            .corner_radius(7)
+            .inner_margin(Margin::symmetric(9, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("▧").size(theme.size(10.5)).color(theme.dim));
+                    ui.label(
+                        RichText::new(label)
+                            .size(theme.size(10.5))
+                            .color(theme.muted),
+                    );
+                    ui.label(
+                        RichText::new(if remote { "remote" } else { "missing" })
+                            .size(theme.size(9.5))
+                            .color(theme.dim),
+                    );
+                });
+            })
+            .response
+            .on_hover_text(if remote {
+                format!("remote image, not loaded: {target}")
+            } else {
+                format!("cannot read image: {target}")
+            });
+        ui.add_space(3.0);
+        return None;
+    };
+
+    // Figures stay inside a comfortable measure: a full-width image would
+    // shout louder than the prose it illustrates.
+    let max_width = ui.available_width().min(820.0).max(120.0);
+    let size = crate::images::fit(loaded.size, max_width, 440.0);
+    ui.add_space(4.0);
+    let response = ui
+        .add(
+            egui::Image::new((loaded.id, size))
+                .corner_radius(egui::CornerRadius::same(8))
+                .sense(egui::Sense::click()),
+        )
+        .on_hover_cursor(egui::CursorIcon::ZoomIn);
+    if !alt.is_empty() {
+        ui.add_space(2.0);
+        ui.label(
+            RichText::new(alt)
+                .size(theme.size(10.0))
+                .color(theme.dim),
+        );
+    }
+    ui.add_space(3.0);
+    response
+        .clicked()
+        .then_some(ImageState {
+            id: loaded.id,
+            size: loaded.size,
+        })
+}
+
+fn resolve_image_path(media: Media<'_>, target: &str) -> Option<PathBuf> {
+    let target = target
+        .strip_prefix("file://")
+        .filter(|rest| rest.starts_with('/'))
+        .unwrap_or(target);
+    let path = PathBuf::from(target);
+    let candidates = if path.is_absolute() {
+        vec![path]
+    } else {
+        vec![media.cwd.join(&path), media.data_dir.join(&path)]
+    };
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn file_name(target: &str) -> String {
+    Path::new(target)
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| target.to_owned())
 }
 
 fn gather_display_math(lines: &[&str], i: &mut usize) -> Option<String> {
