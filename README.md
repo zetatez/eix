@@ -40,7 +40,6 @@ api_key_env = "OPENAI_API_KEY"
 ```
 
 ```sh
-export OPENAI_API_KEY=...
 eix                      # TUI
 eix chat                 # plain chat
 eix send 'review the diff'
@@ -58,11 +57,21 @@ opt-in.
 
 ## Documentation
 
-- [Usage](./docs/usage.md), [Configuration](./docs/config.md), [Design](./docs/DESIGN.md)
-- [Permissions](./docs/permissions.md), [Context](./docs/context.md), [MCP](./docs/mcp.md)
-- [Skills, commands, agents](./docs/skills.md), [Sub-agents](./docs/subagents.md)
-- [HTTP API](./docs/http-api.md), [SDK](./crates/eix-sdk), [Plugins](./docs/plugins-guide.md)
-- [LSP](./docs/lsp.md), [Worktrees](./docs/worktree.md), [Neovim](./docs/nvim.md), [Voice](./docs/voice.md)
+- [Usage](./docs/usage.md)
+- [Configuration](./docs/config.md)
+- [Design](./docs/DESIGN.md)
+- [Permissions](./docs/permissions.md)
+- [Context](./docs/context.md)
+- [MCP](./docs/mcp.md)
+- [Skills, commands, agents](./docs/skills.md)
+- [Sub-agents](./docs/subagents.md)
+- [HTTP API](./docs/http-api.md)
+- [SDK](./crates/eix-sdk)
+- [Plugins](./docs/plugins-guide.md)
+- [LSP](./docs/lsp.md)
+- [Worktrees](./docs/worktree.md)
+- [Neovim](./docs/nvim.md)
+- [Voice](./docs/voice.md)
 
 ## Development
 
