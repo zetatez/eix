@@ -495,6 +495,11 @@ impl Renderer {
                 });
             }
             Tag::Image { dest_url, .. } => {
+                // `inline_start` is the index the thumbnail replaces, so it
+                // must be recorded *before* the `🖼` placeholder is pushed.
+                // Keeping the marker in front of a painted image left a stray
+                // icon on the line above every thumbnail.
+                let inline_start = self.inline.len();
                 if let Some(cell) = &mut self.cell {
                     cell.push_text("🖼 ");
                 } else {
@@ -510,7 +515,7 @@ impl Renderer {
                     dest: dest_url.to_string(),
                     label: String::new(),
                     in_cell: self.cell.is_some(),
-                    inline_start: self.inline.len(),
+                    inline_start,
                 });
             }
             Tag::MetadataBlock(_) => {}
