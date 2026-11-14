@@ -394,11 +394,22 @@ impl Daemon {
                     }
                 };
                 let config = self.tool_config(&session);
-                let result = if tool == "read_file" {
-                    tools::read_file(args, &session.cwd, &config)
-                } else {
-                    tools::search_workspace(args, &session.cwd, &config)
-                };
+                let cwd = session.cwd.clone();
+                let args = args.clone();
+                let name = tool.to_string();
+                // `search_workspace` can walk tens of thousands of files and
+                // both tools read synchronously. Running them on a runtime
+                // worker stalls unrelated sessions' streams, so keep the
+                // blocking pass off the async scheduler.
+                let result = tokio::task::spawn_blocking(move || {
+                    if name == "read_file" {
+                        tools::read_file(&args, &cwd, &config)
+                    } else {
+                        tools::search_workspace(&args, &cwd, &config)
+                    }
+                })
+                .await
+                .unwrap_or_else(|err| Err(anyhow::anyhow!("file tool task failed: {err}")));
                 Some(match result {
                     Ok(output) => tools::ToolOutcome {
                         ok: true,
@@ -418,6 +429,9 @@ impl Daemon {
             "exec_command" if !cancel.load(Ordering::Relaxed) => {
                 Some(self.exec_command_outcome(session_id, args, None).await)
             }
+            // Read-only MCP tools join parallel segments, so resolve the
+            // server and run the network call outside the catalog lock.
+            tool if tool.starts_with(crate::mcp::PREFIX) => Some(self.call_mcp(tool, args).await),
             _ => None,
         }
     }
@@ -1069,51 +1083,76 @@ impl Daemon {
     /// Run an MCP tool and cap its output like any other tool result.
     pub(super) async fn call_mcp(&self, tool: &str, args: &Value) -> tools::ToolOutcome {
         let started = Instant::now();
-        let result = self.mcp.lock().await.call(tool, args).await.map_err(|err| anyhow::anyhow!("{err:#}\nMCP outcome may be unknown. Do not repeat non-idempotent writes until remote state is verified; this call was not automatically retried."));
+        // Hold the catalog lock only long enough to resolve the server. The
+        // call itself takes the per-server client lock, so reads on different
+        // servers (or unrelated sessions) overlap instead of queueing behind
+        // one network round trip.
+        let target = {
+            let mcp = self.mcp.lock().await;
+            mcp.tool_client(tool)
+        };
+        let result = match target {
+            Ok((client, name)) => client.call_tool(&name, args).await,
+            Err(err) => Err(err),
+        }
+        .map_err(|err| anyhow::anyhow!("{err:#}\nMCP outcome may be unknown. Do not repeat non-idempotent writes until remote state is verified; this call was not automatically retried."));
         self.mcp_outcome(result, started)
     }
 
     /// Read-only helpers for MCP resources and prompts.
-    /// Read-only helpers for MCP resources and prompts.
     pub(super) async fn call_mcp_meta(&self, tool: &str, args: &Value) -> tools::ToolOutcome {
+        enum Call {
+            Done(Result<String>),
+            ReadResource(crate::mcp::McpTarget, String),
+            GetPrompt(crate::mcp::McpTarget, String, Value),
+        }
+
         let started = Instant::now();
-        let mut mcp = self.mcp.lock().await;
-        let config = self.config.load();
-        mcp.ensure_loaded(&config).await;
-        mcp.refresh(&config).await;
         let server = args.get("server").and_then(Value::as_str);
-        let result = match tool {
-            crate::mcp::LIST_RESOURCES => mcp.list_resources(server),
-            crate::mcp::LIST_TEMPLATES => mcp.list_resource_templates(server),
-            crate::mcp::LIST_PROMPTS => mcp.list_prompts(server),
-            crate::mcp::READ_RESOURCE => {
-                let (server, uri) = match (server, args.get("uri").and_then(Value::as_str)) {
-                    (Some(server), Some(uri)) => (server, uri),
-                    _ => {
-                        return tools::ToolOutcome {
-                            ok: false,
-                            output: "mcp_read_resource needs `server` and `uri`".to_string(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        }
+        let call = {
+            let config = self.config.load();
+            let mut mcp = self.mcp.lock().await;
+            mcp.ensure_loaded(&config).await;
+            mcp.refresh(&config).await;
+            match tool {
+                crate::mcp::LIST_RESOURCES => Call::Done(mcp.list_resources(server)),
+                crate::mcp::LIST_TEMPLATES => Call::Done(mcp.list_resource_templates(server)),
+                crate::mcp::LIST_PROMPTS => Call::Done(mcp.list_prompts(server)),
+                crate::mcp::READ_RESOURCE => {
+                    match (server, args.get("uri").and_then(Value::as_str)) {
+                        (Some(server), Some(uri)) => match mcp.server_client(server) {
+                            Ok(target) => Call::ReadResource(target, uri.to_string()),
+                            Err(err) => Call::Done(Err(err)),
+                        },
+                        _ => Call::Done(Err(anyhow::anyhow!(
+                            "mcp_read_resource needs `server` and `uri`"
+                        ))),
                     }
-                };
-                mcp.read_resource(server, uri).await
-            }
-            crate::mcp::GET_PROMPT => {
-                let (server, name) = match (server, args.get("name").and_then(Value::as_str)) {
-                    (Some(server), Some(name)) => (server, name),
-                    _ => {
-                        return tools::ToolOutcome {
-                            ok: false,
-                            output: "mcp_get_prompt needs `server` and `name`".to_string(),
-                            duration_ms: started.elapsed().as_millis() as u64,
-                        }
+                }
+                crate::mcp::GET_PROMPT => {
+                    match (server, args.get("name").and_then(Value::as_str)) {
+                        (Some(server), Some(name)) => match mcp.server_client(server) {
+                            Ok(target) => Call::GetPrompt(
+                                target,
+                                name.to_string(),
+                                args.get("arguments").cloned().unwrap_or_else(|| json!({})),
+                            ),
+                            Err(err) => Call::Done(Err(err)),
+                        },
+                        _ => Call::Done(Err(anyhow::anyhow!(
+                            "mcp_get_prompt needs `server` and `name`"
+                        ))),
                     }
-                };
-                let arguments = args.get("arguments").cloned().unwrap_or_else(|| json!({}));
-                mcp.get_prompt(server, name, &arguments).await
+                }
+                _ => Call::Done(Err(anyhow::anyhow!("unknown MCP helper {tool}"))),
             }
-            _ => Err(anyhow::anyhow!("unknown MCP helper {tool}")),
+        };
+        // The catalog lock is released before the request so one slow server
+        // does not block catalog reads or calls to other servers.
+        let result = match call {
+            Call::Done(result) => result,
+            Call::ReadResource(target, uri) => target.read_resource(&uri).await,
+            Call::GetPrompt(target, name, arguments) => target.get_prompt(&name, &arguments).await,
         };
         self.mcp_outcome(result, started)
     }

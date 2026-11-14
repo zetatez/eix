@@ -3745,7 +3745,15 @@ pub fn search_workspace(args: &Value, cwd: &Path, config: &Config) -> Result<Str
             max_results,
             &mut results,
         )?;
-    } else {
+    } else if !search_git_files(
+        &root,
+        cwd,
+        include.as_ref(),
+        &regex,
+        max_results,
+        &mut scanned,
+        &mut results,
+    ) {
         walk_search(
             &root,
             cwd,
@@ -3811,6 +3819,90 @@ fn search_file(
         }
     }
     Ok(())
+}
+
+/// Search a git repository by its tracked plus untracked-but-not-ignored file
+/// list. This respects every `.gitignore` (including nested ones) so generated
+/// trees such as `out/`, `coverage/` or `__pycache__/` never dominate a result
+/// or a scan. Returns `false` outside a repository or when git is unavailable,
+/// where the caller falls back to a directory walk.
+fn search_git_files(
+    root: &Path,
+    cwd: &Path,
+    include: Option<&glob::Pattern>,
+    regex: &regex::Regex,
+    max_results: usize,
+    scanned: &mut usize,
+    results: &mut Vec<String>,
+) -> bool {
+    let root_real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let Some(toplevel) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&root_real)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    else {
+        return false;
+    };
+    let repo = PathBuf::from(String::from_utf8_lossy(&toplevel.stdout).trim());
+    let repo = repo.canonicalize().unwrap_or(repo);
+    let Ok(prefix) = root_real.strip_prefix(&repo) else {
+        return false;
+    };
+    let pathspec = if prefix.as_os_str().is_empty() {
+        Some(".")
+    } else {
+        prefix.to_str()
+    };
+    let Some(pathspec) = pathspec else {
+        return false;
+    };
+    let Some(listing) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+        ])
+        .arg(pathspec)
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+    else {
+        return false;
+    };
+    let mut paths: Vec<PathBuf> = listing
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|path| !path.is_empty())
+        .map(|path| repo.join(PathBuf::from(String::from_utf8_lossy(path).into_owned())))
+        .collect();
+    // `ls-files` groups tracked and untracked entries separately; sort so a
+    // result list is deterministic like the walk path.
+    paths.sort();
+    for path in paths {
+        if results.len() >= max_results || *scanned >= MAX_SEARCH_FILES {
+            break;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Match the walk path: never follow a symlink out of the workspace.
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        *scanned += 1;
+        // One unreadable file (permissions, racing deletion, a non-UTF-8 name)
+        // must not end the search.
+        let _ = search_file(&path, cwd, include, regex, max_results, results);
+    }
+    true
 }
 
 fn walk_search(
@@ -4320,6 +4412,27 @@ mod tests {
         assert!(output.contains("src/lib.rs:1:"), "{output}");
         assert!(!output.contains("other.txt"), "{output}");
         assert!(!output.contains(".env"), "{output}");
+    }
+
+    #[test]
+    fn search_workspace_skips_gitignored_trees() {
+        let cwd = temp_cwd("search-gitignore");
+        std::fs::create_dir_all(cwd.join("ignored")).unwrap();
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join(".gitignore"), "ignored/\n").unwrap();
+        std::fs::write(cwd.join("ignored/generated.rs"), "needle\n").unwrap();
+        std::fs::write(cwd.join("src/kept.rs"), "needle\n").unwrap();
+        let git = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&cwd)
+            .args(["init", "-q"])
+            .status()
+            .expect("git is available");
+        assert!(git.success());
+        let output =
+            search_workspace(&json!({"pattern": "needle"}), &cwd, &Config::default()).unwrap();
+        assert!(output.contains("src/kept.rs:1:"), "{output}");
+        assert!(!output.contains("generated.rs"), "{output}");
     }
 
     #[test]

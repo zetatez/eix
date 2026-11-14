@@ -658,6 +658,7 @@ impl Daemon {
         all_events: &[Event],
         new_events: &[Event],
         static_context: &StaticContext,
+        system: &str,
         ledger: &mut Ledger,
     ) -> Result<bool> {
         let session = self.require_session(session_id)?;
@@ -713,7 +714,7 @@ impl Daemon {
             all_events,
             &images,
             self.tool_output_cap(session_id),
-            stable_system_prompt(&config, &model, &session, Some(&resources)),
+            system.to_string(),
             static_context,
             sections,
             tools,

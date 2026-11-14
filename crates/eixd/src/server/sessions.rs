@@ -39,6 +39,15 @@ impl Daemon {
         if let Ok(mut finished) = self.finished_turns.lock() {
             finished.remove(session_id);
         }
+        // The session row is gone, so the context caches keyed by its id can
+        // never be read again. Leaving them behind leaks memory for the life
+        // of the daemon and, after id reuse, could emit a stale ledger.
+        if let Ok(mut cache) = self.ledger_info_cache.lock() {
+            cache.remove(session_id);
+        }
+        if let Ok(mut emitted) = self.last_context_emit.lock() {
+            emitted.remove(session_id);
+        }
     }
 
     pub(super) async fn list_approvals(

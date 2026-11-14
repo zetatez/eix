@@ -439,9 +439,21 @@ impl Daemon {
         };
         append_planning_note(&mut messages, planning_note.as_deref());
         self.emit_context(session_id, &ledger);
+        // The head prompt only changes with the config, model or session
+        // identity during a turn. Rebuilding it every round only reallocates
+        // the same bytes; reuse it and refresh after a mid-turn config reload.
+        let mut prompt_rev = self.config_rev.load(Ordering::Relaxed);
+        let mut stable_prompt = self
+            .stable_prompt_for(&config, &model, &session, mode)
+            .await;
         // Deferred tools discovered by `tool_search` join this list for the
         // rest of the turn, so later rounds see their schemas.
         let mut tools = allowed_tools.to_vec();
+        // Serializing every schema is the expensive part of the per-round
+        // estimate. `tools` only grows when `tool_search` adds a schema (or a
+        // sub-agent remaps one), so recompute then instead of every round.
+        let mut tool_schema_tokens = estimate_tool_schema_tokens(&tools);
+        let mut tool_schema_count = tools.len();
         let route = config.route(&model);
         // Learned from this route's real traffic; probes by growing only when
         // an actual task needs more context.
@@ -532,24 +544,27 @@ impl Daemon {
                 let before = events.len();
                 self.refresh_turn_events(session_id, &mut events, &mut last_seq)
                     .await?;
+                if self.config_rev.load(Ordering::Relaxed) != prompt_rev {
+                    let current = self.config.load_full();
+                    stable_prompt = self
+                        .stable_prompt_for(&current, &model, &session, mode)
+                        .await;
+                    prompt_rev = self.config_rev.load(Ordering::Relaxed);
+                }
                 let extended = self
                     .extend_ledger(
                         session_id,
-                        allowed_tools,
+                        &tools,
                         &events,
                         &events[before..],
                         &static_context,
+                        &stable_prompt,
                         &mut ledger,
                     )
                     .await?;
                 if !extended {
                     ledger = self
-                        .build_ledger_from_events(
-                            session_id,
-                            allowed_tools,
-                            &events,
-                            &static_context,
-                        )
+                        .build_ledger_from_events(session_id, &tools, &events, &static_context)
                         .await?;
                 }
                 let auto_compact = self.config.load().context.auto_compact
@@ -606,13 +621,16 @@ impl Daemon {
                         *tool = schema.clone();
                     }
                 }
+                tool_schema_tokens = estimate_tool_schema_tokens(&tools);
+                tool_schema_count = tools.len();
             }
             // Keep the tool list stable: changing it mid-conversation breaks
             // the cached prompt prefix (Codex avoids this).
+            if tools.len() != tool_schema_count {
+                tool_schema_tokens = estimate_tool_schema_tokens(&tools);
+                tool_schema_count = tools.len();
+            }
             let request_tools = tools.as_slice();
-            // Serializing schemas once per round keeps the token estimate in
-            // step with tools discovered by `tool_search`.
-            let tool_schema_tokens = estimate_tool_schema_tokens(request_tools);
 
             let provider = self.provider.load_full();
             let mut attempt = 0u32;
@@ -1268,6 +1286,10 @@ impl Daemon {
 
         let mut index = 0;
         let mut tool_error = None;
+        // Permission rules changed by a mid-batch approval apply to the next
+        // batch; one snapshot keeps the segment decisions consistent and saves
+        // a lock and clone per call.
+        let session_rules = self.session_rules(&session).await;
         while index < calls.len() && tool_error.is_none() {
             if cancel.load(Ordering::SeqCst) {
                 break;
@@ -1295,7 +1317,10 @@ impl Daemon {
                 read_ledger.lock().await.reset();
             }
 
-            let Some(kind) = self.parallel_call_kind(&session, call).await else {
+            let Some(kind) = self
+                .parallel_call_kind(&session, call, &session_rules)
+                .await
+            else {
                 let prefetched = prefetched.take(&call.id);
                 if let Err(err) = self
                     .run_tool_call(
@@ -1331,7 +1356,10 @@ impl Daemon {
                         if next.function.name == "spawn_agent" {
                             break;
                         }
-                        match self.parallel_call_kind(&session, next).await {
+                        match self
+                            .parallel_call_kind(&session, next, &session_rules)
+                            .await
+                        {
                             Some(ParallelCall::Read(decision)) => {
                                 let ready = prefetched.take(&next.id);
                                 segment.push((next.clone(), decision, ready));
@@ -1425,10 +1453,10 @@ impl Daemon {
         &self,
         session: &Session,
         call: &ToolCall,
+        session_rules: &[PermissionRule],
     ) -> Option<ParallelCall> {
         let tool = call.function.name.as_str();
         let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
-        let session_rules = self.session_rules(session).await;
         let config = self.config.load();
 
         if tools::parallel_safe(tool) || tool == "exec_command" {
@@ -1446,7 +1474,7 @@ impl Daemon {
                 &session.cwd,
                 &config,
                 self.session_mode(session),
-                &session_rules,
+                session_rules,
                 false,
             );
             return (decision.action == PermissionAction::Allow
@@ -1455,12 +1483,28 @@ impl Daemon {
             .then_some(ParallelCall::Read(decision));
         }
 
-        // MCP stays sequential on purpose. `Daemon::mcp` is a single lock over
-        // the whole server set and is held across the network call, and
-        // `mcp_known` is resolved under that lock. Registering a read-only MCP
-        // tool in a parallel segment would therefore serialize on the same
-        // mutex and buy nothing; parallelizing it needs a per-server client
-        // lock first.
+        // A registered MCP tool whose name identifies a lookup can run in the
+        // segment: the catalog lock is released before the request and each
+        // server has its own client lock. Writes and unknown tools stay
+        // sequential for approval.
+        if tool.starts_with(crate::mcp::PREFIX) {
+            let known = self.mcp.lock().await.knows(tool);
+            if !known || !crate::permissions::mcp_read_only_tool(tool) {
+                return None;
+            }
+            let decision = permission_decide(
+                tool,
+                &args,
+                &session.cwd,
+                &config,
+                self.session_mode(session),
+                session_rules,
+                true,
+            );
+            return (decision.action == PermissionAction::Allow && !decision.force_ask)
+                .then_some(ParallelCall::Read(decision));
+        }
+
         None
     }
 
@@ -1614,7 +1658,7 @@ impl Daemon {
             );
             return Ok(ChatMessage::tool(call.id.clone(), output));
         }
-        if !tools::is_known(tool) {
+        if !tools::is_known(tool) && !tool.starts_with(crate::mcp::PREFIX) {
             let output = format!("unknown tool {tool:?}");
             self.record_tool_result(session_id, call, false, false, &output, 0)?;
             return Ok(ChatMessage::tool(call.id.clone(), output));
@@ -1714,22 +1758,30 @@ impl Daemon {
         cancel: Arc<AtomicBool>,
     ) -> Option<tools::ToolOutcome> {
         let session = self.require_session(session_id).ok()?;
-        match self.parallel_call_kind(&session, &call).await? {
+        let rules = self.session_rules(&session).await;
+        match self.parallel_call_kind(&session, &call, &rules).await? {
             ParallelCall::Read(_) => {}
         }
         let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
-        Some(
-            tools::execute_in(
-                &call.function.name,
-                &args,
-                &session.cwd,
-                &self.config.load(),
-                Some(cancel.as_ref()),
-                session.worktree.as_deref(),
-                self.session_mode(&session).allows_unsandboxed_exec(),
-            )
-            .await,
-        )
+        let outcome = match self
+            .builtin_outcome(session_id, &call.function.name, &args, cancel.as_ref())
+            .await
+        {
+            Some(outcome) => outcome,
+            None => {
+                tools::execute_in(
+                    &call.function.name,
+                    &args,
+                    &session.cwd,
+                    &self.config.load(),
+                    Some(cancel.as_ref()),
+                    session.worktree.as_deref(),
+                    self.session_mode(&session).allows_unsandboxed_exec(),
+                )
+                .await
+            }
+        };
+        Some(outcome)
     }
 
     /// Start one sub-agent and return its final answer as tool output.

@@ -78,3 +78,10 @@ tokio = { version = "1", features = [
 [profile.local]
 inherits = "release"
 incremental = true
+
+# The daemon and TUI are the product; a slower one-time link buys a smaller,
+# faster binary. Thin LTO keeps build time reasonable, one codegen unit lets
+# inlining cross module boundaries. `profile.local` inherits both.
+[profile.release]
+lto = "thin"
+codegen-units = 1

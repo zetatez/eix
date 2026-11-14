@@ -329,7 +329,7 @@ pub fn assess_tool(
 /// MCP tools whose names describe a read-only lookup. Unknown or unregistered
 /// tools are never auto-approved: the server must have advertised the tool
 /// first, and only common `get_*` / `list_*` style names qualify.
-fn mcp_read_only_tool(tool: &str) -> bool {
+pub(crate) fn mcp_read_only_tool(tool: &str) -> bool {
     let Some((_, name)) = tool.rsplit_once("__") else {
         return false;
     };

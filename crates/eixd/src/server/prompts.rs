@@ -293,6 +293,26 @@ pub(super) fn stable_system_prompt(
     prompt
 }
 
+impl Daemon {
+    /// Stable system prompt for one session, sharing the cached prompt bundle.
+    /// The turn loop computes this once per turn and refreshes it only when a
+    /// config reload changes the prompt.
+    pub(super) async fn stable_prompt_for(
+        &self,
+        config: &Config,
+        model: &str,
+        session: &Session,
+        mode: SessionMode,
+    ) -> String {
+        let resources = if mode.is_chat() {
+            Arc::new(PromptResources::empty())
+        } else {
+            self.prompt_resources(config, &session.cwd).await
+        };
+        stable_system_prompt(config, model, session, Some(&resources))
+    }
+}
+
 /// Worktree guidance depends on session state, so it belongs with the tail
 /// directives, not the cached head.
 pub(super) const WORKTREE_INTEGRATION_NOTE: &str = "\n\n## Worktree integration\n\

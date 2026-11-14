@@ -1066,6 +1066,13 @@ fn tool_result(
                             .color(theme.dim),
                     );
                 }
+                if payload.truncated {
+                    ui.label(
+                        RichText::new("· truncated")
+                            .size(theme.size(10.0))
+                            .color(theme.dim),
+                    );
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !payload.output.is_empty()
                         && ui

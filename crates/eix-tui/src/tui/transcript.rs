@@ -2054,7 +2054,13 @@ fn tool_block(
     let fold = Fold { id, open };
 
     let color = status_color(block, theme);
-    let status = status_label(block);
+    let status_label = status_label(block);
+    // `output` is the provider view: it may be elided in the middle. Say so on
+    // the status line instead of letting the model's clipped copy look whole.
+    let status = match block.result.as_ref() {
+        Some(result) if result.truncated => format!("{status_label} · truncated"),
+        _ => status_label.to_string(),
+    };
     let icon = tool_icon(&block.tool, &block.arguments);
     // Two spaces plus a fixed two-cell icon column.
     let prefix_width = 5;
@@ -2122,6 +2128,11 @@ fn tool_block(
         }
         if let Some(result) = &block.result {
             push_output(out, result.output.trim_end(), width, theme, fold);
+            // The daemon spills the complete result to disk when the provider
+            // view is elided; point at it so the user can read the rest.
+            if let Some(spill) = result.spill.as_deref() {
+                push_body(out, &format!("full output: {spill}"), width, theme, fold);
+            }
         } else if let Some(decision) = &block.approval_resolved {
             push_body(
                 out,

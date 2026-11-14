@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
@@ -23,6 +24,7 @@ use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::Mutex;
 
 /// Prefix every MCP tool name shares, so the daemon can recognize and route it.
 pub const PREFIX: &str = "mcp__";
@@ -407,9 +409,39 @@ impl Client {
     }
 }
 
+/// Handle to one running server. Cloned out of the catalog lock so the network
+/// call does not block other servers or unrelated sessions.
+#[derive(Clone)]
+pub struct McpTarget {
+    client: Arc<Mutex<Client>>,
+}
+
+impl McpTarget {
+    pub async fn call_tool(&self, name: &str, args: &Value) -> Result<String> {
+        let mut client = self.client.lock().await;
+        let result = client.call_tool(name, args).await?;
+        Ok(flatten_content(&result))
+    }
+
+    pub async fn read_resource(&self, uri: &str) -> Result<String> {
+        let mut client = self.client.lock().await;
+        let result = client.read_resource(uri).await?;
+        Ok(flatten_resource(&result))
+    }
+
+    pub async fn get_prompt(&self, name: &str, arguments: &Value) -> Result<String> {
+        let mut client = self.client.lock().await;
+        let result = client.get_prompt(name, arguments).await?;
+        Ok(flatten_prompt(&result))
+    }
+}
+
 /// Lazily-started MCP servers and the catalog they advertise.
 pub struct McpSet {
-    clients: BTreeMap<String, Client>,
+    /// One client per server, behind its own lock. A tool call clones the Arc
+    /// under a short catalog lock and then awaits the server without holding
+    /// the catalog, so independent servers can answer concurrently.
+    clients: BTreeMap<String, Arc<Mutex<Client>>>,
     tools: Vec<McpTool>,
     resources: Vec<McpResource>,
     templates: Vec<McpResourceTemplate>,
@@ -474,14 +506,15 @@ impl McpSet {
         client.resources = resources;
         client.templates = templates;
         client.prompts = prompts;
-        self.clients.insert(name.to_string(), client);
+        self.clients
+            .insert(name.to_string(), Arc::new(Mutex::new(client)));
         self.tools.retain(|tool| tool.server != name);
         for tool in raw_tools {
             if let Some(parsed) = parse_tool(name, server, &tool) {
                 self.tools.push(parsed);
             }
         }
-        self.rebuild_meta(name);
+        self.rebuild_meta(name).await;
         Ok(())
     }
 
@@ -494,12 +527,13 @@ impl McpSet {
             let Some(server) = config.mcp.servers.get(&name) else {
                 continue;
             };
-            // A later successful refresh should clear a stale startup/listing
-            // error shown by `mcp.list`.
-            self.failures.remove(&name);
-            let Some(client) = self.clients.get_mut(&name) else {
+            let Some(client) = self.clients.get(&name).cloned() else {
                 continue;
             };
+            // A later successful refresh should clear a stale startup/listing
+            // error shown by `mcp.list`.
+            let mut client = client.lock().await;
+            self.failures.remove(&name);
             if client.flags.tools_dirty {
                 client.flags.tools_dirty = false;
                 match client.list_tools().await {
@@ -544,17 +578,23 @@ impl McpSet {
                     }
                 }
             }
-            self.rebuild_meta(&name);
+            drop(client);
+            self.rebuild_meta(&name).await;
         }
     }
 
-    fn rebuild_meta(&mut self, name: &str) {
-        let Some(client) = self.clients.get(name) else {
+    async fn rebuild_meta(&mut self, name: &str) {
+        let Some(client) = self.clients.get(name).cloned() else {
             return;
         };
-        let resources = client.resources.clone();
-        let templates = client.templates.clone();
-        let prompts = client.prompts.clone();
+        let (resources, templates, prompts) = {
+            let client = client.lock().await;
+            (
+                client.resources.clone(),
+                client.templates.clone(),
+                client.prompts.clone(),
+            )
+        };
         self.resources.retain(|resource| resource.server != name);
         for resource in resources {
             let Some(uri) = resource.get("uri").and_then(Value::as_str) else {
@@ -638,19 +678,30 @@ impl McpSet {
         self.tools.iter().any(|tool| tool.exposed == exposed)
     }
 
-    /// Call an advertised tool and flatten its content to text.
-    pub async fn call(&mut self, exposed: &str, args: &Value) -> Result<String> {
+    /// Resolve an advertised tool to its server client and the server-side
+    /// name. Callers hold the catalog lock only for this lookup.
+    pub fn tool_client(&self, exposed: &str) -> Result<(McpTarget, String)> {
         let tool = self
             .tools
             .iter()
             .find(|tool| tool.exposed == exposed)
             .cloned()
             .with_context(|| format!("unknown MCP tool {exposed:?}"))?;
-        let Some(client) = self.clients.get_mut(&tool.server) else {
-            bail!("MCP server {:?} is not running", tool.server);
-        };
-        let result = client.call_tool(&tool.name, args).await?;
-        Ok(flatten_content(&result))
+        let client = self
+            .clients
+            .get(&tool.server)
+            .cloned()
+            .with_context(|| format!("MCP server {:?} is not running", tool.server))?;
+        Ok((McpTarget { client }, tool.name))
+    }
+
+    pub fn server_client(&self, server: &str) -> Result<McpTarget> {
+        let client = self
+            .clients
+            .get(server)
+            .cloned()
+            .with_context(|| format!("MCP server {server:?} is not running"))?;
+        Ok(McpTarget { client })
     }
 
     pub fn list_resources(&self, server: Option<&str>) -> Result<String> {
@@ -711,14 +762,6 @@ impl McpSet {
         Ok(out)
     }
 
-    pub async fn read_resource(&mut self, server: &str, uri: &str) -> Result<String> {
-        let Some(client) = self.clients.get_mut(server) else {
-            bail!("MCP server {server:?} is not running");
-        };
-        let result = client.read_resource(uri).await?;
-        Ok(flatten_resource(&result))
-    }
-
     pub fn list_prompts(&self, server: Option<&str>) -> Result<String> {
         let items: Vec<&McpPrompt> = self
             .prompts
@@ -752,19 +795,6 @@ impl McpSet {
             out.push('\n');
         }
         Ok(out)
-    }
-
-    pub async fn get_prompt(
-        &mut self,
-        server: &str,
-        name: &str,
-        arguments: &Value,
-    ) -> Result<String> {
-        let Some(client) = self.clients.get_mut(server) else {
-            bail!("MCP server {server:?} is not running");
-        };
-        let result = client.get_prompt(name, arguments).await?;
-        Ok(flatten_prompt(&result))
     }
 
     pub fn status(&self) -> Vec<McpServerStatus> {

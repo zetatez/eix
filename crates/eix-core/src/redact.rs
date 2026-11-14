@@ -13,6 +13,7 @@
 //! annotations (`token: Option<String>`) are kept readable; otherwise a type
 //! name becomes a global placeholder and corrupts every later message.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
@@ -67,6 +68,52 @@ fn scrub_could_change(text: &str) -> bool {
 /// instead of ten and can never disagree with the capture passes.
 fn may_contain_secret(text: &str) -> bool {
     patterns().any.is_match(text)
+}
+
+/// Conservative prefilter for structured data. A JSON object can hide a secret
+/// under a sensitive key without any pattern matching the whole value (for
+/// example `{"password": {"nested": "x"}}`), so key names are checked too.
+/// False positives only cost the normal parse path.
+fn json_could_contain_secret(text: &str) -> bool {
+    if may_contain_secret(text) {
+        return true;
+    }
+    let lower = text.to_ascii_lowercase();
+    [
+        "pass",
+        "pwd",
+        "secret",
+        "token",
+        "key",
+        "credential",
+        "authorization",
+        "cookie",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn text_could_contain_secret(text: &str) -> bool {
+    if text.trim_start().starts_with(['{', '[']) {
+        json_could_contain_secret(text)
+    } else {
+        may_contain_secret(text)
+    }
+}
+
+/// A message can skip redaction only when none of its provider-visible text
+/// could produce a replacement.
+fn message_could_contain_secret(message: &ChatMessage) -> bool {
+    text_could_contain_secret(&message.content)
+        || message
+            .reasoning
+            .as_deref()
+            .is_some_and(text_could_contain_secret)
+        || message.tool_calls.as_ref().is_some_and(|calls| {
+            calls
+                .iter()
+                .any(|call| text_could_contain_secret(&call.function.arguments))
+        })
 }
 
 fn scrub_bearer(text: &str) -> String {
@@ -199,6 +246,13 @@ impl SecretRedactor {
         // is safe because this copy only goes to the provider, never to disk.
         let trimmed = text.trim();
         if (trimmed.starts_with('{') || trimmed.starts_with('[')) && trimmed.len() <= 2_000_000 {
+            // Most JSON tool output has no credential at all. Parsing and
+            // reserializing it would also rewrite whitespace and key order,
+            // which invalidates the provider's cached prefix. A conservative
+            // scan for secret shapes or sensitive key names skips that work.
+            if self.to_placeholder.is_empty() && !json_could_contain_secret(trimmed) {
+                return text.to_string();
+            }
             if let Ok(mut value) = serde_json::from_str::<Value>(trimmed) {
                 self.redact_value(&mut value);
                 if let Ok(encoded) = serde_json::to_string(&value) {
@@ -264,25 +318,35 @@ impl SecretRedactor {
     /// from keyed assignments; the second catches earlier bare occurrences of
     /// those same secrets (for example an assistant sentence that mentioned a
     /// password before a later tool result exposed its `PASSWORD=` form).
-    pub fn redact_messages(&mut self, messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    pub fn redact_messages<'a>(&mut self, messages: &'a [ChatMessage]) -> Cow<'a, [ChatMessage]> {
+        // No known secret and nothing that could produce one: borrow the whole
+        // request instead of cloning every large tool result on every round.
+        if self.to_placeholder.is_empty() && !messages.iter().any(message_could_contain_secret) {
+            return Cow::Borrowed(messages);
+        }
         let first: Vec<ChatMessage> = messages
             .iter()
             .map(|message| self.redact_message(message))
             .collect();
         if self.to_placeholder.is_empty() {
-            return first;
+            return Cow::Owned(first);
         }
-        first
-            .iter()
-            .map(|message| self.redact_message(message))
-            .collect()
+        Cow::Owned(
+            first
+                .iter()
+                .map(|message| self.redact_message(message))
+                .collect(),
+        )
     }
 
     /// Return a scrubbed clone of a chat message. Tool-call ids and names are
-    /// left alone; only content and argument values can carry secrets.
+    /// left alone; content, reasoning and argument values can carry secrets.
     pub fn redact_message(&mut self, message: &ChatMessage) -> ChatMessage {
         let mut out = message.clone();
         out.content = self.redact(&message.content);
+        if let Some(reasoning) = &message.reasoning {
+            out.reasoning = Some(self.redact(reasoning));
+        }
         if let Some(calls) = &message.tool_calls {
             out.tool_calls = Some(
                 calls
@@ -969,6 +1033,7 @@ mod tests {
     use super::{may_contain_secret, redact, SecretRedactor};
     use crate::{ChatMessage, FunctionCall, ToolCall};
     use serde_json::{json, Value};
+    use std::borrow::Cow;
 
     #[test]
     fn redacts_bearer_headers() {
@@ -1344,5 +1409,33 @@ struct Credentials {
         let mut redactor = SecretRedactor::new("test-salt");
         redactor.redact(r#"{"token": "4000"}"#);
         assert_eq!(redactor.redact("max 4000 items"), "max 4000 items");
+    }
+
+    #[test]
+    fn clean_requests_are_borrowed_instead_of_cloned() {
+        let messages = vec![ChatMessage::user("ordinary status line")];
+        let mut redactor = SecretRedactor::new("test-salt");
+        let scrubbed = redactor.redact_messages(&messages);
+        assert!(matches!(scrubbed, Cow::Borrowed(_)));
+
+        // A sensitive key with a nested object has no whole-value pattern,
+        // so the prefilter must still take the redacting path.
+        let nested = vec![ChatMessage::user(r#"{"password": {"nested": "hunter2"}}"#)];
+        let scrubbed = redactor.redact_messages(&nested);
+        assert!(!scrubbed[0].content.contains("hunter2"), "{scrubbed:?}");
+    }
+
+    #[test]
+    fn assistant_reasoning_is_redacted_before_replay() {
+        let message = ChatMessage::assistant_with_reasoning(
+            "done",
+            None,
+            Some("I saw PASSWORD=hunter2 in the environment".to_string()),
+            None,
+        );
+        let mut redactor = SecretRedactor::new("test-salt");
+        let scrubbed = redactor.redact_messages(std::slice::from_ref(&message));
+        let reasoning = scrubbed[0].reasoning.as_deref().unwrap_or_default();
+        assert!(!reasoning.contains("hunter2"), "{scrubbed:?}");
     }
 }
