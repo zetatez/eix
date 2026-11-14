@@ -5642,15 +5642,14 @@ persistent_mode = true
     }
 
     #[test]
-    fn only_the_cornell_presets_paint_a_ruled_page() {
-        // `stripe` is the ruled-paper treatment rather than a palette slot: the
-        // Cornell presets own it, and every other preset - PeachPuff included -
-        // renders its page as a flat fill.
+    fn builtin_presets_paint_a_flat_page() {
+        // `stripe` is the ruled-paper treatment rather than a palette slot.
+        // Built-in presets all render a flat fill; only a custom palette can
+        // ask for ruled rows.
         for preset in THEME_PRESETS {
-            assert_eq!(
-                preset.stripe.is_some(),
-                preset.name.ends_with("-cornell"),
-                "{} must only stripe when it is a Cornell preset",
+            assert!(
+                preset.stripe.is_none(),
+                "{} must render a flat page",
                 preset.name
             );
         }
@@ -5683,8 +5682,6 @@ persistent_mode = true
             "light-papercolor",
             "dark-vesper",
             "dark-zenwritten",
-            "light-cornell",
-            "dark-cornell",
             "light-ocean",
             "dark-ocean",
             "light-solarized",
@@ -5710,14 +5707,6 @@ persistent_mode = true
                 let contrast =
                     (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
                 assert!(contrast >= 4.5, "{name} {slot} contrast is {contrast:.2}:1");
-                // Cornell is meant to read as paper: soft ink on a page, not
-                // pure black on pure white.
-                if name.ends_with("-cornell") {
-                    assert!(
-                        contrast <= 10.0,
-                        "{name} {slot} contrast is too harsh: {contrast:.2}:1"
-                    );
-                }
             }
         }
     }

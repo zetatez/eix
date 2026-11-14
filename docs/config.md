@@ -444,8 +444,8 @@ end of the `/colorscheme` picker.
 
 `stripe` tints every other row of the pane area, so a palette can stand for ruled paper. It needs a
 `background` to sit on, only recolours cells still showing that background, and leaves the prompt,
-status bar and dialogs flat. Only the two Cornell presets (`light-cornell`, `dark-cornell`) set it;
-every other built-in preset, `light-peachpuff` included, leaves the page a flat fill.
+status bar and dialogs flat. No built-in preset sets it; only a `[theme.custom]` palette can, and
+every other palette leaves the page a flat fill.
 
 The authoritative list of built-in presets is the comment block above `[theme]` in
 [`config.tmpl.toml`](../config.tmpl.toml); each one is named `<light|dark>-<scheme>`.
@@ -456,11 +456,11 @@ PaperColor uses the [default light palette](https://github.com/NLKNguyen/paperco
 [Vesper](https://github.com/raunofreiberg/vesper) uses a neutral black background with warm peach
 and mint accents. [Zenwritten Dark](https://github.com/mcchrish/zenbones.nvim) keeps syntax
 monochrome and reserves red/green for errors and diffs.
-Modus, Ayu, Everforest, PaperColor, Vesper, Zenwritten, Cornell, Ocean, Solarized, Gruvbox and
+Modus, Ayu, Everforest, PaperColor, Vesper, Zenwritten, Ocean, Solarized, Gruvbox and
 PeachPuff adapt some text colors for readability; all seven text slots in each of
 these presets have at least 4.5:1 contrast against their background. The two Ocean presets are the
-other way round from Cornell: the light page is sea foam with deep-water ink, the dark page is deep
-water with foam-bright ink, so the pair reads as the same swell under sun and at night.
+other way round: the light page is sea foam with deep-water ink, the dark page is deep water with
+foam-bright ink, so the pair reads as the same swell under sun and at night.
 `preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.

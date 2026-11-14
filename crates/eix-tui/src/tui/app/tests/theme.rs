@@ -107,16 +107,25 @@ fn theme_alias_is_not_available() {
 }
 
 #[test]
-fn a_ruled_paper_preset_stripes_the_page_but_not_the_prompt() {
+fn a_custom_ruled_paper_palette_stripes_the_page_but_not_the_prompt() {
     let mut app = App::new(None);
-    app.theme_config.preset = Some("light-cornell".into());
+    app.theme_config.preset = Some("journal".into());
+    app.theme_config.custom.insert(
+        "journal".into(),
+        eix_core::CustomTheme {
+            background: Some("#f8f8f8".into()),
+            normal: Some("#4a545e".into()),
+            stripe: Some("#ededed".into()),
+            ..Default::default()
+        },
+    );
     app.theme = Theme::from_config(&app.theme_config);
     let session = Session::new("s1", "stripes", "/home/shiyi/git/eix");
     app.views.push(SessionView::new(session, Vec::new()));
     app.focused = 0;
 
-    let page = app.theme.background.expect("cornell has a page");
-    let stripe = app.theme.stripe.expect("cornell has stripes");
+    let page = app.theme.background.expect("journal has a page");
+    let stripe = app.theme.stripe.expect("journal has stripes");
     let backend = ratatui::backend::TestBackend::new(80, 24);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
     terminal.draw(|frame| app.draw(frame)).unwrap();

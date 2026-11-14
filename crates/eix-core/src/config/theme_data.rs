@@ -78,44 +78,6 @@ pub static THEME_PRESETS: &[ThemePreset] = &[
         stripe: None,
     },
     ThemePreset {
-        name: "light-cornell",
-        description: "Cornell Notes (cold white paper, soft ink)",
-        // A cold white page with white cue panels, the way a Cornell sheet
-        // reads under daylight: the two whites separate the columns without a
-        // hard border. The page and its rules are neutral rather than blue:
-        // a tinted page reads as a screen wash, not as paper. Text is grey ink
-        // rather than black, so the page stays soft while every slot keeps at
-        // least 4.5:1 contrast.
-        background: Some("#f8f8f8"),
-        normal: Some("#4a545e"),
-        comment: Some("#646f7a"),
-        string: Some("#4f6b58"),
-        function: Some("#44648a"),
-        error: Some("#99504d"),
-        diff_add: Some("#4f6e59"),
-        diff_delete: Some("#99504d"),
-        panel: Some("#ffffff"),
-        // One step below the page, the way a ruled page reads at arm's length.
-        stripe: Some("#ededed"),
-    },
-    ThemePreset {
-        name: "dark-cornell",
-        description: "Cornell Notes (black board, light grey chalk)",
-        // The same page at night: a black board with light grey chalk rather
-        // than pure white, and panels one shade up from the board. The accents
-        // keep only a trace of hue so the page reads as monochrome.
-        background: Some("#000000"),
-        normal: Some("#9a9a9a"),
-        comment: Some("#868686"),
-        string: Some("#94a094"),
-        function: Some("#9fabb8"),
-        error: Some("#b89a97"),
-        diff_add: Some("#95a695"),
-        diff_delete: Some("#b89a97"),
-        panel: Some("#141414"),
-        stripe: Some("#0b0b0b"),
-    },
-    ThemePreset {
         name: "light-delek",
         description: "Vim Delek",
         background: Some("#ffffff"),
@@ -411,7 +373,7 @@ pub static THEME_PRESETS: &[ThemePreset] = &[
         diff_add: Some("#23704a"),
         diff_delete: Some("#a52a2a"),
         panel: Some("#ffe4c4"),
-        // The peach page stays flat: no alternate-row rule, unlike Cornell.
+        // The peach page stays flat: no alternate-row rule.
         stripe: None,
     },
     ThemePreset {
