@@ -67,23 +67,23 @@ impl Theme {
         Self {
             mode: Mode::Light,
             text_scale: 1.0,
-            bg: Color32::from_rgb(252, 252, 253),
-            panel: Color32::from_rgb(248, 248, 250),
+            bg: Color32::from_rgb(250, 250, 251),
+            panel: Color32::from_rgb(246, 246, 248),
             card: Color32::from_rgb(255, 255, 255),
-            raised: Color32::from_rgb(242, 243, 245),
-            border: Color32::from_rgb(228, 230, 234),
-            border_strong: Color32::from_rgb(205, 208, 214),
-            text: Color32::from_rgb(22, 24, 28),
-            muted: Color32::from_rgb(100, 105, 113),
-            dim: Color32::from_rgb(148, 153, 162),
-            accent: Color32::from_rgb(47, 102, 235),
+            raised: Color32::from_rgb(241, 242, 244),
+            border: Color32::from_rgb(231, 232, 236),
+            border_strong: Color32::from_rgb(207, 210, 216),
+            text: Color32::from_rgb(20, 22, 26),
+            muted: Color32::from_rgb(102, 107, 115),
+            dim: Color32::from_rgb(151, 156, 165),
+            accent: Color32::from_rgb(43, 98, 228),
             accent_text: Color32::from_rgb(255, 255, 255),
-            accent_soft: Color32::from_rgb(236, 242, 255),
+            accent_soft: Color32::from_rgb(238, 243, 255),
             success: Color32::from_rgb(18, 138, 84),
             warning: Color32::from_rgb(169, 106, 0),
             danger: Color32::from_rgb(192, 54, 44),
-            code_bg: Color32::from_rgb(245, 246, 248),
-            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 18),
+            code_bg: Color32::from_rgb(246, 247, 249),
+            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 12),
         }
     }
 
@@ -91,23 +91,23 @@ impl Theme {
         Self {
             mode: Mode::Dark,
             text_scale: 1.0,
-            bg: Color32::from_rgb(11, 12, 14),
-            panel: Color32::from_rgb(15, 16, 19),
-            card: Color32::from_rgb(20, 22, 26),
-            raised: Color32::from_rgb(29, 32, 38),
-            border: Color32::from_rgb(38, 41, 47),
-            border_strong: Color32::from_rgb(55, 60, 68),
-            text: Color32::from_rgb(233, 235, 239),
-            muted: Color32::from_rgb(158, 163, 172),
-            dim: Color32::from_rgb(110, 116, 126),
-            accent: Color32::from_rgb(122, 163, 255),
+            bg: Color32::from_rgb(10, 11, 13),
+            panel: Color32::from_rgb(14, 15, 18),
+            card: Color32::from_rgb(19, 21, 25),
+            raised: Color32::from_rgb(28, 31, 37),
+            border: Color32::from_rgb(37, 40, 46),
+            border_strong: Color32::from_rgb(54, 59, 67),
+            text: Color32::from_rgb(232, 234, 238),
+            muted: Color32::from_rgb(157, 162, 171),
+            dim: Color32::from_rgb(108, 114, 124),
+            accent: Color32::from_rgb(124, 162, 255),
             accent_text: Color32::from_rgb(10, 12, 16),
-            accent_soft: Color32::from_rgb(24, 34, 54),
+            accent_soft: Color32::from_rgb(25, 35, 55),
             success: Color32::from_rgb(98, 206, 150),
             warning: Color32::from_rgb(226, 177, 92),
             danger: Color32::from_rgb(238, 116, 116),
             code_bg: Color32::from_rgb(8, 9, 11),
-            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 132),
+            shadow: Color32::from_rgba_premultiplied(0, 0, 0, 110),
         }
     }
 
@@ -216,9 +216,9 @@ impl Theme {
         visuals.widgets.open.corner_radius = CornerRadius::same(8);
 
         style.visuals = visuals;
-        style.spacing.item_spacing = egui::vec2(7.0, 5.0);
-        style.spacing.button_padding = egui::vec2(10.0, 5.0);
-        style.spacing.interact_size.y = 24.0;
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(12.0, 5.0);
+        style.spacing.interact_size.y = 26.0;
         style.spacing.scroll.bar_width = 8.0;
         style.spacing.scroll.floating = true;
         style.spacing.scroll.bar_inner_margin = 3.0;
@@ -246,8 +246,17 @@ impl Theme {
     }
 }
 
-/// Load a system CJK font as a fallback so Chinese prompts and paths render.
+/// Load the font fallbacks the shell depends on: a monospace face for the
+/// small glyph icons (chevrons, arrows, dots) that the proportional face
+/// lacks, and a system CJK font so Chinese prompts and paths render.
 pub fn install_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    // The bundled proportional font has no `⇤ ▸ ▾` and friends; without this
+    // fallback those labels render as tofu boxes.
+    if let Some(family) = fonts.families.get_mut(&FontFamily::Proportional) {
+        family.insert(1, "Hack".to_owned());
+    }
+
     let candidates = [
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
@@ -256,21 +265,18 @@ pub fn install_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/PingFang.ttc",
         "C:\\Windows\\Fonts\\msyh.ttc",
     ];
-    let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) else {
-        return;
-    };
-
-    let mut fonts = egui::FontDefinitions::default();
-    fonts.font_data.insert(
-        "eix-cjk".to_owned(),
-        std::sync::Arc::new(egui::FontData::from_owned(bytes)),
-    );
-    for family in [FontFamily::Proportional, FontFamily::Monospace] {
-        fonts
-            .families
-            .entry(family)
-            .or_default()
-            .push("eix-cjk".to_owned());
+    if let Some(bytes) = candidates.iter().find_map(|path| std::fs::read(path).ok()) {
+        fonts.font_data.insert(
+            "eix-cjk".to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(bytes)),
+        );
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("eix-cjk".to_owned());
+        }
     }
     ctx.set_fonts(fonts);
 }

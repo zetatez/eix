@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use egui::{
     text::LayoutJob, Align, Align2, Button, Color32, CornerRadius, FontId, Frame, Key, Label,
-    Layout, Margin, Modifiers, Rect, RichText, ScrollArea, Shadow, Stroke, StrokeKind, TextEdit,
+    Layout, Margin, Modifiers, RichText, ScrollArea, Shadow, Stroke, StrokeKind, TextEdit,
     TextStyle, Ui, Vec2,
 };
 use eix_core::{ContextLedgerResult, SessionMode, SessionStatus};
@@ -149,47 +149,40 @@ impl App {
     fn draw_header(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("eix-header")
             .show_separator_line(false)
-            .exact_height(40.0)
+            .exact_height(46.0)
             .frame(
                 Frame::new()
                     .fill(self.theme.panel)
-                    .inner_margin(Margin::symmetric(12, 3)),
+                    .inner_margin(Margin::symmetric(14, 5)),
             )
             .show(ctx, |ui| {
                 ui.horizontal_centered(|ui| {
                     if icon_button(ui, &self.theme, "☰", "Toggle threads (Ctrl+B)").clicked() {
                         self.toggle_sidebar();
                     }
-                    ui.add_space(2.0);
+                    ui.add_space(4.0);
 
                     if let Some(view) = self.current.as_ref() {
-                        if let Some(project) = self.project_for(&view.session) {
-                            let width = ui.available_width().min(120.0);
-                            ui.add_sized(
-                                [width, 18.0],
-                                Label::new(
-                                    RichText::new(&project.name)
-                                        .size(12.0)
-                                        .color(self.theme.muted),
-                                )
-                                .truncate(),
-                            )
-                            .on_hover_text(&project.root);
-                            ui.label(RichText::new("›").size(11.5).color(self.theme.dim));
-                        }
-                        let title_width = (ui.available_width() - 330.0).max(72.0);
+                        // The rail already names the project. The header keeps
+                        // one line: the thread, then its state.
+                        let title_width = (ui.available_width() - 300.0).max(80.0);
+                        let where_ = self
+                            .project_for(&view.session)
+                            .map(|project| format!("{}\n{}", project.name, project.root))
+                            .unwrap_or_else(|| short_cwd(&view.session.cwd));
                         ui.add_sized(
-                            [title_width, 20.0],
+                            [title_width, 22.0],
                             Label::new(
                                 RichText::new(&view.session.name)
                                     .size(13.5)
                                     .strong()
                                     .color(self.theme.text),
                             )
+                            .halign(Align::Min)
                             .truncate(),
                         )
-                        .on_hover_text(short_cwd(&view.session.cwd));
-                        ui.add_space(4.0);
+                        .on_hover_text(where_);
+                        ui.add_space(6.0);
                         let pill = status_pill(ui, &self.theme, view.session.status);
                         if let Some(note) = status_note(view) {
                             pill.on_hover_text(note);
@@ -307,48 +300,67 @@ impl App {
                             .map(|view| view.session.mode)
                             .unwrap_or(SessionMode::Build);
                         let previous = mode;
-                        egui::ComboBox::from_id_salt("eix-mode")
-                            .selected_text(RichText::new(mode.label()).size(11.5))
-                            .width(72.0)
-                            .show_ui(ui, |ui| {
-                                for option in [
-                                    SessionMode::Chat,
-                                    SessionMode::Plan,
-                                    SessionMode::Build,
-                                    SessionMode::Auto,
-                                    SessionMode::Full,
-                                ] {
-                                    ui.selectable_value(&mut mode, option, option.label());
-                                }
-                            });
+                        // Flat text controls: the chrome stays quiet until it is
+                        // hovered, so the conversation keeps the contrast.
+                        ui.scope(|ui| {
+                            let widgets = &mut ui.style_mut().visuals.widgets;
+                            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
+                            widgets.inactive.bg_fill = Color32::TRANSPARENT;
+                            widgets.inactive.bg_stroke = Stroke::NONE;
+                            widgets.hovered.bg_stroke = Stroke::NONE;
+                            widgets.hovered.weak_bg_fill = self.theme.raised;
+                            ui.menu_button(
+                                RichText::new(mode.label())
+                                    .size(11.0)
+                                    .color(self.theme.muted),
+                                |ui| {
+                                    ui.set_min_width(120.0);
+                                    for option in [
+                                        SessionMode::Chat,
+                                        SessionMode::Plan,
+                                        SessionMode::Build,
+                                        SessionMode::Auto,
+                                        SessionMode::Full,
+                                    ] {
+                                        ui.selectable_value(&mut mode, option, option.label());
+                                    }
+                                },
+                            )
+                            .response
+                            .on_hover_text("session mode");
+                        });
                         if mode != previous {
                             self.set_mode(mode);
                         }
+
+                        context_chip(ui, &self.theme, header_context);
 
                         if !header_model.is_empty()
                             && ui
                                 .add(
                                     Button::new(
                                         RichText::new(short_model(&header_model))
-                                            .size(10.5)
+                                            .size(11.0)
                                             .color(self.theme.muted),
                                     )
-                                    .frame(false)
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::new(1.0_f32, self.theme.border))
-                                    .corner_radius(7),
+                                    .frame(false),
                                 )
                                 .on_hover_text(format!("model: {header_model}"))
                                 .clicked()
                         {
                             open_models = true;
                         }
-                        context_chip(ui, &self.theme, header_context);
                         if open_models {
                             self.open_models();
                         }
                     });
                 });
+                let rect = ui.max_rect();
+                ui.painter().hline(
+                    rect.x_range(),
+                    rect.bottom() - 0.5,
+                    Stroke::new(1.0_f32, self.theme.border),
+                );
             });
     }
 
@@ -361,7 +373,7 @@ impl App {
             .frame(
                 Frame::new()
                     .fill(self.theme.panel)
-                    .inner_margin(Margin::symmetric(12, 10)),
+                    .inner_margin(Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
@@ -377,15 +389,14 @@ impl App {
                         }
                     });
                 });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 Frame::new()
                     .fill(self.theme.raised)
-                    .corner_radius(8)
-                    .inner_margin(Margin::symmetric(9, 5))
+                    .corner_radius(9)
+                    .inner_margin(Margin::symmetric(10, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new("⌕").size(12.0).color(self.theme.dim));
                             ui.add(
                                 TextEdit::singleline(&mut self.sidebar_filter)
                                     .hint_text("Search threads")
@@ -394,20 +405,18 @@ impl App {
                             );
                         });
                     });
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 30.0).max(80.0);
                     let new = ui.add_sized(
                         [width, 30.0],
                         Button::new(
-                            RichText::new("＋   New thread")
+                            RichText::new("+   New thread")
                                 .size(12.5)
-                                .color(self.theme.accent),
+                                .color(self.theme.text),
                         )
-                        .fill(self.theme.accent_soft)
-                        .stroke(Stroke::new(1.0_f32, self.theme.accent.gamma_multiply(0.28)))
-                        .corner_radius(8),
+                        .frame(false),
                     );
                     if new.clicked() {
                         self.open_new_thread();
@@ -416,9 +425,7 @@ impl App {
                         .add_sized(
                             [ui.available_width(), 30.0],
                             Button::new(RichText::new("⊞").size(13.0).color(self.theme.muted))
-                                .fill(self.theme.card)
-                                .stroke(Stroke::new(1.0_f32, self.theme.border))
-                                .corner_radius(8),
+                                .frame(false),
                         )
                         .on_hover_text("Open a project folder")
                         .clicked()
@@ -736,7 +743,7 @@ impl App {
                         let (dot, color) = match self.connection {
                             Connection::Ready => ("●", self.theme.success),
                             Connection::Connecting => ("◌", self.theme.warning),
-                            Connection::Failed | Connection::Closed => ("✗", self.theme.danger),
+                            Connection::Failed | Connection::Closed => ("×", self.theme.danger),
                         };
                         ui.label(RichText::new(dot).size(8.0).color(color));
                         let version = self
@@ -753,7 +760,7 @@ impl App {
                                             if self.theme.mode == crate::theme::Mode::Dark {
                                                 "☀"
                                             } else {
-                                                "☾"
+                                                "🌙"
                                             },
                                         )
                                         .size(12.0)
@@ -1348,41 +1355,30 @@ impl App {
         }
 
         let border = if focused {
-            self.theme.accent.gamma_multiply(0.65)
+            self.theme.accent.gamma_multiply(0.34)
         } else {
             self.theme.border
         };
-        let shadow = if focused {
-            Shadow {
-                offset: [0, 0],
-                blur: 18,
-                spread: 2,
-                color: self.theme.accent.gamma_multiply(0.16),
-            }
-        } else {
-            Shadow {
-                offset: [0, 2],
-                blur: 10,
-                spread: 0,
-                color: self.theme.shadow,
-            }
+        // No halo: a slightly stronger border is enough to show focus.
+        let shadow = Shadow {
+            offset: [0, 1],
+            blur: 6,
+            spread: 0,
+            color: self.theme.shadow,
         };
         Frame::new()
             .fill(self.theme.card)
             .stroke(Stroke::new(1.0_f32, border))
-            .corner_radius(13)
+            .corner_radius(14)
             .shadow(shadow)
-            .inner_margin(Margin::symmetric(14, 10))
+            .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let rows = self.composer.lines().count().clamp(1, 8);
                 let response = ui.add(
                     TextEdit::multiline(&mut self.composer)
                         .id(Self::composer_id())
-                        .hint_text(
-                            RichText::new("Message eix…   / commands · @ files · drop images")
-                                .color(self.theme.dim),
-                        )
+                        .hint_text(RichText::new("Message eix…").color(self.theme.dim))
                         .desired_rows(rows)
                         .desired_width(f32::INFINITY)
                         .lock_focus(true)
@@ -1400,13 +1396,10 @@ impl App {
                     }
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let running = self.current.as_ref().is_some_and(|view| view.is_running());
-                    kbd(ui, &self.theme, "Enter", "send");
-                    kbd(ui, &self.theme, "Shift+Enter", "newline");
-                    // Actions live on the trailing edge, like the desktop chat
-                    // clients this layout follows.
+                    // One quiet footer: state and actions on the trailing edge.
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if running {
                             if ui
@@ -1438,30 +1431,6 @@ impl App {
                             );
                             if send.clicked() {
                                 self.submit(self.composer.clone());
-                            }
-                        }
-                        if let Some(view) = self.current.as_ref() {
-                            if let Some(context) = view.context.as_ref() {
-                                let percent = if context.budget_tokens == 0 {
-                                    0.0
-                                } else {
-                                    context.total_tokens as f32 / context.budget_tokens as f32
-                                };
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{} / {}",
-                                        compact_tokens(context.total_tokens),
-                                        compact_tokens(context.budget_tokens)
-                                    ))
-                                    .size(10.5)
-                                    .color(
-                                        if percent > 0.85 {
-                                            self.theme.warning
-                                        } else {
-                                            self.theme.dim
-                                        },
-                                    ),
-                                );
                             }
                         }
                     });
@@ -1885,7 +1854,6 @@ impl App {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("⌕").size(14.0).color(self.theme.dim));
                     let response = ui.add(
                         TextEdit::singleline(&mut self.search)
                             .hint_text("Search the transcript…")
@@ -1955,14 +1923,14 @@ impl App {
         ui.vertical_centered(|ui| {
             ui.add_space(84.0);
             Frame::new()
-                .fill(self.theme.accent_soft)
-                .stroke(Stroke::new(1.0_f32, self.theme.accent.gamma_multiply(0.30)))
+                .fill(self.theme.card)
+                .stroke(Stroke::new(1.0_f32, self.theme.border))
                 .corner_radius(14)
-                .inner_margin(Margin::symmetric(16, 8))
+                .inner_margin(Margin::symmetric(18, 9))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new("eix")
-                            .size(25.0)
+                            .size(22.0)
                             .strong()
                             .color(self.theme.accent),
                     );
@@ -1989,13 +1957,13 @@ impl App {
                 if ui
                     .add(
                         Button::new(
-                            RichText::new("＋  New thread")
+                            RichText::new("+  New thread")
                                 .size(13.0)
                                 .color(self.theme.accent_text),
                         )
                         .fill(self.theme.accent)
                         .corner_radius(9)
-                        .min_size(Vec2::new(150.0, 36.0)),
+                        .min_size(Vec2::new(152.0, 38.0)),
                     )
                     .clicked()
                 {
@@ -2011,7 +1979,7 @@ impl App {
                         .fill(self.theme.card)
                         .stroke(Stroke::new(1.0_f32, self.theme.border))
                         .corner_radius(9)
-                        .min_size(Vec2::new(172.0, 36.0)),
+                        .min_size(Vec2::new(174.0, 38.0)),
                     )
                     .clicked()
                 {
@@ -2036,9 +2004,9 @@ impl App {
                 }
             }
 
-            ui.add_space(22.0);
+            ui.add_space(24.0);
             ui.label(
-                RichText::new("Ctrl+N new · Ctrl+P commands · Ctrl+B threads · F1 help")
+                RichText::new("F1 for shortcuts")
                     .size(10.5)
                     .color(self.theme.dim),
             );
@@ -3731,14 +3699,6 @@ fn thread_row(
             );
         }
     }
-    if selected {
-        let bar = Rect::from_min_size(
-            rect.left_top() + Vec2::new(0.0, 9.0),
-            Vec2::new(2.0, height - 18.0),
-        );
-        painter.rect_filled(bar, CornerRadius::same(1), theme.accent);
-    }
-
     let center_y = rect.center().y;
     let mut title_x = rect.left() + 10.0;
     if session.status != SessionStatus::Idle {
@@ -3753,7 +3713,7 @@ fn thread_row(
         painter.text(
             egui::pos2(title_x, center_y),
             Align2::LEFT_CENTER,
-            "⑂",
+            "🌿",
             FontId::proportional(10.0),
             theme.dim,
         );
@@ -3974,7 +3934,7 @@ fn todo_style(theme: &Theme, status: &str) -> (&'static str, Color32) {
     match status {
         "completed" => ("☑", theme.success),
         "in_progress" => ("◐", theme.accent),
-        "cancelled" => ("☒", theme.dim),
+        "cancelled" => ("×", theme.dim),
         _ => ("☐", theme.muted),
     }
 }
@@ -4054,23 +4014,12 @@ fn context_chip(ui: &mut Ui, theme: &Theme, ledger: Option<(usize, usize)>) {
     } else {
         theme.muted
     };
-    ui.horizontal(|ui| {
-        ui.label(
-            RichText::new(format!(
-                "{} / {}",
-                compact_tokens(used),
-                compact_tokens(budget)
-            ))
+    ui.label(
+        RichText::new(format!("{} / {}", compact_tokens(used), compact_tokens(budget)))
             .size(10.5)
             .color(color),
-        );
-        ui.add(
-            egui::ProgressBar::new(fraction)
-                .desired_width(34.0)
-                .desired_height(3.0)
-                .fill(color),
-        );
-    });
+    )
+    .on_hover_text(format!("context: {fraction:.0}% of the budget"));
 }
 
 fn risk_chip(ui: &mut Ui, theme: &Theme, risk: &str) {

@@ -392,15 +392,14 @@ fn draw_event(
             let Some(payload) = decode::<UserMessagePayload>(&event.payload) else {
                 return;
             };
-            ui.add_space(16.0);
+            ui.add_space(20.0);
             // Right-aligned bubble, like a chat client: the user's voice sits
-            // apart from the assistant's prose.
+            // apart from the assistant's prose without a second border.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 Frame::new()
                     .fill(theme.accent_soft)
-                    .stroke(Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.22)))
-                    .corner_radius(11)
-                    .inner_margin(Margin::symmetric(13, 9))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(15, 11))
                     .show(ui, |ui| {
                         // Chat-style bubble, but wide enough to use the column
                         // instead of stranding the text in a narrow strip.
@@ -437,13 +436,13 @@ fn draw_event(
                         });
                     });
             });
-            ui.add_space(10.0);
+            ui.add_space(12.0);
         }
         EventKind::AssistantMessage => {
             let Some(payload) = decode::<AssistantMessagePayload>(&event.payload) else {
                 return;
             };
-            ui.add_space(2.0);
+            ui.add_space(8.0);
             if let Some(reasoning) = payload
                 .reasoning
                 .as_deref()
