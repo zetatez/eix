@@ -142,7 +142,7 @@ type RenderCache = HashMap<RenderKey, Result<Vec<u8>, String>>;
 /// Bump when the generated PNG changes for the same source (preamble layout,
 /// package list, engine flags, ...). The digest is part of every cache file
 /// name, so old entries are simply ignored and pruned later.
-const CACHE_VERSION: u32 = 4;
+const CACHE_VERSION: u32 = 5;
 
 /// Upper bound for `~/.cache/eix/math`. A typical formula PNG is a few KiB,
 /// so this holds thousands of renders.
@@ -1921,7 +1921,14 @@ fn latex_png(
     } else {
         vec![format!("\\[ {raw} \\]"), raw.to_string()]
     };
-    let classic = compile_dvi(&dir, &bodies, color, &dpi, settings);
+    let classic = if needs_pdf_driver(raw) {
+        // `dvipng` ignores TikZ/pgf PostScript specials but still exits
+        // successfully, leaving only the node text stacked on itself. Use the
+        // PDF driver for drawings so the picture is actually rendered.
+        Err("TikZ/pgf drawings need the PDF driver".to_string())
+    } else {
+        compile_dvi(&dir, &bodies, color, &dpi, settings)
+    };
     match classic {
         Ok(png) => Ok(png),
         Err(classic_error) => match compile_unicode(&dir, &bodies, color, &dpi, settings) {
@@ -2394,6 +2401,17 @@ fn tex_error(dir: &Path, name: &str) -> String {
         .unwrap_or_else(|| "TeX failed without an error line".into())
 }
 
+/// TikZ and pgf draw through PostScript specials that `dvipng` drops without
+/// reporting an error. Route them to the PDF driver instead of accepting a
+/// pile of node labels as a successful render.
+fn needs_pdf_driver(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    lower.contains("tikz")
+        || lower.contains("\\begin{axis}")
+        || lower.contains("\\pgf")
+        || lower.contains("\\begin{pgfpicture}")
+}
+
 /// Display environments that must be emitted directly instead of inside
 /// `\[...\]`. `aligned`, `cases` and matrix environments still need the math
 /// wrapper and deliberately are not listed here.
@@ -2558,6 +2576,36 @@ mod tests {
         assert!(unsafe_latex("x \\end{document} y"));
         assert!(unsafe_latex("\\write18{rm -rf /}"));
         assert!(!unsafe_latex("\\frac{a}{b}"));
+    }
+
+    #[test]
+    fn drawings_take_the_pdf_driver_instead_of_dvipng() {
+        assert!(needs_pdf_driver(
+            "\\begin{tikzpicture}\\draw (0,0) -- (1,1);\\end{tikzpicture}"
+        ));
+        assert!(needs_pdf_driver("\\begin{axis}\\addplot {x};\\end{axis}"));
+        assert!(!needs_pdf_driver("\\frac{a}{b}"));
+        assert!(!needs_pdf_driver("\\begin{align} a &= b \\end{align}"));
+    }
+
+    #[test]
+    fn tikz_picture_renders_at_its_real_size() {
+        let has_xelatex = require_tool(&["xelatex"]);
+        let has_convert = require_tool(&["pdftocairo", "pdftoppm"]);
+        if !has_xelatex || !has_convert {
+            return;
+        }
+        // A tall drawing used to come back ~40px high: `dvipng` rendered the
+        // labels but not the canvas. The PDF path keeps the drawing height.
+        let source = "\\begin{tikzpicture}\\draw (0,0) -- (0,10);\
+                      \\node at (0,5) {nontrivial zeros};\\end{tikzpicture}";
+        let png = latex_png(source, None, &Settings::default(), false).expect("tikz png");
+        let image = image::load_from_memory(&png).expect("decode").to_rgba8();
+        assert!(
+            image.height() > 300,
+            "drawing collapsed to {}px",
+            image.height()
+        );
     }
 
     /// Terminals that answer the Kitty query without `CSI 16 t` must still
