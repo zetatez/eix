@@ -170,18 +170,19 @@ impl App {
                             .project_for(&view.session)
                             .map(|project| format!("{}\n{}", project.name, project.root))
                             .unwrap_or_else(|| short_cwd(&view.session.cwd));
-                        ui.add_sized(
-                            [title_width, 22.0],
-                            Label::new(
-                                RichText::new(&view.session.name)
-                                    .size(13.5)
-                                    .strong()
-                                    .color(self.theme.text),
+                        ui.scope(|ui| {
+                            ui.set_max_width(title_width);
+                            ui.add(
+                                Label::new(
+                                    RichText::new(&view.session.name)
+                                        .size(13.5)
+                                        .strong()
+                                        .color(self.theme.text),
+                                )
+                                .truncate(),
                             )
-                            .halign(Align::Min)
-                            .truncate(),
-                        )
-                        .on_hover_text(where_);
+                            .on_hover_text(&where_);
+                        });
                         ui.add_space(6.0);
                         let pill = status_pill(ui, &self.theme, view.session.status);
                         if let Some(note) = status_note(view) {
@@ -226,70 +227,75 @@ impl App {
                         // Overflow menu keeps destructive and less-frequent
                         // actions out of the primary chrome.
                         let mut action: Option<&str> = None;
-                        ui.menu_button(RichText::new("⋯").size(17.0), |ui| {
-                            ui.set_min_width(190.0);
-                            if ui.button("Thread details").clicked() {
-                                action = Some("details");
-                                ui.close_menu();
-                            }
-                            if ui.button("Workspace diff").clicked() {
-                                action = Some("diff");
-                                ui.close_menu();
-                            }
-                            if ui.button("Search transcript").clicked() {
-                                action = Some("search");
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("Undo last turn").clicked() {
-                                action = Some("undo");
-                                ui.close_menu();
-                            }
-                            if ui.button("Redo undo").clicked() {
-                                action = Some("redo");
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("Fork thread").clicked() {
-                                action = Some("fork");
-                                ui.close_menu();
-                            }
-                            if ui.button("Export thread").clicked() {
-                                action = Some("export");
-                                ui.close_menu();
-                            }
-                            if ui.button("Context ledger").clicked() {
-                                action = Some("context");
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("Terminal panel").clicked() {
-                                action = Some("terminal");
-                                ui.close_menu();
-                            }
-                            if self
-                                .current
-                                .as_ref()
-                                .is_some_and(|view| view.session.worktree.is_some())
-                            {
-                                if ui.button("Remove worktree").clicked() {
+                        egui::menu::menu_custom_button(
+                            ui,
+                            Button::new(RichText::new("⋯").size(17.0).color(self.theme.muted))
+                                .frame(false),
+                            |ui| {
+                                ui.set_min_width(190.0);
+                                if ui.button("Thread details").clicked() {
+                                    action = Some("details");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Workspace diff").clicked() {
+                                    action = Some("diff");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Search transcript").clicked() {
+                                    action = Some("search");
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Undo last turn").clicked() {
+                                    action = Some("undo");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Redo undo").clicked() {
+                                    action = Some("redo");
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Fork thread").clicked() {
+                                    action = Some("fork");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Export thread").clicked() {
+                                    action = Some("export");
+                                    ui.close_menu();
+                                }
+                                if ui.button("Context ledger").clicked() {
+                                    action = Some("context");
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Terminal panel").clicked() {
+                                    action = Some("terminal");
+                                    ui.close_menu();
+                                }
+                                if self
+                                    .current
+                                    .as_ref()
+                                    .is_some_and(|view| view.session.worktree.is_some())
+                                {
+                                    if ui.button("Remove worktree").clicked() {
+                                        action = Some("worktree");
+                                        ui.close_menu();
+                                    }
+                                } else if ui.button("Create worktree").clicked() {
                                     action = Some("worktree");
                                     ui.close_menu();
                                 }
-                            } else if ui.button("Create worktree").clicked() {
-                                action = Some("worktree");
-                                ui.close_menu();
-                            }
-                            if ui.button("Settings").clicked() {
-                                action = Some("settings");
-                                ui.close_menu();
-                            }
-                            ui.separator();
-                            if ui.button("Delete thread").clicked() {
-                                action = Some("delete");
-                                ui.close_menu();
-                            }
-                        });
+                                if ui.button("Settings").clicked() {
+                                    action = Some("settings");
+                                    ui.close_menu();
+                                }
+                                ui.separator();
+                                if ui.button("Delete thread").clicked() {
+                                    action = Some("delete");
+                                    ui.close_menu();
+                                }
+                            },
+                        );
                         if let Some(id) = action {
                             self.run_command(id, "");
                         }
@@ -302,33 +308,29 @@ impl App {
                         let previous = mode;
                         // Flat text controls: the chrome stays quiet until it is
                         // hovered, so the conversation keeps the contrast.
-                        ui.scope(|ui| {
-                            let widgets = &mut ui.style_mut().visuals.widgets;
-                            widgets.inactive.weak_bg_fill = Color32::TRANSPARENT;
-                            widgets.inactive.bg_fill = Color32::TRANSPARENT;
-                            widgets.inactive.bg_stroke = Stroke::NONE;
-                            widgets.hovered.bg_stroke = Stroke::NONE;
-                            widgets.hovered.weak_bg_fill = self.theme.raised;
-                            ui.menu_button(
+                        egui::menu::menu_custom_button(
+                            ui,
+                            Button::new(
                                 RichText::new(mode.label())
                                     .size(11.0)
                                     .color(self.theme.muted),
-                                |ui| {
-                                    ui.set_min_width(120.0);
-                                    for option in [
-                                        SessionMode::Chat,
-                                        SessionMode::Plan,
-                                        SessionMode::Build,
-                                        SessionMode::Auto,
-                                        SessionMode::Full,
-                                    ] {
-                                        ui.selectable_value(&mut mode, option, option.label());
-                                    }
-                                },
                             )
-                            .response
-                            .on_hover_text("session mode");
-                        });
+                            .frame(false),
+                            |ui| {
+                                ui.set_min_width(120.0);
+                                for option in [
+                                    SessionMode::Chat,
+                                    SessionMode::Plan,
+                                    SessionMode::Build,
+                                    SessionMode::Auto,
+                                    SessionMode::Full,
+                                ] {
+                                    ui.selectable_value(&mut mode, option, option.label());
+                                }
+                            },
+                        )
+                        .response
+                        .on_hover_text("session mode");
                         if mode != previous {
                             self.set_mode(mode);
                         }
@@ -1922,19 +1924,13 @@ impl App {
         let mut open_root: Option<String> = None;
         ui.vertical_centered(|ui| {
             ui.add_space(84.0);
-            Frame::new()
-                .fill(self.theme.card)
-                .stroke(Stroke::new(1.0_f32, self.theme.border))
-                .corner_radius(14)
-                .inner_margin(Margin::symmetric(18, 9))
-                .show(ui, |ui| {
-                    ui.label(
-                        RichText::new("eix")
-                            .size(22.0)
-                            .strong()
-                            .color(self.theme.accent),
-                    );
-                });
+            // A wordmark, not a card: the welcome screen is already quiet.
+            ui.label(
+                RichText::new("eix")
+                    .size(24.0)
+                    .strong()
+                    .color(self.theme.accent),
+            );
             ui.add_space(18.0);
             ui.label(
                 RichText::new("What should we build?")
@@ -1952,7 +1948,7 @@ impl App {
             ui.horizontal(|ui| {
                 // The horizontal ui spans the full width, so reserve the
                 // leftover on the left to centre the button pair.
-                let row = 150.0 + ui.spacing().item_spacing.x + 172.0;
+                let row = 152.0 + ui.spacing().item_spacing.x + 174.0;
                 ui.add_space(((ui.available_width() - row) / 2.0).max(0.0));
                 if ui
                     .add(
@@ -4015,9 +4011,13 @@ fn context_chip(ui: &mut Ui, theme: &Theme, ledger: Option<(usize, usize)>) {
         theme.muted
     };
     ui.label(
-        RichText::new(format!("{} / {}", compact_tokens(used), compact_tokens(budget)))
-            .size(10.5)
-            .color(color),
+        RichText::new(format!(
+            "{} / {}",
+            compact_tokens(used),
+            compact_tokens(budget)
+        ))
+        .size(10.5)
+        .color(color),
     )
     .on_hover_text(format!("context: {fraction:.0}% of the budget"));
 }

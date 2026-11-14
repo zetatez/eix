@@ -7,7 +7,9 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use egui::{Align, Color32, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke, Ui, Vec2};
+use egui::{
+    Align, Color32, Frame, Label, Layout, Margin, Rect, RichText, ScrollArea, Stroke, Ui, Vec2,
+};
 use eix_core::{
     ApprovalRequiredPayload, AssistantMessagePayload, ContextCompactedPayload, ErrorPayload, Event,
     EventKind, HunkInfo, ImageAttachment, InputAnsweredPayload, InputRequiredPayload, ModePayload,
@@ -60,6 +62,9 @@ impl App {
                 Layout::top_down(Align::Min),
                 |ui| {
                     ui.set_width(column);
+                    // A breath under the header instead of pasting the first
+                    // card onto it.
+                    ui.add_space(10.0);
                     if let Some(goal) = view.goal.as_ref() {
                         Frame::new()
                             .fill(theme.accent_soft)
@@ -394,48 +399,80 @@ fn draw_event(
             };
             ui.add_space(20.0);
             // Right-aligned bubble, like a chat client: the user's voice sits
-            // apart from the assistant's prose without a second border.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                Frame::new()
-                    .fill(theme.accent_soft)
-                    .corner_radius(12)
-                    .inner_margin(Margin::symmetric(15, 11))
-                    .show(ui, |ui| {
-                        // Chat-style bubble, but wide enough to use the column
-                        // instead of stranding the text in a narrow strip.
-                        ui.set_max_width((ui.available_width() * 0.8).clamp(320.0, 960.0));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("copy")
-                                            .size(theme.size(9.5))
-                                            .color(theme.dim),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                ui.ctx().copy_text(payload.text.clone());
+            // apart from the assistant's prose without a second border. The
+            // bubble hugs its text up to a comfortable reading measure instead
+            // of stretching across the whole column.
+            let pad = 15.0;
+            let max_width = (ui.available_width() * 0.8).clamp(280.0, 960.0);
+            let font = theme.proportional(14.5);
+            let text_width = payload
+                .text
+                .lines()
+                .map(|line| {
+                    ui.fonts(|fonts| {
+                        fonts
+                            .layout_no_wrap(line.to_owned(), font.clone(), theme.text)
+                            .size()
+                            .x
+                    })
+                })
+                .fold(0.0_f32, f32::max);
+            let content_width = (text_width + 12.0).clamp(120.0, max_width - pad * 2.0);
+            let bubble_width = content_width + pad * 2.0;
+            // Anchor the bubble to the right edge with an explicit rect. The
+            // right-to-left layout helper makes any nested frame inherit the
+            // reversed cursor, which stretches it across the whole column.
+            let avail = ui.available_rect_before_wrap();
+            let anchor = Rect::from_min_size(
+                egui::pos2(avail.right() - bubble_width, avail.top()),
+                Vec2::new(bubble_width, avail.height()),
+            );
+            ui.allocate_new_ui(
+                egui::UiBuilder::new()
+                    .max_rect(anchor)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+                |ui| {
+                    Frame::new()
+                        .fill(theme.accent_soft)
+                        .corner_radius(12)
+                        .inner_margin(Margin::symmetric(pad as i8, 11))
+                        .show(ui, |ui| {
+                            ui.set_width(content_width);
+                            md::markdown(ui, &payload.text, theme, event.seq);
+                            if !payload.images.is_empty() {
+                                ui.add_space(4.0);
+                                draw_images(
+                                    ui,
+                                    &payload.images,
+                                    theme,
+                                    data_dir,
+                                    open_image,
+                                    230.0,
+                                    180.0,
+                                );
                             }
-                            ui.vertical(|ui| {
-                                md::markdown(ui, &payload.text, theme, event.seq);
-                                if !payload.images.is_empty() {
-                                    ui.add_space(4.0);
-                                    draw_images(
-                                        ui,
-                                        &payload.images,
-                                        theme,
-                                        data_dir,
-                                        open_image,
-                                        230.0,
-                                        180.0,
-                                    );
+                            ui.add_space(3.0);
+                            // Align::TOP keeps the row the height of the
+                            // button; centering would stretch the bubble.
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("copy")
+                                                .size(theme.size(9.5))
+                                                .color(theme.dim),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("copy this prompt")
+                                    .clicked()
+                                {
+                                    ui.ctx().copy_text(payload.text.clone());
                                 }
                             });
                         });
-                    });
-            });
+                },
+            );
             ui.add_space(12.0);
         }
         EventKind::AssistantMessage => {
