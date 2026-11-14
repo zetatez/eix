@@ -79,7 +79,7 @@ def main(argv):
 
     copy_tree(here / "agents", target / "agents", force, dry_run)
     copy_tree(here / "skills", target / "skills", force, dry_run)
-    copy_tree(here / "commands", target / "cmds", force, dry_run)
+    copy_tree(here / "commands", target / "commands", force, dry_run)
     copy_tree(
         here / "plugins/repo-guard", target / "plugins/repo-guard", force, dry_run
     )

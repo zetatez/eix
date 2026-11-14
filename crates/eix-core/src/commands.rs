@@ -1,14 +1,14 @@
 //! User-defined prompt commands loaded from Markdown files.
 //!
-//! A command is a `.md` file below a `cmds/` directory:
+//! A command is a `.md` file below a `commands/` directory:
 //!
 //! ```text
-//! ~/.config/eix/cmds/review.md
-//! <project>/.eix/cmds/team/review.md
+//! ~/.config/eix/commands/review.md
+//! <project>/.eix/commands/team/review.md
 //! <project>/.opencode/commands/review.md   (OpenCode compatibility)
 //! ```
 //!
-//! The old `commands/` directory name is not read any more.
+//! The old `cmds/` directory name is not read any more.
 //!
 //! The file body is the prompt template. Optional frontmatter sets
 //! `description`, `agent`, and `model`. `$ARGUMENTS` expands to the whole
@@ -294,7 +294,7 @@ mod tests {
             "eix-commands-{label}-{}-{nanos}",
             std::process::id()
         ));
-        std::fs::create_dir_all(dir.join(".eix/cmds/team")).unwrap();
+        std::fs::create_dir_all(dir.join(".eix/commands/team")).unwrap();
         dir
     }
 
@@ -302,11 +302,15 @@ mod tests {
     fn loads_nested_markdown_with_frontmatter() {
         let cwd = temp_dir("load");
         std::fs::write(
-            cwd.join(".eix/cmds/review.md"),
+            cwd.join(".eix/commands/review.md"),
             "---\ndescription: Review code\nagent: reviewer\nmodel: openai/gpt-5\n---\n\nReview $ARGUMENTS for bugs.\n",
         )
         .unwrap();
-        std::fs::write(cwd.join(".eix/cmds/team/check.md"), "Check $1 and $2.\n").unwrap();
+        std::fs::write(
+            cwd.join(".eix/commands/team/check.md"),
+            "Check $1 and $2.\n",
+        )
+        .unwrap();
 
         let commands = load_commands(&cwd, &CompatConfig::default());
         let review = commands
@@ -322,15 +326,19 @@ mod tests {
     }
 
     #[test]
-    fn loads_global_cmds_and_ignores_the_legacy_commands_directory() {
+    fn loads_global_commands_and_ignores_the_legacy_cmds_directory() {
         let config_home = temp_dir("global-home");
         let config_dir = config_home.join("eix");
-        std::fs::create_dir_all(config_dir.join("cmds")).unwrap();
         std::fs::create_dir_all(config_dir.join("commands")).unwrap();
-        std::fs::write(config_dir.join("commands/global.md"), "legacy template\n").unwrap();
-        std::fs::write(config_dir.join("commands/old.md"), "legacy only\n").unwrap();
+        std::fs::create_dir_all(config_dir.join("cmds")).unwrap();
+        std::fs::write(config_dir.join("commands/global.md"), "commands template\n").unwrap();
+        std::fs::write(
+            config_dir.join("commands/review.md"),
+            "Review $ARGUMENTS.\n",
+        )
+        .unwrap();
         std::fs::write(config_dir.join("cmds/global.md"), "cmds template\n").unwrap();
-        std::fs::write(config_dir.join("cmds/review.md"), "Review $ARGUMENTS.\n").unwrap();
+        std::fs::write(config_dir.join("cmds/old.md"), "cmds only\n").unwrap();
         let cwd = config_home.join("project");
         std::fs::create_dir_all(&cwd).unwrap();
 
@@ -340,7 +348,7 @@ mod tests {
             .iter()
             .find(|command| command.name == "global")
             .expect("global");
-        assert_eq!(global.template, "cmds template");
+        assert_eq!(global.template, "commands template");
         assert!(commands.iter().any(|command| command.name == "review"));
         // The old directory name is no longer read: a command that exists
         // there alone is invisible.

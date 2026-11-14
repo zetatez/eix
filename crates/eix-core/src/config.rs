@@ -4739,8 +4739,8 @@ pub fn skills_dir() -> PathBuf {
 }
 
 /// Directory for user-defined prompt commands.
-pub fn cmds_dir() -> PathBuf {
-    config_dir().join("cmds")
+pub fn commands_dir() -> PathBuf {
+    config_dir().join("commands")
 }
 
 pub fn default_config_path() -> PathBuf {

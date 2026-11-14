@@ -1861,7 +1861,7 @@ fn config_reload_refreshes_user_commands() {
             .unwrap()
             .as_nanos()
     ));
-    let commands_dir = dir.join(".eix/cmds");
+    let commands_dir = dir.join(".eix/commands");
     std::fs::create_dir_all(&commands_dir).unwrap();
     std::fs::write(commands_dir.join("live.md"), "first\n").unwrap();
 

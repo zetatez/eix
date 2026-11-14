@@ -989,7 +989,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 - 仓库 / crate 前缀：`eix-*` → `eix-core`、`eixd`、`eix-tui`。
 - 二进制：`eix`（TUI + CLI）、`eixd`（daemon，通常由 `eix` 自动拉起）。
-- 路径：配置统一 `~/.config/eix/`（macOS 同样；含 `skills/`、`cmds/`、`agents/`）；数据在平台
+- 路径：配置统一 `~/.config/eix/`（macOS 同样；含 `skills/`、`commands/`、`agents/`）；数据在平台
   data-local 目录下的 `eix/`（Linux 通常 `~/.local/share/eix/`，macOS
   `~/Library/Application Support/eix/`）；socket 优先 `$XDG_RUNTIME_DIR/eix.sock`，没有 runtime
   dir 时回退到平台 cache 目录的 `eix/eix.sock`（Linux 通常 `~/.cache/eix/eix.sock`，macOS
@@ -1421,8 +1421,8 @@ skill；用户或项目里的同名 skill 会覆盖它们。frontmatter 支持 `
 原生命令与 agent 始终加载；外部来源由 `compations:` 控制：
 
 ```text
-~/.config/eix/cmds/*.md              # 全局命令（旧 commands/ 目录已不再读取）
-<project>/.eix/cmds/*.md             # 项目命令（可嵌套，team/name.md → /team/name）
+~/.config/eix/commands/*.md           # 全局命令（旧 cmds/ 目录已不再读取）
+<project>/.eix/commands/*.md          # 项目命令（可嵌套，team/name.md → /team/name）
 
 ~/.config/opencode/commands/*.md     # opencode
 ~/.claude/commands/*.md              # claude_code
@@ -1448,7 +1448,7 @@ $PI_CODING_AGENT_DIR/prompts/*.md    # pi
 自定义命令在启动时自动加载一次；修改或新增命令文件后执行 `/reload` 重新加载，不会在每次
 打开命令菜单时扫描磁盘。
 
-命令本质上就是提示词模板：`~/.config/eix/cmds/review.md` 会出现在 `/` 命令菜单里，输入
+命令本质上就是提示词模板：`~/.config/eix/commands/review.md` 会出现在 `/` 命令菜单里，输入
 `/review <args>` 即展开模板并发送到当前 session。frontmatter 支持 `description`、`agent`、`model`；正文是模板，支持
 `$ARGUMENTS`（全部参数）和 `$1`..`$9`（最高位占位符吃掉剩余参数）。没有占位符时参数
 追加到末尾。例：

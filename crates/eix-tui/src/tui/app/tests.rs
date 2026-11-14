@@ -4,7 +4,7 @@ use eix_core::InputOption;
 /// Point the global skill/command/agent directories at a scratch directory.
 ///
 /// `load_commands`, `load_skills` and `load_agents` read `EIX_CONFIG_DIR` and
-/// `XDG_CONFIG_HOME`, so without this a developer's own `~/.config/eix/cmds`
+/// `XDG_CONFIG_HOME`, so without this a developer's own `~/.config/eix/commands`
 /// leaks into a test and changes what the picker contains. The directory is
 /// created once per test binary: tests run in parallel and all observe the same
 /// empty global layer.

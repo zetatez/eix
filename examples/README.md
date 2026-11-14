@@ -67,7 +67,7 @@ Skills stay out of the prompt until the model loads one with `use_skill`, so a l
 nothing per request. `description` is what the model sees in the catalog: keep it to one line that
 names the trigger.
 
-## Commands (`commands/` → `~/.config/eix/cmds/`)
+## Commands (`commands/` → `~/.config/eix/commands/`)
 
  | Command                     | Use it for                                                               |
  | ---                         | ---                                                                      |
@@ -135,7 +135,7 @@ printf '%s\n' \
  | ---      | ---                                          | ---                                         |
  | Agents   | `~/.config/eix/agents/*.md`                  | `<repo>/.eix/agents/*.md`                   |
  | Skills   | `~/.config/eix/skills/<name>/SKILL.md`       | `<repo>/.eix/skills/<name>/SKILL.md`        |
- | Commands | `~/.config/eix/cmds/*.md` (or `commands/`)   | `<repo>/.eix/cmds/*.md`                     |
+ | Commands | `~/.config/eix/commands/*.md`                | `<repo>/.eix/commands/*.md`                 |
  | Plugins  | `[plugins.<name>]` in the global config only | not available                               |
  | MCP      | `[mcp.servers.<name>]` in the global config  | not available (project layers are stripped) |
 

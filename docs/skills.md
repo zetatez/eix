@@ -5,7 +5,7 @@ requires a rebuild. What differs is how they reach the model.
 
 | | Skills | Commands | Agents |
 | --- | --- | --- | --- |
-| Location | `skills/<name>/SKILL.md` | `cmds/**.md` | `agents/*.md` |
+| Location | `skills/<name>/SKILL.md` | `commands/**.md` | `agents/*.md` |
 | Trigger | The model calls `use_skill` on demand | The user types `/name` | The user picks one, or `spawn_agent` |
 | Enters context | One catalog line first, full text after the call | The expanded prompt | Appended to the system prompt |
 | Key fields | `description`, `allowed_tools` | `description`, `agent`, `model` | `role`, `model`, `description` |
@@ -61,12 +61,12 @@ all, so tighter descriptions beat more entries.
 
 | Location | Purpose |
 | --- | --- |
-| `~/.config/eix/cmds/` | Global commands |
-| `<project>/.eix/cmds/` | Project commands; subdirectories group them |
+| `~/.config/eix/commands/` | Global commands |
+| `<project>/.eix/commands/` | Project commands; subdirectories group them |
 | `<project>/.opencode/commands/` | OpenCode-compatible directory |
 
-The old `commands/` directory name is not read; a file there is ignored, so put every
-command under `cmds/`. Subdirectories become part of the command name: `cmds/team/review.md`
+The old `cmds/` directory name is not read; a file there is ignored, so put every command
+under `commands/`. Subdirectories become part of the command name: `commands/team/review.md`
 is `/team/review`, with `/` as the separator. The nearer project source wins over the global
 one and over ancestor directories.
 
@@ -149,7 +149,7 @@ The compatibility layer is read-only; it never modifies those directories.
 
 ## 5. Troubleshooting
 
-**A slash command does not appear.** Confirm the file is under `cmds/`, ends in `.md`, and is
+**A slash command does not appear.** Confirm the file is under `commands/`, ends in `.md`, and is
 spelled correctly. Subdirectories become part of the name (`/team/review`).
 
 **A skill never triggers.** Check whether `description` states when to use it. When the catalog is

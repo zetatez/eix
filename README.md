@@ -348,7 +348,7 @@ protocol, RPC methods, and events.
 
 ## Configuration
 
-Global files live in `~/.config/eix/`: `config.toml`, `AGENTS.md`, `skills/`, `cmds/`, and
+Global files live in `~/.config/eix/`: `config.toml`, `AGENTS.md`, `skills/`, `commands/`, and
 `agents/`. Override the directory with `EIX_CONFIG_DIR`.
 
 Layers, from lowest to highest precedence:
@@ -378,7 +378,7 @@ Environment overrides are limited to startup and initial values: `EIX_BASE_URL`,
 | Extension | Mechanism                                                                          |
 | ---       | ---                                                                                |
 | Skills    | `~/.config/eix/skills/<name>/SKILL.md`, project `.eix/skills/`                     |
-| Commands  | `cmds/*.md`; `$ARGUMENTS` / `$1..$9`                                               |
+| Commands  | `commands/*.md`; `$ARGUMENTS` / `$1..$9`                                            |
 | Agents    | `agents/*.md`; `primary` / `subagent`                                              |
 | MCP       | `mcp.servers.<name>`; stdio or Streamable HTTP, lazy startup, `mcp__server__tool`  |
 | Plugins   | `plugins.<name>`; `eix-plugin.toml` + JSON-RPC over stdio, or declarative commands |

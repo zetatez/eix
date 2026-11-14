@@ -37,7 +37,7 @@ fn global_config() -> &'static Path {
         let dir = scratch("global");
         copy_tree(&examples().join("agents"), &dir.join("agents"));
         copy_tree(&examples().join("skills"), &dir.join("skills"));
-        copy_tree(&examples().join("commands"), &dir.join("cmds"));
+        copy_tree(&examples().join("commands"), &dir.join("commands"));
         std::env::set_var("EIX_CONFIG_DIR", &dir);
         dir
     })

@@ -106,7 +106,11 @@ pub(crate) fn command_sources(
             );
         }
     }
-    push_command(&mut out, config_dir.join("cmds"), CommandFormat::Markdown);
+    push_command(
+        &mut out,
+        config_dir.join("commands"),
+        CommandFormat::Markdown,
+    );
     for ancestor in ancestors(cwd) {
         if compat.claude_code {
             push_command(
@@ -145,7 +149,7 @@ pub(crate) fn command_sources(
         }
         push_command(
             &mut out,
-            ancestor.join(".eix/cmds"),
+            ancestor.join(".eix/commands"),
             CommandFormat::Markdown,
         );
     }

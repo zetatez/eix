@@ -1819,7 +1819,7 @@ fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     let empty = render_text(&mut app, 80, 20);
     assert!(empty.contains("Full  · ⠋"), "{empty}");
     assert!(!empty.contains("eixd"), "no footer brand: {empty}");
-    assert!(!empty.contains("/cmds"), "no footer hints: {empty}");
+    assert!(!empty.contains("/commands"), "no footer hints: {empty}");
     assert!(empty.contains("1 ⠋ prompt polish"), "{empty}");
     assert!(
         empty.contains('╭'),
