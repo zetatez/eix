@@ -5,6 +5,7 @@
 //! hand-written `config.toml` would drop the user's comments. The file is
 //! written on exit (Ctrl-C and Ctrl-D included) and applied on the next launch.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -46,16 +47,33 @@ pub struct Prefs {
     /// Prompt editor picked with `/editor`. `None` keeps the Vim default.
     #[serde(default)]
     pub editor: Option<String>,
+    /// Colorscheme per workspace, keyed by the canonical launch directory.
+    /// A workspace entry outranks `theme`, so two directories can keep their
+    /// own palettes; `theme` stays as the fallback for a new directory and for
+    /// files written before this map existed.
+    #[serde(default)]
+    pub workspaces: BTreeMap<String, String>,
 }
 
 impl Prefs {
+    /// Colorscheme saved for `cwd`, if a previous run picked one there.
+    pub fn workspace_theme(&self, cwd: &Path) -> Option<&str> {
+        self.workspaces
+            .get(&super::workspace::key(cwd))
+            .map(String::as_str)
+    }
+
+    /// Remember the colorscheme for `cwd`; the value is the same `inherit`
+    /// sentinel `theme_pref` writes.
+    pub fn set_workspace_theme(&mut self, cwd: &Path, theme: &str) {
+        self.workspaces
+            .insert(super::workspace::key(cwd), theme.to_string());
+    }
+
     /// Override for `[theme] preset`: `None` keeps the config value, while
     /// `Some(None)` clears it because the user picked `inherit`.
     pub fn preset_override(&self) -> Option<Option<String>> {
-        self.theme.as_deref().map(|theme| {
-            let inherited = theme == INHERIT_THEME || theme == LEGACY_DEFAULT_THEME;
-            (!inherited).then(|| theme.to_string())
-        })
+        preset_override(self.theme.as_deref())
     }
 
     /// Whether the prompt should use plain editing. Anything unset or unknown
@@ -67,6 +85,16 @@ impl Prefs {
             .and_then(parse_editor)
             .is_some_and(|flavour| flavour == EDITOR_PLAIN)
     }
+}
+
+/// Interpret a stored theme value. `None` means config still decides;
+/// `Some(None)` means the stored value explicitly asked for the inherited
+/// terminal palette.
+pub fn preset_override(theme: Option<&str>) -> Option<Option<String>> {
+    theme.map(|theme| {
+        let inherited = theme == INHERIT_THEME || theme == LEGACY_DEFAULT_THEME;
+        (!inherited).then(|| theme.to_string())
+    })
 }
 
 /// Load the saved preferences. A missing or corrupt file falls back to
@@ -121,7 +149,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some("dark-github".into()),
-                editor: None,
+                ..Prefs::default()
             },
         )
         .unwrap();
@@ -134,7 +162,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some(INHERIT_THEME.into()),
-                editor: None,
+                ..Prefs::default()
             },
         )
         .unwrap();
@@ -150,7 +178,7 @@ mod tests {
             &data,
             &Prefs {
                 theme: Some(LEGACY_DEFAULT_THEME.into()),
-                editor: None,
+                ..Prefs::default()
             },
         )
         .unwrap();
@@ -220,6 +248,40 @@ mod tests {
         )
         .unwrap();
         assert!(!load(&data).plain_editor(), "unknown flavours fall back");
+        std::fs::remove_dir_all(&data).ok();
+    }
+
+    #[test]
+    fn keeps_a_different_theme_per_workspace() {
+        let data = temp_dir();
+        let first = Path::new("/tmp/eix-theme-workspace-a");
+        let second = Path::new("/tmp/eix-theme-workspace-b");
+
+        let mut prefs = Prefs {
+            theme: Some("dark-github".into()),
+            ..Prefs::default()
+        };
+        prefs.set_workspace_theme(first, "light-github");
+        prefs.set_workspace_theme(second, "inherit");
+        save(&data, &prefs).unwrap();
+
+        let loaded = load(&data);
+        assert_eq!(loaded.workspace_theme(first), Some("light-github"));
+        assert_eq!(loaded.workspace_theme(second), Some("inherit"));
+        // A directory without its own entry falls back to the global choice.
+        assert_eq!(
+            loaded.workspace_theme(Path::new("/tmp/eix-theme-workspace-c")),
+            None
+        );
+        assert_eq!(loaded.preset_override(), Some(Some("dark-github".into())));
+
+        // Overwriting one workspace leaves the other alone.
+        let mut prefs = loaded;
+        prefs.set_workspace_theme(first, "dark-github");
+        save(&data, &prefs).unwrap();
+        let loaded = load(&data);
+        assert_eq!(loaded.workspace_theme(first), Some("dark-github"));
+        assert_eq!(loaded.workspace_theme(second), Some("inherit"));
         std::fs::remove_dir_all(&data).ok();
     }
 }

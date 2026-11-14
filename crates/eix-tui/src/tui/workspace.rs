@@ -58,11 +58,7 @@ pub fn load(data_dir: &Path, cwd: &Path) -> ActiveWorkspace {
     let Ok(file) = read_file(data_dir) else {
         return ActiveWorkspace::default();
     };
-    let mut active = file
-        .workspaces
-        .get(&workspace_key(cwd))
-        .cloned()
-        .unwrap_or_default();
+    let mut active = file.workspaces.get(&key(cwd)).cloned().unwrap_or_default();
     let mut seen = HashSet::new();
     active
         .sessions
@@ -83,7 +79,7 @@ pub fn save(data_dir: &Path, cwd: &Path, active: &ActiveWorkspace) -> Result<()>
         return clear(data_dir, cwd);
     }
     let mut file = read_file(data_dir)?;
-    file.workspaces.insert(workspace_key(cwd), active.clone());
+    file.workspaces.insert(key(cwd), active.clone());
     write_file(data_dir, &file)
 }
 
@@ -92,7 +88,7 @@ pub fn clear(data_dir: &Path, cwd: &Path) -> Result<()> {
     let Ok(mut file) = read_file(data_dir) else {
         return Ok(());
     };
-    if file.workspaces.remove(&workspace_key(cwd)).is_none() {
+    if file.workspaces.remove(&key(cwd)).is_none() {
         return Ok(());
     }
     if file.workspaces.is_empty() {
@@ -106,7 +102,7 @@ pub fn clear(data_dir: &Path, cwd: &Path) -> Result<()> {
     write_file(data_dir, &file)
 }
 
-fn workspace_key(cwd: &Path) -> String {
+pub(crate) fn key(cwd: &Path) -> String {
     cwd.canonicalize()
         .unwrap_or_else(|_| cwd.to_path_buf())
         .to_string_lossy()
@@ -338,7 +334,7 @@ mod tests {
 
         let mut file = WorkspaceFile::default();
         file.workspaces.insert(
-            workspace_key(Path::new("/tmp/eix-workspace-a")),
+            key(Path::new("/tmp/eix-workspace-a")),
             ActiveWorkspace {
                 sessions: vec!["s1".into()],
                 focused: Some("missing".into()),

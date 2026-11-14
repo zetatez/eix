@@ -126,6 +126,9 @@ running 为逐帧旋转的 opencode
   标记）里写着已删除的 `grid` 时按 fibonacci 处理。`[layout] enabled` 同时决定启用哪些 layout 和
   `Space l` 的遍历顺序（大小写不敏感，`_` 可代替 `-`）；保存的 layout 已被禁用时回退到
   列表中的第一个。显式 session 参数忽略保存的 pane、焦点与 layout。
+  颜色主题也按同一启动目录存放在 `<data_dir>/prefs.json` 的 `workspaces` 映射里；启动时优先用
+  当前目录的主题，没有时才回退到全局 `theme`。因此在 A 目录选的主题不会覆盖 B 目录，B 目录
+  进入时也不会加载 A 目录的 pane 状态。
 - 同一 session 可被多 client 观察，但**只有一个输入所有者（controller）**。
 - 所有者断开 → 自动转移给最早的 watcher；显式抢占用 `<leader>a C`（claim）。
 - draft 由 daemon 持有，client 只是视图；所有权切换时重新加载 draft。
@@ -1075,7 +1078,7 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/subagents [n\|limit]` | 有子 agent 时打开实时 picker（搜索 child，右侧预览事件/工具调用/流式 thinking 与 answer，`Enter` 在新 pane 打开）；`limit` 或 `<n>` 调整 daemon 当前运行时的 `spawn_agent` 并发上限（默认 32，可选 2/4/8/16/32/64/128/256，仅本次 daemon 生命周期，`/reload` 或重启后回到配置文件默认值） |
 | `/mcp` | 打开 MCP server picker（搜索 server，右侧显示命令、工具数、错误；`Space` 在启用/停用之间切换并写回配置） |
 | `/reload` | 重新读取 daemon 的分层配置（等价于 `config.reload` RPC），并重新加载自定义 Markdown 命令 |
-| `/colorscheme` | 打开 colorscheme picker：`↑`/`↓` 或 `Ctrl-J`/`Ctrl-K` 实时预览，`Enter` 应用并在退出时保存，下次启动自动恢复，`Esc` 取消并恢复原配色 |
+| `/colorscheme` | 打开 colorscheme picker：`↑`/`↓` 或 `Ctrl-J`/`Ctrl-K` 实时预览，`Enter` 应用并在退出时按启动目录保存，下次在同一目录启动时自动恢复，`Esc` 取消并恢复原配色 |
 | `/skills [name] [args]` | 打开 skill picker（右侧预览正文）；选中后插入 `@name`；带名字时插入 `@name`，额外参数附在后面 |
 | `/todos` | 打开任务列表 picker（搜索任务，显示状态和详情；内存态，daemon 重启后清空） |
 | `/image [path\|clear]` | 不带参数时打开可搜索的图片 picker（png / jpg / jpeg / gif / webp），`Enter` 把图片挂到下一条 prompt 并插入 `@路径`；带路径直接挂载（最多 4 张、每张 8 MB），`/image clear` 清空；也支持直接粘贴或拖入路径 / `file://` URI |

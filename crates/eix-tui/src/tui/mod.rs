@@ -86,9 +86,15 @@ pub async fn run(
         }
     };
     // A colorscheme picked in a previous run outranks `[theme] preset`, so the
-    // TUI reopens with the palette the user last saw.
+    // TUI reopens with the palette the user last saw. The workspace entry wins
+    // over the global value so each launch directory keeps its own palette.
+    let cli_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let saved_prefs = prefs::load(&data_dir);
-    if let Some(preset) = saved_prefs.preset_override() {
+    let theme_override = saved_prefs
+        .workspace_theme(&cli_cwd)
+        .and_then(|theme| prefs::preset_override(Some(theme)))
+        .or_else(|| saved_prefs.preset_override());
+    if let Some(preset) = theme_override {
         loaded.theme.preset = preset;
     }
     // Probe for Kitty/Sixel/iTerm2 before the event stream starts reading
@@ -130,7 +136,6 @@ pub async fn run(
     // starts in that key map before the first frame is drawn.
     app.set_plain_editor(saved_prefs.plain_editor());
     app.set_layout_order(&loaded.layout.enabled);
-    let cli_cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
     let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
     app.restore_workspace(saved_workspace.clone());
     if let Ok(Some(defaults)) = eix_core::load_cli_config(&cli_cwd) {
@@ -311,18 +316,18 @@ pub async fn run(
 
     // Persist the colorscheme on every exit path, so Ctrl-C / Ctrl-D reopen
     // with the same palette even when the palette came from the picker rather
-    // than from config.
-    let theme_result = prefs::save(
-        &data_dir,
-        &prefs::Prefs {
-            theme: Some(app.theme_pref()),
-            editor: Some(if app.plain_editor_pref() {
-                prefs::EDITOR_PLAIN.to_string()
-            } else {
-                prefs::EDITOR_VIM.to_string()
-            }),
-        },
-    );
+    // than from config. Record it under this launch directory as well, so a
+    // different workspace keeps a different palette.
+    let theme = app.theme_pref();
+    let mut saved_prefs = prefs::load(&data_dir);
+    saved_prefs.theme = Some(theme.clone());
+    saved_prefs.editor = Some(if app.plain_editor_pref() {
+        prefs::EDITOR_PLAIN.to_string()
+    } else {
+        prefs::EDITOR_VIM.to_string()
+    });
+    saved_prefs.set_workspace_theme(&cli_cwd, &theme);
+    let theme_result = prefs::save(&data_dir, &saved_prefs);
 
     // Give queued commands (in particular the final draft save) a chance to
     // reach the daemon before the runtime is torn down.
