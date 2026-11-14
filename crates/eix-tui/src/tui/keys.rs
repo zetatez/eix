@@ -136,6 +136,7 @@ impl KeyAction {
             | Self::Sessions
             | Self::Models
             | Self::Timeline
+            | Self::Palette
             | Self::CycleReasoning
             | Self::Voice
             | Self::VoiceToggle
@@ -460,7 +461,11 @@ fn default_bindings() -> Vec<Binding> {
         "C-g",
         KeyScope::Normal,
     );
-    push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Normal);
+    // The command palette is reachable while typing, not only from normal
+    // mode: insert mode has no other use for Ctrl-P, and opening it must not
+    // touch the draft. A configured bare letter is demoted back to normal
+    // scope by `is_safe_binding`, so typing keeps working.
+    push_direct(&mut bindings, KeyAction::Palette, "C-p", KeyScope::Global);
     push_direct(&mut bindings, KeyAction::PageUp, "PageUp", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-b", KeyScope::Normal);
     push_direct(&mut bindings, KeyAction::PageUp, "C-u", KeyScope::Normal);
@@ -767,9 +772,15 @@ mod tests {
             binds.global_action(key(KeyCode::Backspace, KeyModifiers::CONTROL)),
             None
         );
+        // The palette opens from every prompt mode, insert included, so it is a
+        // global action rather than a normal-mode one.
+        assert_eq!(
+            binds.global_action(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
+            Some(KeyAction::Palette)
+        );
         assert_eq!(
             binds.normal_action(key(KeyCode::Char('p'), KeyModifiers::CONTROL)),
-            Some(KeyAction::Palette)
+            None
         );
         // `Ctrl-g` toggles the git window, and only from normal mode: insert
         // mode keeps the editor's own chords.
@@ -1017,14 +1028,19 @@ mod tests {
             Some(KeyAction::ClosePane)
         );
         assert_eq!(
-            binds.normal_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            binds.global_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             Some(KeyAction::Palette)
+        );
+        // A configured palette key works while typing too.
+        assert_eq!(
+            binds.normal_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
+            None
         );
     }
 
     #[test]
     fn global_actions_reject_bare_letters_but_demote_them() {
-        let binds = Keybinds::from_config(&config(&[("quit", "o")]));
+        let binds = Keybinds::from_config(&config(&[("quit", "o"), ("palette", "p")]));
         assert_eq!(
             binds.global_action(key(KeyCode::Char('o'), KeyModifiers::NONE)),
             None
@@ -1032,6 +1048,16 @@ mod tests {
         assert_eq!(
             binds.normal_action(key(KeyCode::Char('o'), KeyModifiers::NONE)),
             Some(KeyAction::Quit)
+        );
+        // A bare-letter palette key stays out of insert mode; typing `p`
+        // must never open the palette.
+        assert_eq!(
+            binds.global_action(key(KeyCode::Char('p'), KeyModifiers::NONE)),
+            None
+        );
+        assert_eq!(
+            binds.normal_action(key(KeyCode::Char('p'), KeyModifiers::NONE)),
+            Some(KeyAction::Palette)
         );
         assert_eq!(
             binds.global_action(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),

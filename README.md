@@ -180,7 +180,7 @@ eix [--session ID]
 | `Ctrl-m`                          | Toggle dictation: press to start, press again to stop                                                     |
 | `Space m` (hold)                  | Dictate while held; release stops and transcribes                                                         |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7`    | Model picker                                                                                              |
-| `Ctrl-p`                          | Command palette                                                                                           |
+| `Ctrl-p`                          | Command palette (normal or insert mode)                                                                    |
 | `Space o` / `Space h`             | Session picker / input timeline                                                                           |
 | `Space f` / `Space s`             | File picker / content search                                                                              |
 | `Space w`                         | Toggle the stats sidebar                                                                                  |

@@ -439,7 +439,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 | `:` | normal：激活 statusline 下方的命令行（补全、历史与 `:!cmd` / `:r!cmd` 见 §5.3） |
 | `/` / `?` / `#` | normal：在当前 session 对话中搜索（`/` 向前，`?` / `#` 向后）；`n` / `N` 跳匹配，`Esc` 清除高亮 |
 | `Ctrl-J` / `Ctrl-K` | normal：浏览已提交的 prompt 历史（newer / older） |
-| `Ctrl-P` | normal / 转录区：命令面板（按常用 / 功能分组） |
+| `Ctrl-P` | normal / insert / 转录区：命令面板（按常用 / 功能分组；插入模式也不会改草稿） |
 | `Tab` / `Shift-Tab` | normal：Chat → Plan → Build → Auto → Full 循环 / 反向循环 |
 | `j` / `k` | normal：在草稿内上下行移动（`3j`、`dj`、方向键同样可用） |
 | `i a I A o O x X D C s S r ~ J p P u C-r` | 常用 vim 编辑 |
@@ -475,8 +475,8 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
     files 的预览按需读取文件内容并加行号，超过 64 KiB 或 400 行时截断，避免初始列表携带大 payload；
     grep 的预览直接使用匹配行（含 `path:line`），查询防抖后由 daemon 做大小写不敏感的字面量搜索。
   - 入口：`<Space>o`（sessions，已打开则聚焦，否则开新 pane）、`<Space>h`（timeline）、
-    `<Space>f`（files）、`<Space>s`（grep，文件内容）、`Ctrl-P`（commands，命令面板；转录区与输入框
-    normal 模式都可用）、prompt 内 `@`（files）、`/grep [query]`、`Eix pick` 经独立前端选择；
+    `<Space>f`（files）、`<Space>s`（grep，文件内容）、`Ctrl-P`（commands，命令面板；转录区、输入框
+    normal 与 insert 模式都可用）、prompt 内 `@`（files）、`/grep [query]`、`Eix pick` 经独立前端选择；
     git 变更窗口走 `<C-g>`；worktrees / branches picker 没有斜杠命令和默认按键，需要时把
     `git` action 绑到某个键。
   - provider 由 daemon 的 `picker.query {kind}` 提供：`files`（workspace 相对路径）、`images`

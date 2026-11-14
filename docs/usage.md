@@ -129,7 +129,7 @@ eix [--session ID]
 | `F1` | Toggle searchable help |
 | `Ctrl-m` | Toggle dictation: first press starts, second stops |
 | `Space m` (hold) | Hold to talk; release to stop and transcribe |
-| `Ctrl-p` | Command palette |
+| `Ctrl-p` | Command palette (normal or insert mode) |
 | `Ctrl-t` | Cycle reasoning level |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
 | `Space o` / `Space h` | Session picker / input timeline |

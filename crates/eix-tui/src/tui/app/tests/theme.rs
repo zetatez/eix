@@ -546,6 +546,26 @@ fn command_palette_mirrors_the_slash_command_menu() {
 }
 
 #[test]
+fn ctrl_p_in_prompt_insert_mode_opens_the_palette() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.focus_input();
+    app.input.set_text("keep this draft");
+
+    // Ctrl-P works while typing, not only from normal mode, and opening the
+    // palette must leave the draft untouched.
+    app.handle_key(
+        KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL),
+        &tx,
+    );
+    assert!(matches!(
+        app.picker.as_ref().map(|picker| picker.kind),
+        Some(PickerKind::Commands)
+    ));
+    assert_eq!(app.input.text(), "keep this draft");
+}
+
+#[test]
 fn command_palette_navigation_skips_category_headers() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = app_with_panes(&["s1"]);

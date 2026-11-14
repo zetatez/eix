@@ -4425,7 +4425,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "Ctrl-P",
-                description: "command palette (prompt normal mode and transcript)",
+                description: "command palette (any mode, including insert)",
             },
             HelpEntry {
                 key: "F1",
