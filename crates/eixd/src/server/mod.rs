@@ -126,6 +126,15 @@ const MAX_TASK_REPORT_CHARS: usize = 8_000;
 /// consecutive turns instead of silently dropping the oldest results.
 const MAX_REPORTS_PER_WAKE: usize = 16;
 
+/// Continuation rounds for an answer the provider cut at the output token
+/// limit. A cut answer is not a smaller answer: it can stop mid-sentence or
+/// inside an unclosed math block, and retrying from scratch just spends the
+/// same budget again. Instead the partial text is fed back as the model's own
+/// previous message and the model continues it, so each round gets a fresh
+/// output budget and the final message is the concatenation. The cap bounds a
+/// model that never stops; past it the cut is marked in the text.
+const MAX_ANSWER_CONTINUATIONS: u32 = 4;
+
 /// Bound a worker's final message for wake and board excerpts, marking any cut.
 ///
 /// The stored report keeps the whole text so `task_report` can return it; this
@@ -3670,7 +3679,11 @@ impl Daemon {
                  view. Preserve the outcome, what changed (files or areas), the verification \
                  commands and their exit status, and any real blocker or follow-up. Keep concrete \
                  facts and numbers, do not paste the raw report, invent details, or present a \
-                 partial or failed result as done."
+                 partial or failed result as done. When a report names a rendered image, embed it \
+                 in that task's summary as `![short caption](relative/path.png)` on its own line \
+                 with one caption line; describing the picture without the image does not deliver \
+                 the figure. The mode shown on each task is the worker's mode as the daemon \
+                 resolved it: report that mode, never infer it from your own mode."
                     .to_string()
             }
             WakeReason::Act => {
@@ -3685,10 +3698,12 @@ impl Daemon {
         };
         for task in &fresh {
             text.push_str(&format!(
-                "\n\n[{}] {} · task id {}",
+                "\n\n[{}] {} · task id {} · mode {} ({})",
                 task.state.as_str(),
                 task.title,
-                task.id
+                task.id,
+                task.mode.as_str(),
+                task.mode_source.as_str()
             ));
             if let Some(reason) = task.blocked_reason.as_deref() {
                 text.push_str(&format!("\n  blocked: {reason}"));

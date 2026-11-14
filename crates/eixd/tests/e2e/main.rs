@@ -1100,6 +1100,66 @@ async fn partial_failure_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<S
     }
 }
 
+/// Answers the first request with a bare text answer cut by the output token
+/// limit (the way a reasoning-heavy model can stop mid-figure), then continues
+/// it, the way a real provider resumes at the cut point.
+async fn truncated_answer_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    let first = Arc::new(Mutex::new(true));
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        let first = Arc::clone(&first);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body);
+            let first = {
+                let mut first = first.lock().await;
+                let value = *first;
+                *first = false;
+                value
+            };
+            let events = if first {
+                concat!(
+                    "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"content\":\"half an answer\\n\\n```mermaid\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                )
+            } else {
+                concat!(
+                    "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"content\":\"flowchart LR\\nA-->B\\n```\\n\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    "data: [DONE]\n\n",
+                )
+            };
+            write_sse(&mut socket, events).await;
+        });
+    }
+}
+
+/// Always stops at the output token limit, to prove the continuation cap is
+/// bounded and the leftover fragment is marked rather than silently finished.
+async fn endless_truncated_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body);
+            let events = concat!(
+                "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"content\":\"chunk \"},\"finish_reason\":\"length\"}]}\n\n",
+                "data: [DONE]\n\n",
+            );
+            write_sse(&mut socket, events).await;
+        });
+    }
+}
+
 async fn quota_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {

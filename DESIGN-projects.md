@@ -314,8 +314,9 @@ struct Task {
   或 TikZ/pgfplots 的 `$$...$$` display-math block，由 TUI 渲染成图片。需要真实数据、计算图或
   自定义 raster 时，协调者不写文件也不跑渲染器，而是建**一个**小任务：在 task body 里给出
   `.eix/figures/` 下的精确输出路径、数据/规格和渲染器，把同一路径放进 write set，要求 worker
-  验证 PNG 可解码并报告相对路径；本轮先解释概念，worker 报告后再用
-  `![alt](relative/path.png)` 转述图片。协调者不默认退化成 ASCII 图。
+  验证 PNG 可解码并报告相对路径；本轮先解释概念，wake 携带报告时在**同一条汇总**里用
+  `![alt](relative/path.png)` 贴出图片并配一行 caption。协调者不默认退化成 ASCII 图，
+  也不把“描述图片”当成“交付图片”；内联 TikZ 要短，否则会先耗尽输出预算、在闭合前被截断。
 - **提交契约可闭环**：`spawn_task` / `route_task` 返回 `{task_id, state, session_id?}`，
   失败返回 `{error: {code, message}}`。容量检查（项目是否有 worker）在落盘之前完成，
   `spawn_task` 失败不留下行；同一标题 + 同一 write set（或同一 `conflict_group` + 同一
@@ -362,7 +363,8 @@ struct Task {
   每批最多内联 16 份报告，超出时按完成时间先旧后新分批发 wake，并在上一轮结束后自动续投，避免
   旧报告被静默丢弃。汇报 prompt 明确：用户没看过 worker 原文，协调者的消息就是唯一汇报；逐任务
   给出 outcome、改动、验证命令与退出码、真实 blocker/follow-up，不粘贴原文、不虚构、不把部分
-  完成或失败说成成功。
+  完成或失败说成成功；报告里带 PNG 路径时必须把图片嵌进该任务的小结。任务头同时带上 daemon
+  解析出的 `mode` 与来源，协调者按它汇报，不能从自己的 Plan 模式推断 worker 也是 plan。
   干净 `Done` 的唤醒是 **report-only turn**：daemon 通过 `report_only_turns` 记录该 turn，
   代码直接拒绝 `list_tasks`、`spawn_task`、`route_task`、`update_task`、`cancel_task`、
   `spawn_worker`，只能把已有报告转述给用户后结束。写集越界、失败、取消则走可决策的 `Act`

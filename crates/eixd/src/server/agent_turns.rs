@@ -515,6 +515,12 @@ impl Daemon {
         // A `turn.stop` hook may block completion; cap how many times it can
         // do so to keep a misbehaving plugin from pinning the turn open.
         let mut stop_blocks = 0u32;
+        // Text already written by an answer the provider cut at the output
+        // limit. It is fed back as the model's own message so it continues
+        // instead of regenerating, and prepended to the message that is
+        // finally stored.
+        let mut truncated_answer = String::new();
+        let mut answer_continuations = 0u32;
         // Worktree state at turn start. `git stash create` writes a dangling
         // commit without touching the index or working tree, so the diff at
         // the end describes this turn rather than every local edit.
@@ -599,6 +605,14 @@ impl Daemon {
             // the user can interrupt at any time. There is no fixed round cap
             // and no inspection budget that ends the turn. A pressure notice is
             // emitted once per escalation, so it does not pile up every round.
+            // A cut answer is continued, not regenerated: hand the partial text
+            // back as the model's own message so it resumes at that exact
+            // point; the instruction below tells it not to repeat.
+            if !truncated_answer.trim().is_empty() {
+                let mut message = ChatMessage::assistant(truncated_answer.clone());
+                message.transient = true;
+                messages.push(message);
+            }
             for notice in notices.drain(..) {
                 // Notices are transient: they are re-created every round and
                 // must not enter the head system message. Providers such as
@@ -1007,6 +1021,44 @@ impl Daemon {
             }
 
             if completion.tool_calls.is_empty() {
+                // A provider that stops at the output token limit leaves text
+                // that is not a smaller answer: it can end mid-sentence or
+                // inside an unclosed math/TikZ block, and the transcript then
+                // paints a broken turn as if it were complete. Continue the
+                // answer (do not regenerate it): the partial text is fed back
+                // as the model's own message and the stream keeps appending, so
+                // a long figure closes across rounds. After the cap, mark the
+                // cut instead of passing the fragment off as done.
+                if completion.finish_reason.as_deref() == Some("length") {
+                    let had_text = !completion.text.trim().is_empty();
+                    truncated_answer.push_str(&completion.text);
+                    if answer_continuations < MAX_ANSWER_CONTINUATIONS {
+                        answer_continuations += 1;
+                        notices.push(if had_text {
+                            "Your previous reply was cut off by the output token limit. Continue \
+                             from the exact point where it stopped: do not repeat or re-introduce \
+                             what you already wrote, and keep any figure short enough to close."
+                                .to_string()
+                        } else {
+                            "Your previous attempt hit the output token limit before producing an \
+                             answer. Answer now, concisely: lead with the result and keep any figure \
+                             short enough to close."
+                                .to_string()
+                        });
+                        continue;
+                    }
+                    // The fragment is already in `truncated_answer`; replace the
+                    // current round's text with the marker so the prepend below
+                    // does not duplicate it.
+                    completion.text.clear();
+                    completion.text.push_str(
+                        "\n\n…[reply truncated at the output token limit; ask again for the rest]",
+                    );
+                }
+                if !truncated_answer.is_empty() {
+                    completion.text = format!("{truncated_answer}{}", completion.text);
+                    truncated_answer.clear();
+                }
                 if completion.text.trim().is_empty()
                     && completion.reasoning.trim().is_empty()
                     && completion.images.is_empty()
@@ -1117,6 +1169,10 @@ impl Daemon {
                 if let Some(notice) = inspections.observe(&completion.tool_calls, &session.cwd) {
                     notices.push(notice);
                 }
+            }
+            if !truncated_answer.is_empty() {
+                completion.text = format!("{truncated_answer}{}", completion.text);
+                truncated_answer.clear();
             }
             let assistant_images = std::mem::take(&mut completion.images);
             let event = self

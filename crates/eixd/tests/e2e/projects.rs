@@ -247,6 +247,11 @@ async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board() -> 
     assert_eq!(listed.tasks.len(), 1, "{:?}", listed.tasks);
     assert_eq!(listed.tasks[0].state, eix_core::TaskState::Running);
     assert_eq!(listed.tasks[0].title, "rename the coordinator session");
+    // A coordinator runs in Plan by design, but that fence covers its own
+    // read-only tool face, not the work it routes. A task created without an
+    // explicit mode must be Full, or the worker would be blocked from writing.
+    assert_eq!(listed.tasks[0].mode, eix_core::SessionMode::Full);
+    assert_eq!(listed.tasks[0].mode_source, eix_core::ModeSource::Default);
 
     daemon.abort();
     mock.abort();
@@ -1000,6 +1005,10 @@ async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
         relayed.contains("write a") && relayed.contains("write b"),
         "the wake prompts must carry every finished task: {wakes:?}"
     );
+    assert!(
+        relayed.contains("mode full"),
+        "each task header must state the worker's resolved mode: {wakes:?}"
+    );
     for wake in &wakes {
         assert!(
             wake.contains("one summary per task"),
@@ -1009,6 +1018,10 @@ async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
             wake.contains("do not inspect the repository")
                 && wake.contains("Do not call `list_tasks`"),
             "the wake prompt must forbid re-checking: {wake}"
+        );
+        assert!(
+            wake.contains("![short caption](relative/path.png)"),
+            "the wake prompt must tell the coordinator to relay an image: {wake}"
         );
     }
 

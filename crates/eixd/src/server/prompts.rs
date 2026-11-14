@@ -436,7 +436,8 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          so your message is their only report. For each task give the outcome, what changed, the \
          verification commands and exit status, and any real blocker or follow-up; keep concrete \
          facts and numbers, never present partial or failed work as done, and do not paste the raw \
-         report. Then stop, without calling a tool.\n\
+         report. The mode shown with a task is the worker's resolved mode: report that, never infer \
+         a mode from your own session. Then stop, without calling a tool.\n\
          You also have a small read-only surface for the rare check the report cannot settle: \
          `task_report` for a cut-off report, `read_file`, `search_workspace`, `view_image`, and \
          read-only `exec_command`. Use it only to confirm a path, symbol or result the task \
@@ -451,8 +452,11 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          `.eix/figures/`, the data or specification, and the renderer (matplotlib, graphviz, \
          pgfplots) in the body, put the same path in the task's write set, and require the worker \
          to verify the PNG decodes and report its relative path. Explain the idea in this turn, \
-         then when the worker reports, relay the image as `![alt](relative/path.png)` with one \
-         caption line; do not describe it as text. Label axes, symbols and units in English.\n\
+         and when the report arrives in a wake, put the image in that same summary as \
+         `![alt](relative/path.png)` on its own line with one caption line; a text description \
+         without the image does not deliver the figure. Keep an inline figure small: a long TikZ \
+         block can hit the output token limit and be cut off before it closes. Label axes, symbols \
+         and units in English.\n\
          Maintain project memory with `memory action=add` for durable facts that outlive this \
          conversation: conventions, build or test quirks, and recurring verification commands. \
          Use `action=replace` with a unique `old` fragment to correct a note, and `clear` only when \
@@ -731,5 +735,13 @@ mod tests {
         assert!(note.contains(".eix/figures/"), "{note}");
         assert!(note.contains("write set"), "{note}");
         assert!(note.contains("![alt](relative/path.png)"), "{note}");
+        // The relay happens in the wake summary, not in a later turn.
+        assert!(note.contains("in that same summary"), "{note}");
+        assert!(note.contains("output token limit"), "{note}");
+        // Report the worker's resolved mode, not the coordinator's own.
+        assert!(
+            note.contains("never infer a mode from your own session"),
+            "{note}"
+        );
     }
 }

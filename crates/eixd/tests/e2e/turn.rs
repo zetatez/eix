@@ -912,6 +912,158 @@ async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> 
 }
 
 #[tokio::test]
+async fn daemon_continues_an_answer_cut_by_the_output_limit() -> anyhow::Result<()> {
+    let dir = temp_dir("truncated-answer");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(truncated_answer_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "truncated", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "draw it"}),
+        )
+        .await?;
+
+    let mut text = String::new();
+    let mut resets = 0;
+    loop {
+        let notification = client.next_notification().await?;
+        match notification.method.as_str() {
+            "message.delta" => text.push_str(notification.params["delta"].as_str().unwrap()),
+            "message.reset" => {
+                resets += 1;
+                text.clear();
+            }
+            "turn.completed"
+                if notification.params["session_id"] == session_id.as_str()
+                    && notification.params["turn_id"] == submitted.turn_id.as_str() =>
+            {
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    // The continuation must append to the same stream, not reset it: the cut
+    // fragment and its continuation form one answer.
+    assert_eq!(resets, 0, "a continuation must not clear the stream");
+    let expected = "half an answer\n\n```mermaidflowchart LR\nA-->B\n```\n";
+    assert_eq!(text, expected);
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let assistant = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("assistant event");
+    assert_eq!(assistant.payload["text"], expected);
+    // The provider saw the cut fragment as the model's own message and an
+    // instruction to resume, rather than a request to start over.
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 2, "one continuation round");
+    assert!(bodies[1].contains("half an answer"), "{}", bodies[1]);
+    assert!(
+        bodies[1].contains("Continue from the exact point"),
+        "{}",
+        bodies[1]
+    );
+    drop(bodies);
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_caps_continuations_and_marks_a_still_truncated_answer() -> anyhow::Result<()> {
+    let dir = temp_dir("endless-truncation");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(endless_truncated_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+
+    let socket = dir.join("eix.sock");
+    let data_dir = dir.join("data");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+
+    let mut client = connect(&socket).await?;
+    let _: HelloResult = client.request("hello", Value::Null).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "endless", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "keep going"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            break;
+        }
+    }
+
+    // One initial answer plus the capped continuations; the fragment is kept,
+    // never passed off as complete.
+    assert_eq!(bodies.lock().await.len(), 5);
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let assistant = attached
+        .events
+        .iter()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .expect("assistant event");
+    let stored = assistant.payload["text"].as_str().unwrap();
+    assert_eq!(stored.matches("chunk ").count(), 5, "{stored}");
+    assert!(
+        stored.ends_with("[reply truncated at the output token limit; ask again for the rest]"),
+        "{stored}"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it() -> anyhow::Result<()> {
     let dir = temp_dir("quota");
     std::fs::create_dir_all(&dir)?;

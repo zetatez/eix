@@ -437,9 +437,11 @@ impl Daemon {
                                 .map(str::to_string),
                             priority: args.get("priority").and_then(Value::as_i64).unwrap_or(0),
                             auto_dispatch: true,
-                            // An explicit mode is checked against the
-                            // coordinator's own mode at creation; omitting it
-                            // inherits the coordinator's mode.
+                            // The coordinator's own Plan mode is a fence around its read-only
+                            // tool face, not a ceiling on the work it routes, so
+                            // omitting `mode` gives the task the daemon default.
+                            // An explicit mode (rare; not in the schema) is
+                            // still accepted for a deliberately read-only task.
                             mode: match args.get("mode").and_then(Value::as_str) {
                                 Some(raw) => Some(raw.parse().map_err(|_| {
                                     rpc(

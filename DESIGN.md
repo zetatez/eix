@@ -806,6 +806,13 @@ system 一行是唯一的例外：系统提示**从不截断**。它描述 agent
   （输出格式、后台续跑、沙箱升级不同）而不预取。预取只执行策略已自动放行的调用，不写事件、
   不开审批卡；重试或 `finish_reason=length` 丢弃该次尝试的结果，剩余任务随批次 drop 一并
   `abort`，不会留下后台工作。事件仍由正常批次路径统一记录。
+- **输出上限截断的纯文本回答**：provider 以 `finish_reason=length` 结束时，正文可能停在句子中间或
+  未闭合的 `$$` / 代码围栏里；TUI 会把这段残缺文本当成已完成的 turn 渲染，图就“消失”了。提高
+  `max_output_tokens` 只是推迟同一问题（reasoning 也计入输出预算），daemon 因此**续写**而不是重答：
+  把已输出片段作为模型自己的 assistant 消息附加到下一次请求，再给一条 transient 提醒要求“从断点
+  继续、不要重复”，让每轮都拿到新的输出预算，客户端流不重置；最终 assistant 消息是各轮片段拼接
+  的完整文本。最多续写 4 轮，仍被截断时在正文末尾追加
+  `…[reply truncated at the output token limit; ask again for the rest]`，绝不把残片当成完整回答。
 - **沙箱拒绝后的升级重试**：`exec_command` 在 `SandboxMode::Auto` 下被 `bwrap` 拒绝（`bwrap:`
   或 `Read-only file system` 且非零退出）时，daemon 弹一次审批；批准后以
   `sandbox_permissions=require_escalated` 免沙箱重试一次，拒绝则保留原始沙箱错误。`Required`
