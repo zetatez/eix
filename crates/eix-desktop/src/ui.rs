@@ -20,6 +20,10 @@ use crate::backend::Command;
 use crate::commands;
 use crate::theme::Theme;
 
+/// Rows the slash menu shows at once. Navigation must use the same count, or
+/// the selection can land on a command that is never drawn.
+const SLASH_ROWS: usize = 7;
+
 #[derive(Default)]
 struct Shortcuts {
     palette: bool,
@@ -96,6 +100,7 @@ impl App {
                 self.search_open = false;
             } else {
                 self.focus_composer = false;
+                ctx.memory_mut(|memory| memory.surrender_focus(Self::composer_id()));
             }
         }
         if keys.help {
@@ -123,6 +128,7 @@ impl App {
         if keys.search {
             self.search_open = true;
             self.overlay = None;
+            self.overlay_focus = true;
         }
         if keys.details {
             self.overlay = Some(Overlay::Details);
@@ -897,6 +903,7 @@ impl App {
                         {
                             if let Some(view) = self.current.as_mut() {
                                 view.follow = true;
+                                view.scroll_bottom = true;
                             }
                         }
                     });
@@ -1102,14 +1109,14 @@ impl App {
                             .font(TextStyle::Monospace)
                             .desired_width(ui.available_width() - 54.0),
                     );
-                    let enter = response.lost_focus()
-                        && ui.input(|input| input.key_pressed(Key::Enter));
-                    if (enter
-                        || ui.input_mut(|input| {
+                    // Only the terminal input may submit a command with Enter.
+                    // Consuming Enter globally ran a stale command whenever the
+                    // panel was open but nothing had focus.
+                    let enter = (response.has_focus() || response.lost_focus())
+                        && ui.input_mut(|input| {
                             input.consume_key(Modifiers::NONE, Key::Enter)
-                        }))
-                        && !self.terminal.running
-                    {
+                        });
+                    if enter && !self.terminal.running {
                         self.terminal.run();
                         response.request_focus();
                     } else if response.has_focus() {
@@ -1164,7 +1171,8 @@ impl App {
         if matches.is_empty() {
             return;
         }
-        let selected = self.palette_selected.min(matches.len() - 1);
+        let rows = matches.len().min(SLASH_ROWS);
+        let selected = self.palette_selected.min(rows.saturating_sub(1));
         Frame::new()
             .fill(self.theme.card)
             .stroke(Stroke::new(1.0_f32, self.theme.border))
@@ -1177,7 +1185,7 @@ impl App {
             })
             .inner_margin(Margin::symmetric(8, 6))
             .show(ui, |ui| {
-                for (index, command) in matches.iter().enumerate().take(7) {
+                for (index, command) in matches.iter().enumerate().take(rows) {
                     let active = index == selected;
                     let label = LayoutJob::simple(
                         format!("/{}    {}", command.slash, command.hint),
@@ -1233,19 +1241,20 @@ impl App {
             Vec::new()
         };
         if !overlay_open && !active_matches.is_empty() {
-            self.palette_selected = self
-                .palette_selected
-                .min(active_matches.len().saturating_sub(1));
+            // Only the drawn rows are reachable: wrapping past the visible
+            // window used to run commands the user could not see.
+            let rows = active_matches.len().min(SLASH_ROWS);
+            self.palette_selected = self.palette_selected.min(rows.saturating_sub(1));
             let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
             let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
             if up {
                 self.palette_selected = self
                     .palette_selected
                     .checked_sub(1)
-                    .unwrap_or(active_matches.len() - 1);
+                    .unwrap_or(rows - 1);
             }
             if down {
-                self.palette_selected = (self.palette_selected + 1) % active_matches.len();
+                self.palette_selected = (self.palette_selected + 1) % rows;
             }
             let pick = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Tab));
             if pick {
@@ -1271,17 +1280,25 @@ impl App {
                 input.consume_key(Modifiers::CTRL, Key::V);
             });
         }
-        let enter = !ime && focused && !active_matches.is_empty() && {
-            ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter))
-        };
+        // Shift+Enter always means "newline", including while the slash menu
+        // is open; otherwise it would run the highlighted command.
+        let shift = ctx.input(|input| input.modifiers.shift);
+        let enter = !shift
+            && !ime
+            && focused
+            && !active_matches.is_empty()
+            && ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
         if enter {
             let command = active_matches[self.palette_selected];
             self.accept_slash(command);
             return;
         }
+        // `consume_key` with `Modifiers::NONE` also matches Shift+Enter, so
+        // leave the key for the text editor to insert the newline.
         let enter = !overlay_open
             && !ime
             && !enter
+            && !shift
             && focused
             && ctx.input_mut(|input| {
                 input.consume_key(Modifiers::NONE, Key::Enter)
@@ -1420,7 +1437,8 @@ impl App {
                                 self.abort();
                             }
                         } else {
-                            let enabled = !self.composer.trim().is_empty();
+                            let enabled =
+                                !self.composer.trim().is_empty() || !self.attachments.is_empty();
                             let send = ui.add_enabled(
                                 enabled,
                                 Button::new(
@@ -1802,7 +1820,7 @@ impl App {
                                 session_id: view.session.id.clone(),
                                 input_id: card.input_id.clone(),
                                 answers: card.answers(),
-                                option_index: card.selected[0],
+                                option_index: card.selected.first().copied().flatten(),
                             });
                             clear_input = true;
                         }
@@ -1862,7 +1880,7 @@ impl App {
                             .desired_width(f32::INFINITY)
                             .frame(false),
                     );
-                    if self.overlay_focus {
+                    if self.overlay_focus && self.overlay.is_none() {
                         response.request_focus();
                         self.overlay_focus = false;
                     }
@@ -2806,9 +2824,10 @@ impl App {
                 if confirm {
                     self.backend.send(Command::Delete(session_id.clone()));
                     self.sessions.retain(|session| session.id != session_id);
-                    if self.current_id() == Some(session_id.as_str()) {
-                        self.current = None;
-                    }
+                    // Drop the deleted thread's draft and attachments too: the
+                    // next thread is selected automatically, and a leftover
+                    // composer would send them to the wrong one.
+                    self.forget_session_draft(&session_id);
                     self.set_notice("thread deleted");
                 } else if keep {
                     self.overlay = Some(Overlay::Delete(session_id));
@@ -2887,11 +2906,15 @@ impl App {
                     .resizable(false)
                     .show(ctx, |ui| {
                         ui.label(RichText::new("Name").small().color(self.theme.muted));
-                        ui.add(
+                        let response = ui.add(
                             TextEdit::singleline(&mut state.name)
                                 .hint_text("leave empty to auto-name")
                                 .desired_width(f32::INFINITY),
                         );
+                        if self.overlay_focus {
+                            response.request_focus();
+                            self.overlay_focus = false;
+                        }
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new("Working directory")
@@ -2982,7 +3005,7 @@ impl App {
                     self.overlay = Some(Overlay::NewSession(state));
                 }
             }
-            Some(Overlay::OpenProject(state)) => {
+            Some(Overlay::OpenProject(mut state)) => {
                 let mut keep = true;
                 let mut navigate: Option<std::path::PathBuf> = None;
                 let mut start_thread = false;
@@ -3112,7 +3135,11 @@ impl App {
                 if start_thread {
                     self.open_new_session_in(state.path.display().to_string(), false);
                 } else if let Some(path) = navigate {
-                    self.picker_enter(path);
+                    // The overlay was taken out of `self` for this match, so
+                    // `picker_enter` sees nothing to navigate; update the
+                    // state in hand instead.
+                    state.path = path;
+                    state.refresh();
                     self.overlay = Some(Overlay::OpenProject(state));
                 } else if keep {
                     self.overlay = Some(Overlay::OpenProject(state));
@@ -3253,12 +3280,28 @@ impl App {
                                             .color(self.theme.dim),
                                     );
                                 });
-                                ui.checkbox(&mut self.sidebar, "Show the thread sidebar");
-                                ui.checkbox(&mut self.show_archived, "Show archived threads");
-                                ui.checkbox(
-                                    &mut self.settings.mermaid,
-                                    "Render mermaid diagrams (requires `mmdc`)",
-                                );
+                                if ui
+                                    .checkbox(&mut self.sidebar, "Show the thread sidebar")
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                if ui
+                                    .checkbox(&mut self.show_archived, "Show archived threads")
+                                    .changed()
+                                {
+                                    dirty = true;
+                                }
+                                if ui
+                                    .checkbox(
+                                        &mut self.settings.mermaid,
+                                        "Render mermaid diagrams (requires `mmdc`)",
+                                    )
+                                    .changed()
+                                {
+                                    crate::mermaid::set_enabled(self.settings.mermaid);
+                                    dirty = true;
+                                }
 
                                 ui.add_space(6.0);
                                 settings_heading(ui, &self.theme, "Defaults");

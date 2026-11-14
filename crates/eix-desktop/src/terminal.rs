@@ -177,7 +177,7 @@ impl Terminal {
             return;
         }
         let index = match self.history_index {
-            Some(0) | None => self.history.len() - 1,
+            None => self.history.len() - 1,
             Some(index) => index.saturating_sub(1),
         };
         self.history_index = Some(index);
@@ -249,6 +249,9 @@ mod tests {
         terminal.history = vec!["one".into(), "two".into()];
         terminal.history_prev();
         assert_eq!(terminal.input, "two");
+        terminal.history_prev();
+        assert_eq!(terminal.input, "one");
+        // The oldest entry is a wall, not a carousel.
         terminal.history_prev();
         assert_eq!(terminal.input, "one");
         terminal.history_next();

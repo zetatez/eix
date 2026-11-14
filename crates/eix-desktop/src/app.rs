@@ -59,6 +59,8 @@ pub struct View {
     pub input: Option<InputCard>,
     pub context: Option<ContextLedgerResult>,
     pub follow: bool,
+    /// One-shot request to move the transcript to the newest message.
+    pub scroll_bottom: bool,
     pub goal: Option<Goal>,
     pub queued: Vec<String>,
     pub todos: Vec<TodoItem>,
@@ -117,6 +119,7 @@ impl View {
             input: None,
             context: None,
             follow: true,
+            scroll_bottom: false,
             goal: attached.goal,
             queued: attached.queued,
             todos: Vec::new(),
@@ -296,10 +299,18 @@ impl InputCard {
     }
 
     pub fn ready(&self) -> bool {
-        self.questions.iter().enumerate().all(|(index, _)| {
-            self.use_other[index] && !self.other[index].trim().is_empty()
-                || !self.use_other[index] && self.selected[index].is_some()
-        })
+        // A card with no questions cannot be answered; keep the button off
+        // instead of indexing an empty answer list.
+        !self.questions.is_empty()
+            && self.questions.iter().enumerate().all(|(index, _)| {
+                if self.use_other.get(index).copied().unwrap_or(false) {
+                    self.other
+                        .get(index)
+                        .is_some_and(|text| !text.trim().is_empty())
+                } else {
+                    self.selected.get(index).is_some_and(Option::is_some)
+                }
+            })
     }
 
     pub fn answers(&self) -> BTreeMap<String, Vec<String>> {
@@ -459,6 +470,9 @@ pub struct App {
     pub history: Vec<String>,
     pub history_index: Option<usize>,
     pub attachments: Vec<String>,
+    /// Attachments stashed when the user switches away from a thread, so a
+    /// pasted image never leaks into another conversation.
+    attachment_drafts: HashMap<String, Vec<String>>,
     pub overlay: Option<Overlay>,
     pub sidebar: bool,
     pub sidebar_filter: String,
@@ -485,8 +499,6 @@ pub struct App {
     pub settings: Settings,
     pub terminal: crate::terminal::Terminal,
     pub zoom: f32,
-    /// Pasted images scheduled for deletion once the daemon has copied them.
-    pub pending_cleanup: Vec<(Instant, Vec<PathBuf>)>,
 }
 
 impl App {
@@ -506,9 +518,9 @@ impl App {
 
         let backend = Backend::spawn(endpoint.clone(), data_dir.clone(), config.clone());
         let new_cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        // Pasted images are transient composer files; the daemon copies them
-        // into the blob store on submit, so leftovers are safe to remove.
-        let cleanup = cleanup_paste_files(&data_dir);
+        // Drop only stale pastes: files a queued prompt still points at must
+        // survive the restart.
+        let cleanup = prune_paste_files(&data_dir);
         let mut app = Self {
             backend,
             endpoint,
@@ -529,6 +541,7 @@ impl App {
             history: Vec::new(),
             history_index: None,
             attachments: Vec::new(),
+            attachment_drafts: HashMap::new(),
             overlay: None,
             sidebar: settings.sidebar,
             sidebar_filter: String::new(),
@@ -551,12 +564,11 @@ impl App {
             draft_dirty: None,
             terminal: crate::terminal::Terminal::new(new_cwd),
             zoom: settings.font_scale,
-            pending_cleanup: Vec::new(),
             settings,
         };
         if cleanup > 0 {
             app.notice = Some((
-                format!("cleaned {cleanup} leftover pasted image(s)"),
+                format!("cleaned {cleanup} stale pasted image(s)"),
                 Instant::now(),
             ));
         }
@@ -610,7 +622,10 @@ impl App {
         ) else {
             return false;
         };
-        let dir = self.data_dir.join("attachments");
+        // The daemon's path guard only accepts files inside the workspace,
+        // the configured external roots, or its spill tree. A paste elsewhere
+        // under the data dir was rejected before the turn ever started.
+        let dir = paste_dir(&self.data_dir);
         if std::fs::create_dir_all(&dir).is_err() {
             return false;
         }
@@ -722,14 +737,6 @@ impl App {
         self.overlay_focus = true;
     }
 
-    /// Navigate an open picker. No-op when another overlay is showing.
-    pub fn picker_enter(&mut self, path: PathBuf) {
-        if let Some(Overlay::OpenProject(state)) = self.overlay.as_mut() {
-            state.path = path;
-            state.refresh();
-        }
-    }
-
     /// The project a session belongs to, when the daemon reports one.
     pub fn project_for(&self, session: &Session) -> Option<&Project> {
         let id = session.project_id.as_deref()?;
@@ -752,7 +759,9 @@ impl App {
 
     pub fn submit(&mut self, text: String) {
         let text = text.trim_end().to_string();
-        if text.trim().is_empty() {
+        // The daemon accepts image-only prompts, so only a completely empty
+        // composer (no text and no attachments) is a no-op.
+        if text.trim().is_empty() && self.attachments.is_empty() {
             return;
         }
         if let Some((id, argument)) = crate::commands::parse_slash(&text) {
@@ -765,9 +774,11 @@ impl App {
             return;
         };
         let session_id = view.session.id.clone();
-        self.history.push(text.clone());
-        if self.history.len() > 200 {
-            self.history.remove(0);
+        if !text.trim().is_empty() {
+            self.history.push(text.clone());
+            if self.history.len() > 200 {
+                self.history.remove(0);
+            }
         }
         self.history_index = None;
         self.composer.clear();
@@ -777,17 +788,9 @@ impl App {
             text: String::new(),
         });
         let images = std::mem::take(&mut self.attachments);
-        let paste: Vec<PathBuf> = images
-            .iter()
-            .filter_map(|path| paste_path(&self.data_dir, path))
-            .collect();
-        if !paste.is_empty() {
-            // The daemon copies images into its blob store while handling the
-            // submit request, so a short delay avoids deleting the source
-            // before the request has read it.
-            self.pending_cleanup
-                .push((Instant::now() + Duration::from_secs(8), paste));
-        }
+        // The files stay on disk: when the daemon queues the prompt it only
+        // reads the images once the running turn finishes, which can be far
+        // later than the submit response. Leftovers are pruned by age.
         self.backend.send(Command::Submit {
             session_id,
             text,
@@ -867,6 +870,7 @@ impl App {
                             value: view.session.name.clone(),
                             action: TextAction::Rename,
                         }));
+                        self.overlay_focus = true;
                     } else {
                         self.backend.send(Command::Rename {
                             session_id: view.session.id.clone(),
@@ -883,6 +887,7 @@ impl App {
                             value: view.session.cwd.display().to_string(),
                             action: TextAction::Cwd,
                         }));
+                        self.overlay_focus = true;
                     } else {
                         self.backend.send(Command::SetCwd {
                             session_id: view.session.id.clone(),
@@ -927,6 +932,7 @@ impl App {
             "search" => {
                 self.search_open = true;
                 self.overlay = None;
+                self.overlay_focus = true;
             }
             "undo" => {
                 if let Some(view) = self.current.as_ref() {
@@ -1075,10 +1081,28 @@ impl App {
             worktree: false,
             mode: SessionMode::Build,
         }));
+        self.overlay_focus = true;
     }
 
-    /// Remove an attachment from the composer, deleting transient pasted
-    /// images immediately instead of waiting for the submit cleanup.
+    /// Remove an attachment from the composer, deleting the transient paste
+    /// immediately because it was never handed to the daemon.
+    /// Forget everything the composer held for a thread that no longer
+    /// exists, so the automatically selected replacement starts clean.
+    pub fn forget_session_draft(&mut self, session_id: &str) {
+        if self.current_id() != Some(session_id) {
+            self.drafts.remove(session_id);
+            self.attachment_drafts.remove(session_id);
+            return;
+        }
+        self.current = None;
+        self.composer.clear();
+        self.attachments.clear();
+        self.drafts.remove(session_id);
+        self.attachment_drafts.remove(session_id);
+        self.draft_dirty = None;
+        self.focus_composer = true;
+    }
+
     pub fn remove_attachment(&mut self, index: usize) {
         if index < self.attachments.len() {
             let path = self.attachments.remove(index);
@@ -1086,19 +1110,6 @@ impl App {
                 let _ = std::fs::remove_file(path);
             }
         }
-    }
-
-    fn cleanup_pending(&mut self) {
-        let now = Instant::now();
-        self.pending_cleanup.retain(|(deadline, paths)| {
-            if *deadline > now {
-                return true;
-            }
-            for path in paths {
-                let _ = std::fs::remove_file(path);
-            }
-            false
-        });
     }
 
     pub fn open_palette(&mut self, from_slash: bool) {
@@ -1119,6 +1130,12 @@ impl App {
         if let Some(current) = self.current.as_ref() {
             self.drafts
                 .insert(current.session.id.clone(), self.composer.clone());
+            if self.attachments.is_empty() {
+                self.attachment_drafts.remove(&current.session.id);
+            } else {
+                self.attachment_drafts
+                    .insert(current.session.id.clone(), std::mem::take(&mut self.attachments));
+            }
             self.backend.send(Command::DraftSet {
                 session_id: current.session.id.clone(),
                 text: self.composer.clone(),
@@ -1126,6 +1143,7 @@ impl App {
         }
         self.composer.clear();
         self.composer = self.drafts.remove(session_id).unwrap_or_default();
+        self.attachments = self.attachment_drafts.remove(session_id).unwrap_or_default();
         self.backend.send(Command::Attach(session_id.to_string()));
         self.focus_composer = true;
     }
@@ -1147,12 +1165,29 @@ impl App {
                 self.sessions = sessions;
                 self.projects = projects;
                 self.sort_sessions();
+                // Keep the open thread's metadata in step with the list; the
+                // refreshed status is what ends the busy repaint loop.
+                if let Some(id) = self.current_id().map(str::to_string) {
+                    if let Some(session) = self.sessions.iter().find(|session| session.id == id) {
+                        if let Some(view) = self.current.as_mut() {
+                            view.session = session.clone();
+                        }
+                    }
+                }
                 if self.current.is_none() {
+                    // Prefer a live thread: opening the window should not land
+                    // on something the user archived last week.
                     let wanted = self
                         .initial_session
                         .clone()
                         .filter(|id| self.sessions.iter().any(|session| &session.id == id))
-                        .or_else(|| self.sessions.first().map(|session| session.id.clone()));
+                        .or_else(|| {
+                            self.sessions
+                                .iter()
+                                .find(|session| !session.archived)
+                                .or_else(|| self.sessions.first())
+                                .map(|session| session.id.clone())
+                        });
                     if let Some(id) = wanted {
                         self.initial_session = None;
                         self.select_session(&id);
@@ -1191,7 +1226,13 @@ impl App {
                 if created {
                     self.select_session(&session.id);
                 } else if self.current_id() == Some(session.id.as_str()) {
+                    // Rename, cd and archive answer with the stored session;
+                    // without copying it back the header kept the old name and
+                    // working directory.
                     self.terminal.set_cwd(session.cwd.clone());
+                    if let Some(view) = self.current.as_mut() {
+                        view.session = session;
+                    }
                 }
             }
             Event::Models(models) => {
@@ -1219,6 +1260,13 @@ impl App {
                     .is_none_or(|id| self.current_id() == Some(id));
                 if relevant {
                     let Some(pending) = approvals.first() else {
+                        // The daemon no longer holds an approval for this
+                        // thread (it was answered from another client, or the
+                        // turn ended): drop the card instead of leaving a dead
+                        // prompt on screen.
+                        if let Some(view) = self.current.as_mut() {
+                            view.approval = None;
+                        }
                         return;
                     };
                     let already = self
@@ -1272,7 +1320,12 @@ impl App {
                     note.push_str(&format!(" · {} warning(s)", result.warnings.len()));
                 }
                 self.set_notice(note);
-                self.backend.send(Command::Attach(session_id));
+                // Only reload the transcript if this thread is still on
+                // screen; attaching would otherwise switch the user back from
+                // whatever they opened since.
+                if self.current_id() == Some(session_id.as_str()) {
+                    self.backend.send(Command::Attach(session_id));
+                }
                 self.backend.send(Command::RefreshSessions);
             }
             Event::Forked(session) => {
@@ -1281,15 +1334,25 @@ impl App {
                 self.set_notice("thread forked");
                 self.select_session(&id);
             }
-            Event::Diff { session_id, result } => {
+            Event::Diff {
+                session_id,
+                staged,
+                result,
+            } => {
                 if self.current_id() == Some(session_id.as_str()) {
-                    if let Some(Overlay::Diff(state)) = self.overlay.as_mut() {
-                        state.result = Some(result);
-                    } else {
-                        self.overlay = Some(Overlay::Diff(DiffState {
-                            staged: false,
-                            result: Some(result),
-                        }));
+                    match self.overlay.as_mut() {
+                        // Ignore a late answer for the other tab: it would
+                        // otherwise overwrite the diff the user is looking at.
+                        Some(Overlay::Diff(state)) if state.staged == staged => {
+                            state.result = Some(result);
+                        }
+                        Some(Overlay::Diff(_)) => {}
+                        _ => {
+                            self.overlay = Some(Overlay::Diff(DiffState {
+                                staged,
+                                result: Some(result),
+                            }));
+                        }
                     }
                 }
             }
@@ -1334,22 +1397,83 @@ impl App {
                 if removed {
                     self.set_notice(message);
                     self.backend.send(Command::RefreshSessions);
-                    self.backend.send(Command::Attach(session_id));
+                    if self.current_id() == Some(session_id.as_str()) {
+                        self.backend.send(Command::Attach(session_id));
+                    }
                 } else {
                     self.set_error(message);
                 }
             }
             Event::Notification(notification) => self.notification(notification),
             Event::Error { context, message } => {
-                if context == "connect" {
+                if context == "connect" || context == "hello" {
+                    // The socket never became usable; leaving the window in
+                    // "connecting" spins the 50 ms repaint loop forever.
                     self.connection = Connection::Failed;
                 }
+                // A failed create must not select whichever session reports
+                // next.
+                self.pending_create = false;
                 self.set_error(format!("{context}: {message}"));
                 ctx.request_repaint();
             }
             Event::Closed(reason) => {
                 self.connection = Connection::Closed;
+                // A half-written turn cannot finish now: drop the live stream
+                // and its busy status so the window stops repainting at 50 ms
+                // for a turn that will never complete.
+                if let Some(view) = self.current.as_mut() {
+                    view.stream = None;
+                    view.retry = None;
+                    if view.session.status.is_busy() {
+                        view.session.status = SessionStatus::Idle;
+                    }
+                }
                 self.set_error(format!("daemon connection closed: {reason}"));
+            }
+            Event::ApprovalResult {
+                session_id,
+                accepted,
+                ..
+            } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    if !accepted {
+                        // The response was already resolved or expired while
+                        // the card had been cleared optimistically.
+                        self.set_error("the approval was no longer pending");
+                    }
+                    // A session can hold more than one request (queued tool
+                    // calls, sub-agents); reload so the next card is shown.
+                    self.backend.send(Command::Approvals(Some(session_id)));
+                }
+            }
+            Event::InputResult {
+                session_id,
+                accepted,
+                ..
+            } => {
+                if !accepted && self.current_id() == Some(session_id.as_str()) {
+                    self.set_error("the question was no longer pending");
+                    self.backend.send(Command::Attach(session_id));
+                }
+            }
+            Event::Resynced { session_id, events } => {
+                if self.current_id() == Some(session_id.as_str()) {
+                    let added = events.len();
+                    if let Some(view) = self.current.as_mut() {
+                        for event in events {
+                            view.push_event(event);
+                        }
+                        if added > 0 {
+                            view.restore_pending_cards();
+                        }
+                    }
+                    self.set_notice(if added == 0 {
+                        "resynced · no events were missed".to_string()
+                    } else {
+                        format!("resynced · {added} missed event(s)")
+                    });
+                }
             }
         }
     }
@@ -1410,6 +1534,11 @@ impl App {
                             view.retry = None;
                             view.session.status = SessionStatus::Running;
                             view.status_note = "running".into();
+                            // A turn that starts from the queue consumes the
+                            // row that was waiting for it.
+                            if !view.queued.is_empty() {
+                                view.queued.remove(0);
+                            }
                             view.follow = true;
                         }
                     }
@@ -1440,7 +1569,6 @@ impl App {
                             }
                             view.retry = None;
                             view.session.status = SessionStatus::Running;
-                            view.follow = true;
                         }
                     }
                 }
@@ -1612,13 +1740,43 @@ impl App {
                 }
             }
             "prompt.failed" => {
-                if let Some(error) = params.get("error").and_then(Value::as_str) {
-                    self.set_error(error);
+                let session_id = params.get("session_id").and_then(Value::as_str);
+                let mine = session_id.is_none_or(|id| self.current_id() == Some(id));
+                if mine {
+                    if let Some(error) = params.get("error").and_then(Value::as_str) {
+                        self.set_error(error);
+                    }
+                }
+                // The daemon skips one queued prompt when its images cannot be
+                // read, so drop the row it will never run.
+                if mine {
+                    if let Some(view) = self.current.as_mut() {
+                        if !view.queued.is_empty() {
+                            view.queued.remove(0);
+                        }
+                    }
+                }
+            }
+            "prompt.steered" => {
+                // Queued prompts folded into the running turn leave the queue;
+                // without this the rows stayed on screen after they had run.
+                let session_id = params.get("session_id").and_then(Value::as_str);
+                let count = params.get("count").and_then(Value::as_u64).unwrap_or(0) as usize;
+                if session_id.is_none_or(|id| self.current_id() == Some(id)) {
+                    if let Some(view) = self.current.as_mut() {
+                        view.queued.drain(..count.min(view.queued.len()));
+                    }
                 }
             }
             "prompt.cancelled" => {
-                if let Some(view) = self.current.as_mut() {
-                    view.status_note = "cancelled".into();
+                let session_id = params.get("session_id").and_then(Value::as_str);
+                if session_id.is_none_or(|id| self.current_id() == Some(id)) {
+                    if let Some(view) = self.current.as_mut() {
+                        view.status_note = "cancelled".into();
+                        // Cancelling drops the whole queue, so the rows are
+                        // stale immediately.
+                        view.queued.clear();
+                    }
                 }
             }
             "context.compacting" => {
@@ -1683,7 +1841,22 @@ impl App {
                 }
             }
             "stream.lagged" => {
-                self.set_notice("stream lagged; some live output was skipped");
+                // Notifications were dropped, not just delayed: pull the stored
+                // events after the newest seq so the transcript heals instead
+                // of silently missing turns.
+                if let Some(view) = self.current.as_ref() {
+                    if !view.events.is_empty() {
+                        self.backend.send(Command::Resync {
+                            session_id: view.session.id.clone(),
+                            after_seq: view.last_seq,
+                        });
+                    }
+                }
+                let skipped = params
+                    .get("skipped")
+                    .map(|value| format!(" ({value})"))
+                    .unwrap_or_default();
+                self.set_notice(format!("stream lagged{skipped}; resyncing…"));
             }
             "agent.spawned" | "agent.completed" => {
                 if let Some(name) = params.get("name").and_then(Value::as_str) {
@@ -1893,18 +2066,37 @@ fn parse_interrupt(value: &str) -> Option<InterruptPolicy> {
     })
 }
 
-/// Delete leftover composer pastes at startup. The daemon stores submitted
-/// images as content-addressed blobs, so these transient files are disposable.
-fn cleanup_paste_files(data_dir: &std::path::Path) -> usize {
-    let dir = data_dir.join("attachments");
+/// Where composer pastes are written: the daemon's spill tree, which its path
+/// guard accepts even though it sits outside the workspace.
+fn paste_dir(data_dir: &std::path::Path) -> PathBuf {
+    data_dir.join("spill").join("pasted")
+}
+
+/// Delete composer pastes that no recent turn can reference.
+///
+/// Submitted images become content-addressed blobs, so the source file is
+/// disposable, but a queued prompt may still point at it long after the submit
+/// returned. Age is the only safe signal the desktop has at startup.
+fn prune_paste_files(data_dir: &std::path::Path) -> usize {
+    const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+    let dir = paste_dir(data_dir);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return 0;
     };
     let mut removed = 0;
     for entry in entries.flatten() {
+        let path = entry.path();
         let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("paste-") && std::fs::remove_file(entry.path()).is_ok() {
+        if !name.to_string_lossy().starts_with("paste-") {
+            continue;
+        }
+        let recent = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age < MAX_AGE);
+        if !recent && std::fs::remove_file(&path).is_ok() {
             removed += 1;
         }
     }
@@ -1914,9 +2106,9 @@ fn cleanup_paste_files(data_dir: &std::path::Path) -> usize {
 /// Resolve a composer attachment to a transient paste under the data dir.
 fn paste_path(data_dir: &std::path::Path, raw: &str) -> Option<PathBuf> {
     let path = PathBuf::from(raw);
-    let attachment_dir = data_dir.join("attachments");
+    let dir = paste_dir(data_dir);
     let name = path.file_name()?.to_string_lossy();
-    (name.starts_with("paste-") && path.parent() == Some(attachment_dir.as_path())).then_some(path)
+    (name.starts_with("paste-") && path.parent() == Some(dir.as_path())).then_some(path)
 }
 
 fn save_export(data_dir: &std::path::Path, name: &str, json: &str) -> std::io::Result<String> {
@@ -1942,7 +2134,6 @@ fn save_export(data_dir: &std::path::Path, name: &str, json: &str) -> std::io::R
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_backend(ctx);
-        self.cleanup_pending();
         let terminal_changed = self.terminal.poll();
         self.flush_draft();
         if self.applied_theme != self.theme {

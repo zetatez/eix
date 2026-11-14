@@ -100,8 +100,15 @@ pub fn load(data_dir: &Path) -> Settings {
 
 pub fn save(data_dir: &Path, settings: &Settings) {
     let _ = std::fs::create_dir_all(data_dir);
-    if let Ok(text) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path(data_dir), text);
+    let Ok(text) = serde_json::to_string_pretty(settings) else {
+        return;
+    };
+    // Write through a sibling and rename: a crash mid-save would otherwise
+    // truncate desktop.json and reset the theme, sizes and rail layout.
+    let target = path(data_dir);
+    let temp = target.with_extension("json.tmp");
+    if std::fs::write(&temp, text).is_ok() {
+        let _ = std::fs::rename(&temp, &target);
     }
 }
 

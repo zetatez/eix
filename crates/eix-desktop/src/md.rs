@@ -719,17 +719,26 @@ fn segments(text: &str, theme: &Theme, body_color: Color32) -> Vec<Segment> {
             i += 2;
             continue;
         }
-        if ch == '*' && !code && chars[i + 1..].contains(&'*') && !italic {
-            flush(&mut out, &mut buffer, code, strong, italic);
-            italic = true;
-            i += 1;
-            continue;
+        // A single `*` is emphasis only when it opens on a word and closes
+        // after one. Without the whitespace checks, prose like `2 * 3` or
+        // `a * b` italicised the rest of the paragraph.
+        if ch == '*' && !code && !italic {
+            let opens = chars.get(i + 1).is_some_and(|next| !next.is_whitespace());
+            if opens && chars[i + 1..].contains(&'*') {
+                flush(&mut out, &mut buffer, code, strong, italic);
+                italic = true;
+                i += 1;
+                continue;
+            }
         }
         if ch == '*' && !code && italic {
-            flush(&mut out, &mut buffer, code, strong, italic);
-            italic = false;
-            i += 1;
-            continue;
+            let closes = i > 0 && !chars[i - 1].is_whitespace();
+            if closes {
+                flush(&mut out, &mut buffer, code, strong, italic);
+                italic = false;
+                i += 1;
+                continue;
+            }
         }
         buffer.push(ch);
         i += 1;
@@ -1531,7 +1540,31 @@ pub fn plain(ui: &mut Ui, text: &str, theme: &Theme, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::math_text;
+    use super::{math_text, segments, Segment};
+
+    #[test]
+    fn single_stars_in_prose_do_not_italicise() {
+        let theme = crate::theme::Theme::dark();
+        let rendered = |text: &str| {
+            let mut italic = false;
+            let mut body = String::new();
+            for segment in segments(text, &theme, theme.text) {
+                if let Segment::Text { text, format } = segment {
+                    if format.italics {
+                        italic = true;
+                    }
+                    body.push_str(&text);
+                }
+            }
+            (body, italic)
+        };
+        let (body, italic) = rendered("3 * 4 = 12");
+        assert_eq!(body, "3 * 4 = 12");
+        assert!(!italic);
+
+        let (body, _) = rendered("this is *very* important");
+        assert_eq!(body, "this is very important");
+    }
 
     #[test]
     fn math_fragments_become_readable() {

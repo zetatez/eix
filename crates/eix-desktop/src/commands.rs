@@ -218,10 +218,6 @@ pub const COMMANDS: &[CommandDef] = &[
     },
 ];
 
-pub fn find(id: &str) -> Option<&'static CommandDef> {
-    COMMANDS.iter().find(|command| command.id == id)
-}
-
 pub fn filtered(query: &str) -> Vec<&'static CommandDef> {
     let query = query.trim().to_ascii_lowercase();
     if query.is_empty() {
@@ -244,5 +240,26 @@ pub fn parse_slash(text: &str) -> Option<(&'static str, &str)> {
         Some((name, argument)) => (name, argument.trim()),
         None => (rest, ""),
     };
-    find(name).map(|command| (command.id, argument))
+    // Match on the typed slash name too: a few aliases (`/larger`, `/smaller`)
+    // differ from their command id, and matching only the id silently sent them
+    // as prompts.
+    COMMANDS
+        .iter()
+        .find(|command| command.id == name || command.slash == name)
+        .map(|command| (command.id, argument))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_slash;
+
+    #[test]
+    fn slash_aliases_resolve_to_their_ids() {
+        // `/larger` and `/smaller` are typed names whose ids differ.
+        assert_eq!(parse_slash("/larger"), Some(("text-larger", "")));
+        assert_eq!(parse_slash("/smaller"), Some(("text-smaller", "")));
+        assert_eq!(parse_slash("/model gpt-4o"), Some(("model", "gpt-4o")));
+        assert_eq!(parse_slash("plain text"), None);
+        assert_eq!(parse_slash("/nope"), None);
+    }
 }

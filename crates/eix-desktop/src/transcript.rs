@@ -118,7 +118,16 @@ impl App {
                     let scroll = ScrollArea::vertical()
                         .id_salt("eix-transcript")
                         .auto_shrink([false, false])
-                        .stick_to_bottom(view.follow)
+                        .stick_to_bottom(view.follow);
+                    // `stick_to_bottom` alone does not re-stick after the user
+                    // scrolled away, so "Jump to latest" moved nothing. Ask
+                    // for the end offset once; the clamp re-enters sticky mode.
+                    let scroll = if view.scroll_bottom {
+                        scroll.vertical_scroll_offset(f32::MAX)
+                    } else {
+                        scroll
+                    };
+                    let scroll = scroll
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.add_space(8.0);
@@ -292,6 +301,7 @@ impl App {
                             ui.add_space(12.0);
                         });
 
+                    view.scroll_bottom = false;
                     // Re-arm following only when the user scrolls; otherwise a
                     // first frame with a stale content size would silently
                     // disable it before the transcript has settled.

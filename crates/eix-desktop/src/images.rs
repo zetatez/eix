@@ -41,9 +41,19 @@ pub fn attachment(ctx: &Context, data_dir: &Path, image: &ImageAttachment) -> Op
     load(ctx, &key, bytes)
 }
 
-/// Load a local file path, used for composer thumbnails.
+/// Load a local file path, used for composer thumbnails and figures.
+///
+/// The cache key carries the modification time: models overwrite the same
+/// figure path when they redraw one, and a path-only key would keep showing
+/// the previous PNG until the window restarts.
 pub fn file(ctx: &Context, path: &Path) -> Option<LoadedImage> {
-    let key = format!("path:{}", path.display());
+    let modified = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|delta| delta.as_millis())
+        .unwrap_or(0);
+    let key = format!("path:{}:{modified}", path.display());
     let bytes = std::fs::read(path).ok()?;
     load(ctx, &key, bytes)
 }

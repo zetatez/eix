@@ -72,6 +72,12 @@ pub enum Command {
         session_id: String,
         before_seq: u64,
     },
+    /// Pull every stored event after `after_seq` after the live stream dropped
+    /// notifications, so the transcript catches up without a full re-attach.
+    Resync {
+        session_id: String,
+        after_seq: u64,
+    },
     Rename {
         session_id: String,
         name: String,
@@ -152,6 +158,7 @@ pub enum Event {
     Forked(Session),
     Diff {
         session_id: String,
+        staged: bool,
         result: WorkspaceDiffResult,
     },
     Exported {
@@ -167,6 +174,18 @@ pub enum Event {
         session_id: String,
         removed: bool,
         message: String,
+    },
+    Resynced {
+        session_id: String,
+        events: Vec<eix_core::Event>,
+    },
+    ApprovalResult {
+        session_id: String,
+        accepted: bool,
+    },
+    InputResult {
+        session_id: String,
+        accepted: bool,
     },
     Notification(Notification),
     Error {
@@ -267,33 +286,36 @@ async fn run(
         }
     }
 
-    loop {
-        tokio::select! {
-            command = commands.recv() => {
-                let Some(command) = command else { break };
-                if let Err(err) = dispatch(command, &requester, &events).await {
-                    let _ = events.send(Event::Error {
-                        context: "request".into(),
-                        message: format!("{err:#}"),
-                    });
+    // Run commands on their own task. Awaiting a request in this loop used to
+    // stall notification delivery, so a slow `session.attach` or model refresh
+    // froze live output for as long as the daemon took to answer.
+    let command_requester = requester.clone();
+    let command_events = events.clone();
+    let worker = tokio::spawn(async move {
+        while let Some(command) = commands.recv().await {
+            if let Err(err) = dispatch(command, &command_requester, &command_events).await {
+                let _ = command_events.send(Event::Error {
+                    context: "request".into(),
+                    message: format!("{err:#}"),
+                });
+            }
+        }
+    });
+
+    while let Some(event) = net.recv().await {
+        match event {
+            NetEvent::Notification(notification) => {
+                if events.send(Event::Notification(notification)).is_err() {
+                    break;
                 }
             }
-            event = net.recv() => {
-                match event {
-                    Some(NetEvent::Notification(notification)) => {
-                        if events.send(Event::Notification(notification)).is_err() {
-                            break;
-                        }
-                    }
-                    Some(NetEvent::Closed(reason)) => {
-                        let _ = events.send(Event::Closed(reason));
-                        break;
-                    }
-                    None => break,
-                }
+            NetEvent::Closed(reason) => {
+                let _ = events.send(Event::Closed(reason));
+                break;
             }
         }
     }
+    worker.abort();
 }
 
 async fn dispatch(
@@ -303,7 +325,12 @@ async fn dispatch(
 ) -> Result<()> {
     match command {
         Command::RefreshSessions => {
-            let value = requester.request("session.list", Value::Null).await?;
+            // Ask for archived threads too; the rail hides them unless the
+            // user opts in, but otherwise the setting would have nothing to
+            // reveal.
+            let value = requester
+                .request("session.list", json!({ "include_archived": true }))
+                .await?;
             let list: SessionList = serde_json::from_value(value)?;
             let _ = events.send(Event::Sessions {
                 sessions: list.sessions,
@@ -387,7 +414,11 @@ async fn dispatch(
                     }),
                 )
                 .await?;
-            let _: eix_core::ApprovalResult = serde_json::from_value(value)?;
+            let result: eix_core::ApprovalResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::ApprovalResult {
+                session_id,
+                accepted: result.accepted,
+            });
         }
         Command::Answer {
             session_id,
@@ -406,7 +437,11 @@ async fn dispatch(
                     }),
                 )
                 .await?;
-            let _: eix_core::InputResult = serde_json::from_value(value)?;
+            let result: eix_core::InputResult = serde_json::from_value(value)?;
+            let _ = events.send(Event::InputResult {
+                session_id,
+                accepted: result.accepted,
+            });
         }
         Command::SetMode { session_id, mode } => {
             let value = requester
@@ -495,6 +530,40 @@ async fn dispatch(
                 has_more: result.has_more,
             });
         }
+        Command::Resync {
+            session_id,
+            after_seq,
+        } => {
+            let mut cursor = after_seq;
+            let mut missed = Vec::new();
+            loop {
+                let value = requester
+                    .request(
+                        "session.events",
+                        json!({
+                            "session_id": session_id,
+                            "after_seq": cursor,
+                            "limit": 500,
+                        }),
+                    )
+                    .await?;
+                let result: eix_core::EventsResult = serde_json::from_value(value)?;
+                let next = result.events.last().map(|event| event.seq);
+                missed.extend(result.events);
+                match next {
+                    Some(seq) if seq > cursor => cursor = seq,
+                    // No forward progress with more pages pending would spin.
+                    _ => break,
+                }
+                if !result.has_more {
+                    break;
+                }
+            }
+            let _ = events.send(Event::Resynced {
+                session_id,
+                events: missed,
+            });
+        }
         Command::Rename { session_id, name } => {
             let value = requester
                 .request(
@@ -532,13 +601,25 @@ async fn dispatch(
             requester
                 .request("session.delete", json!({ "session_id": session_id }))
                 .await?;
+            // Refresh so the window can open the next thread instead of
+            // sitting on an empty pane.
+            let value = requester
+                .request("session.list", json!({ "include_archived": true }))
+                .await?;
+            let list: SessionList = serde_json::from_value(value)?;
+            let _ = events.send(Event::Sessions {
+                sessions: list.sessions,
+                projects: list.projects,
+            });
         }
         Command::DeleteProject(project_id) => {
             requester
                 .request("project.delete", json!({ "project_id": project_id }))
                 .await?;
             let _ = events.send(Event::ProjectDeleted(project_id));
-            let value = requester.request("session.list", Value::Null).await?;
+            let value = requester
+                .request("session.list", json!({ "include_archived": true }))
+                .await?;
             let list: SessionList = serde_json::from_value(value)?;
             let _ = events.send(Event::Sessions {
                 sessions: list.sessions,
@@ -625,7 +706,11 @@ async fn dispatch(
                 )
                 .await?;
             let result: WorkspaceDiffResult = serde_json::from_value(value)?;
-            let _ = events.send(Event::Diff { session_id, result });
+            let _ = events.send(Event::Diff {
+                session_id,
+                staged,
+                result,
+            });
         }
         Command::DraftGet(session_id) => {
             let value = requester
