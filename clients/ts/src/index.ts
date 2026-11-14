@@ -20,6 +20,10 @@ export type SessionMode = "chat" | "plan" | "build" | "auto" | "full";
 /** How eagerly the agent may ask or pull the user away from their work. */
 export type InterruptPolicy = "always" | "focused" | "never";
 export type SessionOrigin = "user" | "fork" | "agent";
+/** How a session relates to its project. */
+export type ProjectRole = "worker" | "coordinator";
+/** Where a session's current name came from; `manual` pins it. */
+export type NameSource = "initial" | "auto" | "manual";
 export type SessionStatus =
   | "idle"
   | "running"
@@ -43,6 +47,7 @@ export type EventKind =
   | "patch_rejected"
   | "patch_conflict"
   | "approval_required"
+  | "approval_resolved"
   | "input_required"
   | "input_answered"
   | "snapshot"
@@ -56,7 +61,8 @@ export type EventKind =
   | "mode"
   | "permission_evaluated"
   | "error"
-  | "integration";
+  | "integration"
+  | "revert";
 
 export interface Session {
   id: SessionId;
@@ -64,6 +70,7 @@ export interface Session {
   cwd: string;
   status: SessionStatus;
   model: string | null;
+  plan_model: string | null;
   parent_id: string | null;
   forked_from_seq: number | null;
   worktree: string | null;
@@ -72,6 +79,10 @@ export interface Session {
   interrupt: InterruptPolicy;
   agent: string | null;
   archived: boolean;
+  project_id: string | null;
+  role: ProjectRole;
+  name_source: NameSource;
+  auto_name_turns: number;
   created_at: number;
   updated_at: number;
 }
@@ -164,6 +175,8 @@ export interface AttachResult {
 export interface SubmitResult {
   session: Session;
   turn_id: string;
+  /** A turn was already running, so the daemon queued this prompt. */
+  queued: boolean;
 }
 
 export interface CancelResult {
@@ -195,6 +208,8 @@ export interface ApprovalInfo {
   kind: string;
   tool: string;
   summary: string;
+  /** Child session name when a forwarded approval is shown. */
+  agent_name?: string;
   created_ms: number;
 }
 

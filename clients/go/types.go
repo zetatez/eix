@@ -47,6 +47,24 @@ const (
 	OriginAgent SessionOrigin = "agent"
 )
 
+// ProjectRole says how a session relates to its project.
+type ProjectRole string
+
+const (
+	RoleWorker      ProjectRole = "worker"
+	RoleCoordinator ProjectRole = "coordinator"
+)
+
+// NameSource records where a session's current name came from. A manual name
+// is never overwritten by the periodic auto-rename.
+type NameSource string
+
+const (
+	NameInitial NameSource = "initial"
+	NameAuto    NameSource = "auto"
+	NameManual  NameSource = "manual"
+)
+
 // ApprovalDecision answers a pending approval card.
 type ApprovalDecision string
 
@@ -82,6 +100,10 @@ type Session struct {
 	Interrupt     InterruptPolicy `json:"interrupt"`
 	Agent         *string         `json:"agent"`
 	Archived      bool            `json:"archived"`
+	ProjectID     *string         `json:"project_id"`
+	Role          ProjectRole     `json:"role"`
+	NameSource    NameSource      `json:"name_source"`
+	AutoNameTurns int64           `json:"auto_name_turns"`
 	CreatedAt     int64           `json:"created_at"`
 	UpdatedAt     int64           `json:"updated_at"`
 }

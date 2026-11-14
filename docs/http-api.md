@@ -238,18 +238,28 @@ login sessions (guests log in again) while the share password stays valid until 
 
 `crates/eix-sdk` is a thin wrapper over this HTTP surface. After `Client::new(base, token)`:
 
-| Method                       | Purpose                       |
-| ---                          | ---                           |
-| `health()`                   | Liveness                      |
-| `stats()`                    | Statistics                    |
-| `sessions(include_archived)` | Session list                  |
-| `create_session(&params)`    | Create a session              |
-| `submit(&params)`            | Submit one user turn          |
-| `cancel(session_id)`         | Cancel the current turn       |
-| `approve(&params)`           | Answer an approval request    |
-| `request(method, params)`    | Any method, returning `Value` |
-| `request_typed::<P, T>(…)`   | The same call, typed          |
-| `events(&[session_id])`      | Returns an `EventStream`      |
+| Method                            | Purpose                                         |
+| ---                               | ---                                             |
+| `health()`                        | Liveness                                        |
+| `stats()`                         | Statistics                                      |
+| `sessions(include_archived)`      | Session list                                    |
+| `create_session(&params)`         | Create a session                                |
+| `set_mode(session_id, mode)`      | Change the execution mode                       |
+| `set_interrupt(session_id, policy)`| Choose when cards may interrupt                 |
+| `submit(&params)`                 | Submit one user turn                            |
+| `wait(&params)`                   | Block until a session settles or needs a human  |
+| `cancel(session_id)`              | Cancel the current turn                         |
+| `approve(&params)`                | Answer an approval request                      |
+| `projects()`                      | Projects and their workload                     |
+| `project_coordinator(project_id)` | The project's coordinator session               |
+| `project_inbox(project_id)`       | Pending approvals, writes and questions         |
+| `create_task(&params)`            | Create a routed task                            |
+| `tasks(project_id)`               | List a project's tasks                          |
+| `assign_task(&params)`            | Route a task to a session                       |
+| `cancel_task(task_id)`            | Cancel a task                                   |
+| `request(method, params)`         | Any method, returning `Value`                   |
+| `request_typed::<P, T>(…)`        | The same call, typed                            |
+| `events(&[session_id])`           | Returns an `EventStream`                        |
 
 `Client` is cheap to clone and shares a request counter and connection pool internally.
 `EventStream` is an async stream that yields parsed events frame by frame; it buffers raw bytes
@@ -270,11 +280,16 @@ standard library for HTTP and SSE. After `eix.New(base, token)`:
 | `Stats(ctx)`                          | Statistics                                              |
 | `Pair(ctx, code, name)`               | Redeem a one-time pairing code                          |
 | `Sessions(ctx, includeArchived)`      | Session list                                            |
+| `Session(ctx, id)`                    | One session by id                                       |
+| `Attach(ctx, id, tail)`               | Session plus its recent events, queued prompts and goal  |
 | `CreateSession(ctx, params)`          | Create a session                                        |
 | `Prompt(ctx, id, text, images)`       | Submit one user turn                                    |
 | `Wait(ctx, id, opts)`                 | Block until the session settles                         |
 | `SetMode` / `SetInterrupt`            | Session policy                                          |
+| `Rename(ctx, id, name)`               | Pin a session name                                      |
+| `Approvals(ctx, id)`                  | Pending approval cards                                  |
 | `Approve` / `Always` / `Deny`         | Answer an approval request                              |
+| `Answer` / `RespondInput`             | Answer the model's questions                            |
 | `Events(ctx, ids...)`                 | SSE reader; `Next()` returns one notification at a time |
 | `PromptStream(ctx, id, text, images)` | Events for one prompt, ending at `turn.completed`       |
 | `RPC(ctx, method, params, out)`       | Any method, typed or raw                                |
