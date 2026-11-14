@@ -14,9 +14,9 @@ This page is the entry-level overview; each topic has its own document:
 [Configuration](./config.md) · [Worktrees](./worktree.md) · [Voice](./voice.md) ·
 [Voice setup](./voice-setup.md) · [Plugins](./plugins.md) ·
 [dylib plugins](./plugin-dylib.md) · [Neovim](./nvim.md) ·
-[LSP](./lsp.md) · [Design](../DESIGN.md)
+[LSP](./lsp.md) · [Design](DESIGN.md)
 [Plugins](./plugins.md) · [dylib plugins](./plugin-dylib.md) · [Neovim](./nvim.md) ·
-[LSP](./lsp.md) · [Design](../DESIGN.md)
+[LSP](./lsp.md) · [Design](DESIGN.md)
 
 ## 1. Installation and first run
 

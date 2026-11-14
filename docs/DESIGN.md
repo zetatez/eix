@@ -331,7 +331,7 @@ prompt 需要的常用 vim 子集，换取零启动成本与零按键往返。
 eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim 插件是普通 daemon client：
 通过 Unix socket（或 TCP + token）说同一套换行 JSON-RPC，自己决定怎么渲染和交互。
 
-- 协议、常用请求/通知、重连补洞和最小 Lua 传输层见 [`docs/nvim.md`](docs/nvim.md)。
+- 协议、常用请求/通知、重连补洞和最小 Lua 传输层见 [`docs/nvim.md`](nvim.md)。
 - 插件用 `session.subscribe` 只订阅自己的 session，用 `session.events` 补历史，用
   `message.delta` 做流式刷新；`stream.lagged` 表示需要补拉。
 - 每个 nvim 进程是独立 client，共享同一 daemon；daemon 串行化同一 session 的 turn，忙时拒绝。
@@ -933,7 +933,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 阶段 | 目标 | 结论 |
 | --- | --- | --- |
-| Spike（弃用） | 把 Neovim `--embed` 成完整前端（linegrid 渲染 + 按键转发） | 放弃，改为内置 TUI + 协议插件，见 §5.4 和 [`docs/nvim.md`](docs/nvim.md) |
+| Spike（弃用） | 把 Neovim `--embed` 成完整前端（linegrid 渲染 + 按键转发） | 放弃，改为内置 TUI + 协议插件，见 §5.4 和 [`docs/nvim.md`](nvim.md) |
 | Phase 0 | daemon + SQLite + OpenAI 兼容流式 + 单 session + attach/detach | 完成，见 §20「内核与协议」 |
 | Phase 1 | 多 session、picker、pane 分屏、attention 队列、通知、dwm/tmux 集成 | 完成，见 §20「TUI 与输入层」 |
 | Phase 2 | 工具执行、staging、审批、diff hunk、沙箱、自动上下文管理、process view | 完成，见 §20「工具、沙箱与审批」「Session 与上下文」 |
@@ -1590,7 +1590,7 @@ manifest 且未写 `capabilities` 时默认只授予 `tools` + `commands`。`sch
 等待，不响应的插件会被强制回收。`storage` 每个插件最多 10,000 行 / 16 MiB，超限的
 `host.storage.set` 返回错误，需要删除旧键释放空间。完整示例见
 `examples/plugins/echo/`。目标架构（更多贡献点、hooks、UI、细粒度授权、分发与路线图）
-见 `docs/plugins.md`。
+见 `plugins.md`。
 
 ### 19.5 HTTP API 与远程 attach
 
@@ -1697,7 +1697,7 @@ session（`null` 恢复全部）；外部 client attach 后应只订阅自己打
 eix 不提供内置 Neovim 前端。Neovim 插件是普通 daemon client，通过 Unix socket（或 TCP + token）
 使用同一套换行 JSON-RPC；buffer、窗口、键位和 picker 都由插件自己实现。
 
-- 传输、认证、消息格式、常用请求/通知和最小 Lua 传输层见 [`docs/nvim.md`](docs/nvim.md)。
+- 传输、认证、消息格式、常用请求/通知和最小 Lua 传输层见 [`docs/nvim.md`](nvim.md)。
 - 插件用 `session.subscribe` 收窄广播，用 `session.events` 补历史，用 `message.delta` 做流式刷新；
   收到 `stream.lagged` 时应重新拉取缺失的 `seq`。
 - 每个 Neovim 进程是独立 client，共享同一个 daemon；同一 session 的 turn 由 daemon 串行化。

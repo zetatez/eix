@@ -27,7 +27,7 @@ package() {
   install -Dm755 "$startdir/target/release/eixd" "$pkgdir/usr/bin/eixd"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
-  install -Dm644 DESIGN.md "$pkgdir/usr/share/doc/$pkgname/DESIGN.md"
+  install -Dm644 docs/DESIGN.md "$pkgdir/usr/share/doc/$pkgname/DESIGN.md"
   install -Dm644 docs/nvim.md "$pkgdir/usr/share/doc/$pkgname/docs/nvim.md"
   # Icon sources are not shipped in this checkout; install them when present so
   # packaging still produces the binaries otherwise.

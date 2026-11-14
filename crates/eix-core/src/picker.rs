@@ -1,6 +1,6 @@
 //! Picker providers shared by the daemon and every frontend.
 //!
-//! DESIGN.md §8 describes one unified `query → filter → preview → action`
+//! docs/DESIGN.md §8 describes one unified `query → filter → preview → action`
 //! overlay with pluggable providers. The daemon owns the providers that need
 //! workspace access; frontends ask for rows with `picker.query`, fetch the
 //! selected row's body with `picker.preview`, and add their own fuzzy filtering

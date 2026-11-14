@@ -386,7 +386,7 @@ token = "<shared secret>"
 `{"id":0,"result":{"authenticated":true}}`; failure returns `unauthorized` and closes the connection.
 The token is `server.token` or a per-client token minted by exchanging an `eix pair` code (the
 daemon stores only its SHA-256; `eix pair list`, `eix pair revoke <id>`). HTTP/SSE is the other
-transport; see [DESIGN.md](../DESIGN.md) §19.4.
+transport; see [DESIGN.md](DESIGN.md) §19.4.
 
 ### 14.2 Message format
 

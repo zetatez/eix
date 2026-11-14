@@ -4683,7 +4683,7 @@ The daemon starts automatically. With no command, `eix` opens the TUI; when stdo
 is piped it falls back to `eix chat`. Prompt text after `--` is never parsed as a flag.
 
 EXAMPLES:
-    eix send 'explain the session model in DESIGN.md'
+    eix send 'explain the session model in docs/DESIGN.md'
     echo 'review the diff' | eix send
     EIX_MODEL=qwen2.5-coder eix chat
     eix new --name auth --cwd ~/src/app --worktree

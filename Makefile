@@ -135,7 +135,7 @@ stage-icons = if [ -d assets/icon ]; then \
 # (when share_dir is given) the launcher icon into a tree.
 stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
-	&& install -m 0644 README.md DESIGN.md '$(2)/' \
+	&& install -m 0644 README.md docs/DESIGN.md '$(2)/' \
 	$(if $(3),&& $(call stage-icons,$(3)))
 
 # $(call unstage,dir): drop a staging tree, then the shared parent if empty.

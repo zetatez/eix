@@ -3,7 +3,7 @@
 //! Transport is newline-delimited JSON over a Unix socket. A client sends
 //! `Request` objects with a monotonic `id`; the daemon answers with `Response`
 //! objects and pushes `Notification`s at any time. Notifications carry the
-//! structured events described in `DESIGN.md`, never pre-rendered text.
+//! structured events described in `docs/DESIGN.md`, never pre-rendered text.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
