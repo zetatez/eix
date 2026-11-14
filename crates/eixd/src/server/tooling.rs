@@ -1362,6 +1362,7 @@ impl Daemon {
                 ok,
                 denied,
                 output: output.to_string(),
+                truncated: tools::output_is_truncated(output),
                 duration_ms: (duration_ms > 0).then_some(duration_ms),
                 spill,
             }),

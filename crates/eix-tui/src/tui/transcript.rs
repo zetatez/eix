@@ -3395,6 +3395,7 @@ mod tests {
                 tool: "view_image".into(),
                 ok,
                 denied: false,
+                truncated: false,
                 output: "1200x800 png".into(),
                 duration_ms: Some(3),
                 spill: None,

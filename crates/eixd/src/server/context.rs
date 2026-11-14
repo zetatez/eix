@@ -76,6 +76,21 @@ fn cached_ledger_info<'a>(
     (entry.fingerprint == *fingerprint && entry.built_at.elapsed() < max_age).then_some(&entry.info)
 }
 
+/// Record the ledger about to be broadcast and say whether it differs from the
+/// previous one for this session. Callers skip the notification when it does
+/// not, so a turn that rebuilt an unchanged ledger does not resend it.
+fn record_context_emit(
+    last: &mut HashMap<SessionId, eix_core::ContextLedgerResult>,
+    session_id: &str,
+    info: &eix_core::ContextLedgerResult,
+) -> bool {
+    if last.get(session_id) == Some(info) {
+        return false;
+    }
+    last.insert(session_id.to_string(), info.clone());
+    true
+}
+
 impl Daemon {
     /// Delete image blobs no event references. Referenced images are always
     /// retained so history stays replayable.
@@ -799,11 +814,20 @@ impl Daemon {
     }
 
     pub(super) fn emit_context(&self, session_id: &str, ledger: &Ledger) {
+        let info = ledger.info();
+        let mut last = self
+            .last_context_emit
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !record_context_emit(&mut last, session_id, &info) {
+            return;
+        }
+        drop(last);
         self.emit_value(
             "context.updated",
             json!({
                 "session_id": session_id,
-                "ledger": ledger.info(),
+                "ledger": info,
             }),
         );
     }
@@ -1598,6 +1622,25 @@ mod tests {
         let rolling = fallback_compaction_summary(Some(&first), 3, 900, "did not shrink");
         assert!(rolling.contains(&first));
         assert!(rolling.contains("did not shrink"));
+    }
+
+    #[test]
+    fn identical_ledgers_are_not_rebroadcast() {
+        let mut last = HashMap::new();
+        let first = eix_core::ContextLedgerResult {
+            total_tokens: 42,
+            ..Default::default()
+        };
+        assert!(record_context_emit(&mut last, "s", &first));
+        // The same numbers after a rebuild are a no-op.
+        assert!(!record_context_emit(&mut last, "s", &first));
+        // A real change, or a different session, emits again.
+        let changed = eix_core::ContextLedgerResult {
+            total_tokens: 43,
+            ..Default::default()
+        };
+        assert!(record_context_emit(&mut last, "s", &changed));
+        assert!(record_context_emit(&mut last, "t", &changed));
     }
 
     #[test]

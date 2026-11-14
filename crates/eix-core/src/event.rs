@@ -224,6 +224,11 @@ pub struct ToolResultPayload {
     #[serde(default)]
     pub denied: bool,
     pub output: String,
+    /// `output` was elided (middle truncation or a bounded line window), so the
+    /// provider view does not contain the whole result. Clients can show this
+    /// without re-scanning the marker text.
+    #[serde(default)]
+    pub truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     /// Absolute path to the complete output when `output` is large enough to be
@@ -634,6 +639,7 @@ mod tests {
             tool: "exec_command".into(),
             ok: true,
             denied: false,
+            truncated: false,
             output: "hi".into(),
             duration_ms: None,
             spill: None,

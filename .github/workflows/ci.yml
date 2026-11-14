@@ -87,3 +87,16 @@ jobs:
           key: msrv
       - name: Check
         run: cargo check --workspace --all-targets
+
+  evals:
+    name: Eval harness (offline)
+    # Running the benchmark needs provider credentials. Validate the scoring
+    # math and every task definition here so a broken suite cannot reach a
+    # paid run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scoring math
+        run: python3 evals/agent/test_score.py
+      - name: Task definitions
+        run: python3 evals/agent/test_tasks.py

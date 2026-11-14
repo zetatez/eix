@@ -179,196 +179,161 @@ struct ToolSpec {
     subagent_allowed: bool,
     /// Safe to run concurrently with other read-only tools in one batch.
     parallel_safe: bool,
+    /// Deferred behind `tool_search` instead of the base turn.
+    optional: bool,
+    /// Usable in chat mode, where the workspace is unavailable.
+    chat: bool,
+    /// Kept in the read-only planning pass.
+    planning: bool,
+    /// Always mutates, so it can never join a read-only segment.
+    hard_mutating: bool,
+    /// How a coordinator sees this tool.
+    face: ToolFace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolFace {
+    /// Ordinary sessions get it; a coordinator does not.
+    Normal,
+    /// Both ordinary sessions and a coordinator get it.
+    Shared,
+    /// Only a coordinator gets it.
+    CoordinatorOnly,
+}
+
+impl ToolSpec {
+    const fn new(name: &'static str) -> Self {
+        Self {
+            name,
+            subagent_allowed: false,
+            parallel_safe: false,
+            optional: false,
+            chat: false,
+            planning: false,
+            hard_mutating: false,
+            face: ToolFace::Normal,
+        }
+    }
+
+    const fn subagent(self) -> Self {
+        Self {
+            subagent_allowed: true,
+            ..self
+        }
+    }
+
+    const fn parallel(self) -> Self {
+        Self {
+            parallel_safe: true,
+            ..self
+        }
+    }
+
+    const fn optional(self) -> Self {
+        Self {
+            optional: true,
+            ..self
+        }
+    }
+
+    const fn chat(self) -> Self {
+        Self { chat: true, ..self }
+    }
+
+    const fn planning(self) -> Self {
+        Self {
+            planning: true,
+            ..self
+        }
+    }
+
+    const fn hard_mutating(self) -> Self {
+        Self {
+            hard_mutating: true,
+            ..self
+        }
+    }
+
+    const fn shared(self) -> Self {
+        Self {
+            face: ToolFace::Shared,
+            ..self
+        }
+    }
+
+    const fn coordinator_only(self) -> Self {
+        Self {
+            face: ToolFace::CoordinatorOnly,
+            ..self
+        }
+    }
 }
 
 const TOOL_SPECS: &[ToolSpec] = &[
-    ToolSpec {
-        name: "lsp_definition",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "lsp_references",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "lsp_hover",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "lsp_document_symbols",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "apply_patch",
-        // Children may edit, but only one child writes at a time; the daemon
-        // takes the workspace write lock around the call.
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "exec_command",
-        // A child may run any command the permission pipeline allows; the
-        // daemon serializes its writes and forwards an `ask` to the parent UI.
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "write_stdin",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "view_image",
-        subagent_allowed: true,
-        parallel_safe: true,
-    },
-    ToolSpec {
-        name: "read_file",
-        // Read-only and bounded; children benefit from the same line window.
-        subagent_allowed: true,
-        parallel_safe: true,
-    },
-    ToolSpec {
-        name: "search_workspace",
-        subagent_allowed: true,
-        parallel_safe: true,
-    },
-    ToolSpec {
-        name: "use_skill",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "update_plan",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "get_context_remaining",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "memory",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "ready",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "web_fetch",
-        subagent_allowed: true,
-        parallel_safe: true,
-    },
-    ToolSpec {
-        name: "web_search",
-        subagent_allowed: true,
-        parallel_safe: true,
-    },
-    ToolSpec {
-        name: "lsp_diagnostics",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "spawn_agent",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "spawn_task",
-        // Only a project coordinator routes work; the schema is filtered out of
-        // every other session's list.
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "route_task",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "cancel_task",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "list_tasks",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "task_report",
-        subagent_allowed: false,
-        parallel_safe: true,
-    },
-    ToolSpec {
-        name: "update_task",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "spawn_worker",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "report",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "answer_approval",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "answer_question",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "request_user_input",
-        subagent_allowed: false,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "tool_search",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "mcp_list_resources",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "mcp_list_resource_templates",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "mcp_read_resource",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "mcp_list_prompts",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
-    ToolSpec {
-        name: "mcp_get_prompt",
-        subagent_allowed: true,
-        parallel_safe: false,
-    },
+    ToolSpec::new("lsp_definition").subagent().optional(),
+    ToolSpec::new("lsp_references").subagent().optional(),
+    ToolSpec::new("lsp_hover").subagent().optional(),
+    ToolSpec::new("lsp_document_symbols").subagent().optional(),
+    // Children may edit, but only one child writes at a time; the daemon takes
+    // the workspace write lock around the call.
+    ToolSpec::new("apply_patch").subagent().hard_mutating(),
+    // A child may run any command the permission pipeline allows; the daemon
+    // serializes its writes and forwards an `ask` to the parent UI.
+    ToolSpec::new("exec_command").subagent().planning().shared(),
+    ToolSpec::new("write_stdin").subagent().hard_mutating(),
+    ToolSpec::new("view_image")
+        .subagent()
+        .parallel()
+        .optional()
+        .shared(),
+    // Read-only and bounded; children benefit from the same line window.
+    ToolSpec::new("read_file").subagent().parallel().shared(),
+    ToolSpec::new("search_workspace")
+        .subagent()
+        .parallel()
+        .shared(),
+    ToolSpec::new("use_skill").subagent().planning(),
+    ToolSpec::new("update_plan").subagent().chat().shared(),
+    ToolSpec::new("get_context_remaining")
+        .subagent()
+        .optional()
+        .chat()
+        .shared(),
+    ToolSpec::new("memory").subagent().optional().shared(),
+    ToolSpec::new("ready"),
+    ToolSpec::new("web_fetch")
+        .subagent()
+        .parallel()
+        .optional()
+        .chat()
+        .planning(),
+    ToolSpec::new("web_search")
+        .subagent()
+        .parallel()
+        .optional()
+        .chat()
+        .planning(),
+    ToolSpec::new("lsp_diagnostics").subagent().optional(),
+    ToolSpec::new("spawn_agent").optional(),
+    // Only a project coordinator routes work; the schema is filtered out of
+    // every other session's list.
+    ToolSpec::new("spawn_task").coordinator_only(),
+    ToolSpec::new("route_task").coordinator_only(),
+    ToolSpec::new("cancel_task").coordinator_only(),
+    ToolSpec::new("list_tasks").coordinator_only(),
+    ToolSpec::new("task_report").coordinator_only().parallel(),
+    ToolSpec::new("update_task").coordinator_only(),
+    ToolSpec::new("spawn_worker").coordinator_only(),
+    ToolSpec::new("report").coordinator_only(),
+    ToolSpec::new("answer_approval").coordinator_only(),
+    ToolSpec::new("answer_question").coordinator_only(),
+    ToolSpec::new("request_user_input").chat().shared(),
+    ToolSpec::new("tool_search").subagent(),
+    ToolSpec::new("mcp_list_resources").subagent(),
+    ToolSpec::new("mcp_list_resource_templates").subagent(),
+    ToolSpec::new("mcp_read_resource").subagent(),
+    ToolSpec::new("mcp_list_prompts").subagent(),
+    ToolSpec::new("mcp_get_prompt").subagent(),
 ];
 
 fn spec(tool: &str) -> Option<&'static ToolSpec> {
@@ -393,12 +358,7 @@ pub fn planning_definitions() -> Arc<[ToolDefinition]> {
     Arc::clone(PLANNING.get_or_init(|| {
         definitions()
             .iter()
-            .filter(|tool| {
-                matches!(
-                    tool.function.name.as_str(),
-                    "exec_command" | "use_skill" | "web_fetch" | "web_search"
-                )
-            })
+            .filter(|tool| spec(&tool.function.name).is_some_and(|spec| spec.planning))
             .cloned()
             .collect::<Vec<_>>()
             .into()
@@ -409,23 +369,8 @@ pub fn planning_definitions() -> Arc<[ToolDefinition]> {
 /// `tool_search`. They cover capabilities that may not exist in a session
 /// (network, images, a language server), so paying for them on every request
 /// buys nothing. Sub-agents discover allowed capabilities the same way.
-const OPTIONAL_TOOLS: &[&str] = &[
-    "lsp_definition",
-    "lsp_references",
-    "lsp_hover",
-    "lsp_document_symbols",
-    "view_image",
-    "web_fetch",
-    "web_search",
-    "lsp_diagnostics",
-    "spawn_agent",
-    "memory",
-    "get_context_remaining",
-];
-
-/// True for the optional built-ins hidden behind `tool_search`.
 pub fn is_optional(tool: &str) -> bool {
-    OPTIONAL_TOOLS.contains(&tool)
+    spec(tool).is_some_and(|spec| spec.optional)
 }
 
 /// Tools a project coordinator may call.
@@ -433,49 +378,14 @@ pub fn is_optional(tool: &str) -> bool {
 /// The coordinator routes and reports; it never edits. Withholding the editing
 /// schemas means it cannot even try, which is stronger than a mode ceiling that
 /// a later permission rule could widen.
-const COORDINATOR_TOOLS: &[&str] = &[
-    "spawn_task",
-    "route_task",
-    "cancel_task",
-    "list_tasks",
-    "task_report",
-    "update_task",
-    "spawn_worker",
-    "report",
-    "answer_approval",
-    "answer_question",
-    "read_file",
-    "search_workspace",
-    "view_image",
-    "exec_command",
-    "memory",
-    "update_plan",
-    "get_context_remaining",
-    "request_user_input",
-];
-
 pub fn is_coordinator_tool(tool: &str) -> bool {
-    COORDINATOR_TOOLS.contains(&tool)
+    spec(tool).is_some_and(|spec| spec.face != ToolFace::Normal)
 }
 
-/// Coordinator capabilities that every other session also has. Keeping this
-/// list next to `COORDINATOR_TOOLS` means the guard below cannot drift from it:
-/// a tool is coordinator-only exactly when it is in the coordinator list but
-/// not in this shared list.
-const SHARED_COORDINATOR_TOOLS: &[&str] = &[
-    "read_file",
-    "search_workspace",
-    "view_image",
-    "exec_command",
-    "memory",
-    "update_plan",
-    "get_context_remaining",
-    "request_user_input",
-];
-
-/// Tools only a coordinator may call.
+/// Tools only a coordinator may call: everything in its face that ordinary
+/// sessions also have is filtered out.
 pub fn is_coordinator_only(tool: &str) -> bool {
-    is_coordinator_tool(tool) && !SHARED_COORDINATOR_TOOLS.contains(&tool)
+    spec(tool).is_some_and(|spec| spec.face == ToolFace::CoordinatorOnly)
 }
 
 /// Schemas for a coordinator turn: routing and reporting only.
@@ -727,17 +637,8 @@ pub fn subagent_allowed(tool: &str) -> bool {
 
 /// Tools a chat-mode session may call. Everything else is denied, including
 /// when a user rule would otherwise allow it; the mode is a ceiling.
-const CHAT_TOOLS: &[&str] = &[
-    "web_fetch",
-    "web_search",
-    "get_context_remaining",
-    "update_plan",
-    "request_user_input",
-];
-
-/// True when a chat-mode session may call this tool.
 pub fn chat_allowed(tool: &str) -> bool {
-    CHAT_TOOLS.contains(&tool)
+    spec(tool).is_some_and(|spec| spec.chat)
 }
 
 /// Schemas for a chat-mode turn: web access plus the small state-only helpers.
@@ -1230,7 +1131,7 @@ pub fn parallel_safe(tool: &str) -> bool {
 /// `exec_command` is deliberately not here: read-only shell commands such as
 /// `git status` are useful, and the permission engine rejects mutating ones.
 pub fn hard_mutating(tool: &str) -> bool {
-    matches!(tool, "apply_patch" | "write_stdin")
+    spec(tool).is_some_and(|spec| spec.hard_mutating)
 }
 
 /// One-line description shown in the approval card / notification.
@@ -4133,6 +4034,9 @@ pub(crate) fn output_is_truncated(text: &str) -> bool {
     text.contains("truncated in the middle")
         || text.contains("[output truncated:")
         || text.contains("output stopped after")
+        // `read_file` closes a bounded window with a continuation hint; the
+        // rest of the file is not in the result.
+        || text.contains("[showing lines ")
 }
 
 pub(crate) fn cap_output(text: String, max: usize) -> String {
@@ -4369,6 +4273,9 @@ mod tests {
         assert!(output.contains("3\tthree"), "{output}");
         assert!(!output.contains("4\tfour"), "{output}");
         assert!(output.contains("offset=4"), "{output}");
+        // The continuation marker is structured metadata, not just prose: the
+        // tool result reports it was truncated.
+        assert!(output_is_truncated(&output));
 
         // A secret path is refused before any bytes are read.
         std::fs::write(cwd.join(".env"), "TOKEN=1\n").unwrap();
@@ -6065,44 +5972,69 @@ mod tests {
     }
 
     #[test]
-    fn tool_policy_lists_only_name_known_tools() {
-        // Every list that filters or gates tools must derive from the same
-        // table; a typo here silently hides a tool from one session kind only.
-        for name in COORDINATOR_TOOLS
-            .iter()
-            .chain(OPTIONAL_TOOLS.iter())
-            .copied()
-        {
-            assert!(is_known(name), "{name} is listed but has no spec");
+    fn tool_policy_has_one_row_per_schema() {
+        // Every schema a session can see must come from the one policy table;
+        // a typo here silently hides a tool from one session kind only.
+        let mut seen = std::collections::HashSet::new();
+        for spec in TOOL_SPECS {
+            assert!(!spec.name.is_empty());
+            assert!(seen.insert(spec.name), "duplicate spec for {}", spec.name);
+            assert!(
+                !(spec.parallel_safe && spec.hard_mutating),
+                "{} mutates and joined a read segment",
+                spec.name
+            );
         }
         for tool in definitions().iter() {
+            let name = tool.function.name.as_str();
+            assert!(is_known(name), "{name} has a schema but no spec");
             assert!(
-                is_known(&tool.function.name),
-                "{} has a schema but no spec",
-                tool.function.name
+                !is_coordinator_only(name),
+                "{name} is coordinator-only but leaked into the base list"
             );
         }
         for tool in coordinator_only_definitions().iter() {
+            let name = tool.function.name.as_str();
             assert!(
-                is_known(&tool.function.name),
-                "{} has a coordinator schema but no spec",
-                tool.function.name
+                is_known(name),
+                "{name} has a coordinator schema but no spec"
+            );
+            assert!(is_coordinator_only(name), "{name} is not coordinator-only");
+        }
+        for spec in TOOL_SPECS
+            .iter()
+            .filter(|spec| spec.face == ToolFace::Shared)
+        {
+            assert!(
+                definitions()
+                    .iter()
+                    .any(|tool| tool.function.name == spec.name),
+                "shared tool {} has no base schema",
+                spec.name
             );
         }
     }
 
     #[test]
-    fn coordinator_and_optional_policy_do_not_overlap() {
-        for tool in COORDINATOR_TOOLS {
-            if is_coordinator_only(tool) {
-                assert!(!is_optional(tool), "{tool} cannot be both");
+    fn coordinator_chat_and_optional_policy_stay_consistent() {
+        for spec in TOOL_SPECS {
+            let tool = spec.name;
+            if spec.face == ToolFace::CoordinatorOnly {
+                assert!(
+                    !spec.optional,
+                    "{tool} cannot be deferred and coordinator-only"
+                );
+                assert!(!spec.chat, "{tool} cannot be chat and coordinator-only");
             }
-        }
-        for tool in OPTIONAL_TOOLS {
-            assert!(
-                !hard_mutating(tool),
-                "{tool} is optional and mutating; discovery would bypass a hard gate"
-            );
+            if spec.optional {
+                assert!(
+                    !spec.hard_mutating,
+                    "{tool} is optional and mutating; discovery would bypass a hard gate"
+                );
+            }
+            if spec.chat {
+                assert!(!spec.hard_mutating, "{tool} is chat and mutating");
+            }
         }
     }
 }

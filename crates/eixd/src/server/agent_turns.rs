@@ -1455,6 +1455,12 @@ impl Daemon {
             .then_some(ParallelCall::Read(decision));
         }
 
+        // MCP stays sequential on purpose. `Daemon::mcp` is a single lock over
+        // the whole server set and is held across the network call, and
+        // `mcp_known` is resolved under that lock. Registering a read-only MCP
+        // tool in a parallel segment would therefore serialize on the same
+        // mutex and buy nothing; parallelizing it needs a per-server client
+        // lock first.
         None
     }
 

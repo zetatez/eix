@@ -691,6 +691,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         read_cache: Mutex::new(ReadCache::default()),
         prompt_cache: Mutex::new(PromptCache::default()),
         ledger_info_cache: std::sync::Mutex::new(HashMap::new()),
+        last_context_emit: std::sync::Mutex::new(HashMap::new()),
         workspace_summaries: Mutex::new(HashMap::new()),
         config_rev: AtomicUsize::new(0),
         self_config_write: AtomicBool::new(false),
@@ -1516,6 +1517,9 @@ pub(crate) struct Daemon {
     /// Last `context.info` answer per session, reused while the ledger inputs
     /// are unchanged. See `context_info_cached`.
     ledger_info_cache: std::sync::Mutex<HashMap<SessionId, context::CachedLedgerInfo>>,
+    /// Last ledger broadcast per session. A rebuild that produces identical
+    /// numbers must not resend the whole entry list to every client.
+    last_context_emit: std::sync::Mutex<HashMap<SessionId, eix_core::ContextLedgerResult>>,
     /// Top-level workspace listing captured when a session first builds its
     /// ledger. Refreshing it after the agent creates a file would rewrite the
     /// cached system prefix. Keyed by session and validated against `cwd` so
