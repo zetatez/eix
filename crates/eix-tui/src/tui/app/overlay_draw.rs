@@ -963,6 +963,10 @@ impl App {
                     .map(|&index| {
                         let session = &self.sessions[index];
                         let unread = open_panes[index].is_some_and(|pane| self.views[pane].unread);
+                        // A coordinator's own status is idle while its workers
+                        // run; show the solid dot so the project does not look
+                        // asleep in the picker.
+                        let status = session_dot_status(session, &self.sessions);
                         let pane = match open_panes[index] {
                             Some(pane) => Span::styled(
                                 format!("{} ", pane + 1),
@@ -983,12 +987,8 @@ impl App {
                         ListItem::new(Line::from(vec![
                             pane,
                             Span::styled(
-                                format!("{} ", session.status.symbol()),
-                                Style::default().fg(status_icon_color(
-                                    session.status,
-                                    unread,
-                                    self.theme,
-                                )),
+                                format!("{} ", status.symbol()),
+                                Style::default().fg(status_icon_color(status, unread, self.theme)),
                             ),
                             Span::styled(
                                 pad_to(&truncate(&session.name, 28), 28),
@@ -1936,9 +1936,77 @@ fn reason_window(text: &str, cursor: usize, width: usize) -> (String, u16) {
     (visible, caret as u16)
 }
 
+/// A coordinator's own session stays `Idle` while its workers run, because the
+/// coordinator is not executing a turn itself. The picker still shows the solid
+/// running dot so a project with live workers does not look asleep.
+fn session_dot_status(session: &Session, sessions: &[Session]) -> SessionStatus {
+    if session.status != SessionStatus::Idle || !session.is_coordinator() {
+        return session.status;
+    }
+    let busy_worker = sessions.iter().any(|worker| {
+        !worker.is_coordinator()
+            && !worker.is_agent()
+            && !worker.archived
+            && worker.project_id == session.project_id
+            && worker.status.is_busy()
+    });
+    if busy_worker {
+        SessionStatus::Running
+    } else {
+        session.status
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{picker_list_width, PickerKind};
+    use super::super::*;
+    use super::{picker_list_width, session_dot_status, PickerKind};
+
+    fn session(id: &str, role: eix_core::ProjectRole, project: Option<&str>) -> Session {
+        let mut session = Session::new(id, id.to_string(), "/tmp");
+        session.role = role;
+        session.project_id = project.map(str::to_string);
+        session
+    }
+
+    #[test]
+    fn a_coordinator_with_busy_workers_shows_the_solid_dot() {
+        let mut lead = session("coord", eix_core::ProjectRole::Coordinator, Some("prj"));
+        lead.status = SessionStatus::Idle;
+        let mut worker = session("worker", eix_core::ProjectRole::Worker, Some("prj"));
+        worker.status = SessionStatus::Running;
+        let sessions = vec![lead.clone(), worker];
+        assert_eq!(session_dot_status(&lead, &sessions), SessionStatus::Running);
+
+        // No worker running: the coordinator keeps its hollow idle dot.
+        assert_eq!(
+            session_dot_status(&lead, &[lead.clone()]),
+            SessionStatus::Idle
+        );
+        // A worker with its own approval or question still counts as live.
+        let mut waiting = session("waiting", eix_core::ProjectRole::Worker, Some("prj"));
+        waiting.status = SessionStatus::AwaitingApproval;
+        assert_eq!(
+            session_dot_status(&lead, &[lead.clone(), waiting]),
+            SessionStatus::Running
+        );
+        // Workers from another project do not wake this coordinator.
+        let mut other = session("other", eix_core::ProjectRole::Worker, Some("else"));
+        other.status = SessionStatus::Running;
+        assert_eq!(
+            session_dot_status(&lead, &[lead.clone(), other]),
+            SessionStatus::Idle
+        );
+        // The override is only for an idle coordinator: its own attention wins.
+        let mut attention = lead.clone();
+        attention.status = SessionStatus::AwaitingApproval;
+        let mut live = session("live", eix_core::ProjectRole::Worker, Some("prj"));
+        live.status = SessionStatus::Running;
+        assert_eq!(
+            session_dot_status(&attention, &[attention.clone(), live]),
+            SessionStatus::AwaitingApproval
+        );
+    }
 
     #[test]
     fn picker_list_width_is_a_fixed_share_of_the_dialog() {
