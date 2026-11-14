@@ -1,5 +1,9 @@
 use super::*;
 
+/// The display name a project coordinator is created with. Forks relabel it
+/// to `worker · <project>` because a fork never inherits the coordinator role.
+const COORDINATOR_NAME_PREFIX: &str = "coordinator · ";
+
 /// What reverting one turn's files changed. Shared by the internal rollback so
 /// the public result can add the conversation bookkeeping.
 pub(super) struct TurnFileRevert {
@@ -357,7 +361,7 @@ impl Daemon {
         }
         let mut session = Session::new(
             Uuid::new_v4().to_string(),
-            format!("coordinator · {}", project.name),
+            format!("{COORDINATOR_NAME_PREFIX}{}", project.name),
             &root,
         );
         session.project_id = Some(project.id.clone());
@@ -1309,7 +1313,7 @@ impl Daemon {
         }
         let mut sibling = Session::new(
             Uuid::new_v4().to_string(),
-            self.fork_name(&source.name),
+            self.fork_name(source),
             source.cwd.clone(),
         );
         sibling.project_id = Some(task.project_id.clone());
@@ -1721,8 +1725,12 @@ impl Daemon {
 
     /// `name~2`, `name~3`, ... The root drops an existing numeric `~N`, so
     /// forking a fork keeps one family instead of nesting suffixes.
-    pub(super) fn fork_name(&self, source_name: &str) -> String {
-        let root = match source_name.rsplit_once('~') {
+    ///
+    /// A fork is always a worker, never a second coordinator. Keeping the
+    /// coordinator's display name would claim a role the session does not
+    /// have, so its family is relabelled as a worker one.
+    pub(super) fn fork_name(&self, source: &Session) -> String {
+        let root = match source.name.rsplit_once('~') {
             Some((head, tail))
                 if !head.is_empty()
                     && !tail.is_empty()
@@ -1730,7 +1738,18 @@ impl Daemon {
             {
                 head
             }
-            _ => source_name,
+            _ => source.name.as_str(),
+        }
+        .to_string();
+        let root = if source.role == eix_core::ProjectRole::Coordinator
+            || root.starts_with(COORDINATOR_NAME_PREFIX)
+        {
+            format!(
+                "worker · {}",
+                root.strip_prefix(COORDINATOR_NAME_PREFIX).unwrap_or(&root)
+            )
+        } else {
+            root
         };
         let taken: HashSet<String> = self
             .store
@@ -2481,7 +2500,7 @@ impl Daemon {
         };
         let name = match params.name {
             Some(name) => name.trim().to_string(),
-            None => self.fork_name(&source.name),
+            None => self.fork_name(&source),
         };
         if name.is_empty() {
             return Err(rpc("invalid_params", "name must not be empty"));

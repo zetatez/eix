@@ -1152,7 +1152,7 @@ impl Daemon {
                 }
                 let name = match params.name {
                     Some(name) => name.trim().to_string(),
-                    None => self.fork_name(&source.name),
+                    None => self.fork_name(&source),
                 };
                 if name.is_empty() {
                     return Err(rpc("invalid_params", "name must not be empty"));

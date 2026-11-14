@@ -88,6 +88,55 @@ async fn a_project_gets_a_coordinator_and_an_inbox() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn forking_a_coordinator_names_the_result_a_worker() -> anyhow::Result<()> {
+    let dir = temp_dir("fork-coordinator-name");
+    std::fs::create_dir_all(&dir)?;
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .await?;
+    let project_id = created
+        .session
+        .project_id
+        .clone()
+        .expect("a new session joins its project");
+    let projects: eix_core::ProjectList = client.request("project.list", Value::Null).await?;
+    let project = projects
+        .projects
+        .into_iter()
+        .find(|project| project.id == project_id)
+        .expect("project row");
+    let coordinator_id = project
+        .coordinator_id
+        .clone()
+        .expect("coordinator created with the first session");
+
+    // A fork is never a second coordinator, so its name must not say
+    // "coordinator" even though the source's does.
+    let forked: SessionResult = client
+        .request("session.fork", json!({"session_id": coordinator_id}))
+        .await?;
+    assert_eq!(forked.session.role, eix_core::ProjectRole::Worker);
+    assert_eq!(forked.session.name, format!("worker · {}~2", project.name));
+
+    // Forking that worker keeps one family without nesting suffixes.
+    let again: SessionResult = client
+        .request("session.fork", json!({"session_id": forked.session.id}))
+        .await?;
+    assert_eq!(again.session.name, format!("worker · {}~3", project.name));
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> anyhow::Result<()> {
     let dir = temp_dir("project-inbox");
     std::fs::create_dir_all(dir.join("src"))?;
