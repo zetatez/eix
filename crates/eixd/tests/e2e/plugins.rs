@@ -96,7 +96,10 @@ for line in sys.stdin:
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
-        .request("session.create", json!({"name": "mcp", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "mcp", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 
@@ -426,7 +429,10 @@ prompt = "Triage $ARGUMENTS"
     assert_eq!(prompts_triage.prompt, "Triage $ARGUMENTS");
 
     let created: SessionResult = client
-        .request("session.create", json!({"name": "plugin", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "plugin", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 
@@ -616,7 +622,10 @@ async fn dylib_plugin_is_hosted_through_the_manager() -> anyhow::Result<()> {
     assert!(sync.action);
 
     let created: SessionResult = client
-        .request("session.create", json!({"name": "dylib", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "dylib", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 

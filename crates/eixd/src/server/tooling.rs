@@ -1438,15 +1438,18 @@ impl Daemon {
             },
         );
 
-        let event = self.store.append_event(
-            session_id,
-            EventKind::InputRequired,
-            payload(&InputRequiredPayload {
-                input_id: input_id.clone(),
-                call_id: call.id.clone(),
-                questions: questions.clone(),
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                session_id,
+                EventKind::InputRequired,
+                payload(&InputRequiredPayload {
+                    input_id: input_id.clone(),
+                    call_id: call.id.clone(),
+                    questions: questions.clone(),
+                }),
+            )
+            .await?;
         self.emit_event(&event);
         self.emit_value(
             "input.required",
@@ -1500,15 +1503,18 @@ impl Daemon {
             return Ok(());
         };
 
-        let event = self.store.append_event(
-            session_id,
-            EventKind::InputAnswered,
-            payload(&InputAnsweredPayload {
-                input_id: input_id.clone(),
-                call_id: call.id.clone(),
-                answers: answers.clone(),
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                session_id,
+                EventKind::InputAnswered,
+                payload(&InputAnsweredPayload {
+                    input_id: input_id.clone(),
+                    call_id: call.id.clone(),
+                    answers: answers.clone(),
+                }),
+            )
+            .await?;
         self.emit_event(&event);
 
         let mut output = String::from("User answered:");

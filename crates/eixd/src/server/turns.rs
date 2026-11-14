@@ -127,14 +127,17 @@ impl Daemon {
                         continue;
                     }
                 };
-            let event = self.store.append_event(
-                session_id,
-                EventKind::UserMessage,
-                payload(&UserMessagePayload {
-                    text: prompt.text,
-                    images,
-                }),
-            )?;
+            let event = self
+                .store
+                .append_event_async(
+                    session_id,
+                    EventKind::UserMessage,
+                    payload(&UserMessagePayload {
+                        text: prompt.text,
+                        images,
+                    }),
+                )
+                .await?;
             self.emit_event(&event);
             drained += 1;
         }
@@ -768,11 +771,14 @@ impl Daemon {
         // A skill's tool restrictions last for one user turn.
         self.skill_tools.lock().await.remove(&session_id);
 
-        let event = self.store.append_event(
-            &session.id,
-            EventKind::UserMessage,
-            payload(&UserMessagePayload { text, images }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                &session.id,
+                EventKind::UserMessage,
+                payload(&UserMessagePayload { text, images }),
+            )
+            .await?;
         self.emit_event(&event);
 
         let session = self.transition(&session.id, SessionStatus::Running)?;

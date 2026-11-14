@@ -717,9 +717,14 @@ impl Daemon {
             .coordinator_id
             .as_deref()
             .and_then(|id| self.store.get_session(id).ok().flatten());
-        let ceiling = coordinator
-            .as_ref()
-            .map(|session| self.session_mode(session));
+        // A project coordinator always runs in Plan: that mode fences in its
+        // own read-only tool face, not the work it routes. Using it as the task
+        // ceiling would make every dispatched task read-only. Only a
+        // non-coordinator dispatcher (a worker routing follow-up work) narrows
+        // its children, so nested dispatch still cannot escalate.
+        let ceiling = coordinator.as_ref().and_then(|session| {
+            (session.role != eix_core::ProjectRole::Coordinator).then(|| self.session_mode(session))
+        });
         let (mode, mode_source) = eix_core::resolve_task_mode(ceiling, params.mode)
             .map_err(|reason| rpc("forbidden", reason))?;
         if mode_source == eix_core::ModeSource::Inherited {

@@ -469,7 +469,10 @@ async fn command_snapshots_the_workspace_before_running() -> anyhow::Result<()> 
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "cmd", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "cmd", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 
@@ -1060,7 +1063,10 @@ async fn attention_runs_the_notification_command() -> anyhow::Result<()> {
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "notify", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "notify", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
     client

@@ -1161,7 +1161,9 @@ pub struct TaskCreateParams {
     #[serde(default)]
     pub auto_dispatch: bool,
     /// Permission mode for the task's worker. `None` inherits the dispatching
-    /// session's mode; `Some` is honoured only if it does not widen it.
+    /// session's mode; `Some` is honoured only if it does not widen it. A
+    /// project coordinator is plan-only by construction and does not cap its
+    /// workers, so a task it dispatches defaults to the daemon default.
     #[serde(default)]
     pub mode: Option<crate::SessionMode>,
     /// Tasks that must reach `Done` first. Ids from `spawn_task` or the board.

@@ -110,7 +110,10 @@ async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> a
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
-        .request("session.create", json!({"name": "worker", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "worker", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
     let project_id = created.session.project_id.clone().expect("project");
@@ -1403,6 +1406,7 @@ async fn a_worker_approval_is_answered_from_the_coordinator() -> anyhow::Result<
                 "title": "remove the file",
                 "body": "Remove a.txt.",
                 "write_set": [{"path": "a.txt"}],
+                "mode": "build",
                 "auto_dispatch": true,
             }),
         )

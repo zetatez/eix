@@ -1065,7 +1065,7 @@ async fn share_links_require_the_generated_password_and_can_be_revoked() -> anyh
     let session: SessionResult = local
         .request(
             "session.create",
-            json!({"name": "shared", "cwd": dir, "model": "mock-model"}),
+            json!({"name": "shared", "cwd": dir, "model": "mock-model", "mode": "build"}),
         )
         .await?;
     let session_id = session.session.id.clone();

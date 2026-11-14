@@ -905,7 +905,10 @@ async fn always_allow_skips_later_patches_for_the_same_path() -> anyhow::Result<
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "always", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "always", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let session_id = created.session.id.clone();
 

@@ -52,15 +52,18 @@ impl Daemon {
             }
         };
 
-        let event = self.store.append_event(
-            session_id,
-            EventKind::ToolCall,
-            payload(&ToolCallPayload {
-                call_id: call.id.clone(),
-                tool: tool.to_string(),
-                arguments: args.clone(),
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                session_id,
+                EventKind::ToolCall,
+                payload(&ToolCallPayload {
+                    call_id: call.id.clone(),
+                    tool: tool.to_string(),
+                    arguments: args.clone(),
+                }),
+            )
+            .await?;
         self.emit_event(&event);
 
         if let Some(output) = self.duplicate_read(session_id, call, read_ledger).await? {

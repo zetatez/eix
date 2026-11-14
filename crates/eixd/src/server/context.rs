@@ -589,7 +589,7 @@ impl Daemon {
             goal,
             directives: (!directives.is_empty()).then_some(directives),
             environment: Some(
-                environment_summary(
+                self.environment_section(
                     &session.cwd,
                     mode.as_str(),
                     config.tools.sandbox.as_str(),
@@ -681,7 +681,7 @@ impl Daemon {
             goal,
             directives: (!directives.is_empty()).then_some(directives),
             environment: Some(
-                environment_summary(
+                self.environment_section(
                     &session.cwd,
                     mode.as_str(),
                     config.tools.sandbox.as_str(),
@@ -806,6 +806,31 @@ impl Daemon {
                 "ledger": ledger.info(),
             }),
         );
+    }
+
+    /// Environment section for a ledger build, reusing the previous text while
+    /// the inputs and the write epoch are unchanged. Without this every tool
+    /// round spawns two `git` processes, even when the round only appended an
+    /// assistant message. A workspace write bumps the epoch, so a cached
+    /// branch/status line cannot survive an edit.
+    pub(super) async fn environment_section(
+        &self,
+        cwd: &std::path::Path,
+        mode: &str,
+        sandbox: &str,
+        network: bool,
+    ) -> String {
+        let key = format!("{}|{mode}|{sandbox}|{network}", cwd.display());
+        let now = Instant::now();
+        if let Some(text) = self.read_cache.lock().await.environment(&key, now) {
+            return text;
+        }
+        let text = crate::context::environment_summary(cwd, mode, sandbox, network).await;
+        self.read_cache
+            .lock()
+            .await
+            .put_environment(key, text.clone(), now);
+        text
     }
 
     /// Accept a `/compact` request and return before the summary model runs.

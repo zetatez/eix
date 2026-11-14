@@ -511,7 +511,10 @@ async fn subagent_approval_is_forwarded_to_the_parent_card() -> anyhow::Result<(
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "parent", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let parent = created.session;
     let _submitted: SubmitResult = client
@@ -619,7 +622,10 @@ async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card() -> anyhow::
     let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
-        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .request(
+            "session.create",
+            json!({"name": "parent", "cwd": dir, "mode": "build"}),
+        )
         .await?;
     let parent = created.session;
     client

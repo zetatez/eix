@@ -2140,10 +2140,17 @@ async fn subagents_inherit_full_mode_without_parent_approvals(
         .iter()
         .find(|session| session.parent_id.as_deref() == Some(parent.id.as_str()))
         .expect("child session");
+    // A child persists the parent's *stored* mode at spawn time. A temporary
+    // override (or a promotion applied after the child started) applies to the
+    // parent's running turn and must not leak into the child's row.
+    let expected = if temporary || switch == Some("full") {
+        SessionMode::Build
+    } else {
+        SessionMode::Full
+    };
     assert_eq!(
-        child.mode,
-        SessionMode::Build,
-        "inherited Full must not be persisted in a child"
+        child.mode, expected,
+        "a child must persist the parent's stored mode, not a temporary override"
     );
     assert!(
         dir.join("a.txt").exists() == (switch == Some("build")),

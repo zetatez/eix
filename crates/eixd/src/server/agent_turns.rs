@@ -177,8 +177,14 @@ impl Daemon {
         self.clear_approvals(&session_id, "turn finished").await;
         self.turns.lock().await.remove(&session_id);
         // Naming is deliberately off the critical path: the turn has already
-        // completed, and a provider hiccup falls back to a local title.
-        self.maybe_auto_name_session(&session_id).await;
+        // completed, and a provider hiccup falls back to a local title. Spawn
+        // it so a slow or hanging provider call cannot delay this turn's
+        // cleanup or a queued turn.
+        let daemon = Arc::clone(&self);
+        let name_session = session_id.clone();
+        tokio::spawn(async move {
+            daemon.maybe_auto_name_session(&name_session).await;
+        });
     }
 
     /// The model for an automatic planning pass, when one is configured.
@@ -995,21 +1001,24 @@ impl Daemon {
                 }
                 let final_text = completion.text.clone();
                 let final_images = std::mem::take(&mut completion.images);
-                let event = self.store.append_event(
-                    session_id,
-                    EventKind::AssistantMessage,
-                    payload(&eix_core::AssistantMessagePayload {
-                        text: completion.text,
-                        model: completion.model,
-                        reasoning: (!completion.reasoning.is_empty())
-                            .then_some(completion.reasoning),
-                        reasoning_signature: completion.reasoning_signature,
-                        cancelled: false,
-                        usage: completion.usage.clone(),
-                        images: final_images,
-                        tool_calls: Vec::new(),
-                    }),
-                )?;
+                let event = self
+                    .store
+                    .append_event_async(
+                        session_id,
+                        EventKind::AssistantMessage,
+                        payload(&eix_core::AssistantMessagePayload {
+                            text: completion.text,
+                            model: completion.model,
+                            reasoning: (!completion.reasoning.is_empty())
+                                .then_some(completion.reasoning),
+                            reasoning_signature: completion.reasoning_signature,
+                            cancelled: false,
+                            usage: completion.usage.clone(),
+                            images: final_images,
+                            tool_calls: Vec::new(),
+                        }),
+                    )
+                    .await?;
                 self.emit_event(&event);
                 // A stop hook can hand the turn back with a reason; the model
                 // then gets another round instead of finishing prematurely.
@@ -1092,21 +1101,24 @@ impl Daemon {
                 }
             }
             let assistant_images = std::mem::take(&mut completion.images);
-            let event = self.store.append_event(
-                session_id,
-                EventKind::AssistantMessage,
-                payload(&eix_core::AssistantMessagePayload {
-                    text: completion.text.clone(),
-                    model: completion.model.clone(),
-                    reasoning: (!completion.reasoning.is_empty())
-                        .then_some(completion.reasoning.clone()),
-                    reasoning_signature: completion.reasoning_signature.clone(),
-                    cancelled: false,
-                    usage: completion.usage.clone(),
-                    images: assistant_images,
-                    tool_calls: completion.tool_calls.clone(),
-                }),
-            )?;
+            let event = self
+                .store
+                .append_event_async(
+                    session_id,
+                    EventKind::AssistantMessage,
+                    payload(&eix_core::AssistantMessagePayload {
+                        text: completion.text.clone(),
+                        model: completion.model.clone(),
+                        reasoning: (!completion.reasoning.is_empty())
+                            .then_some(completion.reasoning.clone()),
+                        reasoning_signature: completion.reasoning_signature.clone(),
+                        cancelled: false,
+                        usage: completion.usage.clone(),
+                        images: assistant_images,
+                        tool_calls: completion.tool_calls.clone(),
+                    }),
+                )
+                .await?;
             self.emit_event(&event);
             messages.push(ChatMessage::assistant_with_reasoning(
                 completion.text,
@@ -1561,15 +1573,18 @@ impl Daemon {
                 return Ok(ChatMessage::tool(call.id.clone(), output));
             }
         };
-        let event = self.store.append_event(
-            session_id,
-            EventKind::ToolCall,
-            payload(&ToolCallPayload {
-                call_id: call.id.clone(),
-                tool: tool.to_string(),
-                arguments: args.clone(),
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                session_id,
+                EventKind::ToolCall,
+                payload(&ToolCallPayload {
+                    call_id: call.id.clone(),
+                    tool: tool.to_string(),
+                    arguments: args.clone(),
+                }),
+            )
+            .await?;
         self.emit_event(&event);
 
         if cancel.load(Ordering::SeqCst) {
@@ -1740,15 +1755,18 @@ impl Daemon {
         parent_cancel: Arc<AtomicBool>,
     ) -> Result<String> {
         let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
-        let event = self.store.append_event(
-            parent_id,
-            EventKind::ToolCall,
-            payload(&ToolCallPayload {
-                call_id: call.id.clone(),
-                tool: "spawn_agent".to_string(),
-                arguments: args.clone(),
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                parent_id,
+                EventKind::ToolCall,
+                payload(&ToolCallPayload {
+                    call_id: call.id.clone(),
+                    tool: "spawn_agent".to_string(),
+                    arguments: args.clone(),
+                }),
+            )
+            .await?;
         self.emit_event(&event);
 
         let parent = self.require_session(parent_id)?;
@@ -1853,6 +1871,18 @@ impl Daemon {
         child.agent = agent.as_ref().map(|agent| agent.name.clone());
         child.parent_id = Some(parent.id.clone());
         child.origin = SessionOrigin::Agent;
+        // Persist the parent's stored mode, not its effective one: a temporary
+        // Full override applies to the parent's running turn and must not leak
+        // into the child's row. The child still follows the parent's effective
+        // mode at call time (see `session_mode`), so behavior stays in step
+        // without persisting a widening that was meant to be temporary.
+        child.mode = self
+            .store
+            .get_session(&parent.id)
+            .ok()
+            .flatten()
+            .map(|stored| stored.mode)
+            .unwrap_or(parent.mode);
         self.store.create_session(&child)?;
         self.emit_session(&child);
 
@@ -1978,14 +2008,17 @@ impl Daemon {
         static_context: Arc<StaticContext>,
         cancel: Arc<AtomicBool>,
     ) -> Result<String> {
-        let event = self.store.append_event(
-            &child.id,
-            EventKind::UserMessage,
-            payload(&UserMessagePayload {
-                text: prompt.to_string(),
-                images: Vec::new(),
-            }),
-        )?;
+        let event = self
+            .store
+            .append_event_async(
+                &child.id,
+                EventKind::UserMessage,
+                payload(&UserMessagePayload {
+                    text: prompt.to_string(),
+                    images: Vec::new(),
+                }),
+            )
+            .await?;
         self.emit_event(&event);
         self.transition(&child.id, SessionStatus::Running)?;
 

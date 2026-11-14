@@ -870,7 +870,9 @@ fn entry_pending(entry: &Arc<Entry>, max_bytes: usize) -> ProcessOutput {
     let mut text = pending;
     let mut truncated = info.truncated;
     if text.len() > max_bytes {
-        trimmed_tail(&mut text, max_bytes);
+        // Keep both ends like the full-output path: the head often carries the
+        // command's first error or banner, which a tail-only cut would drop.
+        text = middle_text_full(&text, max_bytes).0;
         truncated = true;
     }
     ProcessOutput {
@@ -885,17 +887,6 @@ fn entry_pending(entry: &Arc<Entry>, max_bytes: usize) -> ProcessOutput {
         next_check_secs: None,
         idle_secs: None,
     }
-}
-
-fn trimmed_tail(text: &mut String, max_bytes: usize) {
-    if text.len() <= max_bytes {
-        return;
-    }
-    let mut cut = text.len() - max_bytes;
-    while cut < text.len() && !text.is_char_boundary(cut) {
-        cut += 1;
-    }
-    *text = text.split_off(cut);
 }
 
 fn entry_output(entry: &Arc<Entry>, max_bytes: usize) -> ProcessOutput {

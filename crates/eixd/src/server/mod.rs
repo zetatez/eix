@@ -63,7 +63,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::context::{
-    environment_summary, estimate_messages_tokens_with_images, estimate_tool_schema_tokens,
+    estimate_messages_tokens_with_images, estimate_tool_schema_tokens,
     load_images as load_event_images, Ledger, Sections, StaticContext,
 };
 use crate::permissions::{
@@ -1719,11 +1719,22 @@ struct CachedCommand {
     epoch: u64,
 }
 
+/// Environment facts are re-rendered on every round. They cost two `git`
+/// spawns even when nothing changed, so the same window as a repeated
+/// read-only command applies, and a workspace write invalidates them at once.
+struct CachedEnvironment {
+    key: String,
+    text: String,
+    expires: Instant,
+    epoch: u64,
+}
+
 /// Short-lived results for identical read-only `exec_command` calls. A write
 /// bumps the epoch, so a cached `git status` cannot survive an edit.
 #[derive(Default)]
 struct ReadCache {
     entries: HashMap<String, CachedCommand>,
+    environment: Option<CachedEnvironment>,
     epoch: u64,
 }
 
@@ -1763,6 +1774,24 @@ impl ReadCache {
     fn invalidate(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.entries.clear();
+        self.environment = None;
+    }
+
+    fn environment(&mut self, key: &str, now: Instant) -> Option<String> {
+        let item = self.environment.as_ref()?;
+        if item.key != key || item.epoch != self.epoch || item.expires <= now {
+            return None;
+        }
+        Some(item.text.clone())
+    }
+
+    fn put_environment(&mut self, key: String, text: String, now: Instant) {
+        self.environment = Some(CachedEnvironment {
+            key,
+            text,
+            expires: now + READ_CACHE_TTL,
+            epoch: self.epoch,
+        });
     }
 }
 

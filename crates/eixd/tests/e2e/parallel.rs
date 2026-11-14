@@ -90,7 +90,7 @@ async fn parallel_read_batch_keeps_secret_paths_behind_approval() -> anyhow::Res
     let created: SessionResult = client
         .request(
             "session.create",
-            json!({"name": "parallel-secret-read", "cwd": dir}),
+            json!({"name": "parallel-secret-read", "cwd": dir, "mode": "build"}),
         )
         .await?;
     let session_id = created.session.id.clone();

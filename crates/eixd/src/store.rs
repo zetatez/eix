@@ -2666,6 +2666,23 @@ impl Store {
         })
     }
 
+    /// Async wrapper for [`append_event`](Self::append_event). The write
+    /// transaction runs on the blocking pool so a slow commit (or a busy
+    /// session's seq scan) does not stall the caller's async task. Turn-loop
+    /// writers should prefer this over the synchronous form.
+    pub async fn append_event_async(
+        self: &Arc<Self>,
+        id: &str,
+        kind: EventKind,
+        payload: Value,
+    ) -> Result<Event> {
+        let store = Arc::clone(self);
+        let id = id.to_string();
+        tokio::task::spawn_blocking(move || store.append_event(&id, kind, payload))
+            .await
+            .context("append event task failed")?
+    }
+
     pub fn events(&self, id: &str) -> Result<Vec<Event>> {
         self.events_after(id, 0)
     }

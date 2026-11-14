@@ -458,22 +458,24 @@ pub fn is_coordinator_tool(tool: &str) -> bool {
     COORDINATOR_TOOLS.contains(&tool)
 }
 
-/// Tools only a coordinator may call. The rest of `COORDINATOR_TOOLS` is shared
-/// with every session, so the list above cannot double as the guard.
+/// Coordinator capabilities that every other session also has. Keeping this
+/// list next to `COORDINATOR_TOOLS` means the guard below cannot drift from it:
+/// a tool is coordinator-only exactly when it is in the coordinator list but
+/// not in this shared list.
+const SHARED_COORDINATOR_TOOLS: &[&str] = &[
+    "read_file",
+    "search_workspace",
+    "view_image",
+    "exec_command",
+    "memory",
+    "update_plan",
+    "get_context_remaining",
+    "request_user_input",
+];
+
+/// Tools only a coordinator may call.
 pub fn is_coordinator_only(tool: &str) -> bool {
-    matches!(
-        tool,
-        "spawn_task"
-            | "route_task"
-            | "cancel_task"
-            | "list_tasks"
-            | "task_report"
-            | "update_task"
-            | "spawn_worker"
-            | "report"
-            | "answer_approval"
-            | "answer_question"
-    )
+    is_coordinator_tool(tool) && !SHARED_COORDINATOR_TOOLS.contains(&tool)
 }
 
 /// Schemas for a coordinator turn: routing and reporting only.
@@ -3714,8 +3716,13 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
         bail!("refusing to read a secret path: {raw}");
     }
     let path = resolve_path_in(cwd, raw, config)?;
-    let meta =
-        std::fs::metadata(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let meta = std::fs::metadata(&path).with_context(|| {
+        let mut message = format!("cannot read {}", path.display());
+        if let Some(hint) = suggest_relative_path(cwd, raw) {
+            message.push_str(&format!("; did you mean {hint}?"));
+        }
+        message
+    })?;
     if !meta.is_file() {
         bail!(
             "{} is not a regular file; use search_workspace or exec_command",
@@ -4065,6 +4072,57 @@ fn display(path: &Path, cwd: &Path) -> String {
     path.strip_prefix(cwd).unwrap_or(path).display().to_string()
 }
 
+/// Nearest existing sibling for a path that does not exist. Reads and shell
+/// errors are the usual place a model guesses a filename, and a one-line hint
+/// is cheaper than another failed round trip. Scans only the immediate parent
+/// so a miss on a huge tree stays cheap.
+fn suggest_relative_path(cwd: &Path, raw: &str) -> Option<String> {
+    let target = Path::new(raw);
+    let name = target.file_name()?.to_string_lossy().to_string();
+    let parent = target
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    let dir = match parent {
+        Some(parent) => cwd.join(parent),
+        None => cwd.to_path_buf(),
+    };
+    let mut best: Option<(usize, String)> = None;
+    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        let candidate = entry.file_name().to_string_lossy().to_string();
+        let distance = edit_distance(&name, &candidate);
+        // One keystroke of slop per eight characters keeps "main.rs" from
+        // matching every sibling while still catching transpositions.
+        if distance > (name.chars().count() / 8).max(1) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|(best, _)| distance < *best) {
+            let display_path = match parent {
+                Some(parent) => parent.join(&candidate).display().to_string(),
+                None => candidate,
+            };
+            best = Some((distance, display_path));
+        }
+    }
+    best.map(|(_, path)| path)
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let right: Vec<char> = right.to_lowercase().chars().collect();
+    let mut previous: Vec<usize> = (0..=right.len()).collect();
+    let mut current = vec![0usize; right.len() + 1];
+    for (i, left_char) in left.to_lowercase().chars().enumerate() {
+        current[0] = i + 1;
+        for (j, right_char) in right.iter().enumerate() {
+            let cost = usize::from(left_char != *right_char);
+            current[j + 1] = (previous[j + 1] + 1)
+                .min(current[j] + 1)
+                .min(previous[j] + cost);
+        }
+        std::mem::swap(&mut previous, &mut current);
+    }
+    previous[right.len()]
+}
+
 fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
@@ -4315,6 +4373,28 @@ mod tests {
         // A secret path is refused before any bytes are read.
         std::fs::write(cwd.join(".env"), "TOKEN=1\n").unwrap();
         assert!(read_file(&json!({"path": ".env"}), &cwd, &Config::default()).is_err());
+    }
+
+    #[test]
+    fn read_file_suggests_a_nearby_name_when_the_path_is_missing() {
+        let cwd = temp_cwd("read-file-suggest");
+        std::fs::create_dir_all(cwd.join("src")).unwrap();
+        std::fs::write(cwd.join("src/main.rs"), "fn main() {}\n").unwrap();
+        let err = read_file(
+            &json!({"path": "src/main.rs.bak"}),
+            &cwd,
+            &Config::default(),
+        )
+        .unwrap_err()
+        .to_string();
+        // A missing file still gets the nearest sibling, not the whole tree.
+        assert!(err.contains("cannot read"), "{err}");
+        std::fs::write(cwd.join("boot.rs"), "fn boot() {}\n").unwrap();
+        let err = read_file(&json!({"path": "boo.rs"}), &cwd, &Config::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("did you mean boot.rs"), "{err}");
+        let _ = std::fs::remove_dir_all(&cwd);
     }
 
     #[test]
@@ -5982,5 +6062,47 @@ mod tests {
             refused.output
         );
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn tool_policy_lists_only_name_known_tools() {
+        // Every list that filters or gates tools must derive from the same
+        // table; a typo here silently hides a tool from one session kind only.
+        for name in COORDINATOR_TOOLS
+            .iter()
+            .chain(OPTIONAL_TOOLS.iter())
+            .copied()
+        {
+            assert!(is_known(name), "{name} is listed but has no spec");
+        }
+        for tool in definitions().iter() {
+            assert!(
+                is_known(&tool.function.name),
+                "{} has a schema but no spec",
+                tool.function.name
+            );
+        }
+        for tool in coordinator_only_definitions().iter() {
+            assert!(
+                is_known(&tool.function.name),
+                "{} has a coordinator schema but no spec",
+                tool.function.name
+            );
+        }
+    }
+
+    #[test]
+    fn coordinator_and_optional_policy_do_not_overlap() {
+        for tool in COORDINATOR_TOOLS {
+            if is_coordinator_only(tool) {
+                assert!(!is_optional(tool), "{tool} cannot be both");
+            }
+        }
+        for tool in OPTIONAL_TOOLS {
+            assert!(
+                !hard_mutating(tool),
+                "{tool} is optional and mutating; discovery would bypass a hard gate"
+            );
+        }
     }
 }
