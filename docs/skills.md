@@ -63,12 +63,12 @@ all, so tighter descriptions beat more entries.
 | --- | --- |
 | `~/.config/eix/cmds/` | Global commands |
 | `<project>/.eix/cmds/` | Project commands; subdirectories group them |
-| `~/.config/eix/commands/` | Legacy directory name, still read |
 | `<project>/.opencode/commands/` | OpenCode-compatible directory |
 
-Subdirectories become part of the command name: `cmds/team/review.md` is `/team/review`, with `/`
-as the separator. The nearer project source wins over the global one and over ancestor
-directories.
+The old `commands/` directory name is not read; a file there is ignored, so put every
+command under `cmds/`. Subdirectories become part of the command name: `cmds/team/review.md`
+is `/team/review`, with `/` as the separator. The nearer project source wins over the global
+one and over ancestor directories.
 
 ### Body and arguments
 

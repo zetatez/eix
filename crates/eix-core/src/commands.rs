@@ -8,7 +8,7 @@
 //! <project>/.opencode/commands/review.md   (OpenCode compatibility)
 //! ```
 //!
-//! The legacy `commands/` directory names remain readable.
+//! The old `commands/` directory name is not read any more.
 //!
 //! The file body is the prompt template. Optional frontmatter sets
 //! `description`, `agent`, and `model`. `$ARGUMENTS` expands to the whole
@@ -322,12 +322,13 @@ mod tests {
     }
 
     #[test]
-    fn loads_global_cmds_and_prefers_them_over_legacy_commands() {
+    fn loads_global_cmds_and_ignores_the_legacy_commands_directory() {
         let config_home = temp_dir("global-home");
         let config_dir = config_home.join("eix");
         std::fs::create_dir_all(config_dir.join("cmds")).unwrap();
         std::fs::create_dir_all(config_dir.join("commands")).unwrap();
         std::fs::write(config_dir.join("commands/global.md"), "legacy template\n").unwrap();
+        std::fs::write(config_dir.join("commands/old.md"), "legacy only\n").unwrap();
         std::fs::write(config_dir.join("cmds/global.md"), "cmds template\n").unwrap();
         std::fs::write(config_dir.join("cmds/review.md"), "Review $ARGUMENTS.\n").unwrap();
         let cwd = config_home.join("project");
@@ -341,6 +342,12 @@ mod tests {
             .expect("global");
         assert_eq!(global.template, "cmds template");
         assert!(commands.iter().any(|command| command.name == "review"));
+        // The old directory name is no longer read: a command that exists
+        // there alone is invisible.
+        assert!(
+            !commands.iter().any(|command| command.name == "old"),
+            "{commands:?}"
+        );
         let _ = std::fs::remove_dir_all(&config_home);
     }
 

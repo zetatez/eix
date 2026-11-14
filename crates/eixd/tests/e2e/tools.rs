@@ -672,13 +672,13 @@ async fn session_cd_moves_the_workspace() -> anyhow::Result<()> {
 async fn models_agents_and_custom_commands_round_trip() -> anyhow::Result<()> {
     let dir = temp_dir("models-agents");
     std::fs::create_dir_all(dir.join(".eix/agents"))?;
-    std::fs::create_dir_all(dir.join(".eix/commands"))?;
+    std::fs::create_dir_all(dir.join(".eix/cmds"))?;
     std::fs::write(
         dir.join(".eix/agents/reviewer.md"),
         "---\ndescription: Review changes\nrole: both\n---\n\nFind bugs.\n",
     )?;
     std::fs::write(
-        dir.join(".eix/commands/review.md"),
+        dir.join(".eix/cmds/review.md"),
         "---\ndescription: Review a path\nagent: reviewer\n---\n\nReview $ARGUMENTS carefully.\n",
     )?;
 

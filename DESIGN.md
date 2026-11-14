@@ -1421,10 +1421,8 @@ skill；用户或项目里的同名 skill 会覆盖它们。frontmatter 支持 `
 原生命令与 agent 始终加载；外部来源由 `compations:` 控制：
 
 ```text
-~/.config/eix/cmds/*.md              # 全局命令
-~/.config/eix/commands/*.md          # 旧路径，仍兼容
+~/.config/eix/cmds/*.md              # 全局命令（旧 commands/ 目录已不再读取）
 <project>/.eix/cmds/*.md             # 项目命令（可嵌套，team/name.md → /team/name）
-<project>/.eix/commands/*.md         # 旧路径，仍兼容
 
 ~/.config/opencode/commands/*.md     # opencode
 ~/.claude/commands/*.md              # claude_code
