@@ -114,10 +114,11 @@ impl Daemon {
             .map(|session| session.interrupt.allows_questions())
             .unwrap_or(true);
         let mut definitions = if coordinator {
-            // A coordinator routes and reports; it never edits. Withholding the
-            // editing schemas is stronger than a mode ceiling, because a later
-            // permission rule cannot hand it one.
-            tools::coordinator_definitions_for(asks).to_vec()
+            // A coordinator sees the same tools as any session plus the routing
+            // and reporting schemas. The role is enforced by its prompt: it
+            // routes work instead of doing it, but full capabilities are what
+            // let it judge, unblock and recover a task.
+            tools::coordinator_definitions_for(approvals, asks).to_vec()
         } else if mode.is_chat() {
             tools::chat_definitions_for(asks).to_vec()
         } else if sub_agent {

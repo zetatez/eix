@@ -146,7 +146,7 @@ running 为逐帧旋转的 opencode
 
 ### 4.5 fork / rewind
 
-- **fork**：复制前缀到新 session，命名 `name~2`，header 显示 `name ← name~2`；只复制对话，不回退文件。
+- **fork**：复制前缀到新 session，命名 `name~2`（源是协调者时改为 `worker · <project>~N`，因为 fork 永远是 worker）；header 显示 `name ← name~2`；只复制对话，不回退文件。
 - **rewind**：`session.rewind {session_id, at_seq?, name?}` 先按 `at_seq`（`None` = 末尾）fork，再把工作区回滚到切点：
   daemon 在每个会改文件的工具调用前抓快照，rewind 时取 `seq >= at_seq` 的快照，按 seq **倒序**恢复（最新的先撤，才能回到更早的状态）。
 - **诚实性约束**：事件日志不能重放工作区。rewind 是**尽力而为**：返回

@@ -198,8 +198,9 @@ per-file `WriteLocks` 保证写集不冲突；git 索引操作由 `index_lock` �
 
 判不出来（分类器给出 `ExecUnknown`）时按写任务处理：偏保守，不会误并行。
 
-协调者的只读 `exec_command` 复用同一判据，但作为服务端硬门：命令被分类器判为只读才执行，
-否则直接拒绝，不经过审批卡；隐藏子命令、命令替换和 `/dev/null` 之外的重定向同样拒绝。
+协调者不再对 `exec_command` 另设只读硬门：它和普通 session 走同一套权限管线（Plan 模式
+仍只读，其它模式按审批规则执行）。§5.4 的判据只用于任务路由（ReadTask vs WriteTask），
+不再用于限制协调者自己的 shell。
 
 ### 5.5 同一功能需求必须串行
 
@@ -293,23 +294,24 @@ struct Task {
   下一次建 session 或显式创建时再补一个。
 - **在全局 session 列表中可见**（与 §10 一致）：协调者是普通 session，带 `◆` 标记，
   可搜索、可开 pane、可对话；不再按 agent 规则隐藏。
-- **工具面收窄**：路由工具 `spawn_task` / `route_task` / `cancel_task` / `list_tasks` /
-  `task_report` / `update_task` / `spawn_worker` / `report` / `answer_approval` /
-  `answer_question`，状态与记忆工具 `update_plan` / `get_context_remaining` / `memory` /
-  `request_user_input`，以及受控只读面 `read_file` / `search_workspace` /
-  `view_image` / `exec_command`。不给 `apply_patch`、`write_stdin`、`spawn_agent` 或
-  `use_skill`——从工具定义层杜绝它改代码、绕过任务板或自行加载执行性 skill。
+- **完整工具面 + 路由优先**：协调者和普通 session 拿到同一套工具（编辑、shell、web、
+  图片、`tool_search` 等），另加路由工具 `spawn_task` / `route_task` / `cancel_task` /
+  `list_tasks` / `task_report` / `update_task` / `spawn_worker` / `report` /
+  `answer_approval` / `answer_question`。能力齐全才能读懂报告、解除阻塞、回收卡住的任务；
+  但它的职责是路由而不是亲自执行。role prompt 要求：先理解并拆解用户需求，把独立任务在
+  **一轮内并发派发**，用户的每条新指令都变成任务，而不是排在协调者自己的工具调用之后；
+  协调者自己的工具只用于读板、核对报告无法确定的路径/符号、或恢复卡住的任务；worker
+  报告到达后，由协调者汇总结果并向用户交付。角色约束是 prompt 策略，不是把工具藏起来
+  的硬门；路由工具仍然只对协调者开放。
   协调者用 `memory` 维护项目级持久事实（约定、构建/测试怪癖、常用验证命令），用
   `report` 记录当前任务状态；二者职责分开。
-  协调者的 `exec_command` 在服务端用命令分类器硬门校验，只允许可证明只读且无副作用的命令，
-  不是仅靠 prompt；`read_file` / `search_workspace` 有输出上限并跳过秘密路径。
-  插件工具与 MCP 元工具也不进入协调者的工具面：插件可以携带写文件的工具，MCP 的
-  `tool_search` 还能把延迟工具翻出来，二者都会绕开这条承诺。
-  协调者还使用独立的 role prompt，而不是 Plan 模式的通用指令；Plan 仅作为只读沙箱上限，
-  不会触发 planning pass，也不会切到 `plan` 模型。只读面用于核对报告里说不清的路径、符号或
-  截断内容，不用于重复 worker 的调查和验证；协调者的回复面向人并保持简洁，详细的 agent
-  运行过程留在 worker transcript 里。协调者 prompt 不列出 `spawn_agent` 的 sub-agents，
-  也不注入 available skills 目录：这两项能力不在它的工具面内，列出来只会诱导无效调用。
+  协调者的 `exec_command` 走普通 session 的权限管线，没有额外的只读硬门；Plan 模式仍然是
+  只读沙箱，其它模式按审批规则执行。
+  协调者使用独立的 role prompt，而不是 Plan 模式的通用指令；Plan 仅作为只读沙箱上限，
+  不会触发 planning pass，也不会切到 `plan` 模型。协调者的回复面向人：不叙述工具调用、
+  不贴命令行/diff/原始输出、不逐步描述 worker 的执行过程，详细运行过程留在 worker
+  transcript 里。stable prompt 不列出 `spawn_agent` 的 sub-agents，也不注入 available
+  skills 目录（为省 token）；这些能力仍可通过 `tool_search` 发现。
   知识类问题由协调者直接回答，不为了配图去建任务；数学/科学问题给的是推导而不是概要：
   先声明对象与假设，逐步给出理由（展开的代数、被满足条件的有名定理），关键步骤用
   `$$...$$` display math，最后精确陈述结论，不把问题路由给 worker。简单的结构关系用

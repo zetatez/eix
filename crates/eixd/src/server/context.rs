@@ -420,7 +420,7 @@ impl Daemon {
         let mut definitions = if session.is_coordinator() {
             // Same list the coordinator's turn gets, so the ledger charges the
             // request for exactly what will be sent.
-            tools::coordinator_definitions_for(asks).to_vec()
+            tools::coordinator_definitions_for(mode != SessionMode::Full, asks).to_vec()
         } else if sub_agent {
             tools::subagent_definitions_for(mode != SessionMode::Full, asks).to_vec()
         } else {
