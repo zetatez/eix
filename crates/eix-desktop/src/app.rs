@@ -1133,8 +1133,10 @@ impl App {
             if self.attachments.is_empty() {
                 self.attachment_drafts.remove(&current.session.id);
             } else {
-                self.attachment_drafts
-                    .insert(current.session.id.clone(), std::mem::take(&mut self.attachments));
+                self.attachment_drafts.insert(
+                    current.session.id.clone(),
+                    std::mem::take(&mut self.attachments),
+                );
             }
             self.backend.send(Command::DraftSet {
                 session_id: current.session.id.clone(),
@@ -1143,7 +1145,10 @@ impl App {
         }
         self.composer.clear();
         self.composer = self.drafts.remove(session_id).unwrap_or_default();
-        self.attachments = self.attachment_drafts.remove(session_id).unwrap_or_default();
+        self.attachments = self
+            .attachment_drafts
+            .remove(session_id)
+            .unwrap_or_default();
         self.backend.send(Command::Attach(session_id.to_string()));
         self.focus_composer = true;
     }

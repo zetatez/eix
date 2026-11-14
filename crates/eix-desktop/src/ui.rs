@@ -1248,10 +1248,7 @@ impl App {
             let up = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowUp));
             let down = ctx.input_mut(|input| input.consume_key(Modifiers::NONE, Key::ArrowDown));
             if up {
-                self.palette_selected = self
-                    .palette_selected
-                    .checked_sub(1)
-                    .unwrap_or(rows - 1);
+                self.palette_selected = self.palette_selected.checked_sub(1).unwrap_or(rows - 1);
             }
             if down {
                 self.palette_selected = (self.palette_selected + 1) % rows;

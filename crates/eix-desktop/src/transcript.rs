@@ -127,179 +127,178 @@ impl App {
                     } else {
                         scroll
                     };
-                    let scroll = scroll
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.add_space(8.0);
-                            if view.has_more && search.is_empty() {
-                                ui.vertical_centered(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("↑  Load older")
-                                                    .size(theme.size(10.5))
-                                                    .color(theme.muted),
-                                            )
-                                            .fill(theme.raised.gamma_multiply(0.6))
-                                            .corner_radius(7),
+                    let scroll = scroll.show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add_space(8.0);
+                        if view.has_more && search.is_empty() {
+                            ui.vertical_centered(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("↑  Load older")
+                                                .size(theme.size(10.5))
+                                                .color(theme.muted),
                                         )
-                                        .clicked()
-                                    {
-                                        load_older = true;
-                                    }
-                                });
-                                ui.add_space(4.0);
-                            }
-                            if start > 0 && search.is_empty() {
-                                let hidden = start;
-                                ui.vertical_centered(|ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new(format!("↑  Show {hidden} earlier"))
-                                                    .size(theme.size(10.5))
-                                                    .color(theme.muted),
-                                            )
-                                            .fill(theme.raised.gamma_multiply(0.6))
-                                            .corner_radius(7),
+                                        .fill(theme.raised.gamma_multiply(0.6))
+                                        .corner_radius(7),
+                                    )
+                                    .clicked()
+                                {
+                                    load_older = true;
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if start > 0 && search.is_empty() {
+                            let hidden = start;
+                            ui.vertical_centered(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new(format!("↑  Show {hidden} earlier"))
+                                                .size(theme.size(10.5))
+                                                .color(theme.muted),
                                         )
-                                        .clicked()
-                                    {
-                                        view.window =
-                                            view.window.saturating_add(TRANSCRIPT_WINDOW_STEP);
-                                    }
-                                });
-                                ui.add_space(4.0);
-                            }
-                            if view.events.is_empty() {
-                                ui.add_space(56.0);
-                                ui.vertical_centered(|ui| {
-                                    ui.label(
-                                        RichText::new("◇").size(theme.size(24.0)).color(theme.dim),
-                                    );
-                                    ui.add_space(6.0);
-                                    ui.label(
-                                        RichText::new("Ready when you are")
-                                            .size(theme.size(13.0))
-                                            .color(theme.muted),
-                                    );
-                                    ui.add_space(3.0);
-                                    ui.label(
-                                        RichText::new("Send a prompt below to begin this thread")
-                                            .size(theme.size(11.0))
-                                            .color(theme.dim),
-                                    );
-                                });
-                                ui.add_space(56.0);
-                            }
+                                        .fill(theme.raised.gamma_multiply(0.6))
+                                        .corner_radius(7),
+                                    )
+                                    .clicked()
+                                {
+                                    view.window =
+                                        view.window.saturating_add(TRANSCRIPT_WINDOW_STEP);
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+                        if view.events.is_empty() {
+                            ui.add_space(56.0);
+                            ui.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new("◇").size(theme.size(24.0)).color(theme.dim),
+                                );
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Ready when you are")
+                                        .size(theme.size(13.0))
+                                        .color(theme.muted),
+                                );
+                                ui.add_space(3.0);
+                                ui.label(
+                                    RichText::new("Send a prompt below to begin this thread")
+                                        .size(theme.size(11.0))
+                                        .color(theme.dim),
+                                );
+                            });
+                            ui.add_space(56.0);
+                        }
 
-                            // Virtualize on measured heights: off-screen blocks
-                            // keep their space but skip widget construction and
-                            // text layout, which is where the frame time goes.
-                            if (view.heights_width - ui.available_width()).abs() > 0.5 {
-                                view.heights.clear();
-                                view.heights_width = ui.available_width();
+                        // Virtualize on measured heights: off-screen blocks
+                        // keep their space but skip widget construction and
+                        // text layout, which is where the frame time goes.
+                        if (view.heights_width - ui.available_width()).abs() > 0.5 {
+                            view.heights.clear();
+                            view.heights_width = ui.available_width();
+                        }
+                        let clip = ui.clip_rect();
+                        let overscan = 720.0;
+                        let width = ui.available_width();
+                        // A measured block includes the trailing item spacing
+                        // that the vertical layout already added, so a skipped
+                        // block must reserve that much less to keep the total
+                        // height (and therefore the scrollbar) exact.
+                        let spacing = ui.spacing().item_spacing.y;
+                        for event in &view.events[start..] {
+                            if !search.is_empty() && !event_matches(&view, event, &search) {
+                                continue;
                             }
-                            let clip = ui.clip_rect();
-                            let overscan = 720.0;
-                            let width = ui.available_width();
-                            // A measured block includes the trailing item spacing
-                            // that the vertical layout already added, so a skipped
-                            // block must reserve that much less to keep the total
-                            // height (and therefore the scrollbar) exact.
-                            let spacing = ui.spacing().item_spacing.y;
-                            for event in &view.events[start..] {
-                                if !search.is_empty() && !event_matches(&view, event, &search) {
+                            let seq = event.seq;
+                            let top = ui.cursor().top();
+                            if let Some(height) = view.heights.get(&seq).copied() {
+                                if top + height < clip.top() - overscan
+                                    || top > clip.bottom() + overscan
+                                {
+                                    ui.allocate_space(Vec2::new(
+                                        width,
+                                        (height - spacing).max(0.0),
+                                    ));
                                     continue;
                                 }
-                                let seq = event.seq;
-                                let top = ui.cursor().top();
-                                if let Some(height) = view.heights.get(&seq).copied() {
-                                    if top + height < clip.top() - overscan
-                                        || top > clip.bottom() + overscan
-                                    {
-                                        ui.allocate_space(Vec2::new(
-                                            width,
-                                            (height - spacing).max(0.0),
-                                        ));
-                                        continue;
-                                    }
-                                }
-                                let before = ui.cursor().top();
-                                draw_event(
+                            }
+                            let before = ui.cursor().top();
+                            draw_event(
+                                ui,
+                                expanded,
+                                &theme,
+                                event,
+                                &self.data_dir,
+                                &view.session.cwd,
+                                &mut open_image,
+                            );
+                            let height = (ui.cursor().top() - before).max(0.0);
+                            if view
+                                .heights
+                                .get(&seq)
+                                .is_none_or(|old| (old - height).abs() > 0.5)
+                            {
+                                view.heights.insert(seq, height);
+                            }
+                        }
+                        if !view.queued.is_empty() {
+                            ui.add_space(4.0);
+                            for prompt in &view.queued {
+                                meta_line(
                                     ui,
-                                    expanded,
                                     &theme,
-                                    event,
-                                    &self.data_dir,
-                                    &view.session.cwd,
-                                    &mut open_image,
+                                    theme.warning,
+                                    "queued",
+                                    &one_line(prompt, 140),
                                 );
-                                let height = (ui.cursor().top() - before).max(0.0);
-                                if view
-                                    .heights
-                                    .get(&seq)
-                                    .is_none_or(|old| (old - height).abs() > 0.5)
-                                {
-                                    view.heights.insert(seq, height);
-                                }
                             }
-                            if !view.queued.is_empty() {
-                                ui.add_space(4.0);
-                                for prompt in &view.queued {
-                                    meta_line(
-                                        ui,
-                                        &theme,
-                                        theme.warning,
-                                        "queued",
-                                        &one_line(prompt, 140),
-                                    );
-                                }
-                            }
-                            if let Some(stream) = view.stream.as_ref() {
-                                ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.spinner();
-                                    ui.label(
-                                        RichText::new("eix is writing…")
-                                            .size(theme.size(11.5))
-                                            .color(theme.muted),
-                                    );
-                                });
-                                if !stream.reasoning.trim().is_empty() {
-                                    let key = format!("stream-reasoning:{}", stream.turn_id);
-                                    let open = expanded.contains(&key);
-                                    if fold_toggle(ui, &theme, open, "reasoning") {
-                                        if open {
-                                            expanded.remove(&key);
-                                        } else {
-                                            expanded.insert(key);
-                                        }
-                                    }
+                        }
+                        if let Some(stream) = view.stream.as_ref() {
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    RichText::new("eix is writing…")
+                                        .size(theme.size(11.5))
+                                        .color(theme.muted),
+                                );
+                            });
+                            if !stream.reasoning.trim().is_empty() {
+                                let key = format!("stream-reasoning:{}", stream.turn_id);
+                                let open = expanded.contains(&key);
+                                if fold_toggle(ui, &theme, open, "reasoning") {
                                     if open {
-                                        md::plain(ui, &stream.reasoning, &theme, theme.muted);
+                                        expanded.remove(&key);
+                                    } else {
+                                        expanded.insert(key);
                                     }
                                 }
-                                if !stream.text.trim().is_empty() {
-                                    let media = md::Media {
-                                        cwd: &view.session.cwd,
-                                        data_dir: &self.data_dir,
-                                    };
-                                    if let Some(state) = md::markdown(
-                                        ui,
-                                        &stream.text,
-                                        &theme,
-                                        md::salt(&stream.turn_id),
-                                        Some(media),
-                                    ) {
-                                        open_image = open_image.or(Some(state));
-                                    }
-                                } else {
-                                    ui.label(RichText::new("▍").color(theme.accent));
+                                if open {
+                                    md::plain(ui, &stream.reasoning, &theme, theme.muted);
                                 }
                             }
-                            ui.add_space(12.0);
-                        });
+                            if !stream.text.trim().is_empty() {
+                                let media = md::Media {
+                                    cwd: &view.session.cwd,
+                                    data_dir: &self.data_dir,
+                                };
+                                if let Some(state) = md::markdown(
+                                    ui,
+                                    &stream.text,
+                                    &theme,
+                                    md::salt(&stream.turn_id),
+                                    Some(media),
+                                ) {
+                                    open_image = open_image.or(Some(state));
+                                }
+                            } else {
+                                ui.label(RichText::new("▍").color(theme.accent));
+                            }
+                        }
+                        ui.add_space(12.0);
+                    });
 
                     view.scroll_bottom = false;
                     // Re-arm following only when the user scrolls; otherwise a
@@ -444,10 +443,16 @@ fn draw_event(
                             .x
                     })
                 })
-                .fold(if payload.images.is_empty() { 0.0 } else { 620.0 }, f32::max);
+                .fold(
+                    if payload.images.is_empty() {
+                        0.0
+                    } else {
+                        620.0
+                    },
+                    f32::max,
+                );
             let base = if has_image { 620.0 } else { 0.0 };
-            let content_width =
-                (text_width.max(base) + 12.0).clamp(120.0, max_width - pad * 2.0);
+            let content_width = (text_width.max(base) + 12.0).clamp(120.0, max_width - pad * 2.0);
             let bubble_width = content_width + pad * 2.0;
             // Anchor the bubble to the right edge with an explicit rect. The
             // right-to-left layout helper makes any nested frame inherit the
@@ -528,8 +533,7 @@ fn draw_event(
                 }
             }
             if !payload.text.trim().is_empty() {
-                if let Some(state) =
-                    md::markdown(ui, &payload.text, theme, event.seq, Some(media))
+                if let Some(state) = md::markdown(ui, &payload.text, theme, event.seq, Some(media))
                 {
                     *open_image = open_image.take().or(Some(state));
                 }

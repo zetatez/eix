@@ -203,19 +203,13 @@ fn image_block(
         .on_hover_cursor(egui::CursorIcon::ZoomIn);
     if !alt.is_empty() {
         ui.add_space(2.0);
-        ui.label(
-            RichText::new(alt)
-                .size(theme.size(10.0))
-                .color(theme.dim),
-        );
+        ui.label(RichText::new(alt).size(theme.size(10.0)).color(theme.dim));
     }
     ui.add_space(3.0);
-    response
-        .clicked()
-        .then_some(ImageState {
-            id: loaded.id,
-            size: loaded.size,
-        })
+    response.clicked().then_some(ImageState {
+        id: loaded.id,
+        size: loaded.size,
+    })
 }
 
 fn resolve_image_path(media: Media<'_>, target: &str) -> Option<PathBuf> {
