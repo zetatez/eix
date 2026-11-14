@@ -3,7 +3,7 @@
 > A coding agent for vim, dwm, and Arch-style workflows.
 
 <p align="center">
-  <img src="assets/eix-mountain-two-panes.webp" alt="eix TUI with two panes and rendered math" width="70%">
+  <img src="assets/eix-two-panes-math.png" alt="eix TUI with two panes and rendered math" width="70%">
 </p>
 
 `eix` is a TUI and CLI frontend to a long-lived daemon (`eixd`). Sessions, tools, approvals, and
