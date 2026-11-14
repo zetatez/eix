@@ -2800,9 +2800,9 @@ mod tests {
 
     #[test]
     fn math_text_color_buckets_by_lightness_so_cache_keys_stay_stable() {
-        // The image colour is part of the LaTeX cache key, so two light themes
-        // must agree and two dark themes must agree; otherwise every
-        // colorscheme switch recompiles every formula.
+        // The ink is part of the in-memory encoded-image key, so two light
+        // themes must agree and two dark themes must agree; otherwise browsing
+        // colorschemes re-encodes every formula for each palette.
         let light = |normal: Color| Theme {
             background: Some(Color::Rgb(250, 250, 250)),
             normal: Some(normal),

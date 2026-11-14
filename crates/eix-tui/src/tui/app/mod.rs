@@ -1009,7 +1009,6 @@ impl SessionView {
                     math_image::request(
                         pending.kind,
                         &pending.source,
-                        pending.color,
                         pending.inline,
                         math_image::Priority::Visible,
                     );
@@ -1022,7 +1021,6 @@ impl SessionView {
                 math_image::request(
                     pending.kind,
                     &pending.source,
-                    pending.color,
                     pending.inline,
                     math_image::Priority::Visible,
                 );

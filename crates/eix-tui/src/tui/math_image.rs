@@ -116,22 +116,23 @@ struct FileKey {
 }
 
 /// Everything that changes the generated PNG. Inline math is compiled in text
-/// style with a baseline strut, so it needs its own image; a Mermaid chart
-/// ignores the colour because its palette comes from the diagram itself.
+/// style with a baseline strut, so it needs its own image.
+///
+/// The ink is deliberately absent: every formula is compiled once in
+/// [`CANONICAL_INK`] and recoloured in memory for the theme, so switching
+/// colorschemes never runs `latex` again.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct RenderKey {
     kind: Kind,
     source: String,
-    color: Option<Color>,
     inline: bool,
 }
 
 impl RenderKey {
-    fn new(kind: Kind, source: &str, color: Option<Color>, inline: bool) -> Self {
+    fn new(kind: Kind, source: &str, inline: bool) -> Self {
         Self {
             kind,
             source: source.to_string(),
-            color,
             inline,
         }
     }
@@ -142,7 +143,12 @@ type RenderCache = HashMap<RenderKey, Result<Vec<u8>, String>>;
 /// Bump when the generated PNG changes for the same source (preamble layout,
 /// package list, engine flags, ...). The digest is part of every cache file
 /// name, so old entries are simply ignored and pruned later.
-const CACHE_VERSION: u32 = 5;
+const CACHE_VERSION: u32 = 6;
+
+/// Ink every formula is compiled with. The PNG is recoloured in memory to the
+/// theme's formula colour before it is handed to the terminal, which keeps the
+/// compile cache independent of the palette.
+const CANONICAL_INK: &str = "D8DEE9";
 
 /// Upper bound for `~/.cache/eix/math`. A typical formula PNG is a few KiB,
 /// so this holds thousands of renders.
@@ -272,7 +278,6 @@ pub struct Status {
 struct Job {
     kind: Kind,
     source: String,
-    color: Option<Color>,
     inline: bool,
 }
 
@@ -321,16 +326,15 @@ impl Shared {
         &self,
         kind: Kind,
         source: &str,
-        color: Option<Color>,
         inline: bool,
     ) -> Option<Result<Vec<u8>, String>> {
-        let key = RenderKey::new(kind, source, color, inline);
+        let key = RenderKey::new(kind, source, inline);
         if let Ok(cache) = self.renders.lock() {
             if let Some(cached) = cache.get(&key) {
                 return Some(cached.clone());
             }
         }
-        let path = disk_path(&self.settings, kind, source, color, inline)?;
+        let path = disk_path(&self.settings, kind, source, inline)?;
         let png = read_cached_png(&path)?;
         let cached = Ok(png);
         if let Ok(mut cache) = self.renders.lock() {
@@ -339,29 +343,22 @@ impl Shared {
         Some(cached)
     }
 
-    fn is_ready(&self, kind: Kind, source: &str, color: Option<Color>, inline: bool) -> bool {
+    fn is_ready(&self, kind: Kind, source: &str, inline: bool) -> bool {
         self.renders
             .lock()
             .ok()
             .and_then(|cache| {
                 cache
-                    .get(&RenderKey::new(kind, source, color, inline))
+                    .get(&RenderKey::new(kind, source, inline))
                     .map(Result::is_ok)
             })
             .unwrap_or(false)
     }
 
     /// Queue one formula. Returns whether new work was added.
-    fn enqueue(
-        &self,
-        kind: Kind,
-        source: &str,
-        color: Option<Color>,
-        inline: bool,
-        priority: Priority,
-    ) -> bool {
-        let key = RenderKey::new(kind, source, color, inline);
-        if !self.settings.images_for(kind) || self.is_ready(kind, source, color, inline) {
+    fn enqueue(&self, kind: Kind, source: &str, inline: bool, priority: Priority) -> bool {
+        let key = RenderKey::new(kind, source, inline);
+        if !self.settings.images_for(kind) || self.is_ready(kind, source, inline) {
             return false;
         }
         if self
@@ -382,10 +379,7 @@ impl Shared {
             // A visible request must not sit behind warmed formulas.
             if priority == Priority::Visible {
                 if let Some(index) = queue.prewarm.iter().position(|job| {
-                    job.kind == kind
-                        && job.source == source
-                        && job.color == color
-                        && job.inline == inline
+                    job.kind == kind && job.source == source && job.inline == inline
                 }) {
                     if let Some(job) = queue.prewarm.remove(index) {
                         queue.visible.push_back(job);
@@ -398,7 +392,6 @@ impl Shared {
         let job = Job {
             kind,
             source: source.to_string(),
-            color,
             inline,
         };
         match priority {
@@ -467,24 +460,20 @@ fn compile_worker(shared: Arc<Shared>) {
                 };
             }
         };
-        let key = RenderKey::new(job.kind, &job.source, job.color, job.inline);
+        let key = RenderKey::new(job.kind, &job.source, job.inline);
         if shared
-            .cached_png(job.kind, &job.source, job.color, job.inline)
+            .cached_png(job.kind, &job.source, job.inline)
             .is_none()
         {
             let rendered = match job.kind {
-                Kind::Latex => latex_png(&job.source, job.color, &shared.settings, job.inline),
+                Kind::Latex => latex_png(&job.source, &shared.settings, job.inline),
                 Kind::Mermaid => mermaid_png(&job.source, &shared.settings),
             };
             match &rendered {
                 Ok(png) => {
-                    if let Some(path) = disk_path(
-                        &shared.settings,
-                        job.kind,
-                        &job.source,
-                        job.color,
-                        job.inline,
-                    ) {
+                    if let Some(path) =
+                        disk_path(&shared.settings, job.kind, &job.source, job.inline)
+                    {
                         store_cached_png(&path, png);
                     }
                 }
@@ -498,7 +487,7 @@ fn compile_worker(shared: Arc<Shared>) {
             if let Ok(mut cache) = shared.renders.lock() {
                 cache.insert(key.clone(), rendered);
             }
-        } else if !shared.is_ready(job.kind, &job.source, job.color, job.inline) {
+        } else if !shared.is_ready(job.kind, &job.source, job.inline) {
             // A cached failure (for example a corrupt on-disk entry) must not
             // be retried on every frame.
             if let Ok(mut failed) = shared.failed.lock() {
@@ -846,10 +835,10 @@ fn render_mode(
     if let Some(cached) = service.cache.lock().ok()?.get(&key) {
         return cached.clone();
     }
-    let Some(png) = service.shared.cached_png(kind, source, color, inline) else {
+    let Some(png) = service.shared.cached_png(kind, source, inline) else {
         // Remember the formula so `prewarm` can fill it after the first
         // frame without blocking the layout that discovered it.
-        let render_key = RenderKey::new(kind, source, color, inline);
+        let render_key = RenderKey::new(kind, source, inline);
         let fresh = service
             .shared
             .known
@@ -863,13 +852,14 @@ fn render_mode(
         }
         return None;
     };
-    let rendered = match png.and_then(|bytes| service.encode_png(&bytes, width, inline)) {
-        Ok(image) => Some(image),
-        Err(error) => {
-            record_error(source, &error);
-            None
-        }
-    };
+    let rendered =
+        match png.and_then(|bytes| service.encode_for(kind, &bytes, width, color, inline)) {
+            Ok(image) => Some(image),
+            Err(error) => {
+                record_error(source, &error);
+                None
+            }
+        };
     if let Ok(mut cache) = service.cache.lock() {
         cache.insert(key, rendered.clone());
     }
@@ -911,7 +901,7 @@ pub fn displayable(
         Some(Some(_)) => true,
         // A cached failure would only fall back to ASCII again.
         Some(None) => false,
-        None => service.shared.is_ready(kind, source, color, inline),
+        None => service.shared.is_ready(kind, source, inline),
     }
 }
 
@@ -945,11 +935,11 @@ pub fn pending(kind: Kind, source: &str, width: usize, color: Option<Color>, inl
 }
 
 /// Queue a formula for background compilation.
-pub fn request(kind: Kind, source: &str, color: Option<Color>, inline: bool, priority: Priority) {
+pub fn request(kind: Kind, source: &str, inline: bool, priority: Priority) {
     let Some(shared) = current_shared() else {
         return;
     };
-    shared.enqueue(kind, source, color, inline, priority);
+    shared.enqueue(kind, source, inline, priority);
 }
 
 /// Offer formulas discovered by the last render to the low-priority queue.
@@ -970,13 +960,7 @@ pub fn prewarm() {
         .map(|mut discovered| discovered.drain(..).collect())
         .unwrap_or_default();
     for key in discovered.into_iter().filter(|key| key.kind == Kind::Latex) {
-        shared.enqueue(
-            key.kind,
-            &key.source,
-            key.color,
-            key.inline,
-            Priority::Prewarm,
-        );
+        shared.enqueue(key.kind, &key.source, key.inline, Priority::Prewarm);
     }
 }
 
@@ -1457,13 +1441,7 @@ fn math_cache_dir() -> Option<PathBuf> {
         .map(|dir| dir.join("eix").join("math"))
 }
 
-fn cache_digest(
-    kind: Kind,
-    source: &str,
-    color: Option<Color>,
-    inline: bool,
-    settings: &Settings,
-) -> String {
+fn cache_digest(kind: Kind, source: &str, inline: bool, settings: &Settings) -> String {
     let mut hasher = Sha256::new();
     hasher.update(CACHE_VERSION.to_le_bytes());
     hasher.update([match kind {
@@ -1474,13 +1452,13 @@ fn cache_digest(
     hasher.update(settings.render_dpi(inline).to_le_bytes());
     hasher.update((source.len() as u64).to_le_bytes());
     hasher.update(source.as_bytes());
-    // A Mermaid chart is independent of the TeX preamble and of the text
-    // colour, so only LaTeX digests include them.
+    // A Mermaid chart is independent of the TeX preamble, so only LaTeX
+    // digests include it. The ink colour is not part of the key: formulas are
+    // compiled in CANONICAL_INK and recoloured in memory for the theme.
     if kind == Kind::Latex {
         hasher.update((settings.preamble.len() as u64).to_le_bytes());
         hasher.update(settings.preamble.as_bytes());
     }
-    hasher.update(color_hex(color).as_bytes());
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {
@@ -1489,31 +1467,19 @@ fn cache_digest(
     out
 }
 
-fn cache_path(
-    kind: Kind,
-    source: &str,
-    color: Option<Color>,
-    inline: bool,
-    settings: &Settings,
-) -> Option<PathBuf> {
+fn cache_path(kind: Kind, source: &str, inline: bool, settings: &Settings) -> Option<PathBuf> {
     let dir = math_cache_dir()?;
     Some(dir.join(format!(
         "{}.png",
-        cache_digest(kind, source, color, inline, settings)
+        cache_digest(kind, source, inline, settings)
     )))
 }
 
 /// Cache file for a formula, or `None` when persistence is disabled.
-fn disk_path(
-    settings: &Settings,
-    kind: Kind,
-    source: &str,
-    color: Option<Color>,
-    inline: bool,
-) -> Option<PathBuf> {
+fn disk_path(settings: &Settings, kind: Kind, source: &str, inline: bool) -> Option<PathBuf> {
     settings
         .cache
-        .then(|| cache_path(kind, source, color, inline, settings))
+        .then(|| cache_path(kind, source, inline, settings))
         .flatten()
 }
 
@@ -1612,16 +1578,31 @@ impl Service {
         })
     }
 
-    /// Decode a compiled PNG and encode it for this terminal and width.
-    fn encode_png(&self, image: &[u8], width: usize, inline: bool) -> Result<MathImage, String> {
+    /// Decode a compiled PNG, recolour its ink for the theme, and encode it for
+    /// this terminal and width. The stored PNG is always compiled in
+    /// [`CANONICAL_INK`], so a colorscheme switch costs a decode and a resize
+    /// instead of another `latex` run.
+    fn encode_for(
+        &self,
+        kind: Kind,
+        image: &[u8],
+        width: usize,
+        color: Option<Color>,
+        inline: bool,
+    ) -> Result<MathImage, String> {
         let width = width.clamp(1, u16::MAX as usize) as u16;
         let decoded = image::load_from_memory(image)
-            .map_err(|error| format!("could not decode LaTeX PNG: {error}"))?;
+            .map_err(|error| format!("could not decode the image: {error}"))?;
+        let decoded = if kind == Kind::Latex {
+            tint(decoded.to_rgba8(), color)
+        } else {
+            decoded.to_rgba8()
+        };
         if inline {
-            return self.encode_inline(decoded.to_rgba8(), width);
+            return self.encode_inline(decoded, width);
         }
         self.fit(
-            decoded,
+            image::DynamicImage::ImageRgba8(decoded),
             width,
             self.settings.max_rows,
             self.settings.min_scale,
@@ -1878,12 +1859,7 @@ fn conditional_packages(source: &str) -> Vec<&'static str> {
 /// `latex` + `dvipng` is the fast path. When it fails (CJK, literal Unicode,
 /// TikZ, or a macro from the configured preamble) retry through `xelatex` +
 /// `pdftocairo`, which understands UTF-8 and CJK fonts.
-fn latex_png(
-    source: &str,
-    color: Option<Color>,
-    settings: &Settings,
-    inline: bool,
-) -> Result<Vec<u8>, String> {
+fn latex_png(source: &str, settings: &Settings, inline: bool) -> Result<Vec<u8>, String> {
     if source.trim().is_empty() {
         return Err("empty formula".into());
     }
@@ -1927,11 +1903,11 @@ fn latex_png(
         // PDF driver for drawings so the picture is actually rendered.
         Err("TikZ/pgf drawings need the PDF driver".to_string())
     } else {
-        compile_dvi(&dir, &bodies, color, &dpi, settings)
+        compile_dvi(&dir, &bodies, &dpi, settings)
     };
     match classic {
         Ok(png) => Ok(png),
-        Err(classic_error) => match compile_unicode(&dir, &bodies, color, &dpi, settings) {
+        Err(classic_error) => match compile_unicode(&dir, &bodies, &dpi, settings) {
             Ok(png) => Ok(png),
             Err(unicode_error) => Err(format!("latex: {classic_error}; xelatex: {unicode_error}")),
         },
@@ -2186,7 +2162,11 @@ fn inline_math_source(source: &str) -> String {
 
 /// LaTeX document preamble. `unicode` selects the `xelatex` variant, which
 /// swaps `amssymb` for `unicode-math` and adds CJK font support.
-fn preamble(color: Option<Color>, unicode: bool, settings: &Settings, source: &str) -> String {
+///
+/// The document is always inked in [`CANONICAL_INK`]; the caller recolours the
+/// resulting PNG for the current palette, so the palette never enters the
+/// compile cache.
+fn preamble(unicode: bool, settings: &Settings, source: &str) -> String {
     let mut preamble = String::from("\\documentclass[border=1pt,varwidth]{standalone}\n");
     if unicode {
         preamble.push_str("\\usepackage{amsmath}\n\\usepackage{unicode-math}\n");
@@ -2249,8 +2229,7 @@ fn preamble(color: Option<Color>, unicode: bool, settings: &Settings, source: &s
         preamble.push('\n');
     }
     preamble.push_str(&format!(
-        "\\begin{{document}}\n\\color[HTML]{{{}}}\n",
-        color_hex(color)
+        "\\begin{{document}}\n\\color[HTML]{{{CANONICAL_INK}}}\n"
     ));
     preamble
 }
@@ -2259,11 +2238,10 @@ fn preamble(color: Option<Color>, unicode: bool, settings: &Settings, source: &s
 fn compile_dvi(
     dir: &TempDir,
     bodies: &[String],
-    color: Option<Color>,
     dpi: &str,
     settings: &Settings,
 ) -> Result<Vec<u8>, String> {
-    let preamble = preamble(color, false, settings, &bodies.join("\n"));
+    let preamble = preamble(false, settings, &bodies.join("\n"));
     let mut last_error = String::from("latex produced no output");
     for body in bodies {
         let document = format!("{preamble}{body}\n\\end{{document}}\n");
@@ -2317,11 +2295,10 @@ fn compile_dvi(
 fn compile_unicode(
     dir: &TempDir,
     bodies: &[String],
-    color: Option<Color>,
     dpi: &str,
     settings: &Settings,
 ) -> Result<Vec<u8>, String> {
-    let preamble = preamble(color, true, settings, &bodies.join("\n"));
+    let preamble = preamble(true, settings, &bodies.join("\n"));
     let mut last_error = String::from("xelatex produced no output");
     for body in bodies {
         let document = format!("{preamble}{body}\n\\end{{document}}\n");
@@ -2455,13 +2432,33 @@ fn unsafe_latex(source: &str) -> bool {
     DENY.iter().any(|needle| lower.contains(needle))
 }
 
-fn color_hex(color: Option<Color>) -> String {
+/// Ink the compiled PNG is tinted with. `None` means the theme leaves the
+/// formula on the terminal foreground, which suits dark pages.
+fn ink_rgb(color: Option<Color>) -> [u8; 3] {
     match color {
-        Some(Color::Rgb(red, green, blue)) => format!("{red:02X}{green:02X}{blue:02X}"),
+        Some(Color::Rgb(red, green, blue)) => [red, green, blue],
         // Transparent themes use the terminal foreground; a light gray stays
         // readable on the dark backgrounds those themes usually run on.
-        _ => "D8DEE9".to_string(),
+        _ => [0xD8, 0xDE, 0xE9],
     }
+}
+
+/// Recolour the canonical ink in a compiled formula to `color`, keeping the
+/// anti-aliased alpha. dvipng writes the ink unpremultiplied, so every partial
+/// pixel still carries the exact canonical RGB; colours a formula sets itself
+/// (`\textcolor`) are left alone.
+fn tint(mut image: RgbaImage, color: Option<Color>) -> RgbaImage {
+    let [red, green, blue] = ink_rgb(color);
+    if [red, green, blue] == ink_rgb(None) {
+        return image;
+    }
+    let canonical = ink_rgb(None);
+    for pixel in image.pixels_mut() {
+        if pixel[3] > 0 && [pixel[0], pixel[1], pixel[2]] == canonical {
+            *pixel = Rgba([red, green, blue, pixel[3]]);
+        }
+    }
+    image
 }
 
 struct TempDir {
@@ -2599,7 +2596,7 @@ mod tests {
         // labels but not the canvas. The PDF path keeps the drawing height.
         let source = "\\begin{tikzpicture}\\draw (0,0) -- (0,10);\
                       \\node at (0,5) {nontrivial zeros};\\end{tikzpicture}";
-        let png = latex_png(source, None, &Settings::default(), false).expect("tikz png");
+        let png = latex_png(source, &Settings::default(), false).expect("tikz png");
         let image = image::load_from_memory(&png).expect("decode").to_rgba8();
         assert!(
             image.height() > 300,
@@ -2760,59 +2757,83 @@ mod tests {
     }
 
     #[test]
-    fn formats_rgb_colors_for_xcolor() {
-        assert_eq!(color_hex(Some(Color::Rgb(1, 2, 3))), "010203");
-        assert_eq!(color_hex(None), "D8DEE9");
+    fn ink_rgb_maps_themes_to_two_inks() {
+        assert_eq!(ink_rgb(Some(Color::Rgb(30, 34, 42))), [30, 34, 42]);
+        // Transparent themes leave the formula on the terminal foreground.
+        assert_eq!(ink_rgb(None), [0xD8, 0xDE, 0xE9]);
+    }
+
+    #[test]
+    fn tint_recolours_the_canonical_ink_and_keeps_alpha() {
+        let mut image = RgbaImage::from_pixel(3, 1, Rgba([0xD8, 0xDE, 0xE9, 255]));
+        image.put_pixel(1, 0, Rgba([0xD8, 0xDE, 0xE9, 128]));
+        image.put_pixel(2, 0, Rgba([0xFF, 0x00, 0x00, 255]));
+        let tinted = tint(image.clone(), Some(Color::Rgb(30, 34, 42)));
+        assert_eq!(*tinted.get_pixel(0, 0), Rgba([30, 34, 42, 255]));
+        assert_eq!(*tinted.get_pixel(1, 0), Rgba([30, 34, 42, 128]));
+        // A colour the formula sets itself survives the tint.
+        assert_eq!(*tinted.get_pixel(2, 0), Rgba([0xFF, 0x00, 0x00, 255]));
+        // The dark bucket keeps the compiled PNG untouched.
+        assert_eq!(tint(image.clone(), None), image);
+    }
+
+    #[test]
+    fn compiled_formulas_are_inked_canonically_and_tint_per_theme() {
+        if !require_tool(&["latex", "dvipng"]) {
+            return;
+        }
+        let png = latex_png(r"\frac{a}{b}", &Settings::default(), false).expect("png");
+        let image = image::load_from_memory(&png).expect("decode").to_rgba8();
+        // dvipng keeps the ink in the RGB channels even for anti-aliased
+        // pixels, so the most common opaque colour is the canonical ink. If a
+        // palette ever leaked into the preamble again this would drift.
+        let dominant = |image: &RgbaImage| {
+            let mut counts: HashMap<[u8; 3], usize> = HashMap::new();
+            for pixel in image.pixels().filter(|pixel| pixel[3] == 255) {
+                *counts.entry([pixel[0], pixel[1], pixel[2]]).or_default() += 1;
+            }
+            counts
+                .into_iter()
+                .max_by_key(|(_, count)| *count)
+                .map(|(ink, _)| ink)
+                .expect("opaque ink")
+        };
+        assert_eq!(dominant(&image), ink_rgb(None));
+        // Recolouring for a light page does not need the formula recompiled.
+        assert_eq!(
+            dominant(&tint(image, Some(Color::Rgb(30, 34, 42)))),
+            [30, 34, 42]
+        );
     }
 
     #[test]
     fn cache_key_tracks_render_inputs() {
         let base = Settings::default();
         let source = r"\frac{a}{b}";
-        let color = Some(Color::Rgb(1, 2, 3));
-        let digest = cache_digest(Kind::Latex, source, color, false, &base);
-        assert_eq!(
-            digest,
-            cache_digest(Kind::Latex, source, color, false, &base)
-        );
+        let digest = cache_digest(Kind::Latex, source, false, &base);
+        assert_eq!(digest, cache_digest(Kind::Latex, source, false, &base));
         assert_ne!(
             digest,
-            cache_digest(Kind::Latex, r"\frac{a}{c}", color, false, &base)
-        );
-        assert_ne!(
-            digest,
-            cache_digest(Kind::Latex, source, Some(Color::Rgb(1, 2, 4)), false, &base)
+            cache_digest(Kind::Latex, r"\frac{a}{c}", false, &base)
         );
         // Inline math is compiled differently, so it must not share a file.
-        assert_ne!(
-            digest,
-            cache_digest(Kind::Latex, source, color, true, &base)
-        );
+        assert_ne!(digest, cache_digest(Kind::Latex, source, true, &base));
 
         let mut changed = base.clone();
         changed.dpi += 1;
-        assert_ne!(
-            digest,
-            cache_digest(Kind::Latex, source, color, false, &changed)
-        );
+        assert_ne!(digest, cache_digest(Kind::Latex, source, false, &changed));
 
         let mut changed = base.clone();
         changed.preamble.push_str("\\newcommand{\\R}{\\mathbb{R}}");
-        assert_ne!(
-            digest,
-            cache_digest(Kind::Latex, source, color, false, &changed)
-        );
+        assert_ne!(digest, cache_digest(Kind::Latex, source, false, &changed));
 
         // The same text as a Mermaid chart is a different render, so the two
         // kinds must never share a cache file.
-        assert_ne!(
-            digest,
-            cache_digest(Kind::Mermaid, source, color, false, &base)
-        );
+        assert_ne!(digest, cache_digest(Kind::Mermaid, source, false, &base));
         // Only LaTeX output depends on the preamble.
         assert_eq!(
-            cache_digest(Kind::Mermaid, "graph LR\n  A-->B", None, false, &base),
-            cache_digest(Kind::Mermaid, "graph LR\n  A-->B", None, false, &changed)
+            cache_digest(Kind::Mermaid, "graph LR\n  A-->B", false, &base),
+            cache_digest(Kind::Mermaid, "graph LR\n  A-->B", false, &changed)
         );
     }
 
@@ -2993,13 +3014,7 @@ cp '{}' "$out""#,
         ];
         for sample in samples {
             assert!(
-                latex_png(
-                    sample,
-                    Some(Color::Rgb(220, 223, 228)),
-                    &Settings::default(),
-                    false,
-                )
-                .is_ok(),
+                latex_png(sample, &Settings::default(), false).is_ok(),
                 "failed to render {sample}"
             );
         }
@@ -3027,13 +3042,7 @@ cp '{}' "$out""#,
         }
         for sample in samples {
             assert!(
-                latex_png(
-                    &sample,
-                    Some(Color::Rgb(220, 223, 228)),
-                    &Settings::default(),
-                    false,
-                )
-                .is_ok(),
+                latex_png(&sample, &Settings::default(), false).is_ok(),
                 "failed to render {sample}"
             );
         }
@@ -3080,13 +3089,7 @@ cp '{}' "$out""#,
         if !require_tool(&["latex", "dvipng"]) {
             return;
         }
-        let png = latex_png(
-            r"\frac{a}{b}+x^2",
-            Some(Color::Rgb(220, 223, 228)),
-            &Settings::default(),
-            true,
-        )
-        .expect("inline png");
+        let png = latex_png(r"\frac{a}{b}+x^2", &Settings::default(), true).expect("inline png");
         let image = image::load_from_memory(&png).expect("decode").to_rgba8();
         assert!(inline_marker(&image, Settings::default().render_dpi(true)).is_some());
     }
@@ -3125,8 +3128,8 @@ cp '{}' "$out""#,
         }
         let settings = Settings::default();
         let source = r"\frac{a}{b} + \sum_{i=1}^n x_i";
-        let display = latex_png(source, None, &settings, false).expect("display png");
-        let inline = latex_png(source, None, &settings, true).expect("inline png");
+        let display = latex_png(source, &settings, false).expect("display png");
+        let inline = latex_png(source, &settings, true).expect("inline png");
         let display = image::load_from_memory(&display).expect("decode display");
         let inline = image::load_from_memory(&inline).expect("decode inline");
         assert!(
@@ -3142,12 +3145,7 @@ cp '{}' "$out""#,
         if !require_tool(&["latex"]) {
             return;
         }
-        let png = latex_png(
-            "\\frac{a}{b}",
-            Some(Color::Rgb(220, 223, 228)),
-            &Settings::default(),
-            false,
-        );
+        let png = latex_png("\\frac{a}{b}", &Settings::default(), false);
         assert!(
             png.is_ok_and(|bytes| bytes.starts_with(b"\x89PNG")),
             "expected a PNG from latex + dvipng"
