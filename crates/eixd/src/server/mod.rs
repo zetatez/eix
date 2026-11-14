@@ -374,10 +374,11 @@ fn format_process_output(output: &eix_core::ProcessOutput) -> String {
         text.push_str(&format!("\n\nexit code: {code}"));
     }
     if output.truncated {
-        // The buffer keeps the tail, so the start of the stream is gone. Point
-        // at a narrower read instead of pretending the output is complete.
+        // The buffer keeps the start and the end; the middle is elided. Point
+        // at a narrower read instead of pretending the output is complete or
+        // claiming the start is gone.
         text.push_str(&format!(
-            "\n[output truncated: {} bytes produced, only the tail is shown; if the start matters, read that range once (`sed -n 'a,bp'` or `head`), don't rerun the whole command]",
+            "\n[output truncated: {} bytes produced; the start and end are shown and the middle was elided. If the missing part matters, read that range once (`sed -n 'a,bp'` or `head`), don't rerun the whole command]",
             output.bytes
         ));
     }

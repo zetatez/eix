@@ -228,13 +228,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "read_file",
-        // Coordinator-only; the schema is filtered out of every other list.
-        subagent_allowed: false,
+        // Read-only and bounded; children benefit from the same line window.
+        subagent_allowed: true,
         parallel_safe: true,
     },
     ToolSpec {
         name: "search_workspace",
-        subagent_allowed: false,
+        subagent_allowed: true,
         parallel_safe: true,
     },
     ToolSpec {
@@ -473,8 +473,6 @@ pub fn is_coordinator_only(tool: &str) -> bool {
             | "report"
             | "answer_approval"
             | "answer_question"
-            | "read_file"
-            | "search_workspace"
     )
 }
 
@@ -713,40 +711,6 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                         "required": ["session_id", "input_id", "answers"]
                     }),
                 ),
-                ToolDefinition::function(
-                    "read_file",
-                    "Read a workspace text file. Use it only to confirm a path, symbol or \
-                     configuration the worker's report depends on; the worker already inspected \
-                     the code it changed. Returns line-numbered text with a bounded window; pass \
-                     `start_line` to continue past the cut. Refuses binary files and secret paths.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "path": {"type": "string", "description": "Workspace-relative file path."},
-                            "start_line": {"type": "integer", "minimum": 1, "description": "First line to return (default 1)."},
-                            "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 400)."}
-                        },
-                        "required": ["path"]
-                    }),
-                ),
-                ToolDefinition::function(
-                    "search_workspace",
-                    "Search the workspace text files with a regular expression. Use it only when a \
-                     worker's report names a symbol or file you cannot place; do not repeat the \
-                     worker's investigation. Returns `path:line: text` with a bounded result set \
-                     and skips binary and secret files.",
-                    json!({
-                        "type": "object",
-                        "properties": {
-                            "pattern": {"type": "string", "description": "Regular expression to match in each line."},
-                            "path": {"type": "string", "description": "Workspace-relative file or directory (default: workspace root)."},
-                            "include": {"type": "string", "description": "Optional glob filter such as `*.rs` or `src/**/*.toml`."},
-                            "case_sensitive": {"type": "boolean", "description": "Match case exactly (default false)."},
-                            "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matching lines to return (default 100)."}
-                        },
-                        "required": ["pattern"]
-                    }),
-                ),
             ]
         })
         .clone()
@@ -890,18 +854,24 @@ fn build_definitions() -> Vec<ToolDefinition> {
     vec![
         ToolDefinition::function(
             "apply_patch",
-            "Edit files with one patch in `input`: *** Begin Patch, Add/Update/Delete File hunks (Move to ok), *** End Patch. Workspace edits apply immediately; external writes may need approval.",
+            "Edit files with one patch in `input` using Codex's grammar: `*** Begin Patch` ... \
+             `*** End Patch`, with `*** Add File:`, `*** Update File:`, `*** Delete File:` and \
+             optional `*** Move to:`. Update lines start with ` `, `-` or `+`; `@@` separates \
+             hunks; `*** End of File` anchors to the end. A ```diff fence is accepted. Workspace \
+             edits apply immediately; external writes may need approval.",
             json!({
                 "type": "object",
                 "properties": {
-                    "input": {"type": "string", "description": "*** Begin Patch ... *** End Patch."}
+                    "input": {"type": "string", "description": "*** Begin Patch ... *** End Patch (```diff fence ok)."}
                 },
                 "required": ["input"]
             }),
         ),
         ToolDefinition::function(
             "exec_command",
-            "Run a shell command. Identical read-only commands briefly reuse the previous result. Quote paths with spaces; put `--` before names starting with `-`.",
+            "Run a shell command. Returns output or a session id for a still-running command; \
+             continue with write_stdin. Large output keeps the start and end. Quote paths with \
+             spaces; put `--` before names starting with `-`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -911,7 +881,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
                     "shell": {"type": "string", "description": "Shell binary (default: user shell)."},
                     "login": {"type": "boolean", "description": "Login shell (default true)."},
                     "yield_time_ms": {"type": "integer", "description": "Wait before yielding, 250-30000 (default 10000)."},
-                    "timeout_ms": {"type": "integer", "description": "Max runtime (default: configured)."},
+                    "timeout_ms": {"type": "integer", "description": "Hard runtime cap; omit to return a session id for long-running work."},
                     "max_output_tokens": {"type": "integer", "description": "Output token budget (default 4000)."},
                     "sandbox_permissions": {"type": "string", "enum": ["use_default", "with_additional_permissions", "require_escalated"], "description": "Sandbox override; require_escalated needs approval."},
                     "additional_permissions": {"type": "object", "description": "Extra access for this command.", "properties": {"network": {"type": "object", "properties": {"enabled": {"type": "boolean"}}}, "file_system": {"type": "object", "properties": {"read": {"type": "array", "items": {"type": "string"}}, "write": {"type": "array", "items": {"type": "string"}}}}}},
@@ -945,6 +915,38 @@ fn build_definitions() -> Vec<ToolDefinition> {
                     "detail": {"type": "string", "enum": ["high", "original"], "description": "Image detail (default high)."}
                 },
                 "required": ["path"]
+            }),
+        ),
+        ToolDefinition::function(
+            "read_file",
+            "Read a workspace text file with 1-indexed line numbers; prefer it over `cat`/`sed`. \
+             `offset` (default 1) and `limit` (default 2000) select a window; continue from the \
+             reported next line. Refuses binary files, secret paths and files over 8 MiB.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative or absolute file path."},
+                    "offset": {"type": "integer", "minimum": 1, "description": "First line to return (default 1)."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 2000)."}
+                },
+                "required": ["path"]
+            }),
+        ),
+        ToolDefinition::function(
+            "search_workspace",
+            "Search workspace text files by regular expression; prefer it over `grep`. Returns \
+             `path:line: text`, skipping binary and secret files. Narrow with `include` (for \
+             example `*.rs`) or `path`; `max_results` defaults to 100.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regular expression matched per line."},
+                    "path": {"type": "string", "description": "Workspace-relative file or directory (default: workspace root)."},
+                    "include": {"type": "string", "description": "Optional glob filter such as `*.rs` or `src/**/*.toml`."},
+                    "case_sensitive": {"type": "boolean", "description": "Match case exactly (default false)."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matching lines to return (default 100)."}
+                },
+                "required": ["pattern"]
             }),
         ),
         ToolDefinition::function(
@@ -1291,7 +1293,12 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("task_report {}", truncate(id, 12))
         }
-        "read_file" => format!("read_file {}", string_arg(args, "path")),
+        "read_file" => format!(
+            "read_file {}",
+            optional_string(args, "path")
+                .or_else(|| optional_string(args, "file_path"))
+                .unwrap_or_default()
+        ),
         "search_workspace" => {
             let pattern = string_arg(args, "pattern");
             format!("search_workspace: {}", truncate(&pattern, 80))
@@ -2745,18 +2752,31 @@ fn hunk_hint(content: &str, chunk: &PatchChunk) -> Option<String> {
     ))
 }
 
-/// Accept the heredoc wrapper some models learned from Codex shell examples.
+/// Accept the heredoc or Markdown code-fence wrapper models often add around
+/// a patch, even though the tool argument already is the patch text.
 fn strip_heredoc(patch: &str) -> String {
     let trimmed = patch.trim();
+    let trimmed = strip_code_fence(trimmed);
     let Some(rest) = trimmed
         .strip_prefix("<<'EOF'")
         .or_else(|| trimmed.strip_prefix("<<\"EOF\""))
         .or_else(|| trimmed.strip_prefix("<<EOF"))
     else {
-        return patch.to_string();
+        return trimmed.to_string();
     };
     let rest = rest.strip_suffix("EOF").unwrap_or(rest);
-    rest.trim().to_string()
+    strip_code_fence(rest.trim()).to_string()
+}
+
+fn strip_code_fence(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    // Drop the fence's optional language tag (`diff`, `patch`, ...).
+    let Some((_, body)) = rest.split_once('\n') else {
+        return text;
+    };
+    body.trim_end().strip_suffix("```").unwrap_or(body).trim()
 }
 
 /// Apply one update chunk, matching Codex's exact -> rstrip -> trim search.
@@ -3679,14 +3699,15 @@ const SKIPPED_SEARCH_DIRS: &[&str] = &[
     ".cache",
 ];
 
-/// Read one workspace text file for a coordinator.
+/// Read one workspace text file.
 ///
-/// The result is line-numbered and bounded: an end-to-end worker report rarely
-/// needs more than a function or a few configuration lines, and a coordinator
-/// must not pull a whole generated file into its own context.
+/// The result is line-numbered and bounded. `offset`/`limit` follow the
+/// Codex `read_file` vocabulary; `start_line` and `file_path` remain accepted
+/// so older prompts and coordinator calls keep working.
 pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
     let raw = args
         .get("path")
+        .or_else(|| args.get("file_path"))
         .and_then(Value::as_str)
         .context("read_file needs a path")?;
     if eix_core::path_is_secret(raw) {
@@ -3720,21 +3741,22 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let start = args
-        .get("start_line")
+        .get("offset")
+        .or_else(|| args.get("start_line"))
         .and_then(Value::as_u64)
         .unwrap_or(1)
         .max(1) as usize;
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
-        .unwrap_or(400)
+        .unwrap_or(2_000)
         .clamp(1, 2_000) as usize;
     if total == 0 {
         return Ok(format!("{} is empty", display(&path, cwd)));
     }
     if start > total {
         return Ok(format!(
-            "{} has {total} line(s); start_line {start} is past the end",
+            "{} has {total} line(s); offset {start} is past the end",
             display(&path, cwd)
         ));
     }
@@ -3753,7 +3775,7 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
         let rendered = format!("{}\t{}\n", index + 1, line.trim_end());
         if used + rendered.chars().count() > MAX_READ_FILE_CHARS {
             out.push_str(&format!(
-                "[output stopped after {MAX_READ_FILE_CHARS} chars; pass start_line={} to continue]\n",
+                "[output stopped after {MAX_READ_FILE_CHARS} chars; pass offset={} to continue]\n",
                 index + 1
             ));
             return Ok(out);
@@ -3763,7 +3785,7 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
     }
     if end < total {
         out.push_str(&format!(
-            "[showing lines {start}-{end} of {total}; pass start_line={} to continue]\n",
+            "[showing lines {start}-{end} of {total}; pass offset={} to continue]\n",
             end + 1
         ));
     }
@@ -4047,29 +4069,44 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis() as u64
 }
 
+/// True when a tool result reports that part of its content was elided. The
+/// read ledger uses this to allow a retry for the missing middle.
+pub(crate) fn output_is_truncated(text: &str) -> bool {
+    text.contains("truncated in the middle")
+        || text.contains("[output truncated:")
+        || text.contains("output stopped after")
+}
+
 pub(crate) fn cap_output(text: String, max: usize) -> String {
     if text.len() <= max {
         return text;
     }
-    let mut end = max;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
+    // Keep both ends. A test failure is often at the top of the output and the
+    // summary at the bottom; a head-only cut hides the reason and a tail-only
+    // cut hides what ran.
+    let mut head_end = max / 2;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
     }
-    let kept = &text[..end];
-    // Count complete lines only: the cut may land mid-line, and resuming one
-    // line early is harmless while skipping content is not.
-    let shown = kept.matches('\n').count();
-    let total = text.lines().count();
-    let hint = if shown == 0 {
-        // A single very long line (minified JSON, one-line log record) has no
-        // useful range to resume from.
-        format!("… [truncated at {max} bytes: the first line is longer than the limit]")
-    } else {
-        format!(
-            "… [truncated: showed lines 1-{shown} of {total}. Read only the range you still need; do not page through the whole file]"
-        )
-    };
-    format!("{kept}\n{hint}")
+    let head_end = text[..head_end]
+        .rfind('\n')
+        .map_or(head_end, |index| index + 1);
+    let mut tail_start = text.len() - (max - max / 2);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let tail_start = text[tail_start..]
+        .find('\n')
+        .map_or(tail_start, |index| tail_start + index + 1);
+    let tail_start = tail_start.max(head_end);
+    let elided = tail_start.saturating_sub(head_end);
+    let mut out = String::with_capacity(max + 160);
+    out.push_str(&text[..head_end]);
+    out.push_str(&format!(
+        "\n… [{elided} bytes truncated in the middle; showing the start and end. Read only the missing range instead of repeating the whole call] …\n"
+    ));
+    out.push_str(&text[tail_start..]);
+    out
 }
 
 /// True when decoded process output is really a binary file. `cat` on an ELF
@@ -4149,8 +4186,9 @@ mod tests {
     fn builtin_tool_schemas_are_compact() {
         let tokens = crate::context::estimate_tool_schema_tokens(&definitions());
         // Every request pays for these schemas. Keep room for a few additions,
-        // but fail before descriptions drift back into paragraphs.
-        assert!(tokens < 2_500, "built-in tool schemas are {tokens} tokens");
+        // but fail before descriptions drift back into paragraphs. Adding
+        // first-class read_file/search_workspace moved this from 2,500.
+        assert!(tokens < 3_100, "built-in tool schemas are {tokens} tokens");
     }
 
     #[test]
@@ -4194,9 +4232,9 @@ mod tests {
                 "{forbidden} must not reach a coordinator: {names:?}"
             );
         }
-        // The routing and file-inspection tools are coordinator-only; shared
-        // helpers, the read-only shell and memory stay callable elsewhere, so
-        // the guard list and the schema list cannot be confused.
+        // The routing tools are coordinator-only; shared helpers, the read-only
+        // inspection tools, the read-only shell and memory stay callable
+        // elsewhere, so the guard list and the schema list cannot be confused.
         for tool in [
             "spawn_task",
             "route_task",
@@ -4208,8 +4246,6 @@ mod tests {
             "report",
             "answer_approval",
             "answer_question",
-            "read_file",
-            "search_workspace",
         ] {
             assert!(is_coordinator_only(tool), "{tool}");
         }
@@ -4217,6 +4253,8 @@ mod tests {
             "update_plan",
             "get_context_remaining",
             "view_image",
+            "read_file",
+            "search_workspace",
             "exec_command",
             "memory",
         ] {
@@ -4264,7 +4302,7 @@ mod tests {
         let cwd = temp_cwd("read-file");
         std::fs::write(cwd.join("a.txt"), "one\ntwo\nthree\nfour\n").unwrap();
         let output = read_file(
-            &json!({"path": "a.txt", "start_line": 2, "limit": 2}),
+            &json!({"path": "a.txt", "offset": 2, "limit": 2}),
             &cwd,
             &Config::default(),
         )
@@ -4272,7 +4310,7 @@ mod tests {
         assert!(output.contains("2\ttwo"), "{output}");
         assert!(output.contains("3\tthree"), "{output}");
         assert!(!output.contains("4\tfour"), "{output}");
-        assert!(output.contains("start_line=4"), "{output}");
+        assert!(output.contains("offset=4"), "{output}");
 
         // A secret path is refused before any bytes are read.
         std::fs::write(cwd.join(".env"), "TOKEN=1\n").unwrap();
@@ -4417,8 +4455,8 @@ mod tests {
             "Full mode should be cheaper: ask {ask}, full {full}"
         );
         // Absolute guard: without MCP or plugin tools the Full-mode request
-        // carries ~1.4k tokens of schema. Growth past this is a regression.
-        assert!(full < 1_500, "Full-mode schemas are {full} tokens");
+        // carries ~1.9k tokens of schema. Growth past this is a regression.
+        assert!(full < 1_950, "Full-mode schemas are {full} tokens");
         let full_tools = turn_definitions(false);
         assert!(!full_tools
             .iter()
@@ -5656,21 +5694,18 @@ mod tests {
     fn capped_output_says_where_to_continue() {
         let text: String = (1..=50).map(|n| format!("line {n}\n")).collect();
         let capped = cap_output(text, 100);
-        assert!(capped.contains("showed lines 1-13 of 50"), "{capped}");
-        assert!(
-            capped.contains("Read only the range you still need"),
-            "{capped}"
-        );
-        assert!(
-            capped.contains("do not page through the whole file"),
-            "{capped}"
-        );
-        assert!(capped.starts_with("line 1\n"));
+        assert!(capped.starts_with("line 1\n"), "{capped}");
+        assert!(capped.contains("line 50"), "{capped}");
+        assert!(capped.contains("truncated in the middle"), "{capped}");
+        assert!(capped.contains("Read only the missing range"), "{capped}");
+        assert!(!capped.contains("line 25"), "{capped}");
 
-        // A single over-long line has no useful range to resume from.
+        // A single over-long line still keeps both ends; it just has no line
+        // boundary from which to resume.
         let one_line = cap_output("x".repeat(200), 50);
-        assert!(one_line.contains("first line is longer"), "{one_line}");
-        assert!(!one_line.contains("Read only the range"));
+        assert!(one_line.starts_with("xxxxx"), "{one_line}");
+        assert!(one_line.ends_with("xxxxx"), "{one_line}");
+        assert!(one_line.contains("truncated in the middle"), "{one_line}");
     }
 
     #[test]
@@ -5880,6 +5915,25 @@ mod tests {
             "hi\n"
         );
         assert!(!cwd.join("gone.txt").exists(), "the delete applied");
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn apply_patch_accepts_a_code_fence_wrapper() {
+        let cwd = temp_cwd("patch-fence");
+        let text = "\
+```diff
+*** Begin Patch
+*** Add File: fenced.txt
++ok
+*** End Patch
+```";
+        let applied = apply_text(text, &cwd).await;
+        assert!(applied.ok, "{}", applied.output);
+        assert_eq!(
+            std::fs::read_to_string(cwd.join("fenced.txt")).unwrap(),
+            "ok\n"
+        );
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

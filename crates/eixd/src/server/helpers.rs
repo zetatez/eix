@@ -150,7 +150,9 @@ pub(super) async fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> b
 #[derive(Default)]
 pub(super) struct ReadLedger {
     pub(super) enabled: bool,
-    pub(super) files: HashMap<PathBuf, Vec<(u64, u64)>>,
+    /// `(start, end, truncated)`. A truncated read never blocks a retry: the
+    /// model may be asking again precisely because the middle was elided.
+    pub(super) files: HashMap<PathBuf, Vec<(u64, u64, bool)>>,
 }
 
 impl ReadLedger {
@@ -175,9 +177,11 @@ impl ReadLedger {
             .and_then(Value::as_str)?;
         let read = parse_file_read(command, cwd)?;
         let ranges = self.files.entry(read.path.clone()).or_default();
+        // A prior read whose output was truncated cannot satisfy this one: the
+        // model may be retrying for the elided middle.
         if ranges
             .iter()
-            .any(|(start, end)| *start <= read.start && read.end <= *end)
+            .any(|(start, end, truncated)| !*truncated && *start <= read.start && read.end <= *end)
         {
             return Some(format!(
                 "already read {} lines {}-{} in this turn and the file has not changed since; \
@@ -190,6 +194,35 @@ impl ReadLedger {
         }
         insert_range(ranges, read.start, read.end);
         None
+    }
+
+    /// Remember that the output of a covered read was truncated, so a repeat
+    /// is allowed instead of deadlocking the model against its own ledger.
+    pub(super) fn mark_truncated(&mut self, call: &ToolCall, cwd: &Path) {
+        if !self.enabled || call.function.name != "exec_command" {
+            return;
+        }
+        let Some(read) = serde_json::from_str::<Value>(&call.function.arguments)
+            .ok()
+            .and_then(|args| {
+                let command = args
+                    .get("cmd")
+                    .or_else(|| args.get("command"))
+                    .and_then(Value::as_str)?;
+                command_is_parallel_readonly(&args, cwd)
+                    .then(|| parse_file_read(command, cwd))
+                    .flatten()
+            })
+        else {
+            return;
+        };
+        if let Some(ranges) = self.files.get_mut(&read.path) {
+            for entry in ranges.iter_mut() {
+                if entry.0 <= read.start && read.end <= entry.1 {
+                    entry.2 = true;
+                }
+            }
+        }
     }
 
     pub(super) fn reset(&mut self) {
@@ -287,18 +320,21 @@ pub(super) fn shell_word(token: &str) -> Option<&str> {
     Some(token)
 }
 
-pub(super) fn insert_range(ranges: &mut Vec<(u64, u64)>, start: u64, end: u64) {
-    ranges.push((start, end));
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for &(start, end) in ranges.iter() {
+pub(super) fn insert_range(ranges: &mut Vec<(u64, u64, bool)>, start: u64, end: u64) {
+    ranges.push((start, end, false));
+    ranges.sort_unstable_by_key(|(start, end, _)| (*start, *end));
+    let mut merged: Vec<(u64, u64, bool)> = Vec::with_capacity(ranges.len());
+    for &(start, end, truncated) in ranges.iter() {
         if let Some(last) = merged.last_mut() {
             if start <= last.1.saturating_add(1) {
                 last.1 = last.1.max(end);
+                // A merged range is fully known only when neither half was
+                // truncated; otherwise the union still has an unseen middle.
+                last.2 |= truncated;
                 continue;
             }
         }
-        merged.push((start, end));
+        merged.push((start, end, truncated));
     }
     *ranges = merged;
 }

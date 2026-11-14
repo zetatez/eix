@@ -927,23 +927,32 @@ impl Daemon {
 
             let mut completion = completion;
             let mut batch_prefetched = batch_prefetched;
-            // A length-truncated response may contain a syntactically partial
-            // tool call. Never execute it: drop the whole batch and ask the
-            // model for a smaller step on the next round.
+            // A length-truncated response may end in a syntactically partial tool
+            // call. Drop only the calls whose arguments do not parse: complete
+            // calls are safe to execute, and discarding the whole batch turns
+            // one truncated step into a lost edit.
             if completion.finish_reason.as_deref() == Some("length")
                 && !completion.tool_calls.is_empty()
             {
-                let dropped = completion.tool_calls.len();
-                completion.tool_calls.clear();
-                // The calls were discarded; dropping the batch aborts the
-                // work started for their possibly-partial arguments.
-                drop(std::mem::take(&mut batch_prefetched));
-                notices.push(format!(
-                    "The previous response hit the output token limit and {dropped} tool call(s) \
-                     were discarded because their arguments may be incomplete. Continue with a \
-                     smaller step."
-                ));
-                if completion.text.trim().is_empty() {
+                let before = completion.tool_calls.len();
+                completion
+                    .tool_calls
+                    .retain(|call| serde_json::from_str::<Value>(&call.function.arguments).is_ok());
+                let dropped = before - completion.tool_calls.len();
+                if dropped > 0 {
+                    notices.push(format!(
+                        "The previous response hit the output token limit and {dropped} incomplete \
+                         tool call(s) were discarded; the complete calls were kept. Continue with \
+                         a smaller step."
+                    ));
+                } else {
+                    notices.push(
+                        "The previous response hit the output token limit. Continue with a \
+                         smaller step."
+                            .to_string(),
+                    );
+                }
+                if completion.tool_calls.is_empty() && completion.text.trim().is_empty() {
                     completion.text = "The previous response was truncated by the output token \
                                         limit before any complete tool call. Continue with a \
                                         smaller step."
@@ -1411,6 +1420,11 @@ impl Daemon {
         let config = self.config.load();
 
         if tools::parallel_safe(tool) || tool == "exec_command" {
+            // `view_image` returns image parts that must be appended as a user
+            // message, so it cannot run in the message-free parallel segment.
+            if tool == "view_image" {
+                return None;
+            }
             if tool == "exec_command" && !command_is_parallel_readonly(&args, &session.cwd) {
                 return None;
             }
@@ -1633,20 +1647,26 @@ impl Daemon {
         };
         let outcome = match outcome {
             Some(outcome) => outcome,
-            None => {
-                tools::execute_in(
-                    tool,
-                    &args,
-                    &session.cwd,
-                    &self.config.load(),
-                    Some(cancel),
-                    session.worktree.as_deref(),
-                    self.session_mode(&session).allows_unsandboxed_exec(),
-                )
-                .await
-            }
+            None => match self.builtin_outcome(session_id, tool, &args, cancel).await {
+                Some(outcome) => outcome,
+                None => {
+                    tools::execute_in(
+                        tool,
+                        &args,
+                        &session.cwd,
+                        &self.config.load(),
+                        Some(cancel),
+                        session.worktree.as_deref(),
+                        self.session_mode(&session).allows_unsandboxed_exec(),
+                    )
+                    .await
+                }
+            },
         };
         let (ok, output, duration_ms) = (outcome.ok, outcome.output, outcome.duration_ms);
+        if tools::output_is_truncated(&output) {
+            read_ledger.lock().await.mark_truncated(call, &session.cwd);
+        }
         self.record_tool_result(session_id, call, ok, false, &output, duration_ms)?;
         self.emit_value(
             "tool.completed",

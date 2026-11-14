@@ -34,6 +34,9 @@ use crate::tools::CommandPlan;
 const READ_CHUNK: usize = 8192;
 /// In-memory tail kept per process for `process.output` and the TUI.
 const TAIL_BYTES: usize = 128 * 1024;
+/// Prefix kept alongside the tail, so a truncated result still shows how the
+/// command started instead of only its last lines.
+const HEAD_BYTES: usize = 128 * 1024;
 /// Stop mirroring output to the log file past this size.
 const LOG_CAP_BYTES: u64 = 16 * 1024 * 1024;
 /// Stop pushing live notifications past this size; the tail keeps updating.
@@ -64,6 +67,8 @@ pub struct ProcessRegistry {
 
 struct Entry {
     info: Mutex<ProcessInfo>,
+    /// First [`HEAD_BYTES`] of stdout + stderr.
+    head: Mutex<String>,
     /// Last [`TAIL_BYTES`] of stdout + stderr.
     tail: Mutex<String>,
     /// Bytes produced since the last `write_stdin` poll.
@@ -240,6 +245,7 @@ impl ProcessRegistry {
 
         let entry = Arc::new(Entry {
             info: Mutex::new(info.clone()),
+            head: Mutex::new(String::new()),
             tail: Mutex::new(String::new()),
             pending: Mutex::new(String::new()),
             stdin: AsyncMutex::new(stdin),
@@ -712,6 +718,17 @@ async fn pump<R: AsyncRead + Unpin>(
             info.bytes
         };
         {
+            let mut head = entry.head.lock().expect("process mutex poisoned");
+            if head.len() < HEAD_BYTES && !chunk.is_empty() {
+                let room = HEAD_BYTES - head.len();
+                let mut end = room.min(chunk.len());
+                while end > 0 && !chunk.is_char_boundary(end) {
+                    end -= 1;
+                }
+                head.push_str(&chunk[..end]);
+            }
+        }
+        {
             let mut tail = entry.tail.lock().expect("process mutex poisoned");
             tail.push_str(&chunk);
             trim_front(&mut tail, TAIL_BYTES);
@@ -883,15 +900,22 @@ fn trimmed_tail(text: &mut String, max_bytes: usize) {
 
 fn entry_output(entry: &Arc<Entry>, max_bytes: usize) -> ProcessOutput {
     let info = entry.info.lock().expect("process mutex poisoned").clone();
+    let head = entry.head.lock().expect("process mutex poisoned").clone();
     let tail = entry.tail.lock().expect("process mutex poisoned").clone();
-    let mut cut = tail.len().saturating_sub(max_bytes);
-    while cut < tail.len() && !tail.is_char_boundary(cut) {
-        cut += 1;
-    }
-    let text = tail[cut..].to_string();
+    // The tail holds the whole stream while it still fits, so a small result is
+    // returned unchanged apart from the caller's byte budget. Longer output
+    // keeps both ends so the first lines of a failed command or a diff header
+    // are not silently lost.
+    let (text, truncated) = if info.bytes as usize <= tail.len() {
+        let (text, elided) = middle_text_full(&tail, max_bytes);
+        (text, info.truncated || elided > 0)
+    } else {
+        let (text, elided) = middle_text(&head, &tail, info.bytes, max_bytes);
+        (text, info.truncated || elided > 0)
+    };
     ProcessOutput {
         process_id: info.id.clone(),
-        truncated: cut > 0 || info.truncated,
+        truncated,
         text,
         bytes: info.bytes,
         status: info.status,
@@ -901,6 +925,94 @@ fn entry_output(entry: &Arc<Entry>, max_bytes: usize) -> ProcessOutput {
         next_check_secs: None,
         idle_secs: None,
     }
+}
+
+/// Truncate one complete text, keeping both ends.
+fn middle_text_full(text: &str, max_bytes: usize) -> (String, usize) {
+    if max_bytes == 0 || text.is_empty() {
+        return (String::new(), text.len());
+    }
+    if text.len() <= max_bytes {
+        return (text.to_string(), 0);
+    }
+    let head_end = head_cut(text, max_bytes / 2);
+    let tail_start = tail_cut(text, max_bytes - max_bytes / 2);
+    // Avoid overlap when the budget is larger than the elided middle.
+    let tail_start = tail_start.max(head_end);
+    let elided = tail_start.saturating_sub(head_end);
+    (
+        compose_middle(&text[..head_end], &text[tail_start..], elided),
+        elided,
+    )
+}
+
+/// Take half the byte budget from the head and half from the tail, with a
+/// marker naming how much was elided.
+///
+/// The head holds the first bytes of the stream and the tail the last bytes.
+/// When the stream is shorter than `HEAD_BYTES + TAIL_BYTES` the two buffers
+/// overlap; trim that duplicated prefix before composing so the result never
+/// repeats bytes or claims zero bytes were elided.
+fn middle_text(head: &str, tail: &str, total_bytes: u64, max_bytes: usize) -> (String, usize) {
+    if max_bytes == 0 {
+        return (String::new(), total_bytes as usize);
+    }
+    let total = total_bytes as usize;
+    // A short stream fits the head buffer entirely; the tail only repeats it.
+    if head.len() >= total {
+        return middle_text_full(head, max_bytes);
+    }
+    let tail_global_start = total.saturating_sub(tail.len());
+    let overlap = head
+        .len()
+        .min(total)
+        .saturating_sub(tail_global_start)
+        .min(tail.len());
+    let unique_tail = &tail[overlap..];
+    let head_end = head_cut(head, max_bytes / 2);
+    let tail_index = overlap + tail_cut(unique_tail, max_bytes - max_bytes / 2);
+    // Avoid overlap when the budget is larger than the elided middle.
+    let tail_start = (tail_global_start + tail_index).max(head_end) - tail_global_start;
+    let kept = head_end + (tail.len() - tail_start);
+    let elided = total.saturating_sub(kept);
+    (
+        compose_middle(&head[..head_end], &tail[tail_start..], elided),
+        elided,
+    )
+}
+
+/// Cut after at most `budget` bytes, preferring a line boundary.
+fn head_cut(text: &str, budget: usize) -> usize {
+    let end = floor_char_boundary(text, budget);
+    text[..end].rfind('\n').map_or(end, |index| index + 1)
+}
+
+/// Cut before the last `budget` bytes, preferring a line boundary.
+fn tail_cut(text: &str, budget: usize) -> usize {
+    let start = floor_char_boundary(text, text.len().saturating_sub(budget));
+    text[start..]
+        .find('\n')
+        .map_or(start, |index| start + index + 1)
+}
+
+fn compose_middle(head: &str, tail: &str, elided: usize) -> String {
+    let mut out = String::with_capacity(head.len() + tail.len() + 160);
+    out.push_str(head);
+    out.push_str(&format!(
+        "\n… [{elided} bytes truncated in the middle; showing the start and end] …\n"
+    ));
+    out.push_str(tail);
+    out
+}
+
+fn floor_char_boundary(text: &str, mut index: usize) -> usize {
+    if index >= text.len() {
+        return text.len();
+    }
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
 }
 
 /// Signal the process group led by `pid`, so children go down with the shell.
@@ -1046,6 +1158,28 @@ mod tests {
         assert!(!temp.registry.kill(&info.id).unwrap());
     }
 
+    #[test]
+    fn middle_text_never_repeats_a_byte_or_claims_a_false_gap() {
+        // A stream short enough for the head buffer: the tail repeats it.
+        let (text, elided) = middle_text("abcdefghij", "ghij", 10, 20);
+        assert_eq!(text, "abcdefghij");
+        assert_eq!(elided, 0);
+
+        // A budget below the total keeps both ends of the head-held stream.
+        let (text, elided) = middle_text("abcdefghij", "ghij", 10, 6);
+        assert!(text.starts_with("abc"), "{text}");
+        assert!(text.ends_with("hij"), "{text}");
+        assert_eq!(elided, 4, "{text}");
+
+        // A stream longer than the head overlaps the tail; the duplicate
+        // prefix must be trimmed before composing the two ends.
+        let (text, elided) = middle_text("abcdefghij", "ghijklmn", 14, 6);
+        assert!(text.starts_with("abc"), "{text}");
+        assert!(text.ends_with("lmn"), "{text}");
+        assert_eq!(elided, 8, "{text}");
+        assert!(!text.contains("ghij\nlmn"), "overlap repeated: {text}");
+    }
+
     #[tokio::test]
     async fn output_tail_is_capped_and_ids_resolve_by_prefix() {
         let temp = Temp::new("tail");
@@ -1057,7 +1191,15 @@ mod tests {
             .output(&info.id[..8], 4)
             .expect("prefix lookup");
         assert_eq!(output.process_id, info.id);
-        assert_eq!(output.text, "ghij");
+        // Both ends are kept: the start explains what ran and the end what
+        // failed, instead of a tail-only view.
+        assert!(output.text.starts_with("ab"), "{:?}", output.text);
+        assert!(output.text.ends_with("ij"), "{:?}", output.text);
+        assert!(
+            output.text.contains("truncated in the middle"),
+            "{:?}",
+            output.text
+        );
         assert!(output.truncated);
         assert_eq!(output.bytes, 10);
     }

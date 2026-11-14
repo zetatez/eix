@@ -368,6 +368,60 @@ impl Daemon {
         )
     }
 
+    /// Execute a built-in that needs daemon state. The concurrent read-only
+    /// path and the sequential fallback both go through this, so a batched
+    /// `read_file`/`search_workspace`/`exec_command` behaves exactly like a
+    /// single call (process registry, sandboxing, output formatting, limits).
+    /// Returning `None` means the caller should use `tools::execute_in`.
+    pub(super) async fn builtin_outcome(
+        &self,
+        session_id: &str,
+        tool: &str,
+        args: &Value,
+        cancel: &AtomicBool,
+    ) -> Option<tools::ToolOutcome> {
+        match tool {
+            "read_file" | "search_workspace" => {
+                let started = std::time::Instant::now();
+                let session = match self.require_session(session_id) {
+                    Ok(session) => session,
+                    Err(err) => {
+                        return Some(tools::ToolOutcome {
+                            ok: false,
+                            output: format!("{err:#}"),
+                            duration_ms: started.elapsed().as_millis() as u64,
+                        })
+                    }
+                };
+                let config = self.tool_config(&session);
+                let result = if tool == "read_file" {
+                    tools::read_file(args, &session.cwd, &config)
+                } else {
+                    tools::search_workspace(args, &session.cwd, &config)
+                };
+                Some(match result {
+                    Ok(output) => tools::ToolOutcome {
+                        ok: true,
+                        output,
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                    Err(err) => tools::ToolOutcome {
+                        ok: false,
+                        output: format!("{err:#}"),
+                        duration_ms: started.elapsed().as_millis() as u64,
+                    },
+                })
+            }
+            // `tools::execute_in` starts a bare child process; the daemon
+            // registry owns sessions, sandboxing, output truncation and the
+            // read cache. Use it on both paths.
+            "exec_command" if !cancel.load(Ordering::Relaxed) => {
+                Some(self.exec_command_outcome(session_id, args, None).await)
+            }
+            _ => None,
+        }
+    }
+
     /// `exec_command`: start a command, wait up to `yield_time_ms`, and return
     /// its output or a session id for `write_stdin`. The flag is true when the
     /// command was wrapped in `bwrap`, so the caller can offer an escalation

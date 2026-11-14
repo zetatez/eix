@@ -613,12 +613,6 @@ impl Daemon {
                             "report": task.result_summary,
                         }))?
                     }
-                    "read_file" => {
-                        tools::read_file(&args, &session.cwd, &self.tool_config(&session))?
-                    }
-                    "search_workspace" => {
-                        tools::search_workspace(&args, &session.cwd, &self.tool_config(&session))?
-                    }
                     "update_task" => {
                         let task_id = args
                             .get("task_id")
@@ -1289,16 +1283,21 @@ impl Daemon {
                         }
                         None => {
                             let session = self.require_session(session_id)?;
-                            tools::execute_in(
-                                tool,
-                                &args,
-                                &session.cwd,
-                                &self.config.load(),
-                                Some(cancel),
-                                session.worktree.as_deref(),
-                                self.session_mode(&session).allows_unsandboxed_exec(),
-                            )
-                            .await
+                            match self.builtin_outcome(session_id, tool, &args, cancel).await {
+                                Some(outcome) => outcome,
+                                None => {
+                                    tools::execute_in(
+                                        tool,
+                                        &args,
+                                        &session.cwd,
+                                        &self.config.load(),
+                                        Some(cancel),
+                                        session.worktree.as_deref(),
+                                        self.session_mode(&session).allows_unsandboxed_exec(),
+                                    )
+                                    .await
+                                }
+                            }
                         }
                     },
                 };
@@ -1432,6 +1431,9 @@ impl Daemon {
             output = hooked;
         }
 
+        if tools::output_is_truncated(&output) {
+            read_ledger.lock().await.mark_truncated(call, &session.cwd);
+        }
         self.record_tool_result(session_id, call, ok, denied, &output, duration_ms)?;
         self.emit_value(
             "tool.completed",

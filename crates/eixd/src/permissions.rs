@@ -115,6 +115,7 @@ pub fn assess_tool(
         | "search_workspace" => {
             let raw = args
                 .get("path")
+                .or_else(|| args.get("file_path"))
                 .and_then(Value::as_str)
                 .filter(|path| !path.trim().is_empty())
                 .unwrap_or(".");

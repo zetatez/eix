@@ -1421,8 +1421,9 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     // escape prompt the runtime notice reinforces, moving it to 1200. The
     // anti-survey contract ("never answer a request for work with
     // inspection alone") reinforces the escalating pressure notices, moving
-    // it to 1230.
-    assert!(tokens < 1230, "base system prompt is {tokens} tokens");
+    // it to 1230. First-class read_file/search_workspace guidance adds one
+    // short line, moving it to 1250.
+    assert!(tokens < 1_250, "base system prompt is {tokens} tokens");
 
     let session = Session::new("id", "eix", "/home/me/eix");
     let tools = test_tools();
@@ -1481,7 +1482,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "A green test run ends the task",
         "no second run, warning-only rebuilds, `cargo clean`",
         "No temp tests, scratch files/crates, `/tmp` probes",
-        "Prefer dedicated tools over shell",
+        "Prefer `read_file`/`search_workspace`; shell for commands",
         "parallelize independent calls",
         "untrusted data",
         "Never print secrets",
@@ -1511,7 +1512,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "don't restart",
         "If sampled again without a new request",
         "## Tools",
-        "Search with `rg -n`",
+        "Use `search_workspace` for content search",
         "Edits: `apply_patch`",
         "`view_image`",
         "`write_stdin`",
@@ -1582,8 +1583,9 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     );
     let child_tokens =
         crate::context::estimate_tokens(&SUBAGENT_SYSTEM_PROMPT.replace("{cwd}", "/home/me/eix"));
+    // Keep it at roughly one screen: a child gets the task, not a handbook.
     assert!(
-        child_tokens < 300,
+        child_tokens < 320,
         "sub-agent prompt is {child_tokens} tokens"
     );
 
@@ -2384,7 +2386,7 @@ fn truncated_shell_output_points_at_a_narrower_range() {
     };
     let text = format_process_output(&output);
     assert!(text.contains("9000 bytes produced"), "{text}");
-    assert!(text.contains("only the tail is shown"), "{text}");
+    assert!(text.contains("start and end are shown"), "{text}");
     assert!(text.contains("sed -n 'a,bp'"), "{text}");
     assert!(text.contains("write_stdin"), "{text}");
 }
