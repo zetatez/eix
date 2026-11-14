@@ -3936,27 +3936,26 @@ async fn resolve_session(
     if create {
         return create_session(client, None, None, None, None, None).await;
     }
-    if let Some(session) = sessions.first() {
+    if let Some(session) = sessions
+        .iter()
+        .find(|session| !session.is_agent() && !session.is_coordinator())
+    {
         return Ok(session.clone());
     }
     bail!("no sessions yet — run `eix new` first")
 }
 
-/// Prefer the most recently updated session bound to this workspace.
+/// Prefer the most recently updated worker session bound to this workspace.
 ///
 /// A coordinator is an ordinary session and can be opened like any other, but
-/// it must not be what a bare `eix` starts on: the report loop keeps bumping its
-/// `updated_at`, so it would usually win over the work the user was last doing.
-/// Fall back to one only when the directory has nothing else.
+/// it must not be what a bare `eix` starts on: its report loop keeps bumping its
+/// `updated_at`, and its turn routes work instead of doing it. Exclude it even
+/// when it is the only session here, so the caller creates a fresh session; the
+/// user reaches the coordinator explicitly with `/project`.
 fn session_for_cwd<'a>(sessions: &'a [Session], cwd: &Path) -> Option<&'a Session> {
-    let candidates = || {
-        sessions
-            .iter()
-            .filter(move |session| !session.is_agent() && session.cwd_matches(cwd))
-    };
-    candidates()
-        .find(|session| !session.is_coordinator())
-        .or_else(|| candidates().next())
+    sessions.iter().find(|session| {
+        !session.is_agent() && !session.is_coordinator() && session.cwd_matches(cwd)
+    })
 }
 
 async fn attach_events(client: &mut Client, session_id: &str) -> Result<Vec<Event>> {
@@ -4978,7 +4977,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bare_launch_prefers_work_over_the_coordinator() {
+    fn a_bare_launch_never_lands_on_the_coordinator() {
         let cwd = std::env::current_dir().expect("cwd");
         // The report loop keeps bumping the coordinator, so it is listed first
         // and would win a plain "newest session" rule. A bare `eix` must still
@@ -4992,14 +4991,12 @@ mod tests {
             Some("user")
         );
 
-        // With nothing else in the directory, the coordinator is still usable
-        // rather than the launch failing.
+        // A coordinator is opened by the user, not by the fallback: with
+        // nothing else in the directory the launch creates a new session
+        // instead of entering the coordinator's conversation.
         let mut coordinator = Session::new("coord", "coordinator", cwd.clone());
         coordinator.role = eix_core::ProjectRole::Coordinator;
         let sessions = vec![coordinator];
-        assert_eq!(
-            session_for_cwd(&sessions, &cwd).map(|session| session.id.as_str()),
-            Some("coord")
-        );
+        assert!(session_for_cwd(&sessions, &cwd).is_none());
     }
 }

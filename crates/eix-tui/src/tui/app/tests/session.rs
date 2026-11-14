@@ -23,6 +23,23 @@ fn startup_attaches_the_session_for_the_launch_directory() {
 }
 
 #[test]
+fn startup_creates_a_session_instead_of_opening_the_coordinator() {
+    let cwd = std::env::current_dir().expect("cwd");
+    let mut app = App::new(None);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut coordinator = Session::new("coord", "coordinator · eix", cwd);
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    app.handle_event(
+        Event::Sessions(vec![coordinator], Vec::new(), Vec::new()),
+        &tx,
+    );
+
+    // The coordinator is the only session here, but a bare launch must still
+    // open an ordinary session and leave the coordinator for `/project`.
+    assert!(matches!(rx.try_recv(), Ok(Command::Create { .. })));
+}
+
+#[test]
 fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();

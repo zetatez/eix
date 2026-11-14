@@ -747,29 +747,23 @@ impl App {
     /// Fallback for a workspace with no saved panes: the most recently updated
     /// session bound to this directory. `list_sessions` is newest first.
     ///
-    /// A coordinator is only chosen when the directory has nothing else. It is
-    /// an ordinary session, but the report loop keeps its `updated_at` fresh, so
-    /// preferring it would make a bare launch open the coordinator instead of
-    /// the work the user was last doing.
+    /// A coordinator is never chosen automatically, even when it is the only
+    /// session in the directory. It is an ordinary session the user opens with
+    /// `/project` (or the coordinator picker), but its report loop keeps
+    /// `updated_at` fresh and its conversation routes work instead of doing
+    /// it. A launch must land on a session, so with no worker the caller
+    /// creates a fresh one.
     pub(super) fn last_session_for_cwd(&self) -> Option<usize> {
         match std::env::current_dir() {
-            Ok(cwd) => {
-                let candidates: Vec<usize> = self
-                    .sessions
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, session)| !session.is_agent() && session.cwd_matches(&cwd))
-                    .map(|(index, _)| index)
-                    .collect();
-                candidates
-                    .iter()
-                    .copied()
-                    .find(|&index| !self.sessions[index].is_coordinator())
-                    .or_else(|| candidates.first().copied())
-            }
-            // Without a usable launch directory, preserve the previous
-            // "most recent session" fallback.
-            Err(_) => (!self.sessions.is_empty()).then_some(0),
+            Ok(cwd) => self.sessions.iter().position(|session| {
+                !session.is_agent() && !session.is_coordinator() && session.cwd_matches(&cwd)
+            }),
+            // Without a usable launch directory, fall back to the most recent
+            // ordinary session rather than a coordinator.
+            Err(_) => self
+                .sessions
+                .iter()
+                .position(|session| !session.is_agent() && !session.is_coordinator()),
         }
     }
 }

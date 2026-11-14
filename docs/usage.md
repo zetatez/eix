@@ -194,10 +194,12 @@ The complete list is in the `F1` help panel or in `DESIGN.md` (section 19).
 A project coordinator is an ordinary session: it appears in `/sessions` (and `Space o`), it can be
 found by name, and it opens in a pane like any other. The only difference is a `◆` badge in its
 list row and its pane title. `/project` is a shortcut that opens that coordinator pane for the
-project of the session you are looking at — it is not a separate page. `/tasks` is the routed task
-board: `r` dispatches the selected task, `x` cancels it. Which sessions and tasks belong to a
-project is decided by its root directory — a git repository's main work tree, or the directory
-itself when it is not a repository. `DESIGN-projects.md` explains the model.
+project of the session you are looking at — it is not a separate page. A new session or a bare
+`eix` launch never starts on the coordinator: even when it is the only session in the directory,
+the client opens a normal session and leaves the coordinator to `/project` (or `Space p`). `/tasks`
+is the routed task board: `r` dispatches the selected task, `x` cancels it. Which sessions and
+tasks belong to a project is decided by its root directory — a git repository's main work tree, or
+the directory itself when it is not a repository. `DESIGN-projects.md` explains the model.
 
 ### Approvals and diffs
 
