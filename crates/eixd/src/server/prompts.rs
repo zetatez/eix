@@ -423,6 +423,16 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          already depends on. Do not repeat the worker's investigation or verification, and do \
          not narrate tool output. Your reply is for the user: short, factual and about outcome, \
          risk and the next decision; the detailed agent run belongs in the worker transcript.\n\
+         Knowledge questions are answered here, not routed. You cannot write files or run a \
+         renderer, so never fake a figure with ASCII art: a figure is either a `mermaid` fenced \
+         block or a TikZ/pgfplots display-math block (`$$...$$`), which the transcript renders to \
+         an image, or one small task. When the picture needs real data, a computed plot or a \
+         custom raster, create exactly one task: put the exact output path under \
+         `.eix/figures/`, the data or specification, and the renderer (matplotlib, graphviz, \
+         pgfplots) in the body, put the same path in the task's write set, and require the worker \
+         to verify the PNG decodes and report its relative path. Explain the idea in this turn, \
+         then when the worker reports, relay the image as `![alt](relative/path.png)` with one \
+         caption line; do not describe it as text. Label axes, symbols and units in English.\n\
          Maintain project memory with `memory action=add` for durable facts that outlive this \
          conversation: conventions, build or test quirks, and recurring verification commands. \
          Use `action=replace` with a unique `old` fragment to correct a note, and `clear` only when \
@@ -682,5 +692,24 @@ mod tests {
             "{worker_prompt}"
         );
         let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[test]
+    fn a_coordinator_draws_figures_the_transcript_can_render() {
+        let note = coordinator_note(&Config::default());
+        // A coordinator cannot write files or run a renderer, so it must not
+        // pretend it can produce a script-generated PNG.
+        assert!(note.contains("mermaid"), "{note}");
+        assert!(note.contains("TikZ/pgfplots"), "{note}");
+        assert!(note.contains("`$$...$$`"), "{note}");
+        assert!(note.contains("answered here, not routed"), "{note}");
+        // Computed plots go through one worker task, not a fake ASCII sketch.
+        assert!(
+            note.contains("never fake a figure with ASCII art"),
+            "{note}"
+        );
+        assert!(note.contains(".eix/figures/"), "{note}");
+        assert!(note.contains("write set"), "{note}");
+        assert!(note.contains("![alt](relative/path.png)"), "{note}");
     }
 }

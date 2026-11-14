@@ -310,6 +310,12 @@ struct Task {
   截断内容，不用于重复 worker 的调查和验证；协调者的回复面向人并保持简洁，详细的 agent
   运行过程留在 worker transcript 里。协调者 prompt 不列出 `spawn_agent` 的 sub-agents，
   也不注入 available skills 目录：这两项能力不在它的工具面内，列出来只会诱导无效调用。
+  知识类问题由协调者直接回答，不为了配图去建任务；简单的结构关系用 `mermaid` fenced block
+  或 TikZ/pgfplots 的 `$$...$$` display-math block，由 TUI 渲染成图片。需要真实数据、计算图或
+  自定义 raster 时，协调者不写文件也不跑渲染器，而是建**一个**小任务：在 task body 里给出
+  `.eix/figures/` 下的精确输出路径、数据/规格和渲染器，把同一路径放进 write set，要求 worker
+  验证 PNG 可解码并报告相对路径；本轮先解释概念，worker 报告后再用
+  `![alt](relative/path.png)` 转述图片。协调者不默认退化成 ASCII 图。
 - **提交契约可闭环**：`spawn_task` / `route_task` 返回 `{task_id, state, session_id?}`，
   失败返回 `{error: {code, message}}`。容量检查（项目是否有 worker）在落盘之前完成，
   `spawn_task` 失败不留下行；同一标题 + 同一 write set（或同一 `conflict_group` + 同一
