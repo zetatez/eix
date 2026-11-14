@@ -155,8 +155,9 @@ impl Daemon {
             && !tools::command_is_read_only(&args, &session.cwd)
         {
             let output = "The coordinator may run only read-only commands (no redirection except \
-                          /dev/null, no writes, no network, no hidden subcommands). Describe the \
-                          inspection in a task for a worker instead."
+                          /dev/null, no writes, no network, no hidden subcommands, no \
+                          interpreters such as python or node). Use `view_image` for an image; \
+                          describe any other inspection in a task for a worker instead."
                 .to_string();
             self.record_tool_result(session_id, call, false, true, &output, 0)?;
             self.emit_value(

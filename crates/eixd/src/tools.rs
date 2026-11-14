@@ -306,13 +306,15 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .parallel()
         .optional()
         .chat()
-        .planning(),
+        .planning()
+        .shared(),
     ToolSpec::new("web_search")
         .subagent()
         .parallel()
         .optional()
         .chat()
-        .planning(),
+        .planning()
+        .shared(),
     ToolSpec::new("lsp_diagnostics").subagent().optional(),
     ToolSpec::new("spawn_agent").optional(),
     // Only a project coordinator routes work; the schema is filtered out of
@@ -403,7 +405,18 @@ pub fn coordinator_definitions_for(asks: bool) -> Arc<[ToolDefinition]> {
                     definitions()
                         .iter()
                         .filter(|tool| is_coordinator_tool(&tool.function.name))
-                        .cloned(),
+                        .cloned()
+                        .map(|mut tool| {
+                            // The coordinator's shell is a read-only inspection
+                            // surface, not the worker shell. Say so in the schema
+                            // it actually receives; the gate rejects interpreters
+                            // and writes, and the model should not try them.
+                            if tool.function.name == "exec_command" {
+                                tool.function.description =
+                                    COORDINATOR_EXEC_DESCRIPTION.to_string();
+                            }
+                            tool
+                        }),
                 )
                 .filter(|tool| asks || tool.function.name != "request_user_input")
                 .collect::<Vec<_>>()
@@ -412,6 +425,14 @@ pub fn coordinator_definitions_for(asks: bool) -> Arc<[ToolDefinition]> {
     });
     Arc::clone(&variants[usize::from(asks)])
 }
+
+/// What a coordinator's `exec_command` schema says. The handler is shared with
+/// workers, but a coordinator's shell is a read-only inspection surface.
+const COORDINATOR_EXEC_DESCRIPTION: &str =
+    "Run one proven read-only filesystem or git command for inspection (ls, cat, head, rg, git \
+     status, git diff). The coordinator cannot write, redirect (except /dev/null), use the \
+     network, or start an interpreter such as python, node or `sh -c`; those calls are denied. \
+     Inspect an image with `view_image`; route any other check to a worker task.";
 
 /// Schemas only a coordinator ever sees.
 fn coordinator_only_definitions() -> Vec<ToolDefinition> {
@@ -4266,6 +4287,8 @@ mod tests {
             "search_workspace",
             "view_image",
             "exec_command",
+            "web_fetch",
+            "web_search",
             "memory",
         ] {
             assert!(
@@ -4286,6 +4309,16 @@ mod tests {
                 "{forbidden} must not reach a coordinator: {names:?}"
             );
         }
+        // Its shell schema must describe the restricted surface, or the model
+        // assumes the worker shell and tries interpreters that the gate denies.
+        let coordinator_tools = coordinator_definitions_for(true);
+        let exec = coordinator_tools
+            .iter()
+            .find(|tool| tool.function.name == "exec_command")
+            .expect("coordinator exec_command");
+        assert!(exec.function.description.contains("read-only"));
+        assert!(exec.function.description.contains("interpreter"));
+        assert!(exec.function.description.contains("view_image"));
         // The routing tools are coordinator-only; shared helpers, the read-only
         // inspection tools, the read-only shell and memory stay callable
         // elsewhere, so the guard list and the schema list cannot be confused.

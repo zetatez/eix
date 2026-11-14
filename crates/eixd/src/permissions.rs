@@ -1489,6 +1489,24 @@ mod tests {
     }
 
     #[test]
+    fn plan_mode_allows_read_only_web_lookups() {
+        // A coordinator runs in Plan mode and answers questions itself, so web
+        // reads must not turn into approval cards: only shell network is refused.
+        let config = config();
+        for (tool, args) in [
+            ("web_search", json!({"query": "riemann hypothesis"})),
+            ("web_fetch", json!({"url": "https://example.com"})),
+        ] {
+            let decision = decide(tool, &args, cwd(), &config, SessionMode::Plan, &[], false);
+            assert_eq!(
+                decision.action,
+                PermissionAction::Allow,
+                "{tool}: {decision:?}"
+            );
+        }
+    }
+
+    #[test]
     fn withheld_secrets_cannot_enter_network_shell_or_mcp_calls() {
         let config = config();
         let placeholder = "{{eix_secret_deadbeef}}";
