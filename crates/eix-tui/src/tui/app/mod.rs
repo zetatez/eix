@@ -1978,19 +1978,107 @@ struct PendingInput {
     editing: bool,
 }
 
-/// The step a worker is on, as the coordinator's tile shows it.
-///
-/// Only the newest tool call matters: it is what the worker is doing now. The
-/// start time keeps the tile honest when the call has been running for a while
-/// without finishing, and `done` stops the elapsed clock once the result lands.
+/// One recent step in a worker's live activity.
 #[derive(Debug, Clone)]
-struct WorkerActivity {
+struct WorkerStep {
+    /// The call this step tracked, so a late result can match it.
     call_id: String,
     /// One-line tool summary, already rendered for humans.
     summary: String,
     started: Instant,
     /// `None` while the call runs, `Some(ok)` once its result arrived.
     done: Option<bool>,
+}
+
+/// The live view of one worker, as the coordinator's tile shows it.
+///
+/// A worker with no pane still streams its turn, so the strip keeps the last
+/// few steps and the tail of its reasoning. Both are bounded: a long turn must
+/// not grow this map without limit just because the tile shows one line.
+#[derive(Debug, Clone, Default)]
+struct WorkerActivity {
+    /// Recent steps, oldest first.
+    steps: VecDeque<WorkerStep>,
+    /// Tail of the reasoning stream, shown while no call is running.
+    thinking: String,
+}
+
+/// Steps kept per worker. The tile shows the last two calls, so a couple of
+/// older ones stay for the moment a running call's result arrives late.
+const WORKER_ACTIVITY_STEPS: usize = 6;
+
+/// Characters of reasoning kept per worker. The tile renders one line, and the
+/// full text remains in the worker's own transcript.
+const WORKER_THINKING_TAIL: usize = 480;
+
+impl WorkerActivity {
+    /// Record a tool call that just started. Reasoning before a call is done:
+    /// the call is now the step the worker is on.
+    fn start_call(&mut self, call_id: String, summary: String) {
+        self.thinking.clear();
+        self.steps.push_back(WorkerStep {
+            call_id,
+            summary,
+            started: Instant::now(),
+            done: None,
+        });
+        while self.steps.len() > WORKER_ACTIVITY_STEPS {
+            self.steps.pop_front();
+        }
+    }
+
+    /// Mark the matching call finished. A late result from an older parallel
+    /// call must not close the step now running.
+    fn finish_call(&mut self, call_id: &str, ok: bool) {
+        if let Some(step) = self
+            .steps
+            .iter_mut()
+            .rev()
+            .find(|step| step.call_id == call_id && step.done.is_none())
+        {
+            step.done = Some(ok);
+        }
+    }
+
+    /// Append streaming reasoning, keeping only the tail the tile can use.
+    fn push_thinking(&mut self, delta: &str) {
+        self.thinking.push_str(delta);
+        if self.thinking.len() > WORKER_THINKING_TAIL {
+            let mut cut = self.thinking.len() - WORKER_THINKING_TAIL;
+            while cut < self.thinking.len() && !self.thinking.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.thinking.drain(..cut);
+        }
+    }
+
+    /// The tile's activity rows, newest last.
+    ///
+    /// The newest call is the current step; a finished one keeps its status.
+    /// Reasoning is shown only when nothing is running, because a call is the
+    /// more useful answer to "what is it doing now".
+    fn lines(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let start = self.steps.len().saturating_sub(2);
+        for step in self.steps.iter().skip(start) {
+            let status = match step.done {
+                None => format!(" · {}", short_elapsed(step.started.elapsed().as_secs())),
+                Some(true) => " · done".to_string(),
+                Some(false) => " · failed".to_string(),
+            };
+            lines.push(format!("{}{status}", step.summary));
+        }
+        if lines.len() < 3 && !self.thinking.trim().is_empty() {
+            let text = self
+                .thinking
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!("thinking: {text}"));
+        }
+        lines.truncate(3);
+        lines
+    }
 }
 
 impl PendingInput {

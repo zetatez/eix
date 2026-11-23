@@ -1046,10 +1046,27 @@ impl App {
             self.status = "cannot close the last pane".into();
             return None;
         }
-        let removed = self.views.remove(self.focused);
-        self.focused = self.focused.min(self.views.len().saturating_sub(1));
+        let removed = self.close_pane(self.focused);
+        if removed.is_some() {
+            self.status = "pane closed".into();
+        }
+        removed
+    }
+
+    /// Close the pane at `index` without moving focus to a different session
+    /// unless that pane was the focused one. The coordinator's worker tiles use
+    /// this to toggle a worker pane without disturbing the pane being read.
+    pub(super) fn close_pane(&mut self, index: usize) -> Option<String> {
+        if self.views.len() <= 1 || index >= self.views.len() {
+            return None;
+        }
+        let removed = self.views.remove(index);
+        if self.focused > index {
+            self.focused -= 1;
+        } else if self.focused == index {
+            self.focused = self.focused.min(self.views.len().saturating_sub(1));
+        }
         self.sync_selected_to_focus();
-        self.status = "pane closed".into();
         Some(removed.session.id)
     }
 

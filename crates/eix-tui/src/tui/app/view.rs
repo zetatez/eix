@@ -883,20 +883,15 @@ impl App {
                 let asked = self.inputs.contains_key(&session.id);
                 let attention = approval.is_some() || asked;
                 let detail = if let Some(approval) = approval {
-                    format!("awaiting approval: {}", approval.summary)
+                    vec![format!("awaiting approval: {}", approval.summary)]
                 } else if asked {
-                    "awaiting input".to_string()
+                    vec!["awaiting input".to_string()]
                 } else if let Some(activity) = self.worker_activity.get(&session.id) {
-                    let elapsed = activity.started.elapsed().as_secs();
-                    match activity.done {
-                        None => format!("{} · {}", activity.summary, short_elapsed(elapsed)),
-                        Some(true) => format!("{} · done", activity.summary),
-                        Some(false) => format!("{} · failed", activity.summary),
-                    }
+                    activity.lines()
                 } else if running > 0 {
-                    "thinking…".to_string()
+                    vec!["thinking…".to_string()]
                 } else {
-                    "queued".to_string()
+                    vec!["queued".to_string()]
                 };
                 Some(crate::tui::widgets::blocks::WorkerTile {
                     session_id: session.id.clone(),
@@ -1673,15 +1668,9 @@ mod worker_strip_tests {
             Some("prj"),
         )];
         let mut app = coordinator_app(&workers);
-        app.worker_activity.insert(
-            "aaaaaaaa1111".into(),
-            WorkerActivity {
-                call_id: "call-1".into(),
-                summary: "apply_patch src/lib.rs".into(),
-                started: Instant::now(),
-                done: None,
-            },
-        );
+        let mut activity = WorkerActivity::default();
+        activity.start_call("call-1".into(), "apply_patch src/lib.rs".into());
+        app.worker_activity.insert("aaaaaaaa1111".into(), activity);
         let buffer = render(&mut app, 90, 24);
         let (tile, _) = app.worker_tile_areas.first().cloned().expect("a tile");
         assert_eq!(
@@ -1726,6 +1715,83 @@ mod worker_strip_tests {
             &tx,
         );
         assert_eq!(app.worker_tile_hover.as_deref(), Some(id.as_str()));
+    }
+
+    #[test]
+    fn a_worker_tile_shows_recent_steps_and_the_thinking_tail() {
+        let workers = vec![worker(
+            "aaaaaaaa1111",
+            "alpha",
+            SessionStatus::Running,
+            Some("prj"),
+        )];
+        let mut app = coordinator_app(&workers);
+        let mut activity = WorkerActivity::default();
+        activity.start_call("call-1".into(), "rg parse_ crates".into());
+        activity.finish_call("call-1", true);
+        activity.push_thinking(&"I should read the parser next, then patch it. ".repeat(20));
+        app.worker_activity.insert("aaaaaaaa1111".into(), activity);
+        let buffer = render(&mut app, 90, 24);
+        let strip: String = (1..7).map(|y| row_text(&buffer, y)).collect();
+        // The tile keeps the finished call and the reasoning that follows it,
+        // instead of collapsing to one activity line.
+        assert!(strip.contains("rg parse_ crates"), "{strip:?}");
+        assert!(strip.contains("done"), "{strip:?}");
+        assert!(strip.contains("thinking:"), "{strip:?}");
+        assert!(strip.contains("read the parser"), "{strip:?}");
+    }
+
+    #[test]
+    fn clicking_a_worker_tile_toggles_its_pane() {
+        let workers = vec![worker(
+            "aaaaaaaa1111",
+            "alpha",
+            SessionStatus::Running,
+            Some("prj"),
+        )];
+        let mut app = coordinator_app(&workers);
+        app.views
+            .push(SessionView::new(workers[0].clone(), Vec::new()));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _ = render(&mut app, 90, 24);
+        let (rect, id) = app.worker_tile_areas.first().cloned().expect("a tile");
+        assert_eq!(app.views.len(), 2, "the worker starts open");
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+        );
+        assert_eq!(
+            app.views.len(),
+            1,
+            "the second click closes the worker pane"
+        );
+        assert_eq!(app.views[0].session.id, "coord0001");
+        assert!(rx.try_recv().is_err(), "closing must not attach anything");
+
+        // The next click opens it again as a new pane.
+        let _ = render(&mut app, 90, 24);
+        let (rect, _) = app.worker_tile_areas.first().cloned().expect("a tile");
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+        );
+        assert_eq!(
+            app.pending_attach
+                .as_ref()
+                .map(|pending| pending.session_id.as_str()),
+            Some(id.as_str())
+        );
+        assert!(matches!(rx.try_recv(), Ok(Command::Attach(session)) if session == id));
     }
 
     #[test]

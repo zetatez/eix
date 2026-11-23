@@ -3,25 +3,19 @@
 use super::*;
 
 impl App {
-    /// Track the newest tool call of every session for the worker tiles.
+    /// Track the live steps of every session for the worker tiles.
     ///
     /// The daemon broadcasts every session's events, so a worker with no pane
     /// open still reports its current step. Matching `call_id` keeps a late
-    /// result from an older parallel call from overwriting the step now
-    /// running.
+    /// result from an older parallel call from closing the step now running.
     fn note_worker_activity(&mut self, event: &SessionEvent) {
         match event.kind {
             EventKind::ToolCall => {
                 if let Ok(call) = serde_json::from_value::<ToolCallPayload>(event.payload.clone()) {
-                    self.worker_activity.insert(
-                        event.session_id.clone(),
-                        WorkerActivity {
-                            call_id: call.call_id,
-                            summary: tool_call_summary(&call.tool, &call.arguments),
-                            started: Instant::now(),
-                            done: None,
-                        },
-                    );
+                    self.worker_activity
+                        .entry(event.session_id.clone())
+                        .or_default()
+                        .start_call(call.call_id, tool_call_summary(&call.tool, &call.arguments));
                 }
             }
             EventKind::ToolResult => {
@@ -29,14 +23,32 @@ impl App {
                     serde_json::from_value::<ToolResultPayload>(event.payload.clone())
                 {
                     if let Some(activity) = self.worker_activity.get_mut(&event.session_id) {
-                        if activity.call_id == result.call_id {
-                            activity.done = Some(result.ok);
-                        }
+                        activity.finish_call(&result.call_id, result.ok);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// Feed a worker's streamed reasoning into its tile.
+    ///
+    /// Deltas for a session with no pane currently fall through to the view
+    /// lookup and are dropped. Capture the tail first so the coordinator's
+    /// strip can show what a worker is thinking before it calls a tool; the
+    /// full text still lives in the worker's transcript.
+    fn note_worker_delta(&mut self, session_id: &str, reasoning: bool, delta: &str) {
+        if !reasoning {
+            // Visible text means the answer started; the thinking step is over.
+            if let Some(activity) = self.worker_activity.get_mut(session_id) {
+                activity.thinking.clear();
+            }
+            return;
+        }
+        self.worker_activity
+            .entry(session_id.to_string())
+            .or_default()
+            .push_thinking(delta);
     }
 
     pub(super) fn notification(
@@ -577,6 +589,9 @@ impl App {
             "message.delta" | "reasoning.delta" => {
                 let reasoning = notification.method == "reasoning.delta";
                 if let Ok(delta) = serde_json::from_value::<DeltaParams>(notification.params) {
+                    // A worker with no pane still streams; keep its tile live
+                    // before the view lookup below drops the delta.
+                    self.note_worker_delta(&delta.session_id, reasoning, &delta.delta);
                     // Children usually have no pane of their own, but their
                     // thinking belongs in the parent's card. Fall through so
                     // an open child pane still updates its own stream.

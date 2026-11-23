@@ -40,9 +40,9 @@ pub struct WorkerTile {
     pub busy: bool,
     /// Whether the worker is waiting on the user (approval or question).
     pub attention: bool,
-    /// What the worker is doing now: the current tool, elapsed time or the
-    /// approval it is blocked on. Clipped to the tile when drawn.
-    pub detail: String,
+    /// What the worker is doing now: recent calls, elapsed time, the reasoning
+    /// tail or the approval it is blocked on. Each line is clipped to the tile.
+    pub detail: Vec<String>,
 }
 
 impl WorkerTile {
@@ -73,7 +73,14 @@ impl WorkerTile {
         }
         let pad = inner.saturating_sub(glyphs::width(&text) + glyphs::width(&counts));
         let mut lines = vec![format!("{text}{}{counts}", " ".repeat(pad))];
-        lines.extend(wrap(&self.detail, inner, TILE_CONTENT_ROWS - 1));
+        let room = TILE_CONTENT_ROWS - 1;
+        for detail in &self.detail {
+            if lines.len() - 1 >= room {
+                break;
+            }
+            let remaining = room - (lines.len() - 1);
+            lines.extend(wrap(detail, inner, remaining));
+        }
         lines.resize(TILE_CONTENT_ROWS, String::new());
         lines
     }
@@ -194,7 +201,7 @@ mod tests {
             queued,
             busy: running > 0,
             attention: false,
-            detail: "cargo test · 3s".into(),
+            detail: vec!["cargo test · 3s".into()],
         }
     }
 
@@ -280,7 +287,7 @@ mod tests {
     fn a_tile_is_six_rows_tall_and_shows_four_content_rows() {
         let mut worker = tile("abcd1234", 1, 0);
         worker.detail =
-            "apply_patch crates/eix-tui/src/tui/widgets/blocks.rs and run cargo test".into();
+            vec!["apply_patch crates/eix-tui/src/tui/widgets/blocks.rs and run cargo test".into()];
         let lines = worker.lines(12);
         assert_eq!(TILE_HEIGHT, 6, "four content rows plus two borders");
         assert_eq!(lines.len(), TILE_CONTENT_ROWS);

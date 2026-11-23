@@ -318,11 +318,21 @@ impl App {
         if matches!(mouse.kind, MouseEventKind::Moved) {
             self.worker_tile_hover = self.worker_tile_at(x, y);
         }
-        // A click on a coordinator's worker tile opens that worker in a new
-        // pane, like clicking a subagent card opens the child session.
+        // A click on a coordinator's worker tile toggles that worker: an open
+        // pane closes, so the same control both opens and dismisses the live
+        // transcript. The coordinator pane stays, so no click can empty the
+        // layout.
         if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
             if let Some(session_id) = self.worker_tile_at(x, y) {
-                self.open_or_focus_session_id(session_id, tx);
+                if let Some(index) = self.open_session(&session_id) {
+                    if self.close_pane(index).is_some() {
+                        self.status = "worker pane closed".into();
+                    } else {
+                        self.focus_pane(index);
+                    }
+                } else {
+                    self.open_or_focus_session_id(session_id, tx);
+                }
                 return;
             }
         }
