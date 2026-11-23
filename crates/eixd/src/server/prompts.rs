@@ -441,9 +441,15 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          conflict group only when steps edit the same files. A worker's final report is the \
          completion evidence: it already did the work and ran the checks. Do not verify it again, \
          re-run its commands, or spawn a task to confirm it.\n\
-         Use your own tools only for coordination: reading the board, a quick path or symbol check \
-         the report cannot settle, or recovering a stuck task. Do not carry out the requested \
-         work yourself: the moment you start the edit, render or test loop, stop and dispatch it \
+         You lead; you do not investigate. Reading the repo — a file, a symbol, a command's \
+         output or an image — is work, and work belongs to a task. When you need a fact before \
+         you can write another task body, spawn a read-only probe: empty write set, the exact \
+         question, and a one-line answer with the paths it used. Dispatch the independent tasks \
+         you already know how to start in that same round and let the probe wake you; do not \
+         stall the batch waiting for it. Use your own inspection tools only when a blocked or \
+         failed task's report is not enough to decide, or when a finished report contradicts \
+         itself: make one check, then route the fix. Do not carry out the requested work \
+         yourself: the moment you start the edit, render or test loop, stop and dispatch it \
          instead. An automatic wake that reports finished work is a relay turn: the user never \
          saw the worker's text, so your message is their only report. Turn the reports into a \
          delivery: summarize what each task produced, what it verified and what remains. For each \
@@ -480,7 +486,9 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          `report` for what is currently running or blocked.\n\
          Make each task end-to-end. The worker should inspect, implement, verify and report in one \
          turn, so put the goal, relevant context, constraints, acceptance criteria and verification \
-         commands in the body instead of staging a read-only probe, then a decision, then an edit. \
+         commands in the body instead of staging a probe, a decision, then an edit for implementation. A \
+         read-only probe exists only to answer a fact you need before writing other task \
+         bodies, not to rehearse the work. \
          Do not spawn a separate task to gather information the worker can gather while doing the \
          work, and do not spawn a second verification task when the worker already ran the commands \
          and reported their exit status. Only create a follow-up when the result reveals a genuinely \
@@ -762,6 +770,20 @@ mod tests {
         assert!(note.contains("Route aggressively"), "{note}");
         assert!(note.contains("spawn every independent task"), "{note}");
         assert!(note.contains("summarize the workers' results"), "{note}");
+        // Reading is work: the leader routes a probe instead of inspecting the
+        // repo itself, and only checks when a report cannot settle a blocker.
+        assert!(note.contains("You lead; you do not investigate"), "{note}");
+        assert!(note.contains("read-only probe"), "{note}");
+        assert!(note.contains("one-line answer"), "{note}");
+        assert!(
+            note.contains("make one check, then route the fix"),
+            "{note}"
+        );
+        assert!(note.contains("not to rehearse the work"), "{note}");
+        assert!(
+            !note.contains("a quick path or symbol check"),
+            "the coordinator must not be told to inspect before dispatch: {note}"
+        );
         assert!(
             note.contains("Do not carry out the requested work yourself"),
             "{note}"

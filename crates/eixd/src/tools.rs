@@ -414,7 +414,10 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
                     "Create a task in this project and dispatch it to a worker session. Write an \
                      end-to-end task: the worker inspects, implements, verifies and reports in one \
                      turn. Do not split discovery and implementation into separate tasks, and do \
-                     not create a second task just to verify work whose commands already ran. \
+                     not create a second task just to verify work whose commands already ran. A \
+                     read-only probe is the exception: empty write set, one precise question, and \
+                     a one-line answer; use it when the answer gates what you dispatch, not to \
+                     rehearse the work. \
                      Returns `{task_id, state}`; the task id is what `route_task` and `cancel_task` \
                      take. Creating a task with the same title and write set, or the same group and \
                      write set, as unfinished work returns that task instead of adding a duplicate. \
@@ -4290,6 +4293,23 @@ mod tests {
         assert!(!coordinator_definitions_for(true, false)
             .iter()
             .any(|tool| tool.function.name == "request_user_input"));
+    }
+
+    #[test]
+    fn spawn_task_schema_offers_a_read_only_probe() {
+        // Reading the repo is work the coordinator routes. If the schema only
+        // forbids splitting discovery from implementation, the leader reads a
+        // path itself and its context fills with file contents instead.
+        let spawn = coordinator_definitions_for(true, true)
+            .iter()
+            .find(|tool| tool.function.name == "spawn_task")
+            .cloned()
+            .expect("spawn_task schema");
+        let description = &spawn.function.description;
+        assert!(description.contains("read-only probe"), "{description}");
+        assert!(description.contains("empty write set"), "{description}");
+        assert!(description.contains("one-line answer"), "{description}");
+        assert!(description.contains("not to rehearse"), "{description}");
     }
 
     #[test]
