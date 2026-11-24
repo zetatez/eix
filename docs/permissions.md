@@ -77,7 +77,7 @@ The sandbox applies to `exec_command` only and is configured under `[tools]`:
 | Field | Default | Meaning |
 | --- | --- | --- |
 | `sandbox` | `"auto"` | `auto` uses bubblewrap when present and runs directly otherwise; `required` fails without a sandbox; `off` disables it |
-| `sandbox_network` | `false` | Whether the sandbox may reach the network |
+| `sandbox_network` | `true` | Whether the sandbox may reach the network; `false` runs it with `--unshare-net`, so `exec_command` has no outbound connectivity |
 | `sandbox_read_paths` | tool caches | Extra read-only mounts, `~` supported; the whole home directory is not mounted by default |
 | `sandbox_writable_roots` | empty | Extra writable paths, resolved relative to the workspace; the workspace itself is always writable |
 | `sandbox_protected_paths` | `.git`, `.eix`, `.agents`, `.codex`, `.aws`, `.ssh` | Workspace paths re-bound read-only after the workspace, so a command cannot rewrite repo metadata or credentials |

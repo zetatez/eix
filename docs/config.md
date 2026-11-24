@@ -234,7 +234,7 @@ auto_apply_workspace_edits = true
 command_timeout_secs = 60
 max_parallel_subagents = 32
 sandbox = "auto"
-sandbox_network = false
+sandbox_network = true
 snapshots = true
 
 [[tools.rules]]
@@ -252,7 +252,7 @@ action = "deny"
 | `max_parallel_subagents`     | `32`         | One of 2, 4, 8, 16, 32, 64, 128, 256                       |
 | `sandbox`                    | `auto`       | `auto` (bwrap when present), `required`, `off`             |
 | `approval`                   | `auto`       | `auto` (the mode decides), `ask` (always card), `deny`     |
-| `sandbox_network`            | `false`      | Let sandboxed commands reach the network                   |
+| `sandbox_network`            | `true`       | Let sandboxed commands reach the network; `false` jails them |
 | `snapshots`                  | `true`       | Rollback snapshots before mutating tools                   |
 | `sandbox_read_paths`         | tool caches  | Read-only mounts, `~` supported; add toolchain caches here |
 | `sandbox_writable_roots`     | empty        | Extra writable paths                                       |

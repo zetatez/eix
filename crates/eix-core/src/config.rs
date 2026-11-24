@@ -731,6 +731,11 @@ pub struct ToolsConfig {
     /// `auto` (the default) leaves the mode in charge.
     pub approval: ApprovalPolicy,
     /// Allow network access inside the sandbox.
+    ///
+    /// On by default so a sandboxed command can reach the network out of the
+    /// box; the namespace is still isolated from the host, and `deny` rules and
+    /// the secret-exfiltration guard apply on top. Set `false` to restore a
+    /// `--unshare-net` jail with no outbound connectivity.
     pub sandbox_network: bool,
     /// Paths mounted read-only in the sandbox. `~` is expanded. The whole
     /// home directory is not mounted by default; list toolchain caches here.
@@ -836,7 +841,7 @@ impl Default for ToolsConfig {
             max_parallel_subagents: DEFAULT_MAX_PARALLEL_SUBAGENTS,
             sandbox: SandboxMode::Auto,
             approval: ApprovalPolicy::Auto,
-            sandbox_network: false,
+            sandbox_network: true,
             sandbox_read_paths: vec![
                 "~/.cargo".to_string(),
                 "~/.rustup".to_string(),
@@ -4448,9 +4453,14 @@ fn sanitize_project_layer(layer: &mut toml::Value, warnings: &mut Vec<String>) {
                 ));
             }
         }
+        // Tightening is always allowed; widening is not. The trusted default is
+        // already on, so a project asking for `true` adds nothing and is dropped
+        // rather than forced off, which would silently narrow a global choice.
         if tools.get("sandbox_network").and_then(toml::Value::as_bool) == Some(true) {
-            tools.insert("sandbox_network".into(), toml::Value::Boolean(false));
-            warnings.push("project config cannot enable sandbox_network; forced false".into());
+            tools.remove("sandbox_network");
+            warnings.push(
+                "project config cannot widen sandbox_network; the trusted setting applies".into(),
+            );
         }
         // A project may tighten the approval policy (`ask`/`deny`) but not
         // loosen it: `auto` would let an untrusted checkout undo a global
@@ -6877,7 +6887,9 @@ pi = true
         let config = Config::load_for(None, &root).expect("project config");
         assert!(config.plugins.is_empty());
         assert_eq!(config.tools.sandbox, SandboxMode::Auto);
-        assert!(!config.tools.sandbox_network);
+        // A project layer may keep the trusted default but never add reach it
+        // does not already have; the default is on, so this stays on.
+        assert!(config.tools.sandbox_network);
         assert!(!config
             .tools
             .sandbox_read_paths
@@ -7287,7 +7299,9 @@ pi = true
     fn tools_sandbox_defaults_and_parses() {
         let default = Config::default();
         assert_eq!(default.tools.sandbox, SandboxMode::Auto);
-        assert!(!default.tools.sandbox_network);
+        // Network inside the sandbox is on by default so a sandboxed command
+        // can reach the network out of the box; `--unshare-net` is opt-in.
+        assert!(default.tools.sandbox_network);
         assert!(default
             .tools
             .sandbox_read_paths

@@ -169,6 +169,22 @@ pub fn assess_tool(
                 );
                 risk.hard_deny = true;
             }
+            // A call that asks the jail for network access only widens it when
+            // the configured jail has the network closed; otherwise the request
+            // is a no-op and must not raise a card. `High` is what reaches the
+            // unruled-ask path: at `Medium` a sandboxed build command would
+            // still fit the `ExecSandboxed` arm and run with the connectivity it
+            // asked for. Explicit allow/deny rules are matched before this and
+            // still win; otherwise the approval policy decides.
+            if !config.tools.sandbox_network
+                && crate::tools::command_options(args).additional_network
+            {
+                risk.add(
+                    RiskCategory::Network,
+                    RiskLevel::High,
+                    "the call asks the sandbox for network access".to_string(),
+                );
+            }
             risk
         }
         "write_stdin" => {
@@ -1731,5 +1747,88 @@ mod tests {
             false,
         );
         assert_eq!(auto.action, PermissionAction::Ask, "{auto:?}");
+    }
+
+    /// A call that asks the jail for network access must not slide through the
+    /// sandboxed-build arm: it is risk-`High`, so the policy has to answer it.
+    #[test]
+    fn a_call_that_lifts_sandbox_network_is_not_auto_sandboxed() {
+        // Model the jail whose network is closed, which is the only state in
+        // which a per-call lift actually widens anything.
+        let mut config = config();
+        config.tools.sandbox_network = false;
+        let plain = json!({"cmd": "cargo test"});
+        let lifts = json!({
+            "cmd": "cargo test",
+            "additional_permissions": {"network": {"enabled": true}},
+        });
+        // Without the lift, Build keeps the existing sandboxed path.
+        let sandboxed = decide(
+            "exec_command",
+            &plain,
+            cwd(),
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(sandboxed.action, PermissionAction::Sandbox, "{sandboxed:?}");
+        // With it, the request reaches the unruled-ask path instead.
+        let asked = decide(
+            "exec_command",
+            &lifts,
+            cwd(),
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(asked.action, PermissionAction::Ask, "{asked:?}");
+        assert!(asked.risk.categories.contains(&RiskCategory::Network));
+
+        // `full` allows it, as it does for any other unruled ask.
+        let full = decide(
+            "exec_command",
+            &lifts,
+            cwd(),
+            &config,
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(full.action, PermissionAction::Allow, "{full:?}");
+
+        // When the jail already has the network open the request is a no-op, so
+        // it must stay on the ordinary sandboxed path instead of raising a card.
+        let mut already_open = config.clone();
+        already_open.tools.sandbox_network = true;
+        let noop = decide(
+            "exec_command",
+            &lifts,
+            cwd(),
+            &already_open,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(noop.action, PermissionAction::Sandbox, "{noop:?}");
+
+        // An explicit deny still refuses it, whatever the mode says.
+        let mut denied = config;
+        denied.tools.rules = vec![PermissionRule {
+            tool: "exec_command".into(),
+            action: PermissionAction::Deny,
+            ..PermissionRule::default()
+        }];
+        let refused = decide(
+            "exec_command",
+            &lifts,
+            cwd(),
+            &denied,
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(refused.action, PermissionAction::Deny, "{refused:?}");
     }
 }

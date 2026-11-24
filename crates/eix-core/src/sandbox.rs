@@ -327,6 +327,101 @@ mod tests {
     }
 
     #[test]
+    fn the_network_flag_never_touches_the_mounts() {
+        // The flag only adds or omits `--unshare-net`; filesystem isolation is
+        // identical either way, so opening the network cannot widen file reach.
+        let open = text(&bwrap_args(
+            Path::new("/w"),
+            Path::new("/w"),
+            true,
+            &[],
+            &[],
+            &[],
+        ));
+        let closed = text(&bwrap_args(
+            Path::new("/w"),
+            Path::new("/w"),
+            false,
+            &[],
+            &[],
+            &[],
+        ));
+        assert!(!open.iter().any(|arg| arg == "--unshare-net"), "{open:?}");
+        assert!(
+            closed.iter().any(|arg| arg == "--unshare-net"),
+            "{closed:?}"
+        );
+        for args in [&open, &closed] {
+            assert!(
+                args.windows(3)
+                    .any(|win| win[0] == "--bind" && win[1] == "/w" && win[2] == "/w"),
+                "workspace stays writable: {args:?}"
+            );
+            assert_eq!(
+                args.iter().filter(|arg| *arg == "--ro-bind-try").count(),
+                READ_ONLY_PATHS.len(),
+                "read-only roots unchanged: {args:?}"
+            );
+        }
+    }
+
+    /// Proves the flag reaches the kernel rather than only the argv: a real
+    /// `bwrap` run reaches a loopback port only while the network is attached.
+    ///
+    /// Skipped (not faked) when bwrap or python3 is missing, since there is then
+    /// no jail to observe.
+    #[test]
+    fn the_network_flag_really_controls_a_tcp_connect() {
+        use std::net::TcpListener;
+
+        if !bwrap_available() {
+            return;
+        }
+        let workspace = std::env::temp_dir().join(format!("eix-netns-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&workspace);
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().expect("addr").port();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let _ = listener.accept();
+            }
+        });
+        // An isolated net namespace keeps only a down loopback interface, so the
+        // connect fails at once instead of waiting for a host timeout.
+        let probe = format!(
+            "import socket\n\
+             s = socket.socket(); s.settimeout(3)\n\
+             try:\n    s.connect(('127.0.0.1', {port})); print('CONNECTED')\n\
+             except Exception:\n    print('BLOCKED')\n"
+        );
+        let run = |network: bool| -> String {
+            let args = bwrap_args(&workspace, &workspace, network, &[], &[], &[]);
+            match std::process::Command::new("bwrap")
+                .args(&args)
+                .arg("--")
+                .arg("python3")
+                .arg("-c")
+                .arg(&probe)
+                .output()
+            {
+                Ok(out) if out.status.success() => {
+                    String::from_utf8_lossy(&out.stdout).trim().to_string()
+                }
+                // bwrap present but unusable here, or no python3 inside it.
+                _ => "SKIP".to_string(),
+            }
+        };
+        let open = run(true);
+        let closed = run(false);
+        let _ = std::fs::remove_dir_all(&workspace);
+        if open == "SKIP" || closed == "SKIP" {
+            return;
+        }
+        assert_eq!(open, "CONNECTED", "an attached network reaches the port");
+        assert_eq!(closed, "BLOCKED", "the closed jail cannot reach the port");
+    }
+
+    #[test]
     fn extra_writable_roots_are_bound() {
         let _ = std::fs::create_dir_all("/tmp/eix-sandbox-test-root");
         let root = PathBuf::from("/tmp/eix-sandbox-test-root");

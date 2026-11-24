@@ -175,7 +175,10 @@ command_timeout_secs = 60
 max_parallel_subagents = 32          # 2/4/8/16/32/64/128/256
 sandbox = "auto"                     # auto | required | off
 approval = "auto"                    # auto | ask | deny; ask keeps a card even in full mode
-sandbox_network = false
+# Let sandboxed commands reach the network. On by default; the namespace stays
+# isolated from the host, and deny rules plus the secret guard still apply.
+# Set false to run with no outbound connectivity (`--unshare-net`).
+sandbox_network = true
 snapshots = true
 # sandbox_read_paths = ["~/.cargo", "~/.rustup", "~/.cache", "~/.npm"]
 # sandbox_writable_roots = ["../shared"]
