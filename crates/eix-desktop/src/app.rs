@@ -458,6 +458,9 @@ pub struct App {
     pub(crate) config: Option<PathBuf>,
     pub connection: Connection,
     pub hello: Option<HelloResult>,
+    /// The sandbox network switch as it actually takes effect, derived from
+    /// the config on connect/reconnect only (never per frame).
+    pub sandbox_net: Option<crate::sandbox_net::SandboxNet>,
     pub sessions: Vec<Session>,
     /// Projects reported by `session.list`. Empty on daemons that predate
     /// projects, in which case the rail groups sessions by working directory.
@@ -528,6 +531,7 @@ impl App {
             config,
             connection: Connection::Connecting,
             hello: None,
+            sandbox_net: None,
             sessions: Vec::new(),
             projects: Vec::new(),
             collapsed_projects: settings
@@ -576,6 +580,12 @@ impl App {
     }
 
     pub fn reconnect(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        self.sandbox_net = Some(crate::sandbox_net::observe(
+            self.config.as_deref(),
+            &cwd,
+            None,
+        ));
         self.backend = Backend::spawn(
             self.endpoint.clone(),
             self.data_dir.clone(),
@@ -1162,6 +1172,17 @@ impl App {
     fn handle_event(&mut self, event: Event, ctx: &egui::Context) {
         match event {
             Event::Hello(hello) => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                // The daemon names the file it actually loaded; prefer that over
+                // this process's own resolution so the display cannot diverge.
+                let daemon_config = (!hello.config_path.trim().is_empty())
+                    .then(|| PathBuf::from(&hello.config_path));
+                let config = daemon_config.or_else(|| self.config.clone());
+                self.sandbox_net = Some(crate::sandbox_net::observe(
+                    config.as_deref(),
+                    &cwd,
+                    Some(hello.started_at_ms),
+                ));
                 self.hello = Some(hello);
                 self.connection = Connection::Ready;
                 self.backend.send(Command::RefreshSessions);

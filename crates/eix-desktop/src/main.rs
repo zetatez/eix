@@ -12,6 +12,7 @@ mod images;
 mod math;
 mod md;
 mod mermaid;
+mod sandbox_net;
 mod settings;
 mod syntax;
 mod terminal;

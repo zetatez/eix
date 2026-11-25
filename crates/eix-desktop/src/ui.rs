@@ -760,6 +760,19 @@ impl App {
                             .map(|hello| format!("eixd {}", hello.version))
                             .unwrap_or_else(|| "connecting…".into());
                         ui.label(RichText::new(version).size(9.5).color(self.theme.dim));
+                        if let Some(net) = self.sandbox_net.as_ref() {
+                            let color = if net.effective {
+                                self.theme.success
+                            } else {
+                                self.theme.danger
+                            };
+                            ui.label(
+                                RichText::new(crate::sandbox_net::headline(net))
+                                    .size(9.5)
+                                    .color(color),
+                            )
+                            .on_hover_text(crate::sandbox_net::describe(net));
+                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
