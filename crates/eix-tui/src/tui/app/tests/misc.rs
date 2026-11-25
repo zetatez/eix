@@ -1066,6 +1066,12 @@ fn a_config_problem_is_reported_before_the_first_frame() {
         base_url: "http://127.0.0.1:1/v1".into(),
         sessions: 0,
         max_parallel_subagents: 1,
+        build: String::new(),
+        config_path: String::new(),
+        config_loaded_at_ms: 0,
+        started_at_ms: 0,
+        exe: String::new(),
+        sha256: String::new(),
     });
     assert!(app.config_problem().is_some(), "hello must not clear it");
 

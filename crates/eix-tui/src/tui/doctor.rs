@@ -26,7 +26,16 @@ pub(crate) enum Row {
     Summary,
     Blank,
     Section(&'static str),
-    Field { label: String, value: String },
+    Field {
+        label: String,
+        value: String,
+    },
+    /// One `ok` / `warn` / `fail` conclusion from `eix doctor`.
+    Verdict {
+        level: &'static str,
+        label: String,
+        message: String,
+    },
     Note(String),
     Warning(String),
 }
@@ -34,6 +43,8 @@ pub(crate) enum Row {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DoctorReport {
     rows: Vec<Row>,
+    /// `warning` rows plus checks that are not `ok`; both need attention.
+    problems: usize,
     warnings: usize,
     label_width: usize,
 }
@@ -60,10 +71,15 @@ impl DoctorReport {
             .collect();
         let mut notes = Vec::new();
         let mut warnings = Vec::new();
+        let mut verdicts = Vec::new();
 
         for line in lines {
             let line = line.trim_end();
             if line.trim().is_empty() {
+                continue;
+            }
+            if let Some((level, label, message)) = split_verdict(line) {
+                verdicts.push((level, label, message));
                 continue;
             }
             if let Some(rest) = line.strip_prefix("warning").and_then(|rest| {
@@ -91,6 +107,19 @@ impl DoctorReport {
         // Build sections explicitly so a section header lands before its rows
         // even when the input interleaves labels from different sections.
         let mut rows = vec![Row::Summary, Row::Blank];
+        if !verdicts.is_empty() {
+            rows.push(Row::Section("checks"));
+            rows.extend(
+                verdicts
+                    .into_iter()
+                    .map(|(level, label, message)| Row::Verdict {
+                        level,
+                        label,
+                        message,
+                    }),
+            );
+            rows.push(Row::Blank);
+        }
         let mut label_width = 0;
         for (name, fields) in buckets {
             if fields.is_empty() {
@@ -118,20 +147,27 @@ impl DoctorReport {
             rows.pop();
         }
 
+        let failed_checks = rows
+            .iter()
+            .filter(|row| matches!(row, Row::Verdict { level, .. } if *level != "ok"))
+            .count();
         Self {
             rows,
+            problems: warnings.len() + failed_checks,
             warnings: warnings.len(),
             label_width: label_width.max(6),
         }
     }
 
     pub(crate) fn summary(&self) -> String {
-        if self.warnings == 0 {
-            "all checks passed".to_string()
-        } else if self.warnings == 1 {
-            "1 warning needs attention".to_string()
-        } else {
-            format!("{} warnings need attention", self.warnings)
+        match self.problems {
+            0 => "all checks passed".to_string(),
+            // Keep the long-standing wording when the only problems are
+            // `warning` lines from the config report.
+            1 if self.warnings == 1 => "1 warning needs attention".to_string(),
+            1 => "1 check needs attention".to_string(),
+            n if n == self.warnings => format!("{n} warnings need attention"),
+            n => format!("{n} checks need attention"),
         }
     }
 
@@ -164,7 +200,7 @@ impl DoctorReport {
         };
         match row {
             Row::Summary => {
-                let (mark, code) = if self.warnings == 0 {
+                let (mark, code) = if self.problems == 0 {
                     (glyphs::pick("✓", "+"), "32")
                 } else {
                     ("!", "33")
@@ -183,6 +219,24 @@ impl DoctorReport {
                     Tone::Danger => paint(value, "31"),
                 };
                 format!("    {}  {value}", paint(&label, "90"))
+            }
+            Row::Verdict {
+                level,
+                label,
+                message,
+            } => {
+                let code = match *level {
+                    "ok" => "32",
+                    "warn" => "33",
+                    _ => "31",
+                };
+                let label = pad_label(label, self.label_width);
+                format!(
+                    "{:<4}  {}  {}",
+                    paint(level, code),
+                    paint(&label, "90"),
+                    paint(message, code)
+                )
             }
             Row::Note(text) => format!("    {}", paint(text, "90")),
             Row::Warning(text) => format!("    {} {}", paint("!", "31"), paint(text, "33")),
@@ -241,6 +295,29 @@ impl DoctorReport {
                         ),
                         Span::styled("  ".to_string(), Style::default().fg(palette.muted)),
                         Span::styled(value.clone(), Style::default().fg(color)),
+                    ])
+                }
+                Row::Verdict {
+                    level,
+                    label,
+                    message,
+                } => {
+                    let color = match *level {
+                        "ok" => palette.ok,
+                        "warn" => palette.warn,
+                        _ => palette.danger,
+                    };
+                    Line::from(vec![
+                        Span::styled(
+                            format!("{level:<4} "),
+                            Style::default().fg(color).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::styled(
+                            pad_label(label, self.label_width),
+                            Style::default().fg(palette.muted),
+                        ),
+                        Span::styled("  ".to_string(), Style::default().fg(palette.muted)),
+                        Span::styled(message.clone(), Style::default().fg(color)),
                     ])
                 }
                 Row::Note(text) => Line::from(Span::styled(
@@ -306,6 +383,21 @@ fn split_label(line: &str) -> Option<(String, String)> {
         return None;
     }
     Some((label.to_string(), value.to_string()))
+}
+
+/// Recognise `ok  label  message`, `warn ...` and `fail ...`.
+///
+/// The prefix carries the verdict, so it must be followed by whitespace and
+/// then by a label; `okay ...` stays a plain field.
+fn split_verdict(line: &str) -> Option<(&'static str, String, String)> {
+    let (level, rest) = ["ok", "warn", "fail"]
+        .into_iter()
+        .find_map(|level| line.strip_prefix(level).map(|rest| (level, rest)))?;
+    if !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let (label, message) = split_label(rest)?;
+    Some((level, label, message))
 }
 
 fn pad_label(label: &str, width: usize) -> String {
@@ -391,5 +483,36 @@ mod tests {
         let text = report.plain();
         assert!(text.contains("all checks passed"), "{text}");
         assert!(!text.contains("warnings"), "{text}");
+    }
+
+    #[test]
+    fn verdict_lines_render_under_checks_and_drive_the_summary() {
+        let report = DoctorReport::parse(&[
+            "ok    client      0.0.0+347ca84 2026-11-24 protocol 1 /usr/bin/eix".into(),
+            "warn  binary      the daemon reports no build id (older eixd)".into(),
+            "socket /tmp/eix.sock".into(),
+        ]);
+        let text = report.plain();
+        assert!(text.contains("  checks"), "{text}");
+        assert!(
+            text.contains("ok    client  0.0.0+347ca84 2026-11-24 protocol 1 /usr/bin/eix"),
+            "{text}"
+        );
+        assert!(
+            text.contains("warn  binary  the daemon reports no build id (older eixd)"),
+            "{text}"
+        );
+        // A failing check must never sit beside "all checks passed".
+        assert!(text.contains("! 1 check needs attention"), "{text}");
+        assert!(!text.contains("all checks passed"), "{text}");
+        // Verdicts are not swallowed by the field parser.
+        assert!(!text.contains("fiel"), "{text}");
+
+        let clean = DoctorReport::parse(&["ok    daemon      eixd pid 1".into()]);
+        assert!(
+            clean.plain().contains("all checks passed"),
+            "{}",
+            clean.plain()
+        );
     }
 }

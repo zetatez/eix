@@ -309,12 +309,18 @@ Mechanics (directory conventions, rebase-conflict backups, base branch resolutio
 ```sh
 eix status [--json]       # daemon and session summary; --json feeds status bars
 eix pick [--query Q] [--limit N] # id<TAB>name<TAB>status<TAB>cwd, for rofi or fzf
-eix doctor             # config, path, and daemon diagnostics
+eix doctor             # build/handshake/config diagnostics; exits non-zero on warn/fail
 eix doctor --json      # the same diagnostics as structured JSON
 eix sandbox check [--json] # effective sandbox policy, without starting a daemon
 eix completion bash|zsh|fish # print a shell completion script
 eix daemon             # start or attach and print status
 ```
+
+`eix --version` and `eixd --version` print `<version>+<git sha>[-dirty] <build date>`, so two
+installs of the same commit can be told apart. `eix doctor` compares that build id, the protocol
+version and the daemon's config load time with the client, printing one `ok` / `warn` / `fail`
+line per check and exiting `1` when anything needs attention. A `warn config` line means the
+daemon started before the current `config.toml` was written: restart it to apply the file.
 
 ### Non-interactive runs (`eix exec`)
 

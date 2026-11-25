@@ -619,6 +619,8 @@ impl Daemon {
         self.plugins.load(&next).await;
         self.lsp.lock().await.clear();
         self.config.store(Arc::new(next));
+        self.config_loaded_at_ms
+            .store(eix_core::now_ms() as u64, Ordering::Relaxed);
         // Invalidate rendered prompts before the next request can use them.
         self.config_rev.fetch_add(1, Ordering::Relaxed);
         Ok(paths)

@@ -703,6 +703,14 @@ $ eix doctor
 confirm an edit actually took effect:
 
 ```text
+ok    client      0.1.0+347ca84 2026-11-24 protocol 1 /usr/local/bin/eix
+ok    daemon      eixd 0.1.0+347ca84 2026-11-24 pid 139980 on /run/user/1000/eix.sock
+ok    protocol    both speak protocol 1
+ok    binary      /usr/local/bin/eixd matches the running daemon
+warn  config      ~/.config/eix/config.toml is newer than the daemon's config load (…); restart the daemon to apply it
+ok    network     sandbox network on from global config or default
+ok    sandbox     bwrap and python3 available
+
 provider <name> · model <id>
 api      <base_url>
 key      present | absent
@@ -711,6 +719,13 @@ compations off (native .eix only)
 context  <budget> tokens · AGENTS.md found · workspace summary on
 daemon   eixd <version> pid <pid> protocol <n>
 ```
+
+The first block is the verdict list: one `ok` / `warn` / `fail` conclusion per check. `client`,
+`daemon`, `protocol` and `binary` compare the two binaries (build id, protocol, path and sha256);
+`config` compares the file's mtime with the moment the daemon loaded it, falling back to the
+process start time from `/proc` for a daemon that does not report one; `network` names the layer
+the effective `sandbox_network` comes from; `sandbox` checks `bwrap` and `python3`. The command
+exits `1` when any check is not `ok`, so it can gate a script.
 
 The last field of `key` is the useful one: `absent` usually means `api_key_env` names a variable
 that is not exported in the environment the daemon inherited.

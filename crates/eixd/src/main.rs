@@ -12,7 +12,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if args.version {
-        println!("eixd {}", env!("CARGO_PKG_VERSION"));
+        println!("eixd {}", eix_core::build_version!());
         return Ok(());
     }
 

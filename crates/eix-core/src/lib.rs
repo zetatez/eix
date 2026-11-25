@@ -11,6 +11,7 @@ pub mod commands;
 pub mod compat;
 pub mod config;
 pub mod context;
+pub mod doctor;
 pub mod event;
 pub mod log;
 pub mod message;
@@ -29,6 +30,25 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod text;
+pub mod version;
+
+/// The caller's own build identity: `<version>+<sha>[-dirty] <date>`.
+///
+/// Crates with a `build.rs` that exports the three `EIX_BUILD_*` variables
+/// expand this at their own compile time, so the string always describes the
+/// binary that is running. Crates without one use [`version::compose`] with
+/// literal fallbacks instead.
+#[macro_export]
+macro_rules! build_version {
+    () => {
+        $crate::version::compose(
+            env!("CARGO_PKG_VERSION"),
+            env!("EIX_BUILD_SHA"),
+            env!("EIX_BUILD_DIRTY"),
+            env!("EIX_BUILD_DATE"),
+        )
+    };
+}
 
 pub use agents::{find_agent, load_agents, AgentRole, AgentSpec};
 pub use commands::{expand as expand_command, load_commands, CustomCommand};

@@ -1424,6 +1424,26 @@ pub struct HelloResult {
     /// current value without an extra request.
     #[serde(default = "default_max_parallel_subagents")]
     pub max_parallel_subagents: usize,
+    /// Build identity of the running daemon (`<version>+<sha>[-dirty] <date>`).
+    /// Defaulted because daemons older than this field omit it; a missing
+    /// value is "unknown", never a protocol error.
+    #[serde(default)]
+    pub build: String,
+    /// Config file the daemon loaded, for the "config is newer" check.
+    #[serde(default)]
+    pub config_path: String,
+    /// When the daemon last replaced its in-memory config, in Unix ms.
+    #[serde(default)]
+    pub config_loaded_at_ms: u64,
+    /// Daemon process start, in Unix ms.
+    #[serde(default)]
+    pub started_at_ms: u64,
+    /// The daemon executable this process started from.
+    #[serde(default)]
+    pub exe: String,
+    /// SHA-256 of that executable at startup; empty when it could not be read.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 fn default_max_parallel_subagents() -> usize {
@@ -1500,5 +1520,38 @@ mod tests {
             hello.max_parallel_subagents,
             crate::DEFAULT_MAX_PARALLEL_SUBAGENTS
         );
+        // A pre-build-id daemon must decode, and its empty build is what the
+        // handshake turns into "older eixd" rather than an error.
+        assert!(hello.build.is_empty());
+        assert_eq!(hello.config_loaded_at_ms, 0);
+        assert!(hello.sha256.is_empty());
+    }
+
+    #[test]
+    fn hello_round_trips_the_identity_fields() {
+        let reply: HelloResult = serde_json::from_value(json!({
+            "protocol": PROTOCOL_VERSION,
+            "version": "0.0.0",
+            "pid": 42,
+            "model": "m",
+            "base_url": "http://127.0.0.1:9/v1",
+            "sessions": 1,
+            "build": "0.0.0+347ca84 2026-11-24",
+            "config_path": "/home/me/.config/eix/config.toml",
+            "config_loaded_at_ms": 1_700_000_000_000u64,
+            "started_at_ms": 1_700_000_000_100u64,
+            "exe": "/usr/bin/eixd",
+            "sha256": "abc",
+        }))
+        .unwrap();
+        assert_eq!(
+            crate::version::short(&reply.build),
+            "0.0.0+347ca84",
+            "build id survives the wire"
+        );
+        assert_eq!(reply.config_loaded_at_ms, 1_700_000_000_000);
+        assert_eq!(reply.exe, "/usr/bin/eixd");
+        let back = serde_json::to_value(&reply).unwrap();
+        assert_eq!(back["sha256"], "abc");
     }
 }

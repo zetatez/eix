@@ -731,7 +731,29 @@ impl App {
                         eix_core::PROTOCOL_VERSION
                     ));
                 }
-                self.status = format!("connected to eixd {}", hello.version);
+                // A build mismatch is not fatal, but it must be visible: the
+                // daemon keeps its old config until it is restarted.
+                let diagnosis = eix_core::version::diagnose(
+                    eix_core::PROTOCOL_VERSION,
+                    &eix_core::build_version!(),
+                    &hello,
+                    None,
+                );
+                if let Some(action) = &diagnosis.action {
+                    // An older daemon that omits `build` keeps working, so it
+                    // stays a status line instead of an error.
+                    if hello.protocol == eix_core::PROTOCOL_VERSION && !hello.build.is_empty() {
+                        self.error = Some(format!("{}: {action}", diagnosis.headline));
+                    }
+                }
+                self.status = format!(
+                    "connected to eixd {}",
+                    if hello.build.is_empty() {
+                        hello.version.as_str()
+                    } else {
+                        hello.build.as_str()
+                    }
+                );
                 self.subagent_concurrency = hello.max_parallel_subagents;
                 self.hello = Some(hello);
                 // Fetch the catalog once so the prompt header can show the

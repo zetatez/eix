@@ -538,7 +538,7 @@ impl Cli {
                     return Ok(Self::help(socket, data_dir, config_path, tcp, token))
                 }
                 "-V" | "--version" => {
-                    println!("eix {}", env!("CARGO_PKG_VERSION"));
+                    println!("eix {}", eix_core::build_version!());
                     std::process::exit(0);
                 }
                 _ => i += 1,
@@ -598,13 +598,57 @@ impl Cli {
     }
 
     async fn connect(&self) -> Result<Client> {
-        eix_tui::client::ensure_daemon_with_overrides(
+        let mut client = eix_tui::client::ensure_daemon_with_overrides(
             &self.endpoint,
             &self.data_dir,
             self.config_path.as_deref(),
             &self.overrides,
         )
-        .await
+        .await?;
+        if let Some(note) = self.handshake_note(&mut client).await {
+            eprintln!("{note}");
+        }
+        Ok(client)
+    }
+
+    /// Compare this binary with the daemon's `hello` and describe a mismatch.
+    ///
+    /// Never a hard failure: a stale daemon is the normal state right after
+    /// `make install`, and most commands still work against it. Staying quiet
+    /// is what is not allowed, because the UI then shows the old policy.
+    async fn handshake_note(&self, client: &mut Client) -> Option<String> {
+        let value = client.request("hello", Value::Null).await.ok()?;
+        let hello: HelloResult = serde_json::from_value(value).ok()?;
+        let config_path = self
+            .config_path
+            .clone()
+            .unwrap_or_else(core_config::default_config_path);
+        // A daemon from before the build/config fields cannot report when it
+        // loaded the file, so fall back to its process start: a config written
+        // after that point was never read. With no evidence either way, stay
+        // quiet rather than refuse an older daemon mid-upgrade.
+        let loaded_at = if hello.config_loaded_at_ms > 0 {
+            hello.config_loaded_at_ms
+        } else {
+            eix_core::doctor::process_start_ms(hello.pid).unwrap_or(0)
+        };
+        let stale =
+            eix_core::doctor::config_is_stale(eix_core::doctor::mtime_ms(&config_path), loaded_at);
+        if hello.build.is_empty() && !stale {
+            return None;
+        }
+        let diagnosis = eix_core::version::diagnose(
+            eix_core::PROTOCOL_VERSION,
+            &eix_core::build_version!(),
+            &hello,
+            Some(stale),
+        );
+        diagnosis.action.map(|action| {
+            format!(
+                "warning: {}\n         {action}\n         run `eix doctor` for details",
+                diagnosis.headline
+            )
+        })
     }
 }
 
@@ -3483,7 +3527,17 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
 
     // Ask the daemon first: its model and endpoint are what sessions actually
     // use. A missing daemon is a diagnostic, not a reason to fail the command.
-    let hello = match cli.connect().await {
+    // Connect without the handshake note: doctor prints its own verdicts, and
+    // a second copy of the mismatch would break the one-conclusion-per-line
+    // report.
+    let hello = match eix_tui::client::ensure_daemon_with_overrides(
+        &cli.endpoint,
+        &cli.data_dir,
+        cli.config_path.as_deref(),
+        &cli.overrides,
+    )
+    .await
+    {
         Ok(mut client) => match client.request("hello", Value::Null).await {
             Ok(value) => match serde_json::from_value::<HelloResult>(value) {
                 Ok(hello) => Some(hello),
@@ -3662,6 +3716,53 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
         }
     }
 
+    // Drift checks: one `ok`/`warn`/`fail` conclusion each. They answer the
+    // questions a stale client/daemon pair raises (which binary runs, which
+    // protocol, did the daemon ever see the current config) before the longer
+    // config report below.
+    let loaded = match &config {
+        Ok((config, _)) => Some(config.clone()),
+        Err(_) => None,
+    };
+    let config_for_checks = loaded.unwrap_or_default();
+    let disk_daemon = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("eixd"))
+        .filter(|path| path.exists())
+        .or_else(|| {
+            hello
+                .as_ref()
+                .map(|hello| PathBuf::from(&hello.exe))
+                .filter(|path| path.exists())
+        });
+    let mut facts = eix_core::doctor::facts_from_config(
+        &config_for_checks,
+        &config_path,
+        eix_core::build_version!().to_string(),
+        eix_core::PROTOCOL_VERSION,
+    );
+    facts.socket = cli.socket.display().to_string();
+    facts.hello = hello.clone();
+    if let Some(path) = disk_daemon {
+        facts.disk_daemon_path = path.display().to_string();
+        facts.disk_daemon_sha = eix_core::doctor::sha256_file(&path);
+    }
+    let checks = eix_core::doctor::checks(&facts);
+    for check in &checks {
+        lines.push(check.line());
+    }
+    report.insert(
+        "checks".into(),
+        json!(checks
+            .iter()
+            .map(|check| json!({
+                "level": check.level.as_str(),
+                "label": check.label,
+                "message": check.message,
+            }))
+            .collect::<Vec<_>>()),
+    );
+
     if let Some(hello) = hello {
         lines.push(format!(
             "daemon   eixd {} pid {} protocol {}",
@@ -3679,11 +3780,35 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
                 .collect::<Vec<_>>()),
         );
         println!("{}", serde_json::to_string_pretty(&Value::Object(report))?);
+        // The JSON is the report; the exit code is the verdict.
+        if eix_core::doctor::exit_code(&checks) != 0 {
+            return Err(anyhow::Error::from(eix_tui::exec::ExecExit {
+                code: 1,
+                message: format!("{} check(s) need attention", attention(&checks)),
+            }));
+        }
         return Ok(());
     }
     let colors = io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
     print!("{}", tui::doctor::DoctorReport::parse(&lines).ansi(colors));
+    let exit = eix_core::doctor::exit_code(&checks);
+    // A green report must exit 0 so `eix doctor && ...` stays meaningful.
+    if exit != 0 {
+        return Err(anyhow::Error::from(eix_tui::exec::ExecExit {
+            code: exit,
+            message: format!("{} check(s) need attention", attention(&checks)),
+        }));
+    }
     Ok(())
+}
+
+/// How many checks are not `ok`. Warnings count: a stale config means the
+/// daemon is enforcing a policy the user already changed.
+fn attention(checks: &[eix_core::doctor::Check]) -> usize {
+    checks
+        .iter()
+        .filter(|check| check.level != eix_core::doctor::Level::Ok)
+        .count()
 }
 
 /// Report the effective sandbox policy without starting the daemon. This is

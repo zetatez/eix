@@ -44,3 +44,29 @@ pub use eix_core::oauth;
 pub use eix_core::{log_debug, log_error, log_info, log_warn};
 
 pub use server::run;
+
+#[cfg(test)]
+mod tests {
+    /// The string `eixd --version` and the `hello` reply carry. A placeholder
+    /// version must never come back, because it cannot tell two installs apart.
+    #[test]
+    fn build_identity_combines_the_version_commit_and_date() {
+        let build = eix_core::build_version!();
+        assert!(
+            build.starts_with(concat!(env!("CARGO_PKG_VERSION"), "+")),
+            "{build}"
+        );
+        assert_ne!(build, env!("CARGO_PKG_VERSION"), "{build}");
+        let date = eix_core::version::date(&build).expect("build date");
+        assert_eq!(date.len(), 10, "{build}");
+        assert_eq!(&date[4..5], "-", "{build}");
+        assert_eq!(&date[7..8], "-", "{build}");
+        // A checkout records a short sha; a source tarball records `unknown`.
+        if let Some(sha) = eix_core::version::sha(&build) {
+            assert!(
+                sha.len() >= 4 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "{build}"
+            );
+        }
+    }
+}

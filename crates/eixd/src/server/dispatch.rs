@@ -135,12 +135,20 @@ impl Daemon {
         match request.method.as_str() {
             "hello" => Ok(serde_json::to_value(HelloResult {
                 protocol: PROTOCOL_VERSION,
-                version: env!("CARGO_PKG_VERSION").to_string(),
+                version: eix_core::build_version!().to_string(),
                 pid: std::process::id(),
                 model: self.default_model(),
                 base_url: self.config.load().default_provider().base_url.clone(),
                 sessions: self.store.session_count()?,
                 max_parallel_subagents: self.subagent_concurrency.load(Ordering::Relaxed),
+                build: self.build.clone(),
+                config_path: self.config_path.display().to_string(),
+                config_loaded_at_ms: self
+                    .config_loaded_at_ms
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                started_at_ms: self.started_at_ms,
+                exe: self.exe.display().to_string(),
+                sha256: self.exe_sha256.clone(),
             })?),
             "ping" => Ok(json!({ "pong": true, "ts": now_ms() })),
             "session.list" => {

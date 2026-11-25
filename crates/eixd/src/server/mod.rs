@@ -657,6 +657,18 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         store,
         data_dir: data_dir.clone(),
         socket: socket.clone(),
+        build: eix_core::build_version!().to_string(),
+        exe: std::env::current_exe().unwrap_or_default(),
+        exe_sha256: std::env::current_exe()
+            .ok()
+            .and_then(|exe| eix_core::doctor::sha256_file(&exe))
+            .unwrap_or_default(),
+        started_at_ms: eix_core::now_ms() as u64,
+        config_loaded_at_ms: std::sync::atomic::AtomicU64::new(eix_core::now_ms() as u64),
+        config_path: config
+            .explicit_path
+            .clone()
+            .unwrap_or_else(eix_core::config::default_config_path),
         provider,
         config: arc_swap::ArcSwap::from_pointee(config),
         model_override: arc_swap::ArcSwap::from_pointee(None),
@@ -1393,6 +1405,18 @@ pub(crate) struct Daemon {
     data_dir: PathBuf,
     /// Unix socket the daemon is listening on, also for diagnostics.
     socket: PathBuf,
+    /// Build identity of this binary, from `build.rs`.
+    build: String,
+    /// Executable and digest captured at startup. `eix doctor` compares them
+    /// with the file on disk to tell "restart to upgrade" from "already new".
+    exe: PathBuf,
+    exe_sha256: String,
+    /// Unix ms when this process started.
+    started_at_ms: u64,
+    /// Unix ms when the in-memory config was last replaced.
+    config_loaded_at_ms: std::sync::atomic::AtomicU64,
+    /// Config file the daemon loaded, for the "config is newer" check.
+    config_path: PathBuf,
     provider: arc_swap::ArcSwap<Provider>,
     config: arc_swap::ArcSwap<Config>,
     /// Runtime default model set with `model.use`. `None` follows the config;
