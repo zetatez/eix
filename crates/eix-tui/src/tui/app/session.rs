@@ -153,11 +153,16 @@ impl App {
             .collect()
     }
 
+    #[cfg(test)]
     pub(super) fn filtered_sessions(&self) -> Vec<usize> {
+        self.filtered_sessions_scored().0
+    }
+
+    pub(super) fn filtered_sessions_scored(&self) -> (Vec<usize>, Vec<i32>) {
         let Some(picker) = &self.picker else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        let query = picker.query.trim().to_lowercase();
+        let (_, query) = picker_query_parts(PickerKind::Sessions, &picker.query);
         let scope = picker.scope.as_deref();
         let in_scope = |session: &Session| {
             scope.is_none_or(|root| self.session_project_root(session).as_path() == root)
@@ -184,7 +189,8 @@ impl App {
                         .then_with(|| self.sessions[*a].id.cmp(&self.sessions[*b].id))
                 });
             }
-            return visible;
+            let scores = vec![0; self.sessions.len()];
+            return (visible, scores);
         }
         let mut hits: Vec<(i32, usize)> = candidates
             .into_iter()
@@ -199,7 +205,15 @@ impl App {
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        hits.into_iter().map(|(_, index)| index).collect()
+        let mut scores = vec![0; self.sessions.len()];
+        let rows = hits
+            .iter()
+            .map(|(score, index)| {
+                scores[*index] = *score;
+                *index
+            })
+            .collect();
+        (rows, scores)
     }
 
     /// Visible sessions grouped by working directory. Groups follow the newest
@@ -1174,6 +1188,38 @@ impl App {
         self.error = None;
         self.status = "opening new pane…".into();
         let _ = tx.send(Command::Attach(id));
+    }
+
+    /// Open several picked sessions as new panes. The app only keeps one
+    /// pending attach, so the first goes now and the rest drain from
+    /// `attach_queue` as each response lands. Sessions already open are left
+    /// alone instead of being duplicated.
+    pub(super) fn open_sessions_in_panes(
+        &mut self,
+        ids: Vec<String>,
+        tx: &UnboundedSender<Command>,
+    ) {
+        let mut queue: Vec<String> = Vec::new();
+        for id in ids {
+            if queue.contains(&id) {
+                continue;
+            }
+            if self.open_session(&id).is_none() {
+                queue.push(id);
+            }
+        }
+        let Some(first) = queue.first().cloned() else {
+            self.status = "picked sessions are already open".into();
+            return;
+        };
+        self.attach_queue = queue[1..].to_vec();
+        self.pending_attach = Some(PendingAttach {
+            session_id: first.clone(),
+            slot: AttachSlot::New,
+        });
+        self.error = None;
+        self.status = format!("opening {} pane(s)…", queue.len());
+        let _ = tx.send(Command::Attach(first));
     }
 
     /// Return from a subagent session to the main agent that spawned it.

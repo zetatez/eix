@@ -804,6 +804,12 @@ impl Editor {
         }
         match key.code {
             KeyCode::Enter => return Outcome::Submit,
+            // `\@` is the escape for a literal `@` at a place the picker
+            // would otherwise claim: drop the backslash and keep the sign.
+            KeyCode::Char('@') if self.escaped_at_sign() => {
+                self.backspace();
+                self.insert_char('@');
+            }
             KeyCode::Char('@') if self.at_word_start() => return Outcome::FilePicker,
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => self.insert_char(c),
             KeyCode::Backspace => self.backspace(),
@@ -2288,6 +2294,20 @@ impl Editor {
                 .is_some_and(|ch| ch.is_whitespace())
     }
 
+    /// A `\` right before the cursor, itself at a word start, escapes the
+    /// `@` so it lands as text instead of opening the file picker. Requiring
+    /// the word start keeps Windows-style paths such as `a\@b` untouched.
+    fn escaped_at_sign(&self) -> bool {
+        if self.col == 0 {
+            return false;
+        }
+        let chars: Vec<char> = self.line().chars().collect();
+        if chars.get(self.col - 1) != Some(&'\\') {
+            return false;
+        }
+        self.col == 1 || chars.get(self.col - 2).is_some_and(|ch| ch.is_whitespace())
+    }
+
     fn push_count(&mut self, ch: char) {
         let digit = ch.to_digit(10).unwrap_or(0) as usize;
         self.count = Some(
@@ -3218,6 +3238,30 @@ mod tests {
         press(&mut editor, "a");
         assert_eq!(key(&mut editor, KeyCode::Char('@')), Outcome::Ignored);
         assert_eq!(editor.text(), "a@");
+    }
+
+    #[test]
+    fn backslash_escapes_a_literal_at_sign() {
+        // At the very start only `@` would open the picker, so `\@` must
+        // consume the guard and leave a plain sign behind.
+        let mut editor = Editor::new();
+        press(&mut editor, "\\");
+        assert_eq!(key(&mut editor, KeyCode::Char('@')), Outcome::Ignored);
+        assert_eq!(editor.text(), "@");
+
+        // After whitespace the same escape works and keeps the other text.
+        let mut editor = Editor::new();
+        press(&mut editor, "say ");
+        press(&mut editor, "\\");
+        assert_eq!(editor.text(), "say \\");
+        assert_eq!(key(&mut editor, KeyCode::Char('@')), Outcome::Ignored);
+        assert_eq!(editor.text(), "say @");
+
+        // A backslash inside a word is just a character, so it stays.
+        let mut editor = Editor::new();
+        press(&mut editor, "a\\");
+        assert_eq!(key(&mut editor, KeyCode::Char('@')), Outcome::Ignored);
+        assert_eq!(editor.text(), "a\\@");
     }
 
     #[test]

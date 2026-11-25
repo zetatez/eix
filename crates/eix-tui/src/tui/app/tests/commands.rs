@@ -792,6 +792,106 @@ fn file_picker_inserts_at_path_into_the_native_prompt() {
 }
 
 #[test]
+fn file_picker_tab_marks_multiple_rows_for_one_insert() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.picker = Some(Picker {
+        kind: PickerKind::Files,
+        query: String::new(),
+        selected: 0,
+        provider: None,
+        scope: None,
+        items: vec![PickerItem::new("src/main.rs"), PickerItem::new("README.md")],
+        items_rev: 0,
+        filter: PickerFilterCache::default(),
+        scroll: 0,
+        loading: false,
+        preview: PickerPreview::default(),
+        preview_request: None,
+        marks: Vec::new(),
+    });
+
+    // Tab marks without consuming the query, so a space can still filter.
+    app.handle_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    app.move_picker(1);
+    app.handle_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.picker.as_ref().expect("picker").marks,
+        vec!["src/main.rs".to_string(), "README.md".to_string()]
+    );
+    assert!(app.status.contains("2 row(s) picked"), "{}", app.status);
+
+    app.handle_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.picker.is_none());
+    assert_eq!(app.input.text(), "@src/main.rs @README.md");
+}
+
+#[test]
+fn session_picker_tab_marks_open_several_panes() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.sessions.push(Session::new("s1", "one", "/tmp"));
+    app.sessions.push(Session::new("s2", "two", "/tmp"));
+    app.picker = Some(Picker {
+        kind: PickerKind::Sessions,
+        query: String::new(),
+        selected: 0,
+        provider: None,
+        scope: None,
+        items: Vec::new(),
+        items_rev: 0,
+        filter: PickerFilterCache::default(),
+        scroll: 0,
+        loading: false,
+        preview: PickerPreview::default(),
+        preview_request: None,
+        marks: Vec::new(),
+    });
+
+    app.handle_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    app.move_picker(1);
+    app.handle_picker_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), &tx);
+    assert_eq!(
+        app.picker.as_ref().expect("picker").marks,
+        vec!["s1".to_string(), "s2".to_string()]
+    );
+
+    app.handle_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert!(app.picker.is_none());
+    // The first attach is in flight and the second waits for its response.
+    let pending = app.pending_attach.as_ref().expect("first attach");
+    assert_eq!(pending.session_id, "s1");
+    assert_eq!(app.attach_queue, vec!["s2".to_string()]);
+    assert!(app.status.contains("2 pane(s)"), "{}", app.status);
+}
+
+#[test]
+fn hash_prefix_filters_and_exposes_match_scores() {
+    let mut app = App::new(None);
+    app.picker = Some(Picker {
+        kind: PickerKind::Files,
+        query: "#main".into(),
+        selected: 0,
+        provider: None,
+        scope: None,
+        items: vec![PickerItem::new("src/main.rs"), PickerItem::new("README.md")],
+        items_rev: 0,
+        filter: PickerFilterCache::default(),
+        scroll: 0,
+        loading: false,
+        preview: PickerPreview::default(),
+        preview_request: None,
+        marks: Vec::new(),
+    });
+
+    let filtered = app.picker_filtered();
+    assert_eq!(filtered, vec![0], "the # prefix is not part of the query");
+    let scores = &app.picker.as_ref().expect("picker").filter.scores;
+    assert!(scores[0] > 0, "the matching row has a score");
+    assert_eq!(scores[1], 0, "unmatched rows keep the default score");
+}
+
+#[test]
 fn skills_picker_inserts_a_mention_instead_of_the_body() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);

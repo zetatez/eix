@@ -900,8 +900,8 @@ impl App {
                 let name_width = width.saturating_sub(14).max(8);
                 filtered
                     .iter()
-                    .filter_map(|&index| agents.get(index))
-                    .map(|(_, agent)| {
+                    .filter_map(|&index| agents.get(index).map(|agent| (index, agent)))
+                    .map(|(index, (_, agent))| {
                         let (dot, label, color) = match agent.status {
                             transcript::SubagentStatus::Running => (
                                 glyphs::current().running,
@@ -931,7 +931,7 @@ impl App {
                                 "no activity".into()
                             };
                         }
-                        ListItem::new(Line::from(vec![
+                        let mut spans = vec![
                             Span::styled(format!("{dot} "), Style::default().fg(color)),
                             Span::styled(
                                 pad_to(&truncate(&agent.name, name_width), name_width),
@@ -944,7 +944,21 @@ impl App {
                                 truncate(&detail, 60),
                                 Style::default().fg(composer_muted(self.theme)),
                             ),
-                        ]))
+                        ];
+                        if let Some(score) = self
+                            .picker
+                            .as_ref()
+                            .filter(|picker| {
+                                picker_query_parts(PickerKind::SubagentActivity, &picker.query).0
+                            })
+                            .and_then(|picker| picker.filter.scores.get(index))
+                        {
+                            spans.push(Span::styled(
+                                format!("  #{score}"),
+                                Style::default().fg(composer_muted(self.theme)),
+                            ));
+                        }
+                        ListItem::new(Line::from(spans))
                     })
                     .collect()
             }
@@ -984,7 +998,20 @@ impl App {
                         } else {
                             composer_text(self.theme)
                         };
-                        ListItem::new(Line::from(vec![
+                        let marked = self
+                            .picker
+                            .as_ref()
+                            .is_some_and(|picker| picker.marks.contains(&session.id));
+                        let mut spans = Vec::new();
+                        if marked {
+                            spans.push(Span::styled(
+                                glyphs::pick("✓ ", "+ "),
+                                Style::default()
+                                    .fg(composer_success(self.theme))
+                                    .add_modifier(Modifier::BOLD),
+                            ));
+                        }
+                        spans.extend([
                             pane,
                             Span::styled(
                                 format!("{} ", status.symbol()),
@@ -1006,7 +1033,21 @@ impl App {
                                 session.cwd.display().to_string(),
                                 Style::default().fg(composer_muted(self.theme)),
                             ),
-                        ]))
+                        ]);
+                        if let Some(score) = self
+                            .picker
+                            .as_ref()
+                            .filter(|picker| {
+                                picker_query_parts(PickerKind::Sessions, &picker.query).0
+                            })
+                            .and_then(|picker| picker.filter.scores.get(index))
+                        {
+                            spans.push(Span::styled(
+                                format!("  #{score}"),
+                                Style::default().fg(composer_muted(self.theme)),
+                            ));
+                        }
+                        ListItem::new(Line::from(spans))
                     })
                     .collect()
             }
@@ -1018,6 +1059,8 @@ impl App {
                     .fg(composer_text(self.theme))
                     .add_modifier(Modifier::BOLD);
                 let detail_color = composer_muted(self.theme);
+                // `#query` shows the client matcher's score beside each row.
+                let show_scores = picker_query_parts(kind, &picker.query).0;
                 // Keep the second column aligned under the longest label in
                 // the whole picker, not just the currently filtered rows.
                 // Models use a wider separator; commands keep the `/` menu's
@@ -1059,8 +1102,8 @@ impl App {
                 };
                 filtered
                     .iter()
-                    .filter_map(|&index| picker.items.get(index))
-                    .map(|item| {
+                    .filter_map(|&index| picker.items.get(index).map(|item| (index, item)))
+                    .map(|(index, item)| {
                         if kind == PickerKind::Commands && is_command_header(item) {
                             return ListItem::new(Line::from(Span::styled(
                                 format!("{} {}", glyphs::current().caret, item.label),
@@ -1088,10 +1131,12 @@ impl App {
                             _ => item.label.clone(),
                         };
                         let mut spans = Vec::new();
-                        // A picked hunk in the diff picker is what Enter will
-                        // stage, so the mark has to survive scrolling and
-                        // filtering: it belongs to the row, not the cursor.
-                        if kind == PickerKind::Diff && picker.marks.contains(&item.value) {
+                        // A picked row is what Enter will act on, so the mark has to
+                        // survive scrolling and filtering: it belongs to the
+                        // row, not the cursor.
+                        if (kind == PickerKind::Diff || kind.takes_marks())
+                            && picker.marks.contains(&item.value)
+                        {
                             spans.push(Span::styled(
                                 glyphs::pick("✓ ", "+ "),
                                 Style::default()
@@ -1104,6 +1149,14 @@ impl App {
                             if kind != PickerKind::Timeline && !detail.is_empty() {
                                 spans.push(Span::styled(
                                     format!("{separator}{detail}"),
+                                    Style::default().fg(detail_color),
+                                ));
+                            }
+                        }
+                        if show_scores {
+                            if let Some(score) = picker.filter.scores.get(index) {
+                                spans.push(Span::styled(
+                                    format!("  #{score}"),
                                     Style::default().fg(detail_color),
                                 ));
                             }

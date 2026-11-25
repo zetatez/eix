@@ -1833,7 +1833,10 @@ impl App {
                         }
                     }
                     "create" => self.creating = false,
-                    "attach" => self.pending_attach = None,
+                    "attach" => {
+                        self.pending_attach = None;
+                        self.attach_queue.clear();
+                    }
                     "history" => {
                         for view in &mut self.views {
                             view.history_loading = false;

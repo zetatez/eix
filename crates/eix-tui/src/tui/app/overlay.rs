@@ -99,6 +99,52 @@ impl App {
         };
     }
 
+    /// `Tab` in a multi-select picker: add or remove the row under the cursor.
+    /// The diff picker keeps its `Space`-on-hunks rule, so it is routed back to
+    /// [`Self::toggle_diff_pick`] instead of marking a whole file.
+    pub(super) fn toggle_picker_pick(&mut self, kind: PickerKind) {
+        if kind == PickerKind::Diff {
+            self.toggle_diff_pick();
+            return;
+        }
+        let filtered = self.picker_filtered();
+        let Some(selected) = self.picker.as_ref().map(|picker| picker.selected) else {
+            return;
+        };
+        let Some(&index) = filtered.get(selected) else {
+            return;
+        };
+        let value = match kind {
+            // Session rows are indices into `App::sessions`, not picker items.
+            PickerKind::Sessions => self.sessions.get(index).map(|session| session.id.clone()),
+            _ => self
+                .picker
+                .as_ref()
+                .and_then(|picker| picker.items.get(index))
+                .map(|item| item.value.clone()),
+        };
+        let Some(value) = value else {
+            return;
+        };
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        match picker.marks.iter().position(|mark| *mark == value) {
+            Some(position) => {
+                picker.marks.remove(position);
+            }
+            None => picker.marks.push(value),
+        }
+        let count = picker.marks.len();
+        self.status = if count == 0 {
+            "no rows picked · Tab toggles · Enter acts on the cursor row".into()
+        } else if kind == PickerKind::Sessions {
+            format!("{count} session(s) picked · Enter opens panes · Tab toggles")
+        } else {
+            format!("{count} row(s) picked · Enter inserts them · Tab toggles")
+        };
+    }
+
     /// Apply the patch assembled from picked hunks. `unstage` reverses it, so
     /// the same rows take a change back out of the index.
     pub(super) fn apply_hunk_patch(&mut self, patch: String, unstage: bool) {
@@ -605,6 +651,16 @@ impl App {
                 // space would land in the query and hide every row.
                 self.toggle_diff_pick();
             }
+            KeyCode::Tab
+                if kind.takes_marks()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                // Tab marks files/images/grep rows/skills/sessions so Enter
+                // can act on all of them; spaces stay available for filters.
+                self.toggle_picker_pick(kind);
+            }
             // The board is where work is dispatched now that the project page
             // is about sessions and the coordinator's conversation.
             KeyCode::Char('r') | KeyCode::Char('x')
@@ -843,10 +899,10 @@ impl App {
                 return filter.rows.clone();
             }
         }
-        let rows = match kind {
-            PickerKind::Sessions => self.filtered_sessions(),
-            PickerKind::SubagentActivity => self.filtered_subagents(),
-            _ => self.filtered_items(),
+        let (rows, scores) = match kind {
+            PickerKind::Sessions => self.filtered_sessions_scored(),
+            PickerKind::SubagentActivity => self.filtered_subagents_scored(),
+            _ => self.filtered_items_scored(),
         };
         if let Some(picker) = self.picker.as_mut() {
             picker.filter = PickerFilterCache {
@@ -856,6 +912,7 @@ impl App {
                 sessions_rev,
                 subagents_rev,
                 rows: rows.clone(),
+                scores,
                 valid: true,
             };
         }
@@ -876,18 +933,20 @@ impl App {
     }
 
     /// Fuzzy-filter the focused session's child agents in stable name order.
-    fn filtered_subagents(&self) -> Vec<usize> {
+    fn filtered_subagents_scored(&self) -> (Vec<usize>, Vec<i32>) {
         let Some(view) = self.focused_view() else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         let agents = view.subagents_sorted();
-        let query = self
+        let (_, query) = self
             .picker
             .as_ref()
-            .map(|picker| picker.query.trim().to_lowercase())
-            .unwrap_or_default();
+            .map(|picker| picker_query_parts(PickerKind::SubagentActivity, &picker.query))
+            .unwrap_or((false, String::new()));
         if query.is_empty() {
-            return (0..agents.len()).collect();
+            let rows: Vec<usize> = (0..agents.len()).collect();
+            let scores = vec![0; agents.len()];
+            return (rows, scores);
         }
         let mut hits: Vec<(i32, usize)> = agents
             .iter()
@@ -904,7 +963,15 @@ impl App {
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        hits.into_iter().map(|(_, index)| index).collect()
+        let mut scores = vec![0; agents.len()];
+        let rows = hits
+            .iter()
+            .map(|(score, index)| {
+                scores[*index] = *score;
+                *index
+            })
+            .collect();
+        (rows, scores)
     }
 
     /// Cheap fingerprint of the fields the session filter reads. Session rows
@@ -924,19 +991,27 @@ impl App {
     }
 
     pub(super) fn filtered_items(&self) -> Vec<usize> {
+        self.filtered_items_scored().0
+    }
+
+    /// Item rows plus their fuzzy scores, for the `#` match-degree display.
+    /// Grep keeps the daemon's order and has no client-side scores.
+    fn filtered_items_scored(&self) -> (Vec<usize>, Vec<i32>) {
         let Some(picker) = &self.picker else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
         // Grep rows are already filtered and ordered by the daemon. Running
         // the fuzzy matcher again would reorder matches and drop rows because
         // the query usually matches the content detail, not the path:line
         // label.
         if picker.kind == PickerKind::Grep {
-            return (0..picker.items.len()).collect();
+            return ((0..picker.items.len()).collect(), Vec::new());
         }
-        let query = picker.query.trim().to_lowercase();
+        let (_, query) = picker_query_parts(picker.kind, &picker.query);
         if query.is_empty() {
-            return (0..picker.items.len()).collect();
+            let rows: Vec<usize> = (0..picker.items.len()).collect();
+            let scores = vec![0; picker.items.len()];
+            return (rows, scores);
         }
         let mut hits: Vec<(i32, usize)> = picker
             .items
@@ -981,7 +1056,15 @@ impl App {
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        hits.into_iter().map(|(_, index)| index).collect()
+        let mut scores = vec![0; picker.items.len()];
+        let rows = hits
+            .iter()
+            .map(|(score, index)| {
+                scores[*index] = *score;
+                *index
+            })
+            .collect();
+        (rows, scores)
     }
 
     /// `value` of the row under the cursor in the current filtered order.
@@ -1102,8 +1185,17 @@ impl App {
                 }
             }
             PickerKind::Sessions => {
+                let marks = self
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.marks.clone())
+                    .unwrap_or_default();
                 self.picker = None;
-                self.open_or_focus_session(index, tx);
+                if marks.is_empty() {
+                    self.open_or_focus_session(index, tx);
+                } else {
+                    self.open_sessions_in_panes(marks, tx);
+                }
             }
             PickerKind::Projects => {
                 let Some(value) = value else {
@@ -1135,9 +1227,19 @@ impl App {
                 );
             }
             PickerKind::Files | PickerKind::Grep => {
-                if let Some(value) = value {
+                let marks = self
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.marks.clone())
+                    .unwrap_or_default();
+                let values = if marks.is_empty() {
+                    value.into_iter().collect::<Vec<_>>()
+                } else {
+                    marks
+                };
+                if !values.is_empty() {
                     self.picker = None;
-                    // Remember the row so recent files sort above path order
+                    // Remember every row so recent files sort above path order
                     // the next time the picker opens.
                     if let Some(session_id) = self.focused_session_id() {
                         let kind = if kind == PickerKind::Files {
@@ -1145,24 +1247,52 @@ impl App {
                         } else {
                             "grep"
                         };
-                        let _ = tx.send(Command::RecordPicker {
-                            session_id,
-                            kind: kind.to_string(),
-                            value: value.clone(),
-                        });
+                        for value in &values {
+                            let _ = tx.send(Command::RecordPicker {
+                                session_id: session_id.clone(),
+                                kind: kind.to_string(),
+                                value: value.clone(),
+                            });
+                        }
                     }
-                    self.insert_prompt(&format!("@{value}"));
+                    let count = values.len();
+                    let text = values
+                        .iter()
+                        .map(|value| format!("@{value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.insert_prompt(&text);
+                    if count > 1 {
+                        self.status = format!("inserted {count} files");
+                    }
                 }
             }
             PickerKind::Images => {
-                if let Some(value) = value {
+                let marks = self
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.marks.clone())
+                    .unwrap_or_default();
+                let values = if marks.is_empty() {
+                    value.into_iter().collect::<Vec<_>>()
+                } else {
+                    marks
+                };
+                if !values.is_empty() {
                     self.picker = None;
-                    self.insert_prompt(&format!("@{value}"));
-                    if !self.pending_images.contains(&value) {
-                        self.pending_images.push(value.clone());
+                    for value in &values {
+                        if !self.pending_images.contains(value) {
+                            self.pending_images.push(value.clone());
+                        }
                     }
+                    let text = values
+                        .iter()
+                        .map(|value| format!("@{value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.insert_prompt(&text);
                     self.status = format!(
-                        "attached {value} · {} image(s) for the next prompt",
+                        "attached {} image(s) for the next prompt",
                         self.pending_images.len()
                     );
                 }
@@ -1287,13 +1417,33 @@ impl App {
                 }
             }
             PickerKind::Skills => {
-                if let Some(value) = value {
+                let marks = self
+                    .picker
+                    .as_ref()
+                    .map(|picker| picker.marks.clone())
+                    .unwrap_or_default();
+                let values = if marks.is_empty() {
+                    value.into_iter().collect::<Vec<_>>()
+                } else {
+                    marks
+                };
+                if !values.is_empty() {
                     // Insert a mention like the file picker; the model resolves
                     // the skill through `available_skills` / `use_skill`.
                     self.picker = None;
-                    self.input.insert_text(&format!("@{value}"));
+                    let count = values.len();
+                    let text = values
+                        .iter()
+                        .map(|value| format!("@{value}"))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    self.input.insert_text(&text);
                     self.focus = Focus::Input;
-                    self.status = format!("inserted @{value}");
+                    self.status = if count == 1 {
+                        format!("inserted {text}")
+                    } else {
+                        format!("inserted {count} skills")
+                    };
                 }
             }
             PickerKind::Themes => {

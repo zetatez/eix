@@ -1616,6 +1616,16 @@ impl PickerKind {
         !matches!(self, Self::MessageActions)
     }
 
+    /// Whether `Tab` marks rows here so `Enter` acts on all of them at once.
+    /// The diff picker is absent because it reuses `Space` for hunk picks and
+    /// only hunks carry an applicable patch.
+    fn takes_marks(self) -> bool {
+        matches!(
+            self,
+            Self::Files | Self::Images | Self::Grep | Self::Skills | Self::Sessions
+        )
+    }
+
     fn title(self) -> &'static str {
         match self {
             Self::Sessions => "sessions — focus or open in a new pane",
@@ -1655,15 +1665,15 @@ impl PickerKind {
 
     fn hint(self) -> &'static str {
         match self {
-            Self::Sessions => "Enter focus or open · ↑/↓ or C-j/C-k/C-n/C-p · Esc close",
+            Self::Sessions => "Enter focus or open · Tab marks for multi-open · ↑/↓ or C-j/C-k/C-n/C-p · Esc close",
             Self::Projects => {
                 "type to search · Enter pick a session · ↑/↓ or C-j/C-k/C-n/C-p · Esc close"
             }
-            Self::Files => "Enter insert · ↑/↓ or C-j/C-k/C-n/C-p · Esc close",
+            Self::Files => "Enter insert · Tab marks for multi-insert · ↑/↓ or C-j/C-k/C-n/C-p · Esc close",
             Self::Images => {
-                "type to search · Enter attach and insert @path · ↑/↓ or C-j/C-k/C-n/C-p · Esc close"
+                "type to search · Enter attach and insert @path · Tab marks · ↑/↓ or C-j/C-k/C-n/C-p · Esc close"
             }
-            Self::Grep => "type to search · Enter insert @path:line · Esc close",
+            Self::Grep => "type to search · Enter insert @path:line · Tab marks · Esc close",
             Self::Git => "Enter insert · ↑/↓ or C-j/C-k/C-n/C-p · Esc close",
             Self::Commands => "Enter run · ↑/↓ or C-j/C-k/C-n/C-p · Esc close",
             Self::Models => "type to search · Enter switch · Esc close",
@@ -1679,7 +1689,7 @@ impl PickerKind {
             Self::Revert => "type to search · Enter undo this request's files · Esc close",
             Self::RevertConfirm => "Enter confirm · Esc cancel",
             Self::RewindScope => "Enter rewind · ↑/↓ choose scope · Esc close",
-            Self::Skills => "Enter insert @name · preview on the right · Esc close",
+            Self::Skills => "Enter insert @name · Tab marks · preview on the right · Esc close",
             Self::Themes => "Enter apply · ↑/↓ live preview · Esc cancel",
             Self::Mcp => "type to search · Space toggle · Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
         Self::Todos => "Enter close · ↑/↓ or C-j/C-k/C-n/C-p select · Esc close",
@@ -1750,6 +1760,10 @@ struct PickerFilterCache {
     sessions_rev: u64,
     subagents_rev: u64,
     rows: Vec<usize>,
+    /// Fuzzy score for each row in `rows`, shown when the query starts with
+    /// `#`. Empty for provider-ordered kinds (grep/plugin) that do not run the
+    /// client matcher.
+    scores: Vec<i32>,
     valid: bool,
 }
 
@@ -1777,8 +1791,10 @@ struct Picker {
     preview: PickerPreview,
     /// Request queued by the last draw; the event loop sends it after drawing.
     preview_request: Option<(String, Option<String>, String)>,
-    /// Row values picked with `Space`. Only the diff picker uses it, where a
-    /// row is one hunk and picking several stages them in one `git apply`.
+    /// Row values picked with `Tab`. Multi-select covers files, images,
+    /// grep rows, skills and sessions; the diff picker uses `Space` for hunks
+    /// and keeps that meaning. Marks live on the row, not the cursor, so they
+    /// survive scrolling and filtering.
     marks: Vec<String>,
 }
 
@@ -2691,6 +2707,8 @@ pub struct App {
     restore_sessions: Vec<String>,
     /// Restore ids still waiting for the previous attach to finish.
     restore_queue: Vec<String>,
+    /// Sessions picked together and still waiting for a free attach slot.
+    attach_queue: Vec<String>,
     /// Pane to focus after all restored panes have attached.
     restore_focused: Option<String>,
     /// Set when `:q` / `:qa` intentionally closes the client's panes.
@@ -6593,6 +6611,21 @@ fn fuzzy_score(query: &str, haystack: &str) -> Option<i32> {
         }
     }
     Some(score)
+}
+
+/// Picker query interpretation. A leading `#` asks the list to show each
+/// row's fuzzy score (the "match degree") while the rest is matched normally.
+/// Provider-sorted kinds keep `#` literal because the daemon owns their
+/// matching and the TUI never sees the score.
+fn picker_query_parts(kind: PickerKind, raw: &str) -> (bool, String) {
+    let trimmed = raw.trim().to_lowercase();
+    if matches!(kind, PickerKind::Grep | PickerKind::Plugin) {
+        return (false, trimmed);
+    }
+    match trimmed.strip_prefix('#') {
+        Some(rest) => (true, rest.trim_start().to_string()),
+        None => (false, trimmed),
+    }
 }
 
 /// Parse a drag-and-drop / clipboard paste as image paths. Returns `None` when

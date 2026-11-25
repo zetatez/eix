@@ -47,6 +47,7 @@ impl App {
             initial_session,
             restore_sessions: Vec::new(),
             restore_queue: Vec::new(),
+            attach_queue: Vec::new(),
             restore_focused: None,
             clear_active_on_quit: false,
             initialized: false,
@@ -643,6 +644,20 @@ impl App {
     /// Restored panes are attached one at a time because the app only keeps a
     /// single pending attach. The last response restores the saved focus.
     pub(super) fn attach_next_restore(&mut self, tx: &UnboundedSender<Command>) {
+        // A multi-select open queues the panes after the first; the app keeps
+        // one pending attach, so drain them here once the previous one landed.
+        while let Some(session_id) = self.attach_queue.first().cloned() {
+            self.attach_queue.remove(0);
+            if self.open_session(&session_id).is_none() {
+                self.pending_attach = Some(PendingAttach {
+                    session_id: session_id.clone(),
+                    slot: AttachSlot::New,
+                });
+                self.error = None;
+                let _ = tx.send(Command::Attach(session_id));
+                return;
+            }
+        }
         if !self.restore_queue.is_empty() {
             let session_id = self.restore_queue.remove(0);
             self.pending_attach = Some(PendingAttach {
