@@ -30,7 +30,8 @@ cargo build --release
 ./target/release/eix doctor
 ```
 
-Or run `make install` to build incrementally and install `eix`/`eixd` to `~/.local/bin`.
+Or run `make install` to build incrementally and install `eix`, `eixd` and `eix-desktop` to
+`~/.local/bin`.
 
 The build produces three binaries:
 
@@ -39,6 +40,15 @@ The build produces three binaries:
 | `eix`     | TUI plus CLI, the only entry point you need day to day                      |
 | `eixd`    | The daemon, started automatically on first connect in its own process group |
 | `eix-asr` | Optional speech helper; without it there is no local transcription          |
+
+`make install` also stages the desktop launcher, so **`eix` appears in the application menu**
+afterwards (on some desktops only after the next login). The entry lands at
+`~/.local/share/applications/eix.desktop` (`Exec=eix-desktop`, `Icon=eix`) and the icon set at
+`~/.local/share/icons/hicolor/` (`256x256/apps/eix.png` plus the other sizes and the SVG). Both
+come from `assets/eix.desktop` and `assets/icon/`; regenerate the PNGs with
+`python3 assets/icon/make_icon.py`. A missing source now fails the install instead of quietly
+skipping the entry. To remove it: `rm ~/.local/share/applications/eix.desktop` and
+`~/.local/share/icons/hicolor/*/apps/eix.png`.
 
 ## 2. Configuring a provider
 

@@ -25,18 +25,17 @@ package() {
   cd "$startdir"
   install -Dm755 "$startdir/target/release/eix" "$pkgdir/usr/bin/eix"
   install -Dm755 "$startdir/target/release/eixd" "$pkgdir/usr/bin/eixd"
+  install -Dm755 "$startdir/target/release/eix-desktop" "$pkgdir/usr/bin/eix-desktop"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 docs/DESIGN.md "$pkgdir/usr/share/doc/$pkgname/DESIGN.md"
   install -Dm644 docs/nvim.md "$pkgdir/usr/share/doc/$pkgname/docs/nvim.md"
-  # Icon sources are not shipped in this checkout; install them when present so
-  # packaging still produces the binaries otherwise.
-  if [ -d assets/icon ]; then
-    install -Dm644 assets/icon/eix.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/eix.svg"
-    install -Dm644 assets/icon/eix.desktop "$pkgdir/usr/share/applications/eix.desktop"
-    for size in 16 22 24 32 48 64 128 256 512; do
-      install -Dm644 "assets/icon/png/eix-$size.png" \
-        "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/eix.png"
-    done
-  fi
+  # The launcher entry and icon set ship with the sources, so a missing one is
+  # a failed package rather than a silently iconless install.
+  install -Dm644 assets/eix.desktop "$pkgdir/usr/share/applications/eix.desktop"
+  install -Dm644 assets/icon/eix.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/eix.svg"
+  for size in 16 22 24 32 48 64 128 256 512; do
+    install -Dm644 "assets/icon/png/eix-$size.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/eix.png"
+  done
 }

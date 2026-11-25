@@ -33,6 +33,7 @@ stop a running turn.
 %install
 install -Dpm0755 eix %{buildroot}%{_bindir}/eix
 install -Dpm0755 eixd %{buildroot}%{_bindir}/eixd
+install -Dpm0755 eix-desktop %{buildroot}%{_bindir}/eix-desktop
 install -Dpm0644 share/icons/hicolor/scalable/apps/eix.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/eix.svg
 install -Dpm0644 share/applications/eix.desktop %{buildroot}%{_datadir}/applications/eix.desktop
 for size in 16 22 24 32 48 64 128 256 512; do
@@ -43,6 +44,7 @@ done
 %files
 %{_bindir}/eix
 %{_bindir}/eixd
+%{_bindir}/eix-desktop
 %{_datadir}/applications/eix.desktop
 %{_datadir}/icons/hicolor/*/apps/eix.*
 %doc README.md docs/DESIGN.md

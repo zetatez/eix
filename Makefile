@@ -27,6 +27,9 @@ INSTALL_TARGET_DIR = $(CARGO_TARGET_DIR)/$(INSTALL_PROFILE)
 
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
+# Packaging passes DESTDIR to redirect the whole install tree; a normal
+# `make install` leaves it empty.
+DESTDIR ?=
 ARGS ?=
 DIST_DIR ?= dist
 STAGE_DIR = $(DIST_DIR)/stage
@@ -118,23 +121,37 @@ RPM_IMAGE ?= fedora:latest
 SKIP_BUILD ?=
 BUILD_DEPS = $(if $(SKIP_BUILD),,build-release)
 
-# $(call stage-icons,share_dir): hicolor PNGs, the SVG master, and the entry.
-#
-# The icon sources are not part of this checkout, so staging them is skipped
-# when they are absent instead of failing the install that ships the binaries.
+# Launcher assets: the SVG master, the 256px PNG the menu entry points at, the
+# per-size PNGs the packages stage, and the desktop entry itself.
 ICON_SIZES := 16 22 24 32 48 64 128 256 512
-stage-icons = if [ -d assets/icon ]; then \
-		install -Dm0644 assets/icon/eix.svg '$(1)/icons/hicolor/scalable/apps/eix.svg' \
-		&& install -Dm0644 assets/icon/eix.desktop '$(1)/applications/eix.desktop' \
+ICON_SVG := assets/icon/eix.svg
+ICON_PNG := assets/icon/eix.png
+DESKTOP_ENTRY := assets/eix.desktop
+ICON_SOURCES := $(ICON_SVG) $(ICON_PNG) $(DESKTOP_ENTRY) \
+	$(foreach size,$(ICON_SIZES),assets/icon/png/eix-$(size).png)
+ICON_MISSING := $(filter-out $(wildcard $(ICON_SOURCES)),$(ICON_SOURCES))
+
+# $(call stage-icons,share_dir): icon set plus the application-menu entry.
+#
+# These sources ship with the repository, so a missing one is a hard error
+# instead of a silent skip: an install must never claim it added a menu entry
+# it left out. `python3 assets/icon/make_icon.py` regenerates the PNGs.
+stage-icons = $(if $(ICON_MISSING),$(error missing launcher assets: $(ICON_MISSING); run python3 assets/icon/make_icon.py)) \
+	install -Dm0644 '$(ICON_SVG)' '$(1)/icons/hicolor/scalable/apps/eix.svg' \
+		&& install -Dm0644 '$(ICON_PNG)' '$(1)/icons/hicolor/256x256/apps/eix.png' \
+		&& install -Dm0644 '$(DESKTOP_ENTRY)' '$(1)/applications/eix.desktop' \
 		&& for size in $(ICON_SIZES); do \
-			install -Dm0644 assets/icon/png/eix-$$size.png '$(1)/icons/hicolor/'$${size}x$${size}'/apps/eix.png'; \
+			install -Dm0644 'assets/icon/png/eix-'$$size'.png' \
+				'$(1)/icons/hicolor/'$${size}x$${size}'/apps/eix.png'; \
 		done; \
-	fi
+	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database '$(1)/applications' >/dev/null 2>&1 || true; \
+	command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f '$(1)/icons/hicolor' >/dev/null 2>&1 || true
 
 # $(call stage,bin_dir,doc_dir[,share_dir]): install release binaries, docs, and
 # (when share_dir is given) the launcher icon into a tree.
 stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
+	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(1)/eix-desktop' \
 	&& install -m 0644 README.md docs/DESIGN.md '$(2)/' \
 	$(if $(3),&& $(call stage-icons,$(3)))
 
@@ -164,9 +181,9 @@ build: ## Build debug binaries (eix, eixd, eix-desktop)
 build-release: ## Build release binaries (workspace)
 	$(CARGO) build --workspace --release --locked
 
-build-install: ## Build the incremental install binaries (eix + eixd)
+build-install: ## Build the incremental install binaries (eix + eixd + eix-desktop)
 	$(INSTALL_BUILD_ENV) $(CARGO) build --profile $(INSTALL_PROFILE) --locked \
-		-p eix-tui -p eixd
+		-p eix-tui -p eixd -p eix-desktop
 
 test: ## Run all workspace tests
 	$(CARGO) test --workspace
@@ -206,18 +223,16 @@ deps: ## Check build tools and print this distribution's install command
 
 release: package ## Build release and package for this OS/arch
 
-install: build-install ## Install eix/eixd to PREFIX/bin (fast incremental build)
-	@mkdir -p '$(BINDIR)'
-	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(BINDIR)/eix'
-	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(BINDIR)/eixd'
-	@$(call stage-icons,$(PREFIX)/share)
-	@printf 'installed eix and eixd to %s (icons in %s)\n' '$(BINDIR)' '$(PREFIX)/share'
+install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin (fast incremental build)
+	@mkdir -p '$(DESTDIR)$(BINDIR)'
+	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(DESTDIR)$(BINDIR)/eix'
+	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(DESTDIR)$(BINDIR)/eixd'
+	install -m 0755 '$(INSTALL_TARGET_DIR)/eix-desktop' '$(DESTDIR)$(BINDIR)/eix-desktop'
+	@$(call stage-icons,$(DESTDIR)$(PREFIX)/share)
+	@printf 'installed eix, eixd and eix-desktop to %s (icons in %s)\n' '$(BINDIR)' '$(PREFIX)/share'
 
-icons: ## Regenerate the launcher icon PNG/ICNS/ICO from assets/icon/*.svg
-	@if [ -x scripts/icons.sh ]; then scripts/icons.sh; else \
-		printf 'icon sources are not in this checkout (assets/icon and scripts/icons.sh are absent)\n' >&2; \
-		exit 1; \
-	fi
+icons: ## Regenerate the launcher PNGs from assets/icon/eix.svg
+	python3 assets/icon/make_icon.py
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
