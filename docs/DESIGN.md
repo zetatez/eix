@@ -488,8 +488,15 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
   - 动作：files → 在 prompt 光标处插入 `@path`；grep → 插入 `@path:line`；git → 插入 worktree 路径或分支名；sessions → 切换/新 pane；
     commands → 执行（session / files / grep / git /
     processes / approvals / new / fork / abort / help / q）。
-- 仍待做：多选（多文件插入、多 session 开 pane）、frecency 排序与 `#` 匹配度模式、外挂
-  `agent pick`/`fzf`、file 语法高亮预览。
+- 已补（2026-11-25）：prompt 里 `\@` 插入字面 `@`（行首/空白后的 `@` 仍开文件 picker）；
+  文件 / 图片 / grep / skills / session picker 用 `Tab` 勾选，`Enter` 一次插入多个 `@path`，
+  或为勾选的 session 各开一个 pane（已经打开的 pane 不重复开）。`Tab` 不占用空格，所以
+  文件名和 grep 查询里的空格仍可正常输入。
+- 已实现：daemon 的 files picker 按 `picker-frecency.json` 排序，TUI 在空查询时保持该顺序；
+  右侧文件预览用 syntect 语法高亮。
+- 已补（2026-11-25）：picker 查询以 `#` 开头时，去掉 `#` 后正常模糊过滤，并在每行右侧显示
+  匹配分数（例如 `#main`）；grep / plugin 的查询仍由 daemon 排序，`#` 按字面量处理。
+- 仍待做：外挂 `agent pick`/`fzf`。
 - 已补（2026-11-06）：`/diff` 的 hunk 行——每个文件行后跟它的每个 hunk 行，`Space` 勾选、
   `Enter` 把选中的 hunk 一并 `git apply --cached`（`/diff staged` 则反向着取消暂存）。
   同一个 picker 里勾选方向不能混用；勾选行消失时拒绝执行而不是悄悄少暂存。
@@ -974,7 +981,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 ## 17. 待定
 
 - 默认模型与具体的 OpenAI 兼容端点。
-- `@` 触发已定为「行首或空白后」，其余位置插入字面 `@`；暂不转义。
+- `@` 触发已定为「行首或空白后」，其余位置插入字面 `@`；行首/空白后需要字面 `@` 时写 `\@`（反斜杠被吃掉），见 §8。
 - 是否启用鼠标。
 - session 自动命名规则（第一轮对话后总结 / 手动重命名优先；名称只保留字母数字和英文词间空格）。
 - 远程 attach 的广播范围：已支持按连接 `session.subscribe` 收窄（默认仍全部）；是否把"只订阅自己打开的 session"设为默认白名单仍待定。
@@ -1564,9 +1571,10 @@ manifest 且未写 `capabilities` 时默认只授予 `tools` + `commands`。`sch
    workspace、数据目录和 `settings`）。请求是多路复用的，握手期间也能接收 host 调用。
 2. 插件返回 `tools`、`commands`、`events`、`features` 和 `api_version`。
 3. daemon 校验名称、能力、schema 和数量；未授权却声明贡献会启动失败，而不是静默放大权限。
-   `hooks` / `ui` / `rpc` 在本版必须为空，非空会拒绝启动并提示未实现。
+   `hooks` / `ui` / `rpc` 已实现：hook 点、`UiNode` 视图树与插件 RPC 都按 capability 授权。
 4. 工具以 `plugin__<plugin>__<tool>` 暴露，命令以 `plugin/<plugin>/<command>` 合并进
-   TUI 的 `/` 菜单；命令目前是提示词模板（`$ARGUMENTS` / `$1..$9`），action command 尚未启用。
+   TUI 的 `/` 菜单；提示词命令支持 `$ARGUMENTS` / `$1..$9`，声明了 `action` 的命令走
+   `plugin.command.run`，由前端触发。
 
 插件工具**默认需要审批**（显式 `allow` 规则或 `full` 模式除外），风险类别为
 `plugin`，执行前会抓工作区快照；`auto` 模式的分类器不会替插件工具放行。`plan` session
@@ -1580,9 +1588,11 @@ manifest 且未写 `capabilities` 时默认只授予 `tools` + `commands`。`sch
 - `events`：订阅 daemon 通知（如 `session.*`、`tool.completed`）。投递是 fire-and-forget，
   慢插件不会阻塞 turn。
 - `storage`：使用 host 管理的 SQLite KV（`global` 或 `workspace:<path>`，按插件名隔离）。
-- `hooks` / `rpc` / `ui` / `network` / `workspace_read` / `workspace_write` / `secrets` /
-  `jobs` / `sessions_read`：协议中保留，当前 host 不提供对应 API；`host.*` 预留方法统一
-  返回 `unsupported`。
+- `hooks` / `rpc` / `ui`：插件可声明 hook 点、跨插件 RPC 和 `panel` / `status` / `picker`
+  文本界面；`UiNode` 由 TUI 渲染为文本 overlay，按钮/表单通过 `/plugins act` 驱动，
+  `ui.pick` 打开插件 picker。
+- `network` / `workspace_read` / `workspace_write` / `secrets` / `jobs` / `sessions_read`：
+  按 capability 与 allowlist 授权，具体边界见 `docs/plugins.md`。
 
 **安全边界**：能力校验限制的是 host API，不是操作系统。插件仍以 daemon 用户身份运行，
 可以直接读写该用户可访问的文件，因此只应安装可信插件。需要强隔离时应使用单独的
@@ -1774,7 +1784,8 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
 
 ### 20.1 尚未实现
 
-- [ ] 外部插件的 TUI widget host 与 action command（插件其余基础已落地，见 §19.4）
-- [ ] picker：diff hunks provider、多选（多文件 / 多 session / 多 hunk）、frecency 排序与
-      `#` 匹配度模式、文件语法高亮预览
-- [ ] 开放问题（默认模型端点、`@` 转义、远程广播默认范围）见 §17
+- [x] 外部插件的 TUI widget host 与 action command（文本 overlay host、`ui.render` /
+      `ui.action` / `ui.pick` 与 manifest `action` 命令均已落地，见 §19.4 与 `docs/plugins.md`）
+- [ ] picker：外挂 `agent pick`/`fzf`（diff hunks、多选、frecency、`#` 匹配度与文件语法
+      高亮预览已落地，见 §8）
+- [ ] 开放问题（默认模型端点、远程广播默认范围）见 §17

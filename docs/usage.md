@@ -159,6 +159,13 @@ and it needs no subprocess. `[keys]` rebinds global, normal, and leader bindings
 overlays is fixed). A binding may list several comma-separated keys, and a leader chord is written
 as `new_session = "leader n"`.
 
+Typing `@` at the start of a line or after whitespace opens the file picker; `\@` inserts a
+literal `@` instead. In the file, image, grep, skills, and session pickers, `Tab` marks rows so
+`Enter` inserts several `@path` mentions at once or opens one pane per marked session (panes that
+are already open are not duplicated). Prefixing a picker query with `#` (for example `#main`)
+filters with the rest of the query and shows each row's fuzzy match score; the grep and plugin
+pickers keep `#` literal because the daemon owns their matching.
+
 `/editor` opens a picker for the prompt key map, with `plain` for people who do not want Vim modes:
 every printable key types, arrows/Home/End move the caret, and Backspace/Delete/Ctrl-W/Ctrl-U/
 Ctrl-K edit like a shell prompt. Esc leaves the prompt instead of switching modes, Enter sends and
