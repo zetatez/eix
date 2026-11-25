@@ -8,7 +8,8 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use egui::{
-    Align, Color32, Frame, Label, Layout, Margin, Rect, RichText, ScrollArea, Stroke, Ui, Vec2,
+    Align, Color32, CursorIcon, Frame, Key, Label, Layout, Margin, Rect, RichText, ScrollArea,
+    Sense, Stroke, Ui, Vec2,
 };
 use eix_core::{
     ApprovalRequiredPayload, AssistantMessagePayload, ContextCompactedPayload, ErrorPayload, Event,
@@ -53,6 +54,10 @@ impl App {
         } else {
             search.to_ascii_lowercase()
         };
+        // Fold state is keyed by session as well as event: two open threads
+        // share sequence numbers. Own the id because the scroll closure below
+        // mutates `view`.
+        let session = view.session.id.clone();
 
         ui.horizontal_top(|ui| {
             ui.add_space(gutter);
@@ -233,6 +238,7 @@ impl App {
                                 &self.data_dir,
                                 &view.session.cwd,
                                 &mut open_image,
+                                &session,
                             );
                             let height = (ui.cursor().top() - before).max(0.0);
                             if view
@@ -266,14 +272,21 @@ impl App {
                                 );
                             });
                             if !stream.reasoning.trim().is_empty() {
-                                let key = format!("stream-reasoning:{}", stream.turn_id);
+                                let key = format!("{session}:stream-thinking:{}", stream.turn_id);
                                 let open = expanded.contains(&key);
-                                if fold_toggle(ui, &theme, open, "reasoning") {
-                                    if open {
-                                        expanded.remove(&key);
-                                    } else {
-                                        expanded.insert(key);
-                                    }
+                                let hint = one_line(&stream.reasoning, 90);
+                                if fold_header(
+                                    ui,
+                                    &theme,
+                                    open,
+                                    &key,
+                                    "✻",
+                                    RichText::new("thinking")
+                                        .size(theme.size(11.0))
+                                        .color(theme.muted),
+                                    Some(&hint),
+                                ) {
+                                    toggle(expanded, &key);
                                 }
                                 if open {
                                     md::plain(ui, &stream.reasoning, &theme, theme.muted);
@@ -408,6 +421,7 @@ fn draw_event(
     data_dir: &Path,
     cwd: &Path,
     open_image: &mut Option<ImageState>,
+    session: &str,
 ) {
     let key = format!("event:{}", event.seq);
     let media = md::Media { cwd, data_dir };
@@ -524,9 +538,20 @@ fn draw_event(
                 .as_deref()
                 .filter(|r| !r.trim().is_empty())
             {
-                let want = expanded.contains(&format!("{key}:reasoning"));
-                if fold_toggle(ui, theme, want, "reasoning") {
-                    toggle(expanded, &format!("{key}:reasoning"));
+                let slot = fold_slot(session, event.seq, None, "thinking");
+                let want = expanded.contains(&slot);
+                if fold_header(
+                    ui,
+                    theme,
+                    want,
+                    &slot,
+                    "✻",
+                    RichText::new("thinking")
+                        .size(theme.size(11.0))
+                        .color(theme.muted),
+                    Some(&one_line(reasoning, 90)),
+                ) {
+                    toggle(expanded, &slot);
                 }
                 if want {
                     md::plain(ui, reasoning, theme, theme.muted);
@@ -589,7 +614,9 @@ fn draw_event(
             let Some(payload) = decode::<ToolCallPayload>(&event.payload) else {
                 return;
             };
-            let want = expanded.contains(&format!("{key}:call"));
+            let slot = fold_slot(session, event.seq, Some(&payload.call_id), "call");
+            let want = expanded.contains(&slot);
+            let hint = argument_hint(&payload.arguments);
             Frame::new()
                 .fill(theme.card)
                 .stroke(Stroke::new(1.0_f32, theme.border))
@@ -597,35 +624,20 @@ fn draw_event(
                 .inner_margin(Margin::symmetric(11, 7))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("▸").size(theme.size(10.0)).color(theme.dim));
-                        ui.label(
-                            RichText::new(&payload.tool)
-                                .monospace()
-                                .size(theme.size(12.0))
-                                .color(theme.accent),
-                        );
-                        ui.label(
-                            RichText::new(argument_hint(&payload.arguments))
-                                .size(theme.size(10.5))
-                                .color(theme.muted),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new(if want { "hide" } else { "args" })
-                                            .size(theme.size(10.0))
-                                            .color(theme.dim),
-                                    )
-                                    .frame(false),
-                                )
-                                .clicked()
-                            {
-                                toggle(expanded, &format!("{key}:call"));
-                            }
-                        });
-                    });
+                    if fold_header(
+                        ui,
+                        theme,
+                        want,
+                        &slot,
+                        fold_icon(&payload.tool),
+                        RichText::new(&payload.tool)
+                            .monospace()
+                            .size(theme.size(12.0))
+                            .color(theme.accent),
+                        Some(&hint),
+                    ) {
+                        toggle(expanded, &slot);
+                    }
                     if want {
                         md::plain(
                             ui,
@@ -642,7 +654,7 @@ fn draw_event(
             let Some(payload) = decode::<ToolResultPayload>(&event.payload) else {
                 return;
             };
-            tool_result(ui, expanded, theme, &key, &payload);
+            tool_result(ui, expanded, theme, session, event.seq, &payload);
         }
         EventKind::PatchProposed => {
             let Some(payload) = decode::<PatchProposedPayload>(&event.payload) else {
@@ -1088,7 +1100,8 @@ fn tool_result(
     ui: &mut Ui,
     expanded: &mut HashSet<String>,
     theme: &Theme,
-    key: &str,
+    session: &str,
+    seq: u64,
     payload: &ToolResultPayload,
 ) {
     let color = if payload.denied {
@@ -1098,7 +1111,7 @@ fn tool_result(
     } else {
         theme.danger
     };
-    let open_key = format!("{key}:result");
+    let open_key = fold_slot(session, seq, Some(&payload.call_id), "result");
     let want = expanded.contains(&open_key);
     let line_count = payload.output.lines().count();
     let long = line_count > 12 || payload.output.len() > 1200;
@@ -1234,16 +1247,83 @@ fn meta_line(ui: &mut Ui, theme: &Theme, color: Color32, tag: &str, text: &str) 
     });
 }
 
-fn fold_toggle(ui: &mut Ui, theme: &Theme, open: bool, label: &str) -> bool {
-    ui.add(
-        egui::Button::new(
-            RichText::new(format!("{} {label}", if open { "▾" } else { "▸" }))
-                .size(theme.size(10.5))
-                .color(theme.dim),
-        )
-        .frame(false),
-    )
-    .clicked()
+/// Stable fold identity for one block inside one session.
+///
+/// The event id comes first so history replay, streaming appends and inserted
+/// events all resolve to the same slot; the call id disambiguates two blocks
+/// that share an event id in a malformed log. Nothing here is positional.
+fn fold_slot(session: &str, seq: u64, call_id: Option<&str>, kind: &str) -> String {
+    match call_id.filter(|id| !id.is_empty()) {
+        Some(call) => format!("{session}:{seq}:{call}:{kind}"),
+        None => format!("{session}:{seq}:{kind}"),
+    }
+}
+
+/// Glyph in front of a tool block. Sub-agent fan-out is the expensive, noisy
+/// call, so it gets its own mark instead of blending into the `exec_command`
+/// herd.
+fn fold_icon(tool: &str) -> &'static str {
+    match tool {
+        "spawn_task" | "delegate" | "task" => "⌘",
+        _ => "⚙",
+    }
+}
+
+/// One clickable header row: icon, title, dim summary and a fold caret.
+///
+/// The whole row is a hit target, not just the caret. `Sense::click` keeps the
+/// row selectable-free (body text stays the only selectable part) and the
+/// pointer cursor plus hover highlight make the affordance visible. Enter and
+/// Space are consumed through the row's own focus so the keyboard path toggles
+/// exactly the same state as the mouse.
+fn fold_header(
+    ui: &mut Ui,
+    theme: &Theme,
+    open: bool,
+    key: &str,
+    icon: &str,
+    title: RichText,
+    summary: Option<&str>,
+) -> bool {
+    let row = ui.horizontal(|ui| {
+        ui.label(RichText::new(icon).size(theme.size(10.0)).color(theme.dim));
+        ui.label(title);
+        if let Some(summary) = summary.filter(|text| !text.is_empty()) {
+            ui.label(
+                RichText::new(one_line(summary, 110))
+                    .size(theme.size(10.0))
+                    .color(theme.muted),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(
+                RichText::new(if open { "⏷" } else { "⏵" })
+                    .size(theme.size(10.0))
+                    .color(theme.dim),
+            );
+        });
+    });
+    // The row is only as tall as its labels but as wide as the column, so a
+    // click anywhere on the header line lands while the body below keeps its
+    // own rect, and therefore its text selection.
+    let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), row.response.rect.y_range());
+    // Keyed explicitly: the `Ui` inside a `Frame` has a positional id, and a
+    // streamed insert above this block would move focus to another row.
+    let id = egui::Id::new(("eix-fold-head", key));
+    let response = ui
+        .interact(rect, id, Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(if open { "collapse" } else { "expand" });
+    let clicked = response.clicked();
+    let (enter, space) =
+        ui.input(|input| (input.key_pressed(Key::Enter), input.key_pressed(Key::Space)));
+    fold_activated(clicked, response.has_focus(), enter, space)
+}
+
+/// Mouse and keyboard share one rule: a click, or Enter/Space while the row
+/// holds focus. Tab is deliberately absent so it keeps moving focus.
+fn fold_activated(clicked: bool, focused: bool, enter: bool, space: bool) -> bool {
+    clicked || (focused && (enter || space))
 }
 
 fn toggle(expanded: &mut HashSet<String>, key: &str) {
@@ -1292,3 +1372,206 @@ fn compact_bytes(bytes: u64) -> String {
 // even though only a subset of fields is read today.
 #[allow(dead_code)]
 fn _surface(_: &View) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toggle_twice_restores_the_original_state() {
+        let mut expanded = HashSet::new();
+        let key = fold_slot("session-a", 7, Some("call-1"), "thinking");
+        assert!(!expanded.contains(&key));
+        toggle(&mut expanded, &key);
+        assert!(expanded.contains(&key));
+        toggle(&mut expanded, &key);
+        assert!(!expanded.contains(&key));
+    }
+
+    /// The bug this guards against: addressing fold state by row index. After
+    /// an event is inserted in front of the toggled one, every index shifts and
+    /// the open block becomes a different block.
+    #[test]
+    fn fold_state_follows_a_stable_key_when_an_earlier_event_is_inserted() {
+        let mut events: Vec<(u64, &str)> = vec![(1, "first"), (2, "spawn_task"), (3, "third")];
+        let mut expanded = HashSet::new();
+
+        let target = fold_slot("session-a", events[1].0, Some("call-2"), "call");
+        toggle(&mut expanded, &target);
+
+        // A streamed event lands before the toggled one.
+        events.insert(0, (0, "new"));
+
+        let reopened = events
+            .iter()
+            .position(|(_, name)| *name == "spawn_task")
+            .expect("the toggled block is still in the log");
+        let same = fold_slot("session-a", events[reopened].0, Some("call-2"), "call");
+        assert_eq!(same, target);
+        assert!(expanded.contains(&same));
+
+        // What an index-addressed store would have done instead: index 1 is now
+        // a different event, so it would read as "the click did nothing".
+        assert_eq!(reopened, 2, "the block moved from index 1 to index 2");
+        assert_eq!(events[0].1, "new", "the insert landed at index 0");
+        assert_eq!(
+            events[1].1, "first",
+            "index 1 is now the event that used to be index 0"
+        );
+    }
+
+    #[test]
+    fn fold_state_is_isolated_between_sessions() {
+        let mut expanded = HashSet::new();
+        let left = fold_slot("session-a", 4, Some("call-9"), "call");
+        let right = fold_slot("session-b", 4, Some("call-9"), "call");
+        assert_ne!(left, right);
+
+        toggle(&mut expanded, &left);
+        assert!(expanded.contains(&left));
+        assert!(!expanded.contains(&right));
+    }
+
+    #[test]
+    fn keys_only_toggle_the_focused_row() {
+        assert!(
+            fold_activated(true, false, false, false),
+            "a click activates"
+        );
+        assert!(fold_activated(false, true, true, false), "Enter on focus");
+        assert!(fold_activated(false, true, false, true), "Space on focus");
+        assert!(
+            !fold_activated(false, false, true, true),
+            "keys typed into the composer must not fold anything"
+        );
+        assert!(!fold_activated(false, true, false, false));
+    }
+
+    /// Headless egui: the whole header row is a hit target, the body below it is
+    /// not, and a focused row answers Enter.
+    struct Harness {
+        ctx: egui::Context,
+        theme: Theme,
+        key: String,
+        expanded: HashSet<String>,
+        header_id: Option<egui::Id>,
+        header: Rect,
+        body: Rect,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            Self {
+                ctx: egui::Context::default(),
+                theme: Theme::default(),
+                key: fold_slot("session-a", 3, None, "thinking"),
+                expanded: HashSet::new(),
+                header_id: None,
+                header: Rect::NOTHING,
+                body: Rect::NOTHING,
+            }
+        }
+
+        fn frame(&mut self, events: Vec<egui::Event>) {
+            let Self {
+                ctx,
+                theme,
+                key,
+                expanded,
+                header_id,
+                header,
+                body,
+            } = self;
+            let theme = *theme;
+            let key = key.as_str();
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(520.0, 320.0),
+                )),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let open = expanded.contains(key);
+                    if fold_header(
+                        ui,
+                        &theme,
+                        open,
+                        key,
+                        "✻",
+                        RichText::new("thinking"),
+                        Some("some reasoning"),
+                    ) {
+                        toggle(expanded, key);
+                    }
+                    let id = egui::Id::new(("eix-fold-head", key));
+                    *header_id = Some(id);
+                    if let Some(response) = ctx.read_response(id) {
+                        *header = response.rect;
+                    }
+                    *body = ui.add(Label::new("body text").selectable(true)).rect;
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn header_click_toggles_and_body_click_does_not() {
+        let mut harness = Harness::new();
+
+        let click = |pos: egui::Pos2, pressed: bool| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+
+        harness.frame(vec![]);
+        assert!(
+            harness.header.height() > 0.0,
+            "the header row must be laid out"
+        );
+        assert!(
+            harness.body.top() >= harness.header.bottom() - 0.5,
+            "the body starts below the header"
+        );
+
+        let header_pos = harness.header.center();
+        harness.frame(vec![
+            egui::Event::PointerMoved(header_pos),
+            click(header_pos, true),
+        ]);
+        harness.frame(vec![click(header_pos, false)]);
+        assert!(
+            harness.expanded.contains(&harness.key),
+            "a click anywhere on the header row expands the block"
+        );
+
+        let body_pos = harness.body.center();
+        harness.frame(vec![
+            egui::Event::PointerMoved(body_pos),
+            click(body_pos, true),
+        ]);
+        harness.frame(vec![click(body_pos, false)]);
+        assert!(
+            harness.expanded.contains(&harness.key),
+            "a click in the body leaves the fold alone so text stays selectable"
+        );
+
+        let id = harness.header_id.expect("the header registered its id");
+        harness.ctx.memory_mut(|memory| memory.request_focus(id));
+        harness.frame(vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        }]);
+        assert!(
+            !harness.expanded.contains(&harness.key),
+            "Enter on the focused row toggles it back"
+        );
+    }
+}
