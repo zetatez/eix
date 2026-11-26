@@ -273,6 +273,23 @@ fn is_executable(path: &Path) -> bool {
 
 /// Every check, in the order `eix doctor` prints them.
 pub fn checks(facts: &Facts) -> Vec<Check> {
+    checks_with(
+        facts,
+        crate::sandbox::capabilities(),
+        crate::sandbox::unavailable_reason(),
+    )
+}
+
+/// [`checks`] with the sandbox backend's capabilities supplied explicitly.
+///
+/// `capabilities()` is a compile-time constant, so a test that asserted against
+/// it could only describe one platform. Passing the value in lets the sandbox
+/// row be exercised as "isolation available" and "not available" on any host.
+pub fn checks_with(
+    facts: &Facts,
+    capabilities: crate::sandbox::SandboxCapabilities,
+    reason: &str,
+) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.push(client_check(facts));
     let (daemon, protocol) = daemon_checks(facts);
@@ -281,7 +298,7 @@ pub fn checks(facts: &Facts) -> Vec<Check> {
     checks.push(binary_check(facts));
     checks.push(config_check(facts));
     checks.push(network_check(facts));
-    checks.push(tools_check(facts));
+    checks.push(tools_check(facts, capabilities, reason));
     checks
 }
 
@@ -494,15 +511,16 @@ fn network_check(facts: &Facts) -> Check {
     )
 }
 
-fn tools_check(facts: &Facts) -> Check {
+fn tools_check(
+    facts: &Facts,
+    capabilities: crate::sandbox::SandboxCapabilities,
+    reason: &str,
+) -> Check {
     // A backend that cannot confine anything is the headline here; a missing
     // helper binary only matters on a platform where a sandbox could run at
     // all. Keeping both on one `sandbox` row means `eix doctor` says the
     // important thing once instead of printing two rows that disagree.
-    if let Some(gap) = isolation_gap(
-        crate::sandbox::capabilities(),
-        crate::sandbox::unavailable_reason(),
-    ) {
+    if let Some(gap) = isolation_gap(capabilities, reason) {
         return Check::new(Level::Warn, "sandbox", gap);
     }
     let mut missing = Vec::new();
@@ -614,10 +632,28 @@ mod tests {
         }
     }
 
+    /// Checks as a host with a working sandbox backend would produce them.
+    ///
+    /// The capability value is injected rather than read from
+    /// `sandbox::capabilities()`, which is a compile-time constant: these tests
+    /// describe "an isolation backend exists", and must read that way on
+    /// Windows too, where the same code path would otherwise report the
+    /// platform gap.
+    fn capable(facts: &Facts) -> Vec<Check> {
+        checks_with(
+            facts,
+            crate::sandbox::SandboxCapabilities {
+                fs_isolation: true,
+                net_isolation: true,
+            },
+            "no isolation on this platform",
+        )
+    }
+
     #[test]
     fn a_healthy_daemon_passes_every_check_and_exits_zero() {
         let facts = facts();
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         assert_eq!(exit_code(&checks), 0, "{checks:#?}");
         assert!(
             checks.iter().all(|check| check.level == Level::Ok),
@@ -641,7 +677,7 @@ mod tests {
     fn a_missing_daemon_fails_the_run() {
         let mut facts = facts();
         facts.hello = None;
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         assert_eq!(exit_code(&checks), 1);
         let daemon = checks.iter().find(|check| check.label == "daemon").unwrap();
         assert_eq!(daemon.level, Level::Fail);
@@ -654,7 +690,7 @@ mod tests {
         let mut facts = facts();
         facts.config_mtime_ms = Some(3_000);
         facts.hello = Some(hello("0.0.0+347ca84 2026-11-24", PROTOCOL_VERSION, 2_000));
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         assert_eq!(exit_code(&checks), 1);
         let config = checks.iter().find(|check| check.label == "config").unwrap();
         assert_eq!(config.level, Level::Warn);
@@ -669,7 +705,7 @@ mod tests {
     fn an_old_daemon_binary_is_reported() {
         let mut facts = facts();
         facts.disk_daemon_sha = Some("bbbb".to_string());
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         let binary = checks.iter().find(|check| check.label == "binary").unwrap();
         assert_eq!(binary.level, Level::Warn);
         assert!(binary.message.contains("changed since the daemon started"));
@@ -679,7 +715,7 @@ mod tests {
     fn a_newer_client_protocol_fails_with_a_restart_hint() {
         let mut facts = facts();
         facts.client_protocol = PROTOCOL_VERSION + 1;
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         assert_eq!(exit_code(&checks), 1);
         let protocol = checks
             .iter()
@@ -697,7 +733,7 @@ mod tests {
         let mut facts = facts();
         facts.python3 = false;
         facts.bwrap = false;
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         let tools = checks
             .iter()
             .find(|check| check.label == "sandbox")
@@ -766,7 +802,7 @@ mod tests {
         // start, and this pid cannot be introspected on any platform.
         reply.pid = u32::MAX;
         facts.hello = Some(reply);
-        let checks = checks(&facts);
+        let checks = capable(&facts);
         assert_eq!(exit_code(&checks), 1);
         let config = checks.iter().find(|check| check.label == "config").unwrap();
         assert_eq!(config.level, Level::Warn);
@@ -841,5 +877,83 @@ mod tests {
         .expect("a gap");
         assert!(fs.contains("file system isolation"), "{fs}");
         assert!(!fs.contains("network"), "{fs}");
+    }
+
+    /// With a capable backend and both helpers present the row is `ok`.
+    #[test]
+    fn a_capable_backend_with_both_tools_is_ok() {
+        let found = capable(&facts());
+        let tools = found
+            .iter()
+            .find(|check| check.label == "sandbox")
+            .expect("one sandbox row");
+        assert_eq!(tools.level, Level::Ok);
+        assert_eq!(tools.message, "bwrap and python3 available");
+        assert_eq!(exit_code(&found), 0, "{found:#?}");
+    }
+
+    /// A capable backend with only bwrap missing names bwrap and nothing else.
+    #[test]
+    fn a_capable_backend_missing_bwrap_warns_about_bwrap_only() {
+        let mut facts = facts();
+        facts.bwrap = false;
+        let found = capable(&facts);
+        let tools = found
+            .iter()
+            .find(|check| check.label == "sandbox")
+            .expect("one sandbox row");
+        assert_eq!(tools.level, Level::Warn);
+        assert!(tools.message.contains("bwrap"), "{tools:?}");
+        assert!(!tools.message.contains("python3"), "{tools:?}");
+        assert!(!tools.message.contains("unavailable"), "{tools:?}");
+        assert_eq!(exit_code(&found), 1, "{found:#?}");
+    }
+
+    /// A backend without isolation replaces the helper line with the gap, via
+    /// the injected value rather than this host's compile-time constant.
+    #[test]
+    fn a_backend_without_isolation_warns_through_the_injected_capabilities() {
+        let found = checks_with(
+            &facts(),
+            crate::sandbox::SandboxCapabilities {
+                fs_isolation: false,
+                net_isolation: false,
+            },
+            "no backend on this platform",
+        );
+        let tools = found
+            .iter()
+            .find(|check| check.label == "sandbox")
+            .expect("one sandbox row");
+        assert_eq!(tools.level, Level::Warn);
+        assert!(tools.message.contains("file system"), "{tools:?}");
+        assert!(tools.message.contains("network"), "{tools:?}");
+        assert!(tools.message.contains("unavailable"), "{tools:?}");
+        assert!(
+            tools.message.contains("no backend on this platform"),
+            "{tools:?}"
+        );
+        assert!(!tools.message.contains("bwrap"), "{tools:?}");
+        assert_eq!(exit_code(&found), 1, "{found:#?}");
+    }
+
+    /// On Windows the failing path is the one CI takes, so exercise it there
+    /// through the same injection the other platforms use.
+    #[cfg(windows)]
+    #[test]
+    fn windows_reports_the_isolation_gap_for_real() {
+        let found = checks_with(
+            &facts(),
+            crate::sandbox::capabilities(),
+            crate::sandbox::unavailable_reason(),
+        );
+        let tools = found
+            .iter()
+            .find(|check| check.label == "sandbox")
+            .expect("one sandbox row");
+        assert_eq!(tools.level, Level::Warn);
+        assert!(tools.message.contains("file system"), "{tools:?}");
+        assert!(tools.message.contains("network"), "{tools:?}");
+        assert_eq!(exit_code(&found), 1, "{found:#?}");
     }
 }
