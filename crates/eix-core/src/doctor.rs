@@ -90,12 +90,19 @@ pub fn config_is_stale(config_mtime_ms: Option<u64>, loaded_at_ms: u64) -> bool 
     }
 }
 
-/// When process `pid` started, in Unix ms, from `/proc` on Linux.
+/// When process `pid` started, in Unix ms.
 ///
 /// A daemon built before this feature reports neither its start time nor when
 /// it loaded config, and that is exactly the daemon a stale client talks to.
-/// Reading `/proc/<pid>/stat` lets `eix doctor` still answer "was the config
-/// written after this process started?" without the daemon cooperating.
+/// Knowing when the process started lets `eix doctor` still answer "was the
+/// config written after this process started?" without the daemon cooperating.
+///
+/// `None` is a real answer, not an error: the caller turns it into a `warn`
+/// line naming the missing fact. Never guess a timestamp.
+///
+/// - Unix: `/proc/<pid>/stat` (Linux). A Unix without `/proc` returns `None`.
+/// - Windows: `GetProcessTimes`, via the `kernel32` bindings below.
+#[cfg(unix)]
 pub fn process_start_ms(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     // The command name may contain spaces and parentheses; fields after the
@@ -111,6 +118,88 @@ pub fn process_start_ms(pid: u32) -> Option<u64> {
         .ok()?;
     // USER_HZ is 100 on every mainstream Linux configuration.
     Some(boot * 1000 + start_ticks * 10)
+}
+
+/// Windows: the process creation time from `GetProcessTimes`.
+///
+/// The handle uses `PROCESS_QUERY_LIMITED_INFORMATION`, which works for a
+/// process owned by the same user without elevation. A pid that does not
+/// exist, a process that belongs to someone else, and an access-denied result
+/// all become `None`.
+#[cfg(windows)]
+pub fn process_start_ms(pid: u32) -> Option<u64> {
+    // FILETIME counts 100 ns ticks from 1601-01-01 UTC; the Unix epoch is that
+    // many milliseconds later, so subtracting it yields Unix ms.
+    const FILETIME_UNIX_EPOCH_MS: u64 = 11_644_473_600_000;
+    let ticks = win::creation_ticks(pid)?;
+    (ticks / 10_000).checked_sub(FILETIME_UNIX_EPOCH_MS)
+}
+
+/// Neither `/proc` nor `GetProcessTimes`: report "unknown" and let `doctor`
+/// explain that the start time could not be read.
+#[cfg(not(any(unix, windows)))]
+pub fn process_start_ms(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Bindings used only for the Windows start-time lookup.
+///
+/// Declared inline instead of pulling `windows-sys` into `eix-core`: three
+/// functions need no crate, and adding a dependency would touch the workspace
+/// manifest rather than this module.
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+
+    type Handle = *mut c_void;
+
+    /// The Win32 `FILETIME` layout: 100 ns ticks since 1601-01-01 UTC.
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> Handle;
+        fn GetProcessTimes(
+            process: Handle,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(handle: Handle) -> i32;
+    }
+
+    /// Creation time in FILETIME ticks, or `None` when the process cannot be
+    /// opened or queried.
+    pub(super) fn creation_ticks(pid: u32) -> Option<u64> {
+        // Pid 0 is the idle process on Windows; it has no creation time to
+        // report and `OpenProcess` rejects it anyway.
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: plain Win32 calls with out-parameters that live for the
+        // duration of the call; the handle is closed on every path and the
+        // result is only read when `GetProcessTimes` reported success.
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return None;
+            }
+            let mut creation = FileTime { low: 0, high: 0 };
+            let mut exit = FileTime { low: 0, high: 0 };
+            let mut kernel = FileTime { low: 0, high: 0 };
+            let mut user = FileTime { low: 0, high: 0 };
+            let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+            let _ = CloseHandle(handle);
+            (ok != 0).then(|| (u64::from(creation.high) << 32) | u64::from(creation.low))
+        }
+    }
 }
 
 /// Where the effective `tools.sandbox_network` came from.
@@ -194,6 +283,36 @@ pub fn checks(facts: &Facts) -> Vec<Check> {
     checks.push(network_check(facts));
     checks.push(tools_check(facts));
     checks
+}
+
+/// The dimensions this backend cannot enforce, or `None` when it enforces all.
+///
+/// Read from `sandbox::capabilities()` rather than a hardcoded platform string:
+/// the sentence stays true if a backend ever gains or loses a dimension. A gap
+/// is a `warn`, not a `fail` — the rest of the tool still works, but the user
+/// must not believe a jail exists that the OS cannot provide.
+fn isolation_gap(
+    capabilities: crate::sandbox::SandboxCapabilities,
+    reason: &str,
+) -> Option<String> {
+    let mut missing: Vec<&str> = Vec::new();
+    if !capabilities.fs_isolation {
+        missing.push("file system");
+    }
+    if !capabilities.net_isolation {
+        missing.push("network");
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    let dimensions = match missing.as_slice() {
+        [only] => format!("{only} isolation"),
+        [first, second] => format!("{first} and {second} isolation"),
+        _ => unreachable!("only two dimensions exist"),
+    };
+    Some(format!(
+        "{dimensions} unavailable: commands run without sandbox confinement ({reason})"
+    ))
 }
 
 fn client_check(facts: &Facts) -> Check {
@@ -320,8 +439,20 @@ fn config_check(facts: &Facts) -> Check {
             format!("{} (daemon not running)", facts.config_path),
         );
     };
+    // Without the file's own timestamp there is nothing to compare, and
+    // "no evidence" must not be printed as `ok`.
+    let Some(mtime) = facts.config_mtime_ms else {
+        return Check::new(
+            Level::Warn,
+            "config",
+            format!(
+                "cannot read the mtime of {}; whether the running daemon has loaded it is unknown, restart the daemon to be sure",
+                facts.config_path
+            ),
+        );
+    };
     // Prefer the daemon's own load timestamp; fall back to the process start
-    // time from /proc so a daemon from before this field is still checked.
+    // time so a daemon from before this field is still checked.
     let (reference, source) = if hello.config_loaded_at_ms > 0 {
         (Some(hello.config_loaded_at_ms), "config load")
     } else {
@@ -332,20 +463,18 @@ fn config_check(facts: &Facts) -> Check {
             Level::Warn,
             "config",
             format!(
-                "the daemon does not report when it loaded config and /proc/{} is unreadable; restart it to verify {}",
+                "the daemon reports no config load time and its start time could not be read for pid {}; {} cannot be compared, restart the daemon to verify",
                 hello.pid, facts.config_path
             ),
         );
     };
-    if config_is_stale(facts.config_mtime_ms, reference) {
+    if config_is_stale(Some(mtime), reference) {
         return Check::new(
             Level::Warn,
             "config",
             format!(
                 "{} is newer than the daemon's {source} (mtime {} > {}); restart the daemon to apply it",
-                facts.config_path,
-                facts.config_mtime_ms.unwrap_or(0),
-                reference
+                facts.config_path, mtime, reference
             ),
         );
     }
@@ -366,6 +495,16 @@ fn network_check(facts: &Facts) -> Check {
 }
 
 fn tools_check(facts: &Facts) -> Check {
+    // A backend that cannot confine anything is the headline here; a missing
+    // helper binary only matters on a platform where a sandbox could run at
+    // all. Keeping both on one `sandbox` row means `eix doctor` says the
+    // important thing once instead of printing two rows that disagree.
+    if let Some(gap) = isolation_gap(
+        crate::sandbox::capabilities(),
+        crate::sandbox::unavailable_reason(),
+    ) {
+        return Check::new(Level::Warn, "sandbox", gap);
+    }
     let mut missing = Vec::new();
     if !facts.bwrap {
         missing.push("bwrap");
@@ -594,5 +733,113 @@ mod tests {
             !config_is_stale(Some(10), 0),
             "unset timestamp is not evidence"
         );
+    }
+
+    #[test]
+    fn a_process_that_does_not_exist_has_no_start_time() {
+        // Above the Linux pid ceiling and not a valid Win32 process id: both
+        // backends must answer `None` instead of inventing a timestamp.
+        assert_eq!(process_start_ms(u32::MAX), None);
+    }
+
+    #[test]
+    fn this_process_has_a_start_time_in_the_past() {
+        if !cfg!(unix) && !cfg!(windows) {
+            return;
+        }
+        let start = process_start_ms(std::process::id()).expect("own start time");
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        assert!(start <= now, "start {start} is after now {now}");
+        // A sanity window, not a correctness bound: the process cannot have
+        // started more than ten years ago.
+        assert!(now - start < 10 * 365 * 24 * 60 * 60 * 1_000);
+    }
+
+    #[test]
+    fn an_unreadable_start_time_warns_and_fails_the_run() {
+        let mut facts = facts();
+        let mut reply = hello("0.0.0+347ca84 2026-11-24", PROTOCOL_VERSION, 0);
+        // No config-load timestamp, so the check falls back to the process
+        // start, and this pid cannot be introspected on any platform.
+        reply.pid = u32::MAX;
+        facts.hello = Some(reply);
+        let checks = checks(&facts);
+        assert_eq!(exit_code(&checks), 1);
+        let config = checks.iter().find(|check| check.label == "config").unwrap();
+        assert_eq!(config.level, Level::Warn);
+        assert!(config.line().starts_with("warn"), "{}", config.line());
+        assert!(config.message.contains("start time"), "{config:?}");
+        assert!(config.message.contains("could not be read"), "{config:?}");
+        assert!(!config.message.contains("/proc/"), "{config:?}");
+    }
+
+    #[test]
+    fn a_capable_backend_produces_no_sandbox_warning() {
+        // Explicit capabilities, not this host's: the assertion has to hold on
+        // a machine without bwrap as well as on one that has it.
+        let capable = crate::sandbox::SandboxCapabilities {
+            fs_isolation: true,
+            net_isolation: true,
+        };
+        assert_eq!(isolation_gap(capable, "why"), None);
+
+        // The row `eix doctor` prints in that case is `ok`, and it never
+        // mentions missing confinement.
+        let row = Check::new(Level::Ok, "sandbox", "bwrap and python3 available");
+        assert_eq!(row.label, "sandbox");
+        assert!(!row.message.contains("unavailable"), "{row:?}");
+        assert_eq!(exit_code(&[row]), 0);
+    }
+
+    #[test]
+    fn a_backend_without_isolation_warns_naming_both_dimensions() {
+        let message = isolation_gap(
+            crate::sandbox::SandboxCapabilities {
+                fs_isolation: false,
+                net_isolation: false,
+            },
+            "no backend on this platform",
+        )
+        .expect("a gap");
+        assert!(message.contains("file system"), "{message}");
+        assert!(message.contains("network"), "{message}");
+        assert!(message.contains("unavailable"), "{message}");
+        assert!(message.contains("no backend on this platform"), "{message}");
+        // On such a backend the row is a warning, and that alone fails doctor.
+        let check = Check::new(Level::Warn, "sandbox", message);
+        // `line()` pads the level to four columns, so the two words are
+        // separated by two spaces; compare the words, not the raw prefix.
+        let line = check.line();
+        let words: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(&words[..2], ["warn", "sandbox"], "{line}");
+        assert_eq!(exit_code(&[check]), 1);
+    }
+
+    #[test]
+    fn a_backend_with_one_gap_names_only_that_gap() {
+        let net = isolation_gap(
+            crate::sandbox::SandboxCapabilities {
+                fs_isolation: true,
+                net_isolation: false,
+            },
+            "network not confined",
+        )
+        .expect("a gap");
+        assert!(net.contains("network isolation"), "{net}");
+        assert!(!net.contains("file system"), "{net}");
+
+        let fs = isolation_gap(
+            crate::sandbox::SandboxCapabilities {
+                fs_isolation: false,
+                net_isolation: true,
+            },
+            "paths not confined",
+        )
+        .expect("a gap");
+        assert!(fs.contains("file system isolation"), "{fs}");
+        assert!(!fs.contains("network"), "{fs}");
     }
 }
