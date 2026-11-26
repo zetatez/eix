@@ -30,6 +30,7 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod text;
+pub mod transport;
 pub mod version;
 
 /// The caller's own build identity: `<version>+<sha>[-dirty] <date>`.

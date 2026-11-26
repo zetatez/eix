@@ -8,7 +8,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::{Event, IntegrationState, InterruptPolicy, Session, SessionId, SessionMode};
@@ -18,10 +18,61 @@ pub const PROTOCOL_VERSION: u32 = 1;
 
 /// Where a frontend connects. The Unix socket is the default and is protected
 /// by filesystem permissions; TCP is opt-in and requires a token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// On Windows the local transport is a named pipe rather than a socket file;
+/// the variant only exists there so Unix builds keep the same two arms.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "target", rename_all = "snake_case")]
 pub enum Endpoint {
     Unix(PathBuf),
-    Tcp { addr: String, token: Option<String> },
+    Tcp {
+        addr: String,
+        token: Option<String>,
+    },
+    #[cfg(windows)]
+    Pipe(String),
+}
+
+/// Accept every tag this side knows and ignore ones it does not.
+///
+/// A newer peer may name a transport this build has never heard of. Failing the
+/// whole handshake for that would turn a version skew into a dead client, so an
+/// unknown tag falls back to the local default endpoint and the connection
+/// attempt reports the real problem.
+impl<'de> Deserialize<'de> for Endpoint {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        use serde::de::Error as _;
+
+        let value = Value::deserialize(deserializer)?;
+        let Some(kind) = value.get("kind").and_then(Value::as_str) else {
+            return Err(D::Error::missing_field("kind"));
+        };
+        let target = value.get("target").cloned().unwrap_or(Value::Null);
+        Ok(match kind {
+            "unix" => Self::Unix(serde_json::from_value(target).map_err(D::Error::custom)?),
+            "tcp" => {
+                #[derive(Deserialize)]
+                struct Tcp {
+                    addr: String,
+                    #[serde(default)]
+                    token: Option<String>,
+                }
+                let tcp: Tcp = serde_json::from_value(target).map_err(D::Error::custom)?;
+                Self::Tcp {
+                    addr: tcp.addr,
+                    token: tcp.token,
+                }
+            }
+            #[cfg(windows)]
+            "pipe" => Self::Pipe(serde_json::from_value(target).map_err(D::Error::custom)?),
+            // Unknown transport from a newer peer: fall back to the local
+            // endpoint instead of failing the handshake.
+            _ => Self::local(crate::config::socket_path()),
+        })
+    }
 }
 
 impl Endpoint {
@@ -31,7 +82,24 @@ impl Endpoint {
             .filter(|addr| !addr.is_empty())
         {
             Some(addr) => Self::Tcp { addr, token },
-            None => Self::Unix(socket.into()),
+            None => Self::local(socket.into()),
+        }
+    }
+
+    /// The local transport for `path`.
+    ///
+    /// Windows has no socket file, so the path is only an installation
+    /// identity: it is hashed into the named pipe that the daemon and every
+    /// frontend derive independently, which is why they agree without any
+    /// negotiation.
+    fn local(path: PathBuf) -> Self {
+        #[cfg(windows)]
+        {
+            Self::Pipe(crate::transport::pipe_name(&path.to_string_lossy()))
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Unix(path)
         }
     }
 
@@ -43,7 +111,21 @@ impl Endpoint {
         match self {
             Self::Tcp { token, .. } => token.as_deref(),
             Self::Unix(_) => None,
+            #[cfg(windows)]
+            Self::Pipe(_) => None,
         }
+    }
+
+    /// True for the Windows named-pipe transport.
+    #[cfg(windows)]
+    pub fn is_pipe(&self) -> bool {
+        matches!(self, Self::Pipe(_))
+    }
+
+    /// Always false off Windows, so callers need no `cfg` of their own.
+    #[cfg(not(windows))]
+    pub fn is_pipe(&self) -> bool {
+        false
     }
 }
 
@@ -52,6 +134,8 @@ impl std::fmt::Display for Endpoint {
         match self {
             Self::Unix(path) => write!(f, "{}", path.display()),
             Self::Tcp { addr, .. } => write!(f, "tcp://{addr}"),
+            #[cfg(windows)]
+            Self::Pipe(name) => write!(f, "{name}"),
         }
     }
 }
@@ -1553,5 +1637,49 @@ mod tests {
         assert_eq!(reply.exe, "/usr/bin/eixd");
         let back = serde_json::to_value(&reply).unwrap();
         assert_eq!(back["sha256"], "abc");
+    }
+
+    #[test]
+    fn a_unix_endpoint_round_trips_through_json() {
+        let endpoint = Endpoint::Unix(PathBuf::from("/run/user/1000/eix.sock"));
+        let json = serde_json::to_value(&endpoint).unwrap();
+        assert_eq!(json["kind"], "unix", "{json}");
+        let back: Endpoint = serde_json::from_value(json).unwrap();
+        assert_eq!(back, endpoint);
+    }
+
+    #[test]
+    fn a_tcp_endpoint_keeps_its_token_across_the_wire() {
+        let endpoint = Endpoint::Tcp {
+            addr: "0.0.0.0:7777".into(),
+            token: Some("secret".into()),
+        };
+        let back: Endpoint =
+            serde_json::from_value(serde_json::to_value(&endpoint).unwrap()).unwrap();
+        assert_eq!(back, endpoint);
+        // A peer that omits the token still decodes.
+        let no_token: Endpoint =
+            serde_json::from_value(json!({"kind": "tcp", "target": {"addr": "h:1"}})).unwrap();
+        assert_eq!(no_token.token(), None);
+    }
+
+    /// A newer peer may name a transport this build has never heard of. That
+    /// must not kill the handshake, so the decoder falls back to the local
+    /// endpoint instead of erroring.
+    #[test]
+    fn an_unknown_endpoint_kind_falls_back_to_the_local_endpoint() {
+        let decoded: Endpoint =
+            serde_json::from_value(json!({"kind": "hyperloop", "target": "x"})).unwrap();
+        assert_eq!(decoded, Endpoint::local(crate::config::socket_path()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_pipe_endpoint_round_trips_through_json() {
+        let endpoint = Endpoint::Pipe(r"\\.\pipe\eix-0123456789abcdef".into());
+        let back: Endpoint =
+            serde_json::from_value(serde_json::to_value(&endpoint).unwrap()).unwrap();
+        assert_eq!(back, endpoint);
+        assert!(back.is_pipe());
     }
 }

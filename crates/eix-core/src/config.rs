@@ -5036,15 +5036,45 @@ pub fn socket_path() -> PathBuf {
     if let Some(path) = env_var("EIX_SOCKET") {
         return PathBuf::from(path);
     }
-    if let Some(runtime) = dirs::runtime_dir() {
-        return runtime.join("eix.sock");
+    #[cfg(windows)]
+    {
+        // Windows has no socket file. The path is only the installation
+        // identity: the transport hashes it into the named pipe the daemon
+        // binds, so a per-user data directory is the right lifetime.
+        return socket_identity("eix.pipe");
     }
-    if let Some(cache) = dirs::cache_dir() {
-        return cache.join("eix").join("eix.sock");
+    #[cfg(not(windows))]
+    socket_identity("eix.sock")
+}
+
+/// The per-user directory that names this installation, plus `file`.
+///
+/// Split out so the Unix and Windows branches share one fallback chain and
+/// the filename is the only platform-specific part.
+fn socket_identity(file: &str) -> PathBuf {
+    #[cfg(not(windows))]
+    {
+        if let Some(runtime) = dirs::runtime_dir() {
+            return runtime.join(file);
+        }
+        if let Some(cache) = dirs::cache_dir() {
+            return cache.join("eix").join(file);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(local) = dirs::data_local_dir() {
+            return local.join("eix").join(file);
+        }
     }
     let user = env_var("USER")
         .or_else(|| env_var("USERNAME"))
         .unwrap_or_else(|| "eix".to_string());
+    // Keep the historical last-resort name on Unix; only the Windows branch
+    // needs the pipe suffix to stay distinct from a socket name.
+    #[cfg(windows)]
+    return env::temp_dir().join(format!("eix-{user}-{file}"));
+    #[cfg(not(windows))]
     env::temp_dir().join(format!("eix-{user}.sock"))
 }
 
