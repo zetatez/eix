@@ -1021,6 +1021,10 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
 }
 
 /// Remove a stale socket, but never steal one from a live daemon.
+///
+/// Windows binds a named pipe, which leaves no file behind, so only the Unix
+/// listener calls this.
+#[cfg(unix)]
 fn prepare_socket(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

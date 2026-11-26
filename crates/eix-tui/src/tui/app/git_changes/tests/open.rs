@@ -49,6 +49,8 @@ fn press(app: &mut App, code: KeyCode) {
     app.handle_git_changes_key(KeyEvent::new(code, KeyModifiers::NONE), &tx);
 }
 
+// The stub is a `#!/bin/sh` script, so this case is Unix-only.
+#[cfg(unix)]
 #[test]
 fn o_opens_the_selected_file_with_the_configured_tool() {
     let dir = scratch();

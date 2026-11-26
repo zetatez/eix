@@ -288,6 +288,10 @@ fn set_private(path: &Path) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     }
+    // Windows inherits the ACL of the store directory, which is already
+    // private to the user, so there is nothing per-file to tighten.
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 

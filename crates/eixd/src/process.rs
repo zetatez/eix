@@ -783,11 +783,11 @@ async fn monitor(
         status = child.wait() => status,
         _ = kill_rx => {
             flag.store(true, Ordering::SeqCst);
-            signal(pid, libc::SIGTERM);
+            signal(pid, Signal::Term);
             match tokio::time::timeout(KILL_GRACE, child.wait()).await {
                 Ok(status) => status,
                 Err(_) => {
-                    signal(pid, libc::SIGKILL);
+                    signal(pid, Signal::Kill);
                     // Fallback for platforms without process groups (and for a
                     // signal that raced with the group teardown).
                     let _ = child.start_kill();
@@ -1006,14 +1006,28 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
     index
 }
 
+/// How hard a process is asked to stop, in terms the process module owns.
+///
+/// `libc::SIGTERM` and `libc::SIGKILL` do not exist on Windows, so the call
+/// sites name the intent and this layer picks the platform's mechanism.
+#[derive(Clone, Copy)]
+enum Signal {
+    Term,
+    Kill,
+}
+
 /// Signal the process group led by `pid`, so children go down with the shell.
 ///
 /// Unix signals the group negative pid. Windows has no process groups reachable
 /// through a pid, so it asks `taskkill` to walk the tree instead; that is the
 /// documented equivalent of `kill(-pid)` for a shell that spawned children.
-fn signal(pid: u32, sig: libc::c_int) {
+fn signal(pid: u32, sig: Signal) {
     #[cfg(unix)]
     if pid > 0 {
+        let sig = match sig {
+            Signal::Term => libc::SIGTERM,
+            Signal::Kill => libc::SIGKILL,
+        };
         // SAFETY: `kill` takes an integer pid and signal, both valid here.
         unsafe {
             libc::kill(-(pid as libc::pid_t), sig);

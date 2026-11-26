@@ -39,7 +39,9 @@ use ratatui::style::Color;
 use ratatui_image::picker::cap_parser::{Parser, QueryStdioOptions, Response};
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
-use ratatui_image::{FilterType, FontSize, Resize};
+#[cfg(unix)]
+use ratatui_image::FontSize;
+use ratatui_image::{FilterType, Resize};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 
@@ -670,6 +672,7 @@ fn reported_cell_size(responses: &[Response]) -> Option<(u16, u16)> {
 
 /// Build a Kitty picker with an explicit cell size, bypassing the
 /// `ratatui-image` detection path that requires `CSI 16 t`.
+#[cfg(unix)]
 fn kitty_picker(width: u16, height: u16) -> Picker {
     #[allow(deprecated)]
     let mut picker = Picker::from_fontsize(FontSize::new(width.max(1), height.max(1)));

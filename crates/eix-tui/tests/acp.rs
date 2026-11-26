@@ -4,6 +4,9 @@
 //! the test exercises the adapter's real stdio loop, capability negotiation,
 //! session mapping, streaming updates, permission round-trips and replay.
 
+// A scripted daemon listens on a Unix socket, so the whole file is Unix-only.
+#![cfg(unix)]
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

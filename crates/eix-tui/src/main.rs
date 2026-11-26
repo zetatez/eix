@@ -3328,6 +3328,10 @@ async fn client_command(cli: &Cli, cmd: ClientCmd) -> Result<()> {
                 .or_else(|| match &cli.endpoint {
                     Endpoint::Tcp { addr, .. } => Some(format!("http://{addr}")),
                     Endpoint::Unix(_) => None,
+                    // A local named pipe is not reachable from a one-shot claim
+                    // either; the caller has to name an HTTP server.
+                    #[cfg(windows)]
+                    Endpoint::Pipe(_) => None,
                 })
                 .context("eix client claim needs --server http://host:port (or --tcp)")?;
             let server = if server.contains("://") {

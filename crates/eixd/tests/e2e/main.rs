@@ -3,6 +3,9 @@
 //! Each module groups tests by area; shared helpers stay in this root so the
 //! modules only need `use super::*`.
 
+// The daemon under test listens on a Unix socket, so the suite is Unix-only.
+#![cfg(unix)]
+
 mod agents;
 mod history;
 mod lifecycle;

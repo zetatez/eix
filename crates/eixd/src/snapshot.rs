@@ -1253,6 +1253,9 @@ mod tests {
         assert!(!temp.base.join("escape.txt").exists());
     }
 
+    // `std::os::unix::fs::symlink` has no Windows twin, and creating one there
+    // needs privileges, so this case only runs where symlinks are ordinary.
+    #[cfg(unix)]
     #[tokio::test]
     async fn file_snapshot_handles_a_symlinked_cwd() {
         let temp = Temp::new("symlink");
