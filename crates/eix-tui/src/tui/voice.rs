@@ -367,8 +367,8 @@ fn rms(frame: &[u8]) -> f32 {
     }
     let samples = frame.len() / 2;
     let mut sum = 0f64;
-    for chunk in frame[..samples * 2].chunks_exact(2) {
-        let sample = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+    for chunk in frame[..samples * 2].as_chunks::<2>().0 {
+        let sample = i16::from_le_bytes(*chunk) as f64 / 32768.0;
         sum += sample * sample;
     }
     (sum / samples as f64).sqrt() as f32

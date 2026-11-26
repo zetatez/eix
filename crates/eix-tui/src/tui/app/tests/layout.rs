@@ -1808,7 +1808,9 @@ fn prompt_border_stays_below_the_draft_inside_the_box() {
 #[test]
 fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     let mut app = App::new(None);
-    let mut session = Session::new("s1", "prompt polish", "/home/shiyi/git/eix");
+    // Under the runner's real home, so `compact_path` can shorten it to `~`.
+    let workspace = dirs::home_dir().expect("home dir").join("git/eix");
+    let mut session = Session::new("s1", "prompt polish", workspace);
     session.model = Some("openai/gpt-5".into());
     session.status = SessionStatus::Running;
     app.views.push(SessionView::new(session, Vec::new()));

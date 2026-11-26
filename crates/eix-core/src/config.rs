@@ -826,14 +826,18 @@ fn url_host(url: &str) -> Option<&str> {
 /// Both the shipped template (`{env:HOME}`) and `~` expansion go through here
 /// so a config copied onto Windows still loads.
 fn home_dir() -> Option<String> {
-    env::var("HOME")
+    let home = env::var("HOME")
         .ok()
         .filter(|value| !value.is_empty())
         .or_else(|| {
             env::var("USERPROFILE")
                 .ok()
                 .filter(|value| !value.is_empty())
-        })
+        })?;
+    // Expansion is textual and the template puts `{env:HOME}` inside a TOML
+    // basic string, where a raw `\Users\...` reads as an escape sequence.
+    // Windows accepts `/` in paths, so hand the template forward slashes.
+    Some(home.replace('\\', "/"))
 }
 
 fn expand_tilde(pattern: &str) -> String {
@@ -4668,18 +4672,15 @@ fn interpolate_fragment(text: &str, base_dir: &Path) -> Result<String, ConfigErr
         if let Some(after) = tail.strip_prefix("{env:") {
             if let Some(end) = after.find('}') {
                 let name = &after[..end];
-                let value = match env::var(name) {
-                    Ok(value) => value,
-                    // `{env:HOME}` is the Unix spelling; Windows keeps the
-                    // same directory in `USERPROFILE`.
-                    Err(_) if name == "HOME" => home_dir().ok_or_else(|| {
-                        ConfigError::Invalid(format!("config references unset env var {name:?}"))
-                    })?,
-                    Err(_) => {
-                        return Err(ConfigError::Invalid(format!(
-                            "config references unset env var {name:?}"
-                        )))
-                    }
+                let missing =
+                    || ConfigError::Invalid(format!("config references unset env var {name:?}"));
+                // `{env:HOME}` is the Unix spelling; Windows keeps the same
+                // directory in `USERPROFILE`, and the value is a path that must
+                // not put raw backslashes inside a TOML string.
+                let value = if name == "HOME" {
+                    home_dir().ok_or_else(missing)?
+                } else {
+                    env::var(name).map_err(|_| missing())?
                 };
                 out.push_str(&value);
                 rest = &after[end + 1..];

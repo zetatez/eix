@@ -1468,8 +1468,8 @@ impl Editor {
                 let top = top.min(self.lines.len() - 1);
                 let bottom = bottom.max(top).min(self.lines.len() - 1);
                 let mut lines = Vec::new();
-                for row in top..=bottom {
-                    let chars: Vec<char> = self.lines[row].chars().collect();
+                for line in &self.lines[top..=bottom] {
+                    let chars: Vec<char> = line.chars().collect();
                     let from = left.min(chars.len());
                     let to = (right + 1).min(chars.len()).max(from);
                     lines.push(chars[from..to].iter().collect());
@@ -1546,9 +1546,7 @@ impl Editor {
         }
         let mut lines = Vec::new();
         lines.push(self.lines[start_row].chars().skip(start_col).collect());
-        for row in start_row + 1..end_row {
-            lines.push(self.lines[row].clone());
-        }
+        lines.extend(self.lines[start_row + 1..end_row].iter().cloned());
         lines.push(self.lines[end_row].chars().take(end_col).collect());
         lines
     }
@@ -2083,8 +2081,8 @@ impl Editor {
             return;
         }
         let mut joined = self.lines[start].trim_end().to_string();
-        for row in start + 1..=end {
-            let next = self.lines[row].trim_start();
+        for line in &self.lines[start + 1..=end] {
+            let next = line.trim_start();
             if !joined.is_empty() && !joined.ends_with(' ') && !next.is_empty() {
                 joined.push(' ');
             }
