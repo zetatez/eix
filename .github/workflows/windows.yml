@@ -14,10 +14,12 @@ concurrency:
 # deliberately progressive so the job reports the true state instead of
 # hiding it:
 #
-#   * `check (known gaps)` may fail: the whole workspace does not compile on
-#     Windows yet, and this step exists to show exactly what is left. Once the
-#     port is complete it should pass with no known gaps, and this step becomes
-#     a hard gate.
+#   * `check (known gaps)` may fail while the port settles. The Windows work
+#     (the pipe transport, `eixd`'s service and process handling, and the
+#     shared connect path in both frontends) is on `master` as of ee1159a, so
+#     this step should turn green quickly. If it is still red, read the log and
+#     add the remaining gap here with a date — it is a work list, not a
+#     permanent pass-through, and it becomes a hard gate once it is clean.
 #   * `install Inno Setup (optional)` may fail: the installer is optional, and
 #     `package` already records why it skipped the .exe.
 #   * Every other step is a hard gate. The binaries, the ICO and the tests are
@@ -78,13 +80,26 @@ jobs:
         timeout-minutes: 40
         run: cargo build --release -p eixd -p eix-tui -p eix-desktop
 
-      # `eix-tui` is excluded on purpose: its tests drive an interactive
-      # terminal UI, which an unattended runner has never been verified to
-      # support. The library and binary still build above, so a compile break
-      # is caught; only the interactive behaviours are untested here.
+      # Covers `eix-core`, `eixd` and `eix-desktop`. `-p eix-core` is not only
+      # type checking on Windows: its `#[cfg(windows)]` named-pipe round trip
+      # runs for real here (one case in `crates/eix-core/src/transport.rs`, one
+      # in `crates/eix-core/src/protocol.rs`), so the local IPC path a Windows
+      # user actually takes is exercised by this step.
+      #
+      # `eix-tui` is covered by the next step for its library only. Its
+      # `--bins` and `--tests` targets are excluded because they need a real
+      # terminal: the integration cases under `crates/eix-tui/tests/` and the
+      # binary tests drive keyboard input through a pty, which an unattended
+      # runner does not provide. The non-interactive library tests — including
+      # the shared connect helpers in `crates/eix-tui/src/client.rs`
+      # (`connect_stream`, `resolve_endpoint`, `daemon_command`) — run there.
       - name: test (required)
         timeout-minutes: 30
         run: cargo test --release -p eix-core -p eixd -p eix-desktop
+
+      - name: test eix-tui (lib, required)
+        timeout-minutes: 25
+        run: cargo test --release -p eix-tui --lib
 
       - name: zip binaries
         timeout-minutes: 5
