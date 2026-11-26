@@ -354,6 +354,23 @@ fn stack_vert_layout_puts_a_master_above_columns() {
 }
 
 #[test]
+fn main_bottom_layout_keeps_the_master_first_above_the_row() {
+    let area = Rect::new(0, 0, 100, 40);
+    assert_eq!(
+        layout_pane_rects(PaneLayout::MainBottom, area, 1),
+        vec![area]
+    );
+    let rects = layout_pane_rects(PaneLayout::MainBottom, area, 4);
+    assert_eq!(rects.len(), 4);
+    // The master hugs the bottom edge but is still pane 1.
+    assert_eq!(rects[0], Rect::new(0, 20, 100, 20));
+    // The remaining sessions share one full-height row above it.
+    assert_eq!(rects[1], Rect::new(0, 0, 33, 20));
+    assert_eq!(rects[2], Rect::new(33, 0, 33, 20));
+    assert_eq!(rects[3], Rect::new(66, 0, 34, 20));
+}
+
+#[test]
 fn grid_layout_centres_rows_of_cells() {
     let area = Rect::new(0, 0, 100, 40);
     assert_eq!(layout_pane_rects(PaneLayout::Grid, area, 1), vec![area]);
@@ -384,7 +401,11 @@ fn grid_layout_centres_rows_of_cells() {
 #[test]
 fn stack_layout_survives_a_zero_height_body() {
     let area = Rect::new(0, 0, 100, 0);
-    for layout in [PaneLayout::StackHori, PaneLayout::StackVert] {
+    for layout in [
+        PaneLayout::StackHori,
+        PaneLayout::StackVert,
+        PaneLayout::MainBottom,
+    ] {
         let rects = layout_pane_rects(layout, area, 4);
         assert_eq!(rects.len(), 4);
         for rect in &rects {
@@ -420,6 +441,10 @@ fn layout_names_accept_void_spellings() {
         Some(PaneLayout::FibonacciDiagonal)
     );
     assert_eq!(PaneLayout::from_name("grid"), Some(PaneLayout::Grid));
+    assert_eq!(
+        PaneLayout::from_name("main-bottom"),
+        Some(PaneLayout::MainBottom)
+    );
 }
 
 #[test]
@@ -710,6 +735,7 @@ fn every_layout_renders_a_three_pane_session_set() {
         PaneLayout::Grid,
         PaneLayout::StackHori,
         PaneLayout::StackVert,
+        PaneLayout::MainBottom,
         PaneLayout::Hacker,
     ] {
         let mut app = app_with_panes(&["a", "b", "c"]);

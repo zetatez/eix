@@ -2269,6 +2269,7 @@ impl Default for LayoutConfig {
                 "grid".to_string(),
                 "stack-hori".to_string(),
                 "stack-vert".to_string(),
+                "main-bottom".to_string(),
                 "hacker".to_string(),
                 "tabby".to_string(),
                 "horizontal".to_string(),

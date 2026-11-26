@@ -33,6 +33,8 @@ pub enum WorkspaceLayout {
     StackHori,
     /// One master pane above columns of the remaining panes.
     StackVert,
+    /// One master pane below a row of the remaining panes.
+    MainBottom,
     #[default]
     Fibonacci,
 }
@@ -273,6 +275,7 @@ mod tests {
             (WorkspaceLayout::Grid, "grid"),
             (WorkspaceLayout::StackHori, "stack-hori"),
             (WorkspaceLayout::StackVert, "stack-vert"),
+            (WorkspaceLayout::MainBottom, "main-bottom"),
         ] {
             let active = ActiveWorkspace {
                 sessions: vec!["s1".into()],

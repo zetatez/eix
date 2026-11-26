@@ -2586,6 +2586,9 @@ enum PaneLayout {
     StackHori,
     /// A master pane on top and the remaining panes side by side below it.
     StackVert,
+    /// A master pane across the bottom and the remaining panes side by side
+    /// above it. The master is still pane 1; only its edge is flipped.
+    MainBottom,
     /// dwm's `layout_hacker`: equally sized cards cascading from the top-left,
     /// with the focused card on top.
     Hacker,
@@ -2601,6 +2604,7 @@ impl PaneLayout {
             Self::Grid => "grid",
             Self::StackHori => "stack-hori",
             Self::StackVert => "stack-vert",
+            Self::MainBottom => "main-bottom",
             Self::Hacker => "hacker",
         }
     }
@@ -2616,6 +2620,7 @@ impl PaneLayout {
             "grid" => Some(Self::Grid),
             "stack-hori" | "stack-horizontal" => Some(Self::StackHori),
             "stack-vert" | "stack-vertical" => Some(Self::StackVert),
+            "main-bottom" | "bottom-master" => Some(Self::MainBottom),
             "hacker" => Some(Self::Hacker),
             _ => None,
         }
@@ -2631,6 +2636,7 @@ impl PaneLayout {
             Self::Grid,
             Self::StackHori,
             Self::StackVert,
+            Self::MainBottom,
             Self::Hacker,
             Self::Tabby,
             Self::Horizontal,
@@ -2646,6 +2652,7 @@ impl PaneLayout {
             Self::Grid => WorkspaceLayout::Grid,
             Self::StackHori => WorkspaceLayout::StackHori,
             Self::StackVert => WorkspaceLayout::StackVert,
+            Self::MainBottom => WorkspaceLayout::MainBottom,
             Self::Hacker => WorkspaceLayout::Hacker,
         }
     }
@@ -2659,6 +2666,7 @@ impl PaneLayout {
             WorkspaceLayout::Grid => Self::Grid,
             WorkspaceLayout::StackHori => Self::StackHori,
             WorkspaceLayout::StackVert => Self::StackVert,
+            WorkspaceLayout::MainBottom => Self::MainBottom,
             WorkspaceLayout::Hacker => Self::Hacker,
         }
     }
@@ -5046,8 +5054,9 @@ fn layout_pane_rects(layout: PaneLayout, area: Rect, count: usize) -> Vec<Rect> 
         PaneLayout::Fibonacci => fibonacci_pane_rects(area, count),
         PaneLayout::FibonacciDiagonal => fibonacci_diagonal_pane_rects(area, count),
         PaneLayout::Grid => grid_pane_rects(area, count),
-        PaneLayout::StackHori => stack_pane_rects(area, count, true),
-        PaneLayout::StackVert => stack_pane_rects(area, count, false),
+        PaneLayout::StackHori => stack_pane_rects(area, count, true, false),
+        PaneLayout::StackVert => stack_pane_rects(area, count, false, false),
+        PaneLayout::MainBottom => stack_pane_rects(area, count, false, true),
         PaneLayout::Hacker => hacker_pane_rects(area, count),
         PaneLayout::Tabby => vec![area],
     }
@@ -5199,10 +5208,11 @@ fn grid_pane_rects(area: Rect, count: usize) -> Vec<Rect> {
 const STACK_MASTER_PERCENT: u16 = 50;
 
 /// void's `layout_stack_hori` / `layout_stack_vert`: one master pane across
-/// the top, then the remaining panes split the space below. `rows` stacks
-/// them vertically with a full-width row each; otherwise they sit side by
-/// side in columns.
-fn stack_pane_rects(area: Rect, count: usize, rows: bool) -> Vec<Rect> {
+/// one edge, then the remaining panes split the space on the other side.
+/// `rows` stacks them vertically with a full-width row each; otherwise they
+/// sit side by side in columns. `master_bottom` moves the master pane below
+/// the row, keeping it first in the pane order.
+fn stack_pane_rects(area: Rect, count: usize, rows: bool, master_bottom: bool) -> Vec<Rect> {
     if count == 0 {
         return Vec::new();
     }
@@ -5216,11 +5226,15 @@ fn stack_pane_rects(area: Rect, count: usize, rows: bool) -> Vec<Rect> {
             .max(1)
             .min(area.height)
     };
-    let stack_top = area.y.saturating_add(master_height);
     let stack_height = area.height.saturating_sub(master_height);
+    let (master_y, stack_top) = if master_bottom {
+        (area.y.saturating_add(stack_height), area.y)
+    } else {
+        (area.y, area.y.saturating_add(master_height))
+    };
     let slaves = count - 1;
     let mut rects = Vec::with_capacity(count);
-    rects.push(Rect::new(area.x, area.y, area.width, master_height));
+    rects.push(Rect::new(area.x, master_y, area.width, master_height));
     // Hand the rounding remainder to the last pane, like void's running
     // `(size - used) / remaining` split. Rows split the stack height, columns
     // split the body width.
