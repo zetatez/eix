@@ -59,7 +59,7 @@ pub enum KeyAction {
     CycleModeBack,
     CycleReasoning,
     /// Hold to dictate: the press opens the microphone, the release closes the
-    /// utterance.
+    /// utterance. Unbound by default; reachable through `[keys] voice`.
     Voice,
     /// Toggle dictation on and off, the same gesture as `/voice`.
     VoiceToggle,
@@ -387,9 +387,10 @@ impl Keybinds {
         self.find(key, KeyScope::Normal, true)
     }
 
-    /// Whether `key` is the hold-to-dictate binding. A leader chord is consumed
-    /// as it opens the microphone, so the release arrives after the prefix is
-    /// gone and has to be matched against the chord table too.
+    /// Whether `key` is the hold-to-dictate binding. A custom binding may be a
+    /// leader chord, which is consumed as it opens the microphone, so the
+    /// release arrives after the prefix is gone and has to be matched against
+    /// the chord table too.
     pub fn dictation_key(&self, key: KeyEvent) -> bool {
         self.global_action(key) == Some(KeyAction::Voice)
             || self.leader_action(key) == Some(KeyAction::Voice)
@@ -501,10 +502,8 @@ fn default_bindings() -> Vec<Binding> {
         (KeyAction::NewSession, "n"),
         (KeyAction::NewWorktree, "W"),
         (KeyAction::Sessions, "o"),
-        // Hold-to-dictate. A leader chord keeps the plain letters for typing
-        // and sits next to `n`/`f`/`g`, but it only reaches the microphone
-        // from normal mode; `[keys] voice = "Ctrl-o"` restores a global key.
-        (KeyAction::Voice, "m"),
+        // Dictation is `Ctrl-m` only; `[keys] voice` can still add a
+        // hold-to-dictate key.
         (KeyAction::Files, "f"),
         (KeyAction::Grep, "s"),
         // `w` for the stats sidebar, next to the worktree chord.
@@ -747,13 +746,13 @@ mod tests {
             binds.global_action(key(KeyCode::Char('c'), KeyModifiers::CONTROL)),
             Some(KeyAction::Quit)
         );
-        // Dictation is a leader chord so the plain letters stay free for typing
-        // and no control byte has to survive every terminal.
+        // `Space m` is unbound: `Ctrl-m` is the dictation key, and a
+        // hold-to-dictate chord has to be opted into with `[keys] voice`.
         assert_eq!(
             binds.leader_action(key(KeyCode::Char('m'), KeyModifiers::NONE)),
-            Some(KeyAction::Voice)
+            None
         );
-        assert!(binds.dictation_key(key(KeyCode::Char('m'), KeyModifiers::NONE)));
+        assert!(!binds.dictation_key(key(KeyCode::Char('m'), KeyModifiers::NONE)));
         assert_eq!(
             binds.global_action(key(KeyCode::Char('o'), KeyModifiers::CONTROL)),
             None

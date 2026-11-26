@@ -11,7 +11,13 @@ fn holding_the_dictation_key_opens_and_closes_the_microphone() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let key = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
 
-    // Dictation sits behind the leader, so the space opens the chord first.
+    // Hold-to-dictate is no longer a default; opt into it like a user would.
+    app.keybinds = Keybinds::from_config(&std::collections::BTreeMap::from([(
+        "voice".to_string(),
+        "leader m".to_string(),
+    )]));
+
+    // The chord sits behind the leader, so the space opens it first.
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(key, &tx);
     assert!(matches!(
@@ -121,6 +127,10 @@ fn ctrl_m_toggles_dictation_without_a_key_to_hold() {
 fn dictation_draws_a_waveform_popup_and_clears_it_when_capture_ends() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.keybinds = Keybinds::from_config(&std::collections::BTreeMap::from([(
+        "voice".to_string(),
+        "leader m".to_string(),
+    )]));
 
     // Silence while the microphone is open still has to be visible: the popup
     // is the confirmation that capture started at all.

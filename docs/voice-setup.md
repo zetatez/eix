@@ -196,7 +196,7 @@ In the TUI these are all the entry points:
 | `/voice off` (or `/voice stop`) | Stop. |
 | `/voice file PATH` | Transcribe an existing recording through the same path. |
 | `Ctrl-m` | Toggle dictation: one press starts, the next stops. Works from any mode. |
-| `Space m` (hold) | Hold to talk, release to stop; on terminals without key-release events it toggles on and off. |
+| `Space m` (opt-in) | After `[keys] voice = "leader m"`: hold to talk, release to stop; on terminals without key-release events it toggles on and off. |
 
 Results are written into the prompt, not sent directly, so you can edit them before pressing
 `Enter`.

@@ -2120,7 +2120,7 @@ impl App {
     pub(super) fn begin_leader(&mut self) {
         self.pending_leader = true;
         self.leader_status_backup = Some(std::mem::take(&mut self.status));
-        self.status = "leader: f/g/s · n new · o sessions · p coordinators · m dictate · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
+        self.status = "leader: f/g/s · n new · o sessions · p coordinators · v/t/r/l layout · a approvals · c colorscheme · Esc cancel"
             .into();
     }
 

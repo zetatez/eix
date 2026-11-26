@@ -514,6 +514,7 @@ written as `leader X`:
 ```toml
 [keys]
 leader = "Space"
+# Hold-to-talk is opt-in; `voice_toggle` (Ctrl-m) is the default dictation key.
 voice = "leader m"
 new_session = "leader n"
 ```
@@ -531,11 +532,12 @@ action. The panel is one of `files`, `worktrees`, `submodules`, `branches`, `rem
 branches), `tags`, `commits`, `reflog` or `stash`; the action names are the ones listed in
 `config.tmpl.toml`.
 
-`voice` defaults to the `leader m` chord, which only reaches the microphone from normal mode. Set a
-global key such as `voice = "Ctrl-o"` if dictation should also work while the prompt is in insert
-mode, at the cost of that control byte being reserved. `voice_toggle` defaults to `Ctrl-m` and
-starts or stops dictation on alternate presses from every mode, so insert-mode dictation needs no
-rebind at all.
+`voice` is unbound by default: dictation is `Ctrl-m` only. Set `voice` to add a hold-to-dictate key,
+which is press-to-start and release-to-stop and needs a terminal that reports key releases; a leader
+chord such as `voice = "leader m"` only reaches the microphone from normal mode, while a global key
+such as `voice = "Ctrl-o"` also works from insert mode at the cost of that control byte being
+reserved. `voice_toggle` defaults to `Ctrl-m` and starts or stops dictation on alternate presses
+from every mode, so insert-mode dictation needs no rebind at all.
 
 `[git_changes]` configures the git changes window opened by `Ctrl-g`: which edge it docks to and how
 much of the frame it takes. Docked, the window takes 25% of the terminal's columns, and `Ctrl-g`

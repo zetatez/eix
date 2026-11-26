@@ -138,7 +138,7 @@ eix [--session ID]
 | --- | --- |
 | `F1` | Toggle searchable help |
 | `Ctrl-m` | Toggle dictation: first press starts, second stops |
-| `Space m` (hold) | Hold to talk; release to stop and transcribe |
+| `Space m` (opt-in) | Hold to talk; bind `voice = "leader m"` first |
 | `Ctrl-p` | Command palette (normal or insert mode) |
 | `Ctrl-t` | Cycle reasoning level |
 | `Ctrl-/` / `Ctrl-_` / `Ctrl-7` | Model picker |
@@ -416,10 +416,10 @@ Editor side:
 
 - `Ctrl-m` starts dictation and the next press stops it, the same gesture as `/voice`. It works
   from insert mode too, which makes it the key to use while typing.
-- `Space m` (`leader m`) holds to talk and stops and transcribes on release (this needs key-release
-  reporting, that is, the kitty keyboard protocol; terminals without it degrade to
-  press-once-to-toggle, with a 60-second ceiling as a backstop). A waveform popup above the prompt
-  shows the last two seconds while capture is open.
+- Hold-to-talk is opt-in: set `[keys] voice = "leader m"` and that chord holds to talk, stopping
+  and transcribing on release (this needs key-release reporting, that is, the kitty keyboard
+  protocol; terminals without it degrade to press-once-to-toggle, with a 60-second ceiling as a
+  backstop). A waveform popup above the prompt shows the last two seconds while capture is open.
 - `/voice` starts and stops manually, which suits long passages.
 
 The engine is chosen automatically: `sherpa` when SenseVoice is installed, otherwise `whisper`.

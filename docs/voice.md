@@ -205,18 +205,20 @@ text you see is either the model's edit or the transcript it agreed with.
 There is no separate voice client: the normal TUI owns the microphone and
 writes into the prompt like typing does.
 
-- Holding `Space m` (`leader m`) dictates while the key is down and stops on
-  release. It needs the kitty keyboard protocol's event-type reporting; without
-  it the key falls back to a toggle (second press stops) and
-  `max_utterance_ms` bounds a session left running by accident. The chord only
-  reaches the microphone from normal mode; `[keys] voice = "Ctrl-o"` restores a
-  global key for dictation while the prompt is in insert mode.
+- `Ctrl-m` is the default dictation key and the only one bound out of the box.
+  Holding a key to dictate is opt-in: bind `[keys] voice = "leader m"` and that
+  chord dictates while the key is down and stops on release. It needs the kitty
+  keyboard protocol's event-type reporting; without it the key falls back to a
+  toggle (second press stops) and `max_utterance_ms` bounds a session left
+  running by accident. A leader chord only reaches the microphone from normal
+  mode; `[keys] voice = "Ctrl-o"` gives a global hold-to-dictate key while the
+  prompt is in insert mode.
 - `Ctrl-m` toggles dictation instead of holding it: one press opens the
   microphone, the next one closes it, exactly like `/voice`. It works in every
   mode, so it is the key to use while the prompt is in insert mode or when the
   terminal reports no key releases. `[keys] voice_toggle` moves it. A terminal
   that cannot disambiguate escape codes sends `Ctrl-m` as a plain `Enter`, so
-  there `Space m` stays the way to dictate.
+  there configuring `voice` (or `/voice`) stays the way to dictate.
 - While capture is open a popup above the prompt draws the last two seconds as
   a waveform and shows the current level in its title. A flat trace means the
   speech gate is not being crossed, which is the common case when the wrong

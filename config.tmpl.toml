@@ -607,13 +607,13 @@ tab_9 = "Ctrl-9"
 new_session = "leader n"
 new_worktree = "leader W"
 sessions = "leader o"
-# Hold to dictate, release to stop. Needs a terminal that reports key release
+# `Ctrl-m` is the default dictation key: one press starts, the next stops, from
+# any mode including insert.
+# A hold-to-dictate key is opt-in. It needs a terminal that reports key release
 # events (kitty keyboard protocol); elsewhere the second press stops instead.
-# `Ctrl-m` toggles dictation from anywhere, including insert mode, without
-# taking over this chord. A leader chord only reaches the microphone from
-# normal mode; set a key such as "Ctrl-o" here if dictation should also start
-# from a single global key.
-voice = "leader m"
+# Uncomment to dictate while the key is down, e.g. `voice = "leader m"` or a
+# global `voice = "Ctrl-o"`.
+# voice = "leader m"
 # One press starts dictation, the next stops it, the same gesture as `/voice`.
 voice_toggle = "Ctrl-m"
 files = "leader f"

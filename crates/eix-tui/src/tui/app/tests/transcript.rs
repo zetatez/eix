@@ -11,6 +11,10 @@ fn a_transcript_that_lands_after_capture_still_reaches_the_prompt() {
     let mut app = App::new(None);
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let key = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
+    app.keybinds = Keybinds::from_config(&std::collections::BTreeMap::from([(
+        "voice".to_string(),
+        "leader m".to_string(),
+    )]));
 
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
     app.handle_key(key, &tx);
