@@ -578,28 +578,44 @@ pub(crate) fn enter_screen(w: &mut impl Write) -> io::Result<()> {
         // submits a prompt. The mode lets the terminal wrap a paste in one
         // `Event::Paste`, which the prompt inserts as text.
         EnableBracketedPaste,
-        Hide,
-        // The alternate screen has its own keyboard-mode stack, so push only
-        // after switching screens. Flags ask the terminal to disambiguate
-        // modified keys (Ctrl-1..9 would otherwise be NUL/Esc) and to report
-        // key events: hold-to-dictate needs the release, not just the press.
+        Hide
+    )?;
+    // The alternate screen has its own keyboard-mode stack, so push only
+    // after switching screens. Flags ask the terminal to disambiguate
+    // modified keys (Ctrl-1..9 would otherwise be NUL/Esc) and to report
+    // key events: hold-to-dictate needs the release, not just the press.
+    // The legacy Windows console has no such mode; the screen and mouse
+    // modes above must survive that refusal.
+    keyboard_flags(
+        w,
         PushKeyboardEnhancementFlags(
             KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-        )
+                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES,
+        ),
     )
 }
 
 /// Undo [`enter_screen`]. Safe to run when only some modes were set.
 pub(crate) fn leave_screen(w: &mut impl Write) -> io::Result<()> {
+    // The push may have been refused (legacy Windows console), so popping is
+    // best-effort in exactly the same way.
+    keyboard_flags(w, PopKeyboardEnhancementFlags)?;
     queue!(
         w,
-        PopKeyboardEnhancementFlags,
         LeaveAlternateScreen,
         DisableMouseCapture,
         DisableBracketedPaste,
         Show
     )
+}
+
+/// Run a keyboard-enhancement command, ignoring a terminal that does not
+/// support the mode. Other write errors still surface.
+fn keyboard_flags(w: &mut impl Write, command: impl crossterm::Command) -> io::Result<()> {
+    match queue!(w, command) {
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+        other => other,
+    }
 }
 
 fn init_terminal() -> Result<Terminal<Backend>> {
@@ -656,8 +672,12 @@ mod tests {
         assert!(bytes.contains("\u{1b}[?1000h"), "{bytes:?}");
         // Bracketed paste keeps a pasted newline from submitting the prompt.
         assert!(bytes.contains("\u{1b}[?2004h"), "{bytes:?}");
-        // Event types carry key releases, which hold-to-dictate needs.
-        assert!(bytes.contains("\u{1b}[>3u"), "{bytes:?}");
+        // Event types carry key releases, which hold-to-dictate needs. The
+        // legacy Windows console has no keyboard-enhancement mode at all, so
+        // there is no byte to look for there.
+        if cfg!(not(windows)) {
+            assert!(bytes.contains("\u{1b}[>3u"), "{bytes:?}");
+        }
     }
 
     #[test]

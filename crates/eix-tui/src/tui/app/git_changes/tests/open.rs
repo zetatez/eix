@@ -145,8 +145,11 @@ fn a_missing_program_is_reported_without_touching_the_view() {
         "the spawn error is named in the status line: {}",
         app.status
     );
+    // Unix says "No such file or directory"; the Windows spawn reports
+    // "program not found". Both name the missing opener.
+    let status = app.status.to_lowercase();
     assert!(
-        app.status.to_lowercase().contains("no such file"),
+        status.contains("no such file") || status.contains("not found"),
         "{}",
         app.status
     );

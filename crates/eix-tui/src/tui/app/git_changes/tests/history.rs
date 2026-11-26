@@ -685,9 +685,16 @@ fn resolving_a_conflict_keeps_both_sides_and_stages_the_file() {
     run(&["switch", "-q", "main"]);
     std::fs::write(dir.join("a.txt"), "main\n").unwrap();
     run(&["commit", "-qam", "main"]);
+    // The merge commits too, so it needs the identity the fixture's other
+    // commands get; a runner without a global git identity would otherwise
+    // fail the merge and leave no conflict behind.
     let _ = std::process::Command::new("git")
         .args(["merge", "other"])
         .current_dir(&dir)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .output();
     assert!(
         git_capture(&dir, &["diff", "--name-only", "--diff-filter=U"])

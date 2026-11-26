@@ -6096,8 +6096,11 @@ fn git_stdout(cwd: &std::path::Path, args: &[&str]) -> Option<String> {
 
 /// Replace a leading `$HOME` with `~`.
 fn compact_path(path: &str) -> String {
-    match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => {
+    // `HOME` is not set on Windows, where the home directory comes from
+    // `USERPROFILE`; `dirs` checks both and returns the same path the
+    // session was created with.
+    match dirs::home_dir() {
+        Some(home) if !home.as_os_str().is_empty() => {
             let home = home.to_string_lossy();
             match path.strip_prefix(home.as_ref()) {
                 Some(rest) => format!("~{rest}"),
