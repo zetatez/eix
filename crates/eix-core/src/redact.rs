@@ -746,7 +746,7 @@ fn looks_like_code_assignment(text: &str, start: usize, end: usize, value: &str)
         .chars()
         .find(|ch| !ch.is_whitespace())
         .is_some_and(|ch| matches!(ch, '}' | ')' | ']' | ',' | ';'));
-    if indent > 0
+    indent > 0
         && closes_block
         && value
             .chars()
@@ -756,11 +756,6 @@ fn looks_like_code_assignment(text: &str, start: usize, end: usize, value: &str)
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
         && !value.chars().any(|ch| ch.is_ascii_digit())
-    {
-        return true;
-    }
-
-    false
 }
 
 /// "The token is invalid" is not a disclosure. Prose patterns use this small

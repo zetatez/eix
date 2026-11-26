@@ -780,7 +780,9 @@ mod tests {
 
     #[test]
     fn this_process_has_a_start_time_in_the_past() {
-        if !cfg!(unix) && !cfg!(windows) {
+        // Only Linux's `/proc` and Windows' `GetProcessTimes` can read a start
+        // time; other Unixes (macOS) document `None`, which this asserts.
+        if !cfg!(target_os = "linux") && !cfg!(windows) {
             return;
         }
         let start = process_start_ms(std::process::id()).expect("own start time");

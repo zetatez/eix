@@ -24,7 +24,7 @@ cargo build --release
 ./target/release/eix doctor
 ```
 
-Optional: `bwrap` for sandboxing, `git` for worktrees, Rust 1.89+ to build. Native packages are
+Optional: `bwrap` for sandboxing, `git` for worktrees, Rust 1.90+ to build. Native packages are
 built with `make package` / `make dist`.
 
 ## Quick start

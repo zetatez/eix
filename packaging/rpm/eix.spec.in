@@ -47,7 +47,7 @@ done
 %{_bindir}/eix-desktop
 %{_datadir}/applications/eix.desktop
 %{_datadir}/icons/hicolor/*/apps/eix.*
-%doc README.md docs/DESIGN.md
+%doc README.md DESIGN.md
 
 %changelog
 * Sun Nov 01 2026 eix contributors <noreply@github.com> - @VERSION@-1
