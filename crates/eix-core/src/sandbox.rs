@@ -695,6 +695,8 @@ mod tests {
 
     /// Windows has no file-system or network confinement, whatever else it can
     /// do, so the capability record must never claim it.
+    // The assertions below are the point: they pin a constant to false.
+    #[allow(clippy::assertions_on_constants)]
     #[test]
     fn the_windows_backend_claims_no_isolation() {
         assert!(!WINDOWS_CAPABILITIES.fs_isolation);

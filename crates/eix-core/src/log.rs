@@ -91,9 +91,15 @@ macro_rules! log_debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// The cases below mutate the process-wide `LEVEL`; running them in
+    /// parallel makes one restore the other's value mid-assert.
+    static LEVEL_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn level_order_filters_noisier_lines() {
+        let _guard = LEVEL_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         // Reset the shared level so the test is deterministic.
         let previous = LEVEL.swap(WARN, Ordering::Relaxed);
         assert!(enabled(ERROR));
@@ -105,6 +111,7 @@ mod tests {
 
     #[test]
     fn unset_level_defaults_to_info() {
+        let _guard = LEVEL_LOCK.lock().unwrap_or_else(|err| err.into_inner());
         let previous = LEVEL.swap(INFO, Ordering::Relaxed);
         assert!(enabled(INFO));
         assert!(!enabled(DEBUG));

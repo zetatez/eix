@@ -75,7 +75,7 @@ impl WorkerTile {
         let mut lines = vec![format!("{text}{}{counts}", " ".repeat(pad))];
         let room = TILE_CONTENT_ROWS - 1;
         for detail in &self.detail {
-            if lines.len() - 1 >= room {
+            if lines.len() > room {
                 break;
             }
             let remaining = room - (lines.len() - 1);

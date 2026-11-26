@@ -413,6 +413,10 @@ fn event_matches(view: &View, event: &Event, needle: &str) -> bool {
     }
 }
 
+// One widget needs a wide slice of the frame state (theme, media roots, the
+// open-image slot and the session label); splitting it would only shuffle the
+// same arguments into a struct built at every call site.
+#[allow(clippy::too_many_arguments)]
 fn draw_event(
     ui: &mut Ui,
     expanded: &mut HashSet<String>,

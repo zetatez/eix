@@ -255,6 +255,11 @@ async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> an
     let session_id = created.session.id.clone();
 
     let padding = "build the thing carefully ".repeat(120);
+    // The summary runs beside the turn, so `context.compacted` can land before
+    // that turn's `turn.completed` or after it. Record it either way: a
+    // compaction that already arrived is never sent twice, so waiting for it
+    // again below would hang.
+    let mut compacted = None;
     for text in [padding.clone(), padding.clone(), padding] {
         let submitted: SubmitResult = client
             .request(
@@ -264,6 +269,10 @@ async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> an
             .await?;
         loop {
             let notification = client.next_notification().await?;
+            if notification.method == "context.compacted" {
+                compacted = Some(notification.params);
+                continue;
+            }
             if notification.method == "turn.completed"
                 && notification.params["turn_id"] == submitted.turn_id.as_str()
             {
@@ -273,10 +282,7 @@ async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> an
         }
     }
 
-    // The summary runs beside the turn, so it may finish after the last
-    // `turn.completed`. Wait for its notification instead of assuming it
-    // already landed.
-    let mut compacted = None;
+    // The summary may still be running after the last `turn.completed`.
     while compacted.is_none() {
         let notification = client.next_notification().await?;
         if notification.method == "context.compacted" {
