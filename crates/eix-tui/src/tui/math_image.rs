@@ -630,7 +630,12 @@ fn protocol_name(protocol: ProtocolType) -> &'static str {
 /// capability directly and taking the cell size from `TIOCGWINSZ`, which `st`
 /// fills in correctly.
 fn probe_picker() -> Result<Picker, String> {
-    let picker = Picker::from_query_stdio().map_err(|error| format!("terminal probe: {error}"))?;
+    let picker = Picker::from_query_stdio();
+    // `from_query_stdio` returns at the first `DSR` reply, so a terminal that
+    // answers the queries out of order can leave a `DA1`/Kitty reply behind.
+    #[cfg(unix)]
+    drain_replies(PROBE_QUIET, PROBE_CAP);
+    let picker = picker.map_err(|error| format!("terminal probe: {error}"))?;
     if !matches!(picker.protocol_type(), ProtocolType::Halfblocks) {
         return Ok(picker);
     }
@@ -696,46 +701,105 @@ fn probe_graphics() -> Option<Vec<Response>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut parser = Parser::new();
     let mut responses = Vec::new();
+    let mut buf = [0u8; 256];
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        // Crossterm owns stdin: it waits with a timeout and hands back one
-        // already-parsed event, so there is no raw `poll(2)`/`read(2)` here and
-        // the wait can never outlive the deadline.
-        if !crossterm::event::poll(remaining).unwrap_or(false) {
+        // Read bytes, not crossterm events: a CSI reply is not a key press, and
+        // crossterm's `read` would wait forever for an event that never comes
+        // after consuming bytes it could not parse. `RawMode` leaves stdin
+        // non-blocking, so a ready fd cannot stall the loop.
+        if !wait_readable(remaining) {
             break;
         }
-        let Ok(event) = crossterm::event::read() else {
+        let count = read_stdin(&mut buf);
+        if count == 0 {
             break;
-        };
-        for ch in event_chars(event) {
-            responses.extend(parser.push(ch));
+        }
+        for byte in &buf[..count] {
+            responses.extend(parser.push(char::from(*byte)));
         }
         if responses
             .last()
             .is_some_and(|response| matches!(response, Response::Status))
         {
+            // Keep draining for a short quiet window: a reply that arrives
+            // after the status report must not reach the event stream as key
+            // presses and end up in the prompt.
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            drain_replies(PROBE_QUIET.min(remaining), remaining);
             break;
         }
     }
     (!responses.is_empty()).then_some(responses)
 }
 
-/// The characters an event can contribute to a terminal reply.
-///
-/// A CSI reply is not a key press, so most terminals surface it as no event at
-/// all; printable keys are still forwarded so a terminal that echoes the query
-/// through its key path is not dropped.
 #[cfg(unix)]
-fn event_chars(event: crossterm::event::Event) -> Vec<char> {
-    match event {
-        crossterm::event::Event::Key(key) => match key.code {
-            crossterm::event::KeyCode::Char(ch) => vec![ch],
-            _ => Vec::new(),
-        },
-        _ => Vec::new(),
+const PROBE_QUIET: std::time::Duration = std::time::Duration::from_millis(30);
+#[cfg(unix)]
+const PROBE_CAP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Read and discard terminal replies left over from the capability probes.
+///
+/// Both probes stop at the `DSR` reply, so a terminal that answers the queries
+/// out of order can leave a `DA1`/Kitty reply in the input queue. Once the
+/// event stream starts reading, those bytes surface as key presses and land in
+/// the prompt. Call this after the probes and before the event loop starts.
+pub fn settle_probe() {
+    #[cfg(unix)]
+    drain_replies(PROBE_QUIET, PROBE_CAP);
+}
+
+/// Read until the input queue has been quiet for `quiet`, capped by `cap`.
+#[cfg(unix)]
+fn drain_replies(quiet: std::time::Duration, cap: std::time::Duration) {
+    let deadline = std::time::Instant::now() + cap;
+    let mut buf = [0u8; 256];
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        if !wait_readable(quiet.min(remaining)) {
+            break;
+        }
+        if read_stdin(&mut buf) == 0 {
+            break;
+        }
+    }
+}
+
+/// Wait up to `timeout` for stdin to become readable, without consuming it.
+#[cfg(unix)]
+fn wait_readable(timeout: std::time::Duration) -> bool {
+    let mut fd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    let ready = unsafe { libc::poll(&mut fd, 1, millis) };
+    ready > 0 && (fd.revents & libc::POLLIN) != 0
+}
+
+/// Read whatever stdin has ready. `RawMode` puts the fd in non-blocking mode,
+/// so this returns 0 rather than waiting when the queue is empty.
+#[cfg(unix)]
+fn read_stdin(buf: &mut [u8]) -> usize {
+    loop {
+        let count = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
+        if count > 0 {
+            return count as usize;
+        }
+        if count == 0 {
+            return 0;
+        }
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return 0;
     }
 }
 
@@ -769,51 +833,42 @@ fn cell_from_window(columns: u16, rows: u16, width: u16, height: u16) -> Option<
 }
 
 /// Temporarily switch stdin to non-canonical, non-echoing mode while waiting
-/// for probe replies, restoring whatever mode was active before (the TUI runs
-/// this with raw mode already enabled).
+/// for probe replies, restoring the mode that was active before the probe.
+///
+/// This must restore *that* mode, not the process's original one: the TUI has
+/// already put the terminal in raw mode, and calling `disable_raw_mode` here
+/// would drop it back to canonical mode with echo on. The prompt would then be
+/// line-buffered, every probe reply would be echoed into the composer, and the
+/// echoed escape bytes would scribble over the box.
 #[cfg(unix)]
 struct RawMode {
-    restore: RestoreOnce,
+    fd: i32,
+    original: libc::termios,
 }
 
 #[cfg(unix)]
 impl RawMode {
-    /// Enter raw mode; crossterm keeps the previous settings and restores them
-    /// on `disable_raw_mode`, so whatever mode was active before comes back.
-    fn enable() -> Self {
-        let entered = crossterm::terminal::enable_raw_mode().is_ok();
-        Self {
-            restore: RestoreOnce::new(entered),
+    fn enable() -> Option<Self> {
+        let fd = libc::STDIN_FILENO;
+        let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+            return None;
         }
+        let mut raw = original;
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_cc[libc::VMIN] = 0;
+        raw.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
+            return None;
+        }
+        Some(Self { fd, original })
     }
 }
 
 #[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
-        self.restore
-            .run(|| drop(crossterm::terminal::disable_raw_mode()));
-    }
-}
-
-/// Runs one restore action at most once, so an explicit restore and `Drop`
-/// cannot both write the terminal, and `Drop` never panics.
-#[cfg(unix)]
-struct RestoreOnce {
-    pending: bool,
-}
-
-#[cfg(unix)]
-impl RestoreOnce {
-    fn new(pending: bool) -> Self {
-        Self { pending }
-    }
-
-    fn run(&mut self, restore: impl FnOnce()) {
-        if self.pending {
-            self.pending = false;
-            restore();
-        }
+        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.original) };
     }
 }
 
@@ -821,23 +876,19 @@ impl RestoreOnce {
 mod seam_tests {
     use super::*;
 
-    /// A restore runs exactly once, however many times it is asked for.
+    /// The TUI owns the terminal and enabled raw mode before the probe. The
+    /// probe must restore the termios it found; `disable_raw_mode` would return
+    /// the terminal to canonical mode with echo on, so the composer would be
+    /// line-buffered and probe replies would be echoed over it.
     #[test]
-    fn restore_once_writes_the_terminal_once() {
-        let writes = std::cell::Cell::new(0);
-        let mut once = RestoreOnce::new(true);
-        once.run(|| writes.set(writes.get() + 1));
-        once.run(|| writes.set(writes.get() + 1));
-        assert_eq!(writes.get(), 1, "a second restore must not touch the tty");
-    }
-
-    /// Nothing was enabled, so nothing is restored.
-    #[test]
-    fn restore_once_is_a_no_op_when_the_guard_never_engaged() {
-        let writes = std::cell::Cell::new(0);
-        let mut once = RestoreOnce::new(false);
-        once.run(|| writes.set(writes.get() + 1));
-        assert_eq!(writes.get(), 0);
+    fn the_probe_keeps_the_raw_mode_the_tui_enabled() {
+        let source = include_str!("math_image.rs");
+        let needle = concat!("crossterm::terminal::disable_raw", "_mode");
+        assert!(
+            !source.contains(needle),
+            "probes must restore their own termios, not disable the TUI's raw mode"
+        );
+        assert!(source.contains("tcgetattr") && source.contains("tcsetattr"));
     }
 
     /// A degenerate report falls back to the conventional 80x24.

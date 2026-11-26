@@ -149,6 +149,10 @@ pub async fn run(
     let _ = cmd_tx.send(Command::ListPluginCommands);
     let _ = cmd_tx.send(Command::PluginHealth);
 
+    // Probe replies that the terminal sent after the probe windows closed are
+    // still in the input queue. Drain them before the event stream starts
+    // parsing stdin, or they would arrive as key presses in the prompt.
+    math_image::settle_probe();
     let mut events = EventStream::new();
     let housekeeping = Duration::from_millis(200);
     // A running session must repaint faster than the 200 ms housekeeping tick,
@@ -662,6 +666,20 @@ mod tests {
         assert!(bytes.contains("\u{1b}[?1006l"), "{bytes:?}");
         assert!(bytes.contains("\u{1b}[?2004l"), "{bytes:?}");
         assert!(bytes.contains("\u{1b}[?1049l"), "{bytes:?}");
+    }
+
+    #[test]
+    fn probe_leftovers_are_drained_before_the_event_stream() {
+        let source = include_str!("mod.rs");
+        let probe = source.find("math_image::init(").expect("probe");
+        let drain = source
+            .find("math_image::settle_probe()")
+            .expect("probe drain");
+        let stream = source.find("EventStream::new()").expect("event stream");
+        assert!(
+            probe < drain && drain < stream,
+            "settle terminal probe replies before the event stream reads stdin"
+        );
     }
 
     /// A child process (nvim, `git mergetool`) turns off the modes it does not
