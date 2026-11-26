@@ -96,6 +96,12 @@ truncated file.
 directly on the host. Use `required` when you need a hard guarantee, since it prefers failing over
 degrading.
 
+What a backend can actually enforce is reported as capabilities, not assumed from "a sandbox
+exists". On Windows neither file system nor network isolation is available (a Job Object can bound
+CPU and memory but not reach), so `sandbox_network` there means "no network isolation" rather than
+"network allowed". `eix doctor` prints that as a `warn sandbox` line and the desktop footer shows
+it as `iso —`, alongside the tooltip naming the missing dimensions.
+
 Toolchain caches (`~/.cargo`, `~/.rustup`, and so on) are invisible by default. Add them to
 `sandbox_read_paths` when a build needs them.
 

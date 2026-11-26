@@ -13,7 +13,7 @@ the Rust SDK, and Neovim, other frontends can attach to the same state.
 ## Install
 
 Prebuilt Linux binaries require **glibc 2.35+** (Ubuntu 22.04+, Debian 12+, Fedora 39+, Arch).
-macOS 11+ is supported; Windows is not, use WSL2.
+macOS 11+ is supported; Windows support is experimental, see [docs/platform.md](docs/platform.md).
 
 From source:
 

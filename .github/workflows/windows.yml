@@ -1,0 +1,125 @@
+name: Windows
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+# Windows support is experimental and still being ported. The policy is
+# deliberately progressive so the job reports the true state instead of
+# hiding it:
+#
+#   * `check (known gaps)` may fail: the whole workspace does not compile on
+#     Windows yet, and this step exists to show exactly what is left. Once the
+#     port is complete it should pass with no known gaps, and this step becomes
+#     a hard gate.
+#   * `install Inno Setup (optional)` may fail: the installer is optional, and
+#     `package` already records why it skipped the .exe.
+#   * Every other step is a hard gate. The binaries, the ICO and the tests are
+#     what a user actually runs, so a failure there must fail the job.
+jobs:
+  build:
+    name: Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 200
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 10
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: cache
+        uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
+
+      - name: check (known gaps)
+        timeout-minutes: 30
+        continue-on-error: true
+        run: cargo check --workspace --all-targets
+
+      - name: verify icon (required)
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ico = 'assets/icon/eix.ico'
+          if (-not (Test-Path $ico)) { throw "missing $ico" }
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path $ico))
+          if ($bytes.Length -lt 22) { throw "$ico is too short to be an ICO" }
+          # ICONDIR: reserved = 0, type = 1, count > 0.
+          if ($bytes[0] -ne 0 -or $bytes[1] -ne 0 -or $bytes[2] -ne 1 -or $bytes[3] -ne 0) {
+            throw "$ico is not an MS Windows icon resource"
+          }
+          $count = [int]$bytes[4] + ([int]$bytes[5] -shl 8)
+          if ($count -lt 4) { throw "$ico has only $count image(s)" }
+          $sizes = @()
+          for ($i = 0; $i -lt $count; $i++) {
+            $offset = 6 + 16 * $i
+            $w = [int]$bytes[$offset]
+            if ($w -eq 0) { $w = 256 }
+            $sizes += $w
+          }
+          foreach ($want in 16, 32, 48, 256) {
+            if ($sizes -notcontains $want) { throw "$ico lacks the ${want}x${want} image" }
+          }
+          Write-Host "$ico carries sizes: $($sizes -join ', ')"
+
+      - name: build (required)
+        timeout-minutes: 40
+        run: cargo build --release -p eixd -p eix-tui -p eix-desktop
+
+      # `eix-tui` is excluded on purpose: its tests drive an interactive
+      # terminal UI, which an unattended runner has never been verified to
+      # support. The library and binary still build above, so a compile break
+      # is caught; only the interactive behaviours are untested here.
+      - name: test (required)
+        timeout-minutes: 30
+        run: cargo test --release -p eix-core -p eixd -p eix-desktop
+
+      - name: zip binaries
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $name = "eix-$env:GITHUB_SHA-x86_64-pc-windows-msvc-binaries.zip"
+          $exes = Get-ChildItem target/release -Filter *.exe
+          if (-not $exes) { throw 'no .exe was built' }
+          Compress-Archive -Path $exes.FullName -DestinationPath (Join-Path dist $name) -Force
+          Write-Host "wrote dist/$name"
+
+      - name: install Inno Setup (optional)
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --no-progress -y
+          # `iscc` is not on PATH in a fresh shell; add the default location.
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6'
+          if (Test-Path $iscc) { Add-Content $env:GITHUB_PATH $iscc }
+
+      - name: package
+        timeout-minutes: 10
+        shell: pwsh
+        run: pwsh -File packaging/windows/package.ps1
+
+      - name: upload artifacts
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 10
+        with:
+          name: eix-windows-x86_64-pc-windows-msvc-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: warn
