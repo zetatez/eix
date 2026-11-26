@@ -53,7 +53,8 @@ skipping the entry. To remove it: `rm ~/.local/share/applications/eix.desktop` a
 ## 2. Configuring a provider
 
 The config file lives at `~/.config/eix/config.toml` by default. Exactly one provider sets
-`default = true`:
+`default = true`; if no provider is configured at all, eix falls back to the OpenAI-compatible
+`https://api.openai.com/v1` endpoint with model `gpt-4o-mini` and `OPENAI_API_KEY`.
 
 ```toml
 [providers.openai]

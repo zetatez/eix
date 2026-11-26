@@ -980,11 +980,16 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 ## 17. 待定
 
-- 默认模型与具体的 OpenAI 兼容端点。
+- 内置 fallback provider 已定为 OpenAI 兼容端点 `https://api.openai.com/v1` + `gpt-4o-mini`，
+  凭据来自 `OPENAI_API_KEY`；没有任何 `[providers.*]` 时使用它，用户配置始终覆盖。
 - `@` 触发已定为「行首或空白后」，其余位置插入字面 `@`；行首/空白后需要字面 `@` 时写 `\@`（反斜杠被吃掉），见 §8。
 - 是否启用鼠标。
 - session 自动命名规则（第一轮对话后总结 / 手动重命名优先；名称只保留字母数字和英文词间空格）。
-- 远程 attach 的广播范围：已支持按连接 `session.subscribe` 收窄（默认仍全部）；是否把"只订阅自己打开的 session"设为默认白名单仍待定。
+- 远程 attach 的广播范围：保持默认全部 session，`session.subscribe` 是显式收窄入口。目前没有
+  客户端会自动订阅，改成「只订阅自己打开的 session」会让远程 attach 静默收不到事件；等客户端
+  都先订阅后再把白名单设为默认。
+- worktree 外的主仓库只读访问仍待定：候选是所属主仓库根（如 `/home/shiyi/git/test/**`）或全部
+  `/home/shiyi/git/**`；在确认前继续走审批，不默认放开。
 
 ## 18. 命名
 
@@ -1788,4 +1793,4 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
       `ui.action` / `ui.pick` 与 manifest `action` 命令均已落地，见 §19.4 与 `docs/plugins.md`）
 - [ ] picker：外挂 `agent pick`/`fzf`（diff hunks、多选、frecency、`#` 匹配度与文件语法
       高亮预览已落地，见 §8）
-- [ ] 开放问题（默认模型端点、远程广播默认范围）见 §17
+- [ ] 开放问题：worktree 外主仓库的只读范围（默认模型端点与远程广播默认已定，见 §17）

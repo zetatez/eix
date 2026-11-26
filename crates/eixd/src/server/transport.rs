@@ -19,6 +19,9 @@ impl Daemon {
         // before the token is checked.
         // Per-connection event filter; `None` means every session. It is
         // shared with the bus task so `session.subscribe` can narrow it.
+        // `None` stays the default: no client subscribes on its own yet, so a
+        // whitelist would leave remote attach with no events until the client
+        // opts in. Revisit once every client subscribes before opening panes.
         let filter = Arc::new(RwLock::new(None::<HashSet<SessionId>>));
         let mut bus_task = (transport == Transport::Unix)
             .then(|| spawn_bus(self.bus.clone(), tx.clone(), filter.clone()));
