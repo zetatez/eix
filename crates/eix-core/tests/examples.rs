@@ -305,8 +305,10 @@ fn skills_load_and_reach_the_catalog() {
             assert!(skill.body.len() <= 6000, "{name} exceeds 6000 bytes");
         }
         if matches!(name, "eix-config-voice" | "eix-config-latex") {
+            // A Windows checkout may keep CRLF, and the fence split is exact.
+            let body = skill.body.replace("\r\n", "\n");
             let mut snippets = 0;
-            for block in skill.body.split("```toml\n").skip(1) {
+            for block in body.split("```toml\n").skip(1) {
                 let snippet = block.split("```").next().unwrap();
                 let config: Config = toml::from_str(snippet)
                     .unwrap_or_else(|error| panic!("{name} has invalid TOML: {error}"));

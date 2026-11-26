@@ -3956,12 +3956,16 @@ fn resolve_path_inner(cwd: &Path, raw: &str, config: Option<&Config>) -> Result<
         bail!("path must not be empty");
     }
     let candidate = Path::new(raw);
+    // Anchor relative paths on the canonical root. The workspace itself can be
+    // reached through a symlink (macOS `/var` to `/private/var`, or a linked
+    // temp dir), and joining onto the alias would make every inside path look
+    // like an escape.
+    let root = cwd.canonicalize().unwrap_or_else(|_| normalize(cwd));
     let joined = if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
-        cwd.join(candidate)
+        root.join(candidate)
     };
-    let root = cwd.canonicalize().unwrap_or_else(|_| normalize(cwd));
     let normalized = normalize(&joined);
     let external =
         |path: &Path| config.is_some_and(|config| config.tools.external_path_allowed(path));
@@ -3977,15 +3981,29 @@ fn resolve_path_inner(cwd: &Path, raw: &str, config: Option<&Config>) -> Result<
             .canonicalize()
             .is_ok_and(|real| path.starts_with(real))
     };
+    // A path that does not exist yet is judged by its nearest existing
+    // ancestor, which resolves symlinks even when the leaf does not.
+    let ancestor_inside = |path: &Path| {
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            if let Ok(real) = dir.canonicalize() {
+                return real.starts_with(&root) || external(&real) || internal(&real);
+            }
+            ancestor = dir.parent();
+        }
+        false
+    };
     let external_allowed = external(&normalized);
     let internal_allowed = internal(&normalized);
     if !normalized.starts_with(&root) && !external_allowed && !internal_allowed {
-        if let Ok(real) = normalized.canonicalize() {
-            if real.starts_with(&root) || external(&real) || internal(&real) {
+        match normalized.canonicalize() {
+            Ok(real) if real.starts_with(&root) || external(&real) || internal(&real) => {
                 return Ok(real);
             }
+            Ok(_) => bail!("path escapes the session workspace: {raw}"),
+            Err(_) if ancestor_inside(&normalized) => {}
+            Err(_) => bail!("path escapes the session workspace: {raw}"),
         }
-        bail!("path escapes the session workspace: {raw}");
     }
     if let Ok(real) = normalized.canonicalize() {
         if !real.starts_with(&root) && !external(&real) && !internal(&real) {
@@ -3996,16 +4014,8 @@ fn resolve_path_inner(cwd: &Path, raw: &str, config: Option<&Config>) -> Result<
     if external_allowed || internal_allowed {
         return Ok(normalized);
     }
-    // New path: the nearest existing ancestor must still be inside the root.
-    let mut ancestor = normalized.parent();
-    while let Some(dir) = ancestor {
-        if let Ok(real) = dir.canonicalize() {
-            if !real.starts_with(&root) && !external(&real) && !internal(&real) {
-                bail!("path escapes the session workspace: {raw}");
-            }
-            break;
-        }
-        ancestor = dir.parent();
+    if !ancestor_inside(&normalized) {
+        bail!("path escapes the session workspace: {raw}");
     }
     Ok(normalized)
 }
@@ -4430,10 +4440,11 @@ mod tests {
     #[test]
     fn patch_lock_paths_include_rename_sources_destinations_and_new_files() {
         let cwd = temp_cwd("lock-paths");
+        let root = cwd.canonicalize().unwrap();
         let args = json!({"input": "*** Begin Patch\n*** Update File:a.txt\n*** Move to: b.txt\n@@\n-old\n+new\n*** Add File: c.txt\n+new\n*** Delete File:d.txt\n*** End Patch"});
         assert_eq!(
             patch_lock_paths(&args, &cwd, &Config::default()).unwrap(),
-            ["a.txt", "b.txt", "c.txt", "d.txt"].map(|path| cwd.join(path))
+            ["a.txt", "b.txt", "c.txt", "d.txt"].map(|path| root.join(path))
         );
         assert!(patch_lock_paths(
             &json!({"input": "*** Begin Patch\n*** Add File: ../escape.txt\n+x\n*** End Patch"}),
@@ -4446,16 +4457,17 @@ mod tests {
     #[test]
     fn a_shell_line_locks_only_the_files_it_provably_writes() {
         let cwd = temp_cwd("command-lock-paths");
+        let root = cwd.canonicalize().unwrap();
         let config = Config::default();
 
         // Redirection is the whole write set, so the lock is per file.
         assert_eq!(
             command_lock_paths(&json!({"cmd": "echo hi > out.txt"}), &cwd, &config),
-            Some(vec![cwd.join("out.txt")])
+            Some(vec![root.join("out.txt")])
         );
         assert_eq!(
             command_lock_paths(&json!({"cmd": "cat a | grep x >> log.txt"}), &cwd, &config),
-            Some(vec![cwd.join("log.txt")])
+            Some(vec![root.join("log.txt")])
         );
 
         // A proven read writes nothing: no lock at all, so it never blocks a
@@ -4681,7 +4693,7 @@ mod tests {
         let cwd = temp_cwd("formatter");
         let config = Config {
             formatter: FormatterConfig {
-                command: Some("sed -i 's/hello/HELLO/'".into()),
+                command: Some("perl -pi -e 's/hello/HELLO/'".into()),
                 extensions: vec!["txt".into()],
                 timeout_secs: 30,
             }
@@ -4755,7 +4767,7 @@ mod tests {
         let cwd = temp_cwd("refresh-formatter");
         let config = Config {
             formatter: FormatterConfig {
-                command: Some("sed -i 's/hello/HELLO/'".into()),
+                command: Some("perl -pi -e 's/hello/HELLO/'".into()),
                 extensions: vec!["txt".into()],
                 timeout_secs: 30,
             }
@@ -4788,7 +4800,7 @@ mod tests {
             formatter: FormatterConfig {
                 // Deliberately non-idempotent: a second pass would append a
                 // second X and change the bytes the user approved.
-                command: Some("sed -i 's/$/X/'".into()),
+                command: Some("perl -pi -e 's/$/X/'".into()),
                 extensions: vec!["txt".into()],
                 timeout_secs: 30,
             }
@@ -4822,7 +4834,7 @@ mod tests {
         std::fs::write(cwd.join("note.txt"), "hello\n").unwrap();
         let config = Config {
             formatter: FormatterConfig {
-                command: Some("sed -i 's/$/X/'".into()),
+                command: Some("perl -pi -e 's/$/X/'".into()),
                 extensions: vec!["txt".into()],
                 timeout_secs: 30,
             }
@@ -4859,17 +4871,17 @@ mod tests {
         let config = Config {
             formatter: vec![
                 FormatterConfig {
-                    command: Some("sed -i 's/hello/FIRST/'".into()),
+                    command: Some("perl -pi -e 's/hello/FIRST/'".into()),
                     extensions: vec!["txt".into()],
                     timeout_secs: 30,
                 },
                 FormatterConfig {
-                    command: Some("sed -i 's/hello/SECOND/'".into()),
+                    command: Some("perl -pi -e 's/hello/SECOND/'".into()),
                     extensions: vec!["txt".into()],
                     timeout_secs: 30,
                 },
                 FormatterConfig {
-                    command: Some("sed -i 's/world/WORLD/'".into()),
+                    command: Some("perl -pi -e 's/world/WORLD/'".into()),
                     extensions: vec!["md".into()],
                     timeout_secs: 30,
                 },
@@ -4944,7 +4956,11 @@ mod tests {
         assert!(resolve_path(&cwd, &raw).is_err());
 
         let mut config = Config::default();
-        config.tools.external_directory = vec![outside.to_string_lossy().into_owned()];
+        config.tools.external_directory = vec![outside
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()];
         assert_eq!(
             resolve_path_in(&cwd, &raw, &config).unwrap(),
             target.canonicalize().unwrap()
@@ -5376,19 +5392,23 @@ mod tests {
             .iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
+        let real_root = root.canonicalize().unwrap().to_string_lossy().into_owned();
+        let real_git = git_dir
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let real_sub = sub.canonicalize().unwrap().to_string_lossy().into_owned();
         assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--bind", root.to_str().unwrap()]),
+            args.windows(2).any(|pair| pair == ["--bind", &real_root]),
             "{args:?}"
         );
         assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--bind", git_dir.to_str().unwrap()]),
+            args.windows(2).any(|pair| pair == ["--bind", &real_git]),
             "{args:?}"
         );
         assert!(
-            args.windows(2)
-                .any(|pair| pair == ["--chdir", sub.to_str().unwrap()]),
+            args.windows(2).any(|pair| pair == ["--chdir", &real_sub]),
             "{args:?}"
         );
         let _ = std::fs::remove_dir_all(&base);

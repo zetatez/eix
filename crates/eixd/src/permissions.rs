@@ -862,11 +862,23 @@ mod tests {
 
     #[test]
     fn shell_workspace_escapes_are_denied() {
+        // Real directories: the analyzer canonicalizes targets, and `/etc` is
+        // `/private/etc` on macOS, so a hard-coded system path does not name
+        // the same directory on every host.
+        let base = std::env::temp_dir().join(format!("eix-perm-{}", std::process::id()));
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("note.txt"), "x").unwrap();
+        let relative = json!({"cmd": "cat ../outside/note.txt"});
+        let absolute = json!({"cmd": format!("cat {}", outside.join("note.txt").display())});
+
         // Full is the user's blanket opt-in to any directory.
         let full = decide(
             "exec_command",
-            &json!({"cmd": "cat ../../etc/passwd"}),
-            Path::new("/tmp/eix-perm"),
+            &relative,
+            &workspace,
             &config(),
             SessionMode::Full,
             &[],
@@ -877,8 +889,8 @@ mod tests {
         let config = config();
         let escaped = decide(
             "exec_command",
-            &json!({"cmd": "cat ../../etc/passwd"}),
-            Path::new("/tmp/eix-perm"),
+            &relative,
+            &workspace,
             &config,
             SessionMode::Build,
             &[],
@@ -893,8 +905,8 @@ mod tests {
         // An absolute path outside is an explicit read: approval, not a denial.
         let external = decide(
             "exec_command",
-            &json!({"cmd": "cat /etc/hosts"}),
-            Path::new("/tmp/eix-perm"),
+            &absolute,
+            &workspace,
             &config,
             SessionMode::Build,
             &[],
@@ -904,17 +916,22 @@ mod tests {
 
         // `external_directory` is the explicit escape hatch.
         let mut allowed = config;
-        allowed.tools.external_directory = vec!["/etc".into()];
+        allowed.tools.external_directory = vec![outside
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()];
         let escaped = decide(
             "exec_command",
-            &json!({"cmd": "cat ../../etc/hosts"}),
-            Path::new("/tmp/eix-perm"),
+            &relative,
+            &workspace,
             &allowed,
             SessionMode::Build,
             &[],
             false,
         );
         assert_eq!(escaped.action, PermissionAction::Ask, "{escaped:?}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1753,6 +1770,11 @@ mod tests {
     /// sandboxed-build arm: it is risk-`High`, so the policy has to answer it.
     #[test]
     fn a_call_that_lifts_sandbox_network_is_not_auto_sandboxed() {
+        // The sandbox arm needs bubblewrap; without it every build command
+        // falls back to an ask, which is a different decision path.
+        if !eix_core::sandbox::bwrap_available() {
+            return;
+        }
         // Model the jail whose network is closed, which is the only state in
         // which a per-call lift actually widens anything.
         let mut config = config();

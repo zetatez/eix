@@ -1258,7 +1258,7 @@ mod tests {
             &root,
             &["rebase", "-i", "main"],
             &[
-                ("GIT_SEQUENCE_EDITOR", "sed -i '1s/^pick /edit /'"),
+                ("GIT_SEQUENCE_EDITOR", "perl -pi -e 's/^pick /edit /'"),
                 ("GIT_EDITOR", "true"),
             ],
         );

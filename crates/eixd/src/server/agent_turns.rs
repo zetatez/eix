@@ -1342,25 +1342,6 @@ impl Daemon {
     /// read-only remain barriers, so a child never observes a half-applied
     /// change made by this session's own batch.
     #[allow(clippy::too_many_arguments)]
-    /// Run one assistant tool batch in two kinds of concurrent segments:
-    ///
-    /// - consecutive read-only calls (including proven read-only commands)
-    /// - consecutive direct writes whose target files do
-    ///   not overlap
-    ///
-    /// Reads, non-read-only commands, approval-gated calls, interactive calls,
-    /// overlapping writes, and `patch` act as segment barriers, so call order
-    /// is preserved and a read after a write always sees the new bytes. Results
-    /// are appended in call order even when the calls finish out of order.
-    ///
-    /// Every `spawn_agent` also runs concurrently and its result is appended
-    /// in call order. Children may write, but they start as soon as the last
-    /// mutating call has finished and overlap with any trailing reads; the
-    /// per-workspace write lock keeps their writes from interleaving with each
-    /// other. Approval-gated calls and calls the risk analyzer cannot prove
-    /// read-only remain barriers, so a child never observes a half-applied
-    /// change made by this session's own batch.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_tool_batch(
         self: &Arc<Self>,
         session_id: &str,
