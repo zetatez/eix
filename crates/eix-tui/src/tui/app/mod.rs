@@ -6117,7 +6117,9 @@ fn compact_path(path: &str) -> String {
         Some(home) if !home.as_os_str().is_empty() => {
             let home = home.to_string_lossy();
             match path.strip_prefix(home.as_ref()) {
-                Some(rest) => format!("~{rest}"),
+                // The remainder keeps the platform's separator; the status
+                // bar always reads as a slash path.
+                Some(rest) => format!("~{}", rest.replace('\\', "/")),
                 None => path.to_string(),
             }
         }

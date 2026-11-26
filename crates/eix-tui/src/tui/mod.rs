@@ -667,9 +667,13 @@ mod tests {
     fn entering_the_screen_enables_mouse_reporting() {
         let bytes = screen_bytes(true);
         // SGR mouse tracking (`?1006h`) is the one the event stream needs; a
-        // terminal left on plain X10 mode reports drags as garbage keys.
-        assert!(bytes.contains("\u{1b}[?1006h"), "{bytes:?}");
-        assert!(bytes.contains("\u{1b}[?1000h"), "{bytes:?}");
+        // terminal left on plain X10 mode reports drags as garbage keys. The
+        // legacy Windows console switches mouse input through the console
+        // API instead, so the writer sees no bytes for it.
+        if cfg!(not(windows)) {
+            assert!(bytes.contains("\u{1b}[?1006h"), "{bytes:?}");
+            assert!(bytes.contains("\u{1b}[?1000h"), "{bytes:?}");
+        }
         // Bracketed paste keeps a pasted newline from submitting the prompt.
         assert!(bytes.contains("\u{1b}[?2004h"), "{bytes:?}");
         // Event types carry key releases, which hold-to-dictate needs. The
@@ -683,7 +687,9 @@ mod tests {
     #[test]
     fn leaving_the_screen_turns_every_mode_back_off() {
         let bytes = screen_bytes(false);
-        assert!(bytes.contains("\u{1b}[?1006l"), "{bytes:?}");
+        if cfg!(not(windows)) {
+            assert!(bytes.contains("\u{1b}[?1006l"), "{bytes:?}");
+        }
         assert!(bytes.contains("\u{1b}[?2004l"), "{bytes:?}");
         assert!(bytes.contains("\u{1b}[?1049l"), "{bytes:?}");
     }

@@ -142,9 +142,11 @@ fn banner_helpers_are_compact() {
     );
     assert_eq!(short_model("gpt-4o"), "gpt-4o");
     assert_eq!(compact_path("/tmp/x"), "/tmp/x");
-    if let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) {
-        let home = home.to_string_lossy();
-        assert_eq!(compact_path(&format!("{home}/git/eix")), "~/git/eix");
+    if let Some(home) = dirs::home_dir().filter(|home| !home.as_os_str().is_empty()) {
+        // Build the path the way the session stores it, so Windows exercises
+        // the backslash remainder too.
+        let workspace = home.join("git").join("eix");
+        assert_eq!(compact_path(&workspace.display().to_string()), "~/git/eix");
     }
 }
 
