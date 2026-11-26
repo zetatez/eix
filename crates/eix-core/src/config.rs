@@ -773,11 +773,11 @@ pub struct ToolsConfig {
 impl ToolsConfig {
     /// Whether `path` is covered by `tools.external_directory`.
     pub fn external_path_allowed(&self, path: &Path) -> bool {
-        let path = path.to_string_lossy().replace('\\', "/");
+        // Canonical Windows paths carry a `\\?\` prefix that a configured
+        // directory does not, and both sides use `\`.
+        let path = slash_path(&path.to_string_lossy());
         self.external_directory.iter().any(|pattern| {
-            // Paths here are compared in slash form; a Windows pattern such as
-            // `C:\work` must be spelled the same way before the prefix test.
-            let pattern = expand_tilde(pattern).replace('\\', "/");
+            let pattern = slash_path(&expand_tilde(pattern));
             if pattern.contains(['*', '?', '[']) {
                 glob_match(&pattern, &path)
             } else {
@@ -840,6 +840,13 @@ fn home_dir() -> Option<String> {
     // basic string, where a raw `\Users\...` reads as an escape sequence.
     // Windows accepts `/` in paths, so hand the template forward slashes.
     Some(home.replace('\\', "/"))
+}
+
+/// Spell a path for prefix/glob comparison: forward slashes, no Windows
+/// verbatim prefix.
+fn slash_path(text: &str) -> String {
+    let text = text.strip_prefix(r"\\?\").unwrap_or(text);
+    text.replace('\\', "/")
 }
 
 fn expand_tilde(pattern: &str) -> String {

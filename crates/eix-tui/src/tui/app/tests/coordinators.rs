@@ -2,7 +2,6 @@
 
 #![allow(clippy::needless_raw_string_hashes)]
 
-use super::super::*;
 use super::*;
 
 fn project(id: &str, name: &str, coordinator: Option<&str>) -> eix_core::Project {

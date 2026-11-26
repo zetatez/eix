@@ -126,15 +126,19 @@ fn frecency_path(data_dir: &Path) -> PathBuf {
     data_dir.join("picker-frecency.json")
 }
 
+/// Turn a picker value (`/`-separated, always relative) back into a path
+/// without making the separators part of one component on Windows.
+fn value_path(root: &Path, value: &str) -> PathBuf {
+    value
+        .split('/')
+        .fold(root.to_path_buf(), |path, part| path.join(part))
+}
+
 /// Record that a file picker row was accepted. Frecency is advisory: failures
 /// are logged and must never break navigation.
 pub async fn record_use(data_dir: &Path, cwd: &Path, value: &str) {
     let path = frecency_path(data_dir);
-    // Picker values always use `/`; joining the whole string would keep that
-    // separator inside one component on Windows and never match the walk.
-    let target = value
-        .split('/')
-        .fold(cwd.to_path_buf(), |path, part| path.join(part));
+    let target = value_path(cwd, value);
     let now = eix_core::now_ms();
     let result = tokio::task::spawn_blocking(move || {
         let mut frecency = FrecencyFile::load(&path);
@@ -348,10 +352,10 @@ fn walk_files(
     }
     items.sort_by(|left, right| {
         let left_score = frecency
-            .map(|frecency| frecency.score(&root.join(&left.value)))
+            .map(|frecency| frecency.score(&value_path(root, &left.value)))
             .unwrap_or(0.0);
         let right_score = frecency
-            .map(|frecency| frecency.score(&root.join(&right.value)))
+            .map(|frecency| frecency.score(&value_path(root, &right.value)))
             .unwrap_or(0.0);
         right_score
             .partial_cmp(&left_score)
