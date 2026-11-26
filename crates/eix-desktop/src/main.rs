@@ -32,11 +32,16 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    // Windows identifies the window by an app id so taskbar grouping and a
+    // shortcut (.lnk) resolve to this binary; the id matches the shortcut's.
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("eix")
+        .with_inner_size([1240.0, 820.0])
+        .with_min_inner_size([720.0, 480.0]);
+    #[cfg(windows)]
+    let viewport = viewport.with_app_id("eix-desktop");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("eix")
-            .with_inner_size([1240.0, 820.0])
-            .with_min_inner_size([720.0, 480.0]),
+        viewport,
         ..Default::default()
     };
 
@@ -44,6 +49,13 @@ fn main() -> Result<()> {
     let data_dir = cli.data_dir;
     let config = cli.config;
     let session = cli.session;
+
+    // First run on a fresh profile: settings, pastes and the daemon log all
+    // live here, and several writers assume the directory exists.
+    if !data_dir.exists() {
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|err| anyhow::anyhow!("cannot create {}: {err}", data_dir.display()))?;
+    }
 
     eframe::run_native(
         "eix",

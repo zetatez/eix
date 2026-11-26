@@ -2902,14 +2902,9 @@ fn read_stdin_secret() -> Result<String> {
 fn prompt_secret(prompt: &str) -> Result<String> {
     print!("{prompt}");
     io::stdout().flush().ok();
-    #[cfg(unix)]
-    let _echo = EchoGuard::disable();
-    let mut line = String::new();
-    let read = io::stdin().read_line(&mut line);
-    #[cfg(unix)]
-    drop(_echo);
+    let read = read_secret_line();
     println!();
-    read.context("cannot read the credential")?;
+    let line = read.context("cannot read the credential")?;
     let line = line.trim().to_string();
     if line.is_empty() {
         bail!("no credential was provided");
@@ -2917,44 +2912,77 @@ fn prompt_secret(prompt: &str) -> Result<String> {
     Ok(line)
 }
 
-/// Restore terminal echo when `eix auth login` reads an API key interactively.
-#[cfg(unix)]
-struct EchoGuard {
-    original: libc::termios,
-    active: bool,
+/// Read one line with echo off, restoring the terminal on every exit path.
+///
+/// Raw mode (cross-platform, via crossterm) is what hides the keystrokes; the
+/// line still ends on Enter, so the credential is read exactly as before.
+fn read_secret_line() -> io::Result<String> {
+    // Raw mode hides the keystrokes, but it also turns off the kernel's line
+    // editing, so Backspace and the line terminator are handled here to keep
+    // the prompt usable exactly as it was with echo merely disabled.
+    let mut guard = EchoGuard::disable();
+    let mut line: Vec<u8> = Vec::new();
+    let mut byte = [0u8; 1];
+    loop {
+        if io::stdin().read(&mut byte)? == 0 {
+            break;
+        }
+        match byte[0] {
+            b'\n' | b'\r' => break,
+            // Ctrl-C ends the prompt without echoing a control character.
+            3 => break,
+            0x7f | 0x08 => {
+                line.pop();
+            }
+            // Other control bytes are terminal noise, not credential text.
+            b if b < 0x20 => {}
+            b => line.push(b),
+        }
+    }
+    guard.restore();
+    Ok(String::from_utf8_lossy(&line).into_owned())
 }
 
-#[cfg(unix)]
+/// Restore terminal echo when `eix auth login` reads an API key interactively.
+struct EchoGuard {
+    restore: RestoreOnce,
+}
+
 impl EchoGuard {
     fn disable() -> Self {
-        // SAFETY: fd 0 is the terminal we just prompted on; `termios` is a
-        // plain C struct and `tcgetattr`/`tcsetattr` only touch it.
-        unsafe {
-            let mut term = std::mem::zeroed::<libc::termios>();
-            if libc::tcgetattr(0, &mut term) != 0 {
-                return Self {
-                    original: term,
-                    active: false,
-                };
-            }
-            let original = term;
-            term.c_lflag &= !libc::ECHO;
-            Self {
-                original,
-                active: libc::tcsetattr(0, libc::TCSANOW, &term) == 0,
-            }
+        let enabled = crossterm::terminal::enable_raw_mode().is_ok();
+        Self {
+            restore: RestoreOnce::new(enabled),
         }
+    }
+
+    fn restore(&mut self) {
+        self.restore
+            .run(|| drop(crossterm::terminal::disable_raw_mode()));
     }
 }
 
-#[cfg(unix)]
 impl Drop for EchoGuard {
     fn drop(&mut self) {
-        if self.active {
-            // SAFETY: restoring the exact settings captured in `disable`.
-            unsafe {
-                libc::tcsetattr(0, libc::TCSANOW, &self.original);
-            }
+        self.restore();
+    }
+}
+
+/// Run one restore action at most once, so `Drop` and an explicit restore
+/// cannot both write the terminal.
+struct RestoreOnce {
+    pending: bool,
+}
+
+impl RestoreOnce {
+    fn new(pending: bool) -> Self {
+        Self { pending }
+    }
+
+    fn run(&mut self, restore: impl FnOnce()) {
+        if self.pending {
+            self.pending = false;
+            restore();
         }
     }
 }

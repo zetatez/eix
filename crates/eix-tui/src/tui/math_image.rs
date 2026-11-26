@@ -685,34 +685,30 @@ fn probe_graphics() -> Option<Vec<Response>> {
     let is_tmux = std::env::var("TERM").is_ok_and(|term| term.starts_with("tmux"))
         || std::env::var("TERM_PROGRAM").is_ok_and(|program| program == "tmux");
     let query = Parser::query(is_tmux, QueryStdioOptions::default());
-    let _raw = RawMode::enable(libc::STDIN_FILENO)?;
-    write_all(libc::STDOUT_FILENO, query.as_bytes())?;
+    let _raw = RawMode::enable();
+    let mut out = std::io::stdout();
+    out.write_all(query.as_bytes()).ok()?;
+    out.flush().ok()?;
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let mut parser = Parser::new();
     let mut responses = Vec::new();
-    let mut buffer = [0u8; 128];
     loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
-        let mut fd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
+        // Crossterm owns stdin: it waits with a timeout and hands back one
+        // already-parsed event, so there is no raw `poll(2)`/`read(2)` here and
+        // the wait can never outlive the deadline.
+        if !crossterm::event::poll(remaining).unwrap_or(false) {
+            break;
+        }
+        let Ok(event) = crossterm::event::read() else {
+            break;
         };
-        let ready = unsafe { libc::poll(&mut fd, 1, remaining.as_millis() as i32) };
-        if ready <= 0 {
-            break;
-        }
-        let count =
-            unsafe { libc::read(libc::STDIN_FILENO, buffer.as_mut_ptr().cast(), buffer.len()) };
-        if count <= 0 {
-            break;
-        }
-        for byte in &buffer[..count as usize] {
-            responses.extend(parser.push(char::from(*byte)));
+        for ch in event_chars(event) {
+            responses.extend(parser.push(ch));
         }
         if responses
             .last()
@@ -724,39 +720,49 @@ fn probe_graphics() -> Option<Vec<Response>> {
     (!responses.is_empty()).then_some(responses)
 }
 
+/// The characters an event can contribute to a terminal reply.
+///
+/// A CSI reply is not a key press, so most terminals surface it as no event at
+/// all; printable keys are still forwarded so a terminal that echoes the query
+/// through its key path is not dropped.
 #[cfg(unix)]
-fn write_all(fd: i32, mut bytes: &[u8]) -> Option<()> {
-    while !bytes.is_empty() {
-        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
-        if written < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return None;
-        }
-        if written == 0 {
-            return None;
-        }
-        bytes = &bytes[written as usize..];
+fn event_chars(event: crossterm::event::Event) -> Vec<char> {
+    match event {
+        crossterm::event::Event::Key(key) => match key.code {
+            crossterm::event::KeyCode::Char(ch) => vec![ch],
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
     }
-    Some(())
 }
 
-/// Cell size in pixels from `TIOCGWINSZ`. Several terminals (notably `st`)
-/// only report it here, not through the XTWINOPS query.
+/// Cell size in pixels from the terminal's window report. Several terminals
+/// (notably `st`) only report it there, not through the XTWINOPS query.
 #[cfg(unix)]
 fn cell_pixels() -> Option<(u16, u16)> {
-    let mut size: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut size) } != 0 {
+    let window = crossterm::terminal::window_size().ok()?;
+    cell_from_window(window.columns, window.rows, window.width, window.height)
+}
+
+/// Terminal size, falling back to the conventional 80x24 when the report is
+/// unusable (no tty, or a driver that answers zeroes).
+#[cfg(unix)]
+fn terminal_size_or_default(columns: u16, rows: u16) -> (u16, u16) {
+    if columns == 0 || rows == 0 {
+        (80, 24)
+    } else {
+        (columns, rows)
+    }
+}
+
+/// Pixel cell size from a window report; `None` when the pixels are unknown.
+#[cfg(unix)]
+fn cell_from_window(columns: u16, rows: u16, width: u16, height: u16) -> Option<(u16, u16)> {
+    let (columns, rows) = terminal_size_or_default(columns, rows);
+    if width == 0 || height == 0 {
         return None;
     }
-    if size.ws_xpixel == 0 || size.ws_ypixel == 0 || size.ws_col == 0 || size.ws_row == 0 {
-        return None;
-    }
-    Some((
-        (size.ws_xpixel / size.ws_col).max(1),
-        (size.ws_ypixel / size.ws_row).max(1),
-    ))
+    Some(((width / columns).max(1), (height / rows).max(1)))
 }
 
 /// Temporarily switch stdin to non-canonical, non-echoing mode while waiting
@@ -764,32 +770,97 @@ fn cell_pixels() -> Option<(u16, u16)> {
 /// this with raw mode already enabled).
 #[cfg(unix)]
 struct RawMode {
-    fd: i32,
-    original: libc::termios,
+    restore: RestoreOnce,
 }
 
 #[cfg(unix)]
 impl RawMode {
-    fn enable(fd: i32) -> Option<Self> {
-        let mut original: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
-            return None;
+    /// Enter raw mode; crossterm keeps the previous settings and restores them
+    /// on `disable_raw_mode`, so whatever mode was active before comes back.
+    fn enable() -> Self {
+        let entered = crossterm::terminal::enable_raw_mode().is_ok();
+        Self {
+            restore: RestoreOnce::new(entered),
         }
-        let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
-        raw.c_cc[libc::VMIN] = 0;
-        raw.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
-            return None;
-        }
-        Some(Self { fd, original })
     }
 }
 
 #[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
-        unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.original) };
+        self.restore
+            .run(|| drop(crossterm::terminal::disable_raw_mode()));
+    }
+}
+
+/// Runs one restore action at most once, so an explicit restore and `Drop`
+/// cannot both write the terminal, and `Drop` never panics.
+#[cfg(unix)]
+struct RestoreOnce {
+    pending: bool,
+}
+
+#[cfg(unix)]
+impl RestoreOnce {
+    fn new(pending: bool) -> Self {
+        Self { pending }
+    }
+
+    fn run(&mut self, restore: impl FnOnce()) {
+        if self.pending {
+            self.pending = false;
+            restore();
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod seam_tests {
+    use super::*;
+
+    /// A restore runs exactly once, however many times it is asked for.
+    #[test]
+    fn restore_once_writes_the_terminal_once() {
+        let writes = std::cell::Cell::new(0);
+        let mut once = RestoreOnce::new(true);
+        once.run(|| writes.set(writes.get() + 1));
+        once.run(|| writes.set(writes.get() + 1));
+        assert_eq!(writes.get(), 1, "a second restore must not touch the tty");
+    }
+
+    /// Nothing was enabled, so nothing is restored.
+    #[test]
+    fn restore_once_is_a_no_op_when_the_guard_never_engaged() {
+        let writes = std::cell::Cell::new(0);
+        let mut once = RestoreOnce::new(false);
+        once.run(|| writes.set(writes.get() + 1));
+        assert_eq!(writes.get(), 0);
+    }
+
+    /// A degenerate report falls back to the conventional 80x24.
+    #[test]
+    fn zero_terminal_size_falls_back_to_80x24() {
+        assert_eq!(terminal_size_or_default(0, 0), (80, 24));
+        assert_eq!(terminal_size_or_default(120, 0), (80, 24));
+        assert_eq!(terminal_size_or_default(0, 40), (80, 24));
+    }
+
+    /// A real report is kept verbatim.
+    #[test]
+    fn a_real_terminal_size_is_kept() {
+        assert_eq!(terminal_size_or_default(120, 40), (120, 40));
+        assert_eq!(terminal_size_or_default(1, 1), (1, 1));
+    }
+
+    /// Unknown pixels mean "no cell size", never a division surprise.
+    #[test]
+    fn unknown_pixel_size_yields_no_cell_size() {
+        assert_eq!(cell_from_window(80, 24, 0, 0), None);
+        assert_eq!(cell_from_window(0, 0, 0, 480), None);
+        // 800x480 over 80x24 is 10x20.
+        assert_eq!(cell_from_window(80, 24, 800, 480), Some((10, 20)));
+        // A zero column count falls back to 80 before dividing.
+        assert_eq!(cell_from_window(0, 24, 800, 480), Some((10, 20)));
     }
 }
 

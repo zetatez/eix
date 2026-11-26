@@ -155,6 +155,69 @@ pub fn describe(state: &SandboxNet) -> String {
     }
 }
 
+/// What the sandbox backend on this platform can actually isolate.
+///
+/// Kept separate from [`SandboxNet`] because it answers a different question:
+/// `SandboxNet` is "did the config allow the network", this is "could the
+/// backend confine anything at all". A user can have the network allowed and
+/// no isolation (Windows), which the footer must not conflate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Isolation {
+    pub fs: bool,
+    pub net: bool,
+}
+
+impl Isolation {
+    /// Read the backend's own verdict; call on connect/reconnect only.
+    pub fn current() -> Self {
+        let capabilities = eix_core::sandbox::capabilities();
+        Self {
+            fs: capabilities.fs_isolation,
+            net: capabilities.net_isolation,
+        }
+    }
+}
+
+/// One compact footer label: which dimensions the backend isolates.
+///
+/// `iso fs/net`, `iso fs`, `iso net`, or `iso —` when neither is confined.
+pub fn isolation_headline(isolation: Isolation) -> &'static str {
+    match (isolation.fs, isolation.net) {
+        (true, true) => "iso fs/net",
+        (true, false) => "iso fs",
+        (false, true) => "iso net",
+        (false, false) => "iso —",
+    }
+}
+
+/// The tooltip: what works, what does not, and why the backend says so.
+pub fn isolation_describe(isolation: Isolation, platform: &str, reason: &str) -> String {
+    let mut available: Vec<&str> = Vec::new();
+    let mut missing: Vec<&str> = Vec::new();
+    for (isolated, name) in [
+        (isolation.fs, "file system isolation"),
+        (isolation.net, "network isolation"),
+    ] {
+        if isolated {
+            available.push(name);
+        } else {
+            missing.push(name);
+        }
+    }
+    if missing.is_empty() {
+        return format!("sandbox on {platform}: {}", available.join(" and "));
+    }
+    let mut text = format!(
+        "sandbox on {platform}: {} unavailable",
+        missing.join(" and ")
+    );
+    if !available.is_empty() {
+        text.push_str(&format!("; {} available", available.join(" and ")));
+    }
+    text.push_str(&format!(" ({reason})"));
+    text
+}
+
 /// Read the config once and describe what the sandbox network switch does now.
 ///
 /// Call this on connect/reconnect and on an explicit refresh only: it stats the
@@ -366,5 +429,59 @@ mod tests {
             false,
         )];
         assert_eq!(locate(&wrong), None);
+    }
+
+    /// A backend that confines both dimensions says so in two words.
+    #[test]
+    fn full_isolation_names_both_dimensions() {
+        let iso = Isolation {
+            fs: true,
+            net: true,
+        };
+        assert_eq!(isolation_headline(iso), "iso fs/net");
+        assert_eq!(
+            isolation_describe(iso, "linux", "unused"),
+            "sandbox on linux: file system isolation and network isolation"
+        );
+    }
+
+    /// Neither dimension: the footer must not look reassuring, and the tooltip
+    /// has to carry the backend's own reason.
+    #[test]
+    fn no_isolation_says_so_and_quotes_the_reason() {
+        let iso = Isolation {
+            fs: false,
+            net: false,
+        };
+        assert_eq!(isolation_headline(iso), "iso —");
+        let text = isolation_describe(iso, "windows", "Job Object cannot confine paths");
+        assert!(text.contains("windows"), "{text}");
+        assert!(text.contains("file system isolation"), "{text}");
+        assert!(text.contains("network isolation"), "{text}");
+        assert!(text.contains("unavailable"), "{text}");
+        assert!(text.contains("Job Object cannot confine paths"), "{text}");
+        assert!(!text.contains("available; "), "{text}");
+    }
+
+    /// One gap only: the footer marks exactly that dimension.
+    #[test]
+    fn a_single_gap_marks_only_that_dimension() {
+        let net = Isolation {
+            fs: true,
+            net: false,
+        };
+        assert_eq!(isolation_headline(net), "iso fs");
+        let text = isolation_describe(net, "linux", "no network namespace");
+        assert!(text.contains("network isolation unavailable"), "{text}");
+        assert!(text.contains("file system isolation available"), "{text}");
+
+        let fs = Isolation {
+            fs: false,
+            net: true,
+        };
+        assert_eq!(isolation_headline(fs), "iso net");
+        let text = isolation_describe(fs, "linux", "no mount namespace");
+        assert!(text.contains("file system isolation unavailable"), "{text}");
+        assert!(text.contains("network isolation available"), "{text}");
     }
 }

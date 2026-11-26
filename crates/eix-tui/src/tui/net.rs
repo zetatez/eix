@@ -9,11 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use eix_core::{Endpoint, Notification, Request, Response, ServerMessage};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
@@ -34,22 +33,10 @@ pub struct Requester {
 
 impl Requester {
     pub async fn connect(endpoint: &Endpoint) -> Result<(Self, mpsc::Receiver<NetEvent>)> {
-        let (read, write): (BoxRead, BoxWrite) = match endpoint {
-            Endpoint::Unix(socket) => {
-                let stream = UnixStream::connect(socket)
-                    .await
-                    .with_context(|| format!("cannot connect to {}", socket.display()))?;
-                let (read, write) = tokio::io::split(stream);
-                (Box::new(read), Box::new(write))
-            }
-            Endpoint::Tcp { addr, .. } => {
-                let stream = TcpStream::connect(addr)
-                    .await
-                    .with_context(|| format!("cannot connect to tcp {addr}"))?;
-                let (read, write) = tokio::io::split(stream);
-                (Box::new(read), Box::new(write))
-            }
-        };
+        // One connect path for every frontend: the transport picks the Unix
+        // socket, named pipe or TCP stream, so this file holds no per-platform
+        // dialling code.
+        let (read, write) = crate::client::connect_stream(endpoint).await?;
 
         // Bounded channels give the UI flow control: a stalled frame briefly
         // pauses the socket reader instead of letting notifications pile up in

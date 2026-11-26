@@ -7,17 +7,16 @@
 //! the desktop frontend never depends on TUI internals.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use eix_core::{Endpoint, Notification, Request, Response, ServerMessage};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixStream};
 use tokio::sync::{mpsc, oneshot};
 
 type BoxRead = Box<dyn AsyncRead + Unpin + Send>;
@@ -39,22 +38,9 @@ pub struct Requester {
 
 impl Requester {
     pub async fn connect(endpoint: &Endpoint) -> Result<(Self, mpsc::UnboundedReceiver<NetEvent>)> {
-        let (read, write): (BoxRead, BoxWrite) = match endpoint {
-            Endpoint::Unix(socket) => {
-                let stream = UnixStream::connect(socket)
-                    .await
-                    .with_context(|| format!("cannot connect to {}", socket.display()))?;
-                let (read, write) = tokio::io::split(stream);
-                (Box::new(read), Box::new(write))
-            }
-            Endpoint::Tcp { addr, .. } => {
-                let stream = TcpStream::connect(addr)
-                    .await
-                    .with_context(|| format!("cannot connect to tcp {addr}"))?;
-                let (read, write) = tokio::io::split(stream);
-                (Box::new(read), Box::new(write))
-            }
-        };
+        // The TUI owns the one connect path: Unix socket, Windows named pipe
+        // and TCP all resolve through the shared transport there.
+        let (read, write) = eix_tui::client::connect_stream(endpoint).await?;
 
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         tokio::spawn(writer_loop(write, out_rx));
@@ -169,94 +155,7 @@ pub async fn ensure_endpoint(
     data_dir: &Path,
     config: Option<&Path>,
 ) -> Result<()> {
-    let Endpoint::Unix(socket) = endpoint else {
-        return Ok(());
-    };
-
-    if UnixStream::connect(socket).await.is_ok() {
-        return Ok(());
-    }
-    spawn_daemon(socket, data_dir, config)?;
-
-    let mut last_error = None;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        match UnixStream::connect(socket).await {
-            Ok(_) => return Ok(()),
-            Err(err) => last_error = Some(err),
-        }
-    }
-    let log = data_dir.join("eixd.log");
-    match last_error {
-        Some(err) => bail!(
-            "daemon did not start at {}: {err}\ncheck {}",
-            socket.display(),
-            log.display()
-        ),
-        None => bail!(
-            "daemon did not start at {}; check {}",
-            socket.display(),
-            log.display()
-        ),
-    }
-}
-
-fn spawn_daemon(socket: &Path, data_dir: &Path, config: Option<&Path>) -> Result<()> {
-    std::fs::create_dir_all(data_dir)
-        .with_context(|| format!("cannot create data dir {}", data_dir.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(data_dir, std::fs::Permissions::from_mode(0o700)).ok();
-    }
-
-    let log_path = data_dir.join("eixd.log");
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&log_path)
-        .with_context(|| format!("cannot open {}", log_path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).ok();
-    }
-    let stderr = log.try_clone()?;
-
-    let exe = std::env::current_exe().context("cannot locate the eix-desktop executable")?;
-    let sibling = exe.with_file_name("eixd");
-    let program = if sibling.exists() {
-        sibling
-    } else {
-        PathBuf::from("eixd")
-    };
-
-    let mut command = Command::new(&program);
-    command
-        .arg("--socket")
-        .arg(socket)
-        .arg("--data-dir")
-        .arg(data_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(stderr));
-
-    if let Some(config) = config {
-        command.arg("--config").arg(config);
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // Keep the daemon alive when the desktop window receives SIGINT.
-        command.process_group(0);
-    }
-
-    command.spawn().with_context(|| {
-        format!(
-            "cannot start {} (build the workspace with `cargo build` first)",
-            program.display()
-        )
-    })?;
-    Ok(())
+    // One implementation, shared with the TUI: endpoint resolution, the
+    // platform transport, the daemon launch and the retry loop all live there.
+    eix_tui::client::ensure_endpoint(endpoint, data_dir, config).await
 }

@@ -461,6 +461,12 @@ pub struct App {
     /// The sandbox network switch as it actually takes effect, derived from
     /// the config on connect/reconnect only (never per frame).
     pub sandbox_net: Option<crate::sandbox_net::SandboxNet>,
+    /// What the sandbox backend can isolate here. Read once per connection
+    /// because it is a build/platform fact, not config state.
+    pub sandbox_iso: crate::sandbox_net::Isolation,
+    /// A close was requested while a turn was still running. The first close
+    /// is refused with a warning; a second one quits anyway.
+    pub pending_close: bool,
     pub sessions: Vec<Session>,
     /// Projects reported by `session.list`. Empty on daemons that predate
     /// projects, in which case the rail groups sessions by working directory.
@@ -532,6 +538,8 @@ impl App {
             connection: Connection::Connecting,
             hello: None,
             sandbox_net: None,
+            sandbox_iso: crate::sandbox_net::Isolation::current(),
+            pending_close: false,
             sessions: Vec::new(),
             projects: Vec::new(),
             collapsed_projects: settings
@@ -2168,6 +2176,7 @@ impl eframe::App for App {
         }
         self.handle_shortcuts(ctx);
         self.draw(ctx);
+        self.guard_close(ctx);
         let interval = if self.current.as_ref().is_some_and(|view| view.is_running())
             || self.connection == Connection::Connecting
             || self.terminal.running
@@ -2183,6 +2192,55 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.persist_settings();
+    }
+}
+
+impl App {
+    /// Refuse the first close while a turn is still running.
+    ///
+    /// Closing mid-turn leaves the daemon working for a window that is gone,
+    /// so the first request is cancelled and explained; a second close during
+    /// the same session quits, which is the escape hatch a stuck turn needs.
+    pub(crate) fn guard_close(&mut self, ctx: &egui::Context) {
+        if !ctx.input(|input| input.viewport().close_requested()) {
+            return;
+        }
+        let busy =
+            self.terminal.running || self.current.as_ref().is_some_and(|view| view.is_running());
+        if !busy || self.pending_close {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.pending_close = true;
+        self.set_notice("a turn is still running · close again to quit anyway");
+        some_confirm_window(ctx, &mut self.pending_close);
+    }
+}
+
+/// The one-dialog confirmation drawn from this module.
+///
+/// `ui.rs` owns the window chrome; this keeps the close guard self-contained so
+/// it can be exercised without the full draw pass.
+pub(crate) fn some_confirm_window(ctx: &egui::Context, pending: &mut bool) {
+    let mut stay = false;
+    egui::Window::new("Turn still running")
+        .id(egui::Id::new("eix-close-confirm"))
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .collapsible(false)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label("The agent is still working. Quit and abandon the turn?");
+            ui.horizontal(|ui| {
+                if ui.button("Quit").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if ui.button("Keep working").clicked() {
+                    stay = true;
+                }
+            });
+        });
+    if stay {
+        *pending = false;
     }
 }
 

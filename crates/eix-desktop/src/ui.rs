@@ -772,6 +772,29 @@ impl App {
                                     .color(color),
                             )
                             .on_hover_text(crate::sandbox_net::describe(net));
+                            // What the backend can confine, which is independent
+                            // of the config switch above: on a platform without
+                            // isolation "net ●" only means the config allows it.
+                            let iso = self.sandbox_iso;
+                            let iso_color = if iso.fs && iso.net {
+                                self.theme.success
+                            } else if iso.fs || iso.net {
+                                self.theme.warning
+                            } else {
+                                self.theme.danger
+                            };
+                            ui.label(
+                                RichText::new(crate::sandbox_net::isolation_headline(iso))
+                                    .size(9.5)
+                                    .color(iso_color),
+                            )
+                            .on_hover_text(
+                                crate::sandbox_net::isolation_describe(
+                                    iso,
+                                    std::env::consts::OS,
+                                    eix_core::sandbox::unavailable_reason(),
+                                ),
+                            );
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
