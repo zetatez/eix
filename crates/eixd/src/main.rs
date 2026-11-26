@@ -1,3 +1,8 @@
+// No console window for the daemon when it is started by the Service Control
+// Manager or a shortcut: the log already writes to a file. Debug builds keep
+// the console so a developer can read panics.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use anyhow::{bail, Result};
@@ -15,6 +20,25 @@ async fn main() -> Result<()> {
         println!("eixd {}", eix_core::build_version!());
         return Ok(());
     }
+    // Service management runs before the config is validated: an operator
+    // fixing an install should not be blocked by a config the daemon has not
+    // read yet.
+    if args.install_service || args.uninstall_service {
+        let exe = std::env::current_exe()?;
+        if args.install_service {
+            eixd::winservice::install(&exe)?;
+            println!(
+                "installed {} as an auto-start service ({}); \
+                 stop it with `sc stop eixd` or --uninstall-service",
+                exe.display(),
+                eixd::winservice::SERVICE_NAME
+            );
+        } else {
+            eixd::winservice::uninstall()?;
+            println!("removed the {} service", eixd::winservice::SERVICE_NAME);
+        }
+        return Ok(());
+    }
 
     // A misspelled name in the config must not keep the daemon (and with it
     // every client) from starting: names with a safe default fall back, and
@@ -26,6 +50,9 @@ async fn main() -> Result<()> {
     }
     let socket = args.socket.unwrap_or_else(config::socket_path);
     let data_dir = args.data_dir.unwrap_or_else(config::data_dir);
+    // Ctrl-C already reaches the accept loop through Tokio; this adds the
+    // console-close and logoff events it does not report.
+    eixd::winservice::install_console_hook();
     eixd::run(config, socket, data_dir).await
 }
 
@@ -38,6 +65,8 @@ struct Args {
     overrides: Vec<String>,
     help: bool,
     version: bool,
+    install_service: bool,
+    uninstall_service: bool,
 }
 
 impl Args {
@@ -52,8 +81,13 @@ impl Args {
                 "--set" => args.overrides.push(next_value(&mut it, "--set")?),
                 "-h" | "--help" => args.help = true,
                 "-V" | "--version" => args.version = true,
+                "--install-service" => args.install_service = true,
+                "--uninstall-service" => args.uninstall_service = true,
                 other => bail!("unknown argument {other:?} (try --help)"),
             }
+        }
+        if args.install_service && args.uninstall_service {
+            bail!("--install-service and --uninstall-service are mutually exclusive");
         }
         Ok(args)
     }
@@ -87,6 +121,10 @@ OPTIONS:
     --set key=value     override one config value (repeatable; dotted keys)
     -h, --help          show this help
     -V, --version       show version
+
+    --install-service   Windows: register eixd as an auto-start service
+                        (needs an elevated shell; uses sc.exe)
+    --uninstall-service Windows: stop and remove that service
 
 ENVIRONMENT:
     EIX_BASE_URL, EIX_MODEL, EIX_API_KEY, EIX_SOCKET, EIX_DATA_DIR,

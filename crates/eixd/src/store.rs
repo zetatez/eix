@@ -3187,6 +3187,13 @@ impl Store {
                 fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
             }
         }
+        // Windows has no `0o600`. The store lives under `%LOCALAPPDATA%`, whose
+        // inherited ACL already admits only the owning user and administrators,
+        // so this is a deliberate no-op rather than a skipped check: a daemon
+        // running as another principal is out of scope, and the socket/pipe
+        // access control is what guards the protocol.
+        #[cfg(not(unix))]
+        let _ = path;
         Ok(())
     }
 }

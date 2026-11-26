@@ -58,7 +58,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, UnixListener};
+use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore};
 use uuid::Uuid;
 
@@ -875,15 +875,22 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         });
     }
 
+    // The local transport is a socket file on Unix and a named pipe on
+    // Windows; `socket` stays the installation identity in both cases, so
+    // `--socket` keeps its meaning.
+    let endpoint = crate::endpoint::local_endpoint(&socket)?;
+    #[cfg(unix)]
     prepare_socket(&socket)?;
-    let listener =
-        UnixListener::bind(&socket).with_context(|| format!("cannot bind {}", socket.display()))?;
+    let mut listener = eix_core::transport::bind(&endpoint)
+        .await
+        .with_context(|| format!("cannot bind {endpoint}"))?;
+    #[cfg(unix)]
     Store::set_permissions(&socket)?;
 
     crate::log_info!(
         "eixd {} listening on {}",
         env!("CARGO_PKG_VERSION"),
-        socket.display()
+        listener.local_address()
     );
     crate::log_info!("  model  {}", daemon.default_model());
     crate::log_info!(
@@ -988,8 +995,13 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
+            // Windows has no SIGINT for a closed console or a logoff; the hook
+            // sets a flag and this side polls it, so the shutdown path below
+            // (kill children, flush state) still runs. Off Windows this future
+            // never resolves.
+            _ = crate::winservice::shutdown_requested() => break,
             accepted = listener.accept() => {
-                let (stream, _) = accepted.context("accept failed")?;
+                let stream = accepted.context("accept failed")?;
                 let daemon = Arc::clone(&daemon);
                 tokio::spawn(async move {
                     daemon.serve(stream, Transport::Unix, None).await;
@@ -998,6 +1010,9 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         }
     }
 
+    // Only Unix leaves a socket file behind; a named pipe disappears with its
+    // last handle.
+    #[cfg(unix)]
     let _ = fs::remove_file(&socket);
     // Background processes are children of this daemon; take them with us.
     daemon.processes.kill_all().await;

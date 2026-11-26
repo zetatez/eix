@@ -1007,6 +1007,10 @@ fn floor_char_boundary(text: &str, mut index: usize) -> usize {
 }
 
 /// Signal the process group led by `pid`, so children go down with the shell.
+///
+/// Unix signals the group negative pid. Windows has no process groups reachable
+/// through a pid, so it asks `taskkill` to walk the tree instead; that is the
+/// documented equivalent of `kill(-pid)` for a shell that spawned children.
 fn signal(pid: u32, sig: libc::c_int) {
     #[cfg(unix)]
     if pid > 0 {
@@ -1015,10 +1019,34 @@ fn signal(pid: u32, sig: libc::c_int) {
             libc::kill(-(pid as libc::pid_t), sig);
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let _ = (pid, sig);
+        // `/T` takes the tree, `/F` forces it: SIGTERM and SIGKILL collapse into
+        // one call because a console process cannot be asked politely. The
+        // child also gets `start_kill()` below, so a missing `taskkill` is not
+        // fatal.
+        let _ = sig;
+        if pid > 0 {
+            let _ = std::process::Command::new("taskkill")
+                .args(taskkill_args(pid))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
     }
+}
+
+/// `taskkill` arguments that mirror `kill(-pid)` on Windows.
+///
+/// Split out so the shape is testable without spawning anything.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn taskkill_args(pid: u32) -> Vec<String> {
+    vec![
+        "/PID".to_string(),
+        pid.to_string(),
+        "/T".to_string(),
+        "/F".to_string(),
+    ]
 }
 
 #[cfg(test)]
@@ -1294,5 +1322,20 @@ mod tests {
         assert!(output.text.contains("early"), "{:?}", output.text);
         assert!(output.text.contains("late"), "{:?}", output.text);
         assert!(output.next_check_secs.is_some());
+    }
+
+    /// The Windows kill path must name the tree and force it, since a console
+    /// process cannot be asked politely.
+    #[test]
+    fn the_windows_kill_arguments_take_the_whole_tree() {
+        assert_eq!(
+            taskkill_args(4242),
+            vec![
+                "/PID".to_string(),
+                "4242".to_string(),
+                "/T".to_string(),
+                "/F".to_string()
+            ]
+        );
     }
 }

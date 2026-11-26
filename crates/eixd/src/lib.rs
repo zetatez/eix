@@ -12,6 +12,7 @@ pub mod blob;
 pub mod classifier;
 pub mod context;
 pub mod context_limits;
+pub mod endpoint;
 pub mod fsutil;
 pub mod http;
 pub mod integration;
@@ -32,6 +33,7 @@ pub mod snapshot;
 pub mod staging;
 pub mod store;
 pub mod tools;
+pub mod winservice;
 pub mod worktree;
 
 // Credential storage and leveled logging live in `eix-core` so a frontend can
