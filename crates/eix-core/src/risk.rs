@@ -3080,14 +3080,27 @@ pub fn normalize_path(path: &Path) -> std::path::PathBuf {
 }
 
 fn lexical_normalize(path: &Path) -> std::path::PathBuf {
-    let absolute = path.is_absolute();
+    // Keep the root (a Unix `/` or a Windows drive/UNC prefix). Windows also
+    // treats `/x` and `\x` as rooted without a drive, and those are exactly
+    // the paths a model emits from a Unix-shaped example.
+    let rooted = path.has_root();
+    let mut out = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                out.push(component.as_os_str());
+            }
+            _ => break,
+        }
+    }
     let mut parts: Vec<String> = Vec::new();
     for component in path.components() {
         match component {
-            std::path::Component::RootDir | std::path::Component::Prefix(_) => {}
-            std::path::Component::CurDir => {}
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if parts.pop().is_none() && !absolute {
+                if parts.pop().is_none() && !rooted {
                     parts.push("..".to_string());
                 }
             }
@@ -3096,14 +3109,51 @@ fn lexical_normalize(path: &Path) -> std::path::PathBuf {
             }
         }
     }
-    let mut out = std::path::PathBuf::new();
-    if absolute {
-        out.push("/");
-    }
     for part in parts {
         out.push(part);
     }
     out
+}
+
+/// True when `path` anchors itself at a root, on Windows too.
+///
+/// `Path::is_absolute` wants a drive prefix there, so `/root` and `\root`
+/// answer false even though they name a root of the current drive. The
+/// analyzer only needs to know whether the path escapes the workspace, and a
+/// root is what does that; on Unix the two questions agree.
+fn is_rooted(path: &Path) -> bool {
+    path.has_root()
+}
+
+/// Canonicalize a path without leaking the verbatim form Windows returns.
+///
+/// `std::fs::canonicalize` answers `\\?\C:\...` (or `\\?\UNC\...`) on Windows,
+/// which no ordinary `Path::starts_with` comparison matches; the plain form
+/// keeps the workspace check meaningful there.
+fn canonical_or_lexical(path: &Path) -> std::path::PathBuf {
+    match path.canonicalize() {
+        Ok(real) => strip_verbatim(real),
+        Err(_) => lexical_normalize(path),
+    }
+}
+
+#[cfg(windows)]
+fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    let Some(text) = path.to_str() else {
+        return path;
+    };
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return path;
+    };
+    let rest = rest
+        .strip_prefix(r"UNC\")
+        .map_or(rest.to_string(), |unc| format!(r"\\{unc}"));
+    std::path::PathBuf::from(rest)
+}
+
+#[cfg(not(windows))]
+fn strip_verbatim(path: std::path::PathBuf) -> std::path::PathBuf {
+    path
 }
 
 /// Root, a user home directory, or a path that normalizes to one of them.
@@ -3119,12 +3169,22 @@ fn catastrophic_rm_target(target: &str) -> bool {
         Some(path) => path,
         None => std::path::PathBuf::from(target),
     };
-    if !path.is_absolute() {
+    if !is_rooted(&path) {
         return false;
     }
     let normalized = lexical_normalize(&path);
     let text = normalized.to_string_lossy();
-    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    let mut parts: Vec<&str> = text
+        .split(std::path::MAIN_SEPARATOR)
+        .filter(|part| !part.is_empty())
+        .collect();
+    // A drive prefix says nothing about which directory this is: `C:\root`
+    // and `/root` must read the same here.
+    if let Some((first, rest)) = parts.split_first() {
+        if first.ends_with(':') {
+            parts = rest.to_vec();
+        }
+    }
     matches!(
         parts.as_slice(),
         [] | ["root"]
@@ -3358,7 +3418,7 @@ fn classify_cd(args: &[String], cwd: &Path, risk: &mut RiskAssessment) {
         }
         None => std::path::PathBuf::from(target),
     };
-    let candidate = if target_path.is_absolute() {
+    let candidate = if is_rooted(&target_path) {
         target_path
     } else {
         cwd.join(target_path)
@@ -4501,15 +4561,13 @@ fn awk_script_is_safe(script: &str) -> bool {
 }
 
 fn path_is_outside_workspace(path: &Path, cwd: &Path) -> bool {
-    let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let candidate = if path.is_absolute() {
+    let root = canonical_or_lexical(cwd);
+    let candidate = if is_rooted(path) {
         path.to_path_buf()
     } else {
         root.join(path)
     };
-    let candidate = candidate
-        .canonicalize()
-        .unwrap_or_else(|_| lexical_normalize(&candidate));
+    let candidate = canonical_or_lexical(&candidate);
     !candidate.starts_with(&root)
 }
 
@@ -4727,20 +4785,13 @@ fn is_outside_workspace(path: &str, cwd: &Path) -> bool {
     if path.starts_with('~') || path.contains('$') || contains_command_substitution_marker(path) {
         return true;
     }
+    let root = canonical_or_lexical(cwd);
     let candidate = Path::new(path);
-    if candidate.is_absolute() {
-        let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-        let candidate = candidate
-            .canonicalize()
-            .unwrap_or_else(|_| lexical_normalize(candidate));
-        return !candidate.starts_with(&root);
+    if is_rooted(candidate) {
+        return !canonical_or_lexical(candidate).starts_with(&root);
     }
-    let joined = cwd.join(candidate);
-    let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let joined = joined
-        .canonicalize()
-        .unwrap_or_else(|_| lexical_normalize(&joined));
-    !joined.starts_with(root)
+    let joined = root.join(candidate);
+    !canonical_or_lexical(&joined).starts_with(&root)
 }
 
 /// True when a relative read leaves the workspace through `..` or a symlink
@@ -4756,11 +4807,11 @@ fn is_workspace_escape(path: &str, cwd: &Path) -> bool {
         return false;
     }
     let candidate = Path::new(path);
-    if candidate.is_absolute() {
+    if is_rooted(candidate) {
         return false;
     }
-    let root = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
-    let joined = cwd.join(candidate);
+    let root = canonical_or_lexical(cwd);
+    let joined = root.join(candidate);
     let lexical = lexical_normalize(&joined);
     if !lexical.starts_with(&root) {
         return true;

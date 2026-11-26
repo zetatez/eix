@@ -2048,7 +2048,10 @@ fn value_matches_type(value: &Value, kind: &str) -> bool {
 }
 
 fn validate_relative_path(path: &Path, label: &str) -> Result<(), String> {
-    if path.is_absolute()
+    // `has_root` rather than `is_absolute`: on Windows `/etc/x` is rooted but
+    // not "absolute" (it lacks a drive), and a package path must not reach a
+    // root either way.
+    if path.has_root()
         || path
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))
@@ -2087,7 +2090,10 @@ mod tests {
         assert_eq!(manifest.name, "acme");
         let (command, args) = manifest.server_command(Path::new("/tmp/acme")).unwrap();
         assert_eq!(command, "python3");
-        assert_eq!(args, vec!["/tmp/acme/plugin.py"]);
+        // Build the expectation with the platform's separator; the code joins
+        // `entry` onto the package directory.
+        let entry = Path::new("/tmp/acme").join("plugin.py");
+        assert_eq!(args, vec![entry.to_string_lossy().to_string()]);
         assert_eq!(manifest.contributes.commands[0].name, "review");
     }
 
@@ -2202,7 +2208,8 @@ mod tests {
             ..Default::default()
         };
         let (command, args) = manifest.server_command(Path::new("/tmp/entry")).unwrap();
-        assert_eq!(command, "/tmp/entry/plugin.py");
+        let entry = Path::new("/tmp/entry").join("plugin.py");
+        assert_eq!(command, entry.to_string_lossy());
         assert_eq!(args, vec!["--flag"]);
     }
 

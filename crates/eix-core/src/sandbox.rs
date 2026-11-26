@@ -593,6 +593,9 @@ mod tests {
         );
     }
 
+    // `bwrap` only exists on Unix, and this exercises its argv on a path with
+    // a `.git` child; there is no Windows backend to migrate it to.
+    #[cfg(unix)]
     #[test]
     fn protected_paths_are_rebound_read_only_after_the_workspace() {
         let workspace = PathBuf::from("/tmp/eix-sandbox-protected-test");
