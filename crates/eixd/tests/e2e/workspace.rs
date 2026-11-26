@@ -171,7 +171,7 @@ async fn auto_applied_write_records_its_diff() -> anyhow::Result<()> {
     // the write; the recorded diff must show the formatted result.
     let mut config = Config::default();
     config.formatter = FormatterConfig {
-        command: Some("sed -i 's/hello/HELLO/'".into()),
+        command: Some("perl -pi -e 's/hello/HELLO/'".into()),
         extensions: vec!["txt".into()],
         timeout_secs: 30,
     }

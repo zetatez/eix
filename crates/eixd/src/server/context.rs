@@ -643,14 +643,6 @@ impl Daemon {
     /// the exception: the turn keeps the snapshot taken at its start so a
     /// mid-turn `memory` write cannot rewrite the cached system prefix.
     #[allow(clippy::too_many_arguments)]
-    /// Extend an existing ledger with events written since the last round.
-    /// Returns `false` when the batch needs the slower full rebuild (a
-    /// compaction or a tool result that belongs to an earlier assistant
-    /// message). The fixed sectors, calibration and trim are always refreshed,
-    /// so todo updates take effect even when no event was appended. Memory is
-    /// the exception: the turn keeps the snapshot taken at its start so a
-    /// mid-turn `memory` write cannot rewrite the cached system prefix.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn extend_ledger(
         &self,
         session_id: &str,

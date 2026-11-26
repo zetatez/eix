@@ -775,7 +775,9 @@ impl ToolsConfig {
     pub fn external_path_allowed(&self, path: &Path) -> bool {
         let path = path.to_string_lossy().replace('\\', "/");
         self.external_directory.iter().any(|pattern| {
-            let pattern = expand_tilde(pattern);
+            // Paths here are compared in slash form; a Windows pattern such as
+            // `C:\work` must be spelled the same way before the prefix test.
+            let pattern = expand_tilde(pattern).replace('\\', "/");
             if pattern.contains(['*', '?', '[']) {
                 glob_match(&pattern, &path)
             } else {

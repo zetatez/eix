@@ -1447,6 +1447,9 @@ async fn picker_query_lists_git_worktrees_and_branches() -> anyhow::Result<()> {
         )
         .await?;
     assert_eq!(combined.kind, eix_core::KIND_GIT);
+    // `git worktree` reports the canonical path; the fixture path may run
+    // through a symlink (`/tmp` on macOS).
+    let linked = linked.canonicalize().unwrap_or(linked);
     assert!(
         combined.items.iter().any(|item| {
             item.value == linked.to_string_lossy().as_ref()

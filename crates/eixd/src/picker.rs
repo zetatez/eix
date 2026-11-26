@@ -130,7 +130,11 @@ fn frecency_path(data_dir: &Path) -> PathBuf {
 /// are logged and must never break navigation.
 pub async fn record_use(data_dir: &Path, cwd: &Path, value: &str) {
     let path = frecency_path(data_dir);
-    let target = cwd.join(value);
+    // Picker values always use `/`; joining the whole string would keep that
+    // separator inside one component on Windows and never match the walk.
+    let target = value
+        .split('/')
+        .fold(cwd.to_path_buf(), |path, part| path.join(part));
     let now = eix_core::now_ms();
     let result = tokio::task::spawn_blocking(move || {
         let mut frecency = FrecencyFile::load(&path);
@@ -929,7 +933,7 @@ mod tests {
 
         let now = eix_core::now_ms();
         let mut frecency = FrecencyFile::default();
-        frecency.record(&dir.join("src/zzz.rs"), now);
+        frecency.record(&dir.join("src").join("zzz.rs"), now);
         frecency.save(&frecency_path(&data));
 
         let ranked = files(&dir, None, None, Some(&data)).await;

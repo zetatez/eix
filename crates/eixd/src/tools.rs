@@ -2033,6 +2033,18 @@ fn formatter_for(path: &Path, config: &Config) -> Option<(String, u64)> {
     }
 }
 
+/// The formatter runs through a POSIX shell, which does not understand a
+/// Windows verbatim `\\?\` path or its backslashes.
+fn formatter_path(path: &Path) -> String {
+    let text = path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        let plain = text.strip_prefix(r"\\?\").unwrap_or(&text).to_string();
+        plain.replace('\\', "/")
+    } else {
+        text
+    }
+}
+
 async fn run_formatter(
     command: &str,
     timeout_secs: u64,
@@ -2044,7 +2056,7 @@ async fn run_formatter(
         .arg("-c")
         .arg(format!("{command} \"$1\""))
         .arg("sh")
-        .arg(path)
+        .arg(formatter_path(path))
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -4065,7 +4077,16 @@ fn optional_string<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn display(path: &Path, cwd: &Path) -> String {
-    path.strip_prefix(cwd).unwrap_or(path).display().to_string()
+    // A canonical path on Windows carries a `\\?\` prefix that a plain cwd
+    // does not, so try the real form before falling back to the whole path.
+    let relative = path
+        .strip_prefix(cwd)
+        .or_else(|_| {
+            let real = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+            path.strip_prefix(&real)
+        })
+        .unwrap_or(path);
+    relative.to_string_lossy().replace('\\', "/")
 }
 
 /// Nearest existing sibling for a path that does not exist. Reads and shell
@@ -5288,7 +5309,7 @@ mod tests {
         assert!(
             plan.env_remove
                 .iter()
-                .any(|key| key == std::ffi::OsStr::new("PATH")),
+                .any(|key| key.to_string_lossy().eq_ignore_ascii_case("PATH")),
             "{:?}",
             plan.env_remove
         );

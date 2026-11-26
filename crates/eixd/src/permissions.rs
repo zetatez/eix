@@ -872,7 +872,12 @@ mod tests {
         std::fs::create_dir_all(&outside).unwrap();
         std::fs::write(outside.join("note.txt"), "x").unwrap();
         let relative = json!({"cmd": "cat ../outside/note.txt"});
-        let absolute = json!({"cmd": format!("cat {}", outside.join("note.txt").display())});
+        // The shell parser reads `\` as an escape, and Windows accepts `/`.
+        let target = outside
+            .join("note.txt")
+            .to_string_lossy()
+            .replace('\\', "/");
+        let absolute = json!({"cmd": format!("cat {target}")});
 
         // Full is the user's blanket opt-in to any directory.
         let full = decide(

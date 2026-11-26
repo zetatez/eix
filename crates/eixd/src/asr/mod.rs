@@ -1483,6 +1483,7 @@ mod tests {
     /// A stand-in helper: `sh` reads the PCM it is given and prints whatever
     /// `body` says on stdout, which is the whole protocol contract the daemon
     /// depends on. No binary, model, or temporary file is involved.
+    #[cfg(unix)]
     fn stub_config(body: &str) -> VoiceConfig {
         let mut config = config(BackendKind::Local);
         config.local.command = Some(std::path::PathBuf::from("/bin/sh"));
@@ -1490,6 +1491,7 @@ mod tests {
         config
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_local_final_is_published_with_its_session() {
         let (bus, mut events) = broadcast::channel(16);
@@ -1523,6 +1525,7 @@ mod tests {
         assert_eq!(notification.params["refined"], false);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn odd_length_audio_is_rejected() {
         let (bus, _events) = broadcast::channel(16);
@@ -1539,6 +1542,7 @@ mod tests {
         manager.cancel(&start.utterance_id).await.expect("cancel");
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn cancel_produces_an_interim_final() {
         let (bus, mut events) = broadcast::channel(16);

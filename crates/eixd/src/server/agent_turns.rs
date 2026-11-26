@@ -1691,12 +1691,6 @@ impl Daemon {
     /// before the call joined the segment and is recorded here, so the
     /// parallel path cannot bypass the approval pipeline.
     #[allow(clippy::too_many_arguments)]
-    /// Execute one read-only call without borrowing `messages`, so a whole
-    /// segment can be joined concurrently. Event recording and notifications
-    /// are the same as the sequential path. The permission decision was made
-    /// before the call joined the segment and is recorded here, so the
-    /// parallel path cannot bypass the approval pipeline.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_readonly_call(
         &self,
         session_id: &str,

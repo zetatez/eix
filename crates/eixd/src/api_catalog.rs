@@ -2299,13 +2299,15 @@ mod tests {
         const DOC: &str = include_str!("../../../docs/api-reference.md");
         const START: &str = "## Method reference";
         const END: &str = "## Notifications";
-        let start = DOC.find(START).expect("method reference heading");
-        let end = DOC.find(END).expect("notifications heading");
-        let published = &DOC[start..end];
+        // A Windows checkout may keep CRLF in the checked-in document.
+        let doc = DOC.replace("\r\n", "\n");
+        let start = doc.find(START).expect("method reference heading");
+        let end = doc.find(END).expect("notifications heading");
+        let published = &doc[start..end];
         let generated = method_reference_markdown();
 
         if std::env::var("EIX_REGEN_DOCS").is_ok_and(|value| value == "1") {
-            let updated = format!("{}{}{}", &DOC[..start], generated, &DOC[end..]);
+            let updated = format!("{}{}{}", &doc[..start], generated, &doc[end..]);
             let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../docs/api-reference.md");
             std::fs::write(&path, updated).expect("write docs");

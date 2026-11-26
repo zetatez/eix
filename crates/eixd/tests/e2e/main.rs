@@ -2634,7 +2634,10 @@ async fn command_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>
                 });
                 format!("data: {chunk}\n\ndata: [DONE]\n\n")
             } else {
-                let arguments = json!({"cmd": "sed -i 's/before/after/' src/keep.txt"}).to_string();
+                // BSD sed needs an explicit backup suffix; the extra file is
+                // harmless and keeps the analyzer's in-place write rule.
+                let arguments =
+                    json!({"cmd": "sed -i.bak 's/before/after/' src/keep.txt"}).to_string();
                 let chunk = json!({
                     "model": "mock-tools",
                     "choices": [{
@@ -2998,13 +3001,26 @@ fn find_header_end(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
+/// A base short enough for a Unix socket path.
+///
+/// macOS caps `AF_UNIX` paths at 104 bytes, and the per-user temp directory
+/// alone (`/var/folders/...`) leaves too little room for the test label and
+/// `eix.sock`. `/tmp` is short there and names the same filesystem.
+fn temp_root() -> PathBuf {
+    if cfg!(target_os = "macos") {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    }
+}
+
 fn temp_dir(label: &str) -> PathBuf {
     isolate_global_config();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("eix-e2e-{label}-{}-{nanos}", std::process::id()))
+    temp_root().join(format!("eix-e2e-{label}-{}-{nanos}", std::process::id()))
 }
 
 /// Keep the developer's own `~/.config/eix` out of every test.

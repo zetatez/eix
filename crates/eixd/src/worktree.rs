@@ -1225,7 +1225,10 @@ mod tests {
             .success());
         assert!(!in_rebase(&root).await);
         assert!(is_clean(&root).await?);
-        assert_eq!(std::fs::read_to_string(root.join("file.txt"))?, "feature\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("file.txt"))?.replace("\r\n", "\n"),
+            "feature\n"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
@@ -1278,7 +1281,10 @@ mod tests {
         assert!(recovery.backup_dir.is_dir());
         assert!(!in_rebase(&root).await);
         assert!(is_clean(&root).await?);
-        assert_eq!(std::fs::read_to_string(root.join("file.txt"))?, "feature\n");
+        assert_eq!(
+            std::fs::read_to_string(root.join("file.txt"))?.replace("\r\n", "\n"),
+            "feature\n"
+        );
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())

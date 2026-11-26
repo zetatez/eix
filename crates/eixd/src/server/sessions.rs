@@ -2743,7 +2743,10 @@ pub(super) fn snapshot_in_turn_window(seq: u64, end: u64) -> bool {
 /// files relative to the checkout, so such a path is either malicious or a
 /// stale entry from another tree.
 pub(super) fn escapes_workspace(path: &Path) -> bool {
+    // `has_root` also catches a rooted path such as `/etc/passwd` on Windows,
+    // where it is not technically absolute because it names no drive.
     path.is_absolute()
+        || path.has_root()
         || path
             .components()
             .any(|part| matches!(part, std::path::Component::ParentDir))

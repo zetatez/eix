@@ -239,7 +239,6 @@ impl Daemon {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_patch_result(
         &self,
         session_id: &str,

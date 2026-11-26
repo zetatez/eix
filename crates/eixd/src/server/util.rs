@@ -192,7 +192,7 @@ pub(super) fn scope_violations(
         .filter(|path| !path.trim().is_empty())
         .map(|path| repo_relative(cwd, Path::new(path)))
         .filter(|relative| !write_set_covers(declared, relative))
-        .map(|relative| relative.to_string_lossy().to_string())
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         .collect()
 }
 
