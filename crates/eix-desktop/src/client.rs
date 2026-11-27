@@ -37,6 +37,17 @@ pub struct Requester {
 }
 
 impl Requester {
+    /// The pending map, usable even after a panic poisoned the mutex.
+    ///
+    /// A poisoned map is only a signalling detail: the sender entries inside
+    /// it are still valid `oneshot` senders, so recovering the guard keeps the
+    /// window answering instead of panicking on every later request.
+    fn pending_lock(&self) -> std::sync::MutexGuard<'_, HashMap<u64, oneshot::Sender<Response>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     pub async fn connect(endpoint: &Endpoint) -> Result<(Self, mpsc::UnboundedReceiver<NetEvent>)> {
         // The TUI owns the one connect path: Unix socket, Windows named pipe
         // and TCP all resolve through the shared transport there.
@@ -67,18 +78,12 @@ impl Requester {
     pub async fn request(&self, method: &str, params: Value) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .expect("pending mutex poisoned")
-            .insert(id, tx);
+        self.pending_lock().insert(id, tx);
 
         let mut line = serde_json::to_vec(&Request::new(id, method, params))?;
         line.push(b'\n');
         if self.out.send(line).is_err() {
-            self.pending
-                .lock()
-                .expect("pending mutex poisoned")
-                .remove(&id);
+            self.pending_lock().remove(&id);
             bail!("daemon connection closed");
         }
 
@@ -115,11 +120,11 @@ async fn reader_loop(
         match lines.next_line().await {
             Ok(Some(line)) => match serde_json::from_str::<ServerMessage>(line.trim_end()) {
                 Ok(ServerMessage::Response(response)) => {
-                    if let Some(tx) = pending
+                    let tx = pending
                         .lock()
-                        .expect("pending mutex poisoned")
-                        .remove(&response.id)
-                    {
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&response.id);
+                    if let Some(tx) = tx {
                         let _ = tx.send(response);
                     }
                 }
@@ -129,24 +134,36 @@ async fn reader_loop(
                     }
                 }
                 Err(err) => {
-                    let _ = events.send(NetEvent::Closed(format!(
-                        "invalid message from daemon: {err}"
-                    )));
+                    send_closed(&events, format!("invalid message from daemon: {err}"));
                     break;
                 }
             },
             Ok(None) => {
-                let _ = events.send(NetEvent::Closed("daemon closed the connection".into()));
+                send_closed(&events, "daemon closed the connection".into());
                 break;
             }
             Err(err) => {
-                let _ = events.send(NetEvent::Closed(format!("read error: {err}")));
+                send_closed(&events, format!("read error: {err}"));
                 break;
             }
         }
     }
     // Wake every pending request so none hangs forever.
-    pending.lock().expect("pending mutex poisoned").clear();
+    pending
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
+}
+
+/// Publish a terminal event, keeping the reason even when nobody listens.
+///
+/// If the UI receiver was dropped, `send` fails and the reason would vanish
+/// with it. Print it instead: the window may be gone, but the reason a
+/// connection ended must stay discoverable in the log.
+fn send_closed(events: &mpsc::UnboundedSender<NetEvent>, reason: String) {
+    if events.send(NetEvent::Closed(reason.clone())).is_err() {
+        eprintln!("eix-desktop: connection closed: {reason}");
+    }
 }
 
 /// Connect to the daemon, starting `eixd` if the Unix socket is not up yet.
@@ -158,4 +175,53 @@ pub async fn ensure_endpoint(
     // One implementation, shared with the TUI: endpoint resolution, the
     // platform transport, the daemon launch and the retry loop all live there.
     eix_tui::client::ensure_endpoint(endpoint, data_dir, config).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requester(out: mpsc::UnboundedSender<Vec<u8>>) -> Requester {
+        Requester {
+            out,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// A panic while the pending map was locked must not poison every later
+    /// request: the window reports the failure instead of panicking itself.
+    #[tokio::test]
+    async fn a_poisoned_pending_map_still_returns_an_error() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // No writer: the send fails at once, so the test never waits 60s.
+        drop(rx);
+        let client = requester(tx);
+        let pending = Arc::clone(&client.pending);
+        let poisoned = std::panic::catch_unwind(move || {
+            let _guard = pending.lock().expect("first lock");
+            panic!("poison the pending map");
+        });
+        assert!(poisoned.is_err(), "the helper panic must propagate");
+        assert!(client.pending.is_poisoned(), "the map is now poisoned");
+
+        let error = client
+            .request("ping", json!({}))
+            .await
+            .expect_err("a dead writer is an error, not a panic");
+        assert!(
+            format!("{error:#}").contains("daemon connection closed"),
+            "{error:#}"
+        );
+        // The poison flag itself is permanent; what matters is that it never
+        // turns into a panic again.
+        let second = client
+            .request("ping", json!({}))
+            .await
+            .expect_err("a second request recovers the guard the same way");
+        assert!(
+            format!("{second:#}").contains("daemon connection closed"),
+            "{second:#}"
+        );
+    }
 }

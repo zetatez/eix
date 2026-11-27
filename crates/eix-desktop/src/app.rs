@@ -1193,7 +1193,15 @@ impl App {
                 ));
                 self.hello = Some(hello);
                 self.connection = Connection::Ready;
-                self.backend.send(Command::RefreshSessions);
+                self.pending_create = false;
+                // A reconnect starts from a clean slate: no card from the dead
+                // socket survives, and the list is re-pulled so the header and
+                // footer stop showing the previous connection's state.
+                self.error = None;
+                self.drop_stale_cards();
+                for command in ready_commands(self.current.as_ref()) {
+                    self.backend.send(command);
+                }
             }
             Event::Sessions { sessions, projects } => {
                 self.sessions = sessions;
@@ -1453,15 +1461,11 @@ impl App {
             }
             Event::Closed(reason) => {
                 self.connection = Connection::Closed;
-                // A half-written turn cannot finish now: drop the live stream
-                // and its busy status so the window stops repainting at 50 ms
-                // for a turn that will never complete.
-                if let Some(view) = self.current.as_mut() {
-                    view.stream = None;
-                    view.retry = None;
-                    if view.session.status.is_busy() {
-                        view.session.status = SessionStatus::Idle;
-                    }
+                // Nothing on this socket can complete or be answered any more,
+                // so every view drops its live state instead of spinning at
+                // 50 ms for a turn that will never finish.
+                for view in self.current.iter_mut() {
+                    mark_disconnected(view, &reason);
                 }
                 self.set_error(format!("daemon connection closed: {reason}"));
             }
@@ -2244,6 +2248,53 @@ pub(crate) fn some_confirm_window(ctx: &egui::Context, pending: &mut bool) {
     }
 }
 
+/// The commands a fresh connection needs before the window is truthful.
+///
+/// The list fills the rail, header and footer; the attach re-opens whatever
+/// thread was on screen when the socket died.
+pub(crate) fn ready_commands(view: Option<&View>) -> Vec<Command> {
+    let mut commands = vec![Command::RefreshSessions];
+    if let Some(view) = view {
+        commands.push(Command::Attach(view.session.id.clone()));
+    }
+    commands
+}
+
+/// Drop the live state of a view whose socket is gone.
+///
+/// A half-written turn cannot finish and a card cannot be answered once the
+/// connection is dead, so keeping either only makes the window spin at 50 ms
+/// (or invite a click that goes nowhere). The reason is parked in
+/// `status_note` so the header can explain the disconnect without `ui.rs`
+/// needing a new field.
+pub(crate) fn mark_disconnected(view: &mut View, reason: &str) {
+    view.stream = None;
+    view.retry = None;
+    view.approval = None;
+    view.input = None;
+    if view.session.status.is_busy() {
+        view.session.status = SessionStatus::Idle;
+    }
+    view.status_note = format!("disconnected: {reason}");
+}
+
+impl View {
+    /// Clear cards the dead socket can no longer resolve.
+    pub(crate) fn drop_cards(&mut self) {
+        self.approval = None;
+        self.input = None;
+    }
+}
+
+impl App {
+    /// Clear cards the dead socket can no longer resolve.
+    pub(crate) fn drop_stale_cards(&mut self) {
+        if let Some(view) = self.current.as_mut() {
+            view.drop_cards();
+        }
+    }
+}
+
 // Silence unused imports that are part of the public state surface.
 #[allow(dead_code)]
 fn _keep_types(_: ModelListResult, _: HunkInfo, _: Instant) {}
@@ -2253,4 +2304,94 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|value| !value.is_empty())
         .or_else(|| std::env::var_os("USERPROFILE").filter(|value| !value.is_empty()))
         .map(PathBuf::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn view(id: &str) -> View {
+        View::new(AttachResult {
+            session: Session::new(id, "session", "/tmp"),
+            events: Vec::new(),
+            has_more: false,
+            queued: Vec::new(),
+            goal: None,
+        })
+    }
+
+    /// After a disconnect nothing on that socket may look live: the stream,
+    /// the cards, and the busy status all have to go, and the reason must be
+    /// readable in the header note.
+    #[test]
+    fn a_disconnect_clears_every_live_bit_of_the_view() {
+        let mut view = view("s1");
+        view.stream = Some(StreamState {
+            turn_id: "t1".into(),
+            text: "half".into(),
+            reasoning: String::new(),
+        });
+        view.retry = Some("retrying".into());
+        view.approval = Some(ApprovalCard {
+            approval_id: "a1".into(),
+            call_id: "c1".into(),
+            tool: "exec_command".into(),
+            summary: "rm".into(),
+            diff: None,
+            hunks: Vec::new(),
+            selected: Vec::new(),
+            risk: "high".into(),
+            reasons: Vec::new(),
+            rule: None,
+            sandbox: String::new(),
+            reason: String::new(),
+            metadata_only: false,
+        });
+        view.input = Some(InputCard {
+            input_id: "i1".into(),
+            call_id: "c2".into(),
+            questions: Vec::new(),
+            selected: Vec::new(),
+            other: Vec::new(),
+            use_other: Vec::new(),
+        });
+        view.session.status = SessionStatus::Running;
+
+        mark_disconnected(&mut view, "daemon closed the connection");
+
+        assert!(view.stream.is_none(), "a dead socket has no live turn");
+        assert!(view.retry.is_none());
+        assert!(view.approval.is_none(), "an unanswerable card must go");
+        assert!(view.input.is_none(), "an unanswerable question must go");
+        assert_eq!(
+            view.session.status,
+            SessionStatus::Idle,
+            "a running turn cannot stay busy after a disconnect"
+        );
+        assert_eq!(
+            view.status_note,
+            "disconnected: daemon closed the connection"
+        );
+    }
+
+    /// A new connection asks for the session list, and re-opens the thread it
+    /// was showing, so the rail and transcript do not keep pre-disconnect data.
+    #[test]
+    fn a_ready_connection_pulls_the_snapshot_and_reattaches() {
+        let commands = ready_commands(None);
+        assert_eq!(commands.len(), 1);
+        assert!(
+            matches!(commands[0], Command::RefreshSessions),
+            "the first command refreshes session.list"
+        );
+
+        let view = view("s7");
+        let commands = ready_commands(Some(&view));
+        assert_eq!(commands.len(), 2);
+        assert!(matches!(commands[0], Command::RefreshSessions));
+        match &commands[1] {
+            Command::Attach(id) => assert_eq!(id, "s7"),
+            other => panic!("expected Attach(s7), got {other:?}"),
+        }
+    }
 }

@@ -306,16 +306,28 @@ async fn run(
         match event {
             NetEvent::Notification(notification) => {
                 if events.send(Event::Notification(notification)).is_err() {
+                    report_terminal(&events, "the window stopped listening");
                     break;
                 }
             }
             NetEvent::Closed(reason) => {
-                let _ = events.send(Event::Closed(reason));
+                // The reason must survive even if the UI is already gone: that
+                // is exactly when someone needs it in the log.
+                if events.send(Event::Closed(reason.clone())).is_err() {
+                    eprintln!("eix-desktop: connection closed: {reason}");
+                }
                 break;
             }
         }
     }
     worker.abort();
+}
+
+/// Publish a terminal error, falling back to the log when nobody listens.
+fn report_terminal(events: &std_mpsc::Sender<Event>, reason: &str) {
+    if events.send(Event::Closed(reason.to_string())).is_err() {
+        eprintln!("eix-desktop: connection closed: {reason}");
+    }
 }
 
 async fn dispatch(
