@@ -217,7 +217,7 @@ struct CodeState {
     highlighter: Option<CodeHighlighter>,
     /// A `mermaid` fence can become an image once its closing fence arrives.
     mermaid: bool,
-    /// Line index of the `╭─ mermaid` header, dropped when the image renders.
+    /// Line index of the `─── mermaid` header, dropped when the image renders.
     header_line: Option<usize>,
 }
 
@@ -1236,18 +1236,21 @@ impl Renderer {
     // ----- fenced code ----------------------------------------------------
 
     fn code_header(&self, lang: &str) -> Vec<Span<'static>> {
-        vec![
-            Span::styled(
-                format!("{}{} ", glyphs::pick("╭", "+"), glyphs::current().rule),
-                dim(self.theme),
-            ),
+        let mut spans = vec![
+            Span::styled(format!("{} ", glyphs::pick("───", "---")), dim(self.theme)),
             Span::styled(
                 lang.to_string(),
                 Style::default()
                     .fg(self.theme.function.unwrap_or(ACCENT))
                     .add_modifier(Modifier::BOLD),
             ),
-        ]
+        ];
+        if let Some(background) = code_background(self.theme) {
+            for span in &mut spans {
+                span.style = span.style.bg(background);
+            }
+        }
+        spans
     }
 
     fn code_prefix(&self, first: bool) -> Vec<Span<'static>> {
@@ -1316,6 +1319,10 @@ impl Renderer {
                 }
             }
         };
+        // A tinted rectangle reads as a code block on a page that otherwise
+        // has no borders, so the theme-derived surface is applied to every
+        // cell of the row, prefix included, and padded to the render width.
+        let background = code_background(self.theme);
         for (index, segment) in wrapped.into_iter().enumerate() {
             let mut spans = if index == 0 {
                 first_prefix.clone()
@@ -1323,7 +1330,20 @@ impl Renderer {
                 cont_prefix.clone()
             };
             spans.extend(segment);
-            self.lines.push(Line::from(spans));
+            let mut line = Line::from(spans);
+            if let Some(background) = background {
+                for span in &mut line.spans {
+                    span.style = span.style.bg(background);
+                }
+                let used = glyphs::line_width(&line);
+                if used < self.width {
+                    line.spans.push(Span::styled(
+                        " ".repeat(self.width - used),
+                        Style::default().bg(background),
+                    ));
+                }
+            }
+            self.lines.push(line);
         }
         if let Some(item) = self.items.last_mut() {
             item.first = false;
@@ -1372,12 +1392,37 @@ impl Renderer {
             self.render_code_line("");
         }
         let source = code.source.trim_end_matches(['\n', '\r']);
-        if self.copy_buttons {
-            if let Some(line) = code.header_line {
+        if let Some(line) = code.header_line {
+            if self.copy_buttons {
                 self.add_copy_button(line, source);
+            } else {
+                // Previews reach neither click handler, so the header just
+                // gets the same tinted width as the rows below it.
+                self.pad_code_header(line);
             }
         }
         self.ensure_blank();
+    }
+
+    /// Extend a header to the render width with the code-block tint, for
+    /// previews that draw the header but have no copy button to fill it.
+    fn pad_code_header(&mut self, line: usize) {
+        let Some(background) = code_background(self.theme) else {
+            return;
+        };
+        let Some(header) = self.lines.get_mut(line) else {
+            return;
+        };
+        for span in &mut header.spans {
+            span.style = span.style.bg(background);
+        }
+        let used = glyphs::line_width(header);
+        if used < self.width {
+            header.spans.push(Span::styled(
+                " ".repeat(self.width - used),
+                Style::default().bg(background),
+            ));
+        }
     }
 
     /// Right-align a `[copy]` button on a code block's header line and record
@@ -1391,6 +1436,11 @@ impl Renderer {
         let Some(header) = self.lines.get_mut(line) else {
             return;
         };
+        if let Some(background) = code_background(self.theme) {
+            for span in &mut header.spans {
+                span.style = span.style.bg(background);
+            }
+        }
         let used = glyphs::line_width(header);
         let start = self.width.saturating_sub(button_width);
         if used >= start {
@@ -1398,13 +1448,19 @@ impl Renderer {
             // its text and loses the button rather than overwriting it.
             return;
         }
-        header.spans.push(Span::raw(" ".repeat(start - used)));
-        header.spans.push(Span::styled(
-            BUTTON,
-            Style::default()
-                .fg(self.theme.function.unwrap_or(ACCENT))
-                .add_modifier(Modifier::BOLD),
-        ));
+        let background = code_background(self.theme);
+        let filler =
+            background.map_or_else(Style::default, |background| Style::default().bg(background));
+        let mut button = Style::default()
+            .fg(self.theme.function.unwrap_or(ACCENT))
+            .add_modifier(Modifier::BOLD);
+        if let Some(background) = background {
+            button = button.bg(background);
+        }
+        header
+            .spans
+            .push(Span::styled(" ".repeat(start - used), filler));
+        header.spans.push(Span::styled(BUTTON, button));
         self.copies.push(CopySpan {
             line,
             start,
@@ -2083,6 +2139,40 @@ fn accent(theme: Theme) -> Color {
     theme.function.unwrap_or(ACCENT)
 }
 
+/// Surface behind fenced code, derived from the page so the block reads as its
+/// own rectangle without introducing a palette the user did not pick.
+///
+/// Stepping 6% toward the body text gives a faint grey on light pages and a
+/// slightly lifted slate on dark ones; using a fixed grey would clash with
+/// tinted presets (Ayu's blue-black, Desert's warm grey). A palette with no
+/// page color leaves the terminal background alone instead of painting an
+/// opaque block over an unknown one.
+fn code_background(theme: Theme) -> Option<Color> {
+    let (red, green, blue) = super::syntax::rgb(theme.background?)?;
+    let (target_red, target_green, target_blue) = theme
+        .normal
+        .and_then(super::syntax::rgb)
+        .unwrap_or_else(|| {
+            // No body color: step away from the page toward the opposite end.
+            if super::syntax::luminance(theme.background.unwrap_or(Color::Black)) < 0.5 {
+                (255, 255, 255)
+            } else {
+                (0, 0, 0)
+            }
+        });
+    const STEP: f32 = 0.06;
+    let blend = |base: u8, target: u8| -> u8 {
+        (f32::from(base) * (1.0 - STEP) + f32::from(target) * STEP)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Some(Color::Rgb(
+        blend(red, target_red),
+        blend(green, target_green),
+        blend(blue, target_blue),
+    ))
+}
+
 /// Classic web-link blue, nudged for the background it sits on. The familiar
 /// `#0000EE` is unreadable on a dark terminal and too heavy on a bright one, so
 /// dark backgrounds get a lighter blue and light backgrounds a deeper one.
@@ -2478,6 +2568,8 @@ pub(super) fn symbol(command: &str) -> Option<&'static str> {
 mod tests {
     use super::*;
 
+    use crate::tui::syntax::luminance;
+
     fn text(lines: &[Line<'static>]) -> String {
         lines
             .iter()
@@ -2750,6 +2842,50 @@ mod tests {
             );
         }
         assert!(output.contains("fn main() {"), "{output}");
+    }
+
+    #[test]
+    fn code_blocks_take_a_tinted_background_from_the_palette() {
+        let dark = Theme {
+            background: Some(Color::Rgb(16, 20, 28)),
+            normal: Some(Color::Rgb(191, 189, 182)),
+            ..Theme::default()
+        };
+        let light = Theme {
+            background: Some(Color::Rgb(252, 252, 252)),
+            normal: Some(Color::Rgb(92, 97, 102)),
+            ..Theme::default()
+        };
+        let dark_tint = code_background(dark).expect("dark tint");
+        let light_tint = code_background(light).expect("light tint");
+        // The step goes toward the body text: darker on a light page, lighter
+        // on a dark one.
+        assert!(luminance(light_tint) < luminance(Color::Rgb(252, 252, 252)));
+        assert!(luminance(dark_tint) > luminance(Color::Rgb(16, 20, 28)));
+
+        // Every cell of the block — header, button, padding, code — carries the
+        // same tint, so the block looks like one rectangle rather than stripes.
+        let rendered =
+            render_with_indent_detailed("```rust\nfn main() {}\n```", 40, dark, "  ", true, None);
+        assert!(rendered.lines.iter().all(|line| line.width() == 40));
+        for line in &rendered.lines {
+            for span in &line.spans {
+                assert_eq!(
+                    span.style.bg,
+                    Some(dark_tint),
+                    "unpainted cell in {:?}",
+                    text(std::slice::from_ref(line))
+                );
+            }
+        }
+
+        // With no page color there is nothing safe to derive from, and the
+        // terminal background keeps showing through.
+        let default = render("```rust\nfn main() {}\n```", 40, Theme::default());
+        assert!(default
+            .iter()
+            .flat_map(|line| &line.spans)
+            .all(|span| span.style.bg.is_none()));
     }
 
     #[test]
@@ -3073,7 +3209,7 @@ mod tests {
             50,
             Theme::default(),
         ));
-        assert!(output.contains("• ╭─ rust"));
+        assert!(output.contains("• ─── rust"));
         assert!(output.contains("fn main() {}"));
         // The source is copied clean: no `│` gutter leaks into the code rows.
         assert!(!output.contains("│ fn main() {}"), "{output}");
@@ -3088,7 +3224,7 @@ mod tests {
             let rendered =
                 render_with_indent_detailed(source, 60, Theme::default(), "  ", images, None);
             let output = text(&rendered.lines);
-            assert!(output.contains("╭─ mermaid"), "{output}");
+            assert!(output.contains("─── mermaid"), "{output}");
             assert!(output.contains("flowchart LR"), "{output}");
             assert!(output.contains("A-->B"), "{output}");
             assert!(rendered.images.is_empty(), "{output}");
