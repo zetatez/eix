@@ -303,6 +303,22 @@ fn multiline_paste_becomes_draft_text_without_submitting() {
 }
 
 #[test]
+fn pasted_tab_indentation_survives_in_the_prompt() {
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Transcript;
+
+    // A clipboard copied from a tab-indented editor must not lose its
+    // indentation in the composer: the renderer measures a literal tab as
+    // zero cells, so paste expands it to four spaces like a typed Tab.
+    app.handle_paste("def f():\n\tif x:\n\t\treturn 1\n");
+
+    assert_eq!(app.input.text(), "def f():\n    if x:\n        return 1\n");
+    let rendered = render_text(&mut app, 40, 16);
+    assert!(rendered.contains("    if x:"), "{rendered}");
+    assert!(rendered.contains("        return 1"), "{rendered}");
+}
+
+#[test]
 fn pasted_images_show_inside_the_prompt() {
     let mut app = app_with_panes(&["s1"]);
     app.focus = Focus::Input;

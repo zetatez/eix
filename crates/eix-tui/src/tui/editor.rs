@@ -177,7 +177,7 @@ fn register_from_text(text: &str) -> Option<Register> {
     if text.is_empty() {
         return None;
     }
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_pasted(text);
     let linewise = normalized.ends_with('\n');
     let body = normalized.strip_suffix('\n').unwrap_or(normalized.as_str());
     let mut lines: Vec<String> = body.split('\n').map(str::to_string).collect();
@@ -189,6 +189,18 @@ fn register_from_text(text: &str) -> Option<Register> {
         linewise,
         block: false,
     })
+}
+
+/// Newline and tab normalization shared by every paste entry point.
+///
+/// A typed Tab is expanded to four spaces by `insert_char`, and the wrapping
+/// and rendering code measures a literal `\t` as zero cells, so a pasted tab
+/// would drop its indentation on screen. Expanding at the door keeps the
+/// buffer, the composer and a later re-paste in agreement.
+fn normalize_pasted(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace('\t', "    ")
 }
 
 #[derive(Debug, Clone)]
@@ -436,7 +448,7 @@ impl Editor {
         }
         self.begin_change();
         self.mode = Mode::Insert;
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized = normalize_pasted(text);
         let end = self.insert_at((self.row, self.col), &normalized);
         self.row = end.0;
         self.col = end.1;
@@ -2849,6 +2861,18 @@ mod tests {
         assert_eq!(editor.text(), "aab");
         press(&mut editor, "u");
         assert_eq!(editor.text(), "ab");
+    }
+
+    #[test]
+    fn pasted_tabs_expand_so_indentation_survives() {
+        let mut editor = Editor::new();
+        editor.paste("def f():\n\tif x:\n\t\treturn 1\n");
+        assert_eq!(editor.text(), "def f():\n    if x:\n        return 1\n");
+
+        // Normal-mode `p` reads the clipboard through the register path.
+        let mut editor = Editor::new();
+        editor.paste_external("a\n\tb", true);
+        assert_eq!(editor.text(), "a\n    b");
     }
 
     #[test]
