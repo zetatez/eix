@@ -1661,3 +1661,59 @@ fn transcript_links_are_clickable_only_for_openable_schemes() {
         .expect("relative link span");
     assert!(view.link_at(relative.line, relative.start).is_none());
 }
+
+#[test]
+fn clicking_a_code_block_copy_button_copies_the_fence() {
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::AssistantMessage,
+        serde_json::json!({
+            "text": "```rust\nfn main() {\n    println!(\"hi\");\n}\n```",
+            "model": "test"
+        }),
+    )];
+    let mut view = SessionView::new(Session::new("s1", "code", "/tmp"), events);
+    view.ensure_history(60, 40, Theme::default());
+    view.ensure_text_lines();
+
+    let copy = view.code_copies.first().cloned().expect("copy button");
+    assert_eq!(copy.content, "fn main() {\n    println!(\"hi\");\n}");
+    assert!(view.code_copy_at(copy.line, copy.start).is_some());
+    assert!(view
+        .code_copy_at(copy.line, copy.start.saturating_sub(1))
+        .is_none());
+
+    let mut app = App::new(None);
+    app.views.push(view);
+    app.pane_areas = vec![Rect::new(0, 0, 70, 20)];
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    // The pane's borders shift the transcript origin by one cell.
+    let column = 1 + copy.start as u16;
+    let row = 1 + copy.line as u16;
+    app.handle_mouse(
+        mouse(MouseEventKind::Down(MouseButton::Left), column, row),
+        &tx,
+    );
+    app.handle_mouse(
+        mouse(MouseEventKind::Up(MouseButton::Left), column, row),
+        &tx,
+    );
+
+    assert_eq!(
+        app.take_clipboard().as_deref(),
+        Some("fn main() {\n    println!(\"hi\");\n}")
+    );
+    assert_eq!(
+        app.toasts.last().map(|toast| toast.text.as_str()),
+        Some("Copied 3 lines")
+    );
+    assert!(app.input.has_register_text());
+    assert!(app.views[0].selection.is_none());
+}

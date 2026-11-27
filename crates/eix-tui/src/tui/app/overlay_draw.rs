@@ -1327,7 +1327,7 @@ impl App {
                     picker.preview.text.clone()?
                 };
                 let base = self.sessions.get(index).map(|session| session.cwd.clone());
-                let rendered = crate::tui::markdown::render_with_indent_detailed(
+                let rendered = crate::tui::markdown::render_preview(
                     &text,
                     width,
                     self.theme,
@@ -1790,8 +1790,7 @@ fn append_markdown_preview(
     theme: Theme,
     base: Option<&std::path::Path>,
 ) {
-    let rendered =
-        crate::tui::markdown::render_with_indent_detailed(text, width, theme, "  ", true, base);
+    let rendered = crate::tui::markdown::render_preview(text, width, theme, "  ", true, base);
     append_preview(preview, rendered.lines, rendered.images);
 }
 

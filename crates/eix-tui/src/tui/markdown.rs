@@ -67,6 +67,8 @@ pub(crate) struct Rendered {
     pub sources: Vec<(usize, String)>,
     /// Clickable link ranges, already mapped to final wrapped lines.
     pub links: Vec<LinkSpan>,
+    /// Copy buttons on code-block headers, with the source they copy.
+    pub copies: Vec<CopySpan>,
 }
 
 /// A link's visible cells on one rendered line. A link that wraps produces
@@ -77,6 +79,17 @@ pub(crate) struct LinkSpan {
     pub start: usize,
     pub end: usize,
     pub url: String,
+}
+
+/// The `[copy]` button on a code block's header line. `content` is the fenced
+/// source exactly as parsed, so a click copies the code rather than the
+/// highlighted (and possibly wrapped) rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CopySpan {
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+    pub content: String,
 }
 
 /// `images` is false for callers that discard the metadata (for example the
@@ -90,7 +103,32 @@ pub(crate) fn render_with_indent_detailed(
     images: bool,
     base: Option<&Path>,
 ) -> Rendered {
-    let mut renderer = Renderer::new(width, theme, indent, images, base);
+    render_with_indent_options(text, width, theme, indent, images, true, base)
+}
+
+/// Render for a read-only preview. Copy buttons would be drawn but cannot be
+/// clicked there, so leave them out instead of showing a dead affordance.
+pub(crate) fn render_preview(
+    text: &str,
+    width: usize,
+    theme: Theme,
+    indent: &str,
+    images: bool,
+    base: Option<&Path>,
+) -> Rendered {
+    render_with_indent_options(text, width, theme, indent, images, false, base)
+}
+
+fn render_with_indent_options(
+    text: &str,
+    width: usize,
+    theme: Theme,
+    indent: &str,
+    images: bool,
+    copy_buttons: bool,
+    base: Option<&Path>,
+) -> Rendered {
+    let mut renderer = Renderer::new(width, theme, indent, images, copy_buttons, base);
     renderer.run(text);
     renderer.finish()
 }
@@ -98,7 +136,7 @@ pub(crate) fn render_with_indent_detailed(
 /// Render with math forced to literal TeX, matching `/math off`.
 #[cfg(test)]
 fn render_raw(text: &str, width: usize, theme: Theme) -> Vec<Line<'static>> {
-    let mut renderer = Renderer::new(width, theme, "  ", true, None);
+    let mut renderer = Renderer::new(width, theme, "  ", true, true, None);
     renderer.raw = true;
     renderer.run(text);
     renderer.finish().lines
@@ -109,6 +147,9 @@ struct Renderer {
     theme: Theme,
     indent: String,
     images: bool,
+    /// Draw a copy button on each code-block header. Off for previews that
+    /// have no click handling.
+    copy_buttons: bool,
     /// Keep formulas as literal TeX instead of an image or the 2D grid.
     raw: bool,
     /// Session cwd for relative image paths.
@@ -146,6 +187,8 @@ struct Renderer {
     /// Destinations of clickable links, in the order their start markers were
     /// emitted into `inline`. `finish` consumes them while stripping markers.
     link_dests: Vec<String>,
+    /// `[copy]` buttons and their code sources.
+    copies: Vec<CopySpan>,
 }
 
 struct ListState {
@@ -168,6 +211,9 @@ const LINK_END: char = '\u{200D}';
 
 struct CodeState {
     buffer: String,
+    /// Un-highlighted source, accumulated so the copy button copies the fence
+    /// exactly as the message contained it.
+    source: String,
     highlighter: Option<CodeHighlighter>,
     /// A `mermaid` fence can become an image once its closing fence arrives.
     mermaid: bool,
@@ -225,12 +271,20 @@ struct Capture {
 }
 
 impl Renderer {
-    fn new(width: usize, theme: Theme, indent: &str, images: bool, base: Option<&Path>) -> Self {
+    fn new(
+        width: usize,
+        theme: Theme,
+        indent: &str,
+        images: bool,
+        copy_buttons: bool,
+        base: Option<&Path>,
+    ) -> Self {
         let mut renderer = Self {
             width: width.max(1),
             theme,
             indent: indent.to_string(),
             images,
+            copy_buttons,
             raw: math_image::raw_source(),
             base: base.map(PathBuf::from),
             lines: Vec::new(),
@@ -254,6 +308,7 @@ impl Renderer {
             cell: None,
             caps: Vec::new(),
             link_dests: Vec::new(),
+            copies: Vec::new(),
         };
         renderer.style = renderer.base_style();
         renderer
@@ -369,20 +424,24 @@ impl Renderer {
             Tag::CodeBlock(kind) => {
                 self.flush();
                 self.begin_block();
-                let lang = match kind {
-                    CodeBlockKind::Fenced(lang) => lang.trim().to_string(),
-                    CodeBlockKind::Indented => String::new(),
+                let (lang, fenced) = match kind {
+                    CodeBlockKind::Fenced(lang) => (lang.trim().to_string(), true),
+                    CodeBlockKind::Indented => (String::new(), false),
                 };
-                let mut header_line = None;
-                if !lang.is_empty() {
-                    header_line = Some(self.lines.len());
-                    self.push_line(self.code_header(&lang));
-                }
+                // Every fenced block gets a header so it always has a place for
+                // the copy button; an unlabelled fence is titled `text`.
+                let header_line = fenced.then(|| {
+                    let label = if lang.is_empty() { "text" } else { &lang };
+                    let line = self.lines.len();
+                    self.push_line(self.code_header(label));
+                    line
+                });
                 let highlighter = (!lang.is_empty())
                     .then(|| CodeHighlighter::for_language(&lang, self.theme))
                     .flatten();
                 self.code = Some(CodeState {
                     buffer: String::new(),
+                    source: String::new(),
                     highlighter,
                     mermaid: lang.eq_ignore_ascii_case("mermaid"),
                     header_line,
@@ -636,6 +695,7 @@ impl Renderer {
     fn text(&mut self, text: &str) {
         if let Some(code) = &mut self.code {
             code.buffer.push_str(text);
+            code.source.push_str(text);
             // A Mermaid fence is only meaningful once it closes, so its source
             // stays buffered until `finish_code` decides between an image and
             // the plain block.
@@ -1214,10 +1274,9 @@ impl Renderer {
                 spans.push(Span::raw(" ".repeat(glyphs::width(item.marker.as_str()))));
             }
         }
-        spans.push(Span::styled(
-            format!("{} ", glyphs::current().vrule),
-            dim(self.theme),
-        ));
+        // No gutter on code lines: a leading `│` is copied along with the
+        // source, so a block pasted out of the transcript gains a column of
+        // vertical bars. Indentation from quotes and list items still applies.
         spans
     }
 
@@ -1312,7 +1371,46 @@ impl Renderer {
         {
             self.render_code_line("");
         }
+        let source = code.source.trim_end_matches(['\n', '\r']);
+        if self.copy_buttons {
+            if let Some(line) = code.header_line {
+                self.add_copy_button(line, source);
+            }
+        }
         self.ensure_blank();
+    }
+
+    /// Right-align a `[copy]` button on a code block's header line and record
+    /// the cells a click must hit.
+    fn add_copy_button(&mut self, line: usize, source: &str) {
+        if source.is_empty() {
+            return;
+        }
+        const BUTTON: &str = "[copy]";
+        let button_width = glyphs::width(BUTTON);
+        let Some(header) = self.lines.get_mut(line) else {
+            return;
+        };
+        let used = glyphs::line_width(header);
+        let start = self.width.saturating_sub(button_width);
+        if used >= start {
+            // A long language label already reaches the edge; the header keeps
+            // its text and loses the button rather than overwriting it.
+            return;
+        }
+        header.spans.push(Span::raw(" ".repeat(start - used)));
+        header.spans.push(Span::styled(
+            BUTTON,
+            Style::default()
+                .fg(self.theme.function.unwrap_or(ACCENT))
+                .add_modifier(Modifier::BOLD),
+        ));
+        self.copies.push(CopySpan {
+            line,
+            start,
+            end: start + button_width,
+            content: source.to_string(),
+        });
     }
 
     // ----- tables ---------------------------------------------------------
@@ -1526,6 +1624,7 @@ impl Renderer {
         self.placements.retain(|placement| placement.line < len);
         self.pending.retain(|pending| pending.line < len);
         self.sources.retain(|(line, _)| *line < len);
+        self.copies.retain(|copy| copy.line < len);
         let links = extract_links(&mut self.lines, &self.link_dests);
         Rendered {
             lines: self.lines,
@@ -1533,6 +1632,7 @@ impl Renderer {
             pending: self.pending,
             sources: self.sources,
             links,
+            copies: self.copies,
         }
     }
 }
@@ -2637,6 +2737,77 @@ mod tests {
     }
 
     #[test]
+    fn fenced_code_has_no_copy_gutter() {
+        let output = text(&render(
+            "```rust\nfn main() {\n    println!(\"hi\");\n}\n```",
+            60,
+            Theme::default(),
+        ));
+        for line in output.lines() {
+            assert!(
+                !line.trim_start().starts_with(glyphs::current().vrule),
+                "code rows must not start with a copyable gutter: {line:?}"
+            );
+        }
+        assert!(output.contains("fn main() {"), "{output}");
+    }
+
+    #[test]
+    fn code_header_carries_a_copy_button_for_the_fence() {
+        let source = "fn main() {\n    println!(\"hi\");\n}";
+        let rendered = render_with_indent_detailed(
+            &format!("```rust\n{source}\n```"),
+            60,
+            Theme::default(),
+            "  ",
+            true,
+            None,
+        );
+        let output = text(&rendered.lines);
+        assert!(output.contains("[copy]"), "{output}");
+        let copy = rendered.copies.first().expect("copy button");
+        assert_eq!(copy.line, 0);
+        assert_eq!(copy.content, source);
+        // The button is right-aligned to the render width.
+        assert_eq!(copy.start, 60 - glyphs::width("[copy]"));
+        assert_eq!(copy.end, 60);
+        assert_eq!(glyphs::line_width(&rendered.lines[0]), 60);
+    }
+
+    #[test]
+    fn untagged_fence_gets_a_header_and_copy_button() {
+        let rendered = render_with_indent_detailed(
+            "```\nplain code\n```",
+            40,
+            Theme::default(),
+            "  ",
+            true,
+            None,
+        );
+        let output = text(&rendered.lines);
+        assert!(output.contains("text"), "{output}");
+        assert!(output.contains("[copy]"), "{output}");
+        assert_eq!(
+            rendered.copies.first().map(|copy| copy.content.as_str()),
+            Some("plain code")
+        );
+    }
+
+    #[test]
+    fn preview_rendering_skips_copy_buttons() {
+        let rendered = render_preview(
+            "```rust\nfn main() {}\n```",
+            60,
+            Theme::default(),
+            "  ",
+            true,
+            None,
+        );
+        assert!(rendered.copies.is_empty());
+        assert!(!text(&rendered.lines).contains("[copy]"));
+    }
+
+    #[test]
     fn inline_code_is_blue_without_a_background() {
         let code_span = |theme| {
             let rendered = render("Run `git commit` first.", 60, theme);
@@ -2903,7 +3074,9 @@ mod tests {
             Theme::default(),
         ));
         assert!(output.contains("• ╭─ rust"));
-        assert!(output.contains("│ fn main() {}"));
+        assert!(output.contains("fn main() {}"));
+        // The source is copied clean: no `│` gutter leaks into the code rows.
+        assert!(!output.contains("│ fn main() {}"), "{output}");
     }
 
     #[test]
@@ -2926,7 +3099,7 @@ mod tests {
     fn mermaid_source_is_buffered_until_the_fence_closes() {
         // A partially streamed chart must not be drawn line by line: nothing is
         // emitted for the body before the closing fence arrives.
-        let mut renderer = Renderer::new(60, Theme::default(), "  ", true, None);
+        let mut renderer = Renderer::new(60, Theme::default(), "  ", true, false, None);
         renderer.run("```mermaid\nflowchart LR\n");
         let partial = text(&renderer.lines);
         assert!(!partial.contains("flowchart LR"), "{partial}");

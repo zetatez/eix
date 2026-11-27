@@ -211,6 +211,8 @@ pub struct Transcript {
     pub copy: Vec<(usize, String)>,
     /// Clickable link ranges, in final transcript coordinates.
     pub links: Vec<markdown::LinkSpan>,
+    /// `[copy]` buttons on code-block headers, with the source they copy.
+    pub copies: Vec<markdown::CopySpan>,
     /// Queued-prompt rows: `(line, queue index)` for every wrapped line of a
     /// queued prompt, so a double click can map a row back to its queue entry.
     pub queued_lines: Vec<(usize, usize)>,
@@ -324,6 +326,7 @@ pub fn render_events(
     let mut math_pending = Vec::new();
     let mut copy = Vec::new();
     let mut links = Vec::new();
+    let mut copies = Vec::new();
     for collected in blocks {
         let piece = render_block(
             &collected.block,
@@ -342,6 +345,7 @@ pub fn render_events(
             &mut math_pending,
             &mut copy,
             &mut links,
+            &mut copies,
             piece,
         );
     }
@@ -353,6 +357,7 @@ pub fn render_events(
         math_pending,
         copy,
         links,
+        copies,
         queued_lines: Vec::new(),
     }
 }
@@ -394,6 +399,7 @@ pub fn render_tail(
         math_pending: Vec::new(),
         copy: Vec::new(),
         links: Vec::new(),
+        copies: Vec::new(),
         queued_lines: Vec::new(),
     };
     append_tail(&mut out, live, queued, folds, width, theme, tick, base);
@@ -500,6 +506,7 @@ fn append_piece_parts(
     math_pending: &mut Vec<math_image::Pending>,
     copy: &mut Vec<(usize, String)>,
     links: &mut Vec<markdown::LinkSpan>,
+    copies: &mut Vec<markdown::CopySpan>,
     piece: Transcript,
 ) {
     let skip = usize::from(
@@ -544,6 +551,13 @@ fn append_piece_parts(
         link.line = base + link.line - skip;
         links.push(link);
     }
+    for mut copy in piece.copies {
+        if copy.line < skip {
+            continue;
+        }
+        copy.line = base + copy.line - skip;
+        copies.push(copy);
+    }
 }
 
 #[cfg(test)]
@@ -555,6 +569,7 @@ fn append_piece(dst: &mut Transcript, piece: Transcript) {
     let mut math_pending = std::mem::take(&mut dst.math_pending);
     let mut copy = std::mem::take(&mut dst.copy);
     let mut links = std::mem::take(&mut dst.links);
+    let mut copies = std::mem::take(&mut dst.copies);
     append_piece_parts(
         &mut lines,
         &mut slots,
@@ -563,6 +578,7 @@ fn append_piece(dst: &mut Transcript, piece: Transcript) {
         &mut math_pending,
         &mut copy,
         &mut links,
+        &mut copies,
         piece,
     );
     dst.lines = lines;
@@ -572,6 +588,7 @@ fn append_piece(dst: &mut Transcript, piece: Transcript) {
     dst.math_pending = math_pending;
     dst.copy = copy;
     dst.links = links;
+    dst.copies = copies;
 }
 
 /// Identity of a block's rendered output. `rev` changes whenever the block's
@@ -642,6 +659,7 @@ pub struct HistoryCache {
     pub math_pending: Vec<math_image::Pending>,
     pub copy: Vec<(usize, String)>,
     pub links: Vec<markdown::LinkSpan>,
+    pub copies: Vec<markdown::CopySpan>,
     /// Bumped by the viewport when a pending formula became displayable, so
     /// the next render replaces its ASCII fallback with the image.
     math_rev: u64,
@@ -749,6 +767,7 @@ impl HistoryCache {
             self.math_pending.retain(|pending| pending.line < cut);
             self.copy.retain(|(line, _)| *line < cut);
             self.links.retain(|link| link.line < cut);
+            self.copies.retain(|copy| copy.line < cut);
             self.keys.truncate(common);
             self.starts.truncate(common);
         }
@@ -764,6 +783,7 @@ impl HistoryCache {
                 &mut self.math_pending,
                 &mut self.copy,
                 &mut self.links,
+                &mut self.copies,
                 piece,
             );
         }
@@ -1205,6 +1225,7 @@ impl Transcript {
             math_pending: Vec::new(),
             copy: Vec::new(),
             links: Vec::new(),
+            copies: Vec::new(),
             queued_lines: Vec::new(),
         }
     }
@@ -1239,6 +1260,12 @@ impl Transcript {
             if link.line < len {
                 link.line += base;
                 self.links.push(link);
+            }
+        }
+        for mut copy in rendered.copies {
+            if copy.line < len {
+                copy.line += base;
+                self.copies.push(copy);
             }
         }
     }
@@ -1332,6 +1359,7 @@ fn push_bubble(
     mut placements: Vec<math_image::Placement>,
     mut pending: Vec<math_image::Pending>,
     mut links: Vec<markdown::LinkSpan>,
+    mut copies: Vec<markdown::CopySpan>,
     width: usize,
     theme: Theme,
 ) {
@@ -1433,6 +1461,13 @@ fn push_bubble(
         link.end += left;
         out.links.push(link);
     }
+    copies.retain(|copy| copy.line >= removed);
+    for mut copy in copies {
+        copy.line = base + 1 + copy.line - removed;
+        copy.start += left;
+        copy.end += left;
+        out.copies.push(copy);
+    }
     placements.retain(|placement| placement.line >= removed);
     for mut placement in placements {
         placement.line = base + 1 + placement.line - removed;
@@ -1477,6 +1512,7 @@ fn user_message(
     let mut sources = Vec::new();
     let mut math_pending = Vec::new();
     let mut links = Vec::new();
+    let mut copies = Vec::new();
     let text = text.trim_end();
     if !text.is_empty() {
         // The bubble supplies its own horizontal padding, so render without
@@ -1509,6 +1545,10 @@ fn user_message(
             link.line += image_lines;
             link
         }));
+        copies.extend(rendered.copies.into_iter().map(|mut copy| {
+            copy.line += image_lines;
+            copy
+        }));
     }
     push_bubble(
         out,
@@ -1517,6 +1557,7 @@ fn user_message(
         placements,
         math_pending,
         links,
+        copies,
         width,
         theme,
     );
@@ -3274,6 +3315,7 @@ mod tests {
             vec![placement],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             40,
             Theme::default(),
         );
@@ -3300,6 +3342,7 @@ mod tests {
             Vec::new(),
             Vec::new(),
             vec![link],
+            Vec::new(),
             40,
             Theme::default(),
         );
@@ -3505,6 +3548,7 @@ mod tests {
             content,
             Vec::new(),
             vec![placement],
+            Vec::new(),
             Vec::new(),
             Vec::new(),
             40,

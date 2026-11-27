@@ -529,6 +529,24 @@ impl App {
                         self.open_link(&url);
                         return;
                     }
+                    if let Some(code) = self.views[index]
+                        .code_copy_at(line, column)
+                        .map(str::to_string)
+                    {
+                        self.views[index].selection = None;
+                        self.push_toast(
+                            format!(
+                                "Copied {} line{}",
+                                code.lines().count().max(1),
+                                if code.lines().count() == 1 { "" } else { "s" }
+                            ),
+                            ToastTone::Success,
+                            COPY_TOAST_DISPLAY,
+                        );
+                        self.input.set_register_text(&code);
+                        self.pending_clipboard = Some(code);
+                        return;
+                    }
                     let parent_link = self.views[index]
                         .text_lines
                         .get(line)

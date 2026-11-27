@@ -717,6 +717,8 @@ struct SessionView {
     copy_overrides: HashMap<usize, String>,
     /// Clickable link ranges for the current transcript.
     links: Vec<markdown::LinkSpan>,
+    /// `[copy]` buttons on code-block headers, in transcript coordinates.
+    code_copies: Vec<markdown::CopySpan>,
     /// Stored user-message sequence -> first rendered line, for `/timeline`.
     user_lines: Vec<(u64, usize)>,
     /// Transcript line -> queued prompt index, for double-click cancellation.
@@ -761,6 +763,7 @@ impl SessionView {
             text_lines: Vec::new(),
             copy_overrides: HashMap::new(),
             links: Vec::new(),
+            code_copies: Vec::new(),
             user_lines: Vec::new(),
             queued_lines: Vec::new(),
             selection: None,
@@ -858,6 +861,7 @@ impl SessionView {
         self.text_lines.clear();
         self.copy_overrides.clear();
         self.links.clear();
+        self.code_copies.clear();
         self.user_lines.clear();
         self.selection = None;
         self.unread = false;
@@ -1078,12 +1082,14 @@ impl SessionView {
         let mut lines = Vec::with_capacity(self.line_count);
         let mut copy = HashMap::new();
         let mut links = Vec::new();
+        let mut copies = Vec::new();
         let mut history_len = 0;
         if let Some(cache) = self.history_cache.as_ref() {
             history_len = cache.lines.len();
             lines.extend(cache.lines.iter().map(text_line));
             copy.extend(cache.copy.iter().cloned());
             links.extend(cache.links.iter().cloned());
+            copies.extend(cache.copies.iter().cloned());
         }
         lines.extend(self.tail.lines.iter().map(text_line));
         let mut queued = vec![None; lines.len()];
@@ -1103,9 +1109,14 @@ impl SessionView {
             link.line += history_len;
             link
         }));
+        copies.extend(self.tail.copies.iter().cloned().map(|mut copy| {
+            copy.line += history_len;
+            copy
+        }));
         self.text_lines = lines;
         self.copy_overrides = copy;
         self.links = links;
+        self.code_copies = copies;
         self.text_lines_valid = true;
     }
 
@@ -1147,6 +1158,14 @@ impl SessionView {
                     && is_openable_url(&link.url)
             })
             .map(|link| link.url.as_str())
+    }
+
+    /// The code source copied by a `[copy]` button covering `column` on `line`.
+    fn code_copy_at(&self, line: usize, column: usize) -> Option<&str> {
+        self.code_copies
+            .iter()
+            .find(|copy| copy.line == line && column >= copy.start && column < copy.end)
+            .map(|copy| copy.content.as_str())
     }
 
     /// Child agents in a stable order for the picker. Sorting by name keeps
