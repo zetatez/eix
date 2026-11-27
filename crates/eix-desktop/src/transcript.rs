@@ -4,8 +4,10 @@
 //! follow pill. Approval and question cards live above the composer because
 //! they block the turn; their history is rendered here as compact markers.
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Arc;
 
 use egui::{
     Align, Color32, CursorIcon, Frame, Key, Label, Layout, Margin, Rect, RichText, ScrollArea,
@@ -58,6 +60,10 @@ impl App {
         // share sequence numbers. Own the id because the scroll closure below
         // mutates `view`.
         let session = view.session.id.clone();
+        // Matching the whole log is O(events) and would run on every repaint
+        // (250 ms idle, 50 ms while streaming). It is recomputed only when the
+        // query, the session or the log changes.
+        let hits = search_hits(&session, &search, &view);
 
         ui.horizontal_top(|ui| {
             ui.add_space(gutter);
@@ -98,11 +104,7 @@ impl App {
                     }
 
                     if !search.is_empty() {
-                        let matches = view
-                            .events
-                            .iter()
-                            .filter(|event| event_matches(&view, event, &search))
-                            .count();
+                        let matches = hits.len();
                         ui.label(
                             RichText::new(format!("{matches} matching event(s) · Esc clears"))
                                 .size(theme.size(10.5))
@@ -111,13 +113,14 @@ impl App {
                         ui.add_space(4.0);
                     }
 
-                    // Search must see the whole session, so the rolling window
-                    // only applies to the normal transcript.
+                    // The rolling window applies to the match list too, so a
+                    // query with thousands of hits still lays out `window`
+                    // blocks; the counter above always reports every match.
                     let total_events = view.events.len();
                     let start = if search.is_empty() {
                         total_events.saturating_sub(view.window)
                     } else {
-                        0
+                        search_window_start(hits.len(), view.window)
                     };
 
                     let scroll = ScrollArea::vertical()
@@ -154,13 +157,21 @@ impl App {
                             });
                             ui.add_space(4.0);
                         }
-                        if start > 0 && search.is_empty() {
+                        // The window applies in both modes, so the reveal
+                        // affordance must too; otherwise earlier matches
+                        // become unreachable.
+                        if start > 0 {
                             let hidden = start;
+                            let label = if search.is_empty() {
+                                format!("↑  Show {hidden} earlier")
+                            } else {
+                                format!("↑  Show {hidden} earlier match(es)")
+                            };
                             ui.vertical_centered(|ui| {
                                 if ui
                                     .add(
                                         egui::Button::new(
-                                            RichText::new(format!("↑  Show {hidden} earlier"))
+                                            RichText::new(label)
                                                 .size(theme.size(10.5))
                                                 .color(theme.muted),
                                         )
@@ -212,10 +223,21 @@ impl App {
                         // block must reserve that much less to keep the total
                         // height (and therefore the scrollbar) exact.
                         let spacing = ui.spacing().item_spacing.y;
-                        for event in &view.events[start..] {
-                            if !search.is_empty() && !event_matches(&view, event, &search) {
-                                continue;
-                            }
+                        // Drive the frame from the cached match indices, or
+                        // from the log tail when no search is active. Both are
+                        // computed without touching the whole history.
+                        let shown = if search.is_empty() {
+                            total_events - start
+                        } else {
+                            hits.len() - start
+                        };
+                        for offset in 0..shown {
+                            let index = if search.is_empty() {
+                                start + offset
+                            } else {
+                                hits[start + offset]
+                            };
+                            let event = &view.events[index];
                             let seq = event.seq;
                             let top = ui.cursor().top();
                             if let Some(height) = view.heights.get(&seq).copied() {
@@ -411,6 +433,84 @@ fn event_matches(view: &View, event: &Event, needle: &str) -> bool {
             .to_ascii_lowercase()
             .contains(needle),
     }
+}
+
+/// Matched seqs for one query, memoised across frames.
+///
+/// Keyed by session, query, newest seq and event count: a streamed append moves
+/// the seq, and loading older history moves the count without touching it, so
+/// both invalidate. The idle 250 ms repaint and the streaming 50 ms repaint
+/// then reuse the scan instead of walking the whole log.
+struct SearchHits {
+    session: String,
+    query: String,
+    newest_seq: u64,
+    events: usize,
+    /// Positions in `view.events`, so the frame indexes the log directly.
+    matched: Arc<Vec<usize>>,
+}
+
+thread_local! {
+    static SEARCH: RefCell<Option<SearchHits>> = const { RefCell::new(None) };
+    /// Full scans run so far. Test-only observable; a cache hit leaves it alone.
+    static SEARCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn search_hits(session: &str, query: &str, view: &View) -> Arc<Vec<usize>> {
+    if query.is_empty() {
+        return Arc::new(Vec::new());
+    }
+    let newest = view.last_seq;
+    let count = view.events.len();
+    SEARCH.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some(hits) = slot.as_ref() {
+            if hits.session == session
+                && hits.query == query
+                && hits.newest_seq == newest
+                && hits.events == count
+            {
+                // A hit must not allocate the match list again.
+                return hits.matched.clone();
+            }
+        }
+        let matched = Arc::new(
+            view.events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| event_matches(view, event, query))
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+        );
+        *slot = Some(SearchHits {
+            session: session.to_string(),
+            query: query.to_string(),
+            newest_seq: newest,
+            events: count,
+            matched: matched.clone(),
+        });
+        SEARCH_SCANS.with(|scans| scans.set(scans.get() + 1));
+        matched
+    })
+}
+
+/// Number of full scans the cache has run. Test-only observable.
+#[cfg(test)]
+fn search_scans() -> usize {
+    SEARCH_SCANS.with(|scans| scans.get())
+}
+
+#[cfg(test)]
+fn reset_search_cache() {
+    SEARCH.with(|slot| *slot.borrow_mut() = None);
+    SEARCH_SCANS.with(|scans| scans.set(0));
+}
+
+/// First match index a frame lays out: the tail of `window` matches, mirroring
+/// the rolling window used when no search is active. The counter above still
+/// reports every match.
+fn search_window_start(matched: usize, window: usize) -> usize {
+    matched.saturating_sub(window)
 }
 
 // One widget needs a wide slice of the frame state (theme, media roots, the
@@ -1380,6 +1480,86 @@ fn _surface(_: &View) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_view(count: u64, needle: &str) -> View {
+        let events = (1..=count)
+            .map(|seq| {
+                Event::new(
+                    "s1",
+                    seq,
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": needle, "images": [] }),
+                )
+            })
+            .collect();
+        View::new(eix_core::AttachResult {
+            session: eix_core::Session::new("s1", "session", "/tmp"),
+            events,
+            has_more: false,
+            queued: Vec::new(),
+            goal: None,
+        })
+    }
+
+    /// A repaint must not rescan: the idle tick is 250 ms and streaming is
+    /// 50 ms, so this is the per-frame cost the cache exists to remove.
+    #[test]
+    fn a_repeated_search_frame_reuses_the_match_list() {
+        reset_search_cache();
+        let view = search_view(3, "alpha");
+        let first = search_hits("s1", "alpha", &view);
+        assert_eq!(first.len(), 3);
+        assert_eq!(search_scans(), 1, "the first frame scans once");
+
+        let second = search_hits("s1", "alpha", &view);
+        assert_eq!(second.len(), 3);
+        assert_eq!(search_scans(), 1, "a second frame must not rescan");
+        assert!(Arc::ptr_eq(&first, &second), "a hit shares the match list");
+    }
+
+    #[test]
+    fn a_new_event_invalidates_the_match_list() {
+        reset_search_cache();
+        let mut view = search_view(2, "alpha");
+        assert_eq!(search_hits("s1", "alpha", &view).len(), 2);
+
+        view.push_event(Event::new(
+            "s1",
+            3,
+            EventKind::UserMessage,
+            serde_json::json!({ "text": "alpha", "images": [] }),
+        ));
+
+        assert_eq!(search_hits("s1", "alpha", &view).len(), 3);
+        assert_eq!(search_scans(), 2, "appending an event rescans");
+    }
+
+    #[test]
+    fn changing_the_query_rescans_immediately() {
+        reset_search_cache();
+        let view = search_view(1, "alpha");
+        assert_eq!(search_hits("s1", "alpha", &view).len(), 1);
+        assert_eq!(search_hits("s1", "beta", &view).len(), 0);
+        assert_eq!(search_scans(), 2);
+    }
+
+    #[test]
+    fn match_lists_are_isolated_between_sessions() {
+        reset_search_cache();
+        let view = search_view(1, "alpha");
+        assert_eq!(search_hits("s1", "alpha", &view).len(), 1);
+        assert_eq!(search_hits("s2", "alpha", &view).len(), 1);
+        assert_eq!(search_scans(), 2, "a session switch must not reuse");
+    }
+
+    /// The count still reports every hit, but only the tail is laid out, so a
+    /// large result set starts at a non-zero match index.
+    #[test]
+    fn a_search_window_starts_at_the_oldest_visible_match() {
+        assert_eq!(search_window_start(5, 200), 0, "everything fits");
+        assert_eq!(search_window_start(1000, 200), 800);
+        assert_ne!(search_window_start(1000, 200), 0);
+    }
 
     #[test]
     fn toggle_twice_restores_the_original_state() {

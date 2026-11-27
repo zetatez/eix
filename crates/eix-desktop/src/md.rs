@@ -5,7 +5,10 @@
 //! fenced code, inline code/emphasis and inline LaTeX. Unknown syntax is shown
 //! literally instead of being hidden.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{
     text::LayoutJob, Color32, Frame, Label, Margin, RichText, Stroke, TextFormat, TextWrapMode, Ui,
@@ -21,6 +24,303 @@ pub fn salt(value: impl std::hash::Hash) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+/// One parsed block of a message.
+///
+/// Parsing is the part that needs no `Ui`: which lines open a fence, where a
+/// table starts and ends, and how each row splits into cells. Rendering the
+/// blocks is the part that does. Splitting them lets a repaint or a scroll
+/// reuse the parse instead of walking the text again.
+#[derive(Clone, Debug, PartialEq)]
+enum Block {
+    Code {
+        code: String,
+        language: String,
+    },
+    Table {
+        rows: Vec<Vec<String>>,
+        id: usize,
+    },
+    /// `raw` is the original line, shown literally when the caller has no
+    /// media context to resolve a figure.
+    Image {
+        raw: String,
+        alt: String,
+        target: String,
+    },
+    Line(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ParseKey {
+    text: u64,
+    theme: u64,
+    width: u32,
+    salt: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct SegmentKey {
+    text: u64,
+    theme: u64,
+    color: [u8; 4],
+}
+
+/// Small LRU: a hit moves the key to the back, a miss at capacity evicts the
+/// front. Written by hand because the workspace has no LRU crate and this is
+/// the only place that needs one.
+#[derive(Clone, Debug)]
+struct Lru<K: Eq + std::hash::Hash + Clone, V> {
+    order: VecDeque<K>,
+    map: HashMap<K, V>,
+    capacity: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone, V: Clone> Lru<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+            capacity,
+        }
+    }
+
+    fn get(&mut self, key: &K) -> Option<V> {
+        let value = self.map.get(key).cloned()?;
+        if let Some(position) = self.order.iter().position(|seen| seen == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.clone());
+        Some(value)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        if !self.map.contains_key(&key) {
+            if self.map.len() >= self.capacity {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, value);
+    }
+}
+
+/// Parses kept for the next frames. `docs` holds whole-message block lists and
+/// `segments` the inline tokenisation of each text run; both are pure functions
+/// of their key, so a hit renders exactly what a fresh parse would.
+struct Caches {
+    docs: Lru<ParseKey, Arc<Vec<Block>>>,
+    segments: Lru<SegmentKey, Arc<Vec<Segment>>>,
+    doc_hits: usize,
+    doc_misses: usize,
+    seg_hits: usize,
+    seg_misses: usize,
+}
+
+impl Default for Caches {
+    fn default() -> Self {
+        Self {
+            docs: Lru::new(DOC_CACHE_CAPACITY),
+            segments: Lru::new(SEGMENT_CACHE_CAPACITY),
+            doc_hits: 0,
+            doc_misses: 0,
+            seg_hits: 0,
+            seg_misses: 0,
+        }
+    }
+}
+
+/// Bounded so a long session cannot pin every message in memory.
+const DOC_CACHE_CAPACITY: usize = 256;
+const SEGMENT_CACHE_CAPACITY: usize = 1024;
+
+thread_local! {
+    /// One UI thread draws every frame, so a thread-local cache is the storage
+    /// that survives a frame. egui's temp data is dropped at the end of each
+    /// frame, which would turn every repaint into a miss.
+    static CACHES: RefCell<Caches> = RefCell::new(Caches::default());
+}
+
+fn with_caches<R>(f: impl FnOnce(&mut Caches) -> R) -> R {
+    CACHES.with(|caches| f(&mut caches.borrow_mut()))
+}
+
+/// Cumulative `(doc hits, doc misses, segment hits, segment misses)`.
+#[cfg(test)]
+fn cache_stats() -> (usize, usize, usize, usize) {
+    with_caches(|caches| {
+        (
+            caches.doc_hits,
+            caches.doc_misses,
+            caches.seg_hits,
+            caches.seg_misses,
+        )
+    })
+}
+
+/// Give each test a clean slate; the cache is thread-local and tests share it.
+#[cfg(test)]
+fn reset_caches() {
+    with_caches(|caches| *caches = Caches::default());
+}
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::Hash as _;
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Everything in [`Theme`] that changes a rendered byte: mode, text scale and
+/// palette. Without this a palette switch would keep showing the old colours.
+fn theme_signature(theme: &Theme) -> u64 {
+    use std::hash::Hash as _;
+    use std::hash::Hasher as _;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    theme.mode.name().hash(&mut hasher);
+    theme.text_scale.to_bits().hash(&mut hasher);
+    for color in [
+        theme.bg,
+        theme.text,
+        theme.muted,
+        theme.dim,
+        theme.accent,
+        theme.accent_text,
+        theme.accent_soft,
+        theme.code_bg,
+        theme.card,
+        theme.border,
+        theme.border_strong,
+        theme.success,
+        theme.warning,
+        theme.danger,
+        theme.raised,
+    ] {
+        color.to_array().hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Block list for one message, served from the LRU when text, theme, wrapped
+/// width and caller salt all match an earlier frame.
+fn parsed(text: &str, theme: &Theme, width: f32, salt: u64) -> Arc<Vec<Block>> {
+    let key = ParseKey {
+        text: text_hash(text),
+        theme: theme_signature(theme),
+        width: width.max(0.0).round() as u32,
+        salt,
+    };
+    let hit = with_caches(|caches| {
+        let hit = caches.docs.get(&key);
+        if hit.is_some() {
+            caches.doc_hits += 1;
+        } else {
+            caches.doc_misses += 1;
+        }
+        hit
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let blocks = Arc::new(parse_blocks(text));
+    with_caches(|caches| caches.docs.insert(key, blocks.clone()));
+    blocks
+}
+
+fn parse_blocks(text: &str) -> Vec<Block> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut blocks = Vec::new();
+    let mut code = String::new();
+    let mut code_language = String::new();
+    let mut in_code = false;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            if in_code {
+                blocks.push(Block::Code {
+                    code: std::mem::take(&mut code),
+                    language: std::mem::take(&mut code_language),
+                });
+                in_code = false;
+            } else {
+                in_code = true;
+                code_language = trimmed.trim_start_matches('`').trim().to_string();
+            }
+            i += 1;
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+            i += 1;
+            continue;
+        }
+        if let Some((alt, target)) = image_line(trimmed) {
+            blocks.push(Block::Image {
+                raw: line.to_string(),
+                alt: alt.to_string(),
+                target: target.to_string(),
+            });
+            i += 1;
+            continue;
+        }
+        if trimmed.starts_with('|') {
+            let start = i;
+            while i < lines.len() && lines[i].trim_start().starts_with('|') {
+                i += 1;
+            }
+            let rows: Vec<Vec<String>> = lines[start..i]
+                .iter()
+                .map(|line| table_cells(line))
+                .collect();
+            blocks.push(Block::Table { rows, id: start });
+            continue;
+        }
+        if let Some(block) = gather_display_math(&lines, &mut i) {
+            blocks.push(Block::Line(block));
+            continue;
+        }
+        blocks.push(Block::Line(line.to_string()));
+        i += 1;
+    }
+    if in_code && !code.is_empty() {
+        blocks.push(Block::Code {
+            code,
+            language: code_language,
+        });
+    }
+    blocks
+}
+
+/// Inline tokenisation for one run of text, cached by text, theme and colour.
+fn segments_cached(text: &str, theme: &Theme, body_color: Color32) -> Arc<Vec<Segment>> {
+    let key = SegmentKey {
+        text: text_hash(text),
+        theme: theme_signature(theme),
+        color: body_color.to_array(),
+    };
+    let hit = with_caches(|caches| {
+        let hit = caches.segments.get(&key);
+        if hit.is_some() {
+            caches.seg_hits += 1;
+        } else {
+            caches.seg_misses += 1;
+        }
+        hit
+    });
+    if let Some(hit) = hit {
+        return hit;
+    }
+    let parsed = Arc::new(segments(text, theme, body_color));
+    with_caches(|caches| caches.segments.insert(key, parsed.clone()));
+    parsed
 }
 
 /// Where a message's images resolve from, and where their click goes.
@@ -42,37 +342,13 @@ pub fn markdown(
     salt: u64,
     media: Option<Media<'_>>,
 ) -> Option<ImageState> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut code = String::new();
-    let mut code_language = String::new();
-    let mut in_code = false;
+    let blocks = parsed(text, theme, ui.available_width(), salt);
     let mut clicked_image = None;
-    let mut i = 0;
-
-    while i < lines.len() {
-        let line = lines[i];
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            if in_code {
-                code_block(ui, &code, &code_language, theme);
-                code.clear();
-                code_language.clear();
-                in_code = false;
-            } else {
-                in_code = true;
-                code_language = trimmed.trim_start_matches('`').trim().to_string();
-            }
-            i += 1;
-            continue;
-        }
-        if in_code {
-            code.push_str(line);
-            code.push('\n');
-            i += 1;
-            continue;
-        }
-        if let Some((alt, target)) = image_line(trimmed) {
-            match media {
+    for block in blocks.iter() {
+        match block {
+            Block::Code { code, language } => code_block(ui, code, language, theme),
+            Block::Table { rows, id } => table(ui, rows, theme, *id, salt),
+            Block::Image { raw, alt, target } => match media {
                 Some(media) => {
                     if let Some(state) = image_block(ui, alt, target, theme, media) {
                         clicked_image = clicked_image.or(Some(state));
@@ -80,28 +356,10 @@ pub fn markdown(
                 }
                 // Reasoning and tool arguments have no media context; show the
                 // path literally instead of pretending the image is there.
-                None => line_block(ui, line, theme),
-            }
-            i += 1;
-            continue;
+                None => line_block(ui, raw, theme),
+            },
+            Block::Line(line) => line_block(ui, line, theme),
         }
-        if trimmed.starts_with('|') {
-            let start = i;
-            while i < lines.len() && lines[i].trim_start().starts_with('|') {
-                i += 1;
-            }
-            table(ui, &lines[start..i], theme, start, salt);
-            continue;
-        }
-        if let Some(block) = gather_display_math(&lines, &mut i) {
-            line_block(ui, &block, theme);
-            continue;
-        }
-        line_block(ui, line, theme);
-        i += 1;
-    }
-    if in_code && !code.is_empty() {
-        code_block(ui, &code, &code_language, theme);
     }
     clicked_image
 }
@@ -386,6 +644,7 @@ fn inline_prefixed_at(
 
 /// One piece of an inline paragraph: either text with its Markdown style, or
 /// a LaTeX fragment that should be rasterized.
+#[derive(Clone, Debug, PartialEq)]
 enum Segment {
     Text { text: String, format: TextFormat },
     Math { latex: String, display: bool },
@@ -576,22 +835,24 @@ fn inline_flow(
         );
     }
 
-    for segment in segments(text, theme, body_color) {
+    // The inline tokenisation is the per-line hot path: every visible line
+    // would otherwise re-scan its characters on each repaint.
+    for segment in segments_cached(text, theme, body_color).iter() {
         match segment {
-            Segment::Text { text, format } => flow.text(ui, &text, format),
+            Segment::Text { text, format } => flow.text(ui, text, format.clone()),
             Segment::Math { latex, display } => {
                 let image = crate::math::render(
                     ui.ctx(),
-                    &latex,
-                    display,
+                    latex,
+                    *display,
                     body_color,
-                    if display { 16.0 } else { 15.0 },
+                    if *display { 16.0 } else { 15.0 },
                 );
                 match image {
-                    Some(image) => flow.image(image.id, image.size, display),
+                    Some(image) => flow.image(image.id, image.size, *display),
                     None => flow.text_in(
                         ui,
-                        &math_text(&latex),
+                        &math_text(latex),
                         TextFormat {
                             font_id: theme.monospace(12.5),
                             color: theme.accent,
@@ -942,8 +1203,9 @@ fn flush(
     buffer.clear();
 }
 
-fn table(ui: &mut Ui, lines: &[&str], theme: &Theme, id: usize, salt: u64) {
-    let rows: Vec<Vec<String>> = lines.iter().map(|line| table_cells(line)).collect();
+/// Rows arrive pre-split from the parse cache, so a repaint reuses the cell
+/// split instead of re-scanning every line of the table.
+fn table(ui: &mut Ui, rows: &[Vec<String>], theme: &Theme, id: usize, salt: u64) {
     if rows.is_empty() {
         return;
     }
@@ -963,7 +1225,7 @@ fn table(ui: &mut Ui, lines: &[&str], theme: &Theme, id: usize, salt: u64) {
                         .spacing([14.0, 3.0])
                         .show(ui, |ui| {
                             let mut header = true;
-                            for cells in &rows {
+                            for cells in rows {
                                 if cells.iter().all(|cell| is_table_separator(cell)) {
                                     header = false;
                                     continue;
@@ -1534,7 +1796,68 @@ pub fn plain(ui: &mut Ui, text: &str, theme: &Theme, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{math_text, segments, Segment};
+    use super::{cache_stats, math_text, parsed, reset_caches, segments, Block, Segment};
+
+    /// Repaint with the same message: the second pass must reuse the parse.
+    #[test]
+    fn identical_input_hits_the_parse_cache() {
+        reset_caches();
+        let theme = crate::theme::Theme::dark();
+        let text = "# Title\n\nprose with *emphasis*\n\n```rust\nfn main() {}\n```\n";
+
+        let first = parsed(text, &theme, 640.0, 7);
+        let (hits, misses, _, _) = cache_stats();
+        assert_eq!((hits, misses), (0, 1), "first pass must parse");
+
+        let second = parsed(text, &theme, 640.0, 7);
+        let (hits, misses, _, _) = cache_stats();
+        assert_eq!((hits, misses), (1, 1), "second pass must hit");
+        assert_eq!(first, second, "a hit must render the same blocks");
+        assert!(matches!(first.as_slice()[..], [Block::Line(_), ..]));
+    }
+
+    #[test]
+    fn text_change_misses_the_parse_cache() {
+        reset_caches();
+        let theme = crate::theme::Theme::dark();
+        let a = parsed("alpha", &theme, 640.0, 7);
+        let b = parsed("beta", &theme, 640.0, 7);
+        let (hits, misses, _, _) = cache_stats();
+        assert_eq!((hits, misses), (0, 2), "different text is a new entry");
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn theme_change_misses_the_parse_cache() {
+        reset_caches();
+        let dark = crate::theme::Theme::dark();
+        let light = crate::theme::Theme::light();
+        let _ = parsed("alpha", &dark, 640.0, 7);
+        let _ = parsed("alpha", &light, 640.0, 7);
+        let (hits, misses, _, _) = cache_stats();
+        assert_eq!((hits, misses), (0, 2), "a palette switch must not reuse");
+    }
+
+    #[test]
+    fn width_change_misses_the_parse_cache() {
+        reset_caches();
+        let theme = crate::theme::Theme::dark();
+        let _ = parsed("alpha", &theme, 640.0, 7);
+        let _ = parsed("alpha", &theme, 641.0, 7);
+        let (hits, misses, _, _) = cache_stats();
+        assert_eq!((hits, misses), (0, 2), "re-wrapped text must be reparsed");
+    }
+
+    #[test]
+    fn inline_segments_are_cached_per_text() {
+        reset_caches();
+        let theme = crate::theme::Theme::dark();
+        let first = super::segments_cached("one `two` three", &theme, theme.text);
+        let second = super::segments_cached("one `two` three", &theme, theme.text);
+        let (_, _, hits, misses) = cache_stats();
+        assert_eq!((hits, misses), (1, 1));
+        assert_eq!(first, second);
+    }
 
     #[test]
     fn single_stars_in_prose_do_not_italicise() {
