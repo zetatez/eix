@@ -1847,14 +1847,7 @@ pub(super) fn file_preview_rendered(path: &str, text: &str, theme: Theme) -> Pre
     for raw in text.lines() {
         let (prefix, content) = split_file_preview_line(raw);
         let content = content.replace('\t', "    ");
-        // The trailing newline lets syntect carry multi-line state (block
-        // comments, template strings) into the next line; strip it again so
-        // the span does not render an extra row.
-        let mut spans = highlighter.spans(&format!("{content}\n"));
-        if let Some(last) = spans.last_mut() {
-            last.content = last.content.trim_end_matches('\n').to_string().into();
-        }
-        spans.retain(|span| !span.content.is_empty());
+        let spans = highlighter.spans(&content);
         let mut line = Vec::with_capacity(spans.len() + 1);
         line.push(Span::styled(prefix.to_string(), gutter_style));
         line.extend(spans);

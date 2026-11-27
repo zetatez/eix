@@ -6,6 +6,7 @@
 //! the bundled `syntect` definitions and pick a light/dark theme from the app
 //! palette.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -75,53 +76,80 @@ impl CodeHighlighter {
     }
 
     /// Highlight one line, returning owned spans that can outlive the input.
+    ///
+    /// The bundled syntax set is the newline-aware one, so `parse_line` only
+    /// closes line-scoped contexts (a `//` comment, a template string) when the
+    /// line ends in `\n`. Callers hand us display rows without one, so a
+    /// terminator is appended for parsing and clipped from the emitted spans.
     pub(super) fn spans(&mut self, line: &str) -> Vec<Span<'static>> {
+        let text = line.strip_suffix('\n').unwrap_or(line);
         if self.parse.is_none() {
-            return vec![Span::styled(line.to_string(), self.plain)];
+            return vec![Span::styled(text.to_string(), self.plain)];
         }
+        let parsed: Cow<'_, str> = if line.ends_with('\n') {
+            Cow::Borrowed(line)
+        } else {
+            Cow::Owned(format!("{text}\n"))
+        };
         let key = self.syntax.map(|syntax| SpanKey {
             syntax,
             prefix: self.prefix,
-            line: hash_line(line),
+            line: hash_line(&parsed),
         });
         if let Some(key) = key {
             if let Some(cached) = span_cache_get(&key) {
-                self.prefix = extend_prefix(self.prefix, line);
-                return tokens_to_spans(&cached, self.light);
+                // Tokens were resolved for the end of this line, so a hit must
+                // also restore the parser state the next line starts from.
+                self.parse = Some(cached.parse);
+                self.scope = cached.scope;
+                self.prefix = extend_prefix(self.prefix, &parsed);
+                return tokens_to_spans(&cached.tokens, self.light);
             }
         }
-        let Some(tokens) = self.tokenize(line) else {
-            self.prefix = extend_prefix(self.prefix, line);
-            return vec![Span::styled(line.to_string(), self.plain)];
+        let Some(tokens) = self.tokenize(&parsed, text.len()) else {
+            self.prefix = extend_prefix(self.prefix, &parsed);
+            return vec![Span::styled(text.to_string(), self.plain)];
         };
         let tokens = Arc::new(tokens);
-        if let Some(key) = key {
-            span_cache_insert(key, Arc::clone(&tokens));
+        if let (Some(key), Some(parse)) = (key, self.parse.clone()) {
+            span_cache_insert(
+                key,
+                CachedTokens {
+                    tokens: Arc::clone(&tokens),
+                    parse,
+                    scope: self.scope.clone(),
+                },
+            );
         }
-        self.prefix = extend_prefix(self.prefix, line);
+        self.prefix = extend_prefix(self.prefix, &parsed);
         tokens_to_spans(&tokens, self.light)
     }
 
     /// Parse one line and resolve each token against both bundled syntect
     /// themes. Parsing is the expensive half; resolving both themes here means
     /// the cache never has to be invalidated by a theme switch.
-    fn tokenize(&mut self, line: &str) -> Option<Vec<Token>> {
+    ///
+    /// `input` ends in `\n` for the newline-aware grammar, while `keep` is the
+    /// visible length: the terminator still advances the parser state but must
+    /// not become a span the renderer would draw as another row.
+    fn tokenize(&mut self, input: &str, keep: usize) -> Option<Vec<Token>> {
         let ops = self
             .parse
             .as_mut()?
-            .parse_line(line, &assets().syntaxes)
+            .parse_line(input, &assets().syntaxes)
             .ok()?;
         let mut tokens = Vec::new();
         let mut pos = 0;
         for (end, op) in ops {
-            if end > pos {
-                tokens.push(self.token(&line[pos..end]));
+            let cut = end.min(keep);
+            if cut > pos {
+                tokens.push(self.token(&input[pos..cut]));
+                pos = cut;
             }
             self.scope.apply(&op).ok()?;
-            pos = end;
         }
-        if pos < line.len() {
-            tokens.push(self.token(&line[pos..]));
+        if pos < keep {
+            tokens.push(self.token(&input[pos..keep]));
         }
         Some(tokens)
     }
@@ -178,8 +206,19 @@ const SPAN_CACHE_LINES: usize = 50_000;
 
 #[derive(Default)]
 struct SpanCache {
-    map: HashMap<SpanKey, Arc<Vec<Token>>>,
+    map: HashMap<SpanKey, CachedTokens>,
     order: VecDeque<SpanKey>,
+}
+
+/// Cached token stream together with the parser state at the end of the line.
+/// Restoring the state is what lets a later line be tokenized correctly after
+/// a cache hit; the tokens alone would leave the parser at the start of the
+/// file and mis-highlight every line after a multi-line construct.
+#[derive(Clone)]
+struct CachedTokens {
+    tokens: Arc<Vec<Token>>,
+    parse: ParseState,
+    scope: ScopeStack,
 }
 
 static SPAN_CACHE: Mutex<Option<SpanCache>> = Mutex::new(None);
@@ -190,11 +229,11 @@ fn with_span_cache<T>(f: impl FnOnce(&mut SpanCache) -> T) -> Option<T> {
     Some(f(cache))
 }
 
-fn span_cache_get(key: &SpanKey) -> Option<Arc<Vec<Token>>> {
+fn span_cache_get(key: &SpanKey) -> Option<CachedTokens> {
     with_span_cache(|cache| cache.map.get(key).cloned()).flatten()
 }
 
-fn span_cache_insert(key: SpanKey, tokens: Arc<Vec<Token>>) {
+fn span_cache_insert(key: SpanKey, tokens: CachedTokens) {
     with_span_cache(|cache| {
         if cache.map.len() >= SPAN_CACHE_LINES {
             if let Some(old) = cache.order.pop_front() {
@@ -248,7 +287,9 @@ fn syntax_for_language<'a>(language: &str, syntaxes: &'a SyntaxSet) -> Option<&'
         "yml" => "yaml",
         // The bundled syntax set has no TypeScript grammar; JavaScript is a
         // close enough fallback for highlighting fenced code.
-        "ts" | "tsx" | "typescript" => "javascript",
+        "ts" | "tsx" | "jsx" | "typescript" => "javascript",
+        "golang" => "go",
+        "csharp" => "c#",
         _ => language,
     };
     syntaxes.find_syntax_by_token(language)
@@ -350,7 +391,9 @@ mod tests {
 
     #[test]
     fn fenced_language_tokens_resolve() {
-        for language in ["rust", "rs", "go", "python", "ts", "sh"] {
+        for language in [
+            "rust", "rs", "go", "golang", "python", "ts", "tsx", "jsx", "sh", "csharp", "c++",
+        ] {
             let mut highlighter = CodeHighlighter::for_language(language, Theme::default())
                 .unwrap_or_else(|| panic!("no syntax for {language}"));
             let spans = highlighter.spans("fn main() { let x = 1; }");
@@ -412,15 +455,58 @@ mod tests {
             "    still comment */",
             "}",
         ] {
-            let expected: Vec<Span<'static>> = reference
-                .highlight_line(line, &assets.syntaxes)
+            // The highlighter parses the newline-aware grammar with a
+            // terminator, then clips the terminator from the emitted spans.
+            let mut expected: Vec<Span<'static>> = reference
+                .highlight_line(&format!("{line}\n"), &assets.syntaxes)
                 .expect("highlight")
                 .into_iter()
                 .filter(|(_, text)| !text.is_empty())
                 .map(|(style, text)| Span::styled(text.to_string(), map_style(style)))
                 .collect();
+            if let Some(last) = expected.last_mut() {
+                last.content = last.content.trim_end_matches('\n').to_string().into();
+            }
+            expected.retain(|span| !span.content.is_empty());
             assert_eq!(ours.spans(line), expected, "{line}");
         }
+    }
+
+    #[test]
+    fn line_comments_close_at_the_end_of_the_line() {
+        for (language, code) in [("js", "const x = 1;"), ("go", "var x = 1")] {
+            let mut highlighter = CodeHighlighter::for_language(language, Theme::default())
+                .unwrap_or_else(|| panic!("no syntax for {language}"));
+            let comment = highlighter.spans("// note");
+            let comment_style = comment
+                .iter()
+                .find(|span| !span.content.trim().is_empty())
+                .map(|span| span.style)
+                .expect("comment span");
+            let line = highlighter.spans(code);
+            assert!(
+                line.iter().any(|span| span.style != comment_style),
+                "{language}: line comment leaked into the next line: {line:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_hits_restore_the_parser_state() {
+        let theme = Theme::default();
+        // Warm the cache with only the opening line, as a streaming render
+        // does before the rest of the block arrives.
+        let mut warm = CodeHighlighter::new("src/lib.rs", theme);
+        warm.spans("/* cache-state probe 7f3a");
+
+        // The replay hits that cached first line. Its next line must still be
+        // parsed with the block-comment context open.
+        let mut replay = CodeHighlighter::new("src/lib.rs", theme);
+        replay.spans("/* cache-state probe 7f3a");
+        let inside = replay.spans("probe tail 7f3a */");
+        let mut fresh = CodeHighlighter::new("src/lib.rs", theme);
+        let outside = fresh.spans("probe tail 7f3a */");
+        assert_ne!(inside, outside);
     }
 
     #[test]
@@ -446,9 +532,17 @@ mod tests {
             dark: style,
             light: style,
         }]);
-        span_cache_insert(key, Arc::clone(&tokens));
+        let syntax = syntax_for("src/lib.rs", &assets().syntaxes).expect("rust syntax");
+        span_cache_insert(
+            key,
+            CachedTokens {
+                tokens: Arc::clone(&tokens),
+                parse: ParseState::new(syntax),
+                scope: ScopeStack::new(),
+            },
+        );
         let cached = span_cache_get(&key).expect("cached tokens");
-        assert_eq!(cached.len(), 1);
-        assert_eq!(cached[0].text, "cached");
+        assert_eq!(cached.tokens.len(), 1);
+        assert_eq!(cached.tokens[0].text, "cached");
     }
 }
