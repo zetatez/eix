@@ -4178,6 +4178,34 @@ pub(super) fn tool_call_summary(tool: &str, arguments: &Value) -> String {
                 format!("agent {name}: {prompt}")
             }
         }
+        // The coordinator's routing tools take and return ids. Show the title
+        // for the one call that creates the work, and a short id otherwise;
+        // the raw argument object is noise in the transcript.
+        "spawn_task" => {
+            let title = string("title");
+            if title.is_empty() {
+                "spawn_task".to_string()
+            } else {
+                format!("spawn_task  {title}")
+            }
+        }
+        "route_task" | "cancel_task" | "update_task" | "task_report" => {
+            let id: String = string("task_id").chars().take(8).collect();
+            if id.is_empty() {
+                tool.to_string()
+            } else {
+                format!("{tool}  {id}")
+            }
+        }
+        "list_tasks" => "list_tasks  board".to_string(),
+        "spawn_worker" => {
+            let name = string("name");
+            if name.is_empty() {
+                "spawn_worker".to_string()
+            } else {
+                format!("spawn_worker  {name}")
+            }
+        }
         "ask_user" => format!("? {}", truncate(string("question"), 80)),
         _ => {
             let compact = serde_json::to_string(arguments).unwrap_or_default();

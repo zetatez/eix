@@ -2102,6 +2102,9 @@ fn tool_block(
         Some(result) if result.truncated => format!("{status_label} · truncated"),
         _ => status_label.to_string(),
     };
+    // A routed task answers with its lifecycle state and id. That is more
+    // useful than "ok", and it tells the reader which task the card is about.
+    let (status, color) = task_status(block, theme).unwrap_or((status, color));
     let icon = tool_icon(&block.tool, &block.arguments);
     // Two spaces plus a fixed two-cell icon column.
     let prefix_width = 5;
@@ -2132,6 +2135,7 @@ fn tool_block(
 
     // Keep statuses under the command instead of right-aligning them: user
     // turns also live on the right, so a second right edge looks noisy.
+    let status = truncate(&status, width.saturating_sub(prefix_width + 2).max(4));
     out.push(
         Line::from(vec![
             Span::raw(" ".repeat(prefix_width)),
@@ -2146,7 +2150,11 @@ fn tool_block(
 
     if open {
         // `push_*` subtracts `BODY_INDENT` itself, so pass the full line width.
-        push_body(out, &detail_text(block), width, theme, fold);
+        if matches!(block.tool.as_str(), "spawn_task" | "update_task") {
+            push_task_detail(out, block, width, theme, fold);
+        } else {
+            push_body(out, &detail_text(block), width, theme, fold);
+        }
         let patch_diff = block.patch.as_ref().and_then(|patch| patch.diff.as_deref());
         if let Some(approval) = &block.approval {
             push_body(out, &approval.summary, width, theme, fold);
@@ -2168,7 +2176,19 @@ fn tool_block(
             }
         }
         if let Some(result) = &block.result {
-            push_output(out, result.output.trim_end(), width, theme, fold);
+            match block.tool.as_str() {
+                // The card's status line already carries the task and state;
+                // the raw `{task_id, state, session_id}` adds nothing.
+                "spawn_task" | "route_task" | "cancel_task" | "update_task" => {}
+                "task_report" => push_task_report(out, result, width, theme, fold),
+                "list_tasks" => push_task_board(out, result, width, theme, fold),
+                "spawn_worker" => {
+                    if let Some(id) = task_field(&result.output, "session_id") {
+                        push_task_kv(out, "worker", &id, width, theme, fold);
+                    }
+                }
+                _ => push_output(out, result.output.trim_end(), width, theme, fold),
+            }
             // The daemon spills the complete result to disk when the provider
             // view is elided; point at it so the user can read the rest.
             if let Some(spill) = result.spill.as_deref() {
@@ -2680,6 +2700,13 @@ fn tool_icon(tool: &str, arguments: &Value) -> &'static str {
         "web_search" => glyphs::pick("⌕", "f"),
         "lsp_diagnostics" => glyphs::pick("✚", "+"),
         "spawn_agent" => glyphs::pick("◈", "*"),
+        "spawn_task" => glyphs::current().coordinator,
+        "route_task" => glyphs::pick("▶", ">"),
+        "cancel_task" => glyphs::current().failed,
+        "update_task" => glyphs::pick("✎", "e"),
+        "task_report" => glyphs::pick("▤", "#"),
+        "list_tasks" => glyphs::pick("▦", "#"),
+        "spawn_worker" => glyphs::current().idle,
         "request_user_input" => "?",
         "tool_search" => glyphs::pick("⌗", "#"),
         name if name.starts_with("mcp_") => glyphs::pick("⊞", "#"),
@@ -2798,6 +2825,351 @@ fn status_color(block: &ToolBlock, theme: Theme) -> Color {
     }
 }
 
+/// Tools the coordinator uses to route and inspect work. They share a card so
+/// the transcript reads as tasks rather than as JSON blobs.
+fn is_task_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "spawn_task"
+            | "route_task"
+            | "cancel_task"
+            | "update_task"
+            | "task_report"
+            | "list_tasks"
+            | "spawn_worker"
+    )
+}
+
+fn result_json(output: &str) -> Option<Value> {
+    serde_json::from_str(output.trim()).ok()
+}
+
+fn task_field(output: &str, key: &str) -> Option<String> {
+    result_json(output).and_then(|value| value.get(key).and_then(Value::as_str).map(str::to_string))
+}
+
+fn task_state_color(state: &str, theme: Theme) -> Color {
+    match state {
+        "done" => theme.diff_add.unwrap_or(SUCCESS),
+        "failed" => theme.error.unwrap_or(DANGER),
+        "cancelled" => comment(theme),
+        "queued" => theme.function.unwrap_or(WARN),
+        _ => accent(theme),
+    }
+}
+
+/// The lifecycle state a routing call returned, plus the task id (and worker
+/// for a dispatch). `None` for other tools or when the call failed, so the
+/// generic status label stays in charge.
+fn task_status(block: &ToolBlock, theme: Theme) -> Option<(String, Color)> {
+    if !is_task_tool(&block.tool) {
+        return None;
+    }
+    let result = block.result.as_ref()?;
+    if !result.ok {
+        return None;
+    }
+    let value = result_json(&result.output)?;
+    if block.tool == "list_tasks" {
+        let count = value.as_array().map_or(0, Vec::len);
+        let noun = if count == 1 { "task" } else { "tasks" };
+        return Some((format!("{count} {noun}"), accent(theme)));
+    }
+    let state = value.get("state")?.as_str()?;
+    let separator = glyphs::current().separator;
+    let mut text = state.to_string();
+    if let Some(id) = value.get("task_id").and_then(Value::as_str) {
+        text.push_str(separator);
+        text.push_str(&short_id(id));
+    }
+    if matches!(block.tool.as_str(), "spawn_task" | "route_task") {
+        if let Some(session) = value.get("session_id").and_then(Value::as_str) {
+            text.push(' ');
+            text.push_str(glyphs::current().arrow);
+            text.push(' ');
+            text.push_str(&short_id(session));
+        }
+    }
+    // The write set is the routing promise. Surface its size on the collapsed
+    // card so a reader can see how much the task owns without expanding it.
+    if matches!(block.tool.as_str(), "spawn_task" | "update_task") {
+        let writes = block
+            .arguments
+            .get("write_set")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if writes > 0 {
+            text.push_str(separator);
+            text.push_str(&format!(
+                "{writes} path{}",
+                if writes == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    Some((text, task_state_color(state, theme)))
+}
+
+/// Task and session ids are already opaque; keep the first eight characters
+/// without an ellipsis so two ids on one card stay easy to compare.
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// Expanded body of `spawn_task`/`update_task`: the instruction, then the
+/// fields routing and the worker actually use. The title is already the header.
+fn push_task_detail(
+    out: &mut Transcript,
+    block: &ToolBlock,
+    width: usize,
+    theme: Theme,
+    fold: Fold,
+) {
+    let Some(args) = block.arguments.as_object() else {
+        return;
+    };
+    let strings = |key: &str| -> Vec<String> {
+        args.get(key)
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut body_printed = false;
+    if let Some(body) = args
+        .get("body")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+    {
+        push_text(out, body.trim(), Some(TASK_BODY_ROWS), width, theme, fold);
+        body_printed = true;
+    }
+    let mut fields: Vec<(&str, String)> = Vec::new();
+    let writes = strings("write_set");
+    if !writes.is_empty() {
+        fields.push(("writes", compact_list(&writes, 3)));
+    }
+    let reads = strings("read_set");
+    if !reads.is_empty() {
+        fields.push(("reads", compact_list(&reads, 3)));
+    }
+    let commands = strings("commands");
+    if !commands.is_empty() {
+        fields.push(("runs", compact_list(&commands, 2)));
+    }
+    let mut order = Vec::new();
+    if let Some(priority) = args.get("priority").and_then(Value::as_i64) {
+        if priority != 0 {
+            order.push(format!("priority {priority}"));
+        }
+    }
+    if let Some(group) = args
+        .get("conflict_group")
+        .and_then(Value::as_str)
+        .filter(|group| !group.is_empty())
+    {
+        order.push(format!("group {group}"));
+    }
+    let depends = strings("depends_on");
+    if !depends.is_empty() {
+        let ids: Vec<String> = depends.iter().map(|id| short_id(id)).collect();
+        order.push(format!("after {}", ids.join(", ")));
+    }
+    if !order.is_empty() {
+        fields.push(("order", order.join(glyphs::current().separator)));
+    }
+    // The instruction is prose and the rest is metadata; one blank row keeps
+    // them from reading as a single paragraph.
+    if body_printed && !fields.is_empty() {
+        out.blank();
+    }
+    for (label, value) in fields {
+        push_task_kv(out, label, &value, width, theme, fold);
+    }
+}
+
+/// The complete worker report behind a `task_report` call. The JSON fields are
+/// laid out like the board row they belong to, then the report text.
+fn push_task_report(
+    out: &mut Transcript,
+    result: &ToolResultPayload,
+    width: usize,
+    theme: Theme,
+    fold: Fold,
+) {
+    let Some(value) = result_json(&result.output) else {
+        push_output(out, result.output.trim_end(), width, theme, fold);
+        return;
+    };
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(title) = text("title") {
+        push_task_kv(out, "task", title, width, theme, fold);
+    }
+    let separator = glyphs::current().separator;
+    let mut meta = Vec::new();
+    if let Some(attempts) = value.get("attempts").and_then(Value::as_i64) {
+        if attempts > 0 {
+            meta.push(format!("{attempts} attempt(s)"));
+        }
+    }
+    if let Some(session) = text("session_id") {
+        meta.push(format!("worker {}", short_id(session)));
+    }
+    if let Some(blocked) = text("blocked_reason") {
+        meta.push(format!("blocked: {blocked}"));
+    }
+    if !meta.is_empty() {
+        push_task_kv(out, "run", &meta.join(separator), width, theme, fold);
+    }
+    let writes = json_strings(&value, "write_set");
+    if !writes.is_empty() {
+        push_task_kv(out, "writes", &compact_list(&writes, 3), width, theme, fold);
+    }
+    let commands = json_strings(&value, "commands");
+    if !commands.is_empty() {
+        push_task_kv(out, "runs", &compact_list(&commands, 2), width, theme, fold);
+    }
+    if let Some(report) = text("report") {
+        push_text(out, report.trim(), Some(OUTPUT_ROWS), width, theme, fold);
+    }
+}
+
+/// A compact board: one row per task, ordered as the daemon returned it.
+fn push_task_board(
+    out: &mut Transcript,
+    result: &ToolResultPayload,
+    width: usize,
+    theme: Theme,
+    fold: Fold,
+) {
+    let Some(rows) = result_json(&result.output).and_then(|value| value.as_array().cloned()) else {
+        push_output(out, result.output.trim_end(), width, theme, fold);
+        return;
+    };
+    if rows.is_empty() {
+        push_body(out, "no tasks", width, theme, fold);
+        return;
+    }
+    for row in rows.iter().take(TASK_BOARD_ROWS) {
+        let state = row.get("state").and_then(Value::as_str).unwrap_or("?");
+        let id = row.get("task_id").and_then(Value::as_str).unwrap_or("");
+        let title = row.get("title").and_then(Value::as_str).unwrap_or("");
+        let session = row.get("session_id").and_then(Value::as_str);
+        let dot = match state {
+            "done" => glyphs::current().ok,
+            "failed" => glyphs::current().failed,
+            "running" => glyphs::current().running,
+            "cancelled" => glyphs::current().note,
+            _ => glyphs::current().idle,
+        };
+        let color = task_state_color(state, theme);
+        let id = short_id(id);
+        let tail = match session {
+            Some(session) => format!("{title}  {}", short_id(session)),
+            None => title.to_string(),
+        };
+        let fixed = 2 + TASK_STATE_WIDTH + id.chars().count() + 2;
+        let tail = truncate(
+            &tail,
+            width.saturating_sub(BODY_INDENT.len() + fixed).max(8),
+        );
+        out.push(
+            Line::from(vec![
+                Span::raw(BODY_INDENT),
+                Span::styled(format!("{dot} "), Style::default().fg(color)),
+                Span::styled(format!("{:<TASK_STATE_WIDTH$} ", state), dim(theme)),
+                Span::styled(format!("{id}  "), dim(theme)),
+                Span::styled(tail, Style::default().fg(text_color(theme))),
+            ]),
+            Some(fold),
+        );
+    }
+    if rows.len() > TASK_BOARD_ROWS {
+        out.push(
+            Line::from(Span::styled(
+                format!("{BODY_INDENT}… {} more", rows.len() - TASK_BOARD_ROWS),
+                dim(theme),
+            )),
+            Some(fold),
+        );
+    }
+}
+
+fn json_strings(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Join a list for one card line, naming what was cut.
+fn compact_list(items: &[String], limit: usize) -> String {
+    let shown: Vec<&str> = items.iter().take(limit).map(String::as_str).collect();
+    let shown = shown.join(", ");
+    if items.len() > limit {
+        format!("{shown} (+{} more)", items.len() - limit)
+    } else {
+        shown
+    }
+}
+
+/// One `label  value` row of a task card. Continuation lines align under the
+/// value column so a wrapped write set still reads as one field.
+fn push_task_kv(
+    out: &mut Transcript,
+    label: &str,
+    value: &str,
+    width: usize,
+    theme: Theme,
+    fold: Fold,
+) {
+    if value.trim().is_empty() {
+        return;
+    }
+    let label = format!("{label:<TASK_LABEL_WIDTH$}");
+    let value_width = width
+        .saturating_sub(BODY_INDENT.len() + TASK_LABEL_WIDTH)
+        .max(8);
+    for (index, segment) in wrap_text(value, value_width).into_iter().enumerate() {
+        let mut spans = vec![Span::raw(BODY_INDENT)];
+        if index == 0 {
+            spans.push(Span::styled(label.clone(), dim(theme)));
+        } else {
+            spans.push(Span::raw(" ".repeat(TASK_LABEL_WIDTH)));
+        }
+        spans.push(Span::styled(
+            segment,
+            Style::default().fg(text_color(theme)),
+        ));
+        out.push(Line::from(spans), Some(fold));
+    }
+}
+
+/// Worker instruction rows shown before the fields when a task card expands.
+const TASK_BODY_ROWS: usize = 12;
+/// Width of the label column in a task card.
+const TASK_LABEL_WIDTH: usize = 8;
+/// Width of the lifecycle column in the rendered board.
+const TASK_STATE_WIDTH: usize = 9;
+/// Rows of a `list_tasks` board kept on screen; the picker shows the rest.
+const TASK_BOARD_ROWS: usize = 30;
+
 /// Expanded tool bodies stay close to the left edge; the fold chevron and
 /// summary already provide the visual hierarchy.
 const BODY_INDENT: &str = "    ";
@@ -2848,6 +3220,12 @@ fn detail_text(block: &ToolBlock) -> String {
         // The diff preview carries the change; raw old/new strings or
         // `patchText` would only duplicate it.
         "apply_patch" | "view_image" => String::new(),
+        // The header already names the task id or board; there is no argument
+        // detail worth repeating. `spawn_task`/`update_task` have their own
+        // body renderer.
+        "route_task" | "cancel_task" | "task_report" | "list_tasks" | "spawn_worker" => {
+            String::new()
+        }
         "spawn_agent" => {
             let name = string("name");
             let prompt = string("prompt");
@@ -3388,6 +3766,18 @@ mod tests {
         assert_eq!(tool_icon("web_search", &Value::Null), "⌕");
         assert_eq!(tool_icon("web_fetch", &Value::Null), "⇣");
         assert_eq!(tool_icon("spawn_agent", &Value::Null), "◈");
+        assert_eq!(
+            tool_icon("spawn_task", &Value::Null),
+            glyphs::current().coordinator
+        );
+        assert_eq!(tool_icon("route_task", &Value::Null), "▶");
+        assert_eq!(
+            tool_icon("cancel_task", &Value::Null),
+            glyphs::current().failed
+        );
+        assert_eq!(tool_icon("update_task", &Value::Null), "✎");
+        assert_eq!(tool_icon("task_report", &Value::Null), "▤");
+        assert_eq!(tool_icon("list_tasks", &Value::Null), "▦");
         assert_eq!(tool_icon("mcp__github__create_issue", &Value::Null), "⊞");
         assert_eq!(
             tool_icon(
@@ -3439,6 +3829,132 @@ mod tests {
         );
         assert!(header.contains("◐ running"), "{header}");
         assert!(!header.contains('▾') && !header.contains('▸'), "{header}");
+    }
+
+    fn task_block(tool: &str, arguments: Value, output: Option<&str>) -> ToolBlock {
+        ToolBlock {
+            seq: 7,
+            call_id: "c1".into(),
+            tool: tool.into(),
+            arguments,
+            result: output.map(|output| ToolResultPayload {
+                call_id: "c1".into(),
+                tool: tool.into(),
+                ok: true,
+                denied: false,
+                truncated: false,
+                output: output.into(),
+                duration_ms: Some(1),
+                spill: None,
+            }),
+            approval: None,
+            approval_resolved: None,
+            patch: None,
+        }
+    }
+
+    fn render_task(block: &ToolBlock, open: bool) -> String {
+        let mut folds = HashMap::new();
+        if open {
+            folds.insert(FoldId::Event(block.seq), true);
+        }
+        let mut out = Transcript::new();
+        tool_block(&mut out, block, 72, Theme::default(), &folds, None);
+        all_text(&out)
+    }
+
+    #[test]
+    fn spawn_task_card_names_the_work_and_its_routing() {
+        let block = task_block(
+            "spawn_task",
+            serde_json::json!({
+                "title": "Add retry backoff",
+                "body": "Implement exponential backoff with jitter for the HTTP client.",
+                "write_set": ["crates/eixd/src/http.rs", "crates/eixd/src/lib.rs"],
+                "commands": ["cargo test -p eixd --lib"],
+                "priority": 2,
+                "conflict_group": "http-retry"
+            }),
+            None,
+        );
+        // The call is in flight, so the instruction stays open.
+        let text = render_task(&block, false);
+        assert!(text.contains("spawn_task  Add retry backoff"), "{text}");
+        assert!(text.contains("Implement exponential backoff"), "{text}");
+        assert!(text.contains("crates/eixd/src/http.rs"), "{text}");
+        assert!(text.contains("cargo test -p eixd --lib"), "{text}");
+        assert!(text.contains("priority 2"), "{text}");
+        assert!(text.contains("group http-retry"), "{text}");
+        // The card must never fall back to the raw argument object.
+        assert!(!text.contains("write_set"), "{text}");
+        assert!(!text.contains('{'), "{text}");
+    }
+
+    #[test]
+    fn a_dispatched_task_collapses_to_state_id_and_worker() {
+        let block = task_block(
+            "spawn_task",
+            serde_json::json!({ "title": "Add retry backoff", "body": "long instruction" }),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"queued","session_id":"session42abc"}"#),
+        );
+        let text = render_task(&block, false);
+        assert!(text.contains("spawn_task  Add retry backoff"), "{text}");
+        assert!(text.contains("queued"), "{text}");
+        assert!(text.contains("3f9a2c1b"), "{text}");
+        assert!(text.contains("session4"), "{text}");
+        // Finished calls fold the body away, like other tool cards.
+        assert!(!text.contains("long instruction"), "{text}");
+    }
+
+    #[test]
+    fn expanding_a_task_card_reveals_the_instruction() {
+        let block = task_block(
+            "spawn_task",
+            serde_json::json!({
+                "title": "Add retry backoff",
+                "body": "long instruction",
+                "write_set": ["crates/eixd/src/http.rs"]
+            }),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"running"}"#),
+        );
+        let text = render_task(&block, true);
+        assert!(text.contains("long instruction"), "{text}");
+        assert!(text.contains("crates/eixd/src/http.rs"), "{text}");
+    }
+
+    #[test]
+    fn task_report_card_lays_out_the_report() {
+        let block = task_block(
+            "task_report",
+            serde_json::json!({ "task_id": "3f9a2c1b99" }),
+            Some(
+                r#"{"task_id":"3f9a2c1b99","title":"Add retry backoff","state":"done","attempts":2,"session_id":"session42abc","blocked_reason":null,"commands":["cargo test -p eixd"],"write_set":["crates/eixd/src/http.rs"],"report":"Added jittered backoff and a retry cap.\nTests pass."}"#,
+            ),
+        );
+        let text = render_task(&block, true);
+        assert!(text.contains("done"), "{text}");
+        assert!(text.contains("Add retry backoff"), "{text}");
+        assert!(text.contains("2 attempt(s)"), "{text}");
+        assert!(text.contains("cargo test -p eixd"), "{text}");
+        assert!(text.contains("Added jittered backoff"), "{text}");
+        assert!(!text.contains("\"report\""), "{text}");
+    }
+
+    #[test]
+    fn list_tasks_card_renders_the_board_as_rows() {
+        let block = task_block(
+            "list_tasks",
+            serde_json::json!({}),
+            Some(
+                r#"[{"task_id":"3f9a2c1b99","title":"Add retry backoff","state":"running","session_id":"session42abc"},{"task_id":"9b17c0de11","title":"Fix flaky test","state":"done"}]"#,
+            ),
+        );
+        let text = render_task(&block, true);
+        assert!(text.contains("2 tasks"), "{text}");
+        assert!(text.contains("Add retry backoff"), "{text}");
+        assert!(text.contains("Fix flaky test"), "{text}");
+        assert!(text.contains("3f9a2c1b"), "{text}");
+        assert!(!text.contains("task_id"), "{text}");
     }
 
     #[test]
