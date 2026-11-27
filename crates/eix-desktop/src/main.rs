@@ -169,11 +169,3 @@ fn help_text() -> String {
         config.display()
     )
 }
-
-/// The `anyhow` context is only used to keep error messages actionable when
-/// the window cannot be created (usually a missing display server).
-#[allow(dead_code)]
-fn window_error(err: eframe::Error) -> anyhow::Error {
-    anyhow::anyhow!("cannot start the desktop window: {err}")
-        .context("is DISPLAY or WAYLAND_DISPLAY set?")
-}

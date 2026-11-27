@@ -11,6 +11,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
+use crate::theme::Theme;
+use egui::Color32;
+
 /// Which layer produced the effective `tools.sandbox_network`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Source {
@@ -114,6 +117,7 @@ pub fn state(
 }
 
 /// One line for the footer; the full explanation lives in its tooltip.
+#[cfg(test)]
 pub fn headline(state: &SandboxNet) -> &'static str {
     if state.effective {
         "net ●"
@@ -181,6 +185,7 @@ impl Isolation {
 /// One compact footer label: which dimensions the backend isolates.
 ///
 /// `iso fs/net`, `iso fs`, `iso net`, or `iso —` when neither is confined.
+#[cfg(test)]
 pub fn isolation_headline(isolation: Isolation) -> &'static str {
     match (isolation.fs, isolation.net) {
         (true, true) => "iso fs/net",
@@ -273,14 +278,134 @@ pub fn observe(
     )
 }
 
+/// The sandbox facts the footer shows, plus the config generation they describe.
+///
+/// One value, derived from the daemon's `hello` and the config on disk, so the
+/// footer never keeps a second copy that a saved `sandbox_network` cannot reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxFacts {
+    pub net: SandboxNet,
+    pub iso: Isolation,
+    /// Config generation these facts were derived from.
+    pub config_rev: u64,
+}
+
+/// Derive the sandbox facts, reusing `cached` while `config_rev` is unchanged.
+///
+/// `config_rev` is bumped whenever the window saves a config change, so a new
+/// `sandbox_network` shows up on the very next frame instead of only after a
+/// reconnect. Same revision in, same facts out: the read is skipped entirely.
+pub fn derive_sandbox(
+    config_rev: u64,
+    cached: Option<&SandboxFacts>,
+    config: Option<&std::path::Path>,
+    cwd: &std::path::Path,
+    daemon_started_ms: Option<u64>,
+) -> SandboxFacts {
+    if let Some(cached) = cached {
+        if cached.config_rev == config_rev {
+            return cached.clone();
+        }
+    }
+    SandboxFacts {
+        net: observe(config, cwd, daemon_started_ms),
+        iso: Isolation::current(),
+        config_rev,
+    }
+}
+
 /// Convert Unix milliseconds to `SystemTime`.
 fn from_unix_ms(ms: u64) -> SystemTime {
     SystemTime::UNIX_EPOCH + Duration::from_millis(ms)
 }
 
+/// One badge for the two sandbox facts the footer used to spell out twice.
+///
+/// `off` means the config disallows the network inside the sandbox; otherwise
+/// the token names what the backend can actually confine. Everything the old
+/// pair showed — the disabling line, the restart hint, each isolation
+/// dimension — stays in the tooltip.
+pub fn net_token(net: &SandboxNet, iso: Isolation) -> String {
+    if !net.effective {
+        return "off".to_string();
+    }
+    match (iso.fs, iso.net) {
+        (true, true) => "net fs/net".to_string(),
+        (true, false) => "net fs".to_string(),
+        (false, true) => "net n".to_string(),
+        (false, false) => "net —".to_string(),
+    }
+}
+
+pub fn net_token_color(theme: &Theme, net: &SandboxNet, iso: Isolation) -> Color32 {
+    if !net.effective {
+        return theme.danger;
+    }
+    match (iso.fs, iso.net) {
+        (true, true) => theme.success,
+        (false, false) => theme.danger,
+        _ => theme.warning,
+    }
+}
+
+/// The tooltip keeps both halves of the old badges, verbatim.
+pub fn net_tooltip(net: &SandboxNet, iso: Isolation) -> String {
+    format!(
+        "{}\n{}",
+        describe(net),
+        isolation_describe(
+            iso,
+            std::env::consts::OS,
+            eix_core::sandbox::unavailable_reason(),
+        )
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn net(effective: bool, newer: bool) -> SandboxNet {
+        SandboxNet {
+            effective,
+            source: Source::File {
+                path: std::path::PathBuf::from("/home/me/.config/eix/config.toml"),
+                line: 181,
+                project: false,
+            },
+            config_is_newer: newer,
+        }
+    }
+
+    fn iso(fs: bool, net: bool) -> Isolation {
+        Isolation { fs, net }
+    }
+
+    /// One token replaces the old pair: the config value and both isolation
+    /// dimensions, with the detail kept in the tooltip.
+    #[test]
+    fn one_token_carries_the_network_and_isolation_state() {
+        assert_eq!(net_token(&net(true, false), iso(true, true)), "net fs/net");
+        assert_eq!(net_token(&net(true, false), iso(true, false)), "net fs");
+        assert_eq!(net_token(&net(true, false), iso(false, true)), "net n");
+        assert_eq!(net_token(&net(true, false), iso(false, false)), "net —");
+        assert_eq!(net_token(&net(false, true), iso(true, true)), "off");
+
+        let full = net_tooltip(&net(true, false), iso(true, true));
+        assert!(full.contains("allowed"), "{full}");
+        assert!(full.contains("file system isolation"), "{full}");
+        assert!(full.contains("network isolation"), "{full}");
+
+        // Nothing isolated: both dimensions must be named as unavailable.
+        let none = net_tooltip(&net(true, false), iso(false, false));
+        assert!(none.contains("unavailable"), "{none}");
+
+        // Disabled in a newer config: the line and the restart hint survive.
+        let off = net_tooltip(&net(false, true), iso(true, true));
+        assert!(off.contains("config.toml:181 = false"), "{off}");
+        assert!(off.contains("restart eixd to apply"), "{off}");
+    }
+
     use std::time::Duration;
 
     fn at(secs: u64) -> SystemTime {
@@ -483,5 +608,34 @@ mod tests {
         let text = isolation_describe(fs, "linux", "no mount namespace");
         assert!(text.contains("file system isolation unavailable"), "{text}");
         assert!(text.contains("network isolation available"), "{text}");
+    }
+
+    /// The derived facts are stable for one config generation and recompute on
+    /// the next, so a saved config change reaches the badge without a reconnect.
+    #[test]
+    fn derived_facts_are_reused_until_the_config_generation_moves() {
+        let cwd = std::path::Path::new("/tmp/eix-derive-test");
+        let cached = SandboxFacts {
+            net: net(false, true),
+            iso: Isolation {
+                fs: true,
+                net: true,
+            },
+            config_rev: 7,
+        };
+
+        // Same generation: the cache wins, no file is read, the answer is equal.
+        let same = derive_sandbox(7, Some(&cached), None, cwd, Some(1_000));
+        assert_eq!(same, cached);
+        assert_eq!(same.config_rev, 7);
+
+        // A newer generation forces a re-derivation and stamps the new revision.
+        let moved = derive_sandbox(8, Some(&cached), None, cwd, Some(1_000));
+        assert_eq!(moved.config_rev, 8, "the facts now describe revision 8");
+        assert_ne!(moved, cached, "a moved generation must not reuse the cache");
+
+        // With no cache the first call derives immediately.
+        let first = derive_sandbox(0, None, None, cwd, None);
+        assert_eq!(first.config_rev, 0);
     }
 }

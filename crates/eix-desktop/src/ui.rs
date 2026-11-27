@@ -15,7 +15,9 @@ use egui::{
 };
 use eix_core::{ContextLedgerResult, SessionMode, SessionStatus};
 
-use crate::app::{App, Connection, Overlay, TextAction, View};
+use crate::app::{
+    App, ConfirmKind, ConfirmState, Connection, Overlay, SheetKind, SheetState, TextAction, View,
+};
 use crate::backend::Command;
 use crate::commands;
 use crate::theme::Theme;
@@ -92,19 +94,27 @@ impl App {
         });
 
         if keys.escape {
-            if self.overlay.is_some() {
-                self.overlay = None;
-            } else if self.search_open && !self.search.is_empty() {
-                self.search.clear();
-            } else if self.search_open {
-                self.search_open = false;
-            } else {
-                self.focus_composer = false;
-                ctx.memory_mut(|memory| memory.surrender_focus(Self::composer_id()));
+            // Exactly one layer per press: the tooltip belongs to the widget,
+            // the palette is an overlay, search is below it, and the rail is
+            // below that. Nothing here answers a pending card.
+            match crate::app::escape_target(
+                self.overlay.is_some(),
+                self.search_open,
+                self.search_open && !self.search.is_empty(),
+                self.sidebar,
+            ) {
+                crate::app::Layer::Overlay => self.overlay = None,
+                crate::app::Layer::SearchText => self.search.clear(),
+                crate::app::Layer::Search => self.search_open = false,
+                crate::app::Layer::Sidebar => self.toggle_sidebar(),
+                crate::app::Layer::ComposerFocus => {
+                    self.focus_composer = false;
+                    ctx.memory_mut(|memory| memory.surrender_focus(Self::composer_id()));
+                }
             }
         }
         if keys.help {
-            self.overlay = Some(Overlay::Help);
+            self.overlay = Some(SheetKind::Help.into());
         }
         if keys.palette {
             if matches!(self.overlay, Some(Overlay::Palette(_))) {
@@ -131,7 +141,7 @@ impl App {
             self.overlay_focus = true;
         }
         if keys.details {
-            self.overlay = Some(Overlay::Details);
+            self.overlay = Some(SheetKind::Details.into());
         }
         if keys.settings {
             self.open_settings();
@@ -710,11 +720,14 @@ impl App {
                     self.open_new_session_in(cwd, true);
                 }
                 if let Some((session_id, name)) = remove_worktree {
-                    self.overlay = Some(Overlay::WorktreeRemove(crate::app::WorktreeRemoveState {
-                        session_id,
-                        name,
-                        force: false,
-                    }));
+                    self.overlay = Some(
+                        ConfirmKind::WorktreeRemove(crate::app::WorktreeRemoveState {
+                            session_id,
+                            name,
+                            force: false,
+                        })
+                        .into(),
+                    );
                 }
                 if let Some(key) = toggle_collapse {
                     if !self.collapsed_projects.remove(&key) {
@@ -723,10 +736,10 @@ impl App {
                     self.persist_settings();
                 }
                 if let Some(project_id) = delete_project {
-                    self.overlay = Some(Overlay::DeleteProject(project_id));
+                    self.overlay = Some(ConfirmKind::DeleteProject(project_id).into());
                 }
                 if let Some(session_id) = delete_session {
-                    self.overlay = Some(Overlay::Delete(session_id));
+                    self.overlay = Some(ConfirmKind::Delete(session_id).into());
                 }
                 if let Some((session_id, archived)) = archive_session {
                     self.backend.send(Command::Archive {
@@ -761,40 +774,23 @@ impl App {
                             .unwrap_or_else(|| "connecting…".into());
                         ui.label(RichText::new(version).size(9.5).color(self.theme.dim));
                         if let Some(net) = self.sandbox_net.as_ref() {
-                            let color = if net.effective {
-                                self.theme.success
-                            } else {
-                                self.theme.danger
-                            };
-                            ui.label(
-                                RichText::new(crate::sandbox_net::headline(net))
-                                    .size(9.5)
-                                    .color(color),
-                            )
-                            .on_hover_text(crate::sandbox_net::describe(net));
-                            // What the backend can confine, which is independent
-                            // of the config switch above: on a platform without
-                            // isolation "net ●" only means the config allows it.
+                            // One token carries both facts: whether the config
+                            // lets the sandbox use the network, and what the
+                            // backend can actually isolate. The detail — the
+                            // disabling `path:line`, whether a restart is
+                            // needed, and each isolation dimension — lives in
+                            // the tooltip.
                             let iso = self.sandbox_iso;
-                            let iso_color = if iso.fs && iso.net {
-                                self.theme.success
-                            } else if iso.fs || iso.net {
-                                self.theme.warning
-                            } else {
-                                self.theme.danger
-                            };
                             ui.label(
-                                RichText::new(crate::sandbox_net::isolation_headline(iso))
+                                RichText::new(crate::sandbox_net::net_token(net, iso))
                                     .size(9.5)
-                                    .color(iso_color),
+                                    .color(crate::sandbox_net::net_token_color(
+                                        &self.theme,
+                                        net,
+                                        iso,
+                                    )),
                             )
-                            .on_hover_text(
-                                crate::sandbox_net::isolation_describe(
-                                    iso,
-                                    std::env::consts::OS,
-                                    eix_core::sandbox::unavailable_reason(),
-                                ),
-                            );
+                            .on_hover_text(crate::sandbox_net::net_tooltip(net, iso));
                         }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -1032,11 +1028,7 @@ impl App {
                     );
                     if self.terminal.running {
                         ui.spinner();
-                        ui.label(
-                            RichText::new("running")
-                                .size(10.5)
-                                .color(self.theme.warning),
-                        );
+                        ui.label(RichText::new("running").size(10.5).color(self.theme.warning));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui
@@ -1990,10 +1982,10 @@ impl App {
                     .color(self.theme.text),
             );
             ui.add_space(5.0);
-            ui.label(
-                RichText::new("Start a thread in a project, or pick one up below")
-                    .size(12.0)
-                    .color(self.theme.muted),
+            caption(
+                ui,
+                &self.theme,
+                "Start a thread in a project, or pick one up below",
             );
             ui.add_space(20.0);
             ui.horizontal(|ui| {
@@ -2069,14 +2061,12 @@ impl App {
             Some(Overlay::Palette(mut state)) => {
                 let mut chosen = None;
                 let mut keep = true;
-                egui::Window::new("Commands")
-                    .id(egui::Id::new("eix-palette"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::new(0.0, -60.0))
-                    .min_width(580.0)
-                    .max_height(470.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Commands",
+                    m("eix-palette", 580.0, 470.0),
+                    |ui| {
                         let response = ui.add(
                             TextEdit::singleline(&mut state.query)
                                 .hint_text("Type a command…")
@@ -2130,6 +2120,17 @@ impl App {
                                             ..Default::default()
                                         },
                                     );
+                                    // Every row names how to run it, so the
+                                    // palette is the single entry point.
+                                    job.append(
+                                        &format!("\n{}", command.keys),
+                                        0.0,
+                                        egui::TextFormat {
+                                            font_id: FontId::monospace(10.0),
+                                            color: self.theme.dim,
+                                            ..Default::default()
+                                        },
+                                    );
                                     if ui
                                         .add(
                                             Button::new(job)
@@ -2157,10 +2158,9 @@ impl App {
                         if enter && !matches.is_empty() {
                             chosen = Some(matches[state.selected].id);
                         }
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if let Some(id) = chosen {
                     keep = false;
                     self.run_command(id, "");
@@ -2172,14 +2172,12 @@ impl App {
             Some(Overlay::Models(mut state)) => {
                 let mut chosen: Option<Option<String>> = None;
                 let mut keep = true;
-                egui::Window::new("Models")
-                    .id(egui::Id::new("eix-models"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(640.0)
-                    .max_height(540.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Models",
+                    m("eix-models", 640.0, 540.0),
+                    |ui| {
                         let response = ui.add(
                             TextEdit::singleline(&mut state.query)
                                 .hint_text("Filter models…")
@@ -2323,10 +2321,9 @@ impl App {
                         if enter && !models.is_empty() {
                             chosen = Some(Some(models[state.selected].id.clone()));
                         }
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if let Some(model) = chosen {
                     keep = false;
                     if let Some(view) = self.current.as_ref() {
@@ -2346,12 +2343,12 @@ impl App {
             }
             Some(Overlay::Image(state)) => {
                 let mut keep = true;
-                egui::Window::new("Image")
-                    .id(egui::Id::new("eix-image-view"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Image",
+                    m("eix-image-view", 0.0, 0.0),
+                    |ui| {
                         let available = ui.ctx().screen_rect().size() * 0.82;
                         let size = crate::images::fit(state.size, available.x, available.y);
                         ui.add(egui::Image::new((state.id, size)));
@@ -2371,112 +2368,104 @@ impl App {
                                 }
                             });
                         });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if keep {
                     self.overlay = Some(Overlay::Image(state));
                 }
             }
-            Some(Overlay::Help) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::Help,
+            })) => {
                 let mut keep = true;
-                egui::Window::new("Help")
-                    .id(egui::Id::new("eix-help"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(660.0)
-                    .max_height(580.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("eix-help-scroll")
-                            .max_height(520.0)
-                            .show(ui, |ui| {
-                                help_section(
-                                    ui,
-                                    &self.theme,
-                                    "Global keys",
-                                    &[
-                                        ("Ctrl+P", "command palette"),
-                                        ("F1", "this help"),
-                                        ("Ctrl+N", "new thread"),
-                                        ("Ctrl+B", "toggle thread sidebar"),
-                                        ("Ctrl+/", "model picker"),
-                                        ("Ctrl+F", "search the transcript"),
-                                        ("Ctrl+I", "thread details"),
-                                        ("Ctrl+`", "terminal panel"),
-                                        ("Ctrl+,", "settings"),
-                                        ("Ctrl+1…9", "switch thread"),
-                                        ("Ctrl+.", "abort the running turn"),
-                                        ("Esc", "close overlay / leave the composer"),
-                                    ],
-                                );
-                                help_section(
-                                    ui,
-                                    &self.theme,
-                                    "Composer",
-                                    &[
-                                        ("Enter", "send"),
-                                        ("Shift+Enter", "newline"),
-                                        ("Ctrl+J", "newline"),
-                                        ("↑ / ↓", "previous prompt when empty"),
-                                        ("/", "command menu"),
-                                        ("drag & drop", "attach images"),
-                                        ("Ctrl+V", "attach an image from the clipboard"),
-                                    ],
-                                );
-                                help_section(
-                                    ui,
-                                    &self.theme,
-                                    "Thread actions",
-                                    &[
-                                        ("details", "workspace, worktree, todos and origin"),
-                                        ("diff", "uncommitted changes in the workspace"),
-                                        ("undo / redo", "roll turns and files back and forward"),
-                                        ("fork", "copy the conversation into a new thread"),
-                                        ("export", "portable JSON, saved under the data dir"),
-                                        ("worktree", "create or remove a git worktree"),
-                                        ("terminal", "run build, test and git commands"),
-                                        ("settings", "theme, text size and defaults"),
-                                    ],
-                                );
-                                help_section(
-                                    ui,
-                                    &self.theme,
-                                    "Cards",
-                                    &[
-                                        ("Allow once", "run the tool with selected hunks"),
-                                        ("Always", "remember the tool for this thread"),
-                                        ("Deny", "reject; an optional reason is sent"),
-                                        ("Answer", "answer every model question"),
-                                    ],
-                                );
-                            });
-                        ui.separator();
-                        ui.label(
-                            RichText::new("Same daemon, same threads, same events as the TUI.")
-                                .small()
-                                .color(self.theme.dim),
-                        );
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                modal(ctx, self.theme, "Help", m("eix-help", 660.0, 580.0), |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("eix-help-scroll")
+                        .max_height(520.0)
+                        .show(ui, |ui| {
+                            help_section(
+                                ui,
+                                &self.theme,
+                                "Global keys",
+                                &[
+                                    ("Ctrl+P", "command palette"),
+                                    ("F1", "this help"),
+                                    ("Ctrl+N", "new thread"),
+                                    ("Ctrl+B", "toggle thread sidebar"),
+                                    ("Ctrl+/", "model picker"),
+                                    ("Ctrl+F", "search the transcript"),
+                                    ("Ctrl+I", "thread details"),
+                                    ("Ctrl+`", "terminal panel"),
+                                    ("Ctrl+,", "settings"),
+                                    ("Ctrl+1…9", "switch thread"),
+                                    ("Ctrl+.", "abort the running turn"),
+                                    ("Esc", "close overlay / leave the composer"),
+                                ],
+                            );
+                            help_section(
+                                ui,
+                                &self.theme,
+                                "Composer",
+                                &[
+                                    ("Enter", "send"),
+                                    ("Shift+Enter", "newline"),
+                                    ("Ctrl+J", "newline"),
+                                    ("↑ / ↓", "previous prompt when empty"),
+                                    ("/", "command menu"),
+                                    ("drag & drop", "attach images"),
+                                    ("Ctrl+V", "attach an image from the clipboard"),
+                                ],
+                            );
+                            help_section(
+                                ui,
+                                &self.theme,
+                                "Thread actions",
+                                &[
+                                    ("details", "workspace, worktree, todos and origin"),
+                                    ("diff", "uncommitted changes in the workspace"),
+                                    ("undo / redo", "roll turns and files back and forward"),
+                                    ("fork", "copy the conversation into a new thread"),
+                                    ("export", "portable JSON, saved under the data dir"),
+                                    ("worktree", "create or remove a git worktree"),
+                                    ("terminal", "run build, test and git commands"),
+                                    ("settings", "theme, text size and defaults"),
+                                ],
+                            );
+                            help_section(
+                                ui,
+                                &self.theme,
+                                "Cards",
+                                &[
+                                    ("Allow once", "run the tool with selected hunks"),
+                                    ("Always", "remember the tool for this thread"),
+                                    ("Deny", "reject; an optional reason is sent"),
+                                    ("Answer", "answer every model question"),
+                                ],
+                            );
+                        });
+                    ui.separator();
+                    ui.label(
+                        RichText::new("Same daemon, same threads, same events as the TUI.")
+                            .small()
+                            .color(self.theme.dim),
+                    );
+                    keep &= !esc_pressed(ui);
+                });
                 if keep {
-                    self.overlay = Some(Overlay::Help);
+                    self.overlay = Some(SheetKind::Help.into());
                 }
             }
-            Some(Overlay::Context) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::Context,
+            })) => {
                 let mut keep = true;
-                egui::Window::new("Context")
-                    .id(egui::Id::new("eix-context"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(580.0)
-                    .max_height(500.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Context",
+                    m("eix-context", 580.0, 500.0),
+                    |ui| {
                         if let Some(context) =
                             self.current.as_ref().and_then(|view| view.context.as_ref())
                         {
@@ -2508,24 +2497,23 @@ impl App {
                                 keep = false;
                             }
                         });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if keep {
-                    self.overlay = Some(Overlay::Context);
+                    self.overlay = Some(SheetKind::Context.into());
                 }
             }
-            Some(Overlay::Details) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::Details,
+            })) => {
                 let mut keep = true;
-                egui::Window::new("Thread details")
-                    .id(egui::Id::new("eix-details"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(620.0)
-                    .max_height(540.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Thread details",
+                    m("eix-details", 620.0, 540.0),
+                    |ui| {
                         ScrollArea::vertical()
                             .id_salt("eix-details-scroll")
                             .max_height(430.0)
@@ -2551,22 +2539,21 @@ impl App {
                                 keep = false;
                             }
                         });
-                    });
+                    },
+                );
                 if keep {
-                    self.overlay = Some(Overlay::Details);
+                    self.overlay = Some(SheetKind::Details.into());
                 }
             }
             Some(Overlay::Diff(mut state)) => {
                 let mut keep = true;
                 let mut reload = false;
-                egui::Window::new("Workspace diff")
-                    .id(egui::Id::new("eix-diff"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(780.0)
-                    .max_height(660.0)
-                    .collapsible(false)
-                    .resizable(true)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Workspace diff",
+                    mr("eix-diff", 780.0, 660.0),
+                    |ui| {
                         ui.horizontal(|ui| {
                             if ui.selectable_label(!state.staged, "working tree").clicked() {
                                 state.staged = false;
@@ -2633,18 +2620,13 @@ impl App {
                             None => {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
-                                    ui.label(
-                                        RichText::new("loading diff…")
-                                            .size(12.0)
-                                            .color(self.theme.muted),
-                                    );
+                                    caption(ui, &self.theme, "loading diff…");
                                 });
                             }
                         }
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if reload {
                     if let Some(view) = self.current.as_ref() {
                         self.backend.send(Command::Diff {
@@ -2658,16 +2640,16 @@ impl App {
                     self.overlay = Some(Overlay::Diff(state));
                 }
             }
-            Some(Overlay::Export(state)) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::Export(state),
+            })) => {
                 let mut keep = true;
-                egui::Window::new("Export thread")
-                    .id(egui::Id::new("eix-export"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(760.0)
-                    .max_height(580.0)
-                    .collapsible(false)
-                    .resizable(true)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Export thread",
+                    mr("eix-export", 760.0, 580.0),
+                    |ui| {
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(
@@ -2722,27 +2704,28 @@ impl App {
                                         );
                                     });
                             });
-                        ui.separator();
                         if ui.button("Close").clicked()
                             || ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
                         {
                             keep = false;
                         }
-                    });
+                    },
+                );
                 if keep {
-                    self.overlay = Some(Overlay::Export(state));
+                    self.overlay = Some(SheetKind::Export(state).into());
                 }
             }
-            Some(Overlay::Fork(mut state)) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::Fork(mut state),
+            })) => {
                 let mut create = false;
                 let mut keep = true;
-                egui::Window::new("Fork thread")
-                    .id(egui::Id::new("eix-fork"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(520.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Fork thread",
+                    m("eix-fork", 520.0, 0.0),
+                    |ui| {
                         ui.label(
                             RichText::new(
                                 "Copy this conversation into a new thread. The workspace is shared unless you ask for a worktree.",
@@ -2767,8 +2750,7 @@ impl App {
                             if ui
                                 .add(
                                     Button::new(
-                                        RichText::new("Create fork")
-                                            .color(self.theme.accent_text),
+                                        RichText::new("Create fork").color(self.theme.accent_text),
                                     )
                                     .fill(self.theme.accent),
                                 )
@@ -2785,10 +2767,9 @@ impl App {
                         if enter {
                             create = true;
                         }
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if create {
                     if let Some(view) = self.current.as_ref() {
                         let name = state.name.trim();
@@ -2801,143 +2782,126 @@ impl App {
                         self.set_notice("forking thread…");
                     }
                 } else if keep {
-                    self.overlay = Some(Overlay::Fork(state));
+                    self.overlay = Some(SheetKind::Fork(state).into());
                 }
             }
-            Some(Overlay::Delete(session_id)) => {
+            Some(Overlay::Confirm(ConfirmState { mut kind })) => {
                 let mut keep = true;
                 let mut confirm = false;
-                egui::Window::new("Delete thread")
-                    .id(egui::Id::new("eix-delete"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(430.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        let name = self
+                // The three confirmations differ only in their question, their
+                // body and the verb on the button, so they share one frame.
+                let (title, id, width, verb) = match &kind {
+                    ConfirmKind::Delete(_) => ("Delete thread", "eix-delete", 430.0, "Delete"),
+                    ConfirmKind::DeleteProject(_) => (
+                        "Delete project",
+                        "eix-delete-project",
+                        460.0,
+                        "Forget project",
+                    ),
+                    ConfirmKind::WorktreeRemove(_) => {
+                        ("Remove worktree", "eix-worktree-remove", 500.0, "Remove")
+                    }
+                };
+                modal(ctx, self.theme, title, m(id, width, 0.0), |ui| {
+                    let question = match &kind {
+                        ConfirmKind::Delete(id) => self
                             .sessions
                             .iter()
-                            .find(|session| session.id == session_id)
-                            .map(|session| session.name.clone())
-                            .unwrap_or_else(|| session_id.clone());
-                        ui.label(
-                            RichText::new(format!("Delete “{name}”?"))
-                                .size(14.0)
-                                .color(self.theme.text),
-                        );
-                        ui.label(
-                            RichText::new(
-                                "Removes this thread and its event log from the daemon. Files in the workspace are untouched.",
-                            )
-                            .size(11.5)
-                            .color(self.theme.muted),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Delete")
-                                            .color(Color32::WHITE),
-                                    )
-                                    .fill(self.theme.danger),
-                                )
-                                .clicked()
-                            {
-                                confirm = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                        });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
-                if confirm {
-                    self.backend.send(Command::Delete(session_id.clone()));
-                    self.sessions.retain(|session| session.id != session_id);
-                    // Drop the deleted thread's draft and attachments too: the
-                    // next thread is selected automatically, and a leftover
-                    // composer would send them to the wrong one.
-                    self.forget_session_draft(&session_id);
-                    self.set_notice("thread deleted");
-                } else if keep {
-                    self.overlay = Some(Overlay::Delete(session_id));
-                }
-            }
-            Some(Overlay::DeleteProject(project_id)) => {
-                let mut keep = true;
-                let mut confirm = false;
-                egui::Window::new("Delete project")
-                    .id(egui::Id::new("eix-delete-project"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(460.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        let name = self
+                            .find(|session| session.id == *id)
+                            .map(|session| format!("Delete \u{201c}{}\u{201d}?", session.name))
+                            .unwrap_or_else(|| format!("Delete \u{201c}{id}\u{201d}?")),
+                        ConfirmKind::DeleteProject(id) => self
                             .projects
                             .iter()
-                            .find(|project| project.id == project_id)
-                            .map(|project| project.name.clone())
-                            .unwrap_or_else(|| project_id.clone());
-                        ui.label(
-                            RichText::new(format!("Forget project “{name}”?"))
-                                .size(14.0)
-                                .color(self.theme.text),
+                            .find(|project| project.id == *id)
+                            .map(|project| {
+                                format!("Forget project \u{201c}{}\u{201d}?", project.name)
+                            })
+                            .unwrap_or_else(|| format!("Forget project \u{201c}{id}\u{201d}?")),
+                        ConfirmKind::WorktreeRemove(state) => {
+                            format!("Remove worktree {}?", state.name)
+                        }
+                    };
+                    let body = match &kind {
+                        ConfirmKind::Delete(_) => {
+                            "Removes this thread and its event log from the daemon. Files in the \
+                             workspace are untouched."
+                        }
+                        ConfirmKind::DeleteProject(_) => {
+                            "Only the project grouping and its routing metadata are removed. \
+                             Threads, event logs and every file in the workspace stay; the threads \
+                             simply fall back to their folder."
+                        }
+                        ConfirmKind::WorktreeRemove(_) => {
+                            "The session and its history stay. Uncommitted files in the worktree \
+                             are only discarded when force is enabled."
+                        }
+                    };
+                    ui.label(RichText::new(question).size(14.0).color(self.theme.text));
+                    ui.label(RichText::new(body).size(11.5).color(self.theme.muted));
+                    ui.add_space(8.0);
+                    if let ConfirmKind::WorktreeRemove(state) = &mut kind {
+                        ui.checkbox(
+                            &mut state.force,
+                            "Force removal (discard uncommitted files)",
                         );
-                        ui.add_space(2.0);
-                        ui.label(
-                            RichText::new(
-                                "Only the project grouping and its routing metadata are removed. \
-                                 Threads, event logs and every file in the workspace stay; the \
-                                 threads simply fall back to their folder.",
-                            )
-                            .size(11.5)
-                            .color(self.theme.muted),
-                        );
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Forget project").color(Color32::WHITE),
-                                    )
+                        ui.add_space(8.0);
+                    }
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                Button::new(RichText::new(verb).color(Color32::WHITE))
                                     .fill(self.theme.danger),
-                                )
-                                .clicked()
-                            {
-                                confirm = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                        });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
+                            )
+                            .clicked()
+                        {
+                            confirm = true;
+                        }
+                        if ui.button("Cancel").clicked() {
                             keep = false;
                         }
                     });
+                    keep &= !esc_pressed(ui);
+                });
                 if confirm {
-                    self.projects.retain(|project| project.id != project_id);
-                    self.collapsed_projects.remove(&project_id);
-                    self.backend
-                        .send(Command::DeleteProject(project_id.clone()));
-                    self.set_notice("removing project…");
+                    match &kind {
+                        ConfirmKind::Delete(id) => {
+                            self.backend.send(Command::Delete(id.clone()));
+                            self.sessions.retain(|session| session.id != *id);
+                            // The next thread is selected automatically; drop the
+                            // removed thread's composer so its draft cannot follow.
+                            self.forget_session_draft(id);
+                            self.set_notice("thread deleted");
+                        }
+                        ConfirmKind::DeleteProject(id) => {
+                            self.projects.retain(|project| project.id != *id);
+                            self.collapsed_projects.remove(id);
+                            self.backend.send(Command::DeleteProject(id.clone()));
+                            self.set_notice("removing project\u{2026}");
+                        }
+                        ConfirmKind::WorktreeRemove(state) => {
+                            self.backend.send(Command::WorktreeRemove {
+                                session_id: state.session_id.clone(),
+                                force: state.force,
+                            });
+                            self.set_notice("removing worktree\u{2026}");
+                        }
+                    }
                 } else if keep {
-                    self.overlay = Some(Overlay::DeleteProject(project_id));
+                    self.overlay = Some(kind.into());
                 }
             }
-            Some(Overlay::NewSession(mut state)) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::NewSession(mut state),
+            })) => {
                 let mut create = false;
                 let mut keep = true;
-                egui::Window::new("New thread")
-                    .id(egui::Id::new("eix-new-session"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(520.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "New thread",
+                    m("eix-new-session", 520.0, 0.0),
+                    |ui| {
                         ui.label(RichText::new("Name").small().color(self.theme.muted));
                         let response = ui.add(
                             TextEdit::singleline(&mut state.name)
@@ -3011,15 +2975,14 @@ impl App {
                         if enter {
                             create = true;
                         }
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if create {
                     let cwd = std::path::PathBuf::from(state.cwd.trim());
                     if !cwd.is_dir() {
                         self.set_error(format!("not a directory: {}", cwd.display()));
-                        self.overlay = Some(Overlay::NewSession(state));
+                        self.overlay = Some(SheetKind::NewSession(state).into());
                     } else {
                         self.new_cwd = cwd.clone();
                         self.pending_create = true;
@@ -3035,21 +2998,21 @@ impl App {
                         self.set_notice("creating thread…");
                     }
                 } else if keep {
-                    self.overlay = Some(Overlay::NewSession(state));
+                    self.overlay = Some(SheetKind::NewSession(state).into());
                 }
             }
-            Some(Overlay::OpenProject(mut state)) => {
+            Some(Overlay::Sheet(SheetState {
+                kind: SheetKind::OpenProject(mut state),
+            })) => {
                 let mut keep = true;
                 let mut navigate: Option<std::path::PathBuf> = None;
                 let mut start_thread = false;
-                egui::Window::new("Open project folder")
-                    .id(egui::Id::new("eix-open-project"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(560.0)
-                    .max_height(540.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Open project folder",
+                    m("eix-open-project", 560.0, 540.0),
+                    |ui| {
                         ui.horizontal(|ui| {
                             if ui
                                 .add(Button::new(RichText::new("↑").size(13.0)).frame(false))
@@ -3161,10 +3124,9 @@ impl App {
                                     .color(self.theme.dim),
                             );
                         });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if start_thread {
                     self.open_new_session_in(state.path.display().to_string(), false);
                 } else if let Some(path) = navigate {
@@ -3173,70 +3135,9 @@ impl App {
                     // state in hand instead.
                     state.path = path;
                     state.refresh();
-                    self.overlay = Some(Overlay::OpenProject(state));
+                    self.overlay = Some(SheetKind::OpenProject(state).into());
                 } else if keep {
-                    self.overlay = Some(Overlay::OpenProject(state));
-                }
-            }
-            Some(Overlay::WorktreeRemove(mut state)) => {
-                let mut remove = false;
-                let mut keep = true;
-                egui::Window::new("Remove worktree")
-                    .id(egui::Id::new("eix-worktree-remove"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(500.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
-                        ui.label(
-                            RichText::new(format!("Remove worktree {}?", state.name))
-                                .size(14.0)
-                                .strong()
-                                .color(self.theme.text),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(
-                                "The session and its history stay. Uncommitted files in the \
-                                 worktree are only discarded when force is enabled.",
-                            )
-                            .size(11.5)
-                            .color(self.theme.muted),
-                        );
-                        ui.add_space(6.0);
-                        ui.checkbox(
-                            &mut state.force,
-                            "Force removal (discard uncommitted files)",
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    Button::new(
-                                        RichText::new("Remove").color(self.theme.accent_text),
-                                    )
-                                    .fill(self.theme.danger),
-                                )
-                                .clicked()
-                            {
-                                remove = true;
-                            }
-                            if ui.button("Cancel").clicked() {
-                                keep = false;
-                            }
-                        });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
-                if remove {
-                    self.backend.send(Command::WorktreeRemove {
-                        session_id: state.session_id,
-                        force: state.force,
-                    });
-                    self.set_notice("removing worktree…");
-                } else if keep {
-                    self.overlay = Some(Overlay::WorktreeRemove(state));
+                    self.overlay = Some(SheetKind::OpenProject(state).into());
                 }
             }
             Some(Overlay::Settings(mut state)) => {
@@ -3244,23 +3145,19 @@ impl App {
                 let mut dirty = false;
                 let mut zoom = state.zoom;
                 let mut transcript = state.transcript_scale;
-                egui::Window::new("Settings")
-                    .id(egui::Id::new("eix-settings"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(620.0)
-                    .max_height(620.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    "Settings",
+                    m("eix-settings", 620.0, 620.0),
+                    |ui| {
                         ScrollArea::vertical()
                             .id_salt("eix-settings-scroll")
                             .max_height(540.0)
                             .show(ui, |ui| {
                                 settings_heading(ui, &self.theme, "Appearance");
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Theme").size(12.0).color(self.theme.muted),
-                                    );
+                                    caption(ui, &self.theme, "Theme");
                                     for name in ["light", "dark"] {
                                         let active = self.theme.name() == name;
                                         if ui
@@ -3279,11 +3176,7 @@ impl App {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Text size")
-                                            .size(12.0)
-                                            .color(self.theme.muted),
-                                    );
+                                    caption(ui, &self.theme, "Text size");
                                     ui.add(
                                         egui::Slider::new(&mut zoom, 0.8..=1.4)
                                             .step_by(0.05)
@@ -3294,11 +3187,7 @@ impl App {
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Conversation size")
-                                            .size(12.0)
-                                            .color(self.theme.muted),
-                                    );
+                                    caption(ui, &self.theme, "Conversation size");
                                     ui.add(
                                         egui::Slider::new(&mut transcript, 0.8..=1.8)
                                             .step_by(0.05)
@@ -3339,11 +3228,7 @@ impl App {
                                 ui.add_space(6.0);
                                 settings_heading(ui, &self.theme, "Defaults");
                                 ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Model for new threads")
-                                            .size(12.0)
-                                            .color(self.theme.muted),
-                                    );
+                                    caption(ui, &self.theme, "Model for new threads");
                                     ui.add(
                                         TextEdit::singleline(&mut state.default_model)
                                             .hint_text("daemon default")
@@ -3477,10 +3362,9 @@ impl App {
                                     .color(self.theme.dim),
                             );
                         });
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if (zoom - self.zoom).abs() > f32::EPSILON {
                     self.set_zoom(zoom, ctx);
                     state.zoom = zoom;
@@ -3511,13 +3395,12 @@ impl App {
             Some(Overlay::TextPrompt(mut state)) => {
                 let mut accept = false;
                 let mut keep = true;
-                egui::Window::new(&state.title)
-                    .id(egui::Id::new("eix-text-prompt"))
-                    .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                    .min_width(500.0)
-                    .collapsible(false)
-                    .resizable(false)
-                    .show(ctx, |ui| {
+                modal(
+                    ctx,
+                    self.theme,
+                    &state.title,
+                    m("eix-text-prompt", 500.0, 0.0),
+                    |ui| {
                         let response = ui.add(
                             TextEdit::singleline(&mut state.value).desired_width(f32::INFINITY),
                         );
@@ -3543,10 +3426,9 @@ impl App {
                         if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)) {
                             accept = true;
                         }
-                        if ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape)) {
-                            keep = false;
-                        }
-                    });
+                        keep &= !esc_pressed(ui);
+                    },
+                );
                 if accept {
                     keep = false;
                     let value = state.value.trim().to_string();
@@ -3925,6 +3807,69 @@ fn status_color(theme: &Theme, status: SessionStatus) -> Color32 {
         SessionStatus::Error => theme.danger,
         SessionStatus::Paused => theme.muted,
     }
+}
+
+/// The one window frame every overlay shares.
+///
+/// Chrome in one place is what keeps eight surfaces looking like one product:
+/// same anchor, same title row, one border, close on Escape.
+struct ModalSpec {
+    id: &'static str,
+    width: f32,
+    height: f32,
+    resizable: bool,
+}
+
+/// A fixed-size modal, the common case.
+fn m(id: &'static str, width: f32, height: f32) -> ModalSpec {
+    ModalSpec {
+        id,
+        width,
+        height,
+        resizable: false,
+    }
+}
+
+/// A modal the user may resize (the diff and export sheets).
+fn mr(id: &'static str, width: f32, height: f32) -> ModalSpec {
+    ModalSpec {
+        id,
+        width,
+        height,
+        resizable: true,
+    }
+}
+
+fn modal(
+    ctx: &egui::Context,
+    theme: Theme,
+    title: &str,
+    spec: ModalSpec,
+    body: impl FnOnce(&mut Ui),
+) {
+    egui::Window::new(title)
+        .id(egui::Id::new(spec.id))
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .min_width(spec.width)
+        .max_height(spec.height)
+        .collapsible(false)
+        .resizable(spec.resizable)
+        .frame(
+            Frame::window(&ctx.style())
+                .stroke(Stroke::new(1.0_f32, theme.border))
+                .inner_margin(Margin::same(12)),
+        )
+        .show(ctx, body);
+}
+
+/// `Esc` closes the surface this frame.
+fn esc_pressed(ui: &mut Ui) -> bool {
+    ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Escape))
+}
+
+/// One muted caption line; the row label every field and section uses.
+fn caption(ui: &mut Ui, theme: &Theme, text: &str) {
+    ui.label(RichText::new(text).size(12.0).color(theme.muted));
 }
 
 fn status_pill(ui: &mut Ui, theme: &Theme, status: SessionStatus) -> egui::Response {

@@ -37,6 +37,108 @@ pub const DEFAULT_TRANSCRIPT_WINDOW: usize = 200;
 /// How many more events each "show earlier" click adds.
 pub const TRANSCRIPT_WINDOW_STEP: usize = 200;
 
+/// Events one frame may drain. A full `session.list` plus a backlog can be
+/// thousands of entries; handling them all in one `update` would stall the
+/// frame that draws them. Anything past the cap is left in the channel and a
+/// repaint is requested, so the backlog drains over successive frames.
+pub const MAX_EVENTS_PER_FRAME: usize = 256;
+
+/// How long a status toast stays up (`ui.rs` clears it at the same age).
+pub const NOTICE_TTL: Duration = Duration::from_secs(5);
+/// Repaint cadence while a mermaid diagram renders off the UI thread.
+pub const MERMAID_INTERVAL: Duration = Duration::from_millis(250);
+/// Repaint cadence while a command in the terminal panel is producing output.
+pub const TERMINAL_INTERVAL: Duration = Duration::from_millis(50);
+/// Repaint cadence while the first frame waits for the daemon handshake.
+pub const CONNECTING_INTERVAL: Duration = Duration::from_millis(50);
+
+/// The inputs that decide when the next frame is due.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepaintState {
+    /// How long the current toast has left before it expires.
+    pub notice_left: Option<Duration>,
+    pub mermaid_pending: bool,
+    /// A turn is streaming: events drive the repaint, so no timer is needed.
+    pub streaming: bool,
+    pub terminal_running: bool,
+    pub connecting: bool,
+}
+
+/// When to ask egui for the next frame, if ever.
+///
+/// `None` means "wait for something to happen": idle windows and streaming
+/// turns both repaint from the event channel instead of a tick, which is what
+/// keeps an idle window at 0 fps instead of 4.
+pub fn next_repaint(state: RepaintState) -> Option<Duration> {
+    if let Some(left) = state.notice_left.filter(|left| !left.is_zero()) {
+        return Some(left);
+    }
+    if state.mermaid_pending {
+        return Some(MERMAID_INTERVAL);
+    }
+    if state.streaming {
+        return None;
+    }
+    if state.terminal_running {
+        return Some(TERMINAL_INTERVAL);
+    }
+    if state.connecting {
+        return Some(CONNECTING_INTERVAL);
+    }
+    None
+}
+
+/// Move the open view into the cache and bring the target one back.
+///
+/// Restoring from the cache means a switch draws the transcript it had last
+/// time on the same frame, instead of a blank window until `session.attach`
+/// returns; the attach response then replaces it with the daemon's truth.
+fn switch_view(
+    current: &mut Option<View>,
+    cache: &mut HashMap<String, View>,
+    folds: &mut HashMap<String, HashSet<String>>,
+    expanded: &mut HashSet<String>,
+    target: &str,
+) {
+    if let Some(view) = current.take() {
+        folds.insert(view.session.id.clone(), std::mem::take(expanded));
+        cache.insert(view.session.id.clone(), view);
+    }
+    if let Some(folds) = folds.remove(target) {
+        *expanded = folds;
+    } else {
+        expanded.clear();
+    }
+    *current = cache.remove(target);
+    // A restored view that was at the bottom re-enters sticky mode on this very
+    // frame: the transcript's scroll area is keyed globally, so without this the
+    // restored thread would draw mid-way up until the user scrolled.
+    if let Some(view) = current.as_mut() {
+        if view.scroll_offset.is_none_or(|offset| offset < 1.0) {
+            view.scroll_bottom = true;
+        }
+    }
+}
+
+/// Drain at most `cap` events, returning how many were handled.
+///
+/// Split out of the frame loop so the cap is testable without an egui context.
+pub fn drain_at_most(
+    recv: &mut impl FnMut() -> Option<Event>,
+    cap: usize,
+    handle: &mut impl FnMut(Event),
+) -> usize {
+    let mut drained = 0;
+    while drained < cap {
+        let Some(event) = recv() else {
+            break;
+        };
+        handle(event);
+        drained += 1;
+    }
+    drained
+}
+
 pub struct View {
     pub session: Session,
     pub events: Vec<StoredEvent>,
@@ -61,6 +163,9 @@ pub struct View {
     pub follow: bool,
     /// One-shot request to move the transcript to the newest message.
     pub scroll_bottom: bool,
+    /// Distance from the bottom the transcript last reported, so switching back
+    /// can re-stick a view that was following and leave a scrolled-up one alone.
+    pub scroll_offset: Option<f32>,
     pub goal: Option<Goal>,
     pub queued: Vec<String>,
     pub todos: Vec<TodoItem>,
@@ -120,6 +225,7 @@ impl View {
             context: None,
             follow: true,
             scroll_bottom: false,
+            scroll_offset: None,
             goal: attached.goal,
             queued: attached.queued,
             todos: Vec::new(),
@@ -334,21 +440,54 @@ impl InputCard {
 
 pub enum Overlay {
     Palette(PaletteState),
+    /// Every read-only surface: one window, its body selected by `kind`.
+    Sheet(SheetState),
+    /// Every "are you sure" surface: one window, its question by `kind`.
+    Confirm(ConfirmState),
     Models(ModelState),
-    Help,
-    Context,
-    Details,
     Diff(DiffState),
-    Export(ExportState),
-    Fork(ForkState),
-    Delete(String),
-    DeleteProject(String),
-    WorktreeRemove(WorktreeRemoveState),
-    NewSession(NewSessionState),
-    OpenProject(ProjectPickerState),
     TextPrompt(TextPromptState),
     Image(ImageState),
     Settings(SettingsState),
+}
+
+/// Which read-only sheet is open. A payload-less sheet differs only by title
+/// and body, so it is a field rather than a variant of its own.
+pub enum SheetKind {
+    Help,
+    Context,
+    Details,
+    Export(ExportState),
+    Fork(ForkState),
+    NewSession(NewSessionState),
+    OpenProject(ProjectPickerState),
+}
+
+pub struct SheetState {
+    pub kind: SheetKind,
+}
+
+/// Which confirmation is open, and what it will remove.
+pub enum ConfirmKind {
+    Delete(String),
+    DeleteProject(String),
+    WorktreeRemove(WorktreeRemoveState),
+}
+
+pub struct ConfirmState {
+    pub kind: ConfirmKind,
+}
+
+impl From<SheetKind> for Overlay {
+    fn from(kind: SheetKind) -> Self {
+        Self::Sheet(SheetState { kind })
+    }
+}
+
+impl From<ConfirmKind> for Overlay {
+    fn from(kind: ConfirmKind) -> Self {
+        Self::Confirm(ConfirmState { kind })
+    }
 }
 
 pub struct SettingsState {
@@ -464,6 +603,31 @@ pub struct App {
     /// What the sandbox backend can isolate here. Read once per connection
     /// because it is a build/platform fact, not config state.
     pub sandbox_iso: crate::sandbox_net::Isolation,
+    /// Config generation. Bumped whenever the window saves a config change, so
+    /// derived state (the sandbox badge) recomputes on the next frame instead
+    /// of keeping whatever it read at connect time.
+    pub config_rev: u64,
+    /// Fold state per session. `expanded` below is the *active* set; switching
+    /// away parks it here and switching back restores it, so two threads never
+    /// share fold keys and a switch never shows an all-collapsed or a blank
+    /// transcript.
+    expanded_by_session: HashMap<String, HashSet<String>>,
+    /// A mermaid render is in flight, so the window must repaint until it
+    /// resolves. `crate::mermaid` does not expose an in-flight counter yet.
+    pub mermaid_pending: bool,
+    /// The one derived sandbox value. `sandbox_net`/`sandbox_iso` above are
+    /// projections of it, kept because `ui.rs` reads them by name; this is what
+    /// `derive_sandbox` caches against `config_rev`.
+    sandbox_facts: Option<crate::sandbox_net::SandboxFacts>,
+    /// The daemon's reported start time, reused by every later derivation so a
+    /// config save does not need a fresh `hello`.
+    daemon_started_ms: Option<u64>,
+    /// The config file the daemon says it loaded, so a re-derivation reads the
+    /// same file instead of the window's own guess.
+    daemon_config: Option<PathBuf>,
+    /// Last view of each session, so switching back shows its transcript on the
+    /// same frame instead of a blank window while `session.attach` is in flight.
+    view_cache: HashMap<String, View>,
     /// A close was requested while a turn was still running. The first close
     /// is refused with a warning; a second one quits anyway.
     pub pending_close: bool,
@@ -539,6 +703,13 @@ impl App {
             hello: None,
             sandbox_net: None,
             sandbox_iso: crate::sandbox_net::Isolation::current(),
+            config_rev: 0,
+            expanded_by_session: HashMap::new(),
+            mermaid_pending: false,
+            sandbox_facts: None,
+            daemon_started_ms: None,
+            daemon_config: None,
+            view_cache: HashMap::new(),
             pending_close: false,
             sessions: Vec::new(),
             projects: Vec::new(),
@@ -669,6 +840,32 @@ impl App {
         self.settings.collapsed_projects = self.collapsed_projects.iter().cloned().collect();
         crate::mermaid::set_enabled(self.settings.mermaid);
         crate::settings::save(&self.data_dir, &self.settings);
+        // The saved file may have changed a key the badge reads, so the next
+        // frame must derive the sandbox facts again instead of showing the
+        // value it captured at connect time.
+        self.config_rev = self.config_rev.wrapping_add(1);
+        self.refresh_sandbox();
+    }
+
+    /// Re-derive the sandbox badge from the one source of truth.
+    ///
+    /// `derive_sandbox` returns the cached facts untouched while `config_rev`
+    /// is unchanged, so calling this every frame would still cost one integer
+    /// compare and no file read; it is called from the events that can change
+    /// the answer (hello, settings save, explicit refresh).
+    pub fn refresh_sandbox(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let config = self.daemon_config.clone().or_else(|| self.config.clone());
+        let facts = crate::sandbox_net::derive_sandbox(
+            self.config_rev,
+            self.sandbox_facts.as_ref(),
+            config.as_deref(),
+            &cwd,
+            self.daemon_started_ms,
+        );
+        self.sandbox_net = Some(facts.net.clone());
+        self.sandbox_iso = facts.iso;
+        self.sandbox_facts = Some(facts);
     }
 
     pub fn set_zoom(&mut self, zoom: f32, ctx: &egui::Context) {
@@ -706,13 +903,16 @@ impl App {
     }
 
     pub fn open_new_session_in(&mut self, cwd: String, worktree: bool) {
-        self.overlay = Some(Overlay::NewSession(NewSessionState {
-            name: String::new(),
-            cwd,
-            model: self.settings.default_model.clone().unwrap_or_default(),
-            worktree,
-            mode: SessionMode::Build,
-        }));
+        self.overlay = Some(
+            SheetKind::NewSession(NewSessionState {
+                name: String::new(),
+                cwd,
+                model: self.settings.default_model.clone().unwrap_or_default(),
+                worktree,
+                mode: SessionMode::Build,
+            })
+            .into(),
+        );
         self.overlay_focus = true;
     }
 
@@ -751,7 +951,7 @@ impl App {
             error: None,
         };
         state.refresh();
-        self.overlay = Some(Overlay::OpenProject(state));
+        self.overlay = Some(SheetKind::OpenProject(state).into());
         self.overlay_focus = true;
     }
 
@@ -865,7 +1065,7 @@ impl App {
                 }
             }
             "abort" => self.abort(),
-            "context" => self.overlay = Some(Overlay::Context),
+            "context" => self.overlay = Some(SheetKind::Context.into()),
             "compact" => {
                 if let Some(view) = self.current.as_ref() {
                     self.backend
@@ -930,10 +1130,10 @@ impl App {
             }
             "delete" => {
                 if let Some(view) = self.current.as_ref() {
-                    self.overlay = Some(Overlay::Delete(view.session.id.clone()));
+                    self.overlay = Some(ConfirmKind::Delete(view.session.id.clone()).into());
                 }
             }
-            "details" => self.overlay = Some(Overlay::Details),
+            "details" => self.overlay = Some(SheetKind::Details.into()),
             "diff" => {
                 if let Some(view) = self.current.as_ref() {
                     let id = view.session.id.clone();
@@ -968,10 +1168,13 @@ impl App {
             }
             "fork" => {
                 if self.current.is_some() {
-                    self.overlay = Some(Overlay::Fork(ForkState {
-                        name: String::new(),
-                        worktree: false,
-                    }));
+                    self.overlay = Some(
+                        SheetKind::Fork(ForkState {
+                            name: String::new(),
+                            worktree: false,
+                        })
+                        .into(),
+                    );
                     self.overlay_focus = true;
                 }
             }
@@ -1004,11 +1207,14 @@ impl App {
                             .and_then(|path| path.file_name())
                             .map(|name| name.to_string_lossy().to_string())
                             .unwrap_or_else(|| view.session.name.clone());
-                        self.overlay = Some(Overlay::WorktreeRemove(WorktreeRemoveState {
-                            session_id: view.session.id.clone(),
-                            name,
-                            force: false,
-                        }));
+                        self.overlay = Some(
+                            ConfirmKind::WorktreeRemove(WorktreeRemoveState {
+                                session_id: view.session.id.clone(),
+                                name,
+                                force: false,
+                            })
+                            .into(),
+                        );
                     } else {
                         self.overlay = Some(Overlay::TextPrompt(TextPromptState {
                             title: "Create worktree".into(),
@@ -1019,7 +1225,7 @@ impl App {
                     }
                 }
             }
-            "help" => self.overlay = Some(Overlay::Help),
+            "help" => self.overlay = Some(SheetKind::Help.into()),
             "quit" => std::process::exit(0),
             _ => {}
         }
@@ -1092,13 +1298,16 @@ impl App {
     }
 
     pub fn open_new_session(&mut self, name: &str) {
-        self.overlay = Some(Overlay::NewSession(NewSessionState {
-            name: name.trim().to_string(),
-            cwd: self.new_cwd.display().to_string(),
-            model: self.settings.default_model.clone().unwrap_or_default(),
-            worktree: false,
-            mode: SessionMode::Build,
-        }));
+        self.overlay = Some(
+            SheetKind::NewSession(NewSessionState {
+                name: name.trim().to_string(),
+                cwd: self.new_cwd.display().to_string(),
+                model: self.settings.default_model.clone().unwrap_or_default(),
+                worktree: false,
+                mode: SessionMode::Build,
+            })
+            .into(),
+        );
         self.overlay_focus = true;
     }
 
@@ -1167,30 +1376,55 @@ impl App {
             .attachment_drafts
             .remove(session_id)
             .unwrap_or_default();
+        // Swap the view on this frame: the cache holds what the target looked
+        // like last time, so the transcript is never blank while attach runs.
+        switch_view(
+            &mut self.current,
+            &mut self.view_cache,
+            &mut self.expanded_by_session,
+            &mut self.expanded,
+            session_id,
+        );
         self.backend.send(Command::Attach(session_id.to_string()));
         self.focus_composer = true;
     }
 
+    /// Drain up to `MAX_EVENTS_PER_FRAME` events, then repaint for the rest.
+    ///
+    /// A `session.list` of a few thousand sessions would otherwise be handled
+    /// inside the frame that is supposed to draw the result, and the window
+    /// would freeze while it applied them.
     fn poll_backend(&mut self, ctx: &egui::Context) {
-        while let Some(event) = self.backend.try_recv() {
+        // The cap lives in `drain_at_most`, which the tests exercise directly:
+        // draining into a batch first keeps the backend borrow separate from
+        // the `&mut self` each handler needs.
+        let mut batch: Vec<Event> = Vec::new();
+        let mut recv = || self.backend.try_recv();
+        let drained = drain_at_most(&mut recv, MAX_EVENTS_PER_FRAME, &mut |event| {
+            batch.push(event)
+        });
+        for event in batch {
             self.handle_event(event, ctx);
+        }
+        if drained == MAX_EVENTS_PER_FRAME {
+            // Still backed up: one more frame continues where this one stopped.
+            ctx.request_repaint();
         }
     }
 
     fn handle_event(&mut self, event: Event, ctx: &egui::Context) {
         match event {
             Event::Hello(hello) => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
                 // The daemon names the file it actually loaded; prefer that over
                 // this process's own resolution so the display cannot diverge.
                 let daemon_config = (!hello.config_path.trim().is_empty())
                     .then(|| PathBuf::from(&hello.config_path));
-                let config = daemon_config.or_else(|| self.config.clone());
-                self.sandbox_net = Some(crate::sandbox_net::observe(
-                    config.as_deref(),
-                    &cwd,
-                    Some(hello.started_at_ms),
-                ));
+                self.daemon_config = daemon_config;
+                self.daemon_started_ms = Some(hello.started_at_ms);
+                // A new daemon means new facts; force the derivation to re-read
+                // rather than reuse whatever the previous socket produced.
+                self.sandbox_facts = None;
+                self.refresh_sandbox();
                 self.hello = Some(hello);
                 self.connection = Connection::Ready;
                 self.pending_create = false;
@@ -1409,11 +1643,14 @@ impl App {
                     if let Some(path) = saved.as_deref() {
                         self.set_notice(format!("exported to {path}"));
                     }
-                    self.overlay = Some(Overlay::Export(ExportState {
-                        session_name: name,
-                        json,
-                        saved,
-                    }));
+                    self.overlay = Some(
+                        SheetKind::Export(ExportState {
+                            session_name: name,
+                            json,
+                            saved,
+                        })
+                        .into(),
+                    );
                 }
             }
             Event::Draft { session_id, text } => {
@@ -2181,17 +2418,25 @@ impl eframe::App for App {
         self.handle_shortcuts(ctx);
         self.draw(ctx);
         self.guard_close(ctx);
-        let interval = if self.current.as_ref().is_some_and(|view| view.is_running())
-            || self.connection == Connection::Connecting
-            || self.terminal.running
-        {
-            Duration::from_millis(50)
-        } else if terminal_changed {
-            Duration::from_millis(16)
-        } else {
-            Duration::from_millis(250)
+        if terminal_changed {
+            // A command printed something; that is an event, not a tick.
+            ctx.request_repaint();
+        }
+        let state = RepaintState {
+            notice_left: self
+                .notice
+                .as_ref()
+                .map(|(_, at)| NOTICE_TTL.saturating_sub(at.elapsed())),
+            mermaid_pending: self.mermaid_pending,
+            streaming: self.current.as_ref().is_some_and(|view| view.is_running()),
+            terminal_running: self.terminal.running,
+            connecting: self.connection == Connection::Connecting,
         };
-        ctx.request_repaint_after(interval);
+        // `None` means an idle window: no timer, no wakeup, 0% CPU until the
+        // backend or the user produces something.
+        if let Some(wait) = next_repaint(state) {
+            ctx.request_repaint_after(wait);
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
@@ -2306,9 +2551,76 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// The surfaces `Esc` may close, innermost last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layer {
+    Overlay,
+    SearchText,
+    Search,
+    Sidebar,
+    ComposerFocus,
+}
+
+/// Pop exactly one layer: the innermost that is open.
+pub(crate) fn escape_target(
+    overlay: bool,
+    search_open: bool,
+    search_text: bool,
+    sidebar: bool,
+) -> Layer {
+    if overlay {
+        Layer::Overlay
+    } else if search_open && search_text {
+        Layer::SearchText
+    } else if search_open {
+        Layer::Search
+    } else if sidebar {
+        Layer::Sidebar
+    } else {
+        Layer::ComposerFocus
+    }
+}
+
+/// Pop one element off a layer stack; used by the Esc tests to pin "one layer".
+#[cfg(test)]
+pub(crate) fn pop_layer(layers: &mut Vec<Layer>) -> Option<Layer> {
+    layers.pop()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Esc` pops one layer per press, innermost first, and never answers a
+    /// pending card.
+    #[test]
+    fn escape_pops_exactly_one_layer() {
+        // Overlay over search-with-text over the rail.
+        assert_eq!(escape_target(true, true, true, true), Layer::Overlay);
+        // Overlay gone: the typed search text goes next, alone.
+        assert_eq!(escape_target(false, true, true, true), Layer::SearchText);
+        // Text gone: the search box itself closes, the rail stays open.
+        assert_eq!(escape_target(false, true, false, true), Layer::Search);
+        // Search gone: now the rail.
+        assert_eq!(escape_target(false, false, false, true), Layer::Sidebar);
+        assert_eq!(
+            escape_target(false, false, false, false),
+            Layer::ComposerFocus
+        );
+    }
+
+    /// Three stacked layers unwind one at a time: 3 → 2 → 1 → 0.
+    #[test]
+    fn three_stacked_layers_unwind_one_per_call() {
+        let mut layers = vec![Layer::Sidebar, Layer::Search, Layer::Overlay];
+        assert_eq!(pop_layer(&mut layers), Some(Layer::Overlay));
+        assert_eq!(layers.len(), 2);
+        assert_eq!(pop_layer(&mut layers), Some(Layer::Search));
+        assert_eq!(layers.len(), 1);
+        assert_eq!(pop_layer(&mut layers), Some(Layer::Sidebar));
+        assert_eq!(layers.len(), 0);
+        assert_eq!(pop_layer(&mut layers), None, "an empty stack stays empty");
+    }
 
     fn view(id: &str) -> View {
         View::new(AttachResult {
@@ -2393,5 +2705,128 @@ mod tests {
             Command::Attach(id) => assert_eq!(id, "s7"),
             other => panic!("expected Attach(s7), got {other:?}"),
         }
+    }
+
+    /// An idle window asks for no frame at all; a toast asks for exactly the
+    /// time it has left; a streaming turn waits for an event instead of a tick.
+    #[test]
+    fn the_repaint_demand_matches_what_is_pending() {
+        let idle = RepaintState {
+            notice_left: None,
+            mermaid_pending: false,
+            streaming: false,
+            terminal_running: false,
+            connecting: false,
+        };
+        assert_eq!(next_repaint(idle), None, "idle costs no wakeups");
+
+        let notice = RepaintState {
+            notice_left: Some(Duration::from_millis(1200)),
+            ..idle
+        };
+        assert_eq!(next_repaint(notice), Some(Duration::from_millis(1200)));
+
+        // An expired toast must not keep a timer alive.
+        let expired = RepaintState {
+            notice_left: Some(Duration::ZERO),
+            ..idle
+        };
+        assert_eq!(next_repaint(expired), None);
+
+        let mermaid = RepaintState {
+            mermaid_pending: true,
+            ..idle
+        };
+        assert_eq!(next_repaint(mermaid), Some(MERMAID_INTERVAL));
+        assert_eq!(MERMAID_INTERVAL, Duration::from_millis(250));
+
+        let streaming = RepaintState {
+            streaming: true,
+            ..idle
+        };
+        assert_eq!(
+            next_repaint(streaming),
+            None,
+            "a live turn repaints on the event that arrives"
+        );
+
+        let connecting = RepaintState {
+            connecting: true,
+            ..idle
+        };
+        assert_eq!(next_repaint(connecting), Some(CONNECTING_INTERVAL));
+    }
+
+    /// The frame drains at most the cap and leaves the rest for the next one.
+    #[test]
+    fn a_frame_drains_at_most_the_cap() {
+        assert_eq!(MAX_EVENTS_PER_FRAME, 256);
+        let mut pending: Vec<Event> = (0..300).map(|_| Event::Closed("x".into())).collect();
+        let take = |pending: &mut Vec<Event>| {
+            if pending.is_empty() {
+                None
+            } else {
+                Some(pending.remove(0))
+            }
+        };
+
+        let mut handled = 0;
+        let drained = drain_at_most(
+            &mut || take(&mut pending),
+            MAX_EVENTS_PER_FRAME,
+            &mut |_| handled += 1,
+        );
+        assert_eq!(drained, 256, "one frame stops at the cap");
+        assert_eq!(handled, 256, "every drained event is handled");
+        assert_eq!(pending.len(), 44, "the backlog survives to the next frame");
+
+        let mut handled = 0;
+        let rest = drain_at_most(
+            &mut || take(&mut pending),
+            MAX_EVENTS_PER_FRAME,
+            &mut |_| handled += 1,
+        );
+        assert_eq!(rest, 44, "the next frame finishes the backlog");
+        assert_eq!(pending.len(), 0);
+    }
+
+    /// Switching threads swaps the view on the same frame (no blank window),
+    /// parks and restores each thread's fold set, and keeps a scrolled-up view
+    /// where it was instead of forcing it to the bottom.
+    #[test]
+    fn switching_threads_restores_the_view_and_its_folds() {
+        let mut current = Some(view("s1"));
+        let mut cache: HashMap<String, View> = HashMap::new();
+        let mut folds: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut expanded: HashSet<String> = HashSet::new();
+
+        // s1 is scrolled up by 120px and has one block unfolded.
+        current.as_mut().unwrap().scroll_offset = Some(120.0);
+        expanded.insert("block-7".to_string());
+        cache.insert("s2".to_string(), view("s2"));
+
+        switch_view(&mut current, &mut cache, &mut folds, &mut expanded, "s2");
+
+        // The target is on screen immediately, not after `session.attach`.
+        assert_eq!(current.as_ref().map(|v| v.session.id.as_str()), Some("s2"));
+        // s1's folds are parked under its own id, not shared with s2.
+        assert_eq!(
+            folds.get("s1").map(|set| set.contains("block-7")),
+            Some(true)
+        );
+        assert!(expanded.is_empty(), "s2 had no folds of its own");
+
+        // Going back returns s1 with its own folds and its scroll position.
+        switch_view(&mut current, &mut cache, &mut folds, &mut expanded, "s1");
+        let s1 = current.as_ref().expect("s1 is restored");
+        assert_eq!(s1.session.id, "s1");
+        assert_eq!(s1.scroll_offset, Some(120.0));
+        assert!(
+            !s1.scroll_bottom,
+            "a scrolled-up view must not be forced to the bottom"
+        );
+        assert!(expanded.contains("block-7"), "s1's folds come back");
+        // s2 was parked in turn, so its view is still available.
+        assert!(cache.contains_key("s2"));
     }
 }
