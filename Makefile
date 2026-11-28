@@ -121,39 +121,27 @@ RPM_IMAGE ?= fedora:latest
 SKIP_BUILD ?=
 BUILD_DEPS = $(if $(SKIP_BUILD),,build-release)
 
-# Launcher assets: the SVG master, the 256px PNG the menu entry points at, the
-# per-size PNGs the packages stage, and the desktop entry itself.
-ICON_SIZES := 16 22 24 32 48 64 128 256 512
-ICON_SVG := assets/icon/eix.svg
-ICON_PNG := assets/icon/eix.png
+# The application-menu entry. eix ships no icon set, so nothing is staged under
+# `icons/` and there is no icon cache to refresh: the desktop environment draws
+# the entry with its own default icon.
 DESKTOP_ENTRY := assets/eix.desktop
-ICON_SOURCES := $(ICON_SVG) $(ICON_PNG) $(DESKTOP_ENTRY) \
-	$(foreach size,$(ICON_SIZES),assets/icon/png/eix-$(size).png)
-ICON_MISSING := $(filter-out $(wildcard $(ICON_SOURCES)),$(ICON_SOURCES))
 
-# $(call stage-icons,share_dir): icon set plus the application-menu entry.
+# $(call stage-launcher,share_dir): install the application-menu entry.
 #
-# These sources ship with the repository, so a missing one is a hard error
-# instead of a silent skip: an install must never claim it added a menu entry
-# it left out. `python3 assets/icon/make_icon.py` regenerates the PNGs.
-stage-icons = $(if $(ICON_MISSING),$(error missing launcher assets: $(ICON_MISSING); run python3 assets/icon/make_icon.py)) \
-	install -Dm0644 '$(ICON_SVG)' '$(1)/icons/hicolor/scalable/apps/eix.svg' \
-		&& install -Dm0644 '$(ICON_PNG)' '$(1)/icons/hicolor/256x256/apps/eix.png' \
-		&& install -Dm0644 '$(DESKTOP_ENTRY)' '$(1)/applications/eix.desktop' \
-		&& for size in $(ICON_SIZES); do \
-			install -Dm0644 'assets/icon/png/eix-'$$size'.png' \
-				'$(1)/icons/hicolor/'$${size}x$${size}'/apps/eix.png'; \
-		done; \
-	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database '$(1)/applications' >/dev/null 2>&1 || true; \
-	command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -q -t -f '$(1)/icons/hicolor' >/dev/null 2>&1 || true
+# The entry ships with the repository, so a missing one is a hard error instead
+# of a silent skip: an install must never claim it added a menu entry it left
+# out. There is no icon to check for, and none to install.
+stage-launcher = $(if $(wildcard $(DESKTOP_ENTRY)),, $(error missing $(DESKTOP_ENTRY))) \
+	install -Dm0644 '$(DESKTOP_ENTRY)' '$(1)/applications/eix.desktop'; \
+	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database '$(1)/applications' >/dev/null 2>&1 || true
 
 # $(call stage,bin_dir,doc_dir[,share_dir]): install release binaries, docs, and
-# (when share_dir is given) the launcher icon into a tree.
+# (when share_dir is given) the application-menu entry into a tree.
 stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(1)/eix-desktop' \
 	&& install -m 0644 README.md docs/DESIGN.md '$(2)/' \
-	$(if $(3),&& $(call stage-icons,$(3)))
+	$(if $(3),&& $(call stage-launcher,$(3)))
 
 # $(call unstage,dir): drop a staging tree, then the shared parent if empty.
 unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
@@ -161,7 +149,7 @@ unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 .DEFAULT_GOAL := help
 
 .PHONY: help build build-install build-release build-glibc test run build-desktop run-desktop \
-	install-desktop deps install release package icons \
+	install-desktop deps install release package \
 	package-arch package-deb package-rpm package-darwin package-tar \
 	compat compat-glibc dist dist-linux dist-glibc clean
 
@@ -228,11 +216,8 @@ install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin (fast incre
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(DESTDIR)$(BINDIR)/eix'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(DESTDIR)$(BINDIR)/eixd'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eix-desktop' '$(DESTDIR)$(BINDIR)/eix-desktop'
-	@$(call stage-icons,$(DESTDIR)$(PREFIX)/share)
-	@printf 'installed eix, eixd and eix-desktop to %s (icons in %s)\n' '$(BINDIR)' '$(PREFIX)/share'
-
-icons: ## Regenerate the launcher PNGs from assets/icon/eix.svg
-	python3 assets/icon/make_icon.py
+	@$(call stage-launcher,$(DESTDIR)$(PREFIX)/share)
+	@printf 'installed eix, eixd and eix-desktop to %s (menu entry in %s/applications)\n' '$(BINDIR)' '$(PREFIX)/share'
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
@@ -264,7 +249,7 @@ package-deb: $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
 	@mkdir -p '$(STAGE_DIR)/deb/DEBIAN' '$(STAGE_DIR)/deb/usr/bin' \
 		'$(STAGE_DIR)/deb/usr/share/doc/eix'
 	$(call stage,$(STAGE_DIR)/deb/usr/bin,$(STAGE_DIR)/deb/usr/share/doc/eix)
-	$(call stage-icons,$(STAGE_DIR)/deb/usr/share)
+	$(call stage-launcher,$(STAGE_DIR)/deb/usr/share)
 	@printf 'Package: eix\nVersion: %s\nArchitecture: %s\nMaintainer: eix contributors <noreply@github.com>\nDepends: libc6 (>= %s), libgcc-s1\nSection: devel\nPriority: optional\nDescription: Coding agent with a multi-session TUI\n eix is a daemon-backed coding agent with a native multi-session TUI\n and a Neovim frontend.\n' \
 		'$(VERSION)' '$(DEB_ARCH)' '$(GLIBC_FLOOR)' > '$(STAGE_DIR)/deb/DEBIAN/control'
 	@chmod 0644 '$(STAGE_DIR)/deb/DEBIAN/control'

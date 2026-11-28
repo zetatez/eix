@@ -42,12 +42,5 @@ src_install() {
 	dobin "${target}"/release/eix-desktop
 	insinto /usr/share/applications
 	doins "${S}"/assets/eix.desktop
-	local size
-	for size in 16 22 24 32 48 64 128 256 512; do
-		insinto "/usr/share/icons/hicolor/${size}x${size}/apps"
-		newins "${S}/assets/icon/png/eix-${size}.png" eix.png
-	done
-	insinto /usr/share/icons/hicolor/scalable/apps
-	newins "${S}"/assets/icon/eix.svg eix.svg
 	einstalldocs
 }

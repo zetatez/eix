@@ -1,14 +1,13 @@
 [Desktop Entry]
 # Installed by `make install` to $PREFIX/share/applications/eix.desktop.
-# The icon is $PREFIX/share/icons/hicolor/256x256/apps/eix.png (Icon=eix).
-# Regenerate the icon set with `python3 assets/icon/make_icon.py`.
+# eix ships no icon set: the desktop environment draws this entry with its own
+# default icon.
 Type=Application
 Name=eix
 GenericName=Coding Agent
 Comment=Desktop client for eix, a local coding agent
 Exec=eix-desktop
 TryExec=eix-desktop
-Icon=eix
 Terminal=false
 StartupNotify=false
 Categories=Development;Utility;

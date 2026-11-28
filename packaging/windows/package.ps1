@@ -51,12 +51,6 @@ foreach ($exe in 'eix.exe', 'eixd.exe', 'eix-desktop.exe') {
     Copy-Item $source (Join-Path $staging $exe)
 }
 
-foreach ($icon in 'eix.png', 'eix.ico') {
-    $source = Join-Path $root "assets\icon\$icon"
-    if (-not (Test-Path $source)) { throw "missing $source" }
-    Copy-Item $source (Join-Path $staging $icon)
-}
-
 $readme = @'
 eix for Windows (experimental)
 

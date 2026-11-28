@@ -22,15 +22,12 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
-SetupIconFile={#SourceDir}\eix.ico
 UninstallDisplayIcon={app}\eix-desktop.exe
 
 [Files]
 Source: "{#SourceDir}\eix.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\eixd.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\eix-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\eix.png"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\eix.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourceDir}\README-WINDOWS.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
