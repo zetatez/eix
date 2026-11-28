@@ -43,12 +43,9 @@ The build produces three binaries:
 
 `make install` also stages the desktop launcher, so **`eix` appears in the application menu**
 afterwards (on some desktops only after the next login). The entry lands at
-`~/.local/share/applications/eix.desktop` (`Exec=eix-desktop`, `Icon=eix`) and the icon set at
-`~/.local/share/icons/hicolor/` (`256x256/apps/eix.png` plus the other sizes and the SVG). Both
-come from `assets/eix.desktop` and `assets/icon/`; regenerate the PNGs with
-`python3 assets/icon/make_icon.py`. A missing source now fails the install instead of quietly
-skipping the entry. To remove it: `rm ~/.local/share/applications/eix.desktop` and
-`~/.local/share/icons/hicolor/*/apps/eix.png`.
+`~/.local/share/applications/eix.desktop` (`Exec=eix-desktop`). eix ships no icon set, so the
+desktop environment draws the entry with its own default icon. To remove it:
+`rm ~/.local/share/applications/eix.desktop`.
 
 ## 2. Configuring a provider
 
