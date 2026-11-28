@@ -1,87 +1,120 @@
 # eix
 
-> A coding agent for vim, dwm, and Arch-style workflows.
+A local coding agent with persistent sessions.
 
-<p align="center">
-  <img src="assets/eix-two-panes-math.png" alt="eix TUI with two panes and rendered math" width="70%">
-</p>
+The agent runs in a long-lived daemon, so a turn keeps going after you close the terminal. The
+terminal UI, the desktop window and other frontends attach to that same state.
 
-`eix` is a TUI and CLI frontend to a long-lived daemon (`eixd`). Sessions, tools, approvals, and
-context live in the daemon, so closing the terminal does not stop a running turn. Over HTTP, TCP,
-the Rust SDK, and Neovim, other frontends can attach to the same state.
+<p align="center"><img src="assets/eix-two-panes-math.png" alt="eix TUI with two panes and rendered math" width="70%"></p>
+
+## Why eix
+
+- Local first: sessions, transcripts, approvals and context live in `eixd` on your machine.
+- Approvable execution: shell commands can run in a `bubblewrap` sandbox gated by
+  `allow`/`ask`/`deny`/`sandbox` rules ([docs/permissions.md](docs/permissions.md)).
+- One daemon, several frontends: `eix`, `eix-desktop`, HTTP/TCP, the Rust SDK and Neovim all
+  attach to the same state, so a turn survives switching clients.
+- Many sessions at once: a coordinator dispatches worker sessions while you keep working
+  ([docs/subagents.md](docs/subagents.md)).
+- Any OpenAI-compatible endpoint, or a native Anthropic, Gemini or DeepSeek protocol.
 
 ## Install
 
-Prebuilt Linux binaries require **glibc 2.35+** (Ubuntu 22.04+, Debian 12+, Fedora 39+, Arch).
-macOS 11+ is supported; Windows support is experimental, see [docs/platform.md](docs/platform.md).
-
-From source:
-
 ```sh
-git clone https://github.com/zetatez/eix.git
-cd eix
-cargo build --release
-./target/release/eix doctor
+make install   # incremental build; installs eix, eixd and eix-desktop to ~/.local/bin
 ```
 
-Optional: `bwrap` for sandboxing, `git` for worktrees, Rust 1.90+ to build. Native packages are
-built with `make package` / `make dist`.
+Also from this repo: `make package-deb`, `make package-rpm`, or the `PKGBUILD`. Prebuilt binaries
+need glibc 2.35+ on Linux, macOS 11+; Rust 1.90+ to build. Optional: `bwrap`, and `git` for worktrees.
 
 ## Quick start
 
-Set one provider as the default in `~/.config/eix/config.toml`:
-
-```toml
-[providers.openai]
-default = true
-base_url = "https://api.openai.com/v1"
-model = "gpt-4o-mini"
-api_key_env = "OPENAI_API_KEY"
-```
-
 ```sh
-eix                      # TUI
-eix chat                 # plain chat
-eix send 'review the diff'
+eix             # terminal UI
+eix-desktop     # native window on the same daemon
+eix doctor      # build, handshake and sandbox diagnostics
 ```
 
-Any OpenAI-compatible endpoint works (`base_url`); `kind = "anthropic"`, `"gemini"`, or
-`"deepseek"` selects a native protocol. See [config.tmpl.toml](./config.tmpl.toml) for every option.
+The config file is `~/.config/eix/config.toml`; with no file, the built-in defaults apply. Set
+exactly one provider as `default = true` with its `base_url`, `model` and `api_key_env`. With no
+provider configured, eix falls back to the OpenAI-compatible `https://api.openai.com/v1` with
+`gpt-4o-mini` and `OPENAI_API_KEY`. The daemon starts on demand in its own process group.
 
-## Layout
+## Commands
 
-Global config lives in `~/.config/eix/` (`config.toml`, `AGENTS.md`, `skills/`, `commands/`,
-`agents/`); project config in `.eix/config.toml`. Skills, commands, agents, MCP servers, and
-plugins share the tree. Compatibility with Claude Code, OpenCode, Codex, Gemini CLI, and Pi is
-opt-in.
+| Command | Purpose |
+| --- | --- |
+| `eix` | full-screen TUI (default) |
+| `eix send TEXT` | one prompt, streamed answer |
+| `eix ls` | list sessions (`--archived` includes hidden ones) |
+| `eix new --worktree` | new session in `.worktrees/<name>` |
+| `eix mode MODE` | chat / plan / build / auto / full |
+| `eix approve`, `eix deny` | answer the pending tool call |
+| `eix log` | print the persisted transcript |
+| `eix doctor` | exits non-zero when a check needs attention |
+
+In the TUI, `Ctrl-p` opens the command palette and `F1` the searchable help.
+
+## Configuration
+
+| Platform | Path |
+| --- | --- |
+| Linux | `~/.config/eix/config.toml` |
+| macOS | `~/.config/eix/config.toml` |
+| Windows | `%USERPROFILE%\.config\eix\config.toml` |
+
+`EIX_CONFIG` overrides the path. Layers merge in order: the global file, then `.eix/config.toml`
+from the workspace root downwards, nearer files winning. `[tools] sandbox_network` defaults to
+`true`; every key is in [config.tmpl.toml](config.tmpl.toml) and [docs/config.md](docs/config.md).
+
+## Platforms
+
+| | TUI | Desktop | Daemon | Sandbox isolation |
+| --- | --- | --- | --- | --- |
+| Linux | supported | supported | supported | `bwrap`: files and network |
+| macOS | supported | supported | supported | none, `bwrap` is Linux-only |
+| Windows | experimental | experimental | experimental | none: no file or network isolation, `eix doctor` warns |
+
+Service install, named-pipe transport and the remaining limits: [docs/platform.md](docs/platform.md).
 
 ## Documentation
 
-- [Usage](./docs/usage.md)
-- [Configuration](./docs/config.md)
-- [Design](./docs/DESIGN.md)
-- [Permissions](./docs/permissions.md)
-- [Context](./docs/context.md)
-- [MCP](./docs/mcp.md)
-- [Skills, commands, agents](./docs/skills.md)
-- [Sub-agents](./docs/subagents.md)
-- [HTTP API](./docs/http-api.md)
-- [SDK](./crates/eix-sdk)
-- [Plugins](./docs/plugins-guide.md)
-- [LSP](./docs/lsp.md)
-- [Worktrees](./docs/worktree.md)
-- [Neovim](./docs/nvim.md)
-- [Voice](./docs/voice.md)
+| Document | Contents |
+| --- | --- |
+| [usage.md](docs/usage.md) | install, first run, TUI keys, CLI |
+| [config.md](docs/config.md) | every config key and default |
+| [permissions.md](docs/permissions.md) | approvals, sandbox, rules |
+| [platform.md](docs/platform.md) | per-platform support and limits |
+| [context.md](docs/context.md) | context and context management |
+| [skills.md](docs/skills.md) | skills, commands, agents |
+| [subagents.md](docs/subagents.md) | sub-agents |
+| [mcp.md](docs/mcp.md) | MCP servers |
+| [lsp.md](docs/lsp.md) | language servers |
+| [worktree.md](docs/worktree.md) | worktrees |
+| [nvim.md](docs/nvim.md) | Neovim frontend |
+| [voice.md](docs/voice.md) | voice input |
+| [voice-setup.md](docs/voice-setup.md) | recording and recognition setup |
+| [plugins-guide.md](docs/plugins-guide.md) | plugin use and development |
+| [plugins.md](docs/plugins.md) | plugin system design |
+| [plugin-composability.md](docs/plugin-composability.md) | plugin composition notes |
+| [plugin-dylib.md](docs/plugin-dylib.md) | dylib plugin ABI |
+| [http-api.md](docs/http-api.md) | HTTP API and SDK |
+| [api-reference.md](docs/api-reference.md) | JSON-RPC method reference |
+| [DESIGN.md](docs/DESIGN.md) | interaction design |
+| [DESIGN-projects.md](docs/DESIGN-projects.md) | projects design proposal |
+| [codex-comparison.md](docs/codex-comparison.md) | comparison with Codex CLI |
 
-## Development
+The Rust SDK is in [crates/eix-sdk](crates/eix-sdk). Resources written for Claude Code,
+OpenCode, Codex CLI, Gemini CLI or Pi load only when compatibility is switched on.
+
+## Build and test
 
 ```sh
-make release
-cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+make build                     # eix, eixd, eix-desktop
+cargo test --offline           # no network once dependencies are cached
+cargo fmt --check && cargo clippy --workspace --all-targets
 ```
 
 ## License
 
-Proprietary. All rights reserved. Copyright (c) 2026 shiyi <zetatez@icloud.com>.
+Proprietary, all rights reserved. Copyright (c) 2026 shiyi <zetatez@icloud.com>. See [LICENSE](LICENSE).
