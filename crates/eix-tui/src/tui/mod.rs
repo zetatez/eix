@@ -56,6 +56,100 @@ type Backend = CrosstermBackend<io::Stdout>;
 /// its id before the unused shell is cleaned up.
 const CREATE_DRAIN_TIMEOUT: Duration = Duration::from_millis(1500);
 
+/// How often housekeeping (fold expiry, draft sync, git probe) runs.
+///
+/// This is a check interval, not a repaint beat: a check that changes nothing
+/// on screen must not cost a frame, so an idle TUI wakes but draws nothing.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Repaint rate while a spinner, waveform or retry countdown is moving.
+const ANIMATION_INTERVAL: Duration = Duration::from_millis(100);
+
+/// How long a notice may still be on screen after the event that raised it.
+///
+/// Toasts are painted and expired inside `App::draw`, so the loop cannot see
+/// their individual deadlines without reaching into the app module. The
+/// longest-lived toast is 3 s; this window arms one repaint at its end, which
+/// paints the notice away, and keeps activity-spawned auto-folds in sync.
+const NOTICE_SETTLE: Duration = Duration::from_millis(3200);
+
+/// Everything [`next_repaint`] needs, so the decision stays a pure function.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RepaintState {
+    /// A spinner, waveform or countdown is moving on screen.
+    animating: bool,
+    /// Time left in the notice settle window, if one is armed.
+    notice_left: Option<Duration>,
+    /// Housekeeping is due right now.
+    housekeeping_due: bool,
+}
+
+/// When a repaint is required, or `None` when nothing on screen is changing.
+///
+/// `None` is what lets the loop block on input: an idle TUI then draws zero
+/// frames until a real event arrives. A streaming turn is deliberately not
+/// driven from here — each delta is an event and arms its own frame — while a
+/// spinner does need the short animation interval so it keeps rotating.
+fn next_repaint(state: RepaintState) -> Option<Duration> {
+    if let Some(left) = state.notice_left.filter(|left| !left.is_zero()) {
+        return Some(left);
+    }
+    if state.animating {
+        return Some(ANIMATION_INTERVAL);
+    }
+    // Zero asks the caller to run the check now; whether that repaints is
+    // decided afterwards from what the check changed.
+    if state.housekeeping_due {
+        return Some(Duration::ZERO);
+    }
+    None
+}
+
+/// Whether the periodic branch must end with a frame.
+///
+/// Only an expired settle window draws; a spinner draws every animation
+/// interval. Anything else is a check, and a check that changes nothing on
+/// screen must not cost a repaint.
+fn repaint_after_check(state: RepaintState) -> bool {
+    state.animating || next_repaint(state) == Some(Duration::ZERO)
+}
+
+/// The settle window after which one frame paints expired toasts away.
+///
+/// Separate from the loop so a test can drive ticks on a fake clock and assert
+/// exactly which of them owe a frame, without a real terminal.
+struct RepaintClock {
+    settle_at: tokio::time::Instant,
+}
+
+impl RepaintClock {
+    fn new(now: tokio::time::Instant) -> Self {
+        Self {
+            settle_at: now + NOTICE_SETTLE,
+        }
+    }
+
+    /// An incoming event may have raised a toast, so restart the window.
+    fn arm(&mut self, now: tokio::time::Instant) {
+        self.settle_at = now + NOTICE_SETTLE;
+    }
+
+    /// One housekeeping tick. Returns whether this tick owes a frame.
+    fn on_tick(&mut self, now: tokio::time::Instant, animating: bool) -> bool {
+        let expired = now >= self.settle_at;
+        let state = RepaintState {
+            animating,
+            notice_left: (!expired).then(|| self.settle_at.saturating_duration_since(now)),
+            housekeeping_due: expired,
+        };
+        let draw = repaint_after_check(state);
+        if expired {
+            self.settle_at = now + NOTICE_SETTLE;
+        }
+        draw
+    }
+}
+
 pub async fn run(
     endpoint: Endpoint,
     data_dir: PathBuf,
@@ -158,30 +252,29 @@ pub async fn run(
     // A running session must repaint faster than the 200 ms housekeeping tick,
     // otherwise the braille spinner stutters instead of rotating.
     let mut next_tick = tokio::time::Instant::now() + housekeeping;
+    // A toast, or a fold that auto-collapses on its linger, expires without an
+    // incoming event. One frame at the end of this window paints that away;
+    // it is the only periodic repaint an idle TUI keeps.
+    let mut clock = RepaintClock::new(tokio::time::Instant::now());
+    // The first frame must always paint; after that only a reason does.
+    let mut redraw = true;
     let mut outcome = Ok(());
     let mut daemon_gone = false;
     loop {
-        let period = if app.animating() {
-            app::SPINNER_FRAME
-        } else {
-            housekeeping
-        };
-        // Re-creating the sleep each iteration (as `sleep(period)` would) lets
-        // a burst of streaming deltas cancel it forever, freezing the spinner
-        // for as long as the model keeps talking. Keep one deadline and only
-        // pull it earlier when the animation period shrinks.
-        next_tick = next_tick.min(tokio::time::Instant::now() + period);
-        if app.take_force_clear() {
-            terminal.clear().ok();
+        if redraw {
+            redraw = false;
+            if app.take_force_clear() {
+                terminal.clear().ok();
+            }
+            if let Err(err) = terminal.draw(|frame| app.draw(frame)) {
+                outcome = Err(err).context("cannot draw the tui");
+                break;
+            }
+            // The first frame already showed ASCII fallbacks for every formula,
+            // so the rest compile in the background without delaying startup.
+            // Later frames only add formulas discovered since the last one.
+            math_image::prewarm();
         }
-        if let Err(err) = terminal.draw(|frame| app.draw(frame)) {
-            outcome = Err(err).context("cannot draw the tui");
-            break;
-        }
-        // The first frame already showed ASCII fallbacks for every formula, so
-        // the rest can compile in the background without delaying startup.
-        // Later frames only add formulas discovered since the last one.
-        math_image::prewarm();
         if let Some((session_id, before_seq)) = app.take_history_request() {
             let _ = cmd_tx.send(Command::LoadHistory {
                 session_id,
@@ -202,19 +295,29 @@ pub async fn run(
         tokio::select! {
             maybe = events.next() => match maybe {
                 Some(Ok(TermEvent::Key(key))) => {
+                    redraw = true;
+                    // Local input can raise a toast too (a copy that
+                    // succeeded), so it arms the same settle window.
+                    clock.arm(tokio::time::Instant::now());
                     app.handle_key(key, &cmd_tx);
                     if let Some(text) = app.take_clipboard() {
                         copy_to_clipboard(&text);
                     }
                 }
-                Some(Ok(TermEvent::Paste(text))) => app.handle_paste(&text),
+                Some(Ok(TermEvent::Paste(text))) => {
+                    redraw = true;
+                    clock.arm(tokio::time::Instant::now());
+                    app.handle_paste(&text);
+                }
                 Some(Ok(TermEvent::Mouse(mouse))) => {
+                    redraw = true;
+                    clock.arm(tokio::time::Instant::now());
                     app.handle_mouse(mouse, &cmd_tx);
                     if let Some(text) = app.take_clipboard() {
                         copy_to_clipboard(&text);
                     }
                 }
-                Some(Ok(_)) => {}
+                Some(Ok(_)) => redraw = true,
                 Some(Err(err)) => {
                     outcome = Err(err).context("terminal input error");
                     break;
@@ -223,6 +326,10 @@ pub async fn run(
             },
             maybe = ev_rx.recv() => match maybe {
                 Some(event) => {
+                    // Any daemon event can change what is on screen, and a
+                    // toast it raises needs one frame after it expires.
+                    redraw = true;
+                    clock.arm(tokio::time::Instant::now());
                     app.handle_event(event, &cmd_tx);
                     // A streaming turn produces a notification per delta.
                     // Draining the queue renders one frame for the whole burst
@@ -265,7 +372,21 @@ pub async fn run(
                         }
                     }
                 }
-                next_tick = tokio::time::Instant::now() + period;
+                let now = tokio::time::Instant::now();
+                let animating = app.animating();
+                // A toast or an auto-fold expires without an incoming event, so
+                // one frame is owed at the end of the settle window. Everything
+                // else in this branch is a check: a check that changes nothing
+                // on screen draws nothing.
+                if clock.on_tick(now, animating) {
+                    redraw = true;
+                }
+                next_tick = now
+                    + if animating {
+                        app::SPINNER_FRAME
+                    } else {
+                        housekeeping
+                    };
             }
         }
     }
@@ -727,5 +848,63 @@ mod tests {
             !body.contains("EnterAlternateScreen"),
             "a hand-written subset drifts from enter_screen"
         );
+    }
+
+    /// The four states the loop distinguishes: idle, an armed settle window, a
+    /// moving animation, and a due housekeeping check.
+    #[test]
+    fn the_repaint_demand_matches_what_is_pending() {
+        let idle = RepaintState {
+            animating: false,
+            notice_left: None,
+            housekeeping_due: false,
+        };
+        assert_eq!(next_repaint(idle), None, "an idle loop blocks on input");
+        assert!(!repaint_after_check(idle));
+
+        let notice = RepaintState {
+            notice_left: Some(Duration::from_millis(300)),
+            ..idle
+        };
+        // An armed window schedules its wake; it does not draw now.
+        assert_eq!(next_repaint(notice), Some(Duration::from_millis(300)));
+        assert!(!repaint_after_check(notice));
+
+        let animating = RepaintState {
+            animating: true,
+            ..idle
+        };
+        assert_eq!(next_repaint(animating), Some(ANIMATION_INTERVAL));
+        assert!(repaint_after_check(animating));
+
+        let due = RepaintState {
+            housekeeping_due: true,
+            ..idle
+        };
+        assert_eq!(next_repaint(due), Some(Duration::ZERO));
+        assert!(repaint_after_check(due));
+    }
+
+    /// Three idle seconds with no event: the loop wakes for every housekeeping
+    /// tick and draws none of them, because nothing on screen changes until the
+    /// settle window ends.
+    #[test]
+    fn an_idle_three_seconds_draws_no_frame() {
+        let start = tokio::time::Instant::now();
+        let mut clock = RepaintClock::new(start);
+        let mut draws = 0;
+        for step in 1..=15 {
+            let now = start + Duration::from_millis(200 * step);
+            if clock.on_tick(now, false) {
+                draws += 1;
+            }
+        }
+        assert_eq!(draws, 0, "idle ticks must not repaint");
+
+        // `NOTICE_SETTLE` is 3.2 s, so the first tick at/after it owes exactly
+        // one frame, and the next tick re-arms instead of drawing again.
+        let after = start + NOTICE_SETTLE;
+        assert!(clock.on_tick(after, false));
+        assert!(!clock.on_tick(after + Duration::from_millis(200), false));
     }
 }
