@@ -3276,4 +3276,107 @@ cp '{}' "$out""#,
             "expected a PNG from latex + dvipng"
         );
     }
+
+    /// A formula already rendered must not be queued again: the check happens
+    /// before any work is handed to a worker, so the submit counter stays 0.
+    #[test]
+    fn a_cached_formula_is_never_queued_for_a_compile() {
+        // Set the flag explicitly instead of trusting `MathConfig::default()`:
+        // the assertions below must not depend on a host-或-layer default.
+        let mut settings = Settings::default();
+        settings.math_images = true;
+        let shared = Shared::new(settings);
+        assert!(shared.settings.images_for(Kind::Latex));
+        let source = r"\frac{a}{b}";
+        shared.renders.lock().unwrap().insert(
+            RenderKey::new(Kind::Latex, source, false),
+            Ok(vec![0x89, 0x50, 0x4e, 0x47]),
+        );
+        assert!(shared.is_ready(Kind::Latex, source, false));
+
+        assert!(!shared.enqueue(Kind::Latex, source, false, Priority::Visible));
+        let queue = shared.queue.lock().unwrap();
+        assert_eq!(queue.active.len(), 0, "nothing may be in flight");
+        assert_eq!(queue.visible.len(), 0, "no job may be queued");
+    }
+
+    /// Three requests for one formula while it compiles produce exactly one
+    /// in-flight task, not three.
+    #[test]
+    fn three_requests_for_one_formula_queue_a_single_job() {
+        let mut settings = Settings::default();
+        settings.math_images = true;
+        let shared = Shared::new(settings);
+        let source = r"\sqrt{2}";
+
+        assert!(shared.enqueue(Kind::Latex, source, false, Priority::Visible));
+        assert!(!shared.enqueue(Kind::Latex, source, false, Priority::Visible));
+        assert!(!shared.enqueue(Kind::Latex, source, false, Priority::Visible));
+
+        let queue = shared.queue.lock().unwrap();
+        assert_eq!(queue.visible.len(), 1);
+        assert_eq!(queue.prewarm.len(), 0);
+        assert_eq!(queue.active.len(), 1);
+    }
+
+    /// The in-memory layout cache is keyed by theme colour and width as well as
+    /// the source, so a theme switch cannot serve the previous palette.
+    #[test]
+    fn the_layout_key_separates_theme_colour_and_width() {
+        let key = |color, width| CacheKey {
+            kind: Kind::Latex,
+            source: r"\pi r^2".to_string(),
+            width,
+            color,
+            inline: false,
+        };
+        let dark = key(None, 40);
+        let light = key(Some(Color::Rgb(30, 34, 42)), 40);
+        // `CacheKey` has no `Debug` (it is an internal map key), so compare
+        // values directly instead of through `assert_ne!`.
+        assert!(dark != light, "theme colour must be part of the key");
+        assert!(
+            light != key(Some(Color::Rgb(1, 2, 3)), 40),
+            "two dark inks must not share a slot"
+        );
+        assert!(dark != key(None, 41), "width must be part of the key");
+
+        // The on-disk key is palette-independent on purpose: formulas compile
+        // in one canonical ink and are recoloured in memory, so only the
+        // render inputs (dpi here) change the file.
+        let base = Settings::default();
+        let mut zoomed = base.clone();
+        zoomed.dpi += 1;
+        assert_ne!(
+            cache_digest(Kind::Latex, r"\pi r^2", false, &base),
+            cache_digest(Kind::Latex, r"\pi r^2", false, &zoomed)
+        );
+    }
+
+    /// A formula whose compile failed keeps the ASCII fallback: it is never
+    /// requeued, and the marker left for the status bar names the error and the
+    /// source line instead of panicking.
+    #[test]
+    fn a_failed_formula_falls_back_instead_of_retrying() {
+        let mut settings = Settings::default();
+        settings.math_images = true;
+        let shared = Shared::new(settings);
+        let source = r"\bad{";
+        shared
+            .failed
+            .lock()
+            .unwrap()
+            .insert(RenderKey::new(Kind::Latex, source, false));
+
+        assert!(!shared.enqueue(Kind::Latex, source, false, Priority::Visible));
+        assert_eq!(shared.queue.lock().unwrap().active.len(), 0);
+
+        record_error(source, "latex exited 1");
+        let marker = LAST_ERROR.lock().unwrap().clone().expect("marker");
+        if let Ok(mut last) = LAST_ERROR.lock() {
+            *last = None;
+        }
+        assert!(marker.contains("latex exited 1"), "{marker}");
+        assert!(marker.contains(r"source: \bad{"), "{marker}");
+    }
 }
