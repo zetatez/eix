@@ -547,7 +547,7 @@ impl App {
                     .max_height(list_height)
                     .show(ui, |ui| {
                         let width = ui.available_width();
-                        for group in &groups {
+                        for group in groups.iter() {
                             let collapsed = self.collapsed_projects.contains(&group.key);
                             let (rect, response) = ui
                                 .allocate_exact_size(Vec2::new(width, 38.0), egui::Sense::click());
@@ -831,77 +831,157 @@ impl App {
             });
     }
 
-    /// Group visible sessions by daemon project, falling back to the working
-    /// directory for daemons that predate projects.
-    fn sidebar_groups(&self) -> Vec<SidebarGroup> {
+    /// The rail's grouping, reused across frames.
+    ///
+    /// Building it filters every session and sorts the groups, so doing it per
+    /// frame cost O(n log n) on the UI thread for a list that only changes when
+    /// an event arrives. The cache rebuilds on a list revision or a filter
+    /// change and a frame only clones the `Arc`.
+    fn sidebar_groups(&mut self) -> std::sync::Arc<Vec<SidebarGroup>> {
         let filter = self.sidebar_filter.trim().to_ascii_lowercase();
-        let visible = |session: &eix_core::Session| {
-            (self.show_archived || !session.archived) && sidebar_matches(session, &filter)
-        };
-        let mut groups: Vec<SidebarGroup> = Vec::new();
-        for project in &self.projects {
-            let sessions: Vec<usize> = self
-                .sessions
-                .iter()
-                .enumerate()
-                .filter(|(_, session)| {
-                    session.project_id.as_deref() == Some(project.id.as_str()) && visible(session)
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if sessions.is_empty() {
-                continue;
-            }
-            groups.push(SidebarGroup {
-                key: project.id.clone(),
-                name: project.name.clone(),
-                root: project.root.clone(),
-                sessions,
-                is_project: true,
-            });
-        }
-        let known: HashSet<&str> = self
-            .projects
+        self.group_cache.get(
+            &self.sessions,
+            &self.projects,
+            &filter,
+            self.show_archived,
+            self.sessions_rev,
+            self.projects_rev,
+        )
+    }
+}
+
+/// Computed grouping for a given list, project set and filter.
+fn compute_groups(
+    sessions: &[eix_core::Session],
+    projects: &[eix_core::Project],
+    filter: &str,
+    show_archived: bool,
+) -> Vec<SidebarGroup> {
+    let visible = |session: &eix_core::Session| {
+        (show_archived || !session.archived) && sidebar_matches(session, filter)
+    };
+    let mut groups: Vec<SidebarGroup> = Vec::new();
+    for project in projects {
+        let members: Vec<usize> = sessions
             .iter()
-            .map(|project| project.id.as_str())
+            .enumerate()
+            .filter(|(_, session)| {
+                session.project_id.as_deref() == Some(project.id.as_str()) && visible(session)
+            })
+            .map(|(index, _)| index)
             .collect();
-        let mut loose: Vec<(String, Vec<usize>)> = Vec::new();
-        for (index, session) in self.sessions.iter().enumerate() {
-            if !visible(session) {
+        if members.is_empty() {
+            continue;
+        }
+        groups.push(SidebarGroup {
+            key: project.id.clone(),
+            name: project.name.clone(),
+            root: project.root.clone(),
+            sessions: members,
+            is_project: true,
+        });
+    }
+    let known: HashSet<&str> = projects.iter().map(|project| project.id.as_str()).collect();
+    let mut loose: Vec<(String, Vec<usize>)> = Vec::new();
+    for (index, session) in sessions.iter().enumerate() {
+        if !visible(session) {
+            continue;
+        }
+        if let Some(id) = session.project_id.as_deref() {
+            if known.contains(id) {
                 continue;
             }
-            if let Some(id) = session.project_id.as_deref() {
-                if known.contains(id) {
-                    continue;
-                }
-            }
-            let key = group_key(session);
-            match loose.iter_mut().find(|(existing, _)| existing == &key) {
-                Some((_, list)) => list.push(index),
-                None => loose.push((key.clone(), vec![index])),
-            }
         }
-        for (key, sessions) in loose {
-            groups.push(SidebarGroup {
-                name: project_name(&key),
-                root: key.clone(),
-                key,
-                sessions,
-                is_project: false,
-            });
+        let key = group_key(session);
+        match loose.iter_mut().find(|(existing, _)| existing == &key) {
+            Some((_, list)) => list.push(index),
+            None => loose.push((key.clone(), vec![index])),
         }
-        groups.sort_by_key(|group| {
-            std::cmp::Reverse(
-                group
-                    .sessions
-                    .first()
-                    .map(|index| self.sessions[*index].updated_at)
-                    .unwrap_or(0),
-            )
+    }
+    for (key, sessions) in loose {
+        groups.push(SidebarGroup {
+            name: project_name(&key),
+            root: key.clone(),
+            key,
+            sessions,
+            is_project: false,
         });
-        groups
+    }
+    groups.sort_by_key(|group| {
+        std::cmp::Reverse(
+            group
+                .sessions
+                .first()
+                .map(|index| sessions[*index].updated_at)
+                .unwrap_or(0),
+        )
+    });
+    groups
+}
+
+/// The rail grouping computed once per list revision.
+///
+/// `ui` reads this every frame. Rebuilding it there meant filtering and sorting
+/// the whole session list on the UI thread per repaint (250 ms idle, 50 ms while
+/// streaming); the cache makes a frame cost one clone of the `Arc`.
+pub(crate) struct GroupCache {
+    key: Option<GroupKey>,
+    groups: std::sync::Arc<Vec<SidebarGroup>>,
+    /// Rebuilds so far. Test-visible: two frames of the same list must not add.
+    builds: usize,
+}
+
+#[derive(PartialEq, Eq)]
+struct GroupKey {
+    sessions_rev: u64,
+    projects_rev: u64,
+    filter: String,
+    show_archived: bool,
+}
+
+impl Default for GroupCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            groups: std::sync::Arc::new(Vec::new()),
+            builds: 0,
+        }
+    }
+}
+
+impl GroupCache {
+    pub(crate) fn get(
+        &mut self,
+        sessions: &[eix_core::Session],
+        projects: &[eix_core::Project],
+        filter: &str,
+        show_archived: bool,
+        sessions_rev: u64,
+        projects_rev: u64,
+    ) -> std::sync::Arc<Vec<SidebarGroup>> {
+        let key = GroupKey {
+            sessions_rev,
+            projects_rev,
+            filter: filter.to_string(),
+            show_archived,
+        };
+        if self.key.as_ref() == Some(&key) {
+            return self.groups.clone();
+        }
+        self.groups =
+            std::sync::Arc::new(compute_groups(sessions, projects, filter, show_archived));
+        self.key = Some(key);
+        self.builds += 1;
+        self.groups.clone()
     }
 
+    #[cfg(test)]
+    fn builds(&self) -> usize {
+        self.builds
+    }
+}
+
+impl App {
     fn draw_latest_pill(&mut self, ctx: &egui::Context) {
         if !self.current.as_ref().is_some_and(|view| !view.follow) {
             return;
@@ -1958,11 +2038,11 @@ impl App {
     }
 
     fn draw_welcome(&mut self, ui: &mut Ui) {
-        let recent: Vec<(String, String, usize)> = self
-            .sidebar_groups()
-            .into_iter()
+        let social = self.sidebar_groups();
+        let recent: Vec<(String, String, usize)> = social
+            .iter()
             .take(4)
-            .map(|group| (group.name, group.root, group.sessions.len()))
+            .map(|group| (group.name.clone(), group.root.clone(), group.sessions.len()))
             .collect();
         let mut open_root: Option<String> = None;
         ui.vertical_centered(|ui| {
@@ -3601,7 +3681,7 @@ impl App {
     }
 }
 
-struct SidebarGroup {
+pub(crate) struct SidebarGroup {
     key: String,
     name: String,
     root: String,
@@ -4286,5 +4366,139 @@ pub fn short_cwd(cwd: &std::path::Path) -> String {
         format!("…{tail}")
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compute_groups, GroupCache};
+    use eix_core::{Project, Session};
+
+    fn project(id: &str, name: &str, root: &str) -> Project {
+        Project {
+            id: id.to_string(),
+            root: root.to_string(),
+            kind: "git".to_string(),
+            name: name.to_string(),
+            coordinator_id: None,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    fn session(id: &str, cwd: &str, project_id: Option<&str>, updated_at: i64) -> Session {
+        let mut session = Session::new(id, format!("thread {id}"), cwd);
+        session.project_id = project_id.map(str::to_string);
+        session.updated_at = updated_at;
+        session
+    }
+
+    fn fixture() -> (Vec<Session>, Vec<Project>) {
+        // The rail always sees the list sorted newest first (`sort_sessions`),
+        // and grouping orders by each group's first member.
+        let sessions = sorted(vec![
+            session("a", "/work/alpha", Some("p1"), 100),
+            session("b", "/work/alpha", Some("p1"), 200),
+            session("c", "/work/loose", None, 300),
+        ]);
+        (sessions, vec![project("p1", "alpha", "/work/alpha")])
+    }
+
+    fn sorted(mut sessions: Vec<Session>) -> Vec<Session> {
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
+        sessions
+    }
+
+    /// Two repaints of an unchanged list must not filter or sort again; the
+    /// frame only clones the cached `Arc`.
+    #[test]
+    fn repeated_frames_reuse_the_grouping() {
+        let (sessions, projects) = fixture();
+        let mut cache = GroupCache::default();
+
+        let first = cache.get(&sessions, &projects, "", false, 1, 1);
+        let second = cache.get(&sessions, &projects, "", false, 1, 1);
+
+        assert_eq!(cache.builds(), 1);
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 2);
+    }
+
+    /// A list event bumps the revision, so the next frame rebuilds and the
+    /// grouping reflects the new membership and its order.
+    #[test]
+    fn a_list_change_rebuilds_in_updated_at_order() {
+        let (mut sessions, projects) = fixture();
+        let mut cache = GroupCache::default();
+        let before = cache.get(&sessions, &projects, "", false, 1, 1);
+        assert_eq!(cache.builds(), 1);
+        // `c` is newest, so its loose group leads.
+        let keys: Vec<&str> = before.iter().map(|group| group.key.as_str()).collect();
+        assert_eq!(keys, vec!["/work/loose", "p1"]);
+
+        // `a` becomes the newest thread, which lifts the project group.
+        sessions[2].updated_at = 500;
+        sessions = sorted(sessions);
+        let rebuilt = cache.get(&sessions, &projects, "", false, 2, 1);
+
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(rebuilt[0].key, "p1");
+
+        let terse: Vec<&str> = rebuilt.iter().map(|group| group.key.as_str()).collect();
+        assert_eq!(terse, vec!["p1", "/work/loose"]);
+        // After the re-sort the order is a(500), c(300), b(200), so the alpha
+        // threads sit at indices 0 and 2.
+        assert_eq!(
+            rebuilt[0].sessions,
+            vec![0, 2],
+            "both alpha threads stay grouped"
+        );
+    }
+
+    /// The group order is most-recently-updated first, so a busier project
+    /// moves up.
+    #[test]
+    fn the_busiest_group_sorts_first() {
+        let sessions = vec![
+            session("a", "/work/alpha", None, 100),
+            session("b", "/work/beta", None, 400),
+        ];
+        let groups = compute_groups(&sessions, &[], "", false);
+        let keys: Vec<&str> = groups.iter().map(|group| group.key.as_str()).collect();
+        assert_eq!(keys, vec!["/work/beta", "/work/alpha"]);
+    }
+
+    /// Typing in the rail filter invalidates the cache even though no event
+    /// arrived.
+    #[test]
+    fn a_filter_change_narrows_the_result_set() {
+        let (sessions, projects) = fixture();
+        let mut cache = GroupCache::default();
+        assert_eq!(cache.get(&sessions, &projects, "", false, 1, 1).len(), 2);
+
+        let filtered = cache.get(&sessions, &projects, "thread b", false, 1, 1);
+        assert_eq!(cache.builds(), 2);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].key, "p1");
+        assert_eq!(filtered[0].sessions, vec![1]);
+    }
+
+    /// Archived threads are hidden unless the toggle is on, and that toggle is
+    /// part of the cache key.
+    #[test]
+    fn archived_threads_follow_the_toggle() {
+        let (mut sessions, projects) = fixture();
+        // Archive the loose thread by id: the fixture is sorted newest first, so
+        // its position is not stable across edits.
+        sessions
+            .iter_mut()
+            .find(|session| session.id == "c")
+            .expect("the loose thread")
+            .archived = true;
+        let mut cache = GroupCache::default();
+
+        assert_eq!(cache.get(&sessions, &projects, "", false, 1, 1).len(), 1);
+        assert_eq!(cache.get(&sessions, &projects, "", true, 1, 1).len(), 2);
+        assert_eq!(cache.builds(), 2);
     }
 }

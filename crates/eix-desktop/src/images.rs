@@ -5,7 +5,7 @@
 //! (composer attachments and provider files). All three funnel through the
 //! same texture cache, keyed by their source identity.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -16,6 +16,13 @@ use eix_core::ImageAttachment;
 /// Longest edge uploaded to the GPU. Bigger inputs are downscaled once and
 /// the cached texture is reused at every zoom level.
 const MAX_EDGE: u32 = 2048;
+
+/// Textures kept resident. A transcript shows a few figures at a time and the
+/// composer a handful of thumbnails, so one screenful plus the open viewer fits
+/// comfortably; anything past this scrolls out of view and can be decoded again
+/// on the way back. Without a bound, every image ever attached stayed on the
+/// GPU for the life of the window.
+const CACHE_CAPACITY: usize = 24;
 
 #[derive(Clone)]
 pub struct LoadedImage {
@@ -29,9 +36,55 @@ struct Entry {
     size: Vec2,
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Option<Entry>>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Option<Entry>>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Small key-ordered LRU. A hit moves its key to the back, an insert past
+/// capacity evicts the front. Hand-written because the workspace has no LRU
+/// crate; dropping an evicted `TextureHandle` is what frees the GPU memory.
+struct Lru<V> {
+    order: VecDeque<String>,
+    map: HashMap<String, V>,
+    capacity: usize,
+}
+
+impl<V> Lru<V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            order: VecDeque::new(),
+            map: HashMap::new(),
+            capacity,
+        }
+    }
+
+    fn get_mut(&mut self, key: &str) -> Option<&mut V> {
+        if !self.map.contains_key(key) {
+            return None;
+        }
+        if let Some(position) = self.order.iter().position(|seen| seen == key) {
+            self.order.remove(position);
+        }
+        self.order.push_back(key.to_string());
+        self.map.get_mut(key)
+    }
+
+    /// Insert `value`, returning the evicted key when the cache was full.
+    fn insert(&mut self, key: String, value: V) -> Option<String> {
+        let mut evicted = None;
+        if !self.map.contains_key(&key) {
+            if self.map.len() >= self.capacity {
+                if let Some(oldest) = self.order.pop_front() {
+                    self.map.remove(&oldest);
+                    evicted = Some(oldest);
+                }
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(key, value);
+        evicted
+    }
+}
+
+fn cache() -> &'static Mutex<Lru<Option<Entry>>> {
+    static CACHE: OnceLock<Mutex<Lru<Option<Entry>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(Lru::new(CACHE_CAPACITY)))
 }
 
 /// Load an event attachment. Returns `None` for remote URLs or missing bytes;
@@ -53,9 +106,15 @@ pub fn file(ctx: &Context, path: &Path) -> Option<LoadedImage> {
         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|delta| delta.as_millis())
         .unwrap_or(0);
-    let key = format!("path:{}:{modified}", path.display());
+    let key = path_key(path, modified);
     let bytes = std::fs::read(path).ok()?;
     load(ctx, &key, bytes)
+}
+
+/// Cache identity for a file figure. The mtime keeps an overwritten path from
+/// serving the previous PNG until the window restarts.
+fn path_key(path: &Path, modified: u128) -> String {
+    format!("path:{}:{modified}", path.display())
 }
 
 fn resolve(data_dir: &Path, image: &ImageAttachment) -> Option<(String, Vec<u8>)> {
@@ -86,8 +145,8 @@ fn resolve(data_dir: &Path, image: &ImageAttachment) -> Option<(String, Vec<u8>)
 }
 
 fn load(ctx: &Context, key: &str, bytes: Vec<u8>) -> Option<LoadedImage> {
-    if let Ok(cache) = cache().lock() {
-        if let Some(hit) = cache.get(key) {
+    if let Ok(mut cache) = cache().lock() {
+        if let Some(hit) = cache.get_mut(key) {
             return hit.as_ref().map(|entry| LoadedImage {
                 id: entry.texture.id(),
                 size: entry.size,
@@ -150,4 +209,60 @@ fn hash(bytes: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{path_key, Lru, CACHE_CAPACITY};
+    use std::path::Path;
+
+    /// Past capacity the oldest key goes, so the texture map cannot grow with
+    /// every image a session ever showed.
+    #[test]
+    fn an_insert_past_capacity_evicts_the_oldest_key() {
+        let mut lru: Lru<u8> = Lru::new(3);
+        assert_eq!(lru.insert("a".into(), 1), None);
+        assert_eq!(lru.insert("b".into(), 2), None);
+        assert_eq!(lru.insert("c".into(), 3), None);
+        assert_eq!(lru.insert("d".into(), 4), Some("a".to_string()));
+        assert_eq!(lru.map.len(), 3);
+        assert!(!lru.map.contains_key("a"));
+        assert_eq!(lru.map.get("d"), Some(&4));
+    }
+
+    /// A hit refreshes recency, so a key read this frame is not the next one
+    /// evicted.
+    #[test]
+    fn a_hit_moves_the_key_to_the_back() {
+        let mut lru: Lru<u8> = Lru::new(2);
+        lru.insert("a".into(), 1);
+        lru.insert("b".into(), 2);
+        assert_eq!(lru.get_mut("a").copied(), Some(1));
+        assert_eq!(lru.insert("c".into(), 3), Some("b".to_string()));
+        assert!(lru.map.contains_key("a"));
+    }
+
+    #[test]
+    fn the_default_capacity_is_bounded() {
+        assert_eq!(CACHE_CAPACITY, 24);
+        let mut lru: Lru<u8> = Lru::new(CACHE_CAPACITY);
+        for index in 0..CACHE_CAPACITY + 5 {
+            lru.insert(format!("k{index}"), 0);
+        }
+        assert_eq!(lru.map.len(), CACHE_CAPACITY);
+        assert!(
+            !lru.map.contains_key("k0"),
+            "the first five entries are gone"
+        );
+        assert!(lru.map.contains_key("k23"));
+    }
+
+    /// Rewriting a figure in place must decode again rather than serve the
+    /// previous PNG.
+    #[test]
+    fn a_new_mtime_changes_the_cache_key() {
+        let path = Path::new("/tmp/figure.png");
+        assert_ne!(path_key(path, 1_000), path_key(path, 2_000));
+        assert_eq!(path_key(path, 1_000), "path:/tmp/figure.png:1000");
+    }
 }

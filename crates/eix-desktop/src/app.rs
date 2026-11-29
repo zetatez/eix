@@ -672,6 +672,13 @@ pub struct App {
     pub settings: Settings,
     pub terminal: crate::terminal::Terminal,
     pub zoom: f32,
+    /// Grouping shown by the session rail. Rebuilt only when the list or the
+    /// filter changes, so a repaint never sorts or filters the whole list.
+    pub(crate) group_cache: crate::ui::GroupCache,
+    /// Bumped on every session-list mutation; the grouping cache compares them
+    /// instead of hashing the list.
+    pub sessions_rev: u64,
+    pub projects_rev: u64,
 }
 
 impl App {
@@ -747,6 +754,9 @@ impl App {
             draft_dirty: None,
             terminal: crate::terminal::Terminal::new(new_cwd),
             zoom: settings.font_scale,
+            group_cache: crate::ui::GroupCache::default(),
+            sessions_rev: 0,
+            projects_rev: 0,
             settings,
         };
         if cleanup > 0 {
@@ -772,6 +782,7 @@ impl App {
         );
         self.connection = Connection::Connecting;
         self.sessions.clear();
+        self.sessions_rev = self.sessions_rev.wrapping_add(1);
         self.current = None;
         self.error = None;
         self.notice = Some(("reconnecting to eixd…".into(), Instant::now()));
@@ -1440,6 +1451,8 @@ impl App {
             Event::Sessions { sessions, projects } => {
                 self.sessions = sessions;
                 self.projects = projects;
+                self.sessions_rev += 1;
+                self.projects_rev += 1;
                 self.sort_sessions();
                 // Keep the open thread's metadata in step with the list; the
                 // refreshed status is what ends the busy repaint loop.
@@ -1472,6 +1485,7 @@ impl App {
             }
             Event::ProjectDeleted(project_id) => {
                 self.projects.retain(|project| project.id != project_id);
+                self.projects_rev += 1;
                 self.collapsed_projects.remove(&project_id);
                 self.set_notice("project removed · threads and files kept");
             }
@@ -1482,6 +1496,7 @@ impl App {
                     *existing = attached.session.clone();
                 }
                 self.current = Some(View::new(attached));
+                self.sessions_rev += 1;
                 self.sessions
                     .sort_by_key(|session| std::cmp::Reverse(session.updated_at));
                 if let Some(view) = self.current.as_ref() {
@@ -2254,6 +2269,7 @@ impl App {
         } else {
             self.sessions.push(session);
         }
+        self.sessions_rev += 1;
         self.sort_sessions();
     }
 
