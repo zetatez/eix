@@ -3034,6 +3034,102 @@ mod tests {
             .all(|(_, source)| source == "\\frac{a}{b}"));
     }
 
+    /// The LaTeX text each math event hands to the renderer, with the
+    /// delimiters already removed. Parsed with the same flag `run` uses, so
+    /// this pins the boundary rather than the fallback layout.
+    fn math_events(text: &str) -> Vec<(bool, String)> {
+        Parser::new_ext(text, Options::ENABLE_MATH)
+            .filter_map(|event| match event {
+                Event::InlineMath(source) => Some((false, source.into_string())),
+                Event::DisplayMath(source) => Some((true, source.into_string())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Euler's identity, the canonical case that mixes `^`, `{}` and `\pi`.
+    /// A regression in delimiter scanning would split it or hand the renderer
+    /// a mangled source, so the text is pinned character for character.
+    #[test]
+    fn euler_identity_reaches_the_renderer_as_one_inline_formula() {
+        let events = math_events("$e^{i\\pi} + 1 = 0$");
+        assert_eq!(
+            events,
+            vec![(false, "e^{i\\pi} + 1 = 0".to_string())],
+            "one inline formula, delimiters stripped, whitespace preserved"
+        );
+        assert!(looks_like_math("e^{i\\pi} + 1 = 0"));
+    }
+
+    /// The same formula through the laid-out renderer must not keep the
+    /// dollar signs, and must stay on a single row when it carries no images.
+    #[test]
+    fn euler_identity_renders_without_dollar_signs() {
+        let rendered = render("before $e^{i\\pi} + 1 = 0$ after", 90, Theme::default());
+        let output = text(&rendered);
+        assert_eq!(output.lines().count(), 1, "{output}");
+        assert!(!output.contains('$'), "{output}");
+        // `render` indents by two spaces; the prose itself must be untouched.
+        assert!(output.trim_start().starts_with("before "), "{output}");
+        assert!(output.trim_end().ends_with(" after"), "{output}");
+    }
+
+    /// Display math keeps its inner text and drops the `$$` fence; `\,` and
+    /// `\tfrac` must survive untouched for the rasterizer.
+    #[test]
+    fn display_integral_drops_the_fence_and_keeps_backslashes() {
+        let source = "\\int_0^1 x\\,dx = \\tfrac{1}{2}";
+        let events = math_events(&format!("$$\n{source}\n$$"));
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (display, latex) = &events[0];
+        assert!(*display, "a `$$` block is display math");
+        assert_eq!(latex.trim(), source);
+
+        let rendered = render_with_indent_detailed(
+            &format!("$$\n{source}\n$$"),
+            60,
+            Theme::default(),
+            "",
+            false,
+            None,
+        );
+        assert!(rendered.images.is_empty());
+        assert!(
+            !rendered.sources.is_empty(),
+            "copy sources record the formula"
+        );
+        // A `$$` block spanning lines keeps its inner newlines in the event,
+        // so compare the trimmed source.
+        assert!(
+            rendered
+                .sources
+                .iter()
+                .all(|(_, text)| text.trim() == source),
+            "{:?}",
+            rendered.sources
+        );
+    }
+
+    /// An escaped dollar is money, not the start of a formula.
+    #[test]
+    fn an_escaped_dollar_does_not_open_a_formula() {
+        assert!(math_events("\\$5").is_empty());
+        let rendered = render("costs \\$5 today", 40, Theme::default());
+        let output = text(&rendered);
+        assert!(output.contains("$5"), "{output}");
+    }
+
+    /// A lone opening `$` has no partner, so it stays literal text instead of
+    /// swallowing the rest of the line.
+    #[test]
+    fn an_unclosed_dollar_stays_plain_text() {
+        assert!(math_events("$e^{i\\pi}").is_empty());
+        let rendered = render("starts $e^{i\\pi} and stops", 60, Theme::default());
+        let output = text(&rendered);
+        assert!(output.contains("$"), "{output}");
+        assert!(output.contains("and stops"), "{output}");
+    }
+
     #[test]
     fn renders_inline_and_display_math() {
         let output = text(&render(

@@ -861,6 +861,26 @@ mod tests {
         );
     }
 
+    /// The default table leaves hold-to-dictate unbound, and `[keys] voice`
+    /// is the only way back: the same chord resolves to `Voice` once set.
+    #[test]
+    fn an_explicit_voice_chord_reaches_hold_to_dictate() {
+        let chord = key(KeyCode::Char('m'), KeyModifiers::NONE);
+        let binds = Keybinds::from_config(&config(&[("voice", "leader m")]));
+        assert_eq!(
+            binds.leader_action(chord),
+            Some(KeyAction::Voice),
+            "`voice = \"leader m\"` must bind the leader chord"
+        );
+        // The release half of hold-to-dictate is matched through the same
+        // chord table, so both lookups have to agree.
+        assert!(binds.dictation_key(chord));
+
+        // Guard the assertion above: without the override the chord is free,
+        // so this test cannot pass on the default table alone.
+        assert_eq!(Keybinds::default().leader_action(chord), None);
+    }
+
     #[test]
     fn ctrl_aliases_keep_their_defaults() {
         let binds = Keybinds::default();
