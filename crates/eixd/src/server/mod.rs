@@ -174,6 +174,368 @@ const TOOL_RETRY_MAX: Duration = Duration::from_secs(2);
 /// backoff this allows roughly the configured window without unbounded retries.
 const RECOVERY_MAX_ATTEMPTS: u32 = 64;
 
+/// Coordinator wakes held at once.
+///
+/// The queue carries one entry per project, so this bounds *projects with a
+/// pending wake*, not completions: a repeat wake merges into the entry already
+/// waiting. A daemon coordinates one project per user workflow, so 256 is far
+/// above the dozens a busy machine holds, and at roughly 64 bytes per entry it
+/// caps the pathological case at ~16 KB instead of one entry per finished task
+/// for as long as a coordinator turn stays stuck.
+const PROJECT_WAKE_CAPACITY: usize = 256;
+
+/// How often a bus subscriber fell behind, and how many events the newest gap
+/// dropped.
+///
+/// The bus deliberately has no backpressure: a slow subscriber is dropped
+/// ahead and recovers by resyncing from the event log. That is the right
+/// transport shape, but it used to be invisible, so a client could miss events
+/// with nothing in the log saying when it started. `BUS_LAG` is process-wide
+/// because the daemon owns one bus; it is diagnostics only.
+#[derive(Debug)]
+pub(crate) struct BusLag {
+    lags: AtomicUsize,
+    last_skipped: AtomicUsize,
+}
+
+impl BusLag {
+    pub(crate) const fn new() -> Self {
+        Self {
+            lags: AtomicUsize::new(0),
+            last_skipped: AtomicUsize::new(0),
+        }
+    }
+
+    /// Count one `RecvError::Lagged` and log it. Logging is rate-limited to
+    /// powers of two: a badly lagged subscriber produces one gap per read, so
+    /// an unbounded log would turn a windowing problem into a log flood.
+    ///
+    /// Called from the three real `Lagged` arms in `util.rs`, `dispatch.rs` and
+    /// `http.rs`; `doctor.report` reads the same counters.
+    pub(crate) fn lagged(&self, skipped: usize) {
+        self.lags.fetch_add(1, Ordering::Relaxed);
+        self.last_skipped.store(skipped, Ordering::Relaxed);
+        let (lags, last) = self.snapshot();
+        if lags.is_power_of_two() {
+            crate::log_warn!("eixd: {}", lag_summary(lags, last));
+        }
+    }
+
+    /// Cumulative lagged reads and the most recent gap.
+    pub(crate) fn snapshot(&self) -> (usize, usize) {
+        (
+            self.lags.load(Ordering::Relaxed),
+            self.last_skipped.load(Ordering::Relaxed),
+        )
+    }
+}
+
+/// Counts lagged reads of the daemon event bus. Shared with `http`, which
+/// streams the same bus over SSE, and with the socket forwarder.
+pub(crate) static BUS_LAG: BusLag = BusLag::new();
+
+/// One sentence naming both numbers, so the log line and the doctor row cannot
+/// drift apart.
+fn lag_summary(lags: usize, skipped: usize) -> String {
+    format!("event bus lag: {lags} lag(s), last gap {skipped} event(s)")
+}
+
+/// What happened to one coordinator wake offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WakeEnqueue {
+    /// Added to the queue.
+    Queued,
+    /// Folded into a wake that was already waiting for this project.
+    Merged,
+    /// Refused because the queue is full; the offer is parked in the side table
+    /// and promoted once the consumer frees a slot.
+    Full,
+    /// The consumer is gone (shutdown).
+    Closed,
+}
+
+/// Bounded, coalescing wake queue for coordinator turns.
+///
+/// Producers are synchronous (a finished tool call or a turn-end hook), so the
+/// queue must never await. `try_send` on a bounded channel gives the bound; the
+/// side table gives the coalescing, because the channel item is just the
+/// project id and the reason lives beside it. Keeping the reason out of the
+/// channel is also what lets a duplicate arriving during the coalescing sleep
+/// upgrade a queued `Report` to `Act` in place.
+struct ProjectWake {
+    tx: mpsc::Sender<String>,
+    queued: std::sync::Mutex<QueuedWakes>,
+}
+
+#[derive(Debug, Default)]
+struct QueuedWakes {
+    /// Projects in the channel and the reason waiting for each.
+    reasons: HashMap<String, WakeReason>,
+    /// Projects refused while the channel was full. They are promoted into the
+    /// channel as the consumer frees slots, so a full queue delays a wake
+    /// instead of dropping it.
+    parked: HashMap<String, WakeReason>,
+    /// Duplicate offers folded into an existing entry.
+    merged: usize,
+    /// Offers refused because the channel was full.
+    full: usize,
+    /// Offers dropped because the parked set was full too. Only reachable with
+    /// more distinct projects waking than `capacity` twice over; the project
+    /// note is already persisted, so the coordinator still sees the work.
+    dropped: usize,
+    /// Most offers the parked set may hold, so parking cannot become a second
+    /// unbounded queue.
+    capacity: usize,
+}
+
+impl ProjectWake {
+    fn new(capacity: usize) -> (Self, mpsc::Receiver<String>) {
+        let (tx, rx) = mpsc::channel(capacity);
+        (
+            Self {
+                tx,
+                queued: std::sync::Mutex::new(QueuedWakes {
+                    capacity,
+                    ..QueuedWakes::default()
+                }),
+            },
+            rx,
+        )
+    }
+
+    /// Offer one wake. Never blocks and never panics: a full queue returns
+    /// `Full` and leaves the queue untouched.
+    fn wake(&self, project_id: &str, reason: WakeReason) -> WakeEnqueue {
+        // Held across `try_send` so an id can never be in the channel without
+        // its reason, or the other way round. Nothing here awaits, so a
+        // poisoned lock can only come from a panic elsewhere and is recovered.
+        let mut queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(held) = queued.reasons.get_mut(project_id) {
+            // A batch that contains any failure is actionable even when other
+            // tasks in it finished cleanly.
+            if reason == WakeReason::Act {
+                *held = WakeReason::Act;
+            }
+            queued.merged += 1;
+            return WakeEnqueue::Merged;
+        }
+        if let Some(held) = queued.parked.get_mut(project_id) {
+            // Already waiting for a slot: the offer merges rather than taking a
+            // second one.
+            if reason == WakeReason::Act {
+                *held = WakeReason::Act;
+            }
+            queued.merged += 1;
+            return WakeEnqueue::Merged;
+        }
+        match self.tx.try_send(project_id.to_string()) {
+            Ok(()) => {
+                queued.reasons.insert(project_id.to_string(), reason);
+                WakeEnqueue::Queued
+            }
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                queued.full += 1;
+                if queued.parked.len() < queued.capacity {
+                    queued.parked.insert(project_id.to_string(), reason);
+                } else {
+                    // Twice the channel bound is already far past any real
+                    // workload; refuse rather than grow without limit.
+                    queued.dropped += 1;
+                    if queued.dropped.is_power_of_two() {
+                        crate::log_warn!(
+                            "eixd: coordinator wake parking full ({} dropped); the project note is still on the board",
+                            queued.dropped
+                        );
+                    }
+                }
+                if queued.full.is_power_of_two() {
+                    crate::log_warn!(
+                        "eixd: coordinator wake queue full ({} refused, {} parked); parking until the consumer frees a slot",
+                        queued.full,
+                        queued.parked.len()
+                    );
+                }
+                WakeEnqueue::Full
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => WakeEnqueue::Closed,
+        }
+    }
+
+    /// Same call shape the synchronous `note_project_*` hooks already use.
+    fn send(&self, wake: (String, WakeReason)) -> WakeEnqueue {
+        self.wake(&wake.0, wake.1)
+    }
+
+    /// Remove one project from the side table and return its merged reason.
+    fn take(&self, project_id: &str) -> Option<WakeReason> {
+        self.queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reasons
+            .remove(project_id)
+    }
+
+    /// Move parked projects into the channel while it has room. Called by the
+    /// consumer once per drained batch; a full channel leaves the rest parked.
+    fn promote_parked(&self) {
+        let mut queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ready: Vec<String> = queued.parked.keys().cloned().collect();
+        for project_id in ready {
+            match self.tx.try_send(project_id.clone()) {
+                Ok(()) => {
+                    if let Some(reason) = queued.parked.remove(&project_id) {
+                        queued.reasons.insert(project_id, reason);
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => break,
+            }
+        }
+    }
+
+    /// Queued, parked, merged, refused and dropped counts.
+    fn counts(&self) -> (usize, usize, usize, usize, usize) {
+        let queued = self
+            .queued
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            queued.reasons.len(),
+            queued.parked.len(),
+            queued.merged,
+            queued.full,
+            queued.dropped,
+        )
+    }
+}
+
+#[cfg(test)]
+mod wake_queue_tests {
+    use super::*;
+
+    /// `BUS_LAG` is process-wide, so the two tests that move it must not
+    /// interleave: one asserts an exact delta, the other an exact last gap.
+    static LAG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn serial_lag() -> std::sync::MutexGuard<'static, ()> {
+        LAG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    #[test]
+    fn a_hundred_wakes_for_one_project_leave_one_pending_entry() {
+        let (wake, _rx) = ProjectWake::new(PROJECT_WAKE_CAPACITY);
+        assert_eq!(wake.wake("p1", WakeReason::Report), WakeEnqueue::Queued);
+        for _ in 0..99 {
+            assert_eq!(wake.wake("p1", WakeReason::Report), WakeEnqueue::Merged);
+        }
+        assert_eq!(
+            wake.counts(),
+            (1, 0, 99, 0, 0),
+            "one entry, no parked, 99 merged offers"
+        );
+        assert_eq!(wake.take("p1"), Some(WakeReason::Report));
+        assert_eq!(wake.counts().0, 0);
+    }
+
+    #[test]
+    fn a_merged_failure_upgrades_a_waiting_report() {
+        let (wake, _rx) = ProjectWake::new(PROJECT_WAKE_CAPACITY);
+        assert_eq!(wake.wake("p1", WakeReason::Report), WakeEnqueue::Queued);
+        assert_eq!(wake.wake("p1", WakeReason::Act), WakeEnqueue::Merged);
+        assert_eq!(wake.take("p1"), Some(WakeReason::Act));
+    }
+
+    #[test]
+    fn a_full_queue_refuses_without_growing_or_blocking() {
+        let (wake, _rx) = ProjectWake::new(2);
+        assert_eq!(wake.wake("p1", WakeReason::Report), WakeEnqueue::Queued);
+        assert_eq!(wake.wake("p2", WakeReason::Report), WakeEnqueue::Queued);
+        // A duplicate still merges while full: only *new* projects are refused.
+        assert_eq!(wake.wake("p2", WakeReason::Act), WakeEnqueue::Merged);
+        assert_eq!(wake.wake("p3", WakeReason::Act), WakeEnqueue::Full);
+        assert_eq!(
+            wake.counts(),
+            (2, 1, 1, 1, 0),
+            "queue intact, one offer parked and counted as refused"
+        );
+        assert_eq!(wake.take("p2"), Some(WakeReason::Act));
+        // A parked project merges instead of taking a second slot.
+        assert_eq!(wake.wake("p3", WakeReason::Report), WakeEnqueue::Merged);
+    }
+
+    #[test]
+    fn the_lag_summary_names_the_count_and_the_last_gap() {
+        let _serial = serial_lag();
+        let before = BUS_LAG.snapshot();
+        BUS_LAG.lagged(7);
+        BUS_LAG.lagged(41);
+        let latest = BUS_LAG.snapshot();
+        assert_eq!(latest.0, before.0 + 2, "both lags were counted");
+        assert_eq!(latest.1, 41, "the newest gap wins");
+        let text = lag_summary(latest.0, latest.1);
+        assert!(text.contains(&format!("{} lag(s)", latest.0)), "{text}");
+        assert!(text.contains("last gap 41 event(s)"), "{text}");
+    }
+
+    /// Drives the real `RecvError::Lagged` arm in `util::spawn_bus`, not the
+    /// counter in isolation: a one-slot bus and a stalled sink force the
+    /// forwarder to report a gap, which must reach `BUS_LAG`.
+    #[tokio::test]
+    async fn a_real_lagged_forwarder_feeds_the_bus_lag_counter() {
+        let _serial = serial_lag();
+        let before = BUS_LAG.snapshot();
+        let (bus, _) = broadcast::channel(1);
+        // Capacity one: the forwarder parks on `tx.send` after the first
+        // event, so the bus ring overflows while it is parked.
+        let (tx, mut rx) = mpsc::channel(1);
+        let filter = Arc::new(RwLock::new(None));
+        let handle = util::spawn_bus(bus.clone(), tx, filter);
+        for index in 0..8 {
+            // A send with no receiver only happens if the task died early.
+            let _ = bus.send(Notification::new("test.ping", json!({ "n": index })));
+        }
+
+        // Drain until the forwarder emits the gap it counted.
+        let mut reported = None;
+        for _ in 0..16 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerMessage::Notification(note))) if note.method == "stream.lagged" => {
+                    reported = Some(note.params["skipped"].as_u64().unwrap_or(0));
+                    break;
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => break,
+                Err(_) => panic!("the forwarder never reported the gap"),
+            }
+        }
+        handle.abort();
+
+        let skipped = reported.expect("the real Lagged arm must emit stream.lagged");
+        assert!(skipped >= 1, "a gap has to name what it dropped");
+        let after = BUS_LAG.snapshot();
+        // `last_skipped` stores exactly what the arm passed, so this ties the
+        // counter to the branch rather than to the test calling `lagged`.
+        assert_eq!(
+            after.1 as u64, skipped,
+            "the counter must record the gap the arm saw"
+        );
+        // The counter is process-wide and tests run in parallel, so growth is
+        // asserted rather than an exact delta.
+        assert!(
+            after.0 >= before.0 + 1,
+            "the Lagged arm must increment the lag count"
+        );
+    }
+}
+
 /// Coalesce provider fragments before they reach the notification bus. A fast
 /// model emits hundreds of tiny deltas per second; sending each one allocates a
 /// JSON value and wakes every subscriber. Flush on size, or after this interval
@@ -652,7 +1014,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         crate::plugin::PluginManager::new(Arc::clone(&store), data_dir.clone(), bus.clone());
     plugins.load(&config).await;
     let asr = Arc::new(crate::asr::Manager::new(bus.clone()));
-    let (project_wake, project_wake_rx) = mpsc::unbounded_channel();
+    let (project_wake, project_wake_rx) = ProjectWake::new(PROJECT_WAKE_CAPACITY);
     let daemon = Arc::new(Daemon {
         store,
         data_dir: data_dir.clone(),
@@ -1492,7 +1854,7 @@ pub(crate) struct Daemon {
     /// Project ids whose coordinator should be woken with a fresh board. A
     /// channel lets synchronous completion paths notify without holding an
     /// `Arc<Daemon>`. The reason decides whether the turn may route new work.
-    project_wake: mpsc::UnboundedSender<(String, WakeReason)>,
+    project_wake: ProjectWake,
     /// Last timestamp already included in a coordinator wake. Prevents the same
     /// finished task from being re-reported on every wake.
     project_reported: std::sync::Mutex<HashMap<String, i64>>,
@@ -3593,16 +3955,21 @@ impl Daemon {
     /// The daemon never polls the board: a task reports when its turn ends.
     /// This coalesces a burst of completions into one wake so a project that
     /// finishes ten tasks does not pay for ten coordinator turns.
-    async fn coordinator_wake_loop(
-        self: Arc<Self>,
-        mut rx: mpsc::UnboundedReceiver<(String, WakeReason)>,
-    ) {
-        while let Some((project_id, reason)) = rx.recv().await {
+    async fn coordinator_wake_loop(self: Arc<Self>, mut rx: mpsc::Receiver<String>) {
+        while let Some(project_id) = rx.recv().await {
             // Coalesce: a task finishing usually means another is about to.
             tokio::time::sleep(Duration::from_secs(2)).await;
             let mut projects: HashMap<String, WakeReason> = HashMap::new();
-            projects.insert(project_id, reason);
-            while let Ok((more, reason)) = rx.try_recv() {
+            if let Some(reason) = self.project_wake.take(&project_id) {
+                projects.insert(project_id, reason);
+            }
+            // The queue holds one id per project, so this drains distinct
+            // projects that arrived during the sleep. Their reasons live in
+            // the side table, where duplicates already merged into one entry.
+            while let Ok(more) = rx.try_recv() {
+                let Some(reason) = self.project_wake.take(&more) else {
+                    continue;
+                };
                 // A batch that contains any failure is actionable even when
                 // other tasks in it finished cleanly.
                 let entry = projects.entry(more).or_insert(reason);
@@ -3619,6 +3986,9 @@ impl Daemon {
                     );
                 }
             }
+            // The channel had room again as soon as this batch drained, so
+            // offers refused while it was full are promoted now.
+            self.project_wake.promote_parked();
         }
     }
 
@@ -4141,6 +4511,14 @@ impl Daemon {
             std::process::id(),
             PROTOCOL_VERSION,
             self.started.elapsed().as_secs()
+        ));
+        // Both unbounded paths are reported here so `eix doctor` answers "is
+        // the daemon dropping work right now?" without a restart or a debugger.
+        let (lags, skipped) = BUS_LAG.snapshot();
+        lines.push(format!("bus      {}", lag_summary(lags, skipped)));
+        let (queued, parked, merged, full, dropped) = self.project_wake.counts();
+        lines.push(format!(
+            "wake     {queued} queued · {parked} parked · {merged} merged · {full} refused · {dropped} dropped"
         ));
         lines.push(format!("model    {}", self.default_model()));
         lines.push(format!("api      {}", config.chat_endpoint()));

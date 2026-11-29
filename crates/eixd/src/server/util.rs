@@ -33,6 +33,7 @@ pub(super) fn spawn_bus(
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    BUS_LAG.lagged(skipped as usize);
                     let note = Notification::new("stream.lagged", json!({ "skipped": skipped }));
                     if tx.send(ServerMessage::Notification(note)).await.is_err() {
                         break;

@@ -1932,7 +1932,8 @@ impl Daemon {
                 Err(broadcast::error::RecvError::Closed) => {
                     return Err(rpc("unavailable", "daemon event bus closed"))
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => {
+                Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                    BUS_LAG.lagged(skipped as usize);
                     // Streaming deltas can outrun a slow subscriber and drop the
                     // completion this call is waiting for. Fall back to the
                     // recorded state instead of blocking until the next turn.

@@ -1629,7 +1629,10 @@ async fn events(
                 }
                 write_event(&mut writer, &notification).await?;
             }
-            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                crate::server::BUS_LAG.lagged(skipped as usize);
+                continue;
+            }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
     }

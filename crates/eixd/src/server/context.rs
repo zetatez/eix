@@ -188,7 +188,10 @@ impl Daemon {
         // snapshot lock so this cannot delete a directory a capture is writing.
         {
             let _guard = self.snapshot_lock.lock().await;
-            report.trimmed += self.snapshots.prune_all(crate::snapshot::KEEP_PER_SESSION);
+            report.trimmed += self
+                .snapshots
+                .prune_all(crate::snapshot::KEEP_PER_SESSION)
+                .await;
         }
 
         // Only pay for a checkpoint when a delete actually freed pages.

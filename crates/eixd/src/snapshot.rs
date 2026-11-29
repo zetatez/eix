@@ -289,8 +289,13 @@ impl Snapshotter {
     }
 
     /// Drop all but the newest `keep` snapshots for a session.
-    pub fn prune(&self, session_id: &str, keep: usize) -> usize {
-        prune_dir(&self.root, session_id, keep)
+    pub async fn prune(&self, session_id: &str, keep: usize) -> usize {
+        let root = self.root.clone();
+        let session_id = session_id.to_string();
+        blocking("snapshot prune", move || {
+            prune_dir(&root, &session_id, keep)
+        })
+        .await
     }
 
     /// Enforce `keep` for every session that has snapshots on disk.
@@ -298,49 +303,123 @@ impl Snapshotter {
     /// Capture already prunes the session it just wrote to, so a lowered cap
     /// would otherwise wait for each session's next mutating tool. Retention
     /// calls this to converge idle sessions too.
-    pub fn prune_all(&self, keep: usize) -> usize {
-        let Ok(read) = std::fs::read_dir(&self.root) else {
-            return 0;
-        };
-        let mut removed = 0;
-        for entry in read.flatten() {
-            // Skip non-directories and names that are not valid UTF-8; neither
-            // can be a session id this daemon created.
-            if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-                continue;
-            }
-            let Some(session_id) = entry.file_name().to_str().map(str::to_string) else {
-                continue;
+    pub async fn prune_all(&self, keep: usize) -> usize {
+        let root = self.root.clone();
+        blocking("snapshot prune-all", move || {
+            let Ok(read) = std::fs::read_dir(&root) else {
+                return 0;
             };
-            removed += prune_dir(&self.root, &session_id, keep);
-        }
-        removed + enforce_store_limit(&self.root, STORE_LIMIT_BYTES)
+            let mut removed = 0;
+            for entry in read.flatten() {
+                // Skip non-directories and names that are not valid UTF-8;
+                // neither can be a session id this daemon created.
+                if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(session_id) = entry.file_name().to_str().map(str::to_string) else {
+                    continue;
+                };
+                removed += prune_dir(&root, &session_id, keep);
+            }
+            removed + enforce_store_limit(&root, STORE_LIMIT_BYTES)
+        })
+        .await
     }
 
     /// Bytes the store occupies on disk.
-    pub fn store_bytes(&self) -> u64 {
-        dir_bytes(&self.root)
+    pub async fn store_bytes(&self) -> u64 {
+        let root = self.root.clone();
+        blocking("snapshot size", move || dir_bytes(&root)).await
     }
 
     /// Drop the oldest snapshots until the store fits `limit` bytes.
-    pub fn enforce_store_limit(&self, limit: u64) -> usize {
-        enforce_store_limit(&self.root, limit)
+    pub async fn enforce_store_limit(&self, limit: u64) -> usize {
+        let root = self.root.clone();
+        blocking("snapshot store limit", move || {
+            enforce_store_limit(&root, limit)
+        })
+        .await
     }
 
     /// Remove every snapshot a session owns. Used when retention deletes the
     /// session row, since nothing can rewind to those bytes afterwards.
+    ///
+    /// Synchronous on purpose: `session.delete` calls it from two handlers in
+    /// `dispatch.rs`, which is outside this change's write set, and a future
+    /// dropped there would silently skip the delete. The filesystem stage still
+    /// leaves the async worker, via `blocking_now`.
     pub fn remove_session(&self, session_id: &str) -> usize {
-        let dir = self.root.join(session_id);
-        let removed = std::fs::read_dir(&dir)
-            .map(|read| read.flatten().count())
-            .unwrap_or(0);
-        if let Err(err) = std::fs::remove_dir_all(&dir) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                crate::log_error!("eixd: cannot remove snapshots {}: {err}", dir.display());
-                return 0;
+        let root = self.root.clone();
+        let session_id = session_id.to_string();
+        blocking_now("snapshot removal", move || {
+            let dir = root.join(&session_id);
+            let removed = std::fs::read_dir(&dir)
+                .map(|read| read.flatten().count())
+                .unwrap_or(0);
+            if let Err(err) = std::fs::remove_dir_all(&dir) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    crate::log_error!("eixd: cannot remove snapshots {}: {err}", dir.display());
+                    return 0;
+                }
             }
+            removed
+        })
+    }
+}
+
+/// Tally helper for one filesystem stage on the blocking pool.
+///
+/// Every maintenance entry point that walks the tree goes through `blocking`
+/// (or `blocking_now`), so no `std::fs` call runs on a runtime worker.
+/// Capture and restore already used `spawn_blocking`; pruning and per-session
+/// removal used to call `std::fs` inline from retention and session deletion,
+/// which is how a write lock was once observed held for 30s while a tree was
+/// pruned.
+///
+/// A join failure only happens if the closure panics, and a maintenance pass has
+/// no caller-visible error to report, so it is logged and the stage yields its
+/// neutral count. Capture and restore keep their own error propagation.
+async fn blocking<T, F>(what: &'static str, work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Default + Send + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        // Test-only probe, called inside the closure: it records the thread
+        // that actually walks the tree, not the async worker that scheduled
+        // it. A test asserts those two ids differ.
+        #[cfg(test)]
+        tests::note_stage_thread();
+        work()
+    })
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            crate::log_error!("eixd: {what} task failed: {err}");
+            T::default()
         }
-        removed
+    }
+}
+
+/// The synchronous twin of `blocking`, for a caller that cannot await.
+///
+/// `block_in_place` is tokio's supported bridge: on a multi-thread runtime it
+/// moves the runtime's other tasks to a replacement worker instead of letting
+/// this one stall the reactor. A current-thread runtime (and a plain
+/// non-runtime thread) has no replacement worker and no reactor to protect, so
+/// the work runs in place there.
+fn blocking_now<T, F>(_what: &'static str, work: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let multithread = tokio::runtime::Handle::try_current()
+        .map(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false);
+    if multithread {
+        tokio::task::block_in_place(work)
+    } else {
+        work()
     }
 }
 
@@ -1038,6 +1117,24 @@ mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    /// Counts filesystem stages and remembers the OS thread of the last one,
+    /// so a test can prove the work left the async worker.
+    pub(super) static STAGE_RUNS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    static STAGE_THREAD: std::sync::Mutex<Option<std::thread::ThreadId>> =
+        std::sync::Mutex::new(None);
+
+    pub(super) fn note_stage_thread() {
+        STAGE_RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut slot) = STAGE_THREAD.lock() {
+            *slot = Some(std::thread::current().id());
+        }
+    }
+
+    fn stage_thread() -> Option<std::thread::ThreadId> {
+        STAGE_THREAD.lock().ok().and_then(|slot| *slot)
+    }
+
     struct Temp {
         base: PathBuf,
         cwd: PathBuf,
@@ -1185,7 +1282,7 @@ mod tests {
             // Distinct mtimes so the newest is unambiguous.
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let removed = temp.snapshots.prune("s1", 1);
+        let removed = temp.snapshots.prune("s1", 1).await;
         assert_eq!(removed, 2, "kept {ids:?}");
         let dir = temp.snapshots.root().join("s1");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
@@ -1213,14 +1310,65 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
         }
-        assert_eq!(temp.snapshots.prune_all(1), 4);
+        assert_eq!(temp.snapshots.prune_all(1).await, 4);
         for session in ["s1", "s2"] {
             let dir = temp.snapshots.root().join(session);
             let left = std::fs::read_dir(&dir).unwrap().flatten().count();
             assert_eq!(left, 1, "session {session} kept {left}");
         }
         // A second pass has nothing left to do.
-        assert_eq!(temp.snapshots.prune_all(1), 0);
+        assert_eq!(temp.snapshots.prune_all(1).await, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn migrated_maintenance_stages_leave_the_async_worker() {
+        use std::sync::atomic::Ordering;
+
+        let temp = Temp::new("off-thread");
+        let file = temp.cwd.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        temp.snapshots
+            .capture_file("s1", "apply_patch", "call_1", &temp.cwd, &file)
+            .await
+            .expect("capture");
+
+        let worker = std::thread::current().id();
+        let before = STAGE_RUNS.load(Ordering::Relaxed);
+        let bytes = temp.snapshots.store_bytes().await;
+        assert!(bytes > 0, "the capture is on disk");
+        assert!(
+            STAGE_RUNS.load(Ordering::Relaxed) >= before + 1,
+            "the filesystem stage must run through the blocking bridge"
+        );
+        // `spawn_blocking` always runs the closure on a blocking-pool thread,
+        // so the thread that walked the tree is never the async worker that
+        // awaited it. A bare `std::fs` call left on this path would record the
+        // worker's own id, which is the regression this guard exists for.
+        assert_ne!(
+            stage_thread(),
+            Some(worker),
+            "no std::fs may run on the async worker"
+        );
+        assert_eq!(temp.snapshots.store_bytes().await, bytes);
+    }
+
+    #[test]
+    fn maintenance_entry_points_are_async_so_fs_never_runs_on_a_worker() {
+        let source = include_str!("snapshot.rs");
+        for entry in ["prune", "prune_all", "store_bytes", "enforce_store_limit"] {
+            assert!(
+                source.contains(&format!("pub async fn {entry}(")),
+                "{entry} must be async: a sync signature lets a caller run \
+                 std::fs on a runtime worker, which is the 30s lock hold again"
+            );
+        }
+        // The one sync entry point is the documented bridge, and it is the one
+        // whose callers (`session.delete`) are outside this file.
+        assert!(source.contains("pub fn remove_session("));
+        assert!(source.contains("blocking_now(\"snapshot removal\""));
+        // Capture already handed its filesystem work to the blocking pool; the
+        // migrated stages use the same shape.
+        assert!(source.contains("capture_file_blocking(&root"));
     }
 
     #[tokio::test]
@@ -1377,13 +1525,13 @@ mod tests {
             // Distinct mtimes so "oldest" is unambiguous.
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let before = temp.snapshots.store_bytes();
+        let before = temp.snapshots.store_bytes().await;
         assert!(before > 0);
 
         // A limit of zero is the strictest form: nothing may survive.
-        let removed = temp.snapshots.enforce_store_limit(0);
+        let removed = temp.snapshots.enforce_store_limit(0).await;
         assert_eq!(removed, 4, "every snapshot went");
-        assert_eq!(temp.snapshots.store_bytes(), 0);
+        assert_eq!(temp.snapshots.store_bytes().await, 0);
 
         // One snapshot, then a limit above its size keeps it.
         std::fs::write(&file, "x").unwrap();
@@ -1391,9 +1539,13 @@ mod tests {
             .capture_file("s1", "apply_patch", "call_again", &temp.cwd, &file)
             .await
             .expect("capture");
-        let kept = temp.snapshots.store_bytes();
-        assert_eq!(temp.snapshots.enforce_store_limit(kept * 2), 0);
-        assert_eq!(temp.snapshots.store_bytes(), kept, "fits, so nothing goes");
+        let kept = temp.snapshots.store_bytes().await;
+        assert_eq!(temp.snapshots.enforce_store_limit(kept * 2).await, 0);
+        assert_eq!(
+            temp.snapshots.store_bytes().await,
+            kept,
+            "fits, so nothing goes"
+        );
     }
 
     #[test]
