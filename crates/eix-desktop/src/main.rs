@@ -31,6 +31,14 @@ fn main() -> Result<()> {
         print!("{}", help_text());
         return Ok(());
     }
+    // Same contract as `eix` and `eixd`: a caller can identify the binary it
+    // installed without starting a window or touching the daemon. The build
+    // identity comes from `build.rs`, which this crate does not have, so the
+    // sha and date degrade to `unknown` instead of breaking the build.
+    if cli.version {
+        println!("eix-desktop {}", build_version());
+        return Ok(());
+    }
 
     // Windows identifies the window by an app id so taskbar grouping and a
     // shortcut (.lnk) resolve to this binary; the id matches the shortcut's.
@@ -75,11 +83,16 @@ struct Cli {
     config: Option<PathBuf>,
     session: Option<String>,
     help: bool,
+    version: bool,
 }
 
 impl Cli {
     fn parse() -> Result<Self> {
-        let mut args: Vec<String> = std::env::args().skip(1).collect();
+        Self::parse_args(std::env::args().skip(1).collect())
+    }
+
+    /// Parsing without touching `std::env::args`, so the flags can be tested.
+    fn parse_args(mut args: Vec<String>) -> Result<Self> {
         let mut socket: Option<PathBuf> = None;
         let mut data_dir: Option<PathBuf> = None;
         let mut config: Option<PathBuf> = None;
@@ -87,12 +100,14 @@ impl Cli {
         let mut token: Option<String> = std::env::var("EIX_TCP_TOKEN").ok();
         let mut session: Option<String> = None;
         let mut help = false;
+        let mut version = false;
 
         let mut i = 0;
         while i < args.len() {
             match args[i].as_str() {
                 "--" => break,
                 "--help" | "-h" => help = true,
+                "--version" | "-V" => version = true,
                 "--socket" => socket = Some(PathBuf::from(take_value(&mut args, i, "--socket")?)),
                 "--data-dir" => {
                     data_dir = Some(PathBuf::from(take_value(&mut args, i, "--data-dir")?))
@@ -133,6 +148,7 @@ impl Cli {
             // the daemon does the same for `session.create`.
             session: session.filter(|id| !id.trim().is_empty()),
             help,
+            version,
         })
     }
 }
@@ -146,6 +162,16 @@ fn take_value(args: &mut Vec<String>, index: usize, flag: &str) -> Result<String
     }
     args.remove(index + 1);
     Ok(value)
+}
+
+/// `<version>+<sha>[-dirty] <date>`, or `+unknown` where `build.rs` is absent.
+fn build_version() -> String {
+    eix_core::version::compose(
+        env!("CARGO_PKG_VERSION"),
+        option_env!("EIX_BUILD_SHA").unwrap_or(""),
+        option_env!("EIX_BUILD_DIRTY").unwrap_or(""),
+        option_env!("EIX_BUILD_DATE").unwrap_or(""),
+    )
 }
 
 fn help_text() -> String {
@@ -163,9 +189,63 @@ fn help_text() -> String {
            --token <token>     bearer token for the TCP endpoint\n\
            --session <id>      open this session instead of the most recent one\n\
            -h, --help          show this help\n\
+           -V, --version       show version\n\
          \n\
          Environment: EIX_SOCKET, EIX_DATA_DIR, EIX_CONFIG, EIX_TCP, EIX_TCP_TOKEN\n",
         core_config::data_dir().display(),
         config.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `-V` and `--version` are accepted without opening a window; the binary
+    /// has to be identifiable by an installer and by `eix doctor`.
+    #[test]
+    fn version_flags_are_accepted() {
+        for flag in ["--version", "-V"] {
+            let cli = Cli::parse_args(vec![flag.into()]).expect("version flag parses");
+            assert!(cli.version, "{flag} sets the flag");
+            assert!(!cli.help, "{flag} is not help");
+        }
+    }
+
+    /// The other flags keep their meaning next to `--version`.
+    #[test]
+    fn version_does_not_swallow_the_other_flags() {
+        let cli = Cli::parse_args(vec![
+            "--version".into(),
+            "--socket".into(),
+            "/tmp/x.sock".into(),
+            "--data-dir".into(),
+            "/tmp/data".into(),
+        ])
+        .expect("flags parse");
+        assert!(cli.version);
+        assert_eq!(cli.endpoint, Endpoint::Unix(PathBuf::from("/tmp/x.sock")));
+        assert_eq!(cli.data_dir, PathBuf::from("/tmp/data"));
+    }
+
+    /// An unknown flag is still an error, not a silent start.
+    #[test]
+    fn unknown_flags_still_fail() {
+        match Cli::parse_args(vec!["--nope".into()]) {
+            Ok(_) => panic!("an unknown flag must not start the window"),
+            Err(err) => assert!(err.to_string().contains("--nope"), "{err}"),
+        }
+    }
+
+    /// The build identity degrades to `unknown` instead of failing the build
+    /// when `build.rs` has not filled the environment.
+    #[test]
+    fn the_build_identity_is_always_a_version_string() {
+        let version = build_version();
+        assert!(version.starts_with("0.0.0+"), "{version}");
+        assert!(
+            !version.contains(' '),
+            "no trailing date when it is unknown: {version}"
+        );
+    }
 }
