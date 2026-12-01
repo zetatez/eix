@@ -935,6 +935,10 @@ pub(crate) struct GroupCache {
 struct GroupKey {
     sessions_rev: u64,
     projects_rev: u64,
+    /// Membership is also part of the key: a removed thread must leave the
+    /// rail even if a caller forgot to advance the revision counter.
+    sessions_len: usize,
+    projects_len: usize,
     filter: String,
     show_archived: bool,
 }
@@ -962,6 +966,8 @@ impl GroupCache {
         let key = GroupKey {
             sessions_rev,
             projects_rev,
+            sessions_len: sessions.len(),
+            projects_len: projects.len(),
             filter: filter.to_string(),
             show_archived,
         };
@@ -2948,6 +2954,10 @@ impl App {
                         ConfirmKind::Delete(id) => {
                             self.backend.send(Command::Delete(id.clone()));
                             self.sessions.retain(|session| session.id != *id);
+                            // The rail reads a cached grouping keyed by this
+                            // revision; without the bump the deleted thread
+                            // stays visible until some other event moves it.
+                            self.sessions_rev += 1;
                             // The next thread is selected automatically; drop the
                             // removed thread's composer so its draft cannot follow.
                             self.forget_session_draft(id);
@@ -2955,6 +2965,7 @@ impl App {
                         }
                         ConfirmKind::DeleteProject(id) => {
                             self.projects.retain(|project| project.id != *id);
+                            self.projects_rev += 1;
                             self.collapsed_projects.remove(id);
                             self.backend.send(Command::DeleteProject(id.clone()));
                             self.set_notice("removing project\u{2026}");
@@ -4500,5 +4511,43 @@ mod tests {
         assert_eq!(cache.get(&sessions, &projects, "", false, 1, 1).len(), 1);
         assert_eq!(cache.get(&sessions, &projects, "", true, 1, 1).len(), 2);
         assert_eq!(cache.builds(), 2);
+    }
+
+    /// Deleting a thread removes it from the list locally, before the daemon
+    /// answers. If the cache only trusted the revision counter, a delete path
+    /// that forgot to advance it left the dead row in the rail. Membership is
+    /// part of the key, so the next frame rebuilds.
+    #[test]
+    fn a_locally_removed_thread_leaves_the_rail() {
+        let (mut sessions, projects) = fixture();
+        let mut cache = GroupCache::default();
+        assert_eq!(cache.get(&sessions, &projects, "", false, 1, 1).len(), 2);
+        assert_eq!(cache.builds(), 1);
+
+        // Same revision on purpose: this is the bug the length carries.
+        sessions.retain(|session| session.id != "c");
+        let after = cache.get(&sessions, &projects, "", false, 1, 1);
+
+        assert_eq!(cache.builds(), 2, "membership change must rebuild");
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].key, "p1");
+        assert_eq!(after[0].sessions, vec![0, 1]);
+    }
+
+    /// Removing a project locally regroups its threads under their working
+    /// directory instead of leaving the project row behind.
+    #[test]
+    fn a_locally_removed_project_regroups_its_threads() {
+        let (sessions, mut projects) = fixture();
+        let mut cache = GroupCache::default();
+        assert_eq!(cache.get(&sessions, &projects, "", false, 1, 1).len(), 2);
+
+        projects.retain(|project| project.id != "p1");
+        let after = cache.get(&sessions, &projects, "", false, 1, 1);
+
+        assert_eq!(cache.builds(), 2);
+        let keys: Vec<&str> = after.iter().map(|group| group.key.as_str()).collect();
+        assert_eq!(keys, vec!["/work/loose", "/work/alpha"]);
+        assert!(after.iter().all(|group| !group.is_project));
     }
 }
