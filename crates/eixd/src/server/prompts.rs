@@ -494,9 +494,10 @@ pub(super) fn coordinator_note(config: &Config) -> String {
          and reported their exit status. Only create a follow-up when the result reveals a genuinely \
          new decision or when verification failed; include that failure in the new body. A Done \
          task with a report and exit status is finished: do not re-check it. Finished work is \
-         relayed once you are idle and nothing is queued or running, so a wake does not arrive \
-         mid-batch: when one does, summarize each report it carries separately and end the \
-         turn.\n\
+         relayed as soon as each task settles, so a wake can arrive while other tasks are still \
+         queued or running: when one does, summarize each report it carries separately, note what \
+         is still in flight only if it matters to the user, and end the turn without waiting for \
+         the rest of the batch.\n\
          After dispatching, stop. A queued or running task wakes you when it reaches a terminal \
          state, so do not poll: never call `list_tasks` repeatedly in one turn, and never spawn a \
          task whose job is to wait, sleep, or poll another task. If the user asks for progress, \

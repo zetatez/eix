@@ -1162,43 +1162,19 @@ impl Daemon {
             .send((project_id.to_string(), WakeReason::Act));
     }
 
-    /// Record a finished task, and relay it once the board has drained.
+    /// Record a finished task and wake the coordinator for it now.
     ///
-    /// A report is only worth a coordinator turn when nothing else is queued or
-    /// running: the wake then carries every report finished since the last
-    /// relay, each one separately. A task that finishes mid-batch parks the
-    /// marker instead, and the task that drains the board sends the wake that
-    /// includes both reports.
+    /// Each task is reported as it settles, not when the board drains: a batch
+    /// of five tasks should not stay silent until the fifth finishes. The wake
+    /// carries every report finished since the last relay, so a wake that
+    /// arrives while several tasks have just settled summarizes each of them in
+    /// one turn. `notify_project_coordinator` re-parks the wake when the
+    /// coordinator is mid-turn, and the reported-through marker keeps a later
+    /// wake from repeating work it already relayed.
     pub(super) fn note_project_task_settled(&self, project_id: &str, text: &str) {
         self.append_project_note(project_id, text);
-        let open = self
-            .store
-            .list_tasks(project_id)
-            .map(|tasks| {
-                tasks.iter().any(|task| {
-                    matches!(
-                        task.state,
-                        eix_core::TaskState::Queued | eix_core::TaskState::Running
-                    )
-                })
-            })
-            // An unreadable board must not strand the result.
-            .unwrap_or(false);
-        if open {
-            if let Ok(mut pending) = self.pending_wakes.lock() {
-                pending
-                    .entry(project_id.to_string())
-                    .or_insert(WakeReason::Report);
-            }
-            return;
-        }
-        // This wake carries any report parked before the board drained, so the
-        // marker must go: otherwise `turn.completed` would replay an empty one.
-        if let Ok(mut pending) = self.pending_wakes.lock() {
-            if pending.get(project_id) == Some(&WakeReason::Report) {
-                pending.remove(project_id);
-            }
-        }
+        // The same project merges into one queued wake, so a burst of finishes
+        // costs one coordinator turn with several reports, not one each.
         let _ = self
             .project_wake
             .send((project_id.to_string(), WakeReason::Report));

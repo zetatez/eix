@@ -1080,10 +1080,26 @@ async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A task that finishes while another is still queued is parked; the task that
-/// drains the board relays both reports in one wake, each as its own item.
+/// The report wakes a coordinator has recorded, in delivery order.
+fn finishes(attached: AttachResult) -> Vec<String> {
+    attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::UserMessage)
+        .filter_map(|event| {
+            serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
+                .ok()
+                .map(|payload| payload.text)
+        })
+        .filter(|text| text.contains("Finished work follows"))
+        .collect()
+}
+
+/// Each task is relayed as it settles: the first report arrives while a second
+/// task is still queued, and the second task's report arrives on its own later
+/// without repeating the first.
 #[tokio::test]
-async fn a_finished_task_waits_for_the_board_to_drain() -> anyhow::Result<()> {
+async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-relay-when-drained");
     std::fs::create_dir_all(&dir)?;
 
@@ -1149,26 +1165,35 @@ async fn a_finished_task_waits_for_the_board_to_drain() -> anyhow::Result<()> {
     )
     .await?;
 
-    // The board still holds a queued task, so nothing may be relayed yet. Wait
-    // out the wake coalescer before looking for a turn.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    let early: AttachResult = client
+    // The second task is still queued, and that must not hold the first report
+    // back: the coordinator summarizes "finishes first" now.
+    let first_wake = wait_for_turn_completed(&mut client, &coordinator_id).await?;
+    assert!(first_wake["error"].is_null(), "{first_wake}");
+    let attached: AttachResult = client
         .request(
             "session.attach",
             json!({"session_id": coordinator_id, "tail": 200}),
         )
         .await?;
+    let wakes: Vec<String> = finishes(attached);
+    assert_eq!(
+        wakes.len(),
+        1,
+        "one report while the other task is still queued: {wakes:?}"
+    );
     assert!(
-        !early.events.iter().any(|event| {
-            event.kind == EventKind::UserMessage
-                && serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
-                    .is_ok_and(|payload| payload.text.contains("Finished work follows"))
-        }),
-        "no report may be relayed while a task is still queued: {:#?}",
-        early.events
+        wakes[0].contains("finishes first"),
+        "the settled task must be relayed: {}",
+        wakes[0]
+    );
+    assert!(
+        !wakes[0].contains("finishes second"),
+        "a queued task has no report yet: {}",
+        wakes[0]
     );
 
-    // Draining the board relays both finished tasks in one wake.
+    // The queued task runs and finishes later. It is reported on its own, and
+    // the first report is not repeated.
     let assigned: eix_core::TaskResult = client
         .request("task.assign", json!({"task_id": second.task.id}))
         .await?;
@@ -1184,7 +1209,8 @@ async fn a_finished_task_waits_for_the_board_to_drain() -> anyhow::Result<()> {
         eix_core::TaskState::Done,
     )
     .await?;
-    wait_for_turn_completed(&mut client, &coordinator_id).await?;
+    let second_wake = wait_for_turn_completed(&mut client, &coordinator_id).await?;
+    assert!(second_wake["error"].is_null(), "{second_wake}");
 
     let attached: AttachResult = client
         .request(
@@ -1192,31 +1218,17 @@ async fn a_finished_task_waits_for_the_board_to_drain() -> anyhow::Result<()> {
             json!({"session_id": coordinator_id, "tail": 200}),
         )
         .await?;
-    let wakes: Vec<String> = attached
-        .events
-        .iter()
-        .filter(|event| event.kind == EventKind::UserMessage)
-        .filter_map(|event| {
-            serde_json::from_value::<eix_core::UserMessagePayload>(event.payload.clone())
-                .ok()
-                .map(|payload| payload.text)
-        })
-        .filter(|text| text.contains("Finished work follows"))
-        .collect();
-    assert_eq!(
-        wakes.len(),
-        1,
-        "draining the board must relay exactly once: {wakes:?}"
+    let wakes = finishes(attached);
+    assert_eq!(wakes.len(), 2, "one wake per settled task: {wakes:?}");
+    assert!(
+        wakes[1].contains("finishes second"),
+        "the second task must be relayed when it settles: {}",
+        wakes[1]
     );
     assert!(
-        wakes[0].contains("finishes first") && wakes[0].contains("finishes second"),
-        "the wake must carry both reports as separate items: {}",
-        wakes[0]
-    );
-    assert!(
-        wakes[0].contains("one summary per task"),
-        "the wake must ask for one summary per task: {}",
-        wakes[0]
+        !wakes[1].contains("finishes first"),
+        "an already-relayed report must not repeat: {}",
+        wakes[1]
     );
 
     daemon.abort();

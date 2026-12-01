@@ -2562,35 +2562,22 @@ impl Daemon {
                 }
             }
             // A report that arrived while this coordinator turn was running
-            // was parked instead of dropped. Replay it now that the turn is
-            // over, so a batch does not wait for the user's next message, but
-            // only once the board has drained: a report parked mid-batch must
-            // wait for the task that finishes it.
+            // was parked instead of dropped. Replay it as soon as the turn is
+            // over: the task that finished is entitled to its summary even when
+            // other tasks of the same batch are still queued or running. The
+            // wake carries every report settled since the last relay, so a
+            // replay here summarizes what has finished and leaves the rest for
+            // their own finishes.
             if let Ok(Some(session)) = self.store.get_session(session_id) {
                 if session.is_coordinator() {
                     if let Some(project_id) = session.project_id.as_deref() {
-                        let drained = self
-                            .store
-                            .list_tasks(project_id)
-                            .map(|tasks| {
-                                !tasks.iter().any(|task| {
-                                    matches!(
-                                        task.state,
-                                        eix_core::TaskState::Queued | eix_core::TaskState::Running
-                                    )
-                                })
-                            })
-                            // An unreadable board must not strand the report.
-                            .unwrap_or(true);
-                        if drained {
-                            let pending = self
-                                .pending_wakes
-                                .lock()
-                                .ok()
-                                .and_then(|mut pending| pending.remove(project_id));
-                            if let Some(reason) = pending {
-                                let _ = self.project_wake.send((project_id.to_string(), reason));
-                            }
+                        let pending = self
+                            .pending_wakes
+                            .lock()
+                            .ok()
+                            .and_then(|mut pending| pending.remove(project_id));
+                        if let Some(reason) = pending {
+                            let _ = self.project_wake.send((project_id.to_string(), reason));
                         }
                     }
                 }
@@ -4408,9 +4395,10 @@ impl Daemon {
             "\n\nDo not poll: a queued or running task will wake you when it reaches a terminal \
              state, so end the turn instead of calling `list_tasks` again or spawning a task that \
              waits or polls. Answer a progress question from this board; use `list_tasks` only \
-             when the user asks for detail that is not shown here. Finished work is relayed only \
-             once you are idle and nothing is queued or running; when a wake carries one or more \
-             reports, summarize each separately, one summary per task, then stop. Do not open \
+             when the user asks for detail that is not shown here. Finished work is relayed as \
+             soon as each task settles, even while other tasks are still queued or running; when a \
+             wake carries one or more reports, summarize each separately, one summary per task, \
+             then stop without waiting for the rest of the batch. Do not open \
              another verification round for work that is already Done. Otherwise dispatch queued \
              work with `route_task`, add a \
              task with `spawn_task`, cancel a mistaken or stuck task with `cancel_task`, or record \
@@ -5000,8 +4988,8 @@ impl Daemon {
             reports.entry(task.project_id).or_default().push(line);
         }
 
-        // Exactly one report per project, through the usual gate: idle and
-        // drained now, or parked and replayed when the board clears.
+        // Exactly one report per project: relayed on the next idle moment, or
+        // parked and replayed as soon as the coordinator's running turn ends.
         for (project_id, lines) in reports {
             self.note_project_task_settled(
                 &project_id,
