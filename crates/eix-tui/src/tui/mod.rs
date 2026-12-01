@@ -248,7 +248,7 @@ pub async fn run(
     // parsing stdin, or they would arrive as key presses in the prompt.
     math_image::settle_probe();
     let mut events = EventStream::new();
-    let housekeeping = Duration::from_millis(200);
+    let housekeeping = HOUSEKEEPING_INTERVAL;
     // A running session must repaint faster than the 200 ms housekeeping tick,
     // otherwise the braille spinner stutters instead of rotating.
     let mut next_tick = tokio::time::Instant::now() + housekeeping;
