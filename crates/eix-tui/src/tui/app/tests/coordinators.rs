@@ -422,3 +422,188 @@ fn a_closed_picker_leaves_leader_chords_and_editor_keys_alone() {
         Some(PickerKind::Coordinators)
     );
 }
+
+/// A coordinator's `spawn_task` card is a tool card like any other, so a click
+/// on its header must expand it and a second click must collapse it again.
+///
+/// This drives the real path: the events are stored, `App::draw` renders the
+/// transcript into a `TestBackend` (which fills both the fold slots and the
+/// pane rects), and the click is routed through `App::handle_mouse`.
+#[test]
+fn clicking_a_spawn_task_card_expands_and_collapses_it() {
+    const BODY: &str = "UNIQUEBODYMARKER implement exponential backoff with jitter";
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let events = vec![
+        SessionEvent::new(
+            "c1",
+            1,
+            EventKind::UserMessage,
+            serde_json::json!({"text": "split the retry work"}),
+        ),
+        SessionEvent::new(
+            "c1",
+            2,
+            EventKind::ToolCall,
+            serde_json::json!({
+                "call_id": "call-1",
+                "tool": "spawn_task",
+                "arguments": {
+                    "title": "Add retry backoff",
+                    "body": BODY,
+                    "write_set": ["crates/eixd/src/http.rs"],
+                },
+            }),
+        ),
+        SessionEvent::new(
+            "c1",
+            3,
+            EventKind::ToolResult,
+            serde_json::json!({
+                "call_id": "call-1",
+                "tool": "spawn_task",
+                "ok": true,
+                "denied": false,
+                "output": r#"{"task_id":"3f9a2c1b99","state":"queued","session_id":"session42abc"}"#,
+            }),
+        ),
+    ];
+    let mut app = App::new(None);
+    let mut session = Session::new("c1", "coordinator · prj", "/tmp");
+    session.role = eix_core::ProjectRole::Coordinator;
+    app.views.push(SessionView::new(session, events));
+    app.focused = 0;
+    app.connected = true;
+
+    // A finished call starts folded, so the instruction is not on screen.
+    render_text(&mut app, 100, 30);
+    app.views[0].ensure_text_lines();
+    assert!(
+        !app.views[0]
+            .text_lines
+            .iter()
+            .any(|text| text.contains("UNIQUEBODYMARKER")),
+        "a dispatched task starts collapsed"
+    );
+    let header = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("spawn_task  Add retry backoff"))
+        .expect("the task header is rendered");
+
+    click_transcript_line(&mut app, header, &tx);
+    assert_eq!(
+        app.views[0].folds.get(&FoldId::Event(2)).copied(),
+        Some(true),
+        "the click opens the fold"
+    );
+    render_text(&mut app, 100, 30);
+    app.views[0].ensure_text_lines();
+    assert!(
+        app.views[0]
+            .text_lines
+            .iter()
+            .any(|text| text.contains("UNIQUEBODYMARKER")),
+        "the expanded card shows the instruction"
+    );
+
+    let header = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("spawn_task  Add retry backoff"))
+        .expect("the header survives the expansion");
+    click_transcript_line(&mut app, header, &tx);
+    assert_eq!(
+        app.views[0].folds.get(&FoldId::Event(2)).copied(),
+        Some(false),
+        "a second click collapses it"
+    );
+}
+
+/// The same click, but in a coordinator pane that is actually coordinating:
+/// one worker is running, so the pane reserves the worker strip above the
+/// transcript. The click has to land on the row the header is really drawn on.
+#[test]
+fn clicking_a_spawn_task_card_below_a_worker_strip_expands_it() {
+    const BODY: &str = "UNIQUESTRIPMARKER implement exponential backoff";
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let events = vec![
+        SessionEvent::new(
+            "c1",
+            1,
+            EventKind::UserMessage,
+            serde_json::json!({"text": "split the retry work"}),
+        ),
+        SessionEvent::new(
+            "c1",
+            2,
+            EventKind::ToolCall,
+            serde_json::json!({
+                "call_id": "call-1",
+                "tool": "spawn_task",
+                "arguments": {"title": "Add retry backoff", "body": BODY},
+            }),
+        ),
+        SessionEvent::new(
+            "c1",
+            3,
+            EventKind::ToolResult,
+            serde_json::json!({
+                "call_id": "call-1",
+                "tool": "spawn_task",
+                "ok": true,
+                "denied": false,
+                "output": r#"{"task_id":"3f9a2c1b99","state":"queued"}"#,
+            }),
+        ),
+    ];
+    let mut app = App::new(None);
+    let mut session = Session::new("c1", "coordinator · prj", "/tmp");
+    session.role = eix_core::ProjectRole::Coordinator;
+    app.views.push(SessionView::new(session, events));
+    // A busy worker is what reserves the strip.
+    let mut worker = Session::new("w1", "worker one", "/tmp");
+    worker.status = eix_core::SessionStatus::Running;
+    app.sessions = vec![worker];
+    app.focused = 0;
+    app.connected = true;
+
+    let screen = render_text(&mut app, 100, 30);
+    let row = screen
+        .lines()
+        .position(|line| line.contains("spawn_task  Add retry backoff"))
+        .expect("the task header is on screen") as u16;
+    let column = screen
+        .lines()
+        .nth(row as usize)
+        .and_then(|line| line.find("spawn_task"))
+        .expect("the header column") as u16
+        + 2;
+    assert!(
+        app.worker_strip_areas.iter().any(|(_, id)| id == "c1"),
+        "the fixture must actually reserve a strip"
+    );
+
+    let mouse = |kind| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left)), &tx);
+
+    assert_eq!(
+        app.views[0].folds.get(&FoldId::Event(2)).copied(),
+        Some(true),
+        "clicking the header must open the task card"
+    );
+    render_text(&mut app, 100, 30);
+    app.views[0].ensure_text_lines();
+    assert!(
+        app.views[0]
+            .text_lines
+            .iter()
+            .any(|text| text.contains("UNIQUESTRIPMARKER")),
+        "the expanded card shows the instruction"
+    );
+}

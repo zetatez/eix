@@ -856,6 +856,22 @@ impl App {
         }
     }
 
+    /// Rows the worker strip reserves above this pane's transcript.
+    ///
+    /// `draw_pane` pads the transcript down by the strip height so the tiles sit
+    /// above it. A click coordinate has to subtract the same rows, or every line
+    /// in a coordinating pane is off by the strip and the click lands on a
+    /// different block than the one under the cursor.
+    pub(super) fn pane_strip_rows(&self, index: usize) -> u16 {
+        let Some(view) = self.views.get(index) else {
+            return 0;
+        };
+        self.worker_strip_areas
+            .iter()
+            .find(|(_, coordinator)| coordinator == &view.session.id)
+            .map_or(0, |(band, _)| band.height)
+    }
+
     /// Draw the active-worker tiles inside `area`, above the conversation.
     ///
     /// Worker sessions with queued or running work, deduplicated by session id

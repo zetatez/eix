@@ -691,9 +691,15 @@ impl App {
             .x
             .saturating_add(rect.width)
             .saturating_sub(u16::from(borders.contains(Borders::RIGHT)));
+        // A coordinating pane pads its transcript down by the worker strip, so
+        // the first transcript row sits below the border by that many rows.
+        // Without this the whole line calculation is off by the strip and a
+        // click lands on a different block than the one under the cursor.
+        let strip_rows = self.pane_strip_rows(index);
         let top = rect
             .y
-            .saturating_add(u16::from(borders.contains(Borders::TOP)));
+            .saturating_add(u16::from(borders.contains(Borders::TOP)))
+            .saturating_add(strip_rows);
         let bottom = rect
             .y
             .saturating_add(rect.height)
@@ -712,7 +718,7 @@ impl App {
                 .height
                 .saturating_sub(u16::from(borders.contains(Borders::TOP)))
                 .saturating_sub(u16::from(borders.contains(Borders::BOTTOM)))
-                as usize;
+                .saturating_sub(strip_rows) as usize;
             if y < top {
                 view.history_armed = true;
                 if view.scroll > 0 {
