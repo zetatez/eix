@@ -40,6 +40,14 @@ VERSION ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 UNAME_S := $(shell uname -s 2>/dev/null || echo unknown)
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
 
+# Termux reports Linux but has no X11/Wayland session. eix-desktop's winit
+# dependency then resolves to android-activity, which requires the Android NDK
+# and its native-activity feature, so the desktop client cannot build there.
+# Every target that would build it skips it on an Android host.
+UNAME_O := $(shell uname -o 2>/dev/null || echo unknown)
+ANDROID_HOST := $(if $(or $(filter Android,$(UNAME_O)),$(TERMUX_VERSION)),1)
+DESKTOP_UNSUPPORTED = printf 'eix-desktop needs X11/Wayland and cannot build on Android (Termux)\n' >&2; exit 1;
+
 # Relinking the two large binaries dominates an incremental install build, and
 # lld is several times faster than the default GNU linker. Use it for the local
 # profile when present; `make install NO_LLD=1` opts out.
@@ -164,28 +172,30 @@ help: ## Show this help
 	@printf 'Portable build: %s via `make dist-glibc`\n' '$(GLIBC_IMAGE)'
 
 build: ## Build debug binaries (eix, eixd, eix-desktop)
-	$(CARGO) build --workspace
+	$(CARGO) build --workspace $(if $(ANDROID_HOST),--exclude eix-desktop)
 
 build-release: ## Build release binaries (workspace)
 	$(CARGO) build --workspace --release --locked
 
 build-install: ## Build the incremental install binaries (eix + eixd + eix-desktop)
 	$(INSTALL_BUILD_ENV) $(CARGO) build --profile $(INSTALL_PROFILE) --locked \
-		-p eix-tui -p eixd -p eix-desktop
+		-p eix-tui -p eixd $(if $(ANDROID_HOST),,-p eix-desktop)
 
 test: ## Run all workspace tests
-	$(CARGO) test --workspace
+	$(CARGO) test --workspace $(if $(ANDROID_HOST),--exclude eix-desktop)
 
 run: ## Run the eix TUI (ARGS="..." for CLI flags)
 	$(CARGO) run -p eix-tui --bin eix -- $(ARGS)
 
 build-desktop: ## Build the desktop client (eix-desktop)
+	$(if $(ANDROID_HOST),$(DESKTOP_UNSUPPORTED))
 	$(CARGO) build -p eix-desktop
 
 run-desktop: ## Run the desktop client (ARGS="..." for CLI flags)
 	$(CARGO) run -p eix-desktop -- $(ARGS)
 
 install-desktop: ## Install eix-desktop to PREFIX/bin (release build)
+	$(if $(ANDROID_HOST),$(DESKTOP_UNSUPPORTED))
 	$(CARGO) build -p eix-desktop --release --locked
 	@mkdir -p '$(BINDIR)'
 	install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(BINDIR)/eix-desktop'
@@ -215,9 +225,13 @@ install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin (fast incre
 	@mkdir -p '$(DESTDIR)$(BINDIR)'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(DESTDIR)$(BINDIR)/eix'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(DESTDIR)$(BINDIR)/eixd'
-	install -m 0755 '$(INSTALL_TARGET_DIR)/eix-desktop' '$(DESTDIR)$(BINDIR)/eix-desktop'
-	@$(call stage-launcher,$(DESTDIR)$(PREFIX)/share)
-	@printf 'installed eix, eixd and eix-desktop to %s (menu entry in %s/applications)\n' '$(BINDIR)' '$(PREFIX)/share'
+	@if [ -z '$(ANDROID_HOST)' ]; then \
+		install -m 0755 '$(INSTALL_TARGET_DIR)/eix-desktop' '$(DESTDIR)$(BINDIR)/eix-desktop'; \
+		$(call stage-launcher,$(DESTDIR)$(PREFIX)/share); \
+		printf 'installed eix, eixd and eix-desktop to %s (menu entry in %s/applications)\n' '$(BINDIR)' '$(PREFIX)/share'; \
+	else \
+		printf 'installed eix and eixd to %s (eix-desktop skipped: needs X11/Wayland)\n' '$(BINDIR)'; \
+	fi
 
 package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 

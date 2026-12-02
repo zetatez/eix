@@ -1039,10 +1039,7 @@ impl App {
             if rect.width == 0 || rect.height == 0 {
                 continue;
             }
-            frame.render_widget(
-                ratatui_image::Image::new(&image.protocol).allow_clipping(true),
-                rect,
-            );
+            crate::tui::math_image::paint(frame, rect, &image);
         }
     }
 

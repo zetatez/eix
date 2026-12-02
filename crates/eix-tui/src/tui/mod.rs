@@ -12,6 +12,10 @@ mod glyphs;
 mod keys;
 mod markdown;
 mod math;
+#[cfg(not(target_os = "android"))]
+mod math_image;
+#[cfg(target_os = "android")]
+#[path = "math_image_android.rs"]
 mod math_image;
 pub(crate) mod net;
 mod prefs;

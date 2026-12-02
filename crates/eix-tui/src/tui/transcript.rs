@@ -3472,10 +3472,14 @@ fn push_diff(out: &mut Transcript, path: &str, diff: &str, width: usize, theme: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(not(target_os = "android"))]
     use ratatui::layout::Size;
+    #[cfg(not(target_os = "android"))]
     use ratatui_image::picker::Picker;
+    #[cfg(not(target_os = "android"))]
     use ratatui_image::Resize;
 
+    #[cfg(not(target_os = "android"))]
     fn test_image(cols: u16, rows: u16) -> math_image::MathImage {
         let picker = Picker::halfblocks();
         let decoded = image::DynamicImage::new_rgba8(u32::from(cols) * 10, u32::from(rows) * 20);
@@ -3487,6 +3491,13 @@ mod tests {
             cols,
             rows,
         }
+    }
+
+    /// Android has no protocol to encode into, so the placement tests only
+    /// need the cells an image would reserve.
+    #[cfg(target_os = "android")]
+    fn test_image(cols: u16, rows: u16) -> math_image::MathImage {
+        math_image::MathImage { cols, rows }
     }
 
     fn all_text(out: &Transcript) -> String {

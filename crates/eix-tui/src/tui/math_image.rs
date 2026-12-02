@@ -54,6 +54,15 @@ pub struct MathImage {
     pub rows: u16,
 }
 
+/// Paint an encoded image over the cells its placeholder reserved. Clipping
+/// keeps a scrolled image inside the pane that owns it.
+pub fn paint(frame: &mut ratatui::Frame<'_>, rect: ratatui::layout::Rect, image: &MathImage) {
+    frame.render_widget(
+        ratatui_image::Image::new(&image.protocol).allow_clipping(true),
+        rect,
+    );
+}
+
 /// Which external tool produces the PNG for a source string. Both kinds share
 /// the worker pool, the on-disk cache and the pending/relayout protocol; only
 /// the rasterizer differs.

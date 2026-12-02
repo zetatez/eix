@@ -24,7 +24,6 @@ ratatui = { workspace = true, default-features = false, features = [
     "layout-cache",
     "macros",
 ] }
-ratatui-image = { workspace = true }
 image = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
 sha2 = { workspace = true }
@@ -40,3 +39,9 @@ unicode-width = "0.2"
 base64 = { workspace = true }
 syntect = { workspace = true }
 libc = { workspace = true }
+
+# The graphics protocols ride on shared memory that rustix does not expose on
+# Android, so the crate cannot even be compiled there. The TUI then keeps the
+# character-grid math fallback; see `tui/math_image_android.rs`.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+ratatui-image = { workspace = true }

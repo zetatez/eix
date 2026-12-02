@@ -322,10 +322,7 @@ impl App {
                             ..slot
                         };
                         if !rect.is_empty() {
-                            frame.render_widget(
-                                ratatui_image::Image::new(&image.protocol).allow_clipping(true),
-                                rect,
-                            );
+                            crate::tui::math_image::paint(frame, rect, &image);
                             // The protocol paints escape sequences over the
                             // cells; keep them in the diff so a redraw does not
                             // leave a blank hole where the thumbnail was.
