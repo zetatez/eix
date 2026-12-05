@@ -21,3 +21,6 @@ evals/agent/reports/
 evals/agent/tasks/*/template/Cargo.lock
 # Demo video build output: the MP4 is a 21 MB render, rebuilt by output/ffmpeg.sh
 assets/demo-video/output/*.mp4
+
+# Rendered preview figures: rebuilt by the test suite, never part of history.
+/.eix/figures/

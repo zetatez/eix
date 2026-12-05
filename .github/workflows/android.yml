@@ -1,0 +1,50 @@
+name: Android APK
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  apk:
+    name: Unsigned APK
+    runs-on: ubuntu-latest
+    env:
+      # Pinned so a toolchain bump is a reviewed change, not a surprise.
+      NDK_VERSION: 28.0.13004108
+      BUILD_TOOLS_VERSION: 36.0.0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # versionCode is the commit count, so a shallow clone would pin it to 1.
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: android-actions/setup-android@v3
+      - name: Install SDK packages and NDK
+        run: |
+          sdkmanager --install \
+            "platforms;android-36" \
+            "build-tools;${BUILD_TOOLS_VERSION}" \
+            "ndk;${NDK_VERSION}"
+          echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=${ANDROID_SDK_ROOT}" >> "$GITHUB_ENV"
+      - name: Build unsigned APK
+        # No EIX_ANDROID_KEYSTORE here on purpose: CI never signs or publishes.
+        run: clients/android/scripts/build-apk.sh
+      - name: Assert the APK carries the expected identity
+        run: |
+          set -eu
+          badging=clients/android/dist/eix-android.badging.txt
+          grep -q "^package: name='dev.eix.android'" "$badging"
+          grep -q "sdkVersion:'26'" "$badging"
+          grep -q "native-code: 'arm64-v8a'" "$badging"
+          code=$(sed -n "s/^package:.*versionCode='\([0-9]*\)'.*/\1/p" "$badging")
+          test -n "$code"
+          test "$code" -ne 1
+          test "$code" -ge 2
+          # Unsigned on purpose: no keystore is configured in CI.
+          test -f clients/android/dist/eix-android.apk
+      - name: Report artifact digest
+        run: cat clients/android/dist/eix-android.apk.sha256
