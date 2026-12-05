@@ -3770,6 +3770,7 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
     let mut facts = eix_core::doctor::facts_from_config(
         &config_for_checks,
         &config_path,
+        &cli.data_dir,
         eix_core::build_version!().to_string(),
         eix_core::PROTOCOL_VERSION,
     );
@@ -3782,6 +3783,9 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
     let checks = eix_core::doctor::checks(&facts);
     for check in &checks {
         lines.push(check.line());
+        // A check with sizes prints them as `label value` rows so the TUI groups
+        // them under `storage` and a script can grep one line per tree.
+        lines.extend(check.detail_lines());
     }
     report.insert(
         "checks".into(),
@@ -3791,6 +3795,7 @@ async fn doctor(cli: &Cli, json: bool) -> Result<()> {
                 "level": check.level.as_str(),
                 "label": check.label,
                 "message": check.message,
+                "details": check.details,
             }))
             .collect::<Vec<_>>()),
     );

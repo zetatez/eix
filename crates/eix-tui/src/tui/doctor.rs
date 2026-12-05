@@ -12,6 +12,7 @@ use ratatui::text::{Line, Span};
 const SECTIONS: &[&str] = &[
     "paths",
     "runtime",
+    "storage",
     "model",
     "tools",
     "compatibility",
@@ -366,6 +367,9 @@ fn section_for(label: &str) -> &'static str {
     match label {
         "socket" | "data" | "config" | "eixd" => "paths",
         "daemon" | "sessions" => "runtime",
+        // The `storage` verdict's own rows: the trees it measured and the file
+        // system behind them.
+        "snapshots" | "eix.sqlite3" | "processes" | "blobs" | "models" | "disk" => "storage",
         "model" | "api" | "key" => "model",
         "sandbox" | "input" | "snapshot" | "rules" | "classify" => "tools",
         "compations" | "compat" => "compatibility",
