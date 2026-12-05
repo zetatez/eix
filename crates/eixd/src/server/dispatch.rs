@@ -1,6 +1,17 @@
 use super::*;
 
 impl Daemon {
+    /// Whether the owner let authenticated remote clients use `full` mode.
+    ///
+    /// Read from the trusted config on every call, so turning the option off
+    /// takes effect for the next request instead of at the next restart. It is
+    /// deliberately not a session field: a client cannot set it, and it never
+    /// widens what any session may do — it only stops the remote fence from
+    /// hiding a `full` capability the owner already granted locally.
+    pub(super) fn remote_full_allowed(&self) -> bool {
+        self.config.load().server.remote_full
+    }
+
     pub(super) async fn handle_from(
         self: &Arc<Self>,
         request: &Request,
@@ -21,6 +32,7 @@ impl Daemon {
         origin: Origin,
     ) -> Result<Value> {
         if origin == Origin::Remote {
+            let full_allowed = self.remote_full_allowed();
             match request.method.as_str() {
                 // A formatted shell command runs with the daemon user's own
                 // environment; a shared token must not reach it.
@@ -49,7 +61,7 @@ impl Daemon {
                 // and `set_cwd` also fence the workspace for remote callers.
                 "session.mode" => {
                     let params: ModeParams = parse_params(request.params.clone())?;
-                    if params.mode == SessionMode::Full {
+                    if params.mode == SessionMode::Full && !full_allowed {
                         return Err(rpc("forbidden", "remote clients cannot enable full mode"));
                     }
                 }
@@ -57,7 +69,7 @@ impl Daemon {
                     let params: SubmitParams = parse_params(request.params.clone())?;
                     let session = self.require_session(&params.session_id)?;
                     self.validate_remote_cwd(&session.cwd)?;
-                    if self.session_mode(&session) == SessionMode::Full {
+                    if self.session_mode(&session) == SessionMode::Full && !full_allowed {
                         return Err(rpc(
                             "forbidden",
                             "remote clients cannot run turns in full-mode sessions",
@@ -70,8 +82,9 @@ impl Daemon {
                     let params: SessionRef = parse_params(request.params.clone())?;
                     let session = self.require_session(&params.session_id)?;
                     self.validate_remote_cwd(&session.cwd)?;
-                    if session.mode == SessionMode::Full
-                        || self.session_mode(&session) == SessionMode::Full
+                    if !full_allowed
+                        && (session.mode == SessionMode::Full
+                            || self.session_mode(&session) == SessionMode::Full)
                     {
                         return Err(rpc(
                             "forbidden",
@@ -90,8 +103,9 @@ impl Daemon {
                     self.validate_remote_cwd(&source.cwd)?;
                     // A fork copies the persisted mode, so a temporary
                     // override must not make a full-mode session look safe.
-                    if source.mode == SessionMode::Full
-                        || self.session_mode(&source) == SessionMode::Full
+                    if !full_allowed
+                        && (source.mode == SessionMode::Full
+                            || self.session_mode(&source) == SessionMode::Full)
                     {
                         return Err(rpc(
                             "forbidden",
@@ -104,8 +118,9 @@ impl Daemon {
                     let session = self.require_session(&params.session_id)?;
                     self.validate_remote_cwd(&session.cwd)?;
                     // Rewind forks the persisted mode as well.
-                    if session.mode == SessionMode::Full
-                        || self.session_mode(&session) == SessionMode::Full
+                    if !full_allowed
+                        && (session.mode == SessionMode::Full
+                            || self.session_mode(&session) == SessionMode::Full)
                     {
                         return Err(rpc(
                             "forbidden",
@@ -122,7 +137,7 @@ impl Daemon {
                     }
                     let document: SessionExport = serde_json::from_str(&params.json)
                         .map_err(|err| rpc("invalid_export", format!("invalid export: {err}")))?;
-                    if document.session.mode == SessionMode::Full {
+                    if document.session.mode == SessionMode::Full && !full_allowed {
                         return Err(rpc(
                             "forbidden",
                             "remote clients cannot import full-mode sessions",

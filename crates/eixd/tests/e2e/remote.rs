@@ -215,6 +215,158 @@ async fn remote_worktree_cannot_escape_the_workspace() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Reserve a loopback port, then let the daemon take it.
+fn free_port() -> std::io::Result<String> {
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let addr = probe.local_addr()?.to_string();
+    drop(probe);
+    Ok(addr)
+}
+
+/// Remote `full` stays refused until the owner opts in: the token alone never
+/// grants it, and the workspace fence is unchanged either way.
+#[tokio::test]
+async fn remote_full_is_refused_by_default() -> anyhow::Result<()> {
+    let dir = temp_dir("remote-full-default");
+    std::fs::create_dir_all(&dir)?;
+    let addr = free_port()?;
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
+    config.server.tcp = Some(addr.clone());
+    config.server.token = Some("worktree-secret".to_string());
+    config.load_cwd = dir.clone();
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+
+    let mut raw = RawTcp::connect(&addr).await?;
+    raw.send_until_response("auth", json!({"token": "worktree-secret"}))
+        .await?;
+
+    // Asking for `full` on create and on switch are both refused, and neither
+    // leaves a session behind.
+    for (method, params) in [
+        (
+            "session.create",
+            json!({"name": "full", "cwd": dir.clone(), "mode": "full"}),
+        ),
+        (
+            "session.create",
+            json!({"name": "full-temporary", "cwd": dir.clone(), "mode": "full"}),
+        ),
+    ] {
+        let denied = raw.send_until_response(method, params).await?;
+        assert_eq!(
+            denied.error.expect("forbidden error").code,
+            "forbidden",
+            "{method} was not denied"
+        );
+    }
+    let sessions: eix_core::SessionList = serde_json::from_value(
+        raw.send_until_response("session.list", Value::Null)
+            .await?
+            .result
+            .expect("session list"),
+    )?;
+    assert!(sessions.sessions.is_empty(), "{:?}", sessions.sessions);
+
+    // A wrong token cannot reach the method at all, so the opt-in cannot be
+    // probed without credentials.
+    let mut wrong = RawTcp::connect(&addr).await?;
+    let denied = wrong
+        .send(
+            "session.create",
+            json!({"name": "full", "cwd": dir.clone(), "mode": "full"}),
+        )
+        .await?
+        .expect("response");
+    assert_eq!(denied.error.expect("unauthorized").code, "unauthorized");
+
+    // The owner's own Unix socket keeps its capability.
+    let mut unix = connect(&socket).await?;
+    let local: SessionResult = unix
+        .request(
+            "session.create",
+            json!({"name": "local-full", "cwd": dir.clone(), "mode": "full"}),
+        )
+        .await?;
+    assert_eq!(local.session.mode, SessionMode::Full);
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// With `remote_full = true` in the trusted config, an authenticated remote
+/// client may use `full`; every other remote fence is unchanged.
+#[tokio::test]
+async fn remote_full_granted_lets_an_authenticated_client_use_full_mode() -> anyhow::Result<()> {
+    let dir = temp_dir("remote-full-granted");
+    std::fs::create_dir_all(&dir)?;
+    let workspace = dir.join("ws");
+    std::fs::create_dir_all(&workspace)?;
+    let addr = free_port()?;
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
+    config.server.tcp = Some(addr.clone());
+    config.server.token = Some("worktree-secret".to_string());
+    config.server.remote_full = true;
+    config.load_cwd = workspace.clone();
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket, dir.join("data")));
+
+    let mut raw = RawTcp::connect(&addr).await?;
+    let auth = raw
+        .send("auth", json!({"token": "worktree-secret"}))
+        .await?
+        .expect("response");
+    assert_eq!(auth.result.expect("auth result")["authenticated"], true);
+
+    let created: SessionResult = serde_json::from_value(
+        raw.send_until_response(
+            "session.create",
+            json!({"name": "handheld", "cwd": workspace.clone(), "mode": "full"}),
+        )
+        .await?
+        .result
+        .expect("session result"),
+    )?;
+    assert_eq!(created.session.mode, SessionMode::Full, "{created:?}");
+
+    // Switching an existing session to `full` is allowed too.
+    let switched: SessionResult = serde_json::from_value(
+        raw.send_until_response(
+            "session.mode",
+            json!({"session_id": created.session.id, "mode": "full"}),
+        )
+        .await?
+        .result
+        .expect("session result"),
+    )?;
+    assert_eq!(switched.session.mode, SessionMode::Full);
+
+    // The workspace fence is untouched: a path outside it is still refused.
+    let denied = raw
+        .send_until_response(
+            "session.create",
+            json!({"name": "escape", "cwd": "/", "mode": "full"}),
+        )
+        .await?;
+    assert_eq!(denied.error.expect("forbidden error").code, "forbidden");
+
+    // A wrong token still cannot reach any method.
+    let mut wrong = RawTcp::connect(&addr).await?;
+    let denied = wrong
+        .send_until_response("session.create", json!({"name": "x", "mode": "full"}))
+        .await?;
+    assert_eq!(denied.error.expect("unauthorized").code, "unauthorized");
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
 #[tokio::test]
 async fn session_subscribe_filters_broadcasts_per_connection() -> anyhow::Result<()> {
     let dir = temp_dir("subscribe");

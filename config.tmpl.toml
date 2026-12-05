@@ -20,6 +20,7 @@
 # tcp = "0.0.0.0:7420"
 # http = "127.0.0.1:7421"
 # token = "{env:EIX_REMOTE_TOKEN}"
+# remote_full = false   # true lets an authenticated remote client use full mode
 
 # --- Providers --------------------------------------------------------------
 # The table key is the model prefix. Exactly one provider sets default = true.

@@ -633,6 +633,14 @@ public_url = "https://eix.example.com"
 example a TLS reverse proxy in front of the HTTP listener. Without it, links reuse `http` and warn
 when the address is loopback or a wildcard bind. `/share` requires `http` to be set.
 
+`remote_full` is `false` unless set. A shared token proves a caller may talk to the daemon; it does
+not decide whether `full` — external writes and unsandboxed commands — is reachable from another
+machine. Setting `remote_full = true` lets an authenticated remote client use `full`; a project
+layer cannot set it and no RPC can turn it on. It never widens what a session may do, and an
+unauthenticated or wrong-token client still cannot reach any method. The daemon reads this key on
+every request, so a config reload applies it without a restart; `tcp`/`http`/`token` changes still
+need one.
+
 Endpoints, pairing, and the SDK are documented in [HTTP API and SDK](./http-api.md). Keep the
 listeners on loopback and reach them through an SSH tunnel.
 

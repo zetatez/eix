@@ -238,9 +238,13 @@ impl Daemon {
         params: CreateSessionParams,
         origin: Origin,
     ) -> Result<Session> {
-        // A shared token may only start sessions inside the daemon's workspace,
-        // and never in `full` mode: that is the owner's blanket opt-in.
-        if origin == Origin::Remote && params.mode == Some(SessionMode::Full) {
+        // A shared token may only start sessions inside the daemon's workspace.
+        // `full` is the owner's blanket opt-in, so a remote caller may ask for
+        // it only when the owner opted in once in the trusted config.
+        if origin == Origin::Remote
+            && params.mode == Some(SessionMode::Full)
+            && !self.remote_full_allowed()
+        {
             return Err(rpc("forbidden", "remote clients cannot enable full mode"));
         }
         let cwd = match params.cwd {
