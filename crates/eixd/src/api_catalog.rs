@@ -1872,8 +1872,17 @@ fn sample(schema: &Value) -> Value {
             for (key, sub) in properties {
                 // Optional fields stay out unless the object is small enough
                 // that showing them is more useful than a minimal body.
-                if is_required(key) || properties.len() <= 2 {
-                    out.insert(key.clone(), sample(sub));
+                // A field that carries an `examples` entry is shown with its
+                // first example, so a value the generic sampler cannot invent
+                // (`null` for an optional object) still appears in the body.
+                let example = sub
+                    .get("examples")
+                    .and_then(Value::as_array)
+                    .and_then(|list| list.first())
+                    .cloned();
+                if is_required(key) || properties.len() <= 2 || example.is_some() {
+                    let value = example.unwrap_or_else(|| sample(sub));
+                    out.insert(key.clone(), value);
                 }
             }
             Value::Object(out)
