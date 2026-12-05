@@ -608,6 +608,33 @@ impl Daemon {
         self.blobs.get(blob).await.ok()
     }
 
+    /// Read one image for the *owner* client, scoped to a session.
+    ///
+    /// Unlike [`Self::share_image`], which trusts a guest share cookie, the
+    /// caller has already presented the daemon bearer token. The blob must be
+    /// referenced by an event of `session_id` itself: a blob from another
+    /// session is reported as absent rather than forbidden, so the route cannot
+    /// be used to probe which images exist on the machine.
+    ///
+    /// The id is validated before any path is built, so a malformed id costs no
+    /// filesystem access.
+    pub(crate) async fn owner_blob(
+        self: &Arc<Self>,
+        session_id: &str,
+        blob: &str,
+    ) -> Option<(String, Vec<u8>)> {
+        if !crate::blob::is_valid_id(blob) || self.require_session(session_id).is_err() {
+            return None;
+        }
+        let mime = self
+            .store
+            .session_blob_mime_async(session_id, blob)
+            .await
+            .ok()??;
+        let bytes = self.blobs.get(blob).await.ok()?;
+        Some((mime, bytes))
+    }
+
     /// Submit a guest prompt through the normal queue. The session keeps its
     /// own mode and permission rules; full mode is refused because a browser
     /// guest is not the local owner.

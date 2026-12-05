@@ -393,11 +393,33 @@ async fn handle_one(
         }
     }
 
+    // Owner-scoped image bytes, beside the guest `/share/.../api/image` route.
+    // It uses the same bearer check the caller already passed above, and the
+    // session scope is what keeps one session's blobs out of another's reach.
+    // Routed before `/api/` so the REST facade does not swallow it.
+    if method == "GET" {
+        if let Some(rest) = path.strip_prefix("/api/v1/blob/") {
+            return blob_route(Arc::clone(daemon), writer, rest, &query).await;
+        }
+    }
+
     if path == "/api" || path.starts_with("/api/") {
-        return rest_route(
-            daemon,
-            &mut reader,
-            &mut writer,
+        // The REST facade reuses the connection like `/rpc` does: every JSON
+        // answer carries an exact `Content-Length`, so a client can frame its
+        // next request without waiting for a close. A client that asked for
+        // `Connection: close` still gets one request and a closed socket.
+        //
+        // A bodyless request can still arrive with the next request pipelined
+        // into the same segment; those bytes are after the (empty) body, so
+        // they belong to the next request and must not be dropped here.
+        if content_length == 0 && !body_prefix.is_empty() {
+            carry.extend_from_slice(&body_prefix);
+        }
+        let mut reusable = false;
+        let outcome = rest_route(
+            Arc::clone(daemon),
+            reader,
+            writer,
             &body_prefix,
             content_length,
             expect_continue,
@@ -620,6 +642,42 @@ async fn rest_call(
         ));
     }
     Ok(response.result.unwrap_or(Value::Null))
+}
+
+/// Owner-scoped image bytes: `GET /api/v1/blob/<session_id>/<blob>`.
+///
+/// The caller has already presented the daemon bearer token — this route sits
+/// behind the same auth gate as `/rpc`. The scope check is the session: a blob
+/// must be referenced by an event of `<session_id>` itself, so one session
+/// cannot read another's images. A malformed id, an unknown session, a foreign
+/// blob and an unreferenced blob all answer the same 404, because telling them
+/// apart would let a caller probe what exists elsewhere on the machine.
+async fn blob_route(
+    daemon: Arc<Daemon>,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    rest: &str,
+    _query: &BTreeMap<String, Vec<String>>,
+) -> Result<()> {
+    let Some((session_id, blob)) = rest.split_once('/') else {
+        return write_json(writer, 404, &serde_json::json!({ "error": "not_found" })).await;
+    };
+    let session_id = percent_decode(session_id);
+    let blob = percent_decode(blob);
+    // Checked before any path is built: `../x`, a separator, whitespace and an
+    // overlong string are refused without touching the filesystem.
+    if !crate::blob::is_valid_id(&blob) {
+        return write_json(
+            writer,
+            400,
+            &serde_json::json!({ "error": "invalid_params", "message": "invalid blob id" }),
+        )
+        .await;
+    }
+    let Some((mime, bytes)) = daemon.owner_blob(&session_id, &blob).await else {
+        return write_json(writer, 404, &serde_json::json!({ "error": "not_found" })).await;
+    };
+    // The MIME recorded with the attachment, not one guessed from the request.
+    write_image(writer, &mime, &bytes).await
 }
 
 /// Body for `POST`/`PATCH`. An absent body is `null`, which every handler

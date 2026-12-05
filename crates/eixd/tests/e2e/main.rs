@@ -7,6 +7,7 @@
 #![cfg(unix)]
 
 mod agents;
+mod blob;
 mod history;
 mod lifecycle;
 mod parallel;

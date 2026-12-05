@@ -233,6 +233,15 @@ impl BlobStore {
     }
 }
 
+/// Whether `id` is a well-formed content id.
+///
+/// Checked before any path is built, so a request that reaches the HTTP layer
+/// with `../x`, a separator, whitespace or an overlong string is refused
+/// without touching the filesystem. This is the same rule `path_for` applies.
+pub fn is_valid_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 struct BlobFile {
     id: String,
     path: PathBuf,

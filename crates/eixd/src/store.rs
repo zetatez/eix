@@ -3098,6 +3098,54 @@ impl Store {
         Ok(ids)
     }
 
+    /// The MIME recorded for `blob` in one session's own events, if that
+    /// session actually references it.
+    ///
+    /// `None` covers both "the session never mentioned this blob" and "another
+    /// session did": the owner route maps both to 404 so it cannot be used to
+    /// probe which blobs exist elsewhere on the machine.
+    pub fn session_blob_mime(&self, session_id: &str, blob: &str) -> Result<Option<String>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT payload FROM events
+             WHERE session_id = ?1 AND kind = 'user_message' AND payload LIKE '%\"blob\"%'",
+        )?;
+        let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let payload: Value = serde_json::from_str(&row?).unwrap_or(Value::Null);
+            let Some(images) = payload.get("images").and_then(Value::as_array) else {
+                continue;
+            };
+            for image in images {
+                if image.get("blob").and_then(Value::as_str) == Some(blob) {
+                    return Ok(Some(
+                        image
+                            .get("mime")
+                            .and_then(Value::as_str)
+                            .unwrap_or("application/octet-stream")
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Async wrapper: the scan above is a table read and must not run on the
+    /// runtime thread.
+    pub async fn session_blob_mime_async(
+        self: &Arc<Self>,
+        session_id: &str,
+        blob: &str,
+    ) -> Result<Option<String>> {
+        let store = Arc::clone(self);
+        let session_id = session_id.to_string();
+        let blob = blob.to_string();
+        tokio::task::spawn_blocking(move || store.session_blob_mime(&session_id, &blob))
+            .await
+            .context("blob reference query task failed")?
+    }
+
     /// Read one plugin storage value. Missing keys are `None`, not an error.
     pub fn plugin_kv_get(&self, plugin: &str, scope: &str, key: &str) -> Result<Option<String>> {
         let conn = self.read_conn();
