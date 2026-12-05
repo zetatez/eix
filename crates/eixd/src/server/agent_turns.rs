@@ -1466,7 +1466,12 @@ impl Daemon {
                     }
 
                     if segment.len() == 1 {
-                        let (call, _, prefetched) = segment.pop().expect("one call");
+                        // `len() == 1` makes the pop infallible, but a
+                        // cancelled turn can empty the segment between the
+                        // check and the pop; skipping beats panicking.
+                        let Some((call, _, prefetched)) = segment.pop() else {
+                            break;
+                        };
                         if let Err(err) = self
                             .run_tool_call(
                                 session_id,
@@ -1494,7 +1499,12 @@ impl Daemon {
                             let cancel = Arc::clone(cancel);
                             let read_ledger = Arc::clone(read_ledger);
                             async move {
-                                let _permit = limit.acquire_owned().await.expect("semaphore open");
+                                // A closed semaphore means the turn is being
+                                // torn down; report it instead of aborting a
+                                // worker mid-batch.
+                                let _permit = limit.acquire_owned().await.map_err(|err| {
+                                    anyhow::anyhow!("read-only tool semaphore closed: {err}")
+                                })?;
                                 daemon
                                     .run_readonly_call(
                                         session_id,
@@ -1642,7 +1652,12 @@ impl Daemon {
             let limit = Arc::clone(&limit);
             let parent_cancel = Arc::clone(&cancel);
             let handle = tokio::spawn(async move {
-                let _permit = limit.acquire_owned().await.expect("semaphore open");
+                // Same rule as the read-only batch: a closed semaphore ends the
+                // launch, it does not panic the spawned task.
+                let _permit = limit
+                    .acquire_owned()
+                    .await
+                    .map_err(|err| anyhow::anyhow!("sub-agent semaphore closed: {err}"))?;
                 daemon
                     .spawn_agent(&sid, &tid, &call, static_context, parent_cancel)
                     .await

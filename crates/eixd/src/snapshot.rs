@@ -446,7 +446,14 @@ fn copy_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
                 // The reflink was rejected; drop the empty file so the
                 // fallback starts from a clean destination.
                 drop(output);
-                let _ = std::fs::remove_file(dst);
+                if let Err(err) = std::fs::remove_file(dst) {
+                    // Leaving a partial file would make the copy below fail on
+                    // its own, but saying why saves a debugging round.
+                    crate::log_warn!(
+                        "eixd: cannot drop the partial copy {} before falling back: {err}",
+                        dst.display()
+                    );
+                }
             }
         }
     }
@@ -866,7 +873,16 @@ fn restore_blocking(dir: &Path, cwd: &Path) -> Result<RestoreReport> {
         let saved = files_dir.join(rel);
         if saved.is_file() {
             if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    // The copy below counts this as missing, which is what the
+                    // caller reports; the cause is only visible here.
+                    #[cfg(test)]
+                    tests::note_snapshot_warning();
+                    crate::log_warn!(
+                        "eixd: cannot recreate {} while restoring: {err}",
+                        parent.display()
+                    );
+                }
             }
             match std::fs::copy(&saved, &target) {
                 Ok(_) => report.restored += 1,
@@ -1133,6 +1149,16 @@ mod tests {
 
     fn stage_thread() -> Option<std::thread::ThreadId> {
         STAGE_THREAD.lock().ok().and_then(|slot| *slot)
+    }
+
+    /// How many restore-time warnings were recorded. The failure path used to
+    /// drop the error, so nothing counted it; this is the observable half of
+    /// "the failure is no longer silent".
+    pub(super) static SNAPSHOT_WARNINGS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    pub(super) fn note_snapshot_warning() {
+        SNAPSHOT_WARNINGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     struct Temp {
@@ -1563,6 +1589,43 @@ mod tests {
         assert!(
             !manifest.complete,
             "restore must not delete what it never saw"
+        );
+    }
+
+    /// A restore that cannot recreate a parent directory must record why.
+    ///
+    /// The copy failure is already visible as `missing`; the cause used to be
+    /// dropped, leaving `undo` reporting "no snapshot" with nothing in the log.
+    #[tokio::test]
+    async fn a_restore_that_cannot_recreate_a_directory_is_recorded() {
+        let temp = Temp::new("restore-warn");
+        let dir = temp.cwd.join("sub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let snapshot = temp
+            .snapshots
+            .capture_file("s1", "apply_patch", "call_1", &temp.cwd, &file)
+            .await
+            .expect("capture");
+
+        // Replace the parent with a regular file: `create_dir_all` cannot
+        // recreate it, and the copy below fails for the same reason.
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::write(&dir, "not a directory").unwrap();
+
+        let before = SNAPSHOT_WARNINGS.load(std::sync::atomic::Ordering::Relaxed);
+        let report = temp
+            .snapshots
+            .restore("s1", &snapshot.id, &temp.cwd)
+            .await
+            .expect("restore");
+        assert_eq!(report.restored, 0, "nothing could be written");
+        assert_eq!(report.missing, 1, "the file is reported as unrestored");
+        assert_eq!(
+            SNAPSHOT_WARNINGS.load(std::sync::atomic::Ordering::Relaxed),
+            before + 1,
+            "the failed directory recreation must be recorded, not swallowed"
         );
     }
 }

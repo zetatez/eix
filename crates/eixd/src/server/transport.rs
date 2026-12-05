@@ -174,7 +174,12 @@ impl Daemon {
             task.abort();
         }
         drop(tx);
-        let _ = writer.await;
+        // The writer task owns the last handle on the socket. A join failure
+        // means it panicked mid-write, which explains a client that saw a
+        // truncated stream; it is not the client's fault, so say so once.
+        if let Err(err) = writer.await {
+            crate::log_debug!("eixd: connection writer ended abnormally: {err}");
+        }
     }
 
     /// Capability granted by a credential. The configured `[server] token` is

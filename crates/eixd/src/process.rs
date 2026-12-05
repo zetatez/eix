@@ -41,6 +41,21 @@ const HEAD_BYTES: usize = 128 * 1024;
 const LOG_CAP_BYTES: u64 = 16 * 1024 * 1024;
 /// Stop pushing live notifications past this size; the tail keeps updating.
 const STREAM_CAP_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Count a failed bus delivery the same way a lagged subscriber is counted.
+///
+/// `broadcast::Sender::send` returns `Err` only when no subscriber exists, and
+/// a subscriber that fell behind is reported as a lagged read. Both mean a
+/// client missed events, so they share one counter and one rate limiter rather
+/// than the send path dropping the failure silently.
+fn note_delivery(
+    counter: &crate::server::BusLag,
+    sent: Result<usize, broadcast::error::SendError<Notification>>,
+) {
+    if sent.is_err() {
+        counter.lagged(1);
+    }
+}
 /// Finished processes kept in memory per session.
 const KEEP_FINISHED: usize = 32;
 /// Running processes allowed per session. Without a cap a long-lived daemon
@@ -276,9 +291,11 @@ impl ProcessRegistry {
             }),
         )?;
         let _ = self.bus.send(Notification::new("session.event", event));
-        let _ = self
-            .bus
-            .send(Notification::new("process.started", info.clone()));
+        note_delivery(
+            &crate::server::BUS_LAG,
+            self.bus
+                .send(Notification::new("process.started", info.clone())),
+        );
 
         spawn_pump(
             child.stdout.take(),
@@ -748,18 +765,34 @@ async fn pump<R: AsyncRead + Unpin>(
         }
         if bytes <= LOG_CAP_BYTES {
             let mut file = entry.log_file.lock().await;
-            let _ = file.write_all(chunk.as_bytes()).await;
+            if let Err(err) = file.write_all(chunk.as_bytes()).await {
+                // The live stream and the in-memory tail still work; only the
+                // on-disk mirror lost bytes, so the result must say it is
+                // incomplete instead of looking like a short command output.
+                let mut info = entry.info.lock().expect("process mutex poisoned");
+                if !info.truncated {
+                    info.truncated = true;
+                    crate::log_warn!(
+                        "eixd: process {process_id} {stream}: cannot write the log ({}); \
+                         the result is marked truncated: {err}",
+                        info.log
+                    );
+                }
+            }
         }
         if bytes <= STREAM_CAP_BYTES {
-            let _ = bus.send(Notification::new(
-                "process.output",
-                json!({
-                    "session_id": session_id,
-                    "process_id": process_id,
-                    "stream": stream,
-                    "chunk": chunk,
-                }),
-            ));
+            note_delivery(
+                &crate::server::BUS_LAG,
+                bus.send(Notification::new(
+                    "process.output",
+                    json!({
+                        "session_id": session_id,
+                        "process_id": process_id,
+                        "stream": stream,
+                        "chunk": chunk,
+                    }),
+                )),
+            );
         }
     }
 }
@@ -821,18 +854,24 @@ async fn monitor(
         duration_ms,
     };
     if let Ok(event) = store.append_event(&session_id, EventKind::ProcessExited, payload(&exit)) {
-        let _ = bus.send(Notification::new("session.event", event));
+        note_delivery(
+            &crate::server::BUS_LAG,
+            bus.send(Notification::new("session.event", event)),
+        );
     }
-    let _ = bus.send(Notification::new(
-        "process.exited",
-        json!({
-            "session_id": session_id,
-            "process_id": process_id,
-            "status": status_kind.as_str(),
-            "exit_code": exit_code,
-            "duration_ms": duration_ms,
-        }),
-    ));
+    note_delivery(
+        &crate::server::BUS_LAG,
+        bus.send(Notification::new(
+            "process.exited",
+            json!({
+                "session_id": session_id,
+                "process_id": process_id,
+                "status": status_kind.as_str(),
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+            }),
+        )),
+    );
 }
 
 /// Keep at most `cap` bytes, cutting on a UTF-8 boundary.
@@ -1351,5 +1390,31 @@ mod tests {
                 "/F".to_string()
             ]
         );
+    }
+
+    /// A dropped notification must be visible in the same counter a lagged
+    /// subscriber feeds, instead of vanishing with the send result.
+    #[test]
+    fn a_failed_bus_delivery_is_counted_as_a_lag() {
+        let counter = crate::server::BusLag::new();
+        // No receiver: `broadcast::send` refuses, which used to be discarded.
+        let (bus, rx) = broadcast::channel::<Notification>(4);
+        drop(rx);
+        let refused = bus.send(Notification::new("process.output", json!({"chunk": "x"})));
+        assert!(
+            refused.is_err(),
+            "a bus with no receiver must refuse the send"
+        );
+        note_delivery(&counter, refused);
+        assert_eq!(counter.snapshot().0, 1, "the drop must be counted");
+        assert_eq!(counter.snapshot().1, 1, "and attributed to one event");
+
+        // A delivered notification must not inflate the counter.
+        let (bus, _rx) = broadcast::channel::<Notification>(4);
+        note_delivery(
+            &counter,
+            bus.send(Notification::new("process.output", json!({"chunk": "y"}))),
+        );
+        assert_eq!(counter.snapshot().0, 1, "a delivery is not a lag");
     }
 }

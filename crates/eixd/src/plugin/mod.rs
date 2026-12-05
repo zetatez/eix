@@ -349,7 +349,12 @@ impl PluginManager {
         tokio::spawn(async move {
             while let Some(request) = rpc_rx.recv().await {
                 let result = route_rpc(&request, &rpc_backends, &router_methods).await;
-                let _ = request.reply.send(result);
+                // The caller gave up (its own timeout fired, or the UI moved
+                // on). Log it: without this line the plugin side looks healthy
+                // while the request it was answering never reaches anyone.
+                if request.reply.send(result).is_err() {
+                    crate::log_warn!("eixd: plugin rpc reply dropped; the caller stopped waiting");
+                }
             }
         });
 

@@ -254,7 +254,12 @@ impl HttpClient {
                 Ok(Value::Array(items)) => items,
                 Ok(value) => vec![value],
                 Err(err) if content_type.contains("text/event-stream") => {
-                    let _ = err;
+                    // The server labelled the body as JSON but sent something
+                    // else; the SSE fallback below still parses it, so this is
+                    // only worth a debug line naming the mismatch.
+                    crate::log_debug!(
+                        "eixd: mcp {method} sent a non-JSON body for {content_type}; parsing as SSE: {err}"
+                    );
                     parse_sse(&body)
                 }
                 Err(err) => return Err(err.into()),
