@@ -1,0 +1,12 @@
+# Android build output from cargo-ndk / the packaging script.
+/target
+/dist
+*.apk
+*.keystore
+
+# Local cargo/rust-analyzer state for this standalone workspace.
+/.cargo/config.local.toml
+
+# SDK build-tools and platform jars fetched for a local APK build.
+/.tooling
+/dist
