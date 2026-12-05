@@ -15,7 +15,7 @@
 //!   plain HTTP gateway.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -130,7 +130,7 @@ impl Refiner {
 
     pub(crate) async fn rewrite(&self, text: &str) -> Rewrite {
         let messages = refine_messages(text, &self.prompt, &self.vocabulary);
-        let cancel = AtomicBool::new(false);
+        let cancel = crate::cancel::Cancel::default();
         let completion = tokio::time::timeout(
             self.timeout,
             self.provider

@@ -3,7 +3,7 @@
 //! One adapter covers OpenAI, Ollama, vLLM, OpenRouter, LM Studio and friends:
 //! POST `/chat/completions` with `stream: true` and parse SSE `data:` lines.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eix_core::redact::SecretRedactor;
@@ -494,7 +494,7 @@ impl Provider {
         messages: &[ChatMessage],
         route: &ModelRoute,
         tools: &[ToolDefinition],
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         mut on_delta: F,
         mut on_tool_call: G,
     ) -> Result<Completion, ProviderError>
@@ -551,7 +551,7 @@ impl Provider {
         messages: &[ChatMessage],
         route: &ModelRoute,
         tools: &[ToolDefinition],
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         mut on_delta: F,
         on_tool_call: &mut G,
     ) -> Result<Completion, ProviderError>
@@ -648,7 +648,7 @@ impl Provider {
         &self,
         response: reqwest::Response,
         model: &str,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         mut on_delta: F,
     ) -> Result<Completion, ProviderError>
     where
@@ -720,7 +720,7 @@ impl Provider {
         &self,
         route: &ModelRoute,
         body: &Value,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> Result<reqwest::Response, ProviderError> {
         let mut request = self
             .client
@@ -738,7 +738,7 @@ impl Provider {
         messages: &[ChatMessage],
         route: &ModelRoute,
         tools: &[ToolDefinition],
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         mut on_delta: F,
     ) -> Result<Completion, ProviderError>
     where
@@ -818,7 +818,7 @@ impl Provider {
         messages: &[ChatMessage],
         route: &ModelRoute,
         tools: &[ToolDefinition],
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         mut on_delta: F,
     ) -> Result<Completion, ProviderError>
     where
@@ -909,7 +909,7 @@ impl Provider {
 /// Send with cancellation and map non-2xx responses to `ProviderError::Api`.
 async fn send_request(
     request: reqwest::RequestBuilder,
-    cancel: &AtomicBool,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<reqwest::Response, ProviderError> {
     // Waiting for the first byte can outlast the user's patience. Poll the
     // turn flag and drop the request future on cancel; reqwest then closes
@@ -955,7 +955,7 @@ fn apply_auth(
 
 async fn response_json(
     response: reqwest::Response,
-    cancel: &AtomicBool,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<Value, ProviderError> {
     let text = tokio::select! {
         text = response.text() => text.map_err(|e| ProviderError::Http(e.to_string()))?,
@@ -2542,10 +2542,8 @@ fn block_data(block: &[u8]) -> Option<String> {
     }
 }
 
-async fn wait_for_cancel(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+async fn wait_for_cancel(cancel: &crate::cancel::Cancel) {
+    cancel.cancelled().await;
 }
 
 /// Secret placeholders are restored only for local tools. Network, shell and

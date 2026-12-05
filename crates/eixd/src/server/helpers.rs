@@ -1,9 +1,14 @@
 use super::*;
 
-pub(super) async fn wait_for_cancel(cancel: &AtomicBool) {
-    while !cancel.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+pub(super) async fn wait_for_cancel(cancel: &crate::cancel::Cancel) {
+    cancel.cancelled().await;
+}
+
+/// Milliseconds since a tool call entered the dispatcher. Early rejections
+/// record a real (short) duration instead of a constant zero, so latency
+/// histograms are not polluted by a bucket of fake samples.
+pub(super) fn tool_call_elapsed_ms(started: Instant) -> u64 {
+    started.elapsed().as_millis() as u64
 }
 
 /// Tools whose repeated invocation is safe and whose failure can be caused by
@@ -127,17 +132,13 @@ pub(super) fn calibrated_scale(current: f64, estimated: usize, actual: usize) ->
 }
 
 /// Sleep, but wake up promptly when the turn is cancelled.
-pub(super) async fn sleep_cancellable(delay: Duration, cancel: &AtomicBool) -> bool {
-    let deadline = Instant::now() + delay;
-    loop {
-        if cancel.load(Ordering::SeqCst) {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        tokio::time::sleep((deadline - now).min(Duration::from_millis(100))).await;
+pub(super) async fn sleep_cancellable(delay: Duration, cancel: &crate::cancel::Cancel) -> bool {
+    if cancel.is_cancelled() {
+        return true;
+    }
+    tokio::select! {
+        _ = cancel.cancelled() => true,
+        _ = tokio::time::sleep(delay) => false,
     }
 }
 

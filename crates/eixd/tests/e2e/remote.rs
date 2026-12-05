@@ -1211,6 +1211,17 @@ async fn cancelling_the_parent_stops_a_running_sub_agent() -> anyhow::Result<()>
                 .to_string();
         }
     };
+    // Cancellation is event-driven now, so it can win the race against the
+    // child's first chunk. Wait for that chunk: the point of this test is that
+    // a cancelled child keeps its partial answer, not that it starts first.
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "message.delta"
+            && notification.params["session_id"] == child.as_str()
+        {
+            break;
+        }
+    }
     let cancelled: eix_core::CancelResult = client
         .request("prompt.cancel", json!({"session_id": parent}))
         .await?;

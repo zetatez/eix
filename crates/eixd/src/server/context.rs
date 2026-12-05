@@ -279,7 +279,7 @@ impl Daemon {
         tool: &str,
         args: &Value,
         mut outcome: tools::ToolOutcome,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> tools::ToolOutcome {
         if outcome.ok || !tool_retry_safe(tool) || !tool_error_is_transient(&outcome.output) {
             return outcome;
@@ -1333,7 +1333,7 @@ impl Daemon {
         // `model_for_background` pin would miss that cache in plan mode and
         // whenever `/model` selected a different executor.
         let model = self.model_for_session(&session);
-        let cancel = AtomicBool::new(false);
+        let cancel = crate::cancel::Cancel::default();
         let route = config.route(&model);
         let provider = self.provider.load_full();
         let mut streamed = CompactionStream::new(&self.bus, session_id);
@@ -1547,7 +1547,7 @@ impl Daemon {
             .await
             .remove(&params.session_id);
         if let Some(cancel) = self.btws.lock().await.remove(&params.session_id) {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
         }
         self.staging.clear_session(&params.session_id);
         self.remove_spill(&params.session_id);

@@ -1100,7 +1100,7 @@ impl Daemon {
             if self.turn_is_live(session_id, turn_id).await {
                 let flag = self.turns.lock().await.get(session_id).cloned();
                 if let Some(flag) = flag {
-                    flag.store(true, Ordering::SeqCst);
+                    flag.cancel();
                 }
             }
         }
@@ -1533,7 +1533,7 @@ impl Daemon {
             if btws.contains_key(&session.id) {
                 return Err(rpc("busy", "a side question is already running"));
             }
-            btws.insert(session.id.clone(), Arc::new(AtomicBool::new(false)));
+            btws.insert(session.id.clone(), crate::cancel::Cancel::new());
         }
         let daemon = Arc::clone(self);
         let session_id = session.id.clone();
@@ -1558,7 +1558,7 @@ impl Daemon {
             .await
             .get(&session_id)
             .cloned()
-            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+            .unwrap_or_else(|| crate::cancel::Cancel::new());
         let result = self
             .run_btw_inner(&session_id, &btw_id, &question, &model, &cancel)
             .await;
@@ -1591,7 +1591,7 @@ impl Daemon {
         btw_id: &str,
         question: &str,
         model: &str,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> Result<String> {
         let session = self.require_session(session_id)?;
         let mode = self.session_mode(&session);

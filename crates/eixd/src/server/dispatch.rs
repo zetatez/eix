@@ -1718,7 +1718,7 @@ impl Daemon {
                 let params: SessionRef = parse_params(request.params.clone())?;
                 let flag = self.btws.lock().await.get(&params.session_id).cloned();
                 if let Some(flag) = &flag {
-                    flag.store(true, Ordering::SeqCst);
+                    flag.cancel();
                 }
                 Ok(json!({ "cancelled": flag.is_some() }))
             }
@@ -1755,7 +1755,7 @@ impl Daemon {
                 let dropped = self.store.clear_queued(&params.session_id)?;
                 let cancelled = flag.is_some() || dropped > 0;
                 if let Some(flag) = flag {
-                    flag.store(true, Ordering::SeqCst);
+                    flag.cancel();
                 }
                 if dropped > 0 {
                     // Other clients may be showing "queued"; tell them the

@@ -9,6 +9,7 @@
 pub mod api_catalog;
 pub mod asr;
 pub mod blob;
+pub mod cancel;
 pub mod classifier;
 pub mod context;
 pub mod context_limits;

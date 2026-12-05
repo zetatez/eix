@@ -621,7 +621,46 @@ impl Store {
     }
 
     pub fn create_session(&self, session: &Session) -> Result<()> {
-        let conn = self.conn();
+        Self::insert_session(&self.conn(), session)
+    }
+
+    /// Create a sub-agent session and assign `<parent>/<label>-N` atomically.
+    ///
+    /// The daemon starts a batch of children concurrently, and `name` has no
+    /// unique constraint, so a read-then-insert in the caller would let two
+    /// siblings pick the same suffix. The write connection serializes this
+    /// transaction, so the scan and the insert cannot interleave.
+    pub fn create_agent_session(
+        &self,
+        mut session: Session,
+        parent_name: &str,
+        label: &str,
+    ) -> Result<Session> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let prefix = format!("{parent_name}/{label}-");
+        let taken: HashSet<String> = {
+            // `substr` compares the literal prefix; `LIKE` would treat a `_` or
+            // `%` in a model-supplied label as a wildcard.
+            let mut stmt =
+                tx.prepare("SELECT name FROM sessions WHERE substr(name, 1, length(?1)) = ?1")?;
+            let rows = stmt.query_map(params![prefix], |row| row.get::<_, String>(0))?;
+            rows.collect::<std::result::Result<_, _>>()?
+        };
+        let mut n = 1usize;
+        session.name = loop {
+            let candidate = format!("{prefix}{n}");
+            if !taken.contains(&candidate) {
+                break candidate;
+            }
+            n += 1;
+        };
+        Self::insert_session(&tx, &session)?;
+        tx.commit()?;
+        Ok(session)
+    }
+
+    fn insert_session(conn: &Connection, session: &Session) -> Result<()> {
         conn.execute(
             "INSERT INTO sessions
                 (id, name, cwd, status, model, plan_model, parent_id, forked_from_seq, worktree, origin,
@@ -3876,6 +3915,43 @@ mod tests {
 
     fn session(id: &str) -> Session {
         Session::new(id, "test", "/tmp")
+    }
+
+    #[test]
+    fn concurrent_agent_sessions_get_distinct_names() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "eix-store-agent-names-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Arc::new(Store::open(&dir.join("eix.sqlite3")).unwrap());
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|index| {
+                let store = Arc::clone(&store);
+                let barrier = Arc::clone(&barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let child = Session::new(format!("s{index}"), String::new(), "/tmp");
+                    store
+                        .create_agent_session(child, "parent", "explore")
+                        .unwrap()
+                        .name
+                })
+            })
+            .collect();
+        let mut names: Vec<String> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        names.sort();
+        let expected: Vec<String> = (1..=8).map(|n| format!("parent/explore-{n}")).collect();
+        assert_eq!(names, expected);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -42,9 +42,8 @@ pub const MAX_MEMORY_CHARS: usize = eix_core::config::DEFAULT_MAX_MEMORY_CHARS;
 pub struct MemoryStore {
     dir: PathBuf,
     max_chars: Arc<AtomicUsize>,
-    /// One lock per memory file. Held across the read-modify-write in
-    /// `append` so concurrent writers cannot lose a note, and across `clear`
-    /// so a clear cannot be undone by an append that read the file first.
+    /// One lock per scope covers shared and staged mutations, so `clear`
+    /// cannot race an append or a child staging a candidate.
     locks: Arc<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>>,
     /// Working directory to scope root. Resolving it shells out to git, and the
     /// context rebuild reads memory on every turn, so the answer is cached. A
@@ -246,14 +245,25 @@ impl MemoryStore {
     /// Stage a sub-agent's note instead of writing the shared file. A child sees
     /// only its own task, so its observations are candidates rather than facts:
     /// the parent turn drains them and decides what survives.
-    pub async fn stage(&self, cwd: &Path, note: &str, source: &str) -> Result<String> {
+    pub async fn stage(
+        &self,
+        cwd: &Path,
+        child_id: &str,
+        note: &str,
+        source: &str,
+    ) -> Result<String> {
         let note = note.trim();
         if note.is_empty() {
             anyhow::bail!("memory text is empty");
         }
         self.ensure_dir().await?;
-        let staging = staging_path(&self.scoped_path(cwd).await);
-        let _guard = self.path_lock(&staging).await;
+        let path = self.scoped_path(cwd).await;
+        let _guard = self.path_lock(&path).await;
+        let dir = path.with_extension("staging");
+        fs::create_dir_all(&dir)
+            .await
+            .with_context(|| format!("cannot create staging dir {}", dir.display()))?;
+        let staging = staging_path(&dir, child_id);
         let current = read_raw(&staging).await?;
         let current = current.as_deref().unwrap_or_default().trim();
         let note = format!("<!-- staged by {source} -->\n{note}");
@@ -274,12 +284,13 @@ impl MemoryStore {
         Ok(combined)
     }
 
-    /// Drain staged sub-agent notes. The file is removed as it is handed over:
+    /// Drain only this child's staged notes. The file is removed as it is handed over:
     /// the text is about to appear in the parent's tool result, and keeping it
     /// would repeat the same candidates on every later turn.
-    pub async fn take_staging(&self, cwd: &Path) -> Option<String> {
-        let staging = staging_path(&self.scoped_path(cwd).await);
-        let _guard = self.path_lock(&staging).await;
+    pub async fn take_staging(&self, cwd: &Path, child_id: &str) -> Option<String> {
+        let path = self.scoped_path(cwd).await;
+        let _guard = self.path_lock(&path).await;
+        let staging = staging_path(&path.with_extension("staging"), child_id);
         let text = match read_raw(&staging).await {
             Ok(Some(text)) => text,
             Ok(None) => return None,
@@ -298,16 +309,44 @@ impl MemoryStore {
         (!text.is_empty()).then(|| cap_chars(text, self.max_chars()))
     }
 
+    /// Drop a child's staged candidates without handing them to the parent.
+    ///
+    /// A cancelled child stopped the work the notes were about, so offering
+    /// them as decisions would push the parent to keep observations the user
+    /// already abandoned.
+    pub async fn discard_staging(&self, cwd: &Path, child_id: &str) {
+        let path = self.scoped_path(cwd).await;
+        let _guard = self.path_lock(&path).await;
+        let staging = staging_path(&path.with_extension("staging"), child_id);
+        if let Err(err) = fs::remove_file(&staging).await {
+            if err.kind() != ErrorKind::NotFound {
+                crate::log_error!(
+                    "eixd: cannot discard staged memory {}: {err}",
+                    staging.display()
+                );
+            }
+        }
+    }
+
     pub async fn clear(&self, cwd: &Path) -> Result<()> {
         let path = self.scoped_path(cwd).await;
         let _guard = self.path_lock(&path).await;
         remove_if_exists(&path)
             .await
             .with_context(|| format!("cannot clear memory {}", path.display()))?;
-        let staging = staging_path(&path);
-        remove_if_exists(&staging)
+        // Older daemons mixed all children in one file. No child can claim it.
+        let legacy = path.with_extension("staging.md");
+        remove_if_exists(&legacy)
             .await
-            .with_context(|| format!("cannot clear staged memory {}", staging.display()))
+            .with_context(|| format!("cannot clear staged memory {}", legacy.display()))?;
+        let dir = path.with_extension("staging");
+        match fs::remove_dir_all(&dir).await {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+            Err(err) => {
+                Err(err).with_context(|| format!("cannot clear staged memory {}", dir.display()))
+            }
+        }
     }
 
     async fn ensure_dir(&self) -> Result<()> {
@@ -461,12 +500,9 @@ fn temp_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(".{name}.tmp"))
 }
 
-fn staging_path(path: &Path) -> PathBuf {
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "memory".to_string());
-    path.with_file_name(format!("{stem}.staging.md"))
+fn staging_path(dir: &Path, child_id: &str) -> PathBuf {
+    // Session identifiers are opaque, not filesystem components.
+    dir.join(format!("{}.md", key(Path::new(child_id))))
 }
 
 async fn rename_over(tmp: &Path, path: &Path) -> std::io::Result<()> {
@@ -693,39 +729,70 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn staged_notes_are_drained_once_and_cleared_with_memory() {
+    async fn staging_is_isolated_by_child_id_and_drained_once() {
         let root = temp_dir("staging");
         std::fs::create_dir_all(&root).unwrap();
         let store = MemoryStore::new(root.join("state"));
 
-        store
-            .stage(&root, "build needs a warm cache", "agent-1")
-            .await
-            .unwrap();
-        store
-            .stage(&root, "tests are flaky", "agent-2")
-            .await
-            .unwrap();
+        store.stage(&root, "a", "first", "worker").await.unwrap();
+        store.stage(&root, "b", "second", "worker").await.unwrap();
+        store.stage(&root, "a", "third", "worker").await.unwrap();
         assert!(
             store.read(&root).await.is_none(),
             "a staged note must not leak into the shared memory"
         );
 
-        let drained = store.take_staging(&root).await.unwrap();
-        assert!(drained.contains("warm cache"), "{drained}");
-        assert!(drained.contains("flaky"), "{drained}");
-        assert!(
-            store.take_staging(&root).await.is_none(),
-            "draining must not leave the notes for the next turn"
+        assert_eq!(
+            store.take_staging(&root, "b").await.as_deref(),
+            Some("<!-- staged by worker -->\nsecond")
         );
+        assert!(store.take_staging(&root, "b").await.is_none());
+        assert_eq!(
+            store.take_staging(&root, "a").await.as_deref(),
+            Some("<!-- staged by worker -->\nfirst\n\n<!-- staged by worker -->\nthird")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
-        store.append(&root, "kept").await.unwrap();
-        store.stage(&root, "pending", "agent-3").await.unwrap();
+    #[tokio::test]
+    async fn discarding_a_cancelled_child_drops_only_its_notes() {
+        let root = temp_dir("discard-staging");
+        std::fs::create_dir_all(&root).unwrap();
+        let store = MemoryStore::new(root.join("state"));
+        store.stage(&root, "a", "stopped", "worker").await.unwrap();
+        store.stage(&root, "b", "kept", "worker").await.unwrap();
+
+        store.discard_staging(&root, "a").await;
+
+        assert!(store.take_staging(&root, "a").await.is_none());
+        assert_eq!(
+            store.take_staging(&root, "b").await.as_deref(),
+            Some("<!-- staged by worker -->\nkept")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn clear_removes_all_scoped_candidates_including_legacy_staging() {
+        let root = temp_dir("clear-staging");
+        let other = root.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        let store = MemoryStore::new(root.join("state"));
+        store.append(&root, "shared").await.unwrap();
+        let legacy = store.path_for(&root).await.with_extension("staging.md");
+        std::fs::write(&legacy, "unattributed").unwrap();
+        assert!(store.take_staging(&root, "a").await.is_none());
+        store.stage(&root, "a", "pending", "worker").await.unwrap();
+        store.stage(&root, "b", "pending", "worker").await.unwrap();
+        store.stage(&other, "a", "kept", "worker").await.unwrap();
         store.clear(&root).await.unwrap();
         assert!(store.read(&root).await.is_none());
-        assert!(
-            store.take_staging(&root).await.is_none(),
-            "clearing memory must also clear candidates"
+        assert!(!legacy.exists());
+        assert!(store.take_staging(&root, "a").await.is_none());
+        assert!(store.take_staging(&root, "b").await.is_none());
+        assert_eq!(
+            store.take_staging(&other, "a").await.as_deref(),
+            Some("<!-- staged by worker -->\nkept")
         );
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -1,6 +1,88 @@
 use super::*;
 
 #[tokio::test]
+async fn cancelling_only_the_child_reports_a_failed_spawn_to_the_parent() -> anyhow::Result<()> {
+    let dir = temp_dir("cancel-child");
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (started, mut child_request) = mpsc::channel(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mock = tokio::spawn(subagent_approval_provider_inner(
+        listener,
+        Some((started, Arc::clone(&release))),
+    ));
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session.id;
+    let turn: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": parent, "text": "delegate"}),
+        )
+        .await?;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let spawned = wait_notification(&mut client, "agent.spawned").await?;
+        let child = spawned["agent_id"].as_str().expect("spawned child id");
+        // The provider holds this child's request open until after the parent finishes.
+        assert_eq!(child_request.recv().await, Some(()));
+        let cancelled: eix_core::CancelResult = client
+            .request("prompt.cancel", json!({"session_id": child}))
+            .await?;
+        assert!(cancelled.cancelled);
+
+        let completed = wait_notification(&mut client, "agent.completed").await?;
+        assert_eq!(completed["session_id"], parent);
+        assert_eq!(completed["agent_id"], child);
+        assert_eq!(completed["ok"], false, "{completed}");
+        let finished = wait_for_turn_completed(&mut client, &parent).await?;
+        assert_eq!(finished["turn_id"], turn.turn_id);
+        assert_eq!(finished["cancelled"], false, "{finished}");
+        assert!(finished["error"].is_null(), "{finished}");
+
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": parent}))
+            .await?;
+        let spawn_result = attached
+            .events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::ToolResult
+                    && event.payload["tool"] == "spawn_agent"
+                    && event.payload["call_id"] == spawned["call_id"]
+            })
+            .expect("parent transcript contains the spawn_agent result");
+        let payload = &spawn_result.payload;
+        assert_eq!(payload["ok"], false, "{payload}");
+        assert!(
+            payload["duration_ms"].as_u64().is_some_and(|ms| ms > 0),
+            "{payload}"
+        );
+        assert!(attached
+            .events
+            .iter()
+            .any(|event| event.kind == EventKind::AssistantMessage
+                && event.payload["text"] == "parent done"));
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    release.notify_one();
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    result?
+}
+
+#[tokio::test]
 async fn subagents_inherit_persisted_full_mode() -> anyhow::Result<()> {
     subagents_inherit_full_mode_without_parent_approvals(false, None).await
 }

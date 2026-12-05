@@ -155,7 +155,7 @@ impl Daemon {
                 cap_text(transcript.trim(), 8_000)
             )),
         ];
-        let cancel = AtomicBool::new(false);
+        let cancel = crate::cancel::Cancel::default();
         let provider = self.provider.load_full();
         let completion = provider
             .stream_chat(&messages, &route, &[], &cancel, |_| {}, |_| {})

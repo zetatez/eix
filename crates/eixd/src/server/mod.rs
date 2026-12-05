@@ -1878,7 +1878,7 @@ pub(crate) struct Daemon {
     /// The board is already injected at turn start, so a second call is polling.
     board_reads: std::sync::Mutex<HashMap<SessionId, (String, u32)>>,
     /// In-flight turns, used for busy checks and cancellation.
-    turns: Mutex<HashMap<SessionId, Arc<AtomicBool>>>,
+    turns: Mutex<HashMap<SessionId, Arc<crate::cancel::Cancel>>>,
     /// Last `turn.completed` payload per session. `session.wait` consults it so
     /// a waiter that arrives just after a turn ended returns immediately
     /// instead of blocking until some later turn finishes.
@@ -1909,7 +1909,7 @@ pub(crate) struct Daemon {
     /// `request_user_input` questions blocked on an answer, keyed by session.
     inputs: Mutex<HashMap<SessionId, PendingInput>>,
     /// In-flight `/btw` side questions, keyed by session (for cancellation).
-    btws: Mutex<HashMap<SessionId, Arc<AtomicBool>>>,
+    btws: Mutex<HashMap<SessionId, Arc<crate::cancel::Cancel>>>,
     /// Last attention notification per session, for the cooldown.
     notified: std::sync::Mutex<HashMap<SessionId, Instant>>,
     /// In-memory mode overrides set with `temporary: true`. They last until

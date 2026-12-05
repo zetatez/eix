@@ -377,7 +377,7 @@ impl Daemon {
         session_id: &str,
         tool: &str,
         args: &Value,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> Option<tools::ToolOutcome> {
         match tool {
             "read_file" | "search_workspace" => {
@@ -809,7 +809,7 @@ impl Daemon {
         tool: &str,
         args: &Value,
         decision: &mut PermissionDecision,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> Option<ClassifierAuditPayload> {
         if session.origin == SessionOrigin::Agent
             || !self.session_mode(session).uses_classifier()
@@ -1453,13 +1453,21 @@ impl Daemon {
         call: &ToolCall,
         args: &Value,
         messages: &mut Vec<ChatMessage>,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> Result<()> {
+        let started = Instant::now();
         let questions = match tools::request_user_input_args(args) {
             Ok(parsed) => parsed,
             Err(err) => {
                 let output = format!("{err:#}");
-                self.record_tool_result(session_id, call, false, false, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    false,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 messages.push(ChatMessage::tool(call.id.clone(), output));
                 return Ok(());
             }
@@ -1525,7 +1533,14 @@ impl Daemon {
 
         let Some(answers) = answers else {
             let output = "the user did not answer (turn cancelled)".to_string();
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -1535,7 +1550,7 @@ impl Daemon {
                     "tool": "request_user_input",
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -1566,7 +1581,14 @@ impl Daemon {
                 values.join(", ")
             ));
         }
-        self.record_tool_result(session_id, call, true, false, &output, 0)?;
+        self.record_tool_result(
+            session_id,
+            call,
+            true,
+            false,
+            &output,
+            tool_call_elapsed_ms(started),
+        )?;
         self.emit_value(
             "tool.completed",
             json!({
@@ -1576,7 +1598,7 @@ impl Daemon {
                 "tool": "request_user_input",
                 "ok": true,
                 "denied": false,
-                "duration_ms": 0,
+                "duration_ms": tool_call_elapsed_ms(started),
             }),
         );
         messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -1597,7 +1619,7 @@ impl Daemon {
         call: &ToolCall,
         args: &Value,
         decision: &PermissionDecision,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
     ) -> Result<ApprovalReply> {
         let deny = |reason: &str| denial(reason);
         let tool = call.function.name.as_str();
@@ -2101,7 +2123,7 @@ impl Daemon {
         call: &ToolCall,
         args: &Value,
         decision: &PermissionDecision,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         locks: Option<(&std::path::Path, &LockOwner, &[PathBuf])>,
     ) -> Result<Escalated> {
         let reply = self
@@ -2209,7 +2231,7 @@ pub(super) fn denial(reason: &str) -> ApprovalReply {
 /// hangs.
 pub(super) async fn await_answer(
     receiver: oneshot::Receiver<ApprovalReply>,
-    cancel: &AtomicBool,
+    cancel: &crate::cancel::Cancel,
 ) -> ApprovalReply {
     tokio::select! {
         reply = receiver => reply.unwrap_or_else(|_| denial("approval channel closed")),

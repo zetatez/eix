@@ -32,11 +32,12 @@ impl Daemon {
         call: &ToolCall,
         messages: &mut Vec<ChatMessage>,
         tools: &mut Vec<ToolDefinition>,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         prefetched: Option<tokio::task::JoinHandle<Option<tools::ToolOutcome>>>,
         context: ContextStatus,
         read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<()> {
+        let started = Instant::now();
         let tool = call.function.name.as_str();
         // Keep ownership of any prefetched task for the whole call: every
         // early return (bad arguments, unknown tool, policy denial, approval
@@ -46,7 +47,14 @@ impl Daemon {
             Ok(args) => args,
             Err(err) => {
                 let output = format!("invalid JSON arguments: {err}");
-                self.record_tool_result(session_id, call, false, false, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    false,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 messages.push(ChatMessage::tool(call.id.clone(), output));
                 return Ok(());
             }
@@ -67,7 +75,14 @@ impl Daemon {
         self.emit_event(&event);
 
         if let Some(output) = self.duplicate_read(session_id, call, read_ledger).await? {
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -77,7 +92,7 @@ impl Daemon {
                     "tool": tool,
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -89,7 +104,14 @@ impl Daemon {
             tool.starts_with(eix_core::PLUGIN_TOOL_PREFIX) && self.plugins.knows(tool).await;
         if !tools::is_known(tool) && !mcp_known && !plugin_known {
             let output = format!("unknown tool {tool:?}");
-            self.record_tool_result(session_id, call, false, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -98,7 +120,14 @@ impl Daemon {
         // loaded (their allow-lists are unioned).
         if tool != "use_skill" && !self.skill_allows(session_id, tool).await {
             let output = format!("the active skill does not allow the {tool} tool");
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -130,7 +159,14 @@ impl Daemon {
                           finished. Do not inspect the board, read files, or run commands; summarize \
                           the report above and stop."
                 .to_string();
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -140,7 +176,7 @@ impl Daemon {
                     "tool": tool,
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -172,7 +208,14 @@ impl Daemon {
                               and wait for a terminal-state notification, or answer the user from \
                               the board already shown."
                     .to_string();
-                self.record_tool_result(session_id, call, false, true, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    true,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 self.emit_value(
                     "tool.completed",
                     json!({
@@ -182,7 +225,7 @@ impl Daemon {
                         "tool": tool,
                         "ok": false,
                         "denied": true,
-                        "duration_ms": 0,
+                        "duration_ms": tool_call_elapsed_ms(started),
                     }),
                 );
                 messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -245,7 +288,14 @@ impl Daemon {
         // the approval gate.
         if decision.action == PermissionAction::Deny {
             let output = decision.reason.clone();
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -255,7 +305,7 @@ impl Daemon {
                     "tool": tool,
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -284,7 +334,14 @@ impl Daemon {
             };
             if let Some(reason) = refusal {
                 let output = reason.to_string();
-                self.record_tool_result(session_id, call, false, true, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    true,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 messages.push(ChatMessage::tool(call.id.clone(), output));
                 return Ok(());
             }
@@ -298,7 +355,14 @@ impl Daemon {
             .await
         {
             let output = format!("plugin hook denied {tool}: {reason}");
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -308,7 +372,7 @@ impl Daemon {
                     "tool": tool,
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             messages.push(ChatMessage::tool(call.id.clone(), output));
@@ -319,7 +383,14 @@ impl Daemon {
         // turn with nobody to answer it.
         if session.origin == SessionOrigin::Agent && tool == "request_user_input" {
             let output = "sub-agents cannot ask the user questions".to_string();
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -338,12 +409,26 @@ impl Daemon {
                 }
                 Err(err) => {
                     let output = format!("{err:#}");
-                    self.record_tool_result(session_id, call, false, true, &output, 0)?;
+                    self.record_tool_result(
+                        session_id,
+                        call,
+                        false,
+                        true,
+                        &output,
+                        tool_call_elapsed_ms(started),
+                    )?;
                     messages.push(ChatMessage::tool(call.id.clone(), output));
                     return Ok(());
                 }
             };
-            self.record_tool_result(session_id, call, true, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                true,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -843,7 +928,14 @@ impl Daemon {
                     (false, output)
                 }
             };
-            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -858,7 +950,14 @@ impl Daemon {
                 "budget_tokens": context.budget_tokens,
             })
             .to_string();
-            self.record_tool_result(session_id, call, true, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                true,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -901,7 +1000,14 @@ impl Daemon {
             if deferred.is_empty() {
                 output = "no deferred tools are configured for this session".to_string();
             }
-            self.record_tool_result(session_id, call, true, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                true,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -923,7 +1029,7 @@ impl Daemon {
                 }
                 "add" if child => self
                     .memory
-                    .stage(&session.cwd, text, &session.name)
+                    .stage(&session.cwd, session_id, text, &session.name)
                     .await
                     .map(|_| {
                         "staged for the parent session; it decides whether to keep it".to_string()
@@ -957,7 +1063,14 @@ impl Daemon {
                 Ok(text) => (true, text),
                 Err(err) => (false, format!("{err:#}")),
             };
-            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -967,7 +1080,14 @@ impl Daemon {
         if tool == "ready" {
             if session.origin == SessionOrigin::Agent {
                 let output = "sub-agents cannot mark a worktree ready".to_string();
-                self.record_tool_result(session_id, call, false, true, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    true,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 messages.push(ChatMessage::tool(call.id.clone(), output));
                 return Ok(());
             }
@@ -976,7 +1096,14 @@ impl Daemon {
                 Err(err) => format!("cannot queue for integration: {err:#}"),
             };
             let ok = output.starts_with("queued for integration");
-            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -995,7 +1122,14 @@ impl Daemon {
                      assumption, verify the result yourself, and continue.",
                     session.interrupt.as_str()
                 );
-                self.record_tool_result(session_id, call, false, false, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    false,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 messages.push(ChatMessage::tool(call.id.clone(), output));
                 return Ok(());
             }
@@ -1032,7 +1166,14 @@ impl Daemon {
                 ),
                 Err(err) => (false, format!("LSP query failed: {err:#}")),
             };
-            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -1059,7 +1200,14 @@ impl Daemon {
                 Ok(path) => format!("no language server configured for {}", path.display()),
                 Err(err) => format!("{err:#}"),
             };
-            self.record_tool_result(session_id, call, true, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                true,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             return Ok(());
         }
@@ -1068,7 +1216,14 @@ impl Daemon {
         // provider. Send the tool result, then a user message with the image.
         if tool == "view_image" {
             let (ok, output, images) = self.view_image(&session, &args).await;
-            self.record_tool_result(session_id, call, ok, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             messages.push(ChatMessage::tool(call.id.clone(), output));
             if !images.is_empty() {
                 let path = args.get("path").and_then(Value::as_str).unwrap_or("image");

@@ -1,5 +1,10 @@
 use super::*;
 
+enum TurnOutcome {
+    Completed(String),
+    Cancelled,
+}
+
 impl Daemon {
     pub(super) fn transition(&self, id: &str, to: SessionStatus) -> Result<Session> {
         let before = self.require_session(id)?;
@@ -94,25 +99,21 @@ impl Daemon {
         self: Arc<Self>,
         session_id: SessionId,
         turn_id: String,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<crate::cancel::Cancel>,
     ) {
-        let mode = self
-            .require_session(&session_id)
-            .map(|session| self.session_mode(&session))
+        let session = self.require_session(&session_id).ok();
+        let mode = session
+            .as_ref()
+            .map(|session| self.session_mode(session))
             .unwrap_or_default();
-        let sub_agent = self
-            .require_session(&session_id)
-            .map(|session| session.origin == SessionOrigin::Agent)
-            .unwrap_or(true);
-        let coordinator = self
-            .require_session(&session_id)
-            .map(|session| session.is_coordinator())
-            .unwrap_or(false);
+        let sub_agent = session
+            .as_ref()
+            .is_none_or(|session| session.origin == SessionOrigin::Agent);
+        let coordinator = session.as_ref().is_some_and(Session::is_coordinator);
         let approvals = mode != SessionMode::Full;
-        let asks = self
-            .require_session(&session_id)
-            .map(|session| session.interrupt.allows_questions())
-            .unwrap_or(true);
+        let asks = session
+            .as_ref()
+            .is_none_or(|session| session.interrupt.allows_questions());
         let mut definitions = if coordinator {
             // A coordinator sees the same tools as any session plus the routing
             // and reporting schemas. The role is enforced by its prompt: it
@@ -160,20 +161,32 @@ impl Daemon {
         // model actually needs into a later request instead of paying for every
         // schema on every round. Sub-agents search only the optional built-ins;
         // MCP and plugin schemas stay out of their catalog.
-        if let Err(err) = self
+        match self
             .run_turn_inner(&session_id, &turn_id, &cancel, &definitions, None)
             .await
         {
-            crate::log_error!(
-                "eixd: turn {turn_id} failed: {}",
-                redact(&format!("{err:#}"))
-            );
-            let message = format!("{err:#}");
-            self.fail_turn(&session_id, &turn_id, &message);
-            self.plugins
-                .run_turn_end(&session_id, &turn_id, false, Some(message));
-        } else {
-            self.plugins.run_turn_end(&session_id, &turn_id, true, None);
+            Ok(TurnOutcome::Completed(_)) => {
+                self.plugins.run_turn_end(&session_id, &turn_id, true, None);
+            }
+            // A cancelled turn did not do the work a plugin may expect; report
+            // it as unsuccessful so a hook cannot mistake a partial turn for a
+            // finished one. `turn.completed` already carries `cancelled: true`.
+            Ok(TurnOutcome::Cancelled) => self.plugins.run_turn_end(
+                &session_id,
+                &turn_id,
+                false,
+                Some("turn was cancelled".to_string()),
+            ),
+            Err(err) => {
+                crate::log_error!(
+                    "eixd: turn {turn_id} failed: {}",
+                    redact(&format!("{err:#}"))
+                );
+                let message = format!("{err:#}");
+                self.fail_turn(&session_id, &turn_id, &message);
+                self.plugins
+                    .run_turn_end(&session_id, &turn_id, false, Some(message));
+            }
         }
         self.clear_approvals(&session_id, "turn finished").await;
         self.turns.lock().await.remove(&session_id);
@@ -217,7 +230,7 @@ impl Daemon {
         session: &Session,
         planner_model: &str,
         messages: &[ChatMessage],
-        cancel: &Arc<AtomicBool>,
+        cancel: &Arc<crate::cancel::Cancel>,
     ) -> Option<String> {
         let config = self.config.load_full();
         let route = config.route(planner_model);
@@ -306,7 +319,7 @@ impl Daemon {
         config: &Config,
         session: &Session,
         call: &ToolCall,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Arc<crate::cancel::Cancel>,
     ) -> String {
         let args: Value = match serde_json::from_str(&call.function.arguments) {
             Ok(args) => args,
@@ -342,14 +355,14 @@ impl Daemon {
         outcome.output
     }
 
-    pub(super) async fn run_turn_inner(
+    async fn run_turn_inner(
         self: &Arc<Self>,
         session_id: &str,
         turn_id: &str,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Arc<crate::cancel::Cancel>,
         allowed_tools: &[ToolDefinition],
         static_context: Option<Arc<StaticContext>>,
-    ) -> Result<()> {
+    ) -> Result<TurnOutcome> {
         let session = self.require_session(session_id)?;
         let config = self.config.load_full();
         let mode = self.session_mode(&session);
@@ -540,7 +553,7 @@ impl Daemon {
         for round in 0usize.. {
             if cancel.load(Ordering::SeqCst) {
                 self.finish_cancelled(session_id, turn_id, "", "", &model)?;
-                return Ok(());
+                return Ok(TurnOutcome::Cancelled);
             }
 
             // Refresh the ledger after every tool batch. Appending entries for
@@ -776,7 +789,7 @@ impl Daemon {
                         &streamed_reasoning,
                         &model,
                     )?;
-                    return Ok(());
+                    return Ok(TurnOutcome::Cancelled);
                 }
 
                 if let Ok(completion) = &outcome {
@@ -847,7 +860,7 @@ impl Daemon {
                             &streamed_reasoning,
                             &model,
                         )?;
-                        return Ok(());
+                        return Ok(TurnOutcome::Cancelled);
                     }
                     Err(err)
                         if err.retry_class() == RetryClass::ContextLength
@@ -1002,7 +1015,7 @@ impl Daemon {
                 );
                 if sleep_cancellable(delay, cancel).await {
                     self.finish_cancelled(session_id, turn_id, "", "", &model)?;
-                    return Ok(());
+                    return Ok(TurnOutcome::Cancelled);
                 }
             };
 
@@ -1212,7 +1225,7 @@ impl Daemon {
                     "duration_ms": duration_ms,
                     "rounds": round + 1,
                 }));
-                return Ok(());
+                return Ok(TurnOutcome::Completed(final_text));
             }
 
             // The assistant asked for tools; record the message so the context
@@ -1283,10 +1296,10 @@ impl Daemon {
             tool_calls_run += completion.tool_calls.len();
             if cancel.load(Ordering::SeqCst) {
                 self.finish_cancelled(session_id, turn_id, "", "", &model)?;
-                return Ok(());
+                return Ok(TurnOutcome::Cancelled);
             }
         }
-        Ok(())
+        unreachable!("turn rounds are unbounded")
     }
 
     /// Emit the tracked-file diff produced since `baseline` (a commit or the
@@ -1350,7 +1363,7 @@ impl Daemon {
         static_context: &Arc<StaticContext>,
         messages: &mut Vec<ChatMessage>,
         tools: &mut Vec<ToolDefinition>,
-        cancel: &Arc<AtomicBool>,
+        cancel: &Arc<crate::cancel::Cancel>,
         prefetched: &mut PrefetchBatch,
         context: ContextStatus,
         read_ledger: &Arc<Mutex<ReadLedger>>,
@@ -1623,7 +1636,7 @@ impl Daemon {
         turn_id: &str,
         calls: Vec<ToolCall>,
         static_context: Arc<StaticContext>,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<crate::cancel::Cancel>,
     ) -> Vec<(String, tokio::task::JoinHandle<Result<String>>)> {
         let concurrency = self.subagent_concurrency.load(Ordering::Relaxed).max(2);
         let limit = Arc::new(Semaphore::new(concurrency));
@@ -1637,7 +1650,7 @@ impl Daemon {
         calls: Vec<ToolCall>,
         static_context: Arc<StaticContext>,
         limit: Arc<Semaphore>,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<crate::cancel::Cancel>,
     ) -> Vec<(String, tokio::task::JoinHandle<Result<String>>)> {
         let mut agents = Vec::with_capacity(calls.len());
         if cancel.load(Ordering::SeqCst) {
@@ -1712,11 +1725,12 @@ impl Daemon {
         turn_id: &str,
         call: &ToolCall,
         decision: &PermissionDecision,
-        cancel: &AtomicBool,
+        cancel: &crate::cancel::Cancel,
         prefetched: Option<tokio::task::JoinHandle<Option<tools::ToolOutcome>>>,
         read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<ChatMessage> {
         let tool = call.function.name.as_str();
+        let started = Instant::now();
         // A read-only call may be rejected by policy or cancelled before it
         // reaches execution; abort its prefetched task in that case.
         let mut prefetched = PrefetchedCall(prefetched);
@@ -1724,7 +1738,14 @@ impl Daemon {
             Ok(args) => args,
             Err(err) => {
                 let output = format!("invalid JSON arguments: {err}");
-                self.record_tool_result(session_id, call, false, false, &output, 0)?;
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    false,
+                    false,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
                 return Ok(ChatMessage::tool(call.id.clone(), output));
             }
         };
@@ -1744,11 +1765,25 @@ impl Daemon {
 
         if cancel.load(Ordering::SeqCst) {
             let output = "cancelled".to_string();
-            self.record_tool_result(session_id, call, false, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             return Ok(ChatMessage::tool(call.id.clone(), output));
         }
         if let Some(output) = self.duplicate_read(session_id, call, read_ledger).await? {
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -1758,19 +1793,33 @@ impl Daemon {
                     "tool": call.function.name,
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             return Ok(ChatMessage::tool(call.id.clone(), output));
         }
         if !tools::is_known(tool) && !tool.starts_with(crate::mcp::PREFIX) {
             let output = format!("unknown tool {tool:?}");
-            self.record_tool_result(session_id, call, false, false, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             return Ok(ChatMessage::tool(call.id.clone(), output));
         }
         if !self.skill_allows(session_id, tool).await {
             let output = format!("the active skill does not allow the {tool} tool");
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             return Ok(ChatMessage::tool(call.id.clone(), output));
         }
 
@@ -1785,7 +1834,14 @@ impl Daemon {
         )?;
         if decision.action != PermissionAction::Allow {
             let output = decision.reason.clone();
-            self.record_tool_result(session_id, call, false, true, &output, 0)?;
+            self.record_tool_result(
+                session_id,
+                call,
+                false,
+                true,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
             self.emit_value(
                 "tool.completed",
                 json!({
@@ -1795,7 +1851,7 @@ impl Daemon {
                     "tool": tool,
                     "ok": false,
                     "denied": true,
-                    "duration_ms": 0,
+                    "duration_ms": tool_call_elapsed_ms(started),
                 }),
             );
             return Ok(ChatMessage::tool(call.id.clone(), output));
@@ -1860,7 +1916,7 @@ impl Daemon {
         &self,
         session_id: &str,
         call: ToolCall,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<crate::cancel::Cancel>,
     ) -> Option<tools::ToolOutcome> {
         let session = self.require_session(session_id).ok()?;
         let rules = self.session_rules(&session).await;
@@ -1901,7 +1957,7 @@ impl Daemon {
         parent_turn: &'a str,
         call: &'a ToolCall,
         static_context: Arc<StaticContext>,
-        parent_cancel: Arc<AtomicBool>,
+        parent_cancel: Arc<crate::cancel::Cancel>,
     ) -> futures_util::future::BoxFuture<'a, Result<String>> {
         Box::pin(async move {
             self.spawn_agent_outer(parent_id, parent_turn, call, static_context, parent_cancel)
@@ -1915,7 +1971,7 @@ impl Daemon {
         parent_turn: &str,
         call: &ToolCall,
         static_context: Arc<StaticContext>,
-        parent_cancel: Arc<AtomicBool>,
+        parent_cancel: Arc<crate::cancel::Cancel>,
     ) -> Result<String> {
         let args: Value = serde_json::from_str(&call.function.arguments).unwrap_or(Value::Null);
         let event = self
@@ -1933,6 +1989,7 @@ impl Daemon {
         self.emit_event(&event);
 
         let parent = self.require_session(parent_id)?;
+        let started = Instant::now();
         let result = self
             .spawn_agent_inner(
                 &parent,
@@ -1947,7 +2004,8 @@ impl Daemon {
             Ok(output) => (true, output),
             Err(err) => (false, format!("{err:#}")),
         };
-        self.record_tool_result(parent_id, call, ok, false, &output, 0)?;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        self.record_tool_result(parent_id, call, ok, false, &output, duration_ms)?;
         self.emit_value(
             "tool.completed",
             json!({
@@ -1957,7 +2015,7 @@ impl Daemon {
                 "tool": "spawn_agent",
                 "ok": ok,
                 "denied": false,
-                "duration_ms": 0,
+                "duration_ms": duration_ms,
             }),
         );
         // A failed sub-agent is reported to the model, not turned into a
@@ -1972,7 +2030,7 @@ impl Daemon {
         parent_call_id: &str,
         args: &Value,
         static_context: Arc<StaticContext>,
-        parent_cancel: Arc<AtomicBool>,
+        parent_cancel: Arc<crate::cancel::Cancel>,
     ) -> Result<String> {
         if parent.origin == SessionOrigin::Agent {
             bail!("sub-agents cannot spawn further sub-agents (depth limit is 1)");
@@ -1996,7 +2054,16 @@ impl Daemon {
         let config = self.config.load();
         let agent = match requested_agent {
             Some(name) => {
-                let Some(spec) = eix_core::find_agent(&parent.cwd, name, &config.compations) else {
+                // Reuse the turn's cached prompt bundle instead of walking every
+                // agent directory once per child. The cache expires with the
+                // config revision and the TTL, so edits still apply.
+                let resources = self.prompt_resources(&config, &parent.cwd).await;
+                let Some(spec) = resources
+                    .agents
+                    .iter()
+                    .find(|agent| agent.name == name)
+                    .cloned()
+                else {
                     bail!("unknown sub-agent {name:?}");
                 };
                 if !spec.role.can_subagent() {
@@ -2007,11 +2074,15 @@ impl Daemon {
             None => None,
         };
 
-        let name = self.agent_name(
-            &parent.name,
-            label.or_else(|| agent.as_ref().map(|agent| agent.name.as_str())),
+        let label = label
+            .or_else(|| agent.as_ref().map(|agent| agent.name.as_str()))
+            .unwrap_or("agent")
+            .to_string();
+        let mut child = Session::new(
+            Uuid::new_v4().to_string(),
+            String::new(),
+            parent.cwd.clone(),
         );
-        let mut child = Session::new(Uuid::new_v4().to_string(), name.clone(), parent.cwd.clone());
         // Sub-agents share the parent's normal (explore/execute) model, never
         // the Plan-mode model. The agent's own `model:` still wins.
         let role = if agent
@@ -2046,10 +2117,12 @@ impl Daemon {
             .flatten()
             .map(|stored| stored.mode)
             .unwrap_or(parent.mode);
-        self.store.create_session(&child)?;
+        child = self
+            .store
+            .create_agent_session(child, &parent.name, &label)?;
         self.emit_session(&child);
 
-        let child_cancel = Arc::new(AtomicBool::new(false));
+        let child_cancel = crate::cancel::Cancel::new();
         self.turns
             .lock()
             .await
@@ -2073,7 +2146,7 @@ impl Daemon {
             let parent_cancel = Arc::clone(&parent_cancel);
             tokio::spawn(async move {
                 wait_for_cancel(&parent_cancel).await;
-                child_cancel.store(true, Ordering::SeqCst);
+                child_cancel.cancel();
             })
         };
         let run = self
@@ -2083,8 +2156,18 @@ impl Daemon {
         self.turns.lock().await.remove(&child.id);
         // Staged notes live until the parent reads them, and the child's own
         // result is the natural handover point: show them once, then remove the
-        // file so a later turn does not resurrect a decision already made.
-        let staged = self.memory.take_staging(&parent.cwd).await;
+        // file so a later turn does not resurrect a decision already made. A
+        // cancelled child's observations describe work the user stopped, so
+        // they are discarded instead of offered to the parent as candidates.
+        // `run_child_turn` turns a cancelled child into an error, so the flag
+        // is the only remaining record of why it stopped.
+        let cancelled = child_cancel.is_cancelled();
+        let staged = if cancelled {
+            self.memory.discard_staging(&child.cwd, &child.id).await;
+            None
+        } else {
+            self.memory.take_staging(&child.cwd, &child.id).await
+        };
         // Surface the candidates as an approval-style card too: the note still
         // feeds the model, but the user now gets a one-key way to make it
         // durable instead of relying on the parent model to re-add it.
@@ -2098,8 +2181,6 @@ impl Daemon {
                 }),
             );
         }
-        // Siblings can run concurrently, so a drain may pick up notes from another
-        // child too; each note carries its own author tag.
         let staged = staged.map(|text| {
             format!(
                 "\n\n<staged_memory>\n{text}\n\nNotes staged by sub-agents (author in each tag) and \
@@ -2169,7 +2250,7 @@ impl Daemon {
         child: &Session,
         prompt: &str,
         static_context: Arc<StaticContext>,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<crate::cancel::Cancel>,
     ) -> Result<String> {
         let event = self
             .store
@@ -2198,7 +2279,7 @@ impl Daemon {
                 "model": self.model_for_session(child),
             }),
         );
-        if let Err(err) = self
+        match self
             .run_turn_inner(
                 &child.id,
                 &turn_id,
@@ -2208,40 +2289,12 @@ impl Daemon {
             )
             .await
         {
-            self.fail_turn(&child.id, &turn_id, &format!("{err:#}"));
-            return Err(err);
-        }
-
-        let events = self.store.events_async(&child.id).await?;
-        for event in events.iter().rev() {
-            if event.kind != EventKind::AssistantMessage {
-                continue;
+            Ok(TurnOutcome::Completed(text)) => Ok(text),
+            Ok(TurnOutcome::Cancelled) => bail!("sub-agent cancelled"),
+            Err(err) => {
+                self.fail_turn(&child.id, &turn_id, &format!("{err:#}"));
+                Err(err)
             }
-            if let Ok(assistant) =
-                serde_json::from_value::<eix_core::AssistantMessagePayload>(event.payload.clone())
-            {
-                return Ok(assistant.text);
-            }
-        }
-        Ok(String::new())
-    }
-
-    /// `<parent>/<label>-N`, never colliding with an existing session name.
-    /// `<parent>/<label>-N`, never colliding with an existing session name.
-    pub(super) fn agent_name(&self, parent_name: &str, label: Option<&str>) -> String {
-        let label = label.unwrap_or("agent");
-        let taken: HashSet<String> = self
-            .store
-            .list_sessions()
-            .map(|sessions| sessions.into_iter().map(|session| session.name).collect())
-            .unwrap_or_default();
-        let mut n = 1;
-        loop {
-            let candidate = format!("{parent_name}/{label}-{n}");
-            if !taken.contains(&candidate) {
-                return candidate;
-            }
-            n += 1;
         }
     }
 }

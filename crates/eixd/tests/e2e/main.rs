@@ -656,6 +656,32 @@ impl RawTcp {
             },
         )
     }
+
+    /// Send a request and return its response, discarding any notification
+    /// that arrives first. A daemon that broadcasts `session.updated` between
+    /// the request and its answer would otherwise make the caller see `None`.
+    async fn send_until_response(
+        &mut self,
+        method: &str,
+        params: Value,
+    ) -> anyhow::Result<Response> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut line = serde_json::to_vec(&Request::new(id, method, params))?;
+        line.push(b'\n');
+        self.writer.write_all(&line).await?;
+        self.writer.flush().await?;
+        loop {
+            let mut buf = String::new();
+            if self.reader.read_line(&mut buf).await? == 0 {
+                anyhow::bail!("daemon closed the connection before answering {method}");
+            }
+            match serde_json::from_str::<ServerMessage>(buf.trim_end())? {
+                ServerMessage::Response(response) if response.id == id => return Ok(response),
+                ServerMessage::Response(_) | ServerMessage::Notification(_) => continue,
+            }
+        }
+    }
 }
 
 struct TestClient {

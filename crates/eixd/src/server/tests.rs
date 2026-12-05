@@ -2802,7 +2802,7 @@ async fn await_answer_returns_the_answer_of_a_resolved_card() {
             scope: eix_core::ApprovalScope::Once,
         })
         .expect("the receiver is still alive");
-    let cancel = AtomicBool::new(false);
+    let cancel = crate::cancel::Cancel::default();
     let reply = await_answer(receiver, &cancel).await;
     assert_eq!(reply.decision, eix_core::ApprovalDecision::Approve);
     assert!(reply.reason.is_none());
@@ -2814,7 +2814,11 @@ async fn await_answer_returns_cancellation_instead_of_waiting_for_a_human() {
 
     // Nothing will ever answer this card; only the cancel flag can end it.
     let (_sender, receiver) = oneshot::channel();
-    let cancel = AtomicBool::new(true);
+    let cancel = {
+        let c = crate::cancel::Cancel::default();
+        c.cancel();
+        c
+    };
     let reply = tokio::time::timeout(Duration::from_secs(5), await_answer(receiver, &cancel))
         .await
         .expect("a cancelled turn must not keep waiting");
@@ -2829,7 +2833,7 @@ async fn await_answer_does_not_hang_when_the_card_is_already_gone() {
     // The daemon dropped the card: the channel is closed, not pending.
     let (sender, receiver) = oneshot::channel();
     drop(sender);
-    let cancel = AtomicBool::new(false);
+    let cancel = crate::cancel::Cancel::default();
     let reply = tokio::time::timeout(Duration::from_secs(5), await_answer(receiver, &cancel))
         .await
         .expect("a closed channel resolves at once");

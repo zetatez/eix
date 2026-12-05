@@ -243,7 +243,7 @@ impl Daemon {
         self: &Arc<Self>,
         params: SubmitParams,
         internal: bool,
-    ) -> Result<(Session, String, Arc<AtomicBool>)> {
+    ) -> Result<(Session, String, Arc<crate::cancel::Cancel>)> {
         let text = params.text.trim().to_string();
         if text.is_empty() && params.images.is_empty() {
             return Err(rpc("invalid_params", "prompt must not be empty"));
@@ -295,7 +295,7 @@ impl Daemon {
                     format!("session {} is already running", session.id),
                 ));
             }
-            let flag = Arc::new(AtomicBool::new(false));
+            let flag = crate::cancel::Cancel::new();
             turns.insert(session.id.clone(), Arc::clone(&flag));
             flag
         };
@@ -367,7 +367,7 @@ impl Daemon {
         self: &Arc<Self>,
         session_id: String,
         turn_id: String,
-        cancel: Arc<AtomicBool>,
+        cancel: Arc<crate::cancel::Cancel>,
     ) {
         let daemon = Arc::clone(self);
         let pump_session = session_id.clone();

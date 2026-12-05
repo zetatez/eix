@@ -7,7 +7,7 @@
 
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -1678,7 +1678,7 @@ pub async fn execute_with_cancel(
     args: &Value,
     cwd: &Path,
     config: &Config,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&crate::cancel::Cancel>,
 ) -> ToolOutcome {
     execute_in(tool, args, cwd, config, cancel, None, false).await
 }
@@ -1690,7 +1690,7 @@ pub async fn execute_in(
     args: &Value,
     cwd: &Path,
     config: &Config,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&crate::cancel::Cancel>,
     sandbox_root: Option<&Path>,
     full_access: bool,
 ) -> ToolOutcome {
@@ -3480,7 +3480,7 @@ async fn exec_command(
     args: &Value,
     cwd: &Path,
     config: &Config,
-    cancel: Option<&AtomicBool>,
+    cancel: Option<&crate::cancel::Cancel>,
     sandbox_root: Option<&Path>,
 ) -> Result<String> {
     let command = args
@@ -3556,14 +3556,12 @@ async fn exec_command(
     Ok(cap_output(text, config.tools.max_output_bytes))
 }
 
-async fn wait_for_cancel(cancel: Option<&AtomicBool>) {
+async fn wait_for_cancel(cancel: Option<&crate::cancel::Cancel>) {
     let Some(cancel) = cancel else {
         std::future::pending::<()>().await;
         return;
     };
-    while !cancel.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
+    cancel.cancelled().await;
 }
 
 /// Resolve `raw` inside `cwd`, rejecting traversal and symlink escapes.
@@ -5595,7 +5593,7 @@ mod tests {
     #[tokio::test]
     async fn exec_command_cancellation_kills_the_process() {
         let cwd = temp_cwd("cancel-command");
-        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel = crate::cancel::Cancel::new();
         let task = {
             let cwd = cwd.clone();
             let cancel = Arc::clone(&cancel);
@@ -5618,7 +5616,7 @@ mod tests {
             })
         };
         tokio::time::sleep(Duration::from_millis(100)).await;
-        cancel.store(true, Ordering::SeqCst);
+        cancel.cancel();
         let outcome = tokio::time::timeout(Duration::from_secs(5), task)
             .await
             .expect("cancelled command must not wait for the timeout")
