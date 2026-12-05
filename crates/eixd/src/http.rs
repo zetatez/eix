@@ -41,6 +41,13 @@ const MAX_BODY: usize = 8 * 1024 * 1024;
 const MAX_BATCH: usize = 128;
 const MAX_CONNECTIONS: usize = 128;
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an idle connection may sit between requests before the
+/// daemon closes it. Long enough for a phone polling every few
+/// seconds, short enough to reclaim a permit from a dead peer.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// Requests one connection may serve. Bounds the permit a single
+/// keep-alive client can hold.
+const MAX_REQUESTS_PER_CONN: usize = 1000;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 const CORS: &str = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: authorization, content-type, x-eix-token\r\nAccess-Control-Max-Age: 86400\r\n";
 
@@ -65,34 +72,104 @@ pub(crate) async fn serve(daemon: Arc<Daemon>, listener: TcpListener, token: Str
 }
 
 async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<()> {
+    handle_with(daemon, stream, token, IDLE_TIMEOUT).await
+}
+
+/// [`handle`] with the keep-alive idle window injected.
+///
+/// Production always passes [`IDLE_TIMEOUT`]; a test passes a short window so
+/// it can prove the close without waiting the real interval.
+async fn handle_with(
+    daemon: Arc<Daemon>,
+    stream: TcpStream,
+    token: &str,
+    idle: Duration,
+) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
-    // Read in chunks, but keep any bytes after the header terminator: they are
-    // the start of the body and must not be discarded.
-    let mut raw = Vec::new();
-    let body_prefix;
-    let mut chunk = [0u8; 4096];
+    // One connection may carry several requests. The idle wait also bounds a
+    // slow sender, and the cap keeps one client from holding a permit forever.
+    let mut served = 0usize;
+    // Bytes a client sent after one request's body, which belong to the next
+    // request. A keep-alive client may pipeline them into the same segment.
+    let mut carry = Vec::new();
     loop {
-        let read = timeout(READ_TIMEOUT, reader.read(&mut chunk)).await;
-        let n = match read {
-            Ok(Ok(n)) => n,
-            Ok(Err(_)) | Err(_) => return Ok(()),
-        };
-        if n == 0 {
+        if served >= MAX_REQUESTS_PER_CONN {
             return Ok(());
         }
-        raw.extend_from_slice(&chunk[..n]);
-        if let Some(end) = header_end(&raw) {
-            if end > MAX_HEAD {
-                return write_status(&mut writer, 431, "request headers too large").await;
-            }
-            body_prefix = raw.split_off(end);
-            break;
-        }
-        if raw.len() > MAX_HEAD {
-            return write_status(&mut writer, 431, "request headers too large").await;
+        served += 1;
+        // No timeout wraps the whole request: an SSE stream lives for hours.
+        // The idle wait belongs to reading the next header, inside `handle_one`.
+        let mut keep_alive = false;
+        handle_one(
+            &daemon,
+            &mut reader,
+            &mut writer,
+            token,
+            &mut keep_alive,
+            &mut carry,
+            idle,
+        )
+        .await?;
+        if !keep_alive {
+            return Ok(());
         }
     }
-    let head = String::from_utf8_lossy(&raw).into_owned();
+}
+
+/// Read one request head, leaving the bytes that follow it for the body.
+///
+/// `carry` holds bytes a previous request left behind; a client may pipeline
+/// the next request into the same segment, and those bytes must not be lost.
+/// Returns `None` when the peer closed or `idle` elapsed with no new request.
+async fn read_head(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    carry: &mut Vec<u8>,
+    idle: Duration,
+) -> Result<Option<(String, Vec<u8>)>> {
+    let mut raw = std::mem::take(carry);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(end) = header_end(&raw) {
+            if end > MAX_HEAD {
+                write_status(writer, 431, "request headers too large").await?;
+                return Ok(None);
+            }
+            let body = raw.split_off(end);
+            return Ok(Some((String::from_utf8_lossy(&raw).into_owned(), body)));
+        }
+        if raw.len() > MAX_HEAD {
+            write_status(writer, 431, "request headers too large").await?;
+            return Ok(None);
+        }
+        let read = timeout(idle, reader.read(&mut chunk)).await;
+        let n = match read {
+            Ok(Ok(n)) => n,
+            Ok(Err(_)) | Err(_) => return Ok(None),
+        };
+        if n == 0 {
+            return Ok(None);
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// Serve one request on an established connection.
+///
+/// Sets `keep_alive` only for a response written with the keep-alive header; a
+/// streamed body (SSE, PCM upload) owns the socket and ends the connection.
+async fn handle_one(
+    daemon: &Arc<Daemon>,
+    mut reader: &mut tokio::net::tcp::OwnedReadHalf,
+    mut writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    token: &str,
+    keep_alive: &mut bool,
+    carry: &mut Vec<u8>,
+    idle: Duration,
+) -> Result<()> {
+    let Some((head, body_prefix)) = read_head(reader, writer, carry, idle).await? else {
+        return Ok(());
+    };
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
@@ -104,6 +181,9 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     let mut content_length = 0usize;
     let mut expect_continue = false;
     let mut chunked = false;
+    // A client may ask for a single request on this connection even when the
+    // route could keep it alive.
+    let mut connection_close = false;
     let mut auth: Option<String> = None;
     let mut cookie: Option<String> = None;
     let mut idempotency_key: Option<String> = None;
@@ -116,6 +196,11 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
         match key.as_str() {
             "content-length" => content_length = value.parse().unwrap_or(0),
             "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
+            "connection" => {
+                connection_close = value
+                    .split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("close"));
+            }
             "expect" if value.eq_ignore_ascii_case("100-continue") => expect_continue = true,
             "authorization" => {
                 auth = Some(
@@ -147,9 +232,9 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     // they are routed before the bearer check below.
     if let Some(route) = path.strip_prefix("/share/") {
         return share_route(
-            daemon,
-            &mut reader,
-            &mut writer,
+            Arc::clone(daemon),
+            reader,
+            writer,
             &body_prefix,
             content_length,
             expect_continue,
@@ -269,7 +354,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
 
     if path == "/stats" && method == "GET" {
         return match daemon.stats().await {
-            Ok(stats) => write_json(&mut writer, 200, &stats).await,
+            Ok(stats) => write_json(writer, 200, &stats).await,
             Err(err) => {
                 crate::log_info!("http: stats: {err:#}");
                 write_json(
@@ -284,7 +369,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
 
     if path == "/events" && method == "GET" {
         let filter = session_filter(&query);
-        return events(daemon, writer, filter).await;
+        return events(Arc::clone(daemon), writer, filter).await;
     }
 
     // One POST per audio chunk. Streaming the body lets a capture loop send
@@ -296,7 +381,7 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             .filter(|id| !id.is_empty() && !id.contains('/'))
         {
             return upload_pcm(
-                daemon,
+                Arc::clone(daemon),
                 reader,
                 writer,
                 body_prefix,
@@ -321,14 +406,21 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             &query,
             scope,
             idempotency_key.as_deref(),
+            carry,
+            connection_close,
+            &mut reusable,
         )
         .await;
+        if outcome.is_ok() && reusable && !connection_close {
+            *keep_alive = true;
+        }
+        return outcome;
     }
 
     if path != "/rpc" || method != "POST" {
         return write_status(&mut writer, 404, "not found").await;
     }
-    let Some(body) = read_body(
+    let Some((body, leftover)) = read_body_leaving(
         &mut reader,
         &mut writer,
         &body_prefix,
@@ -339,6 +431,11 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     else {
         return Ok(());
     };
+    // A pipelined client may have sent its next request in the same segment;
+    // hold those bytes for the loop instead of dropping them with the body.
+    if !leftover.is_empty() {
+        carry.extend_from_slice(&leftover);
+    }
     let value: Value = match serde_json::from_slice(&body) {
         Ok(value) => value,
         Err(err) => {
@@ -356,7 +453,8 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
             let response = daemon
                 .handle_remote_scoped(&request, scope, Origin::Remote)
                 .await;
-            write_json(&mut writer, 200, &response).await
+            *keep_alive = !connection_close;
+            write_json_keep_alive(writer, 200, &response).await
         }
         Ok(Payload::Batch(requests)) => {
             // Calls run in order, so `session.create` followed by
@@ -369,7 +467,8 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
                         .await,
                 );
             }
-            write_json(&mut writer, 200, &responses).await
+            *keep_alive = !connection_close;
+            write_json_keep_alive(writer, 200, &responses).await
         }
     }
 }
@@ -467,6 +566,30 @@ fn rest_status(code: &str) -> u16 {
     }
 }
 
+/// [`rest_fail`] on a connection that may be reused.
+///
+/// The problem document carries an exact length, so a client can frame its next
+/// request without a close.
+async fn rest_fail_framed(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    err: RestError,
+    keep: bool,
+    reusable: &mut bool,
+) -> Result<()> {
+    if !keep {
+        return rest_fail(writer, err).await;
+    }
+    *reusable = true;
+    write_json_mime_keep_alive(
+        writer,
+        err.status,
+        &err.problem(),
+        "application/problem+json",
+        &err.headers(),
+    )
+    .await
+}
+
 async fn rest_fail(writer: &mut tokio::net::tcp::OwnedWriteHalf, err: RestError) -> Result<()> {
     write_json_mime(
         writer,
@@ -507,15 +630,21 @@ async fn rest_body(
     body_prefix: &[u8],
     content_length: usize,
     expect_continue: bool,
+    carry: &mut Vec<u8>,
 ) -> Result<Option<Value>> {
     if content_length == 0 {
         return Ok(Some(Value::Null));
     }
-    let Some(body) =
-        read_body(reader, writer, body_prefix, content_length, expect_continue).await?
+    let Some((body, leftover)) =
+        read_body_leaving(reader, writer, body_prefix, content_length, expect_continue).await?
     else {
         return Ok(None);
     };
+    // Bytes after this body belong to the next pipelined request; keep them for
+    // the connection loop instead of dropping them with the body.
+    if !leftover.is_empty() {
+        carry.extend_from_slice(&leftover);
+    }
     match serde_json::from_slice::<Value>(&body) {
         Ok(value) => Ok(Some(value)),
         Err(err) => {
@@ -550,7 +679,13 @@ async fn rest_route(
     query: &BTreeMap<String, Vec<String>>,
     scope: TokenScope,
     idempotency_key: Option<&str>,
+    carry: &mut Vec<u8>,
+    connection_close: bool,
+    reusable: &mut bool,
 ) -> Result<()> {
+    // A client that asked for `Connection: close` gets one request and a
+    // closed socket; everyone else may frame the next request immediately.
+    let keep = !connection_close;
     let rest = path
         .strip_prefix("/api/v1")
         .or_else(|| path.strip_prefix("/api"))
@@ -577,15 +712,23 @@ async fn rest_route(
         let cache_key = format!("{key}\u{0}{method}\u{0}{path}");
         if let Some((status, replay)) = daemon.idempotent_replay(&cache_key) {
             // Consume the retried body before answering; closing a socket with
-            // unread bytes can reset the connection and lose the response.
-            let _ = read_body(reader, writer, body_prefix, content_length, expect_continue).await;
-            return write_json_with_headers(
+            // unread bytes can reset the connection and lose the response. The
+            // leftover belongs to the next pipelined request.
+            let _ = rest_body(
+                reader,
                 writer,
-                status,
-                &replay,
-                "Idempotent-Replayed: true\r\n",
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
             )
             .await;
+            let extra = "Idempotent-Replayed: true\r\n";
+            if keep {
+                *reusable = true;
+                return write_json_with_headers_keep_alive(writer, status, &replay, extra).await;
+            }
+            return write_json_with_headers(writer, status, &replay, extra).await;
         }
     }
     let outcome = match (method, route.as_slice()) {
@@ -655,8 +798,15 @@ async fn rest_route(
             })
         }
         ("POST", ["sessions"]) => {
-            let Some(body) =
-                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            let Some(body) = rest_body(
+                reader,
+                writer,
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
+            )
+            .await?
             else {
                 return Ok(());
             };
@@ -683,8 +833,15 @@ async fn rest_route(
                 })
         }
         ("PATCH", ["sessions", id]) => {
-            let Some(body) =
-                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            let Some(body) = rest_body(
+                reader,
+                writer,
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
+            )
+            .await?
             else {
                 return Ok(());
             };
@@ -732,8 +889,15 @@ async fn rest_route(
                 .map(|value| (200, value, String::new()))
         }
         ("POST", ["sessions", id, "prompts"]) => {
-            let Some(body) =
-                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            let Some(body) = rest_body(
+                reader,
+                writer,
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
+            )
+            .await?
             else {
                 return Ok(());
             };
@@ -752,8 +916,15 @@ async fn rest_route(
                 .map(|value| (200, value, String::new()))
         }
         ("POST", ["sessions", id, "wait"]) => {
-            let Some(body) =
-                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            let Some(body) = rest_body(
+                reader,
+                writer,
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
+            )
+            .await?
             else {
                 return Ok(());
             };
@@ -773,8 +944,15 @@ async fn rest_route(
                 .map(|value| (200, value, String::new()))
         }
         ("POST", ["sessions", id, "approvals", approval_id]) => {
-            let Some(body) =
-                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            let Some(body) = rest_body(
+                reader,
+                writer,
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
+            )
+            .await?
             else {
                 return Ok(());
             };
@@ -811,8 +989,15 @@ async fn rest_route(
             .await
             .map(|value| (200, value, String::new())),
         ("POST", ["projects", id, "tasks"]) => {
-            let Some(body) =
-                rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+            let Some(body) = rest_body(
+                reader,
+                writer,
+                body_prefix,
+                content_length,
+                expect_continue,
+                carry,
+            )
+            .await?
             else {
                 return Ok(());
             };
@@ -828,8 +1013,15 @@ async fn rest_route(
         ("POST", ["tasks", task_id, "assign"]) => {
             let mut params = json!({ "task_id": task_id });
             if content_length > 0 {
-                if let Some(body) =
-                    rest_body(reader, writer, body_prefix, content_length, expect_continue).await?
+                if let Some(body) = rest_body(
+                    reader,
+                    writer,
+                    body_prefix,
+                    content_length,
+                    expect_continue,
+                    carry,
+                )
+                .await?
                 {
                     if let Some(session_id) = body_str(&body, "session_id") {
                         params["session_id"] = json!(session_id);
@@ -854,18 +1046,30 @@ async fn rest_route(
                 None => RestError::new(404, "not_found", format!("no route for {method} {path}")),
             };
             err.allow = allow;
-            return rest_fail(writer, err).await;
+            return rest_fail_framed(writer, err, keep, reusable).await;
         }
     };
     match outcome {
-        Ok((204, _, _)) => write_empty(writer, 204).await,
+        Ok((204, _, _)) => {
+            if keep {
+                *reusable = true;
+                write_empty_keep_alive(writer, 204).await
+            } else {
+                write_empty(writer, 204).await
+            }
+        }
         Ok((status, value, extra)) => {
             if let Some(key) = idempotency_key.filter(|_| method != "GET") {
                 daemon.idempotent_record(format!("{key}\u{0}{method}\u{0}{path}"), status, &value);
             }
-            write_json_with_headers(writer, status, &value, &extra).await
+            if keep {
+                *reusable = true;
+                write_json_with_headers_keep_alive(writer, status, &value, &extra).await
+            } else {
+                write_json_with_headers(writer, status, &value, &extra).await
+            }
         }
-        Err(err) => rest_fail(writer, err).await,
+        Err(err) => rest_fail_framed(writer, err, keep, reusable).await,
     }
 }
 
@@ -1398,8 +1602,8 @@ $("prompt").addEventListener("keydown", (event) => {
 /// utterance length up front.
 async fn upload_pcm(
     daemon: Arc<Daemon>,
-    mut reader: tokio::net::tcp::OwnedReadHalf,
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    mut reader: &mut tokio::net::tcp::OwnedReadHalf,
+    mut writer: &mut tokio::net::tcp::OwnedWriteHalf,
     body_prefix: Vec<u8>,
     content_length: usize,
     chunked: bool,
@@ -1567,6 +1771,31 @@ async fn read_body(
     Ok(Some(body))
 }
 
+/// [`read_body`] that also returns the bytes after the body.
+///
+/// A keep-alive client may pipeline its next request into the same segment as
+/// this body; those bytes belong to the next request and must not be dropped
+/// with it.
+async fn read_body_leaving(
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    body_prefix: &[u8],
+    content_length: usize,
+    expect_continue: bool,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+    let leftover = if body_prefix.len() > content_length {
+        body_prefix[content_length..].to_vec()
+    } else {
+        Vec::new()
+    };
+    let Some(body) =
+        read_body(reader, writer, body_prefix, content_length, expect_continue).await?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((body, leftover)))
+}
+
 /// Map a pairing failure to an HTTP status. Anything we do not recognise is a
 /// server-side problem, so the message is logged but not echoed.
 fn pair_error(err: &anyhow::Error) -> (u16, &'static str) {
@@ -1606,7 +1835,7 @@ async fn write_bytes(writer: &mut tokio::net::tcp::OwnedWriteHalf, bytes: &[u8])
 
 async fn events(
     daemon: Arc<Daemon>,
-    mut writer: tokio::net::tcp::OwnedWriteHalf,
+    mut writer: &mut tokio::net::tcp::OwnedWriteHalf,
     filter: Option<HashSet<String>>,
 ) -> Result<()> {
     // Subscribe before the client can observe the response headers; otherwise
@@ -2685,6 +2914,85 @@ async fn write_json_mime<T: serde::Serialize>(
     write_bytes(writer, &response).await
 }
 
+/// A JSON response that leaves the connection open for the next request.
+///
+/// Only the routes that are safe to serve repeatedly use this: `/rpc` carries
+/// its own `Content-Length`, so a client can frame the next request immediately
+/// without waiting for a close.
+async fn write_json_keep_alive<T: serde::Serialize>(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    value: &T,
+) -> Result<()> {
+    let body = serde_json::to_vec(value).context("cannot encode response")?;
+    let head = keep_alive_head(status, body.len(), IDLE_TIMEOUT);
+    let mut response = head.into_bytes();
+    response.extend_from_slice(&body);
+    write_bytes(writer, &response).await
+}
+
+/// The response head for a body the connection can reuse.
+///
+/// Split from the writer so the framing (exact `Content-Length`, the
+/// keep-alive marker, the advertised idle window) is testable without a socket.
+fn keep_alive_head(status: u16, body_len: usize, idle: Duration) -> String {
+    keep_alive_head_mime(status, body_len, idle, "application/json", "")
+}
+
+/// [`keep_alive_head`] for a body with its own MIME type and extra headers.
+///
+/// `/api/v1` answers are `application/json` and `application/problem+json`, and
+/// some carry `Location`, `Allow` or `Idempotent-Replayed`. The framing itself
+/// is identical: exact length plus an explicit reuse marker.
+fn keep_alive_head_mime(
+    status: u16,
+    body_len: usize,
+    idle: Duration,
+    mime: &str,
+    extra: &str,
+) -> String {
+    format!(
+        "HTTP/1.1 {status} {}\r\nContent-Type: {mime}\r\n\
+         Content-Length: {body_len}\r\nConnection: keep-alive\r\nKeep-Alive: timeout={}\r\n\
+         {CORS}{extra}\r\n",
+        status_reason(status),
+        idle.as_secs()
+    )
+}
+
+/// A JSON response that leaves the connection open, with per-response headers.
+async fn write_json_with_headers_keep_alive<T: serde::Serialize>(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    value: &T,
+    extra: &str,
+) -> Result<()> {
+    write_json_mime_keep_alive(writer, status, value, "application/json", extra).await
+}
+
+async fn write_json_mime_keep_alive<T: serde::Serialize>(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    value: &T,
+    mime: &str,
+    extra: &str,
+) -> Result<()> {
+    let body = serde_json::to_vec(value).context("cannot encode response")?;
+    let head = keep_alive_head_mime(status, body.len(), IDLE_TIMEOUT, mime, extra);
+    let mut response = head.into_bytes();
+    response.extend_from_slice(&body);
+    write_bytes(writer, &response).await
+}
+
+/// A bodyless response the connection can reuse (`204`, and a `304`).
+async fn write_empty_keep_alive(
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+) -> Result<()> {
+    let head = keep_alive_head_mime(status, 0, IDLE_TIMEOUT, "application/json", "");
+    write_bytes(writer, head.as_bytes()).await
+}
+
 async fn write_html(
     writer: &mut tokio::net::tcp::OwnedWriteHalf,
     status: u16,
@@ -2868,6 +3176,57 @@ mod tests {
         assert_eq!(pair_error(&anyhow::anyhow!("database is on fire")).0, 500);
     }
 
+    /// A keep-alive head must let a client frame the next request: exact
+    /// length, an explicit reusable marker, and the idle window it may rely on.
+    #[test]
+    fn a_keep_alive_head_carries_an_exact_length_and_no_close() {
+        let head = keep_alive_head(200, 17, Duration::from_secs(45));
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 17\r\n"), "{head}");
+        assert!(head.contains("\r\nConnection: keep-alive\r\n"), "{head}");
+        assert!(!head.contains("Connection: close"), "{head}");
+        assert!(head.contains("\r\nKeep-Alive: timeout=45\r\n"), "{head}");
+        assert!(head.ends_with("\r\n\r\n"), "head must terminate: {head}");
+
+        // An empty body still declares zero, so framing cannot drift.
+        let empty = keep_alive_head(204, 0, Duration::from_secs(30));
+        assert!(empty.contains("\r\nContent-Length: 0\r\n"), "{empty}");
+        assert!(empty.contains("timeout=30"), "{empty}");
+    }
+
+    /// An idle peer must not hold a connection permit: the head read gives up
+    /// after the window instead of waiting forever. The client half stays open,
+    /// so the elapsed time proves the timeout, not a peer close.
+    #[tokio::test]
+    async fn an_idle_connection_yields_no_head_after_the_window() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        // Held for the whole test: closing it would also end the read.
+        let (_client_read, _client_write) = client.into_split();
+        let (mut reader, mut writer) = server.into_split();
+
+        let mut carry = Vec::new();
+        let started = std::time::Instant::now();
+        let got = read_head(
+            &mut reader,
+            &mut writer,
+            &mut carry,
+            Duration::from_millis(80),
+        )
+        .await
+        .expect("read_head");
+        assert!(got.is_none(), "an idle peer must not look like a request");
+        assert!(
+            started.elapsed() >= Duration::from_millis(80),
+            "the idle window must actually elapse: {:?}",
+            started.elapsed()
+        );
+    }
+
     fn collect_refs(value: &Value, out: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
@@ -2888,5 +3247,207 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    /// A REST answer reuses the connection under the same framing as `/rpc`:
+    /// exact length, an explicit reuse marker, and its own headers kept.
+    #[test]
+    fn a_rest_keep_alive_head_frames_an_exact_length_and_keeps_its_headers() {
+        let head = keep_alive_head_mime(
+            200,
+            27,
+            Duration::from_secs(45),
+            "application/json",
+            "Location: /api/v1/sessions/abc\r\n",
+        );
+        assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+        assert!(head.contains("\r\nContent-Length: 27\r\n"), "{head}");
+        assert!(head.contains("\r\nConnection: keep-alive\r\n"), "{head}");
+        assert!(!head.contains("Connection: close"), "{head}");
+        assert!(head.contains("\r\nKeep-Alive: timeout=45\r\n"), "{head}");
+        assert!(
+            head.contains("Location: /api/v1/sessions/abc\r\n"),
+            "the route's own header was dropped: {head}"
+        );
+        assert!(head.ends_with("\r\n\r\n"), "head must terminate: {head}");
+
+        // A failure is a problem document, not `application/json`, but the
+        // framing is identical so the client can still frame the next request.
+        let problem = keep_alive_head_mime(
+            401,
+            0,
+            Duration::from_secs(45),
+            "application/problem+json",
+            "Allow: GET\r\n",
+        );
+        assert!(
+            problem.contains("Content-Type: application/problem+json"),
+            "{problem}"
+        );
+        assert!(problem.contains("\r\nContent-Length: 0\r\n"), "{problem}");
+        assert!(
+            problem.contains("\r\nConnection: keep-alive\r\n"),
+            "{problem}"
+        );
+        assert!(problem.contains("Allow: GET\r\n"), "{problem}");
+    }
+
+    /// Binary bodies keep the old behaviour: the image route closes instead of
+    /// pretending the connection is reusable.
+    #[tokio::test]
+    async fn a_rest_connection_serves_several_requests_and_still_rejects_no_token() {
+        // A real daemon on an ephemeral loopback port: this is the path that
+        // decides `keep_alive`, not just the header formatter.
+        let dir = std::env::temp_dir().join(format!(
+            "eix-http-rest-keepalive-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
+            probe.local_addr().expect("addr").port()
+        };
+        let token = "rest-keepalive-token";
+        let mut config = eix_core::Config::default();
+        config.server.http = Some(format!("127.0.0.1:{port}"));
+        config.server.token = Some(token.to_string());
+        config.load_cwd = dir.clone();
+        let socket = dir.join("eix.sock");
+        let daemon = tokio::spawn(crate::server::run(config, socket, dir.join("data")));
+
+        // Wait for the listener.
+        let mut ready = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "the http listener never came up");
+
+        let request = |with_auth: bool| {
+            let auth = if with_auth {
+                format!("Authorization: Bearer {token}\r\n")
+            } else {
+                String::new()
+            };
+            format!(
+                "GET /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: keep-alive\r\n\r\n"
+            )
+        };
+
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        // Two requests, one connection.
+        for round in 0..2 {
+            stream
+                .write_all(request(true).as_bytes())
+                .await
+                .expect("write request");
+            stream.flush().await.expect("flush");
+            let (status, head, body) = read_http_response(&mut stream).await;
+            assert_eq!(status, 200, "round {round}: {head}");
+            let lower = head.to_ascii_lowercase();
+            assert!(
+                lower.contains("connection: keep-alive"),
+                "round {round}: {head}"
+            );
+            assert!(
+                !lower.contains("connection: close"),
+                "round {round}: {head}"
+            );
+            let declared: usize = lower
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse().ok())
+                .expect("a declared length");
+            assert_eq!(declared, body.len(), "round {round}: {head}{body}");
+            assert!(body.contains("\"ok\":true"), "round {round}: {body}");
+        }
+
+        // The same connection still refuses a request without the token.
+        stream
+            .write_all(request(false).as_bytes())
+            .await
+            .expect("write unauthenticated request");
+        stream.flush().await.expect("flush");
+        let (status, head, _) = read_http_response(&mut stream).await;
+        assert_eq!(status, 401, "{head}");
+
+        daemon.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Read one HTTP response off a live socket.
+    async fn read_http_response(stream: &mut tokio::net::TcpStream) -> (u16, String, String) {
+        let mut buf = Vec::new();
+        let header_end = loop {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.expect("read headers");
+            assert!(n > 0, "connection closed before the headers");
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = header_end(&buf) {
+                break end;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+        let status: u16 = head
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse().ok())
+            .expect("status line");
+        let length: usize = head
+            .to_ascii_lowercase()
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .and_then(|value| value.trim().parse().ok())
+            .unwrap_or(0);
+        while buf.len() < header_end + length {
+            let mut chunk = [0u8; 1024];
+            let n = stream.read(&mut chunk).await.expect("read body");
+            assert!(n > 0, "connection closed inside the body");
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = String::from_utf8_lossy(&buf[header_end..header_end + length]).to_string();
+        (status, head, body)
+    }
+
+    #[tokio::test]
+    async fn the_image_writer_still_closes_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let (_, mut writer) = server.into_split();
+        write_image(&mut writer, "image/png", b"png-bytes")
+            .await
+            .expect("write_image");
+        // The writer does not close on its own; the route relies on the caller
+        // dropping the connection after a `Connection: close` body.
+        drop(writer);
+
+        let (mut reader, _) = client.into_split();
+        let mut buf = Vec::new();
+        reader
+            .read_to_end(&mut buf)
+            .await
+            .expect("read the image response");
+        let text = String::from_utf8_lossy(&buf);
+        assert!(text.contains("\r\nContent-Length: 9\r\n"), "{text}");
+        assert!(text.contains("Connection: close"), "{text}");
+        assert!(!text.contains("keep-alive"), "{text}");
     }
 }

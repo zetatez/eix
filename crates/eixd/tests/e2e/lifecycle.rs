@@ -1303,3 +1303,136 @@ async fn share_links_require_the_generated_password_and_can_be_revoked() -> anyh
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+/// Read one complete HTTP response: status, raw headers, and the
+/// `Content-Length`-delimited body.
+async fn read_http_response(
+    socket: &mut tokio::net::TcpStream,
+) -> anyhow::Result<(u16, String, String)> {
+    let mut buf = Vec::new();
+    let header_end = loop {
+        let mut chunk = [0u8; 1024];
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            anyhow::bail!("connection closed before the response headers");
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = find_header_end(&buf) {
+            break pos;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse().ok())
+        .ok_or_else(|| anyhow::anyhow!("malformed status line: {head}"))?;
+    let length: usize = head
+        .to_ascii_lowercase()
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    while buf.len() < header_end + length {
+        let mut chunk = [0u8; 1024];
+        let n = socket.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = String::from_utf8_lossy(&buf[header_end..header_end + length]).to_string();
+    Ok((status, head, body))
+}
+
+/// One `/rpc` connection carries several requests: the phone polls every
+/// 900 ms, and a fresh TLS handshake per poll is the cost this removes.
+#[tokio::test]
+async fn http_rpc_reuses_one_connection_for_several_requests() -> anyhow::Result<()> {
+    let dir = temp_dir("http-keep-alive");
+    std::fs::create_dir_all(&dir)?;
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+        listener.local_addr()?.port()
+    };
+    let token = "e2e-keepalive-token";
+    let mut config = Config::default();
+    config.server.http = Some(format!("127.0.0.1:{port}"));
+    config.server.token = Some(token.to_string());
+    config.load_cwd = dir.clone();
+    let socket = dir.join("eix.sock");
+    let daemon = tokio::spawn(eixd::run(config, socket, dir.join("data")));
+
+    // Wait for the listener through /health, which does not share this socket.
+    let http = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(response) = http
+            .get(format!("http://127.0.0.1:{port}/health"))
+            .send()
+            .await
+        {
+            if response.status().is_success() {
+                ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(ready, "http listener did not start");
+
+    let request = |id: u64, with_auth: bool| {
+        let body = json!({"id": id, "method": "session.list", "params": null}).to_string();
+        let auth = if with_auth {
+            format!("Authorization: Bearer {token}\r\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+    };
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+    stream.write_all(request(1, true).as_bytes()).await?;
+    stream.flush().await?;
+    let (status, head, body) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 200, "{head}");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("connection: keep-alive"), "{head}");
+    assert!(!lower.contains("connection: close"), "{head}");
+    let declared: usize = lower
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .and_then(|value| value.trim().parse().ok())
+        .expect("content-length");
+    assert_eq!(declared, body.len(), "declared length must match the body");
+    let first: Value = serde_json::from_str(&body)?;
+    assert_eq!(first["id"], 1, "{first}");
+
+    // Second request on the *same* socket: a 200 here is the proof of reuse,
+    // because no new TCP connection was made.
+    stream.write_all(request(2, true).as_bytes()).await?;
+    stream.flush().await?;
+    let (status, head, body) = read_http_response(&mut stream).await?;
+    assert_eq!(
+        status, 200,
+        "reused connection refused the second call: {head}"
+    );
+    let second: Value = serde_json::from_str(&body)?;
+    assert_eq!(second["id"], 2, "{second}");
+    assert_eq!(second["result"], first["result"], "same session list");
+
+    // A request without the token on the reused connection is still refused.
+    stream.write_all(request(3, false).as_bytes()).await?;
+    stream.flush().await?;
+    let (status, head, _) = read_http_response(&mut stream).await?;
+    assert_eq!(status, 401, "{head}");
+
+    daemon.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
