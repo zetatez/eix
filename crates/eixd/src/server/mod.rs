@@ -109,6 +109,15 @@ const MAX_REMOTE_CONNECTIONS: usize = 128;
 
 /// Hard cap for one `session.events` page even when the caller omits `limit`.
 const MAX_EVENTS_PAGE: usize = 5_000;
+
+/// Default cap for `session.attach` when the caller omits `tail`.
+///
+/// A session with tens of thousands of events would otherwise ship the whole
+/// log in one JSON document, which exceeds any sane client read limit. 2 000
+/// events is several screens of scroll-back plus the tail; older pages remain
+/// reachable through `session.events` with `before_seq`, and `has_more` on the
+/// reply says the window is partial. An explicit `tail` is honoured unchanged.
+const DEFAULT_ATTACH_EVENTS: usize = 2_000;
 /// Upper bound for `session.wait`. A caller that asks for more has probably
 /// confused seconds with milliseconds, and a day is longer than any turn.
 const MAX_WAIT_SECS: u64 = 24 * 60 * 60;

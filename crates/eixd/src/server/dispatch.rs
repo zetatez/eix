@@ -1313,7 +1313,20 @@ impl Daemon {
                                 .events_before_async(&params.session_id, u64::MAX, tail)
                                 .await?
                         }
-                        None => (self.store.events_async(&params.session_id).await?, false),
+                        // Without `tail` the newest slice is returned instead of
+                        // the whole log: a long session would otherwise arrive
+                        // as one JSON document past every client's read cap.
+                        // `has_more` says the window is partial, and older
+                        // events stay reachable through `session.events`.
+                        None => {
+                            self.store
+                                .events_before_async(
+                                    &params.session_id,
+                                    u64::MAX,
+                                    DEFAULT_ATTACH_EVENTS,
+                                )
+                                .await?
+                        }
                     },
                 };
                 let queued = self

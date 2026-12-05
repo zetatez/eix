@@ -738,15 +738,35 @@ pub fn specs() -> Vec<MethodSpec> {
             "Replay a session: the session, newest events and queued prompts.",
             obj(
                 &["session_id"],
-                json!({ "session_id": { "type": "string" }, "tail": { "type": ["integer", "null"] } }),
+                json!({
+                    "session_id": { "type": "string" },
+                    // The default window is `DEFAULT_ATTACH_EVENTS` in
+                    // `server/mod.rs`; the generator takes literal strings, so
+                    // the number is repeated here and `has_more` says the rest
+                    // stays reachable through `session.events` with `before_seq`.
+                    "tail": {
+                        "type": ["integer", "null"],
+                        "description": "Newest events to return; omit for the default 2000-event window (DEFAULT_ATTACH_EVENTS), where has_more reports that older events remain"
+                    }
+                }),
             ),
             obj(
-                &["session", "events"],
+                // `has_more` and `queued` carry `#[serde(default)]`, so every
+                // reply contains them and they belong in `required`. `goal` is
+                // `Option<Goal>` with `skip_serializing_if`, so it is genuinely
+                // absent when unset; it is optional here and kept in the example
+                // through a standard `examples` entry so readers see the shape.
+                &["session", "events", "has_more", "queued"],
                 json!({
                     "session": session(),
                     "events": { "type": "array", "items": { "type": "object" } },
                     "has_more": { "type": "boolean" },
-                    "queued": { "type": "array", "items": { "type": "string" } }
+                    "queued": { "type": "array", "items": { "type": "string" } },
+                    "goal": {
+                        "type": ["object", "null"],
+                        "examples": [null],
+                        "description": "Session goal marker, or null when none is set; omitted by daemons that predate the field"
+                    }
                 }),
             ),
             P,

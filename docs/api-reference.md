@@ -1508,7 +1508,7 @@ curl -s "$EIX/rpc" \
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `session_id` | string | yes |  |
-| `tail` | integer|null | no |  |
+| `tail` | integer|null | no | Newest events to return; omit for the default 2000-event window (DEFAULT_ATTACH_EVENTS), where has_more reports that older events remain |
 
 **Response**
 
@@ -1516,6 +1516,11 @@ curl -s "$EIX/rpc" \
 {
   "events": [
     {}
+  ],
+  "goal": null,
+  "has_more": false,
+  "queued": [
+    "string"
   ],
   "session": {
     "cwd": "string",
