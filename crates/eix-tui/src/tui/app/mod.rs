@@ -2702,7 +2702,7 @@ enum PaneLayout {
     StackVert,
     /// A master pane across the bottom and the remaining panes side by side
     /// above it. The master is still pane 1; only its edge is flipped.
-    MainBottom,
+    Buttom,
     /// dwm's `layout_hacker`: equally sized cards cascading from the top-left,
     /// with the focused card on top.
     Hacker,
@@ -2718,7 +2718,7 @@ impl PaneLayout {
             Self::Grid => "grid",
             Self::StackHori => "stack-hori",
             Self::StackVert => "stack-vert",
-            Self::MainBottom => "main-bottom",
+            Self::Buttom => "buttom",
             Self::Hacker => "hacker",
         }
     }
@@ -2734,23 +2734,23 @@ impl PaneLayout {
             "grid" => Some(Self::Grid),
             "stack-hori" | "stack-horizontal" => Some(Self::StackHori),
             "stack-vert" | "stack-vertical" => Some(Self::StackVert),
-            "main-bottom" | "bottom-master" => Some(Self::MainBottom),
+            "buttom" | "main-bottom" | "bottom-master" => Some(Self::Buttom),
             "hacker" => Some(Self::Hacker),
             _ => None,
         }
     }
 
-    /// Cycle order used when `[layout] enabled` is absent. The two fibonacci
-    /// tilings and the grid come first, then the master/stack pair and the
-    /// older three.
+    /// Cycle order used when `[layout] enabled` is absent, and the startup
+    /// default (`[0]`). The master-below stack comes first so a fresh launch
+    /// opens on it; the rest keep their previous relative order.
     fn default_order() -> Vec<Self> {
         vec![
+            Self::Buttom,
             Self::Fibonacci,
             Self::FibonacciDiagonal,
             Self::Grid,
             Self::StackHori,
             Self::StackVert,
-            Self::MainBottom,
             Self::Hacker,
             Self::Tabby,
             Self::Horizontal,
@@ -2766,7 +2766,7 @@ impl PaneLayout {
             Self::Grid => WorkspaceLayout::Grid,
             Self::StackHori => WorkspaceLayout::StackHori,
             Self::StackVert => WorkspaceLayout::StackVert,
-            Self::MainBottom => WorkspaceLayout::MainBottom,
+            Self::Buttom => WorkspaceLayout::Buttom,
             Self::Hacker => WorkspaceLayout::Hacker,
         }
     }
@@ -2780,7 +2780,7 @@ impl PaneLayout {
             WorkspaceLayout::Grid => Self::Grid,
             WorkspaceLayout::StackHori => Self::StackHori,
             WorkspaceLayout::StackVert => Self::StackVert,
-            WorkspaceLayout::MainBottom => Self::MainBottom,
+            WorkspaceLayout::Buttom => Self::Buttom,
             WorkspaceLayout::Hacker => Self::Hacker,
         }
     }
@@ -2823,6 +2823,9 @@ pub struct App {
     /// Enabled layouts in `Space l` cycle order. Always non-empty; when
     /// `[layout] enabled` is absent this is `PaneLayout::default_order()`.
     layout_order: Vec<PaneLayout>,
+    /// A saved layout has been applied (or the user switched one by hand).
+    /// Until then the startup default is the first enabled layout.
+    layout_restored: bool,
     pending_attach: Option<PendingAttach>,
     initial_session: Option<String>,
     /// Session ids to re-open as panes after the first session list arrives.
@@ -5198,7 +5201,7 @@ fn layout_pane_rects(layout: PaneLayout, area: Rect, count: usize) -> Vec<Rect> 
         PaneLayout::Grid => grid_pane_rects(area, count),
         PaneLayout::StackHori => stack_pane_rects(area, count, true, false),
         PaneLayout::StackVert => stack_pane_rects(area, count, false, false),
-        PaneLayout::MainBottom => stack_pane_rects(area, count, false, true),
+        PaneLayout::Buttom => stack_pane_rects(area, count, false, true),
         PaneLayout::Hacker => hacker_pane_rects(area, count),
         PaneLayout::Tabby => vec![area],
     }

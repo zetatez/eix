@@ -10,10 +10,13 @@ fn startup_restores_saved_panes_layout_and_focus() {
     app.restore_workspace(ActiveWorkspace {
         sessions: vec!["a".into(), "b".into()],
         focused: Some("a".into()),
-        layout: WorkspaceLayout::Fibonacci,
+        layout: Some(WorkspaceLayout::Fibonacci),
     });
     assert_eq!(app.layout, PaneLayout::Fibonacci);
-    assert_eq!(app.workspace_state().layout, WorkspaceLayout::Fibonacci);
+    assert_eq!(
+        app.workspace_state().layout,
+        Some(WorkspaceLayout::Fibonacci)
+    );
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sessions = vec![
         Session::new("a", "a", "/tmp/eix-workspace"),
@@ -87,6 +90,10 @@ fn split_panes_render_both_titles() {
 #[test]
 fn focused_pane_border_uses_the_accent_color() {
     let mut app = app_with_panes(&["a", "b"]);
+    // Two panes side by side: this test is about the shared border's colour,
+    // so it pins the tiling that gives the left pane a vertical shared edge
+    // instead of following the startup default.
+    app.layout = PaneLayout::Fibonacci;
     app.focused = 0;
     let backend = ratatui::backend::TestBackend::new(80, 20);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -354,13 +361,10 @@ fn stack_vert_layout_puts_a_master_above_columns() {
 }
 
 #[test]
-fn main_bottom_layout_keeps_the_master_first_above_the_row() {
+fn buttom_layout_keeps_the_master_first_above_the_row() {
     let area = Rect::new(0, 0, 100, 40);
-    assert_eq!(
-        layout_pane_rects(PaneLayout::MainBottom, area, 1),
-        vec![area]
-    );
-    let rects = layout_pane_rects(PaneLayout::MainBottom, area, 4);
+    assert_eq!(layout_pane_rects(PaneLayout::Buttom, area, 1), vec![area]);
+    let rects = layout_pane_rects(PaneLayout::Buttom, area, 4);
     assert_eq!(rects.len(), 4);
     // The master hugs the bottom edge but is still pane 1.
     assert_eq!(rects[0], Rect::new(0, 20, 100, 20));
@@ -404,7 +408,7 @@ fn stack_layout_survives_a_zero_height_body() {
     for layout in [
         PaneLayout::StackHori,
         PaneLayout::StackVert,
-        PaneLayout::MainBottom,
+        PaneLayout::Buttom,
     ] {
         let rects = layout_pane_rects(layout, area, 4);
         assert_eq!(rects.len(), 4);
@@ -441,9 +445,11 @@ fn layout_names_accept_void_spellings() {
         Some(PaneLayout::FibonacciDiagonal)
     );
     assert_eq!(PaneLayout::from_name("grid"), Some(PaneLayout::Grid));
+    assert_eq!(PaneLayout::from_name("buttom"), Some(PaneLayout::Buttom));
+    // The earlier spelling keeps working for configs written before the rename.
     assert_eq!(
         PaneLayout::from_name("main-bottom"),
-        Some(PaneLayout::MainBottom)
+        Some(PaneLayout::Buttom)
     );
 }
 
@@ -667,21 +673,59 @@ fn restoring_a_disabled_layout_keeps_the_first_enabled_one() {
     app.restore_workspace(ActiveWorkspace {
         sessions: Vec::new(),
         focused: None,
-        layout: WorkspaceLayout::Hacker,
+        layout: Some(WorkspaceLayout::Hacker),
     });
     assert_eq!(app.layout, PaneLayout::Tabby);
 
     app.restore_workspace(ActiveWorkspace {
         sessions: Vec::new(),
         focused: None,
-        layout: WorkspaceLayout::Horizontal,
+        layout: Some(WorkspaceLayout::Horizontal),
     });
     assert_eq!(app.layout, PaneLayout::Horizontal);
 }
 
 #[test]
-fn new_apps_start_in_the_fibonacci_layout() {
-    assert_eq!(App::new(None).layout, PaneLayout::Fibonacci);
+fn new_apps_start_in_the_first_enabled_layout() {
+    // No saved workspace, so the startup layout is `[layout] enabled[0]`.
+    // The shipped default starts with `buttom`.
+    assert_eq!(App::new(None).layout, PaneLayout::Buttom);
+}
+
+#[test]
+fn a_configured_order_decides_the_startup_layout() {
+    // Not the default first entry: proves the order, not a coincidence.
+    let mut app = App::new(None);
+    app.set_layout_order(&["grid".into(), "tabby".into()]);
+    assert_eq!(app.layout, PaneLayout::Grid);
+}
+
+#[test]
+fn an_empty_order_falls_back_to_the_first_default_layout() {
+    let mut app = App::new(None);
+    app.set_layout_order(&[]);
+    assert_eq!(app.layout, PaneLayout::default_order()[0]);
+    assert_eq!(app.layout, PaneLayout::Buttom);
+}
+
+#[test]
+fn a_saved_layout_wins_over_the_first_enabled_one() {
+    let mut app = App::new(None);
+    // Enabled first entry is `buttom`; the saved layout must still win.
+    app.set_layout_order(&["buttom".into(), "tabby".into()]);
+    app.restore_workspace(ActiveWorkspace {
+        sessions: Vec::new(),
+        focused: None,
+        layout: Some(WorkspaceLayout::Tabby),
+    });
+    assert_eq!(app.layout, PaneLayout::Tabby);
+
+    // A later config change keeps a still-enabled saved layout, and falls back
+    // to the new first entry when that layout is no longer enabled.
+    app.set_layout_order(&["tabby".into(), "grid".into()]);
+    assert_eq!(app.layout, PaneLayout::Tabby);
+    app.set_layout_order(&["grid".into(), "buttom".into()]);
+    assert_eq!(app.layout, PaneLayout::Grid);
 }
 
 #[test]
@@ -735,7 +779,7 @@ fn every_layout_renders_a_three_pane_session_set() {
         PaneLayout::Grid,
         PaneLayout::StackHori,
         PaneLayout::StackVert,
-        PaneLayout::MainBottom,
+        PaneLayout::Buttom,
         PaneLayout::Hacker,
     ] {
         let mut app = app_with_panes(&["a", "b", "c"]);

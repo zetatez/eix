@@ -483,17 +483,17 @@ mode.
 `[layout] enabled` chooses which pane layouts are available and the order `Space l` cycles
 through them. The list is both the enabled set and the walk order; names are matched
 case-insensitively and `_` works in place of `-`. All nine layouts are enabled by default, in
-this order:
+this order; the first entry is also the layout a fresh launch starts in:
 
 ```toml
 [layout]
-enabled = ["fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "main-bottom", "hacker", "tabby", "horizontal"]
+enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal"]
 ```
 
 `fibonacci` and `fibonacci-diagonal` are the two tilings: the first spirals the panes inward,
 the second gives every pane the top-left half of what remains. `grid` lays panes out as a centred
 grid, `stack-hori` and `stack-vert` put one master pane across the top and split the rest of the
-body into rows or columns, `main-bottom` flips that stack so the master stays pane 1 but sits below
+body into rows or columns, `buttom` flips that stack so the master stays pane 1 but sits below
 a single row of the other sessions, `hacker` cascades overlapping cards, `tabby` shows one session
 below a tab strip, and `horizontal` is a single column.
 
@@ -506,11 +506,12 @@ enabled = ["tabby", "horizontal"]
 
 The direct leader keys (`Space v` / `t` / `r` / `d`) only switch to an enabled layout; selecting a
 disabled one shows a message instead. The other layouts (`fibonacci-diagonal`, `grid`,
-`stack-hori`, `stack-vert`, `main-bottom`) have no direct key and are reached with `Space l` or by
+`stack-hori`, `stack-vert`, `buttom`) have no direct key and are reached with `Space l` or by
 configuring the list. Leaving the list out, or giving an empty or all-unknown list, keeps every
-layout in the default order `fibonacci, fibonacci-diagonal, grid, stack-hori, stack-vert,
-main-bottom, hacker, tabby, horizontal`. Unknown names are ignored with a warning, and a restored workspace whose saved
-layout is disabled falls back to the first enabled entry.
+layout in the default order `buttom, fibonacci, fibonacci-diagonal, grid, stack-hori, stack-vert,
+hacker, tabby, horizontal`. The first enabled entry is the startup default; a saved workspace
+layout wins over it, and a saved layout that is disabled falls back to the first enabled entry.
+Unknown names are ignored with a warning.
 
 `[keys]` overrides bindings. A comma-separated value binds several keys, and leader chords are
 written as `leader X`:

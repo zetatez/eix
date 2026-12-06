@@ -2381,12 +2381,13 @@ impl Default for LayoutConfig {
     fn default() -> Self {
         Self {
             enabled: vec![
+                // First entry: the layout a fresh launch starts in.
+                "buttom".to_string(),
                 "fibonacci".to_string(),
                 "fibonacci-diagonal".to_string(),
                 "grid".to_string(),
                 "stack-hori".to_string(),
                 "stack-vert".to_string(),
-                "main-bottom".to_string(),
                 "hacker".to_string(),
                 "tabby".to_string(),
                 "horizontal".to_string(),
@@ -7529,6 +7530,46 @@ snapshots = false
         assert!(parsed.tools.network_host_allowed("https://example.com/x"));
         assert!(!parsed.tools.network_host_allowed("https://evil.test/x"));
         assert!(!parsed.tools.snapshots);
+    }
+
+    /// The startup layout is `[layout] enabled[0]`, so the shipped default must
+    /// put `buttom` first and keep the other eight in their previous order.
+    #[test]
+    fn the_default_layout_order_starts_with_buttom() {
+        let default = LayoutConfig::default();
+        assert_eq!(default.enabled.first().map(String::as_str), Some("buttom"));
+        assert_eq!(
+            default.enabled,
+            vec![
+                "buttom",
+                "fibonacci",
+                "fibonacci-diagonal",
+                "grid",
+                "stack-hori",
+                "stack-vert",
+                "hacker",
+                "tabby",
+                "horizontal",
+            ]
+        );
+
+        // The shipped template states the same list, so a reader copies the
+        // default rather than a stale order.
+        let template: toml::Value = toml::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config.tmpl.toml"
+            ))
+            .expect("template"),
+        )
+        .expect("template parses");
+        let listed: Vec<&str> = template["layout"]["enabled"]
+            .as_array()
+            .expect("layout.enabled is an array")
+            .iter()
+            .map(|value| value.as_str().expect("a string"))
+            .collect();
+        assert_eq!(listed, default.enabled);
     }
 
     /// The retention keys default to the `eix-core` constants the capture path

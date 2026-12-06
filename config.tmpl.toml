@@ -577,10 +577,11 @@ preset = "light-eix"
 # --- Layout -----------------------------------------------------------------
 # Enabled pane layouts and the order `Space l` cycles through them. Names are
 # matched case-insensitively and `_` works in place of `-`. All nine layouts
-# are enabled by default, in this order. Omit the list to keep that default, or
-# remove entries to disable them.
+# are enabled by default, in this order; the first entry is also the layout a
+# fresh launch starts in. Omit the list to keep that default, or remove entries
+# to disable them.
 [layout]
-enabled = ["fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "main-bottom", "hacker", "tabby", "horizontal"]
+enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal"]
 
 # --- Keys -------------------------------------------------------------------
 # Overrides replace that action's defaults; a comma-separated value binds

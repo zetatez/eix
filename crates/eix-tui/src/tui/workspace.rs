@@ -34,7 +34,8 @@ pub enum WorkspaceLayout {
     /// One master pane above columns of the remaining panes.
     StackVert,
     /// One master pane below a row of the remaining panes.
-    MainBottom,
+    #[serde(alias = "main-bottom")]
+    Buttom,
     #[default]
     Fibonacci,
 }
@@ -45,8 +46,11 @@ pub struct ActiveWorkspace {
     pub sessions: Vec<String>,
     #[serde(default)]
     pub focused: Option<String>,
+    /// The saved layout, when the file records one. `None` lets the client
+    /// fall back to the first entry of `[layout] enabled` instead of pinning a
+    /// layout the user disabled.
     #[serde(default)]
-    pub layout: WorkspaceLayout,
+    pub layout: Option<WorkspaceLayout>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -190,12 +194,12 @@ mod tests {
         let first = ActiveWorkspace {
             sessions: vec!["s1".into(), "s2".into()],
             focused: Some("s2".into()),
-            layout: WorkspaceLayout::Tabby,
+            layout: Some(WorkspaceLayout::Tabby),
         };
         let second = ActiveWorkspace {
             sessions: vec!["s3".into()],
             focused: None,
-            layout: WorkspaceLayout::Fibonacci,
+            layout: Some(WorkspaceLayout::Fibonacci),
         };
         save(&data, Path::new("/tmp/eix-workspace-a"), &first).unwrap();
         save(&data, Path::new("/tmp/eix-workspace-b"), &second).unwrap();
@@ -209,10 +213,12 @@ mod tests {
     }
 
     #[test]
-    fn missing_layout_defaults_to_fibonacci() {
+    fn a_missing_layout_defers_to_the_enabled_list() {
         let active: ActiveWorkspace =
             serde_json::from_str(r#"{"sessions":["s1"],"focused":"s1"}"#).unwrap();
-        assert_eq!(active.layout, WorkspaceLayout::Fibonacci);
+        // No saved layout: the client picks `[layout] enabled[0]` instead of
+        // pinning a layout the user may have disabled.
+        assert_eq!(active.layout, None);
     }
 
     #[test]
@@ -225,14 +231,21 @@ mod tests {
         )
         .unwrap();
         let active = load(&data, Path::new("/tmp/eix-legacy-grid-missing"));
-        assert_eq!(active.layout, WorkspaceLayout::Fibonacci);
+        assert_eq!(active.layout, Some(WorkspaceLayout::Fibonacci));
     }
 
     #[test]
     fn old_dwindle_layout_loads_as_fibonacci_diagonal() {
         let active: ActiveWorkspace =
             serde_json::from_str(r#"{"sessions":["s1"],"layout":"dwindle"}"#).unwrap();
-        assert_eq!(active.layout, WorkspaceLayout::FibonacciDiagonal);
+        assert_eq!(active.layout, Some(WorkspaceLayout::FibonacciDiagonal));
+    }
+
+    #[test]
+    fn old_main_bottom_layout_loads_as_buttom() {
+        let active: ActiveWorkspace =
+            serde_json::from_str(r#"{"sessions":["s1"],"layout":"main-bottom"}"#).unwrap();
+        assert_eq!(active.layout, Some(WorkspaceLayout::Buttom));
     }
 
     #[test]
@@ -241,7 +254,7 @@ mod tests {
         let active = ActiveWorkspace {
             sessions: vec!["s1".into()],
             focused: Some("s1".into()),
-            layout: WorkspaceLayout::Grid,
+            layout: Some(WorkspaceLayout::Grid),
         };
         save(&data, Path::new("/tmp/eix-saved-grid-missing"), &active).unwrap();
         let raw = std::fs::read_to_string(data.join(FILE_NAME)).unwrap();
@@ -258,7 +271,7 @@ mod tests {
         let active = ActiveWorkspace {
             sessions: vec!["s1".into()],
             focused: Some("s1".into()),
-            layout: WorkspaceLayout::Hacker,
+            layout: Some(WorkspaceLayout::Hacker),
         };
         let json = serde_json::to_string(&active).unwrap();
         assert!(json.contains("\"hacker\""), "{json}");
@@ -275,12 +288,12 @@ mod tests {
             (WorkspaceLayout::Grid, "grid"),
             (WorkspaceLayout::StackHori, "stack-hori"),
             (WorkspaceLayout::StackVert, "stack-vert"),
-            (WorkspaceLayout::MainBottom, "main-bottom"),
+            (WorkspaceLayout::Buttom, "buttom"),
         ] {
             let active = ActiveWorkspace {
                 sessions: vec!["s1".into()],
                 focused: Some("s1".into()),
-                layout,
+                layout: Some(layout),
             };
             let json = serde_json::to_string(&active).unwrap();
             assert!(json.contains(&format!("\"{name}\"")), "{json}");
@@ -297,12 +310,12 @@ mod tests {
         let first = ActiveWorkspace {
             sessions: vec!["s1".into()],
             focused: Some("s1".into()),
-            layout: WorkspaceLayout::Fibonacci,
+            layout: Some(WorkspaceLayout::Fibonacci),
         };
         let second = ActiveWorkspace {
             sessions: vec!["s2".into()],
             focused: None,
-            layout: WorkspaceLayout::Horizontal,
+            layout: Some(WorkspaceLayout::Horizontal),
         };
         save(&data, Path::new("/tmp/eix-workspace-a"), &first).unwrap();
         save(&data, Path::new("/tmp/eix-workspace-b"), &second).unwrap();
@@ -321,7 +334,7 @@ mod tests {
         let active = ActiveWorkspace {
             sessions: vec!["s1".into()],
             focused: Some("s1".into()),
-            layout: WorkspaceLayout::Tabby,
+            layout: Some(WorkspaceLayout::Tabby),
         };
         save(&data, Path::new("/tmp/eix-workspace-a"), &active).unwrap();
         save(
@@ -341,7 +354,7 @@ mod tests {
             ActiveWorkspace {
                 sessions: vec!["s1".into()],
                 focused: Some("missing".into()),
-                layout: WorkspaceLayout::Fibonacci,
+                layout: Some(WorkspaceLayout::Fibonacci),
             },
         );
         write_file(&data, &file).unwrap();

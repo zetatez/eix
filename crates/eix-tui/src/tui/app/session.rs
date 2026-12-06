@@ -993,9 +993,10 @@ impl App {
             order = PaneLayout::default_order();
         }
         self.layout_order = order;
-        // Keep the current layout when it is still enabled; otherwise start
-        // from the first entry so every cycle step lands on an enabled pane.
-        if !self.layout_order.contains(&self.layout) {
+        // No saved workspace has been applied yet on a fresh start, so the
+        // first enabled layout is the startup default. Once a saved layout is
+        // restored, `layout_restored` is set and this stops overriding it.
+        if !self.layout_restored || !self.layout_order.contains(&self.layout) {
             self.layout = self.layout_order[0];
         }
     }

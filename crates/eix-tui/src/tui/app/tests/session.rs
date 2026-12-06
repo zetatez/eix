@@ -138,7 +138,7 @@ fn startup_falls_back_to_the_latest_workspace_session_for_stale_restore_ids() {
     app.restore_workspace(ActiveWorkspace {
         sessions: vec!["deleted".into()],
         focused: Some("deleted".into()),
-        layout: WorkspaceLayout::Tabby,
+        layout: Some(WorkspaceLayout::Tabby),
     });
     assert_eq!(app.layout, PaneLayout::Tabby);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -159,9 +159,10 @@ fn explicit_session_ignores_saved_restore_state() {
     app.restore_workspace(ActiveWorkspace {
         sessions: vec!["saved".into()],
         focused: Some("saved".into()),
-        layout: WorkspaceLayout::Horizontal,
+        layout: Some(WorkspaceLayout::Horizontal),
     });
-    assert_eq!(app.layout, PaneLayout::Fibonacci);
+    // An explicit session skips the restore, so the startup default stands.
+    assert_eq!(app.layout, PaneLayout::default_order()[0]);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let sessions = vec![
         Session::new("explicit", "explicit", cwd.clone()),

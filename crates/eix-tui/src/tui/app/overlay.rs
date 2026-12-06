@@ -2064,7 +2064,7 @@ impl App {
             "layout-grid" => self.set_layout(PaneLayout::Grid),
             "layout-stack-hori" => self.set_layout(PaneLayout::StackHori),
             "layout-stack-vert" => self.set_layout(PaneLayout::StackVert),
-            "layout-main-bottom" => self.set_layout(PaneLayout::MainBottom),
+            "layout-buttom" | "layout-main-bottom" => self.set_layout(PaneLayout::Buttom),
             "layout-hacker" => self.set_layout(PaneLayout::Hacker),
             "layout-cycle" => self.cycle_layout(),
             "help" => self.open_help(),

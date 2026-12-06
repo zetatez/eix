@@ -26,6 +26,10 @@ impl App {
         // user enter insert mode with `i`, `a`, etc.
         let mut input = Editor::new();
         input.enter_normal();
+        // No saved workspace yet, so the startup default is the first layout
+        // `[layout] enabled` offers. `set_layout_order` replaces both when a
+        // config is present.
+        let layout_order = PaneLayout::default_order();
         Self {
             should_quit: false,
             exit_message: None,
@@ -41,8 +45,9 @@ impl App {
             selected: 0,
             views: Vec::new(),
             focused: 0,
-            layout: PaneLayout::Fibonacci,
-            layout_order: PaneLayout::default_order(),
+            layout: layout_order[0],
+            layout_order,
+            layout_restored: false,
             pending_attach: None,
             initial_session,
             restore_sessions: Vec::new(),
@@ -182,13 +187,19 @@ impl App {
     pub fn restore_workspace(&mut self, active: ActiveWorkspace) {
         self.restore_sessions = active.sessions;
         self.restore_focused = active.focused;
-        if self.initial_session.is_none() {
-            let layout = PaneLayout::from_workspace_layout(active.layout);
-            // A layout disabled in `[layout] enabled` is not restored; the
-            // configured first entry is already active.
-            if self.layout_order.contains(&layout) {
-                self.layout = layout;
-            }
+        // A saved layout wins over the startup default, but only when it is
+        // still enabled: a disabled layout leaves the first enabled entry in
+        // place. No saved layout keeps that same first entry.
+        let Some(saved) = active.layout else {
+            return;
+        };
+        if self.initial_session.is_some() {
+            return;
+        }
+        let layout = PaneLayout::from_workspace_layout(saved);
+        if self.layout_order.contains(&layout) {
+            self.layout = layout;
+            self.layout_restored = true;
         }
     }
 
@@ -197,7 +208,7 @@ impl App {
         ActiveWorkspace {
             sessions: self.workspace_sessions(),
             focused: self.workspace_focused(),
-            layout: self.layout.workspace_layout(),
+            layout: Some(self.layout.workspace_layout()),
         }
     }
 
