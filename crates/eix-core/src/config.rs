@@ -3942,7 +3942,7 @@ impl Config {
                 )));
             }
             let base = model.base_url.trim();
-            if !base.is_empty() && !(base.starts_with("http://") || base.starts_with("https://")) {
+            if !(base.is_empty() || base.starts_with("http://") || base.starts_with("https://")) {
                 return Err(ConfigError::Invalid(format!(
                     "models[{index}].base_url must start with http:// or https:// (got {:?})",
                     model.base_url

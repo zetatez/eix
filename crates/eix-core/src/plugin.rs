@@ -785,7 +785,7 @@ impl PluginConfig {
     pub fn allows_rpc_target(&self, target: &str) -> bool {
         self.rpc_allow
             .iter()
-            .any(|allowed| allowed == "*" || (allowed != "*" && wildcard(allowed, target)))
+            .any(|allowed| allowed == "*" || wildcard(allowed, target))
     }
 }
 
