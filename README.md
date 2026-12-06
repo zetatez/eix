@@ -74,11 +74,6 @@ from the workspace root downwards, nearer files winning. `[tools] sandbox_networ
 | Linux | supported | supported | supported | `bwrap`: files and network |
 | macOS | supported | supported | supported | none, `bwrap` is Linux-only |
 | Windows | experimental | experimental | experimental | none: no file or network isolation, `eix doctor` warns |
-| Android | LAN HTTPS, multi-host (client only) | n/a | the phone talks to a daemon on a computer | n/a: the daemon's sandbox runs on the computer |
-
-The Android client is a remote frontend: it runs no daemon and owns no
-sandbox. Build, LAN exposure and the multi-host list:
-[docs/android.md](docs/android.md).
 
 Service install, named-pipe transport and the remaining limits: [docs/platform.md](docs/platform.md).
 
@@ -90,7 +85,6 @@ Service install, named-pipe transport and the remaining limits: [docs/platform.m
 | [config.md](docs/config.md) | every config key and default |
 | [permissions.md](docs/permissions.md) | approvals, sandbox, rules |
 | [platform.md](docs/platform.md) | per-platform support and limits |
-| [android.md](docs/android.md) | Android client: build, LAN exposure, multi-host profiles, limits |
 | [context.md](docs/context.md) | context and context management |
 | [skills.md](docs/skills.md) | skills, commands, agents |
 | [subagents.md](docs/subagents.md) | sub-agents |
@@ -120,10 +114,6 @@ make build                     # eix, eixd, eix-desktop
 cargo test --offline           # no network once dependencies are cached
 cargo fmt --check && cargo clippy --workspace --all-targets
 ```
-
-The Android client is a separate workspace at [clients/android](clients/android);
-it is not part of the root workspace and builds with its own toolchain
-(`clients/android/scripts/build-apk.sh`). See [docs/android.md](docs/android.md).
 
 ## License
 
