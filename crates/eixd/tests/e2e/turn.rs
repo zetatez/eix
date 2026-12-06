@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn daemon_streams_and_persists_a_turn() -> anyhow::Result<()> {
+    run_test(
+        "daemon_streams_and_persists_a_turn",
+        daemon_streams_and_persists_a_turn_body(),
+    )
+    .await
+}
+
+async fn daemon_streams_and_persists_a_turn_body() -> anyhow::Result<()> {
     let dir = temp_dir("turn");
     std::fs::create_dir_all(&dir)?;
 
@@ -18,7 +26,10 @@ async fn daemon_streams_and_persists_a_turn() -> anyhow::Result<()> {
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir.clone()));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), data_dir.clone()),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let hello: HelloResult = client.request("hello", Value::Null).await?;
@@ -143,6 +154,14 @@ async fn daemon_streams_and_persists_a_turn() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn assistant_images_are_persisted_from_provider_parts() -> anyhow::Result<()> {
+    run_test(
+        "assistant_images_are_persisted_from_provider_parts",
+        assistant_images_are_persisted_from_provider_parts_body(),
+    )
+    .await
+}
+
+async fn assistant_images_are_persisted_from_provider_parts_body() -> anyhow::Result<()> {
     let dir = temp_dir("assistant-image");
     std::fs::create_dir_all(&dir)?;
 
@@ -158,7 +177,10 @@ async fn assistant_images_are_persisted_from_provider_parts() -> anyhow::Result<
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "image", "cwd": dir}))
@@ -200,6 +222,14 @@ async fn assistant_images_are_persisted_from_provider_parts() -> anyhow::Result<
 
 #[tokio::test]
 async fn disconnecting_a_client_does_not_cancel_the_turn() -> anyhow::Result<()> {
+    run_test(
+        "disconnecting_a_client_does_not_cancel_the_turn",
+        disconnecting_a_client_does_not_cancel_the_turn_body(),
+    )
+    .await
+}
+
+async fn disconnecting_a_client_does_not_cancel_the_turn_body() -> anyhow::Result<()> {
     let dir = temp_dir("client-disconnect");
     std::fs::create_dir_all(&dir)?;
 
@@ -214,7 +244,10 @@ async fn disconnecting_a_client_does_not_cancel_the_turn() -> anyhow::Result<()>
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut first = connect(&socket).await?;
     let created: SessionResult = first
@@ -272,6 +305,14 @@ async fn disconnecting_a_client_does_not_cancel_the_turn() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn a_prompt_submitted_while_busy_is_queued_and_started() -> anyhow::Result<()> {
+    run_test(
+        "a_prompt_submitted_while_busy_is_queued_and_started",
+        a_prompt_submitted_while_busy_is_queued_and_started_body(),
+    )
+    .await
+}
+
+async fn a_prompt_submitted_while_busy_is_queued_and_started_body() -> anyhow::Result<()> {
     let dir = temp_dir("queue");
     std::fs::create_dir_all(&dir)?;
 
@@ -292,7 +333,10 @@ async fn a_prompt_submitted_while_busy_is_queued_and_started() -> anyhow::Result
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "queue", "cwd": dir}))
@@ -376,6 +420,14 @@ async fn a_prompt_submitted_while_busy_is_queued_and_started() -> anyhow::Result
 
 #[tokio::test]
 async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order() -> anyhow::Result<()> {
+    run_test(
+        "queued_prompts_survive_a_daemon_restart_and_keep_their_order",
+        queued_prompts_survive_a_daemon_restart_and_keep_their_order_body(),
+    )
+    .await
+}
+
+async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order_body() -> anyhow::Result<()> {
     let dir = temp_dir("queue-restart");
     std::fs::create_dir_all(&dir)?;
 
@@ -397,7 +449,10 @@ async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order() -> anyho
 
     let socket = dir.join("eix.sock");
     let data = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config.clone(), socket.clone(), data.clone()));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config.clone(), socket.clone(), data.clone()),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -430,7 +485,10 @@ async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order() -> anyho
     daemon.abort();
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data.clone()));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), data.clone()),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
@@ -476,6 +534,14 @@ async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order() -> anyho
 
 #[tokio::test]
 async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts() -> anyhow::Result<()> {
+    run_test(
+        "cancelling_a_session_drops_its_queued_prompts_and_broadcasts",
+        cancelling_a_session_drops_its_queued_prompts_and_broadcasts_body(),
+    )
+    .await
+}
+
+async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts_body() -> anyhow::Result<()> {
     let dir = temp_dir("queue-cancel");
     std::fs::create_dir_all(&dir)?;
 
@@ -495,7 +561,10 @@ async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts() -> anyho
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -554,6 +623,14 @@ async fn cancelling_a_session_drops_its_queued_prompts_and_broadcasts() -> anyho
 
 #[tokio::test]
 async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<()> {
+    run_test(
+        "auto_names_an_unnamed_session_after_the_first_turn",
+        auto_names_an_unnamed_session_after_the_first_turn_body(),
+    )
+    .await
+}
+
+async fn auto_names_an_unnamed_session_after_the_first_turn_body() -> anyhow::Result<()> {
     let dir = temp_dir("auto-name");
     std::fs::create_dir_all(&dir)?;
 
@@ -569,7 +646,10 @@ async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"cwd": dir}))
@@ -618,6 +698,14 @@ async fn auto_names_an_unnamed_session_after_the_first_turn() -> anyhow::Result<
 
 #[tokio::test]
 async fn daemon_retries_transient_provider_failures() -> anyhow::Result<()> {
+    run_test(
+        "daemon_retries_transient_provider_failures",
+        daemon_retries_transient_provider_failures_body(),
+    )
+    .await
+}
+
+async fn daemon_retries_transient_provider_failures_body() -> anyhow::Result<()> {
     let dir = temp_dir("retry");
     std::fs::create_dir_all(&dir)?;
 
@@ -637,7 +725,7 @@ async fn daemon_retries_transient_provider_failures() -> anyhow::Result<()> {
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -693,6 +781,14 @@ async fn daemon_retries_transient_provider_failures() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn daemon_honours_rate_limit_retry_after() -> anyhow::Result<()> {
+    run_test(
+        "daemon_honours_rate_limit_retry_after",
+        daemon_honours_rate_limit_retry_after_body(),
+    )
+    .await
+}
+
+async fn daemon_honours_rate_limit_retry_after_body() -> anyhow::Result<()> {
     let dir = temp_dir("retry-rate-limit");
     std::fs::create_dir_all(&dir)?;
 
@@ -712,7 +808,7 @@ async fn daemon_honours_rate_limit_retry_after() -> anyhow::Result<()> {
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -765,6 +861,14 @@ async fn daemon_honours_rate_limit_retry_after() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn daemon_retries_a_gateway_502_with_no_enabled_channel() -> anyhow::Result<()> {
+    run_test(
+        "daemon_retries_a_gateway_502_with_no_enabled_channel",
+        daemon_retries_a_gateway_502_with_no_enabled_channel_body(),
+    )
+    .await
+}
+
+async fn daemon_retries_a_gateway_502_with_no_enabled_channel_body() -> anyhow::Result<()> {
     let dir = temp_dir("retry-upstream-channel");
     std::fs::create_dir_all(&dir)?;
 
@@ -784,7 +888,7 @@ async fn daemon_retries_a_gateway_502_with_no_enabled_channel() -> anyhow::Resul
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -834,6 +938,14 @@ async fn daemon_retries_a_gateway_502_with_no_enabled_channel() -> anyhow::Resul
 
 #[tokio::test]
 async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> {
+    run_test(
+        "daemon_discards_partial_output_before_retrying",
+        daemon_discards_partial_output_before_retrying_body(),
+    )
+    .await
+}
+
+async fn daemon_discards_partial_output_before_retrying_body() -> anyhow::Result<()> {
     let dir = temp_dir("retry-partial");
     std::fs::create_dir_all(&dir)?;
 
@@ -853,7 +965,7 @@ async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> 
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -913,6 +1025,14 @@ async fn daemon_discards_partial_output_before_retrying() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn daemon_continues_an_answer_cut_by_the_output_limit() -> anyhow::Result<()> {
+    run_test(
+        "daemon_continues_an_answer_cut_by_the_output_limit",
+        daemon_continues_an_answer_cut_by_the_output_limit_body(),
+    )
+    .await
+}
+
+async fn daemon_continues_an_answer_cut_by_the_output_limit_body() -> anyhow::Result<()> {
     let dir = temp_dir("truncated-answer");
     std::fs::create_dir_all(&dir)?;
 
@@ -929,7 +1049,7 @@ async fn daemon_continues_an_answer_cut_by_the_output_limit() -> anyhow::Result<
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -1007,6 +1127,14 @@ async fn daemon_continues_an_answer_cut_by_the_output_limit() -> anyhow::Result<
 
 #[tokio::test]
 async fn daemon_caps_continuations_and_marks_a_still_truncated_answer() -> anyhow::Result<()> {
+    run_test(
+        "daemon_caps_continuations_and_marks_a_still_truncated_answer",
+        daemon_caps_continuations_and_marks_a_still_truncated_answer_body(),
+    )
+    .await
+}
+
+async fn daemon_caps_continuations_and_marks_a_still_truncated_answer_body() -> anyhow::Result<()> {
     let dir = temp_dir("endless-truncation");
     std::fs::create_dir_all(&dir)?;
 
@@ -1023,7 +1151,7 @@ async fn daemon_caps_continuations_and_marks_a_still_truncated_answer() -> anyho
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -1074,6 +1202,14 @@ async fn daemon_caps_continuations_and_marks_a_still_truncated_answer() -> anyho
 
 #[tokio::test]
 async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text() -> anyhow::Result<()> {
+    run_test(
+        "daemon_stops_retrying_a_cut_answer_that_never_emits_text",
+        daemon_stops_retrying_a_cut_answer_that_never_emits_text_body(),
+    )
+    .await
+}
+
+async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text_body() -> anyhow::Result<()> {
     let dir = temp_dir("silent-truncation");
     std::fs::create_dir_all(&dir)?;
 
@@ -1090,7 +1226,7 @@ async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text() -> anyhow::R
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -1152,6 +1288,14 @@ async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text() -> anyhow::R
 
 #[tokio::test]
 async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it() -> anyhow::Result<()> {
+    run_test(
+        "daemon_probes_an_exhausted_quota_once_then_surfaces_it",
+        daemon_probes_an_exhausted_quota_once_then_surfaces_it_body(),
+    )
+    .await
+}
+
+async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it_body() -> anyhow::Result<()> {
     let dir = temp_dir("quota");
     std::fs::create_dir_all(&dir)?;
 
@@ -1171,7 +1315,7 @@ async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it() -> anyhow::Res
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;
@@ -1217,6 +1361,14 @@ async fn daemon_probes_an_exhausted_quota_once_then_surfaces_it() -> anyhow::Res
 
 #[tokio::test]
 async fn daemon_retries_a_rejected_key_once_then_surfaces_it() -> anyhow::Result<()> {
+    run_test(
+        "daemon_retries_a_rejected_key_once_then_surfaces_it",
+        daemon_retries_a_rejected_key_once_then_surfaces_it_body(),
+    )
+    .await
+}
+
+async fn daemon_retries_a_rejected_key_once_then_surfaces_it_body() -> anyhow::Result<()> {
     let dir = temp_dir("auth");
     std::fs::create_dir_all(&dir)?;
 
@@ -1236,7 +1388,7 @@ async fn daemon_retries_a_rejected_key_once_then_surfaces_it() -> anyhow::Result
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let _: HelloResult = client.request("hello", Value::Null).await?;

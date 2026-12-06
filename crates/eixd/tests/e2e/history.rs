@@ -3,12 +3,24 @@ use super::*;
 #[tokio::test]
 async fn user_shell_commands_are_recorded_and_read_only_sessions_only_allow_safe_commands(
 ) -> anyhow::Result<()> {
+    run_test(
+        "user_shell_commands_are_recorded_and_read_only_sessions_only_allow_safe_commands",
+        user_shell_commands_are_recorded_and_read_only_sessions_only_allow_safe_commands_body(),
+    )
+    .await
+}
+
+async fn user_shell_commands_are_recorded_and_read_only_sessions_only_allow_safe_commands_body(
+) -> anyhow::Result<()> {
     let dir = temp_dir("shell-run");
     std::fs::create_dir_all(&dir)?;
     let mut config = Config::default();
     config.tools.snapshots = false;
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -73,6 +85,14 @@ async fn user_shell_commands_are_recorded_and_read_only_sessions_only_allow_safe
 
 #[tokio::test]
 async fn undo_and_redo_toggle_the_newest_turn() -> anyhow::Result<()> {
+    run_test(
+        "undo_and_redo_toggle_the_newest_turn",
+        undo_and_redo_toggle_the_newest_turn_body(),
+    )
+    .await
+}
+
+async fn undo_and_redo_toggle_the_newest_turn_body() -> anyhow::Result<()> {
     let dir = temp_dir("undo");
     std::fs::create_dir_all(&dir)?;
 
@@ -88,7 +108,10 @@ async fn undo_and_redo_toggle_the_newest_turn() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "undo", "cwd": dir}))
@@ -162,6 +185,14 @@ async fn undo_and_redo_toggle_the_newest_turn() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn rewind_to_any_turn_respects_the_scope() -> anyhow::Result<()> {
+    run_test(
+        "rewind_to_any_turn_respects_the_scope",
+        rewind_to_any_turn_respects_the_scope_body(),
+    )
+    .await
+}
+
+async fn rewind_to_any_turn_respects_the_scope_body() -> anyhow::Result<()> {
     let dir = temp_dir("rewind-scope");
     std::fs::create_dir_all(&dir)?;
 
@@ -177,7 +208,10 @@ async fn rewind_to_any_turn_respects_the_scope() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "rewind", "cwd": dir}))
@@ -312,6 +346,14 @@ async fn rewind_to_any_turn_respects_the_scope() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn undo_and_redo_restore_workspace_files() -> anyhow::Result<()> {
+    run_test(
+        "undo_and_redo_restore_workspace_files",
+        undo_and_redo_restore_workspace_files_body(),
+    )
+    .await
+}
+
+async fn undo_and_redo_restore_workspace_files_body() -> anyhow::Result<()> {
     let root = temp_dir("undo-files");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
@@ -329,7 +371,10 @@ async fn undo_and_redo_restore_workspace_files() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "undo-files", "cwd": dir}))
@@ -376,6 +421,14 @@ async fn undo_and_redo_restore_workspace_files() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn revert_refuses_while_a_turn_is_still_running() -> anyhow::Result<()> {
+    run_test(
+        "revert_refuses_while_a_turn_is_still_running",
+        revert_refuses_while_a_turn_is_still_running_body(),
+    )
+    .await
+}
+
+async fn revert_refuses_while_a_turn_is_still_running_body() -> anyhow::Result<()> {
     let root = temp_dir("revert-busy");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
@@ -393,7 +446,10 @@ async fn revert_refuses_while_a_turn_is_still_running() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "busy", "cwd": dir}))
@@ -478,6 +534,14 @@ async fn git_commit_provider(listener: TcpListener) {
 
 #[tokio::test]
 async fn revert_never_rewrites_a_turn_that_contains_a_commit() -> anyhow::Result<()> {
+    run_test(
+        "revert_never_rewrites_a_turn_that_contains_a_commit",
+        revert_never_rewrites_a_turn_that_contains_a_commit_body(),
+    )
+    .await
+}
+
+async fn revert_never_rewrites_a_turn_that_contains_a_commit_body() -> anyhow::Result<()> {
     let root = temp_dir("revert-commit");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
@@ -498,7 +562,10 @@ async fn revert_never_rewrites_a_turn_that_contains_a_commit() -> anyhow::Result
     config.provider_runtime.timeout_secs = 30;
 
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -573,6 +640,15 @@ async fn revert_never_rewrites_a_turn_that_contains_a_commit() -> anyhow::Result
 
 #[tokio::test]
 async fn revert_removes_the_turn_rolls_back_files_and_returns_the_message() -> anyhow::Result<()> {
+    run_test(
+        "revert_removes_the_turn_rolls_back_files_and_returns_the_message",
+        revert_removes_the_turn_rolls_back_files_and_returns_the_message_body(),
+    )
+    .await
+}
+
+async fn revert_removes_the_turn_rolls_back_files_and_returns_the_message_body(
+) -> anyhow::Result<()> {
     let root = temp_dir("revert-last");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
@@ -589,7 +665,10 @@ async fn revert_removes_the_turn_rolls_back_files_and_returns_the_message() -> a
     config.provider_runtime.timeout_secs = 30;
 
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "revert-last", "cwd": dir}))
@@ -682,6 +761,14 @@ async fn revert_removes_the_turn_rolls_back_files_and_returns_the_message() -> a
 
 #[tokio::test]
 async fn revert_removes_one_turn_and_keeps_later_turns() -> anyhow::Result<()> {
+    run_test(
+        "revert_removes_one_turn_and_keeps_later_turns",
+        revert_removes_one_turn_and_keeps_later_turns_body(),
+    )
+    .await
+}
+
+async fn revert_removes_one_turn_and_keeps_later_turns_body() -> anyhow::Result<()> {
     let root = temp_dir("revert-middle");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
@@ -698,7 +785,10 @@ async fn revert_removes_one_turn_and_keeps_later_turns() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -807,6 +897,14 @@ async fn revert_removes_one_turn_and_keeps_later_turns() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn workspace_diff_and_doctor_report_the_daemon_view() -> anyhow::Result<()> {
+    run_test(
+        "workspace_diff_and_doctor_report_the_daemon_view",
+        workspace_diff_and_doctor_report_the_daemon_view_body(),
+    )
+    .await
+}
+
+async fn workspace_diff_and_doctor_report_the_daemon_view_body() -> anyhow::Result<()> {
     let root = temp_dir("diff-doctor");
     let dir = root.join("workspace");
     std::fs::create_dir_all(&dir)?;
@@ -818,11 +916,10 @@ async fn workspace_diff_and_doctor_report_the_daemon_view() -> anyhow::Result<()
     std::fs::write(dir.join("untracked.txt"), "fresh\n")?;
 
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(
-        Config::default(),
+    let daemon = TempDaemon::spawn(
+        eixd::run(Config::default(), socket.clone(), root.join("data")),
         socket.clone(),
-        root.join("data"),
-    ));
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "diff", "cwd": dir}))
@@ -885,6 +982,14 @@ async fn workspace_diff_and_doctor_report_the_daemon_view() -> anyhow::Result<()
 
 #[tokio::test]
 async fn always_allow_skips_later_patches_for_the_same_path() -> anyhow::Result<()> {
+    run_test(
+        "always_allow_skips_later_patches_for_the_same_path",
+        always_allow_skips_later_patches_for_the_same_path_body(),
+    )
+    .await
+}
+
+async fn always_allow_skips_later_patches_for_the_same_path_body() -> anyhow::Result<()> {
     let dir = temp_dir("always");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "before")?;
@@ -902,7 +1007,10 @@ async fn always_allow_skips_later_patches_for_the_same_path() -> anyhow::Result<
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(

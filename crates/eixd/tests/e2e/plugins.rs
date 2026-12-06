@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn mcp_tools_are_listed_and_require_approval() -> anyhow::Result<()> {
+    run_test(
+        "mcp_tools_are_listed_and_require_approval",
+        mcp_tools_are_listed_and_require_approval_body(),
+    )
+    .await
+}
+
+async fn mcp_tools_are_listed_and_require_approval_body() -> anyhow::Result<()> {
     if std::process::Command::new("python3")
         .arg("--version")
         .output()
@@ -92,7 +100,10 @@ for line in sys.stdin:
     config.explicit_path = Some(dir.join("config.toml"));
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -215,6 +226,14 @@ for line in sys.stdin:
 
 #[tokio::test]
 async fn plugin_tools_and_commands_are_hosted() -> anyhow::Result<()> {
+    run_test(
+        "plugin_tools_and_commands_are_hosted",
+        plugin_tools_and_commands_are_hosted_body(),
+    )
+    .await
+}
+
+async fn plugin_tools_and_commands_are_hosted_body() -> anyhow::Result<()> {
     if std::process::Command::new("python3")
         .arg("--version")
         .output()
@@ -373,7 +392,10 @@ prompt = "Triage $ARGUMENTS"
     );
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let list: eix_core::PluginListResult = client.request("plugin.list", Value::Null).await?;
@@ -599,7 +621,10 @@ async fn dylib_plugin_is_hosted_through_the_manager() -> anyhow::Result<()> {
     );
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let list: eix_core::PluginListResult = client.request("plugin.list", Value::Null).await?;
@@ -702,6 +727,14 @@ async fn dylib_plugin_is_hosted_through_the_manager() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn exec_command_timeout_kills_the_process() -> anyhow::Result<()> {
+    run_test(
+        "exec_command_timeout_kills_the_process",
+        exec_command_timeout_kills_the_process_body(),
+    )
+    .await
+}
+
+async fn exec_command_timeout_kills_the_process_body() -> anyhow::Result<()> {
     let dir = temp_dir("exec-timeout");
     std::fs::create_dir_all(&dir)?;
 
@@ -719,7 +752,10 @@ async fn exec_command_timeout_kills_the_process() -> anyhow::Result<()> {
     config.context.workspace_summary = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     // `sleep` is not provably read-only, so use full mode to skip the approval
     // card and exercise the timeout itself.

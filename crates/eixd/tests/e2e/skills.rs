@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn skills_are_listed_in_the_prompt_and_loadable_with_use_skill() -> anyhow::Result<()> {
+    run_test(
+        "skills_are_listed_in_the_prompt_and_loadable_with_use_skill",
+        skills_are_listed_in_the_prompt_and_loadable_with_use_skill_body(),
+    )
+    .await
+}
+
+async fn skills_are_listed_in_the_prompt_and_loadable_with_use_skill_body() -> anyhow::Result<()> {
     let dir = temp_dir("skills");
     std::fs::create_dir_all(dir.join(".eix/skills/deploy"))?;
     std::fs::write(
@@ -29,7 +37,10 @@ async fn skills_are_listed_in_the_prompt_and_loadable_with_use_skill() -> anyhow
     config.compations.claude_code = true;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "skills", "cwd": dir}))
@@ -77,6 +88,14 @@ async fn skills_are_listed_in_the_prompt_and_loadable_with_use_skill() -> anyhow
 
 #[tokio::test]
 async fn skills_expand_arguments_and_enforce_allowed_tools() -> anyhow::Result<()> {
+    run_test(
+        "skills_expand_arguments_and_enforce_allowed_tools",
+        skills_expand_arguments_and_enforce_allowed_tools_body(),
+    )
+    .await
+}
+
+async fn skills_expand_arguments_and_enforce_allowed_tools_body() -> anyhow::Result<()> {
     let dir = temp_dir("skill-guard");
     std::fs::create_dir_all(dir.join(".eix/skills/locked"))?;
     std::fs::write(
@@ -98,7 +117,10 @@ async fn skills_expand_arguments_and_enforce_allowed_tools() -> anyhow::Result<(
     config.context.workspace_summary = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "guard", "cwd": dir}))
@@ -158,6 +180,14 @@ async fn skills_expand_arguments_and_enforce_allowed_tools() -> anyhow::Result<(
 
 #[tokio::test]
 async fn update_plan_tool_updates_the_session_task_list() -> anyhow::Result<()> {
+    run_test(
+        "update_plan_tool_updates_the_session_task_list",
+        update_plan_tool_updates_the_session_task_list_body(),
+    )
+    .await
+}
+
+async fn update_plan_tool_updates_the_session_task_list_body() -> anyhow::Result<()> {
     let dir = temp_dir("todos");
     std::fs::create_dir_all(&dir)?;
     let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -174,7 +204,10 @@ async fn update_plan_tool_updates_the_session_task_list() -> anyhow::Result<()> 
     config.context.workspace_summary = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "todos", "cwd": dir}))
@@ -226,6 +259,15 @@ async fn update_plan_tool_updates_the_session_task_list() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> anyhow::Result<()> {
+    run_test(
+        "a_summary_that_does_not_shrink_history_falls_back_to_a_rollover",
+        a_summary_that_does_not_shrink_history_falls_back_to_a_rollover_body(),
+    )
+    .await
+}
+
+async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover_body() -> anyhow::Result<()>
+{
     let dir = temp_dir("no-shrink");
     std::fs::create_dir_all(&dir)?;
 
@@ -247,7 +289,10 @@ async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> an
     config.context.auto_compact_threshold = 0.5;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "no-shrink", "cwd": dir}))
@@ -325,6 +370,14 @@ async fn a_summary_that_does_not_shrink_history_falls_back_to_a_rollover() -> an
 
 #[tokio::test]
 async fn rolling_compaction_sends_only_the_delta_and_previous_summary() -> anyhow::Result<()> {
+    run_test(
+        "rolling_compaction_sends_only_the_delta_and_previous_summary",
+        rolling_compaction_sends_only_the_delta_and_previous_summary_body(),
+    )
+    .await
+}
+
+async fn rolling_compaction_sends_only_the_delta_and_previous_summary_body() -> anyhow::Result<()> {
     let dir = temp_dir("incremental-compact");
     std::fs::create_dir_all(&dir)?;
 
@@ -346,7 +399,10 @@ async fn rolling_compaction_sends_only_the_delta_and_previous_summary() -> anyho
     config.context.auto_compact_threshold = 0.0001;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "incremental", "cwd": dir}))
@@ -460,6 +516,14 @@ async fn rolling_compaction_sends_only_the_delta_and_previous_summary() -> anyho
 
 #[tokio::test]
 async fn auto_compaction_summarizes_old_turns_before_overflow() -> anyhow::Result<()> {
+    run_test(
+        "auto_compaction_summarizes_old_turns_before_overflow",
+        auto_compaction_summarizes_old_turns_before_overflow_body(),
+    )
+    .await
+}
+
+async fn auto_compaction_summarizes_old_turns_before_overflow_body() -> anyhow::Result<()> {
     let dir = temp_dir("auto-compact");
     std::fs::create_dir_all(&dir)?;
 
@@ -480,7 +544,10 @@ async fn auto_compaction_summarizes_old_turns_before_overflow() -> anyhow::Resul
     config.context.auto_compact_threshold = 0.0001;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "compact", "cwd": dir}))
@@ -613,6 +680,14 @@ async fn auto_compaction_summarizes_old_turns_before_overflow() -> anyhow::Resul
 /// partial patch. Compaction is bounded per turn only to break a provider loop.
 #[tokio::test]
 async fn a_long_turn_keeps_compacting_instead_of_stopping() -> anyhow::Result<()> {
+    run_test(
+        "a_long_turn_keeps_compacting_instead_of_stopping",
+        a_long_turn_keeps_compacting_instead_of_stopping_body(),
+    )
+    .await
+}
+
+async fn a_long_turn_keeps_compacting_instead_of_stopping_body() -> anyhow::Result<()> {
     let dir = temp_dir("compact-repeat");
     std::fs::create_dir_all(&dir)?;
 
@@ -637,7 +712,10 @@ async fn a_long_turn_keeps_compacting_instead_of_stopping() -> anyhow::Result<()
     config.context.auto_compact_keep_tokens = 500;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -707,6 +785,14 @@ async fn a_long_turn_keeps_compacting_instead_of_stopping() -> anyhow::Result<()
 
 #[tokio::test]
 async fn config_reload_switches_the_default_model() -> anyhow::Result<()> {
+    run_test(
+        "config_reload_switches_the_default_model",
+        config_reload_switches_the_default_model_body(),
+    )
+    .await
+}
+
+async fn config_reload_switches_the_default_model_body() -> anyhow::Result<()> {
     let dir = temp_dir("reload");
     std::fs::create_dir_all(&dir)?;
     let config_path = dir.join("config.toml");
@@ -725,7 +811,10 @@ async fn config_reload_switches_the_default_model() -> anyhow::Result<()> {
     config.watch_paths = vec![config_path.clone()];
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "reload", "cwd": dir}))

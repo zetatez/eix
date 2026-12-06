@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn a_project_gets_a_coordinator_and_an_inbox() -> anyhow::Result<()> {
+    run_test(
+        "a_project_gets_a_coordinator_and_an_inbox",
+        a_project_gets_a_coordinator_and_an_inbox_body(),
+    )
+    .await
+}
+
+async fn a_project_gets_a_coordinator_and_an_inbox_body() -> anyhow::Result<()> {
     let dir = temp_dir("project-coordinator");
     std::fs::create_dir_all(&dir)?;
 
@@ -17,7 +25,10 @@ async fn a_project_gets_a_coordinator_and_an_inbox() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -89,13 +100,24 @@ async fn a_project_gets_a_coordinator_and_an_inbox() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn forking_a_coordinator_names_the_result_a_worker() -> anyhow::Result<()> {
+    run_test(
+        "forking_a_coordinator_names_the_result_a_worker",
+        forking_a_coordinator_names_the_result_a_worker_body(),
+    )
+    .await
+}
+
+async fn forking_a_coordinator_names_the_result_a_worker_body() -> anyhow::Result<()> {
     let dir = temp_dir("fork-coordinator-name");
     std::fs::create_dir_all(&dir)?;
 
     let mut config = Config::default();
     config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -138,6 +160,15 @@ async fn forking_a_coordinator_names_the_result_a_worker() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> anyhow::Result<()> {
+    run_test(
+        "project_inbox_projects_a_live_card_and_clears_it_from_both_views",
+        project_inbox_projects_a_live_card_and_clears_it_from_both_views_body(),
+    )
+    .await
+}
+
+async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views_body(
+) -> anyhow::Result<()> {
     let dir = temp_dir("project-inbox");
     std::fs::create_dir_all(dir.join("src"))?;
     std::fs::write(dir.join("src/keep.txt"), "before")?;
@@ -155,7 +186,10 @@ async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> a
     config.tools.sandbox = eix_core::SandboxMode::Off;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -232,6 +266,15 @@ async fn project_inbox_projects_a_live_card_and_clears_it_from_both_views() -> a
 
 #[tokio::test]
 async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board() -> anyhow::Result<()> {
+    run_test(
+        "spawn_task_returns_the_existing_task_instead_of_growing_the_board",
+        spawn_task_returns_the_existing_task_instead_of_growing_the_board_body(),
+    )
+    .await
+}
+
+async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board_body(
+) -> anyhow::Result<()> {
     let dir = temp_dir("project-spawn-dedupe");
     std::fs::create_dir_all(&dir)?;
 
@@ -246,7 +289,10 @@ async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board() -> 
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -310,6 +356,14 @@ async fn spawn_task_returns_the_existing_task_instead_of_growing_the_board() -> 
 
 #[tokio::test]
 async fn spawn_task_without_a_worker_does_not_persist_a_task() -> anyhow::Result<()> {
+    run_test(
+        "spawn_task_without_a_worker_does_not_persist_a_task",
+        spawn_task_without_a_worker_does_not_persist_a_task_body(),
+    )
+    .await
+}
+
+async fn spawn_task_without_a_worker_does_not_persist_a_task_body() -> anyhow::Result<()> {
     let dir = temp_dir("project-spawn-no-worker");
     std::fs::create_dir_all(&dir)?;
 
@@ -324,7 +378,10 @@ async fn spawn_task_without_a_worker_does_not_persist_a_task() -> anyhow::Result
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -398,6 +455,14 @@ async fn spawn_task_without_a_worker_does_not_persist_a_task() -> anyhow::Result
 
 #[tokio::test]
 async fn the_dispatcher_drains_queued_work_without_a_coordinator_turn() -> anyhow::Result<()> {
+    run_test(
+        "the_dispatcher_drains_queued_work_without_a_coordinator_turn",
+        the_dispatcher_drains_queued_work_without_a_coordinator_turn_body(),
+    )
+    .await
+}
+
+async fn the_dispatcher_drains_queued_work_without_a_coordinator_turn_body() -> anyhow::Result<()> {
     let dir = temp_dir("project-auto-dispatch");
     std::fs::create_dir_all(&dir)?;
 
@@ -414,7 +479,10 @@ async fn the_dispatcher_drains_queued_work_without_a_coordinator_turn() -> anyho
     // queue.
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -515,6 +583,15 @@ async fn the_dispatcher_drains_queued_work_without_a_coordinator_turn() -> anyho
 #[tokio::test]
 async fn disjoint_tasks_take_different_workers_and_overlapping_ones_queue_together(
 ) -> anyhow::Result<()> {
+    run_test(
+        "disjoint_tasks_take_different_workers_and_overlapping_ones_queue_together",
+        disjoint_tasks_take_different_workers_and_overlapping_ones_queue_together_body(),
+    )
+    .await
+}
+
+async fn disjoint_tasks_take_different_workers_and_overlapping_ones_queue_together_body(
+) -> anyhow::Result<()> {
     let dir = temp_dir("project-tasks");
     std::fs::create_dir_all(&dir)?;
 
@@ -530,7 +607,10 @@ async fn disjoint_tasks_take_different_workers_and_overlapping_ones_queue_togeth
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -663,6 +743,14 @@ async fn disjoint_tasks_take_different_workers_and_overlapping_ones_queue_togeth
 
 #[tokio::test]
 async fn routing_prefers_the_session_that_edited_the_path_before() -> anyhow::Result<()> {
+    run_test(
+        "routing_prefers_the_session_that_edited_the_path_before",
+        routing_prefers_the_session_that_edited_the_path_before_body(),
+    )
+    .await
+}
+
+async fn routing_prefers_the_session_that_edited_the_path_before_body() -> anyhow::Result<()> {
     let dir = temp_dir("route-affinity");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "before")?;
@@ -679,7 +767,10 @@ async fn routing_prefers_the_session_that_edited_the_path_before() -> anyhow::Re
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     // Two idle workers in the same project; only "alpha" touches the file.
@@ -743,6 +834,15 @@ async fn routing_prefers_the_session_that_edited_the_path_before() -> anyhow::Re
 
 #[tokio::test]
 async fn a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory() -> anyhow::Result<()> {
+    run_test(
+        "a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory",
+        a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory_body(),
+    )
+    .await
+}
+
+async fn a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory_body() -> anyhow::Result<()>
+{
     // No side branch, so the coordinator and the user can see the result where
     // the project lives.
     let (worktree, cwd, dir) = disjoint_task_companion().await?;
@@ -761,6 +861,14 @@ async fn a_disjoint_task_runs_beside_a_busy_worker_in_the_same_directory() -> an
 
 #[tokio::test]
 async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
+    run_test(
+        "assigning_a_task_runs_a_turn_and_finishes_it",
+        assigning_a_task_runs_a_turn_and_finishes_it_body(),
+    )
+    .await
+}
+
+async fn assigning_a_task_runs_a_turn_and_finishes_it_body() -> anyhow::Result<()> {
     let dir = temp_dir("task-dispatch");
     std::fs::create_dir_all(&dir)?;
 
@@ -776,7 +884,10 @@ async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -862,6 +973,14 @@ async fn assigning_a_task_runs_a_turn_and_finishes_it() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done() -> anyhow::Result<()> {
+    run_test(
+        "a_task_waits_for_its_dependency_and_opens_when_it_is_done",
+        a_task_waits_for_its_dependency_and_opens_when_it_is_done_body(),
+    )
+    .await
+}
+
+async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done_body() -> anyhow::Result<()> {
     let dir = temp_dir("task-depends-on");
     std::fs::create_dir_all(&dir)?;
 
@@ -877,7 +996,10 @@ async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done() -> anyhow::
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -965,6 +1087,14 @@ async fn a_task_waits_for_its_dependency_and_opens_when_it_is_done() -> anyhow::
 
 #[tokio::test]
 async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
+    run_test(
+        "a_finished_batch_relays_every_task",
+        a_finished_batch_relays_every_task_body(),
+    )
+    .await
+}
+
+async fn a_finished_batch_relays_every_task_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-one-wake");
     std::fs::create_dir_all(&dir)?;
 
@@ -980,7 +1110,10 @@ async fn a_finished_batch_relays_every_task() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1100,6 +1233,14 @@ fn finishes(attached: AttachResult) -> Vec<String> {
 /// without repeating the first.
 #[tokio::test]
 async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::Result<()> {
+    run_test(
+        "a_finished_task_is_relayed_while_another_is_still_queued",
+        a_finished_task_is_relayed_while_another_is_still_queued_body(),
+    )
+    .await
+}
+
+async fn a_finished_task_is_relayed_while_another_is_still_queued_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-relay-when-drained");
     std::fs::create_dir_all(&dir)?;
 
@@ -1115,7 +1256,10 @@ async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::R
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1239,6 +1383,14 @@ async fn a_finished_task_is_relayed_while_another_is_still_queued() -> anyhow::R
 
 #[tokio::test]
 async fn a_finished_report_turn_cannot_spawn_a_verification_task() -> anyhow::Result<()> {
+    run_test(
+        "a_finished_report_turn_cannot_spawn_a_verification_task",
+        a_finished_report_turn_cannot_spawn_a_verification_task_body(),
+    )
+    .await
+}
+
+async fn a_finished_report_turn_cannot_spawn_a_verification_task_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-report-only");
     std::fs::create_dir_all(&dir)?;
 
@@ -1257,7 +1409,10 @@ async fn a_finished_report_turn_cannot_spawn_a_verification_task() -> anyhow::Re
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1345,6 +1500,15 @@ async fn a_finished_report_turn_cannot_spawn_a_verification_task() -> anyhow::Re
 #[tokio::test]
 async fn a_report_finishing_during_the_coordinator_turn_is_replayed_after_it() -> anyhow::Result<()>
 {
+    run_test(
+        "a_report_finishing_during_the_coordinator_turn_is_replayed_after_it",
+        a_report_finishing_during_the_coordinator_turn_is_replayed_after_it_body(),
+    )
+    .await
+}
+
+async fn a_report_finishing_during_the_coordinator_turn_is_replayed_after_it_body(
+) -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-pending-report");
     std::fs::create_dir_all(&dir)?;
 
@@ -1360,7 +1524,10 @@ async fn a_report_finishing_during_the_coordinator_turn_is_replayed_after_it() -
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1438,6 +1605,14 @@ async fn a_report_finishing_during_the_coordinator_turn_is_replayed_after_it() -
 
 #[tokio::test]
 async fn a_worker_approval_is_answered_from_the_coordinator() -> anyhow::Result<()> {
+    run_test(
+        "a_worker_approval_is_answered_from_the_coordinator",
+        a_worker_approval_is_answered_from_the_coordinator_body(),
+    )
+    .await
+}
+
+async fn a_worker_approval_is_answered_from_the_coordinator_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-relay-approval");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("a.txt"), "delete me\n")?;
@@ -1464,7 +1639,10 @@ async fn a_worker_approval_is_answered_from_the_coordinator() -> anyhow::Result<
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1532,6 +1710,14 @@ async fn a_worker_approval_is_answered_from_the_coordinator() -> anyhow::Result<
 
 #[tokio::test]
 async fn a_worker_question_is_answered_from_the_coordinator() -> anyhow::Result<()> {
+    run_test(
+        "a_worker_question_is_answered_from_the_coordinator",
+        a_worker_question_is_answered_from_the_coordinator_body(),
+    )
+    .await
+}
+
+async fn a_worker_question_is_answered_from_the_coordinator_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-relay-question");
     std::fs::create_dir_all(&dir)?;
 
@@ -1554,7 +1740,10 @@ async fn a_worker_question_is_answered_from_the_coordinator() -> anyhow::Result<
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1626,6 +1815,14 @@ async fn a_worker_question_is_answered_from_the_coordinator() -> anyhow::Result<
 
 #[tokio::test]
 async fn a_coordinator_cannot_answer_another_projects_card() -> anyhow::Result<()> {
+    run_test(
+        "a_coordinator_cannot_answer_another_projects_card",
+        a_coordinator_cannot_answer_another_projects_card_body(),
+    )
+    .await
+}
+
+async fn a_coordinator_cannot_answer_another_projects_card_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-card-guard");
     let other_dir = dir.join("other");
     std::fs::create_dir_all(&other_dir)?;
@@ -1648,7 +1845,10 @@ async fn a_coordinator_cannot_answer_another_projects_card() -> anyhow::Result<(
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1724,6 +1924,14 @@ async fn a_coordinator_cannot_answer_another_projects_card() -> anyhow::Result<(
 
 #[tokio::test]
 async fn a_patch_outside_the_declared_write_set_is_refused() -> anyhow::Result<()> {
+    run_test(
+        "a_patch_outside_the_declared_write_set_is_refused",
+        a_patch_outside_the_declared_write_set_is_refused_body(),
+    )
+    .await
+}
+
+async fn a_patch_outside_the_declared_write_set_is_refused_body() -> anyhow::Result<()> {
     let dir = temp_dir("task-out-of-scope");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("other.txt"), "before")?;
@@ -1743,7 +1951,10 @@ async fn a_patch_outside_the_declared_write_set_is_refused() -> anyhow::Result<(
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1804,6 +2015,14 @@ async fn a_patch_outside_the_declared_write_set_is_refused() -> anyhow::Result<(
 
 #[tokio::test]
 async fn a_running_task_that_outlives_the_timeout_is_cancelled() -> anyhow::Result<()> {
+    run_test(
+        "a_running_task_that_outlives_the_timeout_is_cancelled",
+        a_running_task_that_outlives_the_timeout_is_cancelled_body(),
+    )
+    .await
+}
+
+async fn a_running_task_that_outlives_the_timeout_is_cancelled_body() -> anyhow::Result<()> {
     let dir = temp_dir("task-timeout");
     std::fs::create_dir_all(&dir)?;
 
@@ -1825,7 +2044,10 @@ async fn a_running_task_that_outlives_the_timeout_is_cancelled() -> anyhow::Resu
     config.projects.task_timeout_secs = 1;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1870,6 +2092,14 @@ async fn a_running_task_that_outlives_the_timeout_is_cancelled() -> anyhow::Resu
 
 #[tokio::test]
 async fn a_worktree_session_reads_the_project_conventions() -> anyhow::Result<()> {
+    run_test(
+        "a_worktree_session_reads_the_project_conventions",
+        a_worktree_session_reads_the_project_conventions_body(),
+    )
+    .await
+}
+
+async fn a_worktree_session_reads_the_project_conventions_body() -> anyhow::Result<()> {
     let dir = temp_dir("project-conventions");
     std::fs::create_dir_all(dir.join(".eix"))?;
     std::fs::write(
@@ -1892,7 +2122,10 @@ async fn a_worktree_session_reads_the_project_conventions() -> anyhow::Result<()
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -1934,6 +2167,15 @@ async fn a_worktree_session_reads_the_project_conventions() -> anyhow::Result<()
 
 #[tokio::test]
 async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> anyhow::Result<()> {
+    run_test(
+        "a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory",
+        a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory_body(),
+    )
+    .await
+}
+
+async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory_body() -> anyhow::Result<()>
+{
     // Not a git repository: there is no worktree to fork. Concurrency has to
     // come from the per-file write locks, so the router must be willing to put
     // the task in a second session on the same directory instead of queueing.
@@ -1959,7 +2201,10 @@ async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> an
     config.provider_runtime.timeout_secs = 60;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -2045,6 +2290,14 @@ async fn a_disjoint_task_runs_beside_a_busy_session_in_a_plain_directory() -> an
 
 #[tokio::test]
 async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
+    run_test(
+        "a_coordinator_sees_the_board_at_turn_start",
+        a_coordinator_sees_the_board_at_turn_start_body(),
+    )
+    .await
+}
+
+async fn a_coordinator_sees_the_board_at_turn_start_body() -> anyhow::Result<()> {
     let dir = temp_dir("project-turn-board");
     std::fs::create_dir_all(&dir)?;
 
@@ -2060,7 +2313,10 @@ async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -2144,6 +2400,14 @@ async fn a_coordinator_sees_the_board_at_turn_start() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn a_coordinator_cannot_poll_the_board_twice_in_one_turn() -> anyhow::Result<()> {
+    run_test(
+        "a_coordinator_cannot_poll_the_board_twice_in_one_turn",
+        a_coordinator_cannot_poll_the_board_twice_in_one_turn_body(),
+    )
+    .await
+}
+
+async fn a_coordinator_cannot_poll_the_board_twice_in_one_turn_body() -> anyhow::Result<()> {
     let dir = temp_dir("coordinator-no-poll");
     std::fs::create_dir_all(&dir)?;
 
@@ -2159,7 +2423,10 @@ async fn a_coordinator_cannot_poll_the_board_twice_in_one_turn() -> anyhow::Resu
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -2231,6 +2498,14 @@ async fn a_coordinator_cannot_poll_the_board_twice_in_one_turn() -> anyhow::Resu
 
 #[tokio::test]
 async fn sessions_that_predate_projects_are_attached_at_startup() -> anyhow::Result<()> {
+    run_test(
+        "sessions_that_predate_projects_are_attached_at_startup",
+        sessions_that_predate_projects_are_attached_at_startup_body(),
+    )
+    .await
+}
+
+async fn sessions_that_predate_projects_are_attached_at_startup_body() -> anyhow::Result<()> {
     let dir = temp_dir("project-backfill");
     std::fs::create_dir_all(dir.join("work"))?;
     std::fs::write(dir.join("work/keep.txt"), "x\n")?;
@@ -2247,7 +2522,10 @@ async fn sessions_that_predate_projects_are_attached_at_startup() -> anyhow::Res
     }
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(Config::default(), socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(
+        eixd::run(Config::default(), socket.clone(), data_dir),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let listed: eix_core::SessionList = client.request("session.list", Value::Null).await?;

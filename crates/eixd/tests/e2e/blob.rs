@@ -19,6 +19,14 @@ fn blob_http_port() -> std::io::Result<String> {
 /// unreferenced blob and a malformed id are all refused.
 #[tokio::test]
 async fn owner_blob_route_serves_only_the_sessions_own_images() -> anyhow::Result<()> {
+    run_test(
+        "owner_blob_route_serves_only_the_sessions_own_images",
+        owner_blob_route_serves_only_the_sessions_own_images_body(),
+    )
+    .await
+}
+
+async fn owner_blob_route_serves_only_the_sessions_own_images_body() -> anyhow::Result<()> {
     let dir = temp_dir("blob-owner");
     std::fs::create_dir_all(&dir)?;
     let http_port = blob_http_port()?;
@@ -28,7 +36,10 @@ async fn owner_blob_route_serves_only_the_sessions_own_images() -> anyhow::Resul
     config.server.token = Some("blob-secret".to_string());
     config.load_cwd = dir.clone();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut unix = connect(&socket).await?;
     let created: SessionResult = unix
         .request("session.create", json!({"name": "owner", "cwd": dir}))

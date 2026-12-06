@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn subagent_concurrency_can_change_at_runtime() -> anyhow::Result<()> {
+    run_test(
+        "subagent_concurrency_can_change_at_runtime",
+        subagent_concurrency_can_change_at_runtime_body(),
+    )
+    .await
+}
+
+async fn subagent_concurrency_can_change_at_runtime_body() -> anyhow::Result<()> {
     let dir = temp_dir("subagent-concurrency");
     std::fs::create_dir_all(&dir)?;
 
@@ -12,7 +20,10 @@ async fn subagent_concurrency_can_change_at_runtime() -> anyhow::Result<()> {
     config.tools.max_parallel_subagents = 8;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let hello: HelloResult = client.request("hello", Value::Null).await?;
@@ -45,6 +56,14 @@ async fn subagent_concurrency_can_change_at_runtime() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn sessions_can_be_exported_imported_archived_and_deleted() -> anyhow::Result<()> {
+    run_test(
+        "sessions_can_be_exported_imported_archived_and_deleted",
+        sessions_can_be_exported_imported_archived_and_deleted_body(),
+    )
+    .await
+}
+
+async fn sessions_can_be_exported_imported_archived_and_deleted_body() -> anyhow::Result<()> {
     let dir = temp_dir("session-management");
     std::fs::create_dir_all(&dir)?;
 
@@ -60,7 +79,10 @@ async fn sessions_can_be_exported_imported_archived_and_deleted() -> anyhow::Res
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -158,15 +180,22 @@ async fn sessions_can_be_exported_imported_archived_and_deleted() -> anyhow::Res
 
 #[tokio::test]
 async fn unused_sessions_can_be_discarded_without_losing_work() -> anyhow::Result<()> {
+    run_test(
+        "unused_sessions_can_be_discarded_without_losing_work",
+        unused_sessions_can_be_discarded_without_losing_work_body(),
+    )
+    .await
+}
+
+async fn unused_sessions_can_be_discarded_without_losing_work_body() -> anyhow::Result<()> {
     let dir = temp_dir("delete-empty");
     std::fs::create_dir_all(&dir)?;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(
-        Config::default(),
+    let daemon = TempDaemon::spawn(
+        eixd::run(Config::default(), socket.clone(), dir.join("data")),
         socket.clone(),
-        dir.join("data"),
-    ));
+    );
     let mut client = connect(&socket).await?;
 
     let empty: SessionResult = client
@@ -222,6 +251,14 @@ async fn unused_sessions_can_be_discarded_without_losing_work() -> anyhow::Resul
 
 #[tokio::test]
 async fn image_attachments_are_stored_and_sent_as_content_parts() -> anyhow::Result<()> {
+    run_test(
+        "image_attachments_are_stored_and_sent_as_content_parts",
+        image_attachments_are_stored_and_sent_as_content_parts_body(),
+    )
+    .await
+}
+
+async fn image_attachments_are_stored_and_sent_as_content_parts_body() -> anyhow::Result<()> {
     let dir = temp_dir("images");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("pixel.png"), b"\x89PNG\r\n\x1a\nnot-a-real-png")?;
@@ -238,7 +275,10 @@ async fn image_attachments_are_stored_and_sent_as_content_parts() -> anyhow::Res
     config.context.instructions_files = Vec::new();
     config.context.workspace_summary = false;
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "images", "cwd": dir}))
@@ -350,6 +390,14 @@ async fn image_attachments_are_stored_and_sent_as_content_parts() -> anyhow::Res
 
 #[tokio::test]
 async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Result<()> {
+    run_test(
+        "http_transport_serves_health_rpc_and_server_sent_events",
+        http_transport_serves_health_rpc_and_server_sent_events_body(),
+    )
+    .await
+}
+
+async fn http_transport_serves_health_rpc_and_server_sent_events_body() -> anyhow::Result<()> {
     let dir = temp_dir("http");
     std::fs::create_dir_all(&dir)?;
     let port = {
@@ -363,7 +411,10 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
     // from, just as they are for a daemon started with `Config::load`.
     config.load_cwd = dir.clone();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut local = connect(&socket).await?;
 
     let base = format!("http://127.0.0.1:{port}");
@@ -1024,6 +1075,15 @@ async fn http_transport_serves_health_rpc_and_server_sent_events() -> anyhow::Re
 
 #[tokio::test]
 async fn share_links_require_the_generated_password_and_can_be_revoked() -> anyhow::Result<()> {
+    run_test(
+        "share_links_require_the_generated_password_and_can_be_revoked",
+        share_links_require_the_generated_password_and_can_be_revoked_body(),
+    )
+    .await
+}
+
+async fn share_links_require_the_generated_password_and_can_be_revoked_body() -> anyhow::Result<()>
+{
     let dir = temp_dir("share");
     std::fs::create_dir_all(&dir)?;
     let port = {
@@ -1045,7 +1105,10 @@ async fn share_links_require_the_generated_password_and_can_be_revoked() -> anyh
     config.load_cwd = dir.clone();
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut local = connect(&socket).await?;
 
     let base = format!("http://127.0.0.1:{port}");
@@ -1350,6 +1413,14 @@ async fn read_http_response(
 /// 900 ms, and a fresh TLS handshake per poll is the cost this removes.
 #[tokio::test]
 async fn http_rpc_reuses_one_connection_for_several_requests() -> anyhow::Result<()> {
+    run_test(
+        "http_rpc_reuses_one_connection_for_several_requests",
+        http_rpc_reuses_one_connection_for_several_requests_body(),
+    )
+    .await
+}
+
+async fn http_rpc_reuses_one_connection_for_several_requests_body() -> anyhow::Result<()> {
     let dir = temp_dir("http-keep-alive");
     std::fs::create_dir_all(&dir)?;
     let port = {
@@ -1362,7 +1433,7 @@ async fn http_rpc_reuses_one_connection_for_several_requests() -> anyhow::Result
     config.server.token = Some(token.to_string());
     config.load_cwd = dir.clone();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket, dir.join("data")));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), dir.join("data")), socket);
 
     // Wait for the listener through /health, which does not share this socket.
     let http = reqwest::Client::new();

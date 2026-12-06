@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn read_only_tool_batch_keeps_call_order() -> anyhow::Result<()> {
+    run_test(
+        "read_only_tool_batch_keeps_call_order",
+        read_only_tool_batch_keeps_call_order_body(),
+    )
+    .await
+}
+
+async fn read_only_tool_batch_keeps_call_order_body() -> anyhow::Result<()> {
     let dir = temp_dir("parallel-read");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("a.txt"), "AAA\n")?;
@@ -21,7 +29,10 @@ async fn read_only_tool_batch_keeps_call_order() -> anyhow::Result<()> {
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "parallel", "cwd": dir}))
@@ -66,6 +77,14 @@ async fn read_only_tool_batch_keeps_call_order() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn parallel_read_batch_keeps_secret_paths_behind_approval() -> anyhow::Result<()> {
+    run_test(
+        "parallel_read_batch_keeps_secret_paths_behind_approval",
+        parallel_read_batch_keeps_secret_paths_behind_approval_body(),
+    )
+    .await
+}
+
+async fn parallel_read_batch_keeps_secret_paths_behind_approval_body() -> anyhow::Result<()> {
     let dir = temp_dir("parallel-secret-read");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join(".env"), "PASSWORD=hunter2\n")?;
@@ -85,7 +104,10 @@ async fn parallel_read_batch_keeps_secret_paths_behind_approval() -> anyhow::Res
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -186,6 +208,14 @@ async fn parallel_read_batch_keeps_secret_paths_behind_approval() -> anyhow::Res
 
 #[tokio::test]
 async fn read_only_commands_run_concurrently_and_keep_call_order() -> anyhow::Result<()> {
+    run_test(
+        "read_only_commands_run_concurrently_and_keep_call_order",
+        read_only_commands_run_concurrently_and_keep_call_order_body(),
+    )
+    .await
+}
+
+async fn read_only_commands_run_concurrently_and_keep_call_order_body() -> anyhow::Result<()> {
     let dir = temp_dir("parallel-command");
     std::fs::create_dir_all(&dir)?;
     let fifo_a = dir.join("a.fifo");
@@ -211,7 +241,10 @@ async fn read_only_commands_run_concurrently_and_keep_call_order() -> anyhow::Re
     config.tools.sandbox = eix_core::SandboxMode::Off;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -299,6 +332,14 @@ async fn read_only_commands_run_concurrently_and_keep_call_order() -> anyhow::Re
 
 #[tokio::test]
 async fn context_length_error_forces_compaction_and_retries() -> anyhow::Result<()> {
+    run_test(
+        "context_length_error_forces_compaction_and_retries",
+        context_length_error_forces_compaction_and_retries_body(),
+    )
+    .await
+}
+
+async fn context_length_error_forces_compaction_and_retries_body() -> anyhow::Result<()> {
     let dir = temp_dir("context-recovery");
     std::fs::create_dir_all(&dir)?;
 
@@ -324,7 +365,10 @@ async fn context_length_error_forces_compaction_and_retries() -> anyhow::Result<
     config.context.auto_compact_threshold = 0.99;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "recovery", "cwd": dir}))
@@ -400,6 +444,14 @@ async fn context_length_error_forces_compaction_and_retries() -> anyhow::Result<
 
 #[tokio::test]
 async fn the_session_goal_rides_on_attach() -> anyhow::Result<()> {
+    run_test(
+        "the_session_goal_rides_on_attach",
+        the_session_goal_rides_on_attach_body(),
+    )
+    .await
+}
+
+async fn the_session_goal_rides_on_attach_body() -> anyhow::Result<()> {
     let dir = temp_dir("goal");
     std::fs::create_dir_all(&dir)?;
 
@@ -410,7 +462,10 @@ async fn the_session_goal_rides_on_attach() -> anyhow::Result<()> {
     config.default_provider_mut().api_key = None;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client

@@ -2,6 +2,15 @@ use super::*;
 
 #[tokio::test]
 async fn cancelling_only_the_child_reports_a_failed_spawn_to_the_parent() -> anyhow::Result<()> {
+    run_test(
+        "cancelling_only_the_child_reports_a_failed_spawn_to_the_parent",
+        cancelling_only_the_child_reports_a_failed_spawn_to_the_parent_body(),
+    )
+    .await
+}
+
+async fn cancelling_only_the_child_reports_a_failed_spawn_to_the_parent_body() -> anyhow::Result<()>
+{
     let dir = temp_dir("cancel-child");
     std::fs::create_dir_all(&dir)?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
@@ -17,7 +26,10 @@ async fn cancelling_only_the_child_reports_a_failed_spawn_to_the_parent() -> any
     config.default_provider_mut().model = "mock-agent".to_string();
     config.default_provider_mut().api_key = None;
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "parent", "cwd": dir}))
@@ -84,31 +96,79 @@ async fn cancelling_only_the_child_reports_a_failed_spawn_to_the_parent() -> any
 
 #[tokio::test]
 async fn subagents_inherit_persisted_full_mode() -> anyhow::Result<()> {
+    run_test(
+        "subagents_inherit_persisted_full_mode",
+        subagents_inherit_persisted_full_mode_body(),
+    )
+    .await
+}
+
+async fn subagents_inherit_persisted_full_mode_body() -> anyhow::Result<()> {
     subagents_inherit_full_mode_without_parent_approvals(false, None).await
 }
 
 #[tokio::test]
 async fn subagents_inherit_temporary_full_mode() -> anyhow::Result<()> {
+    run_test(
+        "subagents_inherit_temporary_full_mode",
+        subagents_inherit_temporary_full_mode_body(),
+    )
+    .await
+}
+
+async fn subagents_inherit_temporary_full_mode_body() -> anyhow::Result<()> {
     subagents_inherit_full_mode_without_parent_approvals(true, None).await
 }
 
 #[tokio::test]
 async fn existing_subagents_follow_parent_promotion() -> anyhow::Result<()> {
+    run_test(
+        "existing_subagents_follow_parent_promotion",
+        existing_subagents_follow_parent_promotion_body(),
+    )
+    .await
+}
+
+async fn existing_subagents_follow_parent_promotion_body() -> anyhow::Result<()> {
     subagents_inherit_full_mode_without_parent_approvals(false, Some("full")).await
 }
 
 #[tokio::test]
 async fn existing_subagents_follow_parent_demotion() -> anyhow::Result<()> {
+    run_test(
+        "existing_subagents_follow_parent_demotion",
+        existing_subagents_follow_parent_demotion_body(),
+    )
+    .await
+}
+
+async fn existing_subagents_follow_parent_demotion_body() -> anyhow::Result<()> {
     subagents_inherit_full_mode_without_parent_approvals(false, Some("build")).await
 }
 
 #[tokio::test]
 async fn existing_subagents_stop_using_revoked_temporary_full() -> anyhow::Result<()> {
+    run_test(
+        "existing_subagents_stop_using_revoked_temporary_full",
+        existing_subagents_stop_using_revoked_temporary_full_body(),
+    )
+    .await
+}
+
+async fn existing_subagents_stop_using_revoked_temporary_full_body() -> anyhow::Result<()> {
     subagents_inherit_full_mode_without_parent_approvals(true, Some("build")).await
 }
 
 #[tokio::test]
 async fn a_running_background_process_does_not_hold_the_write_lock() -> anyhow::Result<()> {
+    run_test(
+        "a_running_background_process_does_not_hold_the_write_lock",
+        a_running_background_process_does_not_hold_the_write_lock_body(),
+    )
+    .await
+}
+
+async fn a_running_background_process_does_not_hold_the_write_lock_body() -> anyhow::Result<()> {
     let dir = temp_dir("lock-background");
     std::fs::create_dir_all(&dir)?;
 
@@ -124,7 +184,10 @@ async fn a_running_background_process_does_not_hold_the_write_lock() -> anyhow::
     config.tools.sandbox = eix_core::SandboxMode::Off;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -174,6 +237,14 @@ async fn a_running_background_process_does_not_hold_the_write_lock() -> anyhow::
 
 #[tokio::test]
 async fn memory_tool_persists_across_sessions() -> anyhow::Result<()> {
+    run_test(
+        "memory_tool_persists_across_sessions",
+        memory_tool_persists_across_sessions_body(),
+    )
+    .await
+}
+
+async fn memory_tool_persists_across_sessions_body() -> anyhow::Result<()> {
     let dir = temp_dir("memory");
     std::fs::create_dir_all(&dir)?;
 
@@ -192,7 +263,10 @@ async fn memory_tool_persists_across_sessions() -> anyhow::Result<()> {
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client

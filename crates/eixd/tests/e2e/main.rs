@@ -2180,7 +2180,10 @@ async fn subagents_inherit_full_mode_without_parent_approvals(
     config.context.workspace_summary = false;
     config.context.auto_compact = false;
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -3050,6 +3053,216 @@ fn temp_dir(label: &str) -> PathBuf {
     temp_root().join(format!("eix-e2e-{label}-{}-{nanos}", std::process::id()))
 }
 
+/// A daemon task that cleans up after itself, even when the test panics.
+///
+/// `Drop` aborts the task and removes the per-test directory that [`temp_dir`]
+/// created. A test that unwinds — an assertion failure, a `.unwrap()` — can
+/// therefore not leave a daemon running or a directory behind, which is what
+/// once let a stray tree hold `target/` for almost three hours.
+pub struct TempDaemon {
+    handle: tokio::task::JoinHandle<()>,
+    /// Directory this test created; its name carries our pid, so `Drop` can
+    /// prove the path is ours before deleting it.
+    owner: PathBuf,
+    /// Socket the daemon listens on, inside `owner`.
+    socket: std::path::PathBuf,
+    /// A real child process standing in for a daemon launched as a process.
+    /// `Drop` kills and reaps it, which is what a panic used to leave behind.
+    child: Option<std::process::Child>,
+}
+
+impl TempDaemon {
+    /// Spawn `eixd::run(…)` and tie it to `socket`'s test directory.
+    ///
+    /// `eixd::run` returns a `Result`, so the future is wrapped to discard it:
+    /// the daemon logs its own failure, and a test observes a broken daemon
+    /// through the socket rather than through this handle.
+    pub fn spawn<F>(future: F, socket: PathBuf) -> Self
+    where
+        F: std::future::Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let owner = socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/nonexistent"));
+        Self {
+            handle: tokio::spawn(async move {
+                let _ = future.await;
+            }),
+            owner,
+            socket,
+            child: None,
+        }
+    }
+
+    /// Tie an OS process to this test's directory.
+    ///
+    /// `pid` is recorded at spawn, so `Drop` can prove the child is the one
+    /// this test started and refuses to signal anything else — a user's own
+    /// `eixd` can never be touched from here.
+    pub fn spawn_child(child: std::process::Child, socket: PathBuf) -> Self {
+        let expected = child.id();
+        let owner = socket
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("/nonexistent"));
+        Self {
+            handle: tokio::spawn(async {}),
+            owner,
+            socket,
+            child: Some(child).filter(|child| child.id() == expected),
+        }
+    }
+
+    /// Stop the daemon now; `Drop` still does the directory cleanup.
+    pub fn abort(&self) {
+        self.handle.abort();
+    }
+
+    /// True only for a directory this harness created: the name starts with
+    /// `eix-e2e-` and embeds this process's id. `Drop` refuses anything else, so
+    /// a mis-wired path cannot delete a user directory.
+    fn owns(path: &Path) -> bool {
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                name.starts_with("eix-e2e-") && name.contains(&format!("-{}-", std::process::id()))
+            })
+    }
+}
+
+impl Drop for TempDaemon {
+    fn drop(&mut self) {
+        self.handle.abort();
+        if let Some(mut child) = self.child.take() {
+            // `kill` then `wait`: without the wait the pid lingers as a zombie
+            // and the port/socket keeps looking alive to the next test.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if Self::owns(&self.owner) {
+            let _ = std::fs::remove_dir_all(&self.owner);
+        }
+    }
+}
+
+/// Wall-clock budget for one end-to-end test. A hung test becomes one failure
+/// that names it, instead of a build that waits for hours.
+pub const DEFAULT_TEST_LIMIT: Duration = Duration::from_secs(60);
+
+/// The effective limit; `EIX_E2E_TIMEOUT_MS` overrides it so a test can prove
+/// the timeout path in milliseconds.
+pub fn test_limit() -> Duration {
+    std::env::var("EIX_E2E_TIMEOUT_MS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_TEST_LIMIT)
+}
+
+/// Run one test body under [`test_limit`], reporting a timeout by name.
+pub async fn run_test<F>(name: &str, body: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    run_test_with(test_limit(), name, body).await
+}
+
+/// [`run_test`] with an explicit budget, so a test can prove the timeout path
+/// without waiting a minute.
+pub async fn run_test_with<F>(limit: Duration, name: &str, body: F) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = anyhow::Result<()>>,
+{
+    let started = std::time::Instant::now();
+    match tokio::time::timeout(limit, body).await {
+        Ok(result) => result,
+        Err(_) => anyhow::bail!(
+            "test {name} did not finish within {limit:?} (waited {:?})",
+            started.elapsed()
+        ),
+    }
+}
+
+/// A test that panics still stops its daemon and removes its directory: the
+/// guard runs during unwinding, which is the case that once left a daemon
+/// holding the build tree for nearly three hours.
+#[tokio::test]
+async fn a_panicking_test_reaps_its_child_process_and_directory() {
+    let dir = temp_dir("guard-panic");
+    std::fs::create_dir_all(&dir).expect("scratch dir");
+    let socket = dir.join("eix.sock");
+    // A real child process: this is what a leaked daemon looked like — a pid
+    // that outlived the test that started it.
+    let child = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn a stand-in daemon");
+    let pid = child.id();
+    let guard = TempDaemon::spawn_child(child, socket.clone());
+    assert!(
+        Path::new(&format!("/proc/{pid}")).exists(),
+        "child is running"
+    );
+
+    // The guard is dropped by stack unwinding only, which is the case that
+    // once left a daemon holding the build tree for almost three hours.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = guard;
+        panic!("simulated assertion failure");
+    }));
+    assert!(
+        unwound.is_err(),
+        "the panic must propagate to the test harness"
+    );
+
+    // `Drop` kills *and* waits, so the pid disappears rather than lingering as
+    // a zombie (a zombie keeps its `/proc` entry).
+    for _ in 0..200 {
+        if !Path::new(&format!("/proc/{pid}")).exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        !Path::new(&format!("/proc/{pid}")).exists(),
+        "the child process {pid} outlived its test"
+    );
+    assert!(
+        !Path::new(&dir).exists(),
+        "the guard must remove its own directory"
+    );
+}
+
+/// A hung body becomes a named timeout error instead of a build that waits for
+/// hours. The budget is injected so the proof takes milliseconds.
+#[tokio::test]
+async fn a_hung_test_body_turns_into_a_named_timeout() {
+    let started = std::time::Instant::now();
+    let result = run_test_with(Duration::from_millis(50), "hung-fixture", async {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        Ok(())
+    })
+    .await;
+    let error = result.expect_err("a hung body must fail").to_string();
+    assert!(error.contains("hung-fixture"), "{error}");
+    assert!(error.contains("did not finish within"), "{error}");
+    assert!(
+        error.contains("50ms"),
+        "the budget is in the message: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the timeout must fire near its budget: {:?}",
+        started.elapsed()
+    );
+
+    // A body that finishes inside the budget is unaffected.
+    let ok = run_test_with(Duration::from_millis(500), "fast-fixture", async { Ok(()) }).await;
+    assert!(ok.is_ok(), "a short body must pass");
+}
+
 /// Keep the developer's own `~/.config/eix` out of every test.
 ///
 /// The daemon loads skills, commands and agents from the global config
@@ -3489,7 +3702,10 @@ async fn disjoint_task_companion() -> anyhow::Result<(Option<PathBuf>, PathBuf, 
     config.provider_runtime.timeout_secs = 60;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client

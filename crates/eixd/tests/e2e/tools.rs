@@ -4,6 +4,14 @@ use super::*;
 /// limit and ends the turn by returning a normal answer.
 #[tokio::test]
 async fn daemon_has_no_fixed_tool_round_cap() -> anyhow::Result<()> {
+    run_test(
+        "daemon_has_no_fixed_tool_round_cap",
+        daemon_has_no_fixed_tool_round_cap_body(),
+    )
+    .await
+}
+
+async fn daemon_has_no_fixed_tool_round_cap_body() -> anyhow::Result<()> {
     let dir = temp_dir("unlimited");
     std::fs::create_dir_all(&dir)?;
     const ROUNDS: usize = 70;
@@ -30,7 +38,10 @@ async fn daemon_has_no_fixed_tool_round_cap() -> anyhow::Result<()> {
     config.context.workspace_summary = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -73,6 +84,14 @@ async fn daemon_has_no_fixed_tool_round_cap() -> anyhow::Result<()> {
 /// deliberately no hard stop on the daemon side.
 #[tokio::test]
 async fn daemon_stops_a_repeating_tool_batch() -> anyhow::Result<()> {
+    run_test(
+        "daemon_stops_a_repeating_tool_batch",
+        daemon_stops_a_repeating_tool_batch_body(),
+    )
+    .await
+}
+
+async fn daemon_stops_a_repeating_tool_batch_body() -> anyhow::Result<()> {
     let dir = temp_dir("doomloop");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("notes.txt"), "unchanged\n")?;
@@ -99,7 +118,10 @@ async fn daemon_stops_a_repeating_tool_batch() -> anyhow::Result<()> {
     config.context.workspace_summary = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -158,6 +180,14 @@ async fn daemon_stops_a_repeating_tool_batch() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn daemon_reminds_a_model_that_keeps_rereading_the_same_file() -> anyhow::Result<()> {
+    run_test(
+        "daemon_reminds_a_model_that_keeps_rereading_the_same_file",
+        daemon_reminds_a_model_that_keeps_rereading_the_same_file_body(),
+    )
+    .await
+}
+
+async fn daemon_reminds_a_model_that_keeps_rereading_the_same_file_body() -> anyhow::Result<()> {
     let dir = temp_dir("reread");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("notes.txt"), "1\n2\n3\n4\n5\n6\n")?;
@@ -182,7 +212,10 @@ async fn daemon_reminds_a_model_that_keeps_rereading_the_same_file() -> anyhow::
     config.context.workspace_summary = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -240,6 +273,14 @@ async fn daemon_reminds_a_model_that_keeps_rereading_the_same_file() -> anyhow::
 
 #[tokio::test]
 async fn context_info_reports_the_token_ledger() -> anyhow::Result<()> {
+    run_test(
+        "context_info_reports_the_token_ledger",
+        context_info_reports_the_token_ledger_body(),
+    )
+    .await
+}
+
+async fn context_info_reports_the_token_ledger_body() -> anyhow::Result<()> {
     let dir = temp_dir("context-info");
     std::fs::create_dir_all(&dir)?;
 
@@ -255,7 +296,10 @@ async fn context_info_reports_the_token_ledger() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "context", "cwd": dir}))
@@ -311,6 +355,14 @@ async fn context_info_reports_the_token_ledger() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn context_clear_starts_a_fresh_context() -> anyhow::Result<()> {
+    run_test(
+        "context_clear_starts_a_fresh_context",
+        context_clear_starts_a_fresh_context_body(),
+    )
+    .await
+}
+
+async fn context_clear_starts_a_fresh_context_body() -> anyhow::Result<()> {
     let dir = temp_dir("clear");
     std::fs::create_dir_all(&dir)?;
 
@@ -326,7 +378,10 @@ async fn context_clear_starts_a_fresh_context() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -405,6 +460,14 @@ async fn context_clear_starts_a_fresh_context() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
+    run_test(
+        "context_compact_can_generate_a_summary",
+        context_compact_can_generate_a_summary_body(),
+    )
+    .await
+}
+
+async fn context_compact_can_generate_a_summary_body() -> anyhow::Result<()> {
     let dir = temp_dir("compact");
     std::fs::create_dir_all(&dir)?;
 
@@ -420,7 +483,10 @@ async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -512,6 +578,14 @@ async fn context_compact_can_generate_a_summary() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn context_compact_is_accepted_while_a_turn_is_running() -> anyhow::Result<()> {
+    run_test(
+        "context_compact_is_accepted_while_a_turn_is_running",
+        context_compact_is_accepted_while_a_turn_is_running_body(),
+    )
+    .await
+}
+
+async fn context_compact_is_accepted_while_a_turn_is_running_body() -> anyhow::Result<()> {
     let dir = temp_dir("compact-busy");
     std::fs::create_dir_all(&dir)?;
 
@@ -531,7 +605,10 @@ async fn context_compact_is_accepted_while_a_turn_is_running() -> anyhow::Result
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -610,6 +687,14 @@ async fn context_compact_is_accepted_while_a_turn_is_running() -> anyhow::Result
 
 #[tokio::test]
 async fn session_cd_moves_the_workspace() -> anyhow::Result<()> {
+    run_test(
+        "session_cd_moves_the_workspace",
+        session_cd_moves_the_workspace_body(),
+    )
+    .await
+}
+
+async fn session_cd_moves_the_workspace_body() -> anyhow::Result<()> {
     let dir = temp_dir("cd");
     std::fs::create_dir_all(dir.join("sub"))?;
 
@@ -624,7 +709,10 @@ async fn session_cd_moves_the_workspace() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -670,6 +758,14 @@ async fn session_cd_moves_the_workspace() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn models_agents_and_custom_commands_round_trip() -> anyhow::Result<()> {
+    run_test(
+        "models_agents_and_custom_commands_round_trip",
+        models_agents_and_custom_commands_round_trip_body(),
+    )
+    .await
+}
+
+async fn models_agents_and_custom_commands_round_trip_body() -> anyhow::Result<()> {
     let dir = temp_dir("models-agents");
     std::fs::create_dir_all(dir.join(".eix/agents"))?;
     std::fs::create_dir_all(dir.join(".eix/commands"))?;
@@ -709,7 +805,10 @@ async fn models_agents_and_custom_commands_round_trip() -> anyhow::Result<()> {
     );
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -837,6 +936,14 @@ async fn models_agents_and_custom_commands_round_trip() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn stored_api_key_authorizes_provider_requests() -> anyhow::Result<()> {
+    run_test(
+        "stored_api_key_authorizes_provider_requests",
+        stored_api_key_authorizes_provider_requests_body(),
+    )
+    .await
+}
+
+async fn stored_api_key_authorizes_provider_requests_body() -> anyhow::Result<()> {
     let dir = temp_dir("auth-store");
     std::fs::create_dir_all(&dir)?;
 
@@ -856,7 +963,7 @@ async fn stored_api_key_authorizes_provider_requests() -> anyhow::Result<()> {
     eixd::auth::Store::under_data_dir(&data).save_api_key("openai", "sk-from-store")?;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data), socket.clone());
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "auth", "cwd": dir}))

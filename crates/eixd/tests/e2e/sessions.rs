@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn fork_copies_a_prefix_into_a_new_idle_session() -> anyhow::Result<()> {
+    run_test(
+        "fork_copies_a_prefix_into_a_new_idle_session",
+        fork_copies_a_prefix_into_a_new_idle_session_body(),
+    )
+    .await
+}
+
+async fn fork_copies_a_prefix_into_a_new_idle_session_body() -> anyhow::Result<()> {
     let dir = temp_dir("fork");
     std::fs::create_dir_all(&dir)?;
 
@@ -17,7 +25,10 @@ async fn fork_copies_a_prefix_into_a_new_idle_session() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -105,6 +116,14 @@ async fn fork_copies_a_prefix_into_a_new_idle_session() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn recovers_sessions_left_running() -> anyhow::Result<()> {
+    run_test(
+        "recovers_sessions_left_running",
+        recovers_sessions_left_running_body(),
+    )
+    .await
+}
+
+async fn recovers_sessions_left_running_body() -> anyhow::Result<()> {
     let dir = temp_dir("recover");
     let data_dir = dir.join("data");
     std::fs::create_dir_all(&data_dir)?;
@@ -122,7 +141,7 @@ async fn recovers_sessions_left_running() -> anyhow::Result<()> {
     let mut config = Config::default();
     config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), data_dir), socket.clone());
 
     let mut client = connect(&socket).await?;
     let attached: AttachResult = client
@@ -162,6 +181,14 @@ async fn recovers_sessions_left_running() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn rewind_restores_the_workspace_before_a_write() -> anyhow::Result<()> {
+    run_test(
+        "rewind_restores_the_workspace_before_a_write",
+        rewind_restores_the_workspace_before_a_write_body(),
+    )
+    .await
+}
+
+async fn rewind_restores_the_workspace_before_a_write_body() -> anyhow::Result<()> {
     let dir = temp_dir("rewind");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("out.txt"), "before")?;
@@ -180,7 +207,10 @@ async fn rewind_restores_the_workspace_before_a_write() -> anyhow::Result<()> {
     // and the write land in one turn.
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -256,6 +286,14 @@ async fn rewind_restores_the_workspace_before_a_write() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()> {
+    run_test(
+        "worktree_sessions_are_created_forked_and_removed",
+        worktree_sessions_are_created_forked_and_removed_body(),
+    )
+    .await
+}
+
+async fn worktree_sessions_are_created_forked_and_removed_body() -> anyhow::Result<()> {
     let dir = temp_dir("worktree");
     std::fs::create_dir_all(&dir)?;
     let init = git(&dir, &["init", "-q"]);
@@ -275,7 +313,10 @@ async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()
     let mut config = Config::default();
     config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -353,6 +394,14 @@ async fn worktree_sessions_are_created_forked_and_removed() -> anyhow::Result<()
 
 #[tokio::test]
 async fn a_default_fork_shares_the_workspace_and_creates_no_branch() -> anyhow::Result<()> {
+    run_test(
+        "a_default_fork_shares_the_workspace_and_creates_no_branch",
+        a_default_fork_shares_the_workspace_and_creates_no_branch_body(),
+    )
+    .await
+}
+
+async fn a_default_fork_shares_the_workspace_and_creates_no_branch_body() -> anyhow::Result<()> {
     let dir = temp_dir("fork-shared-default");
     std::fs::create_dir_all(&dir)?;
     assert!(git(&dir, &["init", "-q"]).status.success());
@@ -367,7 +416,10 @@ async fn a_default_fork_shares_the_workspace_and_creates_no_branch() -> anyhow::
     let mut config = Config::default();
     config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
 
     let created: SessionResult = client
@@ -403,6 +455,14 @@ async fn a_default_fork_shares_the_workspace_and_creates_no_branch() -> anyhow::
 
 #[tokio::test]
 async fn worktree_create_moves_an_existing_session_once() -> anyhow::Result<()> {
+    run_test(
+        "worktree_create_moves_an_existing_session_once",
+        worktree_create_moves_an_existing_session_once_body(),
+    )
+    .await
+}
+
+async fn worktree_create_moves_an_existing_session_once_body() -> anyhow::Result<()> {
     let dir = temp_dir("worktree-attach");
     std::fs::create_dir_all(&dir)?;
     let init = git(&dir, &["init", "-q"]);
@@ -423,7 +483,10 @@ async fn worktree_create_moves_an_existing_session_once() -> anyhow::Result<()> 
     let mut config = Config::default();
     config.default_provider_mut().base_url = "http://127.0.0.1:1/v1".to_string();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -482,6 +545,14 @@ async fn worktree_create_moves_an_existing_session_once() -> anyhow::Result<()> 
 
 #[tokio::test]
 async fn integration_rebases_tests_and_fast_forwards_the_base_branch() -> anyhow::Result<()> {
+    run_test(
+        "integration_rebases_tests_and_fast_forwards_the_base_branch",
+        integration_rebases_tests_and_fast_forwards_the_base_branch_body(),
+    )
+    .await
+}
+
+async fn integration_rebases_tests_and_fast_forwards_the_base_branch_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-queue");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -520,7 +591,10 @@ async fn integration_rebases_tests_and_fast_forwards_the_base_branch() -> anyhow
     config.integration.test = "echo unit-tests-passed".into();
     config.integration.timeout_secs = 30;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -616,6 +690,14 @@ async fn integration_rebases_tests_and_fast_forwards_the_base_branch() -> anyhow
 
 #[tokio::test]
 async fn ready_recovers_a_stale_rebase_and_records_a_backup() -> anyhow::Result<()> {
+    run_test(
+        "ready_recovers_a_stale_rebase_and_records_a_backup",
+        ready_recovers_a_stale_rebase_and_records_a_backup_body(),
+    )
+    .await
+}
+
+async fn ready_recovers_a_stale_rebase_and_records_a_backup_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-stale-rebase");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -633,7 +715,10 @@ async fn ready_recovers_a_stale_rebase_and_records_a_backup() -> anyhow::Result<
     config.integration.test = "true".into();
     config.integration.timeout_secs = 30;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -697,6 +782,14 @@ async fn ready_recovers_a_stale_rebase_and_records_a_backup() -> anyhow::Result<
 
 #[tokio::test]
 async fn integration_merges_into_the_branch_the_session_started_from() -> anyhow::Result<()> {
+    run_test(
+        "integration_merges_into_the_branch_the_session_started_from",
+        integration_merges_into_the_branch_the_session_started_from_body(),
+    )
+    .await
+}
+
+async fn integration_merges_into_the_branch_the_session_started_from_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-feature-base");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -724,7 +817,10 @@ async fn integration_merges_into_the_branch_the_session_started_from() -> anyhow
     config.integration.test = "true".into();
     config.integration.timeout_secs = 30;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -790,6 +886,14 @@ async fn integration_merges_into_the_branch_the_session_started_from() -> anyhow
 
 #[tokio::test]
 async fn integration_merges_into_a_linked_starting_worktree() -> anyhow::Result<()> {
+    run_test(
+        "integration_merges_into_a_linked_starting_worktree",
+        integration_merges_into_a_linked_starting_worktree_body(),
+    )
+    .await
+}
+
+async fn integration_merges_into_a_linked_starting_worktree_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-linked-base");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -832,7 +936,10 @@ async fn integration_merges_into_a_linked_starting_worktree() -> anyhow::Result<
     config.integration.test = "true".into();
     config.integration.timeout_secs = 30;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -891,6 +998,14 @@ async fn integration_merges_into_a_linked_starting_worktree() -> anyhow::Result<
 
 #[tokio::test]
 async fn integration_missing_test_command_hands_off_to_the_agent() -> anyhow::Result<()> {
+    run_test(
+        "integration_missing_test_command_hands_off_to_the_agent",
+        integration_missing_test_command_hands_off_to_the_agent_body(),
+    )
+    .await
+}
+
+async fn integration_missing_test_command_hands_off_to_the_agent_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-no-test");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -917,7 +1032,10 @@ async fn integration_missing_test_command_hands_off_to_the_agent() -> anyhow::Re
     config.default_provider_mut().api_key = None;
     config.provider_runtime.timeout_secs = 30;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -1000,6 +1118,14 @@ async fn integration_missing_test_command_hands_off_to_the_agent() -> anyhow::Re
 
 #[tokio::test]
 async fn integration_pending_repair_resumes_when_idle() -> anyhow::Result<()> {
+    run_test(
+        "integration_pending_repair_resumes_when_idle",
+        integration_pending_repair_resumes_when_idle_body(),
+    )
+    .await
+}
+
+async fn integration_pending_repair_resumes_when_idle_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-resume-repair");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -1027,7 +1153,10 @@ async fn integration_pending_repair_resumes_when_idle() -> anyhow::Result<()> {
     config.provider_runtime.timeout_secs = 30;
     let data = root.join("data");
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data.clone()));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), data.clone()),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -1091,6 +1220,14 @@ async fn integration_pending_repair_resumes_when_idle() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn integration_failure_retries_and_continue_requeues() -> anyhow::Result<()> {
+    run_test(
+        "integration_failure_retries_and_continue_requeues",
+        integration_failure_retries_and_continue_requeues_body(),
+    )
+    .await
+}
+
+async fn integration_failure_retries_and_continue_requeues_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-retry");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -1110,7 +1247,10 @@ async fn integration_failure_retries_and_continue_requeues() -> anyhow::Result<(
     config.integration.pause_after = 1;
     config.integration.notify_after = 0;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -1185,6 +1325,14 @@ async fn integration_failure_retries_and_continue_requeues() -> anyhow::Result<(
 
 #[tokio::test]
 async fn integration_conflict_retries_when_repair_is_disabled() -> anyhow::Result<()> {
+    run_test(
+        "integration_conflict_retries_when_repair_is_disabled",
+        integration_conflict_retries_when_repair_is_disabled_body(),
+    )
+    .await
+}
+
+async fn integration_conflict_retries_when_repair_is_disabled_body() -> anyhow::Result<()> {
     let root = temp_dir("integration-conflict");
     let dir = root.join("repo");
     std::fs::create_dir_all(&dir)?;
@@ -1200,7 +1348,10 @@ async fn integration_conflict_retries_when_repair_is_disabled() -> anyhow::Resul
     config.integration.test = "true".into();
     config.integration.conflict_repair = false;
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), root.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), root.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client

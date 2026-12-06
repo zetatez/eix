@@ -2,6 +2,14 @@ use super::*;
 
 #[tokio::test]
 async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
+    run_test(
+        "tcp_attach_requires_the_configured_token",
+        tcp_attach_requires_the_configured_token_body(),
+    )
+    .await
+}
+
+async fn tcp_attach_requires_the_configured_token_body() -> anyhow::Result<()> {
     let dir = temp_dir("remote");
     std::fs::create_dir_all(&dir)?;
     // Reserve an ephemeral port, then let the daemon take it.
@@ -19,7 +27,10 @@ async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
     config.server.token = Some("s3cret".to_string());
     config.load_cwd = dir.clone();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     // The local Unix socket stays trusted and needs no token.
     let mut unix = connect(&socket).await?;
@@ -166,6 +177,14 @@ async fn tcp_attach_requires_the_configured_token() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn remote_worktree_cannot_escape_the_workspace() -> anyhow::Result<()> {
+    run_test(
+        "remote_worktree_cannot_escape_the_workspace",
+        remote_worktree_cannot_escape_the_workspace_body(),
+    )
+    .await
+}
+
+async fn remote_worktree_cannot_escape_the_workspace_body() -> anyhow::Result<()> {
     let root = temp_dir("remote-worktree");
     let repo = root.join("repo");
     let workspace = repo.join("workspace");
@@ -184,7 +203,7 @@ async fn remote_worktree_cannot_escape_the_workspace() -> anyhow::Result<()> {
     config.server.token = Some("worktree-secret".to_string());
     config.load_cwd = workspace.clone();
     let socket = root.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket, root.join("data")));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), root.join("data")), socket);
 
     let mut raw = RawTcp::connect(&addr).await?;
     raw.send("auth", json!({"token": "worktree-secret"}))
@@ -227,6 +246,14 @@ fn free_port() -> std::io::Result<String> {
 /// grants it, and the workspace fence is unchanged either way.
 #[tokio::test]
 async fn remote_full_is_refused_by_default() -> anyhow::Result<()> {
+    run_test(
+        "remote_full_is_refused_by_default",
+        remote_full_is_refused_by_default_body(),
+    )
+    .await
+}
+
+async fn remote_full_is_refused_by_default_body() -> anyhow::Result<()> {
     let dir = temp_dir("remote-full-default");
     std::fs::create_dir_all(&dir)?;
     let addr = free_port()?;
@@ -237,7 +264,10 @@ async fn remote_full_is_refused_by_default() -> anyhow::Result<()> {
     config.server.token = Some("worktree-secret".to_string());
     config.load_cwd = dir.clone();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut raw = RawTcp::connect(&addr).await?;
     raw.send_until_response("auth", json!({"token": "worktree-secret"}))
@@ -301,6 +331,15 @@ async fn remote_full_is_refused_by_default() -> anyhow::Result<()> {
 /// client may use `full`; every other remote fence is unchanged.
 #[tokio::test]
 async fn remote_full_granted_lets_an_authenticated_client_use_full_mode() -> anyhow::Result<()> {
+    run_test(
+        "remote_full_granted_lets_an_authenticated_client_use_full_mode",
+        remote_full_granted_lets_an_authenticated_client_use_full_mode_body(),
+    )
+    .await
+}
+
+async fn remote_full_granted_lets_an_authenticated_client_use_full_mode_body() -> anyhow::Result<()>
+{
     let dir = temp_dir("remote-full-granted");
     std::fs::create_dir_all(&dir)?;
     let workspace = dir.join("ws");
@@ -314,7 +353,7 @@ async fn remote_full_granted_lets_an_authenticated_client_use_full_mode() -> any
     config.server.remote_full = true;
     config.load_cwd = workspace.clone();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket, dir.join("data")));
+    let daemon = TempDaemon::spawn(eixd::run(config, socket.clone(), dir.join("data")), socket);
 
     let mut raw = RawTcp::connect(&addr).await?;
     let auth = raw
@@ -369,6 +408,14 @@ async fn remote_full_granted_lets_an_authenticated_client_use_full_mode() -> any
 
 #[tokio::test]
 async fn session_subscribe_filters_broadcasts_per_connection() -> anyhow::Result<()> {
+    run_test(
+        "session_subscribe_filters_broadcasts_per_connection",
+        session_subscribe_filters_broadcasts_per_connection_body(),
+    )
+    .await
+}
+
+async fn session_subscribe_filters_broadcasts_per_connection_body() -> anyhow::Result<()> {
     let dir = temp_dir("subscribe");
     std::fs::create_dir_all(&dir)?;
 
@@ -385,7 +432,10 @@ async fn session_subscribe_filters_broadcasts_per_connection() -> anyhow::Result
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir.clone()));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), data_dir.clone()),
+        socket.clone(),
+    );
 
     // Create the two sessions on one connection, then open a second one that
     // only subscribes to `a` (a fresh connection has no backlog).
@@ -461,6 +511,14 @@ async fn session_subscribe_filters_broadcasts_per_connection() -> anyhow::Result
 
 #[tokio::test]
 async fn drafts_round_trip_and_clear() -> anyhow::Result<()> {
+    run_test(
+        "drafts_round_trip_and_clear",
+        drafts_round_trip_and_clear_body(),
+    )
+    .await
+}
+
+async fn drafts_round_trip_and_clear_body() -> anyhow::Result<()> {
     let dir = temp_dir("draft");
     std::fs::create_dir_all(&dir)?;
 
@@ -476,7 +534,10 @@ async fn drafts_round_trip_and_clear() -> anyhow::Result<()> {
 
     let socket = dir.join("eix.sock");
     let data_dir = dir.join("data");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), data_dir.clone()));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), data_dir.clone()),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -528,6 +589,14 @@ async fn drafts_round_trip_and_clear() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn spawn_agent_runs_a_child_and_returns_its_answer() -> anyhow::Result<()> {
+    run_test(
+        "spawn_agent_runs_a_child_and_returns_its_answer",
+        spawn_agent_runs_a_child_and_returns_its_answer_body(),
+    )
+    .await
+}
+
+async fn spawn_agent_runs_a_child_and_returns_its_answer_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent");
     std::fs::create_dir_all(&dir)?;
 
@@ -543,7 +612,10 @@ async fn spawn_agent_runs_a_child_and_returns_its_answer() -> anyhow::Result<()>
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -639,6 +711,14 @@ async fn spawn_agent_runs_a_child_and_returns_its_answer() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn subagent_approval_is_forwarded_to_the_parent_card() -> anyhow::Result<()> {
+    run_test(
+        "subagent_approval_is_forwarded_to_the_parent_card",
+        subagent_approval_is_forwarded_to_the_parent_card_body(),
+    )
+    .await
+}
+
+async fn subagent_approval_is_forwarded_to_the_parent_card_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent-approval");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("a.txt"), "keep\n")?;
@@ -660,7 +740,10 @@ async fn subagent_approval_is_forwarded_to_the_parent_card() -> anyhow::Result<(
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -751,6 +834,14 @@ async fn subagent_approval_is_forwarded_to_the_parent_card() -> anyhow::Result<(
 
 #[tokio::test]
 async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card() -> anyhow::Result<()> {
+    run_test(
+        "subagent_approvals_queue_one_at_a_time_on_the_parent_card",
+        subagent_approvals_queue_one_at_a_time_on_the_parent_card_body(),
+    )
+    .await
+}
+
+async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent-approval-queue");
     std::fs::create_dir_all(&dir)?;
     std::fs::write(dir.join("one.txt"), "one\n")?;
@@ -771,7 +862,10 @@ async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card() -> anyhow::
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request(
@@ -903,6 +997,14 @@ async fn subagent_approvals_queue_one_at_a_time_on_the_parent_card() -> anyhow::
 
 #[tokio::test]
 async fn subagent_cannot_ask_the_user_a_question() -> anyhow::Result<()> {
+    run_test(
+        "subagent_cannot_ask_the_user_a_question",
+        subagent_cannot_ask_the_user_a_question_body(),
+    )
+    .await
+}
+
+async fn subagent_cannot_ask_the_user_a_question_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent-question");
     std::fs::create_dir_all(&dir)?;
 
@@ -920,7 +1022,10 @@ async fn subagent_cannot_ask_the_user_a_question() -> anyhow::Result<()> {
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "parent", "cwd": dir}))
@@ -983,6 +1088,14 @@ async fn subagent_cannot_ask_the_user_a_question() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn subagent_writes_to_the_same_file_take_the_lock_one_at_a_time() -> anyhow::Result<()> {
+    run_test(
+        "subagent_writes_to_the_same_file_take_the_lock_one_at_a_time",
+        subagent_writes_to_the_same_file_take_the_lock_one_at_a_time_body(),
+    )
+    .await
+}
+
+async fn subagent_writes_to_the_same_file_take_the_lock_one_at_a_time_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent-write-lock");
     std::fs::create_dir_all(&dir)?;
 
@@ -1000,7 +1113,10 @@ async fn subagent_writes_to_the_same_file_take_the_lock_one_at_a_time() -> anyho
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "parent", "cwd": dir}))
@@ -1063,6 +1179,14 @@ async fn subagent_writes_to_the_same_file_take_the_lock_one_at_a_time() -> anyho
 
 #[tokio::test]
 async fn subagents_start_after_writes_and_overlap_trailing_reads() -> anyhow::Result<()> {
+    run_test(
+        "subagents_start_after_writes_and_overlap_trailing_reads",
+        subagents_start_after_writes_and_overlap_trailing_reads_body(),
+    )
+    .await
+}
+
+async fn subagents_start_after_writes_and_overlap_trailing_reads_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent-early");
     std::fs::create_dir_all(&dir)?;
 
@@ -1106,7 +1230,10 @@ async fn subagents_start_after_writes_and_overlap_trailing_reads() -> anyhow::Re
     config.context.auto_compact = false;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
         .request("session.create", json!({"name": "parent", "cwd": dir}))
@@ -1173,6 +1300,14 @@ async fn subagents_start_after_writes_and_overlap_trailing_reads() -> anyhow::Re
 
 #[tokio::test]
 async fn cancelling_the_parent_stops_a_running_sub_agent() -> anyhow::Result<()> {
+    run_test(
+        "cancelling_the_parent_stops_a_running_sub_agent",
+        cancelling_the_parent_stops_a_running_sub_agent_body(),
+    )
+    .await
+}
+
+async fn cancelling_the_parent_stops_a_running_sub_agent_body() -> anyhow::Result<()> {
     let dir = temp_dir("agent-cancel");
     std::fs::create_dir_all(&dir)?;
 
@@ -1187,7 +1322,10 @@ async fn cancelling_the_parent_stops_a_running_sub_agent() -> anyhow::Result<()>
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -1271,6 +1409,14 @@ async fn cancelling_the_parent_stops_a_running_sub_agent() -> anyhow::Result<()>
 
 #[tokio::test]
 async fn request_user_input_blocks_the_turn_until_the_user_answers() -> anyhow::Result<()> {
+    run_test(
+        "request_user_input_blocks_the_turn_until_the_user_answers",
+        request_user_input_blocks_the_turn_until_the_user_answers_body(),
+    )
+    .await
+}
+
+async fn request_user_input_blocks_the_turn_until_the_user_answers_body() -> anyhow::Result<()> {
     let dir = temp_dir("ask");
     std::fs::create_dir_all(&dir)?;
 
@@ -1286,7 +1432,10 @@ async fn request_user_input_blocks_the_turn_until_the_user_answers() -> anyhow::
     config.provider_runtime.timeout_secs = 30;
 
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -1419,6 +1568,14 @@ async fn request_user_input_blocks_the_turn_until_the_user_answers() -> anyhow::
 
 #[tokio::test]
 async fn picker_query_lists_workspace_files() -> anyhow::Result<()> {
+    run_test(
+        "picker_query_lists_workspace_files",
+        picker_query_lists_workspace_files_body(),
+    )
+    .await
+}
+
+async fn picker_query_lists_workspace_files_body() -> anyhow::Result<()> {
     let dir = temp_dir("picker-files");
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(workspace.join("src"))?;
@@ -1432,7 +1589,10 @@ async fn picker_query_lists_workspace_files() -> anyhow::Result<()> {
 
     let config = Config::default();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
@@ -1533,6 +1693,14 @@ async fn picker_query_lists_workspace_files() -> anyhow::Result<()> {
 
 #[tokio::test]
 async fn picker_query_lists_git_worktrees_and_branches() -> anyhow::Result<()> {
+    run_test(
+        "picker_query_lists_git_worktrees_and_branches",
+        picker_query_lists_git_worktrees_and_branches_body(),
+    )
+    .await
+}
+
+async fn picker_query_lists_git_worktrees_and_branches_body() -> anyhow::Result<()> {
     let dir = temp_dir("picker-git");
     let workspace = dir.join("workspace");
     std::fs::create_dir_all(&workspace)?;
@@ -1569,7 +1737,10 @@ async fn picker_query_lists_git_worktrees_and_branches() -> anyhow::Result<()> {
 
     let config = Config::default();
     let socket = dir.join("eix.sock");
-    let daemon = tokio::spawn(eixd::run(config, socket.clone(), dir.join("data")));
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
 
     let mut client = connect(&socket).await?;
     let created: SessionResult = client
