@@ -9,77 +9,24 @@
 //! probes. Display math, diagrams and image attachments then fall back to the
 //! character grid in [`super::math`].
 //!
-//! The desktop module defines the same items in `math_image.rs`; keep the two
-//! in step when a caller starts using a new entry point.
+//! The types and the viewport bookkeeping are shared with `math_image.rs`
+//! through [`super::math_image_shared`], so only the entry points below differ
+//! between the two builds.
 
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use eix_core::config::{ImagesConfig, MathConfig, MermaidConfig};
 use ratatui::style::Color;
 
-/// An image the active terminal cannot paint. Callers only ever reserve cells
-/// from it, and every constructor here returns `None`, so it is a placeholder
-/// for the shared shape rather than a value that gets drawn.
-#[derive(Clone)]
-pub struct MathImage {
-    pub cols: u16,
-    pub rows: u16,
-}
-
-/// Which external rasterizer produces an image. Only used to key pending work,
-/// which is never queued on Android.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    Latex,
-    Mermaid,
-}
-
-/// One image pinned to a rendered transcript line.
-#[derive(Clone)]
-pub struct Placement {
-    pub line: usize,
-    pub column: u16,
-    pub image: MathImage,
-}
-
-/// A formula waiting for its PNG. Never queued on Android, but the transcript
-/// still builds these values, so the fields mirror the desktop module.
-#[derive(Clone, Debug)]
-pub struct Pending {
-    pub kind: Kind,
-    pub line: usize,
-    pub source: String,
-    pub width: usize,
-    pub color: Option<Color>,
-    pub inline: bool,
-}
-
-/// Background work ordering.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Priority {
-    Visible,
-    /// Never queued here, since no work is started at all; kept so the enum
-    /// matches the desktop module.
-    #[allow(dead_code)]
-    Prewarm,
-}
-
-/// Why image rendering is on or off. Exposed to the status bar and `/math`.
-#[derive(Clone)]
-pub struct Status {
-    pub enabled: bool,
-    pub protocol: String,
-    pub reason: Option<String>,
-    pub dpi: u32,
-    pub last_error: Option<String>,
-}
+pub use super::math_image_shared::{
+    set_viewport_rows, viewport_rows, Kind, MathImage, Pending, Placement, Priority, Status,
+};
 
 const NO_PROTOCOL: &str = "android build has no terminal graphics protocol";
 
 static RAW_SOURCE: AtomicBool = AtomicBool::new(false);
-static VIEWPORT_ROWS: AtomicU16 = AtomicU16::new(0);
 static STATUS: Mutex<Option<Status>> = Mutex::new(None);
 
 /// Probe the terminal and apply `[math]`, `[images]` and `[mermaid]` settings.
@@ -213,18 +160,3 @@ pub fn displayable(
 pub fn request(_kind: Kind, _source: &str, _inline: bool, _priority: Priority) {}
 
 pub fn prewarm() {}
-
-pub fn set_viewport_rows(rows: usize) {
-    VIEWPORT_ROWS.store(rows.min(u16::MAX as usize) as u16, Ordering::Relaxed);
-}
-
-/// Quantize a pane height for use as a thumbnail row budget, matching the
-/// desktop module so layout math is identical on both builds.
-pub fn viewport_rows(rows: usize) -> usize {
-    let rows = rows.max(1);
-    if rows < 4 {
-        rows
-    } else {
-        rows - rows % 4
-    }
-}

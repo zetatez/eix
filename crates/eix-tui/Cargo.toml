@@ -24,9 +24,7 @@ ratatui = { workspace = true, default-features = false, features = [
     "layout-cache",
     "macros",
 ] }
-image = { workspace = true }
 reqwest = { workspace = true, features = ["blocking"] }
-sha2 = { workspace = true }
 crossterm = { workspace = true, features = ["event-stream"] }
 futures-util = { workspace = true }
 tokio = { workspace = true }
@@ -42,6 +40,10 @@ libc = { workspace = true }
 
 # The graphics protocols ride on shared memory that rustix does not expose on
 # Android, so the crate cannot even be compiled there. The TUI then keeps the
-# character-grid math fallback; see `tui/math_image_android.rs`.
+# character-grid math fallback; see `tui/math_image_android.rs`. `image` and
+# `sha2` only decode the PNGs and digest the cache keys that fallback never
+# produces, so they leave the graph with the protocols.
 [target.'cfg(not(target_os = "android"))'.dependencies]
+image = { workspace = true }
 ratatui-image = { workspace = true }
+sha2 = { workspace = true }

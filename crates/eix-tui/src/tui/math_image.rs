@@ -25,7 +25,7 @@ use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
@@ -38,21 +38,16 @@ use ratatui::style::Color;
 #[cfg(unix)]
 use ratatui_image::picker::cap_parser::{Parser, QueryStdioOptions, Response};
 use ratatui_image::picker::{Picker, ProtocolType};
-use ratatui_image::protocol::Protocol;
 #[cfg(unix)]
 use ratatui_image::FontSize;
 use ratatui_image::{FilterType, Resize};
 use sha2::{Digest, Sha256};
 use std::process::Stdio;
 
-/// An image encoded for the active terminal protocol. Despite the name it is
-/// also used for user attachments and `view_image` thumbnails, not only math.
-#[derive(Clone)]
-pub struct MathImage {
-    pub protocol: Arc<Protocol>,
-    pub cols: u16,
-    pub rows: u16,
-}
+use super::math_image_shared::VIEWPORT_ROWS;
+pub use super::math_image_shared::{
+    set_viewport_rows, viewport_rows, Kind, MathImage, Pending, Placement, Priority, Status,
+};
 
 /// Paint an encoded image over the cells its placeholder reserved. Clipping
 /// keeps a scrolled image inside the pane that owns it.
@@ -61,48 +56,6 @@ pub fn paint(frame: &mut ratatui::Frame<'_>, rect: ratatui::layout::Rect, image:
         ratatui_image::Image::new(&image.protocol).allow_clipping(true),
         rect,
     );
-}
-
-/// Which external tool produces the PNG for a source string. Both kinds share
-/// the worker pool, the on-disk cache and the pending/relayout protocol; only
-/// the rasterizer differs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Kind {
-    /// `latex` + `dvipng`, with the `xelatex` fallback.
-    Latex,
-    /// `mmdc` (mermaid-cli) rendering a `mermaid` fenced block.
-    Mermaid,
-}
-
-/// One image pinned to a rendered transcript line. `line` is relative to the
-/// block that produced it; `column` is the first cell of the image.
-#[derive(Clone)]
-pub struct Placement {
-    pub line: usize,
-    pub column: u16,
-    pub image: MathImage,
-}
-
-/// A formula waiting for its PNG. The transcript keeps these so the viewport
-/// can request renders and notice when an image becomes available.
-#[derive(Clone, Debug)]
-pub struct Pending {
-    pub kind: Kind,
-    pub line: usize,
-    pub source: String,
-    pub width: usize,
-    pub color: Option<Color>,
-    /// Inline images are scaled to a single row; display math keeps its own
-    /// vertical size.
-    pub inline: bool,
-}
-
-/// Background work ordering. Formulas inside or near the viewport go first;
-/// the rest is warmed after the first frame.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Priority {
-    Visible,
-    Prewarm,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -272,18 +225,6 @@ impl Default for Settings {
             &MermaidConfig::default(),
         )
     }
-}
-
-/// Why image rendering is on or off. Exposed to the status bar and `/math`.
-#[derive(Clone)]
-pub struct Status {
-    pub enabled: bool,
-    /// `kitty`, `sixel`, `iterm2`, or `off`.
-    pub protocol: String,
-    /// Set when images are disabled or detection failed.
-    pub reason: Option<String>,
-    pub dpi: u32,
-    pub last_error: Option<String>,
 }
 
 struct Job {
@@ -1185,30 +1126,6 @@ fn fit_within(width: u32, height: u32, box_w: u32, box_h: u32) -> (u32, u32) {
         ((f64::from(height) * scale).round() as u32).clamp(1, box_h.max(1)),
     )
 }
-/// Rows the focused pane can currently show. The viewport sets this on every
-/// frame so a tall image is scaled to the space it actually has instead of to
-/// a fixed cap, and a short pane never reserves rows it cannot display.
-static VIEWPORT_ROWS: AtomicU16 = AtomicU16::new(0);
-
-pub fn set_viewport_rows(rows: usize) {
-    VIEWPORT_ROWS.store(rows.min(u16::MAX as usize) as u16, Ordering::Relaxed);
-}
-
-/// Quantize a pane height for use as a thumbnail row budget. The prompt box
-/// grows with the draft, so an exact height would re-render the whole
-/// transcript (and re-decode every thumbnail) each time the draft crosses a
-/// row boundary.
-pub fn viewport_rows(rows: usize) -> usize {
-    let rows = rows.max(1);
-    // Tiny viewports keep their exact height: rounding a 3-row pane down to a
-    // 1-row image budget would make thumbnails useless there.
-    if rows < 4 {
-        rows
-    } else {
-        rows - rows % 4
-    }
-}
-
 /// Row budget for a thumbnail: an explicit cap wins, otherwise the pane height,
 /// otherwise the fixed default.
 fn row_budget_for(max_rows: Option<u16>, viewport: u16) -> u16 {
@@ -2800,17 +2717,6 @@ mod tests {
         let (cols, rows) = layout_size(100, 100, 110, row_budget_for(None, 24).into(), 0.0, 0.0)
             .expect("thumbnail fits");
         assert_eq!((cols, rows), (24, 24));
-    }
-
-    /// The row budget is quantized so a draft growing the prompt by one row
-    /// does not invalidate the cached transcript.
-    #[test]
-    fn viewport_rows_are_quantized() {
-        assert_eq!(viewport_rows(0), 1);
-        assert_eq!(viewport_rows(3), 3);
-        assert_eq!(viewport_rows(4), 4);
-        assert_eq!(viewport_rows(5), 4);
-        assert_eq!(viewport_rows(41), 40);
     }
 
     /// An oversized photo is shrunk to the pane's pixel box before the

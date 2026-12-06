@@ -17,6 +17,7 @@ mod math_image;
 #[cfg(target_os = "android")]
 #[path = "math_image_android.rs"]
 mod math_image;
+mod math_image_shared;
 pub(crate) mod net;
 mod prefs;
 mod syntax;
