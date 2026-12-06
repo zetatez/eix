@@ -684,6 +684,14 @@ struct SessionView {
     /// Whether `text_lines` matches the current history and tail. It is rebuilt
     /// lazily for search, copy and click-to-fold.
     text_lines_valid: bool,
+    /// Bumped whenever `text_lines` is rebuilt. Search results key on it, so a
+    /// cached hit list can never outlive the text it was computed from.
+    text_lines_rev: u64,
+    /// Bounded per-query search cache (hits plus lower-cased lines).
+    search_cache: SearchCache,
+    /// Full transcript scans this pane has run. Tests assert that a repeated
+    /// query does not increment it.
+    search_scans: u64,
     /// Older stored events exist before the first loaded event.
     history_has_more: bool,
     /// A history request is in flight.
@@ -747,6 +755,9 @@ impl SessionView {
             tail_key: None,
             line_count: 0,
             text_lines_valid: true,
+            text_lines_rev: 0,
+            search_cache: SearchCache::default(),
+            search_scans: 0,
             history_has_more: false,
             history_loading: false,
             history_jump: None,
@@ -1118,6 +1129,7 @@ impl SessionView {
         self.links = links;
         self.code_copies = copies;
         self.text_lines_valid = true;
+        self.text_lines_rev = self.text_lines_rev.wrapping_add(1);
     }
 
     /// Queued prompt index rendered on `line`, if that row belongs to one.
@@ -2580,6 +2592,89 @@ struct TranscriptSearch {
     current: usize,
     /// Search direction; used only for status text.
     forward: bool,
+}
+
+/// How many distinct queries one pane remembers. A user cycles between a
+/// handful of searches; past that the oldest entry is evicted.
+const SEARCH_CACHE_QUERIES: usize = 8;
+
+/// One cached query: the hit positions for a session, query and text revision.
+struct SearchEntry {
+    session_id: String,
+    query: String,
+    rev: u64,
+    hits: Rc<Vec<usize>>,
+}
+
+/// Bounded per-query search cache.
+///
+/// `/`, `n` and `N` used to lower-case and scan the whole transcript every
+/// time. The key carries the session, the query and `text_lines_rev`, so a hit
+/// can never outlive the text it was computed from. The lower-cased copy is
+/// held once per `(session, rev)` and replaced when the text changes, so it
+/// does not accumulate a copy per query.
+#[derive(Default)]
+struct SearchCache {
+    /// `(session, rev)` the lower-cased lines below belong to.
+    lowered_key: Option<(String, u64)>,
+    lowered: Option<Rc<Vec<String>>>,
+    entries: VecDeque<SearchEntry>,
+}
+
+impl SearchCache {
+    /// Hits for `query`, or `None` when they still have to be computed.
+    fn lookup(&mut self, session_id: &str, query: &str, rev: u64) -> Option<Rc<Vec<usize>>> {
+        let index = self.entries.iter().position(|entry| {
+            entry.session_id == session_id && entry.query == query && entry.rev == rev
+        })?;
+        let entry = self.entries.remove(index).expect("position just found");
+        let hits = Rc::clone(&entry.hits);
+        self.entries.push_back(entry);
+        Some(hits)
+    }
+
+    /// Compute and store the hits for `query`, evicting the oldest entry.
+    fn store(
+        &mut self,
+        session_id: &str,
+        query: &str,
+        rev: u64,
+        lines: &[String],
+    ) -> Rc<Vec<usize>> {
+        let lowered = match &self.lowered_key {
+            Some((session, cached_rev)) if session == session_id && *cached_rev == rev => {
+                Rc::clone(self.lowered.as_ref().expect("key set with the lines"))
+            }
+            _ => {
+                let lowered = Rc::new(lines.iter().map(|line| line.to_lowercase()).collect());
+                self.lowered_key = Some((session_id.to_string(), rev));
+                self.lowered = Some(Rc::clone(&lowered));
+                lowered
+            }
+        };
+        let hits = Rc::new(
+            lowered
+                .iter()
+                .enumerate()
+                .filter_map(|(line, text)| text.contains(query).then_some(line))
+                .collect(),
+        );
+        self.entries.push_back(SearchEntry {
+            session_id: session_id.to_string(),
+            query: query.to_string(),
+            rev,
+            hits: Rc::clone(&hits),
+        });
+        while self.entries.len() > SEARCH_CACHE_QUERIES {
+            self.entries.pop_front();
+        }
+        hits
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Horizontal layout keeps the first pane plus this many following panes visible.
