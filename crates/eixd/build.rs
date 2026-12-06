@@ -10,10 +10,42 @@ fn main() {
         .map(|lines| if lines.is_empty() { "0" } else { "1" })
         .unwrap_or("0");
     let date = eix_build_date();
-    println!("cargo:rerun-if-changed=../../.git/HEAD");
+    for path in git_watch_paths() {
+        println!("cargo:rerun-if-changed={path}");
+    }
     println!("cargo:rustc-env=EIX_BUILD_SHA={sha}");
     println!("cargo:rustc-env=EIX_BUILD_DIRTY={dirty}");
     println!("cargo:rustc-env=EIX_BUILD_DATE={date}");
+}
+
+/// The files whose contents decide the sha, so a commit reruns this script.
+///
+/// `.git/HEAD` alone is not enough: on a normal checkout it is the constant
+/// line `ref: refs/heads/<branch>`, and a commit rewrites the branch ref (or
+/// `packed-refs` in a freshly cloned tree) instead. Cargo only reruns a build
+/// script whose listed file changed, so the binary kept whatever sha it was
+/// first built with.
+fn git_watch_paths() -> Vec<String> {
+    let mut paths: Vec<String> = ["HEAD", "packed-refs"]
+        .into_iter()
+        .filter_map(|name| command("git", &["rev-parse", "--git-path", name]))
+        .collect();
+    let loose = command("git", &["symbolic-ref", "-q", "HEAD"])
+        .and_then(|branch| command("git", &["rev-parse", "--git-path", &branch]));
+    if let Some(loose) = loose {
+        // A branch that is still packed has no loose ref file yet. Watch the
+        // directory it would appear in instead: creating the entry updates
+        // that directory, and cargo reruns when a listed path is missing.
+        let dir = std::path::Path::new(&loose)
+            .parent()
+            .map(|dir| dir.to_owned());
+        let exists = std::path::Path::new(&loose).exists();
+        paths.push(match (dir, exists) {
+            (Some(dir), false) => dir.to_string_lossy().into_owned(),
+            _ => loose,
+        });
+    }
+    paths
 }
 
 fn command(program: &str, args: &[&str]) -> Option<String> {
