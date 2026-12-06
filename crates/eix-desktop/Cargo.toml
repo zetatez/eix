@@ -13,7 +13,6 @@ anyhow = { workspace = true }
 arboard = "3"
 base64 = { workspace = true }
 eix-core = { path = "../eix-core" }
-eix-tui = { path = "../eix-tui" }
 image = { workspace = true }
 latex-rust = { version = "2.1", features = ["png"] }
 syntect = { workspace = true }

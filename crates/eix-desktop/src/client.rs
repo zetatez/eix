@@ -34,7 +34,13 @@ pub struct Requester {
     out: mpsc::UnboundedSender<Vec<u8>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>>,
     next_id: Arc<AtomicU64>,
+    /// How long one request waits for its response. Injectable so a test can
+    /// observe the timeout path without waiting a minute.
+    timeout: Duration,
 }
+
+/// Wall-clock budget for one request, matching the TUI's behaviour.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 impl Requester {
     /// The pending map, usable even after a panic poisoned the mutex.
@@ -49,9 +55,9 @@ impl Requester {
     }
 
     pub async fn connect(endpoint: &Endpoint) -> Result<(Self, mpsc::UnboundedReceiver<NetEvent>)> {
-        // The TUI owns the one connect path: Unix socket, Windows named pipe
-        // and TCP all resolve through the shared transport there.
-        let (read, write) = eix_tui::client::connect_stream(endpoint).await?;
+        // One connect path for every frontend: Unix socket, Windows named pipe
+        // and TCP all resolve through `eix-core`.
+        let (read, write) = eix_core::transport::frontend::connect_stream(endpoint).await?;
 
         let (out_tx, out_rx) = mpsc::unbounded_channel();
         tokio::spawn(writer_loop(write, out_rx));
@@ -65,6 +71,7 @@ impl Requester {
             out: out_tx,
             pending,
             next_id: Arc::new(AtomicU64::new(1)),
+            timeout: REQUEST_TIMEOUT,
         };
         if let Some(token) = endpoint.token() {
             let value = requester.request("auth", json!({ "token": token })).await?;
@@ -87,10 +94,16 @@ impl Requester {
             bail!("daemon connection closed");
         }
 
-        let response = match tokio::time::timeout(Duration::from_secs(60), rx).await {
+        let response = match tokio::time::timeout(self.timeout, rx).await {
             Ok(Ok(response)) => response,
             Ok(Err(_)) => bail!("daemon connection closed while waiting for {method}"),
-            Err(_) => bail!("daemon did not answer {method} within 60s"),
+            Err(_) => {
+                // A timed-out request must not stay registered: nobody will
+                // receive the answer, and a silent daemon would grow the map
+                // without bound.
+                self.pending_lock().remove(&id);
+                bail!("daemon did not answer {method} within {:?}", self.timeout)
+            }
         };
         if let Some(error) = response.error {
             bail!("{}: {}", error.code, error.message);
@@ -173,8 +186,9 @@ pub async fn ensure_endpoint(
     config: Option<&Path>,
 ) -> Result<()> {
     // One implementation, shared with the TUI: endpoint resolution, the
-    // platform transport, the daemon launch and the retry loop all live there.
-    eix_tui::client::ensure_endpoint(endpoint, data_dir, config).await
+    // platform transport, the daemon launch and the retry loop all live in
+    // `eix-core`, so this crate does not depend on the TUI.
+    eix_core::transport::frontend::ensure_endpoint(endpoint, data_dir, config).await
 }
 
 #[cfg(test)]
@@ -186,6 +200,7 @@ mod tests {
             out,
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
+            timeout: REQUEST_TIMEOUT,
         }
     }
 
@@ -223,5 +238,77 @@ mod tests {
             format!("{second:#}").contains("daemon connection closed"),
             "{second:#}"
         );
+    }
+
+    /// A socket that is not there is a readable error naming the path, not a
+    /// panic and not a hang.
+    #[tokio::test]
+    async fn a_missing_socket_is_reported_with_its_path() {
+        let path = std::env::temp_dir().join(format!(
+            "eix-no-such-socket-{}-{}.sock",
+            std::process::id(),
+            line!()
+        ));
+        assert!(!path.exists(), "the fixture path must not exist");
+
+        // `connect_stream` returns boxed trait objects, which are not `Debug`,
+        // so the failure is matched rather than unwrapped.
+        match eix_core::transport::frontend::connect_stream(&Endpoint::Unix(path.clone())).await {
+            Ok(_) => panic!("a missing socket must not connect"),
+            Err(error) => {
+                let text = format!("{error:#}");
+                assert!(text.contains(&path.display().to_string()), "{text}");
+            }
+        }
+    }
+
+    /// A daemon that never answers must surface the timeout instead of hanging
+    /// the window forever; the budget is injectable so the test is fast.
+    #[tokio::test]
+    async fn a_silent_daemon_times_out_instead_of_hanging() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        // The receiver stays alive, so the write succeeds and the request waits.
+        let mut client = requester(tx);
+        client.timeout = Duration::from_millis(40);
+
+        let started = std::time::Instant::now();
+        let error = client
+            .request("session.list", json!({}))
+            .await
+            .expect_err("no response is a timeout");
+        let elapsed = started.elapsed();
+        let text = format!("{error:#}");
+        assert!(text.contains("did not answer session.list"), "{text}");
+        assert!(text.contains("40ms"), "names the real budget: {text}");
+        assert!(elapsed < Duration::from_secs(2), "bounded: {elapsed:?}");
+        // The timed-out request must not stay registered.
+        assert!(client.pending.lock().unwrap().is_empty());
+    }
+
+    /// When the reader sees the peer close, every pending request is woken and
+    /// the map is empty: nothing can hang forever after a disconnect.
+    #[tokio::test]
+    async fn a_disconnect_clears_the_pending_map() {
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Response>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (tx, _rx) = oneshot::channel();
+        pending.lock().unwrap().insert(7, tx);
+        assert_eq!(pending.lock().unwrap().len(), 1);
+
+        // An empty reader behaves like a socket the daemon closed: EOF at once.
+        let read: BoxRead = Box::new(tokio::io::empty());
+        let (events, mut closed) = mpsc::unbounded_channel();
+        reader_loop(read, Arc::clone(&pending), events).await;
+
+        assert!(
+            pending.lock().unwrap().is_empty(),
+            "no request may outlive the connection"
+        );
+        match closed.try_recv().expect("a terminal event") {
+            NetEvent::Closed(reason) => {
+                assert_eq!(reason, "daemon closed the connection");
+            }
+            other => panic!("expected Closed, got {other:?}"),
+        }
     }
 }

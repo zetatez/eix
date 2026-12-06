@@ -24,6 +24,10 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::protocol::Endpoint;
 
+/// Client-side primitives every frontend shares: connect, resolve the
+/// endpoint, and launch `eixd` when it is not running.
+pub mod frontend;
+
 /// A connected transport stream: readable, writable, and object-safe so the
 /// daemon can keep one type for every backend.
 pub trait Conn: AsyncRead + AsyncWrite + Unpin + Send {}

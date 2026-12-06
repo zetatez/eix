@@ -949,7 +949,6 @@ dependencies = [
  "eframe",
  "egui",
  "eix-core",
- "eix-tui",
  "image",
  "latex-rust",
  "serde",
