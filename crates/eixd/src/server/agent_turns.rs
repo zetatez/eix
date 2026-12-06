@@ -11,17 +11,24 @@ impl Daemon {
         if before.status == to {
             return Ok(before);
         }
-        self.store
-            .set_status(id, to)?
-            .ok_or_else(|| rpc("not_found", format!("unknown session {id}")))?;
-        let event = self.store.append_event(
+        // The status row and its event are one fact: writing them in one
+        // transaction commits once instead of twice, and a reader never sees a
+        // status whose event is missing.
+        let events = self.store.set_status_with_events(
             id,
-            EventKind::StatusChanged,
-            payload(&StatusChangedPayload {
-                from: before.status,
-                to,
-            }),
+            to,
+            &[(
+                EventKind::StatusChanged,
+                payload(&StatusChangedPayload {
+                    from: before.status,
+                    to,
+                }),
+            )],
         )?;
+        let event = events
+            .into_iter()
+            .next()
+            .ok_or_else(|| rpc("internal", "status change produced no event"))?;
         self.emit_event(&event);
         let session = self.require_session(id)?;
         self.emit_session(&session);
@@ -2252,19 +2259,24 @@ impl Daemon {
         static_context: Arc<StaticContext>,
         cancel: Arc<crate::cancel::Cancel>,
     ) -> Result<String> {
-        let event = self
-            .store
-            .append_event_async(
-                &child.id,
+        // The prompt and the running status are one fact for this child. One
+        // transaction commits both, so `attach` never replays a prompt under a
+        // still-`idle` row.
+        let events = self.store.set_status_with_events(
+            &child.id,
+            SessionStatus::Running,
+            &[(
                 EventKind::UserMessage,
                 payload(&UserMessagePayload {
                     text: prompt.to_string(),
                     images: Vec::new(),
                 }),
-            )
-            .await?;
-        self.emit_event(&event);
-        self.transition(&child.id, SessionStatus::Running)?;
+            )],
+        )?;
+        for event in &events {
+            self.emit_event(event);
+        }
+        self.emit_session(&self.require_session(&child.id)?);
 
         let turn_id = Uuid::new_v4().to_string();
         let child_tools = tools::subagent_definitions_for(

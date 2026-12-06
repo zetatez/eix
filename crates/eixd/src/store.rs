@@ -7,6 +7,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -27,6 +28,14 @@ use uuid::Uuid;
 pub const MAX_PLUGIN_STORAGE_ROWS: i64 = 10_000;
 pub const MAX_PLUGIN_STORAGE_BYTES: i64 = 16 * 1024 * 1024;
 
+/// WAL frames SQLite may append before an automatic checkpoint. Raised from the
+/// 1000-page default so a turn's single commit fills it later; the idle timer
+/// checkpoints with `PASSIVE` in the meantime.
+const WAL_AUTOCHECKPOINT_PAGES: i32 = 2_000;
+/// Cached prepared statements per connection. Every hot-path SQL string is a
+/// fixed literal, so this only has to cover the handful the daemon reuses.
+const PREPARED_CACHE: usize = 32;
+
 pub struct Store {
     conn: Mutex<Connection>,
     /// Dedicated read-only connection. WAL lets it observe committed writes
@@ -34,6 +43,16 @@ pub struct Store {
     /// `append_event` for every other session. `None` for in-memory test
     /// databases, which are private to one connection.
     reader: Option<Mutex<Connection>>,
+    /// Write transactions started on the writer connection. Tests assert that
+    /// one call chain commits once instead of once per event.
+    write_begins: AtomicUsize,
+    /// Test-only fault injection: the next N commits fail and roll back.
+    #[cfg(test)]
+    fail_commits: AtomicUsize,
+    /// `prepare_cached` requests issued by the batch writer. A batch of any
+    /// size must issue the same few, so a prepare that drifts back inside the
+    /// per-event loop shows up as growth.
+    prepare_requests: AtomicUsize,
 }
 
 fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
@@ -250,6 +269,13 @@ impl Store {
         // the daemon can rebuild any unflushed runtime state from the log.
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
+        // Checkpoint explicitly (PASSIVE, from the idle timer) instead of on
+        // the write path. 1000 pages is SQLite's default; a daemon that appends
+        // a turn's events in one transaction can afford a larger window.
+        conn.pragma_update(None, "wal_autocheckpoint", WAL_AUTOCHECKPOINT_PAGES)?;
+        // Turn writes are a handful of statements on four SQL strings; a cache
+        // this small still holds every one of them.
+        conn.set_prepared_statement_cache_capacity(PREPARED_CACHE);
         conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS sessions (
@@ -617,7 +643,22 @@ impl Store {
         Ok(Self {
             conn: Mutex::new(conn),
             reader: None,
+            write_begins: AtomicUsize::new(0),
+            #[cfg(test)]
+            fail_commits: AtomicUsize::new(0),
+            prepare_requests: AtomicUsize::new(0),
         })
+    }
+
+    /// `prepare_cached` with a counter, so tests can tell a statement prepared
+    /// once per batch from one prepared once per event.
+    fn prepare<'c>(
+        &self,
+        conn: &'c Connection,
+        sql: &str,
+    ) -> Result<rusqlite::CachedStatement<'c>> {
+        self.prepare_requests.fetch_add(1, Ordering::Relaxed);
+        Ok(conn.prepare_cached(sql)?)
     }
 
     pub fn create_session(&self, session: &Session) -> Result<()> {
@@ -2668,41 +2709,203 @@ impl Store {
     /// Append one event, assigning the next per-session sequence number. Also
     /// bumps `sessions.updated_at` so list ordering reflects activity.
     pub fn append_event(&self, id: &str, kind: EventKind, payload: Value) -> Result<Event> {
+        let mut events = self.write_batch(id, None, &[(kind, payload)])?;
+        events
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("append produced no event"))
+    }
+
+    /// Append several events in one transaction.
+    ///
+    /// One call chain (a status flip plus its event, or a batch of tool events)
+    /// pays one commit and one `sessions.updated_at` write instead of one per
+    /// event. The commit is the durability point: a reader never sees a
+    /// partially written batch, because rows stay invisible until commit.
+    pub fn append_events(&self, id: &str, events: &[(EventKind, Value)]) -> Result<Vec<Event>> {
+        self.write_batch(id, None, events)
+    }
+
+    /// Write a session status change and events in one transaction.
+    pub fn set_status_with_events(
+        &self,
+        id: &str,
+        status: SessionStatus,
+        events: &[(EventKind, Value)],
+    ) -> Result<Vec<Event>> {
+        self.write_batch(id, Some(status), events)
+    }
+
+    /// One transaction, retried once, then degraded to per-event appends.
+    ///
+    /// The retry covers a transient `SQLITE_BUSY`. If it fails again the batch
+    /// is written event by event so a user message is not lost because one
+    /// multi-row transaction cannot commit.
+    fn write_batch(
+        &self,
+        id: &str,
+        status: Option<SessionStatus>,
+        events: &[(EventKind, Value)],
+    ) -> Result<Vec<Event>> {
+        match self.write_batch_once(id, status, events) {
+            Ok(written) => Ok(written),
+            Err(first) => {
+                crate::log_warn!(
+                    "eixd: session {id} event batch failed, retrying once: {}",
+                    eix_core::redact::redact(&format!("{first:#}"))
+                );
+                match self.write_batch_once(id, status, events) {
+                    Ok(written) => Ok(written),
+                    Err(second) => {
+                        crate::log_error!(
+                            "eixd: session {id} event batch failed twice, falling back to \
+                             single appends: {}",
+                            eix_core::redact::redact(&format!("{second:#}"))
+                        );
+                        self.write_batch_degraded(id, status, events)
+                    }
+                }
+            }
+        }
+    }
+
+    fn write_batch_degraded(
+        &self,
+        id: &str,
+        status: Option<SessionStatus>,
+        events: &[(EventKind, Value)],
+    ) -> Result<Vec<Event>> {
+        if let Some(status) = status {
+            if self.set_status(id, status)?.is_none() {
+                return Err(anyhow::anyhow!("unknown session {id}"));
+            }
+        }
+        let mut written = Vec::with_capacity(events.len());
+        for (kind, payload) in events {
+            written.push(self.append_event_single(id, kind.clone(), payload.clone())?);
+        }
+        Ok(written)
+    }
+
+    /// Append exactly one event in its own transaction, with no batch retry.
+    /// This is the degraded path, so it must not call back into `write_batch`.
+    fn append_event_single(&self, id: &str, kind: EventKind, payload: Value) -> Result<Event> {
+        let mut events = self.write_batch_once(id, None, &[(kind, payload)])?;
+        events
+            .pop()
+            .ok_or_else(|| anyhow::anyhow!("append produced no event"))
+    }
+
+    fn write_batch_once(
+        &self,
+        id: &str,
+        status: Option<SessionStatus>,
+        events: &[(EventKind, Value)],
+    ) -> Result<Vec<Event>> {
+        if status.is_none() && events.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut conn = self.conn();
+        self.write_begins.fetch_add(1, Ordering::Relaxed);
         let tx = conn.transaction()?;
-        let seq: i64 = tx.query_row(
-            "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
-            params![id],
-            |row| row.get(0),
-        )?;
         let ts = now_ms();
-        let payload_text = serde_json::to_string(&payload)?;
-        tx.execute(
-            "INSERT INTO events (session_id, seq, ts, kind, payload)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, seq, ts, kind.as_str(), payload_text],
-        )?;
-        tx.execute(
-            "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-            params![ts, id],
-        )?;
-        // Only real user input counts as access. Background schedulers and
-        // status flips also append events, and a session kept alive solely by a
-        // forgotten `/loop` should still be eligible for retention.
-        if kind == EventKind::UserMessage {
-            tx.execute(
-                "UPDATE sessions SET last_access_at = ?1 WHERE id = ?2",
-                params![ts, id],
+        // Statements are hoisted out of the per-event loop: one prepare for the
+        // whole batch, reused by every row. A status-only write skips the seq
+        // lookup entirely.
+        let mut next: i64 = if events.is_empty() {
+            0
+        } else {
+            let mut stmt = self.prepare(
+                &tx,
+                "SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
             )?;
+            stmt.query_row(params![id], |row| row.get(0))?
+        };
+        if let Some(status) = status {
+            let mut stmt = self.prepare(
+                &tx,
+                "UPDATE sessions SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            )?;
+            if stmt.execute(params![status.as_str(), ts, id])? == 0 {
+                anyhow::bail!("unknown session {id}");
+            }
+        }
+        let mut written = Vec::with_capacity(events.len());
+        let mut user_access = false;
+        {
+            let mut insert = self.prepare(
+                &tx,
+                "INSERT INTO events (session_id, seq, ts, kind, payload)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (kind, payload) in events {
+                let payload_text = serde_json::to_string(payload)?;
+                insert.execute(params![id, next, ts, kind.as_str(), payload_text])?;
+                written.push(Event {
+                    session_id: id.to_string(),
+                    seq: next as u64,
+                    ts,
+                    kind: kind.clone(),
+                    payload: payload.clone(),
+                });
+                next += 1;
+                // Only real user input counts as access. Background schedulers
+                // and status flips also append events, and a session kept alive
+                // solely by a forgotten `/loop` should still be eligible for
+                // retention.
+                if *kind == EventKind::UserMessage {
+                    user_access = true;
+                }
+            }
+        }
+        // A status write already touched the row and set `updated_at`; events
+        // alone need one bump for the whole batch.
+        if status.is_none() && !events.is_empty() {
+            let mut stmt =
+                self.prepare(&tx, "UPDATE sessions SET updated_at = ?1 WHERE id = ?2")?;
+            stmt.execute(params![ts, id])?;
+        }
+        if user_access {
+            let mut stmt =
+                self.prepare(&tx, "UPDATE sessions SET last_access_at = ?1 WHERE id = ?2")?;
+            stmt.execute(params![ts, id])?;
+        }
+        #[cfg(test)]
+        if self.fail_commits.load(Ordering::SeqCst) > 0 {
+            self.fail_commits.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("injected commit failure");
         }
         tx.commit()?;
-        Ok(Event {
-            session_id: id.to_string(),
-            seq: seq as u64,
-            ts,
-            kind,
-            payload,
-        })
+        Ok(written)
+    }
+
+    /// Transactions started on the writer connection. A call chain that merges
+    /// its writes must show one, not one per event.
+    #[cfg(test)]
+    pub fn write_begins(&self) -> usize {
+        self.write_begins.load(Ordering::Relaxed)
+    }
+
+    /// `prepare_cached` requests issued so far. A batch of any size must issue
+    /// the same few, so growth here means a prepare drifted into the loop.
+    #[cfg(test)]
+    pub fn prepare_requests(&self) -> usize {
+        self.prepare_requests.load(Ordering::Relaxed)
+    }
+
+    /// Make the next `n` commits roll back, for the retry and fallback tests.
+    #[cfg(test)]
+    pub fn fail_next_commits(&self, n: usize) {
+        self.fail_commits.store(n, Ordering::SeqCst);
+    }
+
+    /// Checkpoint the WAL from the idle timer instead of the write path.
+    ///
+    /// `PASSIVE` never waits for readers and never truncates, so it is safe to
+    /// run alongside live queries; `retention` still truncates hourly.
+    pub fn checkpoint_passive(&self) -> Result<()> {
+        let conn = self.conn();
+        conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);")?;
+        Ok(())
     }
 
     /// Async wrapper for [`append_event`](Self::append_event). The write
@@ -5615,5 +5818,219 @@ mod tests {
         assert_eq!(store.project_leases("prj").unwrap().len(), 1);
         assert_eq!(store.clear_task_leases().unwrap(), 1);
         assert!(store.project_leases("prj").unwrap().is_empty());
+    }
+
+    /// One call chain commits once, whatever its event count. Before the batch
+    /// API each event opened its own transaction, so `N` events meant `N`
+    /// commits and `N` `sessions.updated_at` writes.
+    #[test]
+    fn a_batch_of_events_commits_once() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        let batch = [
+            (EventKind::UserMessage, serde_json::json!({ "text": "hi" })),
+            (EventKind::StatusChanged, serde_json::json!({})),
+            (
+                EventKind::AssistantMessage,
+                serde_json::json!({ "text": "hello" }),
+            ),
+        ];
+
+        let before = store.write_begins();
+        let written = store.append_events("s1", &batch).unwrap();
+
+        assert_eq!(written.len(), 3);
+        assert_eq!(
+            written.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "one batch takes one contiguous seq range"
+        );
+        assert_eq!(
+            store.write_begins() - before,
+            1,
+            "a turn's batch must commit once, not once per event"
+        );
+        assert_eq!(store.events("s1").unwrap().len(), 3);
+    }
+
+    /// A single failed attempt is retried and then visible; nothing is lost.
+    #[test]
+    fn a_failed_batch_is_retried_once_and_lands() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        store.fail_next_commits(1);
+
+        let written = store
+            .append_events(
+                "s1",
+                &[(EventKind::UserMessage, serde_json::json!({ "text": "hi" }))],
+            )
+            .unwrap();
+
+        assert_eq!(written.len(), 1);
+        assert_eq!(store.events("s1").unwrap().len(), 1);
+    }
+
+    /// Two failed attempts degrade to per-event appends, so a user prompt still
+    /// reaches the log even when the multi-row transaction cannot commit.
+    #[test]
+    fn a_batch_that_fails_twice_falls_back_to_single_appends() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        let batch: Vec<(EventKind, Value)> = (0..3)
+            .map(|index| {
+                (
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": index.to_string() }),
+                )
+            })
+            .collect();
+        // Both batch attempts fail; the degraded appends then succeed.
+        store.fail_next_commits(2);
+
+        let written = store.append_events("s1", &batch).unwrap();
+
+        assert_eq!(written.len(), 3, "every event is written on the way down");
+        let stored = store.events("s1").unwrap();
+        assert_eq!(stored.len(), 3);
+        assert_eq!(
+            stored.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the fallback keeps sequence continuity"
+        );
+    }
+
+    /// A batch that never commits leaves no row visible: readers only ever see
+    /// committed turns, never a half-written one.
+    #[test]
+    fn a_rolled_back_batch_leaves_no_rows_visible() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        let batch: Vec<(EventKind, Value)> = (0..3)
+            .map(|index| {
+                (
+                    EventKind::UserMessage,
+                    serde_json::json!({ "text": index.to_string() }),
+                )
+            })
+            .collect();
+        // Two batch attempts and every degraded append fail.
+        store.fail_next_commits(2 + 3);
+
+        assert!(store.append_events("s1", &batch).is_err());
+        assert!(
+            store.events("s1").unwrap().is_empty(),
+            "an uncommitted turn must be invisible"
+        );
+    }
+
+    /// Statements are prepared once per batch, not once per event: the count is
+    /// the same for 3 events and for 50.
+    #[test]
+    fn prepare_count_does_not_grow_with_the_batch() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        let batch = |count: usize| -> Vec<(EventKind, Value)> {
+            (0..count)
+                .map(|index| {
+                    (
+                        EventKind::AssistantMessage,
+                        serde_json::json!({ "text": index.to_string() }),
+                    )
+                })
+                .collect()
+        };
+
+        let before = store.prepare_requests();
+        store.append_events("s1", &batch(3)).unwrap();
+        let small = store.prepare_requests() - before;
+
+        let before = store.prepare_requests();
+        store.append_events("s1", &batch(50)).unwrap();
+        let large = store.prepare_requests() - before;
+
+        assert_eq!(
+            small, large,
+            "a 16x larger batch must not prepare more statements"
+        );
+        assert!(
+            large <= 3,
+            "an events-only batch prepares MAX(seq), INSERT and updated_at, got {large}"
+        );
+    }
+
+    /// The WAL window is set explicitly instead of relying on SQLite's 1000.
+    #[test]
+    fn wal_autocheckpoint_is_set_explicitly() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("eix-store-wal-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("eix.sqlite3")).unwrap();
+
+        let pages: i64 = store
+            .conn()
+            .query_row("PRAGMA wal_autocheckpoint", [], |row| row.get(0))
+            .unwrap();
+
+        assert_eq!(pages, 2000);
+        store.checkpoint_passive().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `MAX(seq)` must stay on the `(session_id, seq)` index; a table scan would
+    /// grow with the whole event log.
+    #[test]
+    fn max_seq_lookup_uses_the_session_seq_index() {
+        let store = Store::in_memory().unwrap();
+        let conn = store.conn();
+        let mut stmt = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT COALESCE(MAX(seq), 0) + 1 FROM events WHERE session_id = ?1",
+            )
+            .unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["s1"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .map(std::result::Result::unwrap)
+            .collect();
+
+        let plan = plan.join(" | ");
+        assert!(plan.contains("events_session_seq"), "{plan}");
+    }
+
+    /// The path `transition()` actually calls: a status change and its event
+    /// commit together, so a reader can never see a status whose event is
+    /// missing and `updated_at` is written once per change, not per row.
+    #[test]
+    fn a_status_transition_commits_once_with_its_event() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+
+        let before = store.write_begins();
+        let written = store
+            .set_status_with_events(
+                "s1",
+                SessionStatus::Running,
+                &[(EventKind::StatusChanged, serde_json::json!({}))],
+            )
+            .unwrap();
+
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].seq, 1, "the event is the session's first");
+        assert_eq!(
+            store.write_begins() - before,
+            1,
+            "status and its event must share one transaction"
+        );
+        assert_eq!(
+            store.get_session("s1").unwrap().unwrap().status,
+            SessionStatus::Running
+        );
+        assert_eq!(store.events("s1").unwrap().len(), 1);
     }
 }

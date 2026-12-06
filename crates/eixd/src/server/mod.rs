@@ -1180,6 +1180,23 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         }
     });
 
+    // Checkpoint the WAL while the daemon is idle instead of leaving the
+    // automatic checkpoint to interrupt a turn's write. `PASSIVE` never waits
+    // for a reader and never truncates, so it is safe beside live queries;
+    // retention still truncates hourly.
+    let checkpoint = Arc::clone(&daemon);
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            if !checkpoint.turns.lock().await.is_empty() {
+                continue;
+            }
+            if let Err(err) = checkpoint.store.checkpoint_passive() {
+                crate::log_warn!("eixd: idle WAL checkpoint failed: {err:#}");
+            }
+        }
+    });
+
     // Write locks are leased for one write. A permit whose `Drop` never runs —
     // a killed worker, a panicked scope, a task cancelled mid-write — would
     // otherwise pin the file forever. The reaper reclaims past the deadline and
