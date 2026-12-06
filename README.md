@@ -74,8 +74,18 @@ from the workspace root downwards, nearer files winning. `[tools] sandbox_networ
 | Linux | supported | supported | supported | `bwrap`: files and network |
 | macOS | supported | supported | supported | none, `bwrap` is Linux-only |
 | Windows | experimental | experimental | experimental | none: no file or network isolation, `eix doctor` warns |
+| Android (Termux) | supported, no graphics | not buildable | supported | none, `bwrap` is Linux-only |
 
 Service install, named-pipe transport and the remaining limits: [docs/platform.md](docs/platform.md).
+
+Termux reports Linux but has no X11/Wayland session, so `make install` skips
+`eix-desktop`: its `winit` dependency resolves to `android-activity`, which
+needs the Android NDK and a native activity to run in. The TUI builds without
+`ratatui-image` for the same platform (its shared-memory path uses
+`rustix::shm`, absent on Android), which leaves display math, `mermaid`
+diagrams and image attachments on the character-grid fallback. `/math status`
+reports `ASCII fallback`; `make package` and `make dist` refuse to run there
+rather than ship a package that claims a desktop binary it could not build.
 
 ## Documentation
 
