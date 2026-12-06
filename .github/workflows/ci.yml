@@ -66,6 +66,30 @@ jobs:
           EIX_REQUIRE_TEX: "1"
         run: cargo test -p eix-tui math_image
 
+  android:
+    name: Android target
+    # `tui/math_image.rs` and `tui/math_image_android.rs` are picked by
+    # `cfg(target_os)`, so a Linux-only CI never compiles the module Termux
+    # actually builds. Shared callers construct `Pending` literals and call
+    # every entry point, so this job fails the moment the stub drifts.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - name: Check the Android build
+        # `ring` builds C for the target, so the check needs an NDK toolchain
+        # even though nothing is linked. The runner image ships one.
+        run: |
+          bin="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${bin}/aarch64-linux-android21-clang"
+          export AR_aarch64_linux_android="${bin}/llvm-ar"
+          cargo check -p eix-tui --target aarch64-linux-android
+
   macos:
     name: macOS test
     runs-on: macos-15
