@@ -254,6 +254,9 @@ action = "deny"
 | `approval`                   | `auto`       | `auto` (the mode decides), `ask` (always card), `deny`     |
 | `sandbox_network`            | `true`       | Let sandboxed commands reach the network; `false` jails them |
 | `snapshots`                  | `true`       | Rollback snapshots before mutating tools                   |
+| `snapshot_keep`              | `16`         | Snapshots kept per session; older ones are pruned first    |
+| `snapshot_max_mb`            | `128`        | Byte cap on one capture; past it the snapshot is incomplete |
+| `snapshot_store_mb`          | `8192`       | Whole-store budget; oldest snapshots go once it is exceeded |
 | `sandbox_read_paths`         | tool caches  | Read-only mounts, `~` supported; add toolchain caches here |
 | `sandbox_writable_roots`     | empty        | Extra writable paths                                       |
 | `sandbox_protected_paths`    | agent dirs   | Workspace paths kept read-only even when the workspace is writable |

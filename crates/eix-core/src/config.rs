@@ -708,6 +708,104 @@ pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
 /// tool batch.
 pub const DEFAULT_MAX_PARALLEL_SUBAGENTS: usize = 32;
 
+/// Snapshots kept per session. Sixteen fat snapshots per session was enough to
+/// fill a disk, so the cap is paired with the byte budgets below.
+pub const DEFAULT_SNAPSHOT_KEEP: usize = 16;
+/// Byte budget for one snapshot: `KEEP × this` must stay well below the store
+/// budget, or a single session fills the store on its own.
+pub const DEFAULT_SNAPSHOT_MAX_MB: u64 = 128;
+/// Budget for the whole snapshot store. Sixteen snapshots of 128 MiB in each of
+/// two sessions is 4 GiB, so 8 GiB leaves room for a few sessions before the
+/// oldest are dropped.
+pub const DEFAULT_SNAPSHOT_STORE_MB: u64 = 8 * 1024;
+
+/// Resolved snapshot retention: the one place `eixd` and `doctor` read.
+///
+/// The daemon captures and prunes with these numbers, and `doctor` warns at the
+/// store budget, so both must come from the same source. Keeping the struct in
+/// `eix-core` is what stops the two constants from drifting apart again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPolicy {
+    /// Snapshots kept per session.
+    pub keep: usize,
+    /// Byte budget for one capture.
+    pub max_bytes: u64,
+    /// Byte budget for the whole store.
+    pub store_bytes: u64,
+}
+
+impl SnapshotPolicy {
+    pub const fn new(keep: usize, max_mb: u64, store_mb: u64) -> Self {
+        Self {
+            keep,
+            max_bytes: max_mb * 1024 * 1024,
+            store_bytes: store_mb * 1024 * 1024,
+        }
+    }
+}
+
+impl Default for SnapshotPolicy {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_SNAPSHOT_KEEP,
+            DEFAULT_SNAPSHOT_MAX_MB,
+            DEFAULT_SNAPSHOT_STORE_MB,
+        )
+    }
+}
+
+impl ToolsConfig {
+    /// Retention resolved from the configured keys, falling back to the
+    /// defaults when a key is unset or nonsensical.
+    pub fn snapshot_policy(&self) -> SnapshotPolicy {
+        let defaults = SnapshotPolicy::default();
+        SnapshotPolicy {
+            keep: if self.snapshot_keep == 0 {
+                defaults.keep
+            } else {
+                self.snapshot_keep
+            },
+            max_bytes: if self.snapshot_max_mb == 0 {
+                defaults.max_bytes
+            } else {
+                self.snapshot_max_mb * 1024 * 1024
+            },
+            store_bytes: if self.snapshot_store_mb == 0 {
+                defaults.store_bytes
+            } else {
+                self.snapshot_store_mb * 1024 * 1024
+            },
+        }
+    }
+}
+
+/// Retention the daemon applies, published when a config is validated.
+///
+/// `Snapshotter` is built from a data directory alone, so it cannot take the
+/// config as a constructor argument without changing every caller. The loaded
+/// config publishes here instead, and an unset global means "defaults".
+static ACTIVE_SNAPSHOT_POLICY: std::sync::RwLock<SnapshotPolicy> =
+    std::sync::RwLock::new(SnapshotPolicy::new(
+        DEFAULT_SNAPSHOT_KEEP,
+        DEFAULT_SNAPSHOT_MAX_MB,
+        DEFAULT_SNAPSHOT_STORE_MB,
+    ));
+
+/// Publish the retention from a loaded config. Called from [`Config::validate`].
+pub fn set_snapshot_policy(policy: SnapshotPolicy) {
+    if let Ok(mut active) = ACTIVE_SNAPSHOT_POLICY.write() {
+        *active = policy;
+    }
+}
+
+/// Retention the daemon should apply right now.
+pub fn snapshot_policy() -> SnapshotPolicy {
+    ACTIVE_SNAPSHOT_POLICY
+        .read()
+        .map(|active| *active)
+        .unwrap_or_default()
+}
+
 /// Supported concurrency levels for `spawn_agent`. The explicit exponential
 /// scale keeps the configured default and runtime override predictable while
 /// still allowing large fan-out for broad, independent tasks.
@@ -763,6 +861,14 @@ pub struct ToolsConfig {
     pub env_deny: Vec<String>,
     /// Copy what a mutating tool can change before it runs.
     pub snapshots: bool,
+    /// Snapshots kept per session; older ones are pruned.
+    pub snapshot_keep: usize,
+    /// Byte budget for one snapshot. A capture that would exceed it stops and
+    /// is marked incomplete, so restore only puts back what it copied.
+    pub snapshot_max_mb: u64,
+    /// Budget for the whole snapshot store. Older snapshots are dropped once
+    /// the store grows past it.
+    pub snapshot_store_mb: u64,
     /// Emit a `turn.diff` notification with the tracked-file diff a turn
     /// produced. The baseline is captured without touching the working tree.
     pub turn_diff: bool,
@@ -901,6 +1007,9 @@ impl Default for ToolsConfig {
                 "*_PASSWORD".to_string(),
             ],
             snapshots: true,
+            snapshot_keep: DEFAULT_SNAPSHOT_KEEP,
+            snapshot_max_mb: DEFAULT_SNAPSHOT_MAX_MB,
+            snapshot_store_mb: DEFAULT_SNAPSHOT_STORE_MB,
             turn_diff: true,
             rules: Vec::new(),
             external_directory: Vec::new(),
@@ -4074,6 +4183,9 @@ impl Config {
                 )));
             }
         }
+        // Publish the retention the daemon enforces, so a `Snapshotter` built
+        // from a data directory alone still honours this config.
+        set_snapshot_policy(self.tools.snapshot_policy());
         Ok(())
     }
 
@@ -7417,6 +7529,51 @@ snapshots = false
         assert!(parsed.tools.network_host_allowed("https://example.com/x"));
         assert!(!parsed.tools.network_host_allowed("https://evil.test/x"));
         assert!(!parsed.tools.snapshots);
+    }
+
+    /// The retention keys default to the `eix-core` constants the capture path
+    /// and `doctor` also read, so an unset config cannot drift from them.
+    #[test]
+    fn snapshot_retention_defaults_match_the_constants_and_parse() {
+        let default = Config::default();
+        assert_eq!(default.tools.snapshot_keep, DEFAULT_SNAPSHOT_KEEP);
+        assert_eq!(default.tools.snapshot_max_mb, DEFAULT_SNAPSHOT_MAX_MB);
+        assert_eq!(default.tools.snapshot_store_mb, DEFAULT_SNAPSHOT_STORE_MB);
+
+        // The resolved policy mirrors the same three numbers.
+        let policy = default.tools.snapshot_policy();
+        assert_eq!(policy.keep, DEFAULT_SNAPSHOT_KEEP);
+        assert_eq!(policy.max_bytes, DEFAULT_SNAPSHOT_MAX_MB * 1024 * 1024);
+        assert_eq!(policy.store_bytes, DEFAULT_SNAPSHOT_STORE_MB * 1024 * 1024);
+
+        // The shipped template states the same defaults, so a reader sees them.
+        let template: Config = toml::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config.tmpl.toml"
+            ))
+            .expect("template"),
+        )
+        .expect("template parses");
+        assert_eq!(template.tools.snapshot_keep, default.tools.snapshot_keep);
+        assert_eq!(
+            template.tools.snapshot_max_mb,
+            default.tools.snapshot_max_mb
+        );
+        assert_eq!(
+            template.tools.snapshot_store_mb,
+            default.tools.snapshot_store_mb
+        );
+
+        // An explicit value wins over the default.
+        let parsed: Config = toml::from_str(
+            "[tools]\nsnapshot_keep = 4\nsnapshot_max_mb = 32\nsnapshot_store_mb = 1024\n",
+        )
+        .expect("tools config");
+        let policy = parsed.tools.snapshot_policy();
+        assert_eq!(policy.keep, 4);
+        assert_eq!(policy.max_bytes, 32 * 1024 * 1024);
+        assert_eq!(policy.store_bytes, 1024 * 1024 * 1024);
     }
 
     #[test]

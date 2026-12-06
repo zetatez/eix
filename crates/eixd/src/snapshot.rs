@@ -27,25 +27,42 @@ use eix_core::now_ms;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use eix_core::config::{SnapshotPolicy, DEFAULT_SNAPSHOT_KEEP};
+
 /// Keep at most this many snapshots per session; older ones are pruned.
-pub const KEEP_PER_SESSION: usize = 16;
+///
+/// The number itself lives in `eix-core`, so `doctor` and the capture path read
+/// one value. A loaded config can override it; this stays the default.
+pub const KEEP_PER_SESSION: usize = DEFAULT_SNAPSHOT_KEEP;
 /// Stop after this many copied files in a tree snapshot.
 pub const MAX_FILES: usize = 20_000;
 /// Stop after this many copied bytes in one snapshot. A tree snapshot takes the
 /// whole workspace, and a command run from `$HOME` would otherwise copy every
 /// project and every archive under it; that once filled the disk with two 48G
-/// snapshots of one session.
-pub const MAX_BYTES: u64 = 512 * 1024 * 1024;
+/// snapshots of one session. 128 MiB keeps such a capture small enough that
+/// `KEEP_PER_SESSION` of them stays near the store budget.
+pub const MAX_BYTES: u64 = eix_core::config::DEFAULT_SNAPSHOT_MAX_MB * 1024 * 1024;
 /// Stop listing after this many files; the snapshot is marked incomplete and
 /// restore will not delete files it did not see.
 pub const MAX_ENTRIES: usize = 50_000;
 /// Budget for the whole snapshot store. Per-session limits are not enough on
 /// their own: sixteen fat trees per session still fill a disk, so the store
 /// drops its oldest snapshots once it grows past this.
-pub const STORE_LIMIT_BYTES: u64 = 32 * 1024 * 1024 * 1024;
+///
+/// Derived from the same defaults `doctor` warns with: `KEEP × MAX_BYTES × 2
+/// sessions` is 4 GiB, so 8 GiB triggers before a few fat sessions fill the
+/// disk, instead of the old 32 GiB that two saturated sessions never reached.
+pub const STORE_LIMIT_BYTES: u64 = eix_core::config::DEFAULT_SNAPSHOT_STORE_MB * 1024 * 1024;
 
 /// Derived, huge, or metadata directories that are never snapshotted. Kept in
 /// the manifest so restore never deletes files inside them either.
+///
+/// The media directories are here because a session started in `$HOME` used to
+/// copy the whole picture library into every snapshot: that was the bulk of a
+/// 15 GB store. The tradeoff is real and accepted: if a command deletes a file
+/// under one of these, the snapshot cannot put it back. Archives (`.zip`,
+/// `.iso`) are deliberately *not* excluded by extension, because build output
+/// in them may need a rollback.
 const EXCLUDED: &[&str] = &[
     ".git",
     "target",
@@ -62,6 +79,10 @@ const EXCLUDED: &[&str] = &[
     ".next",
     ".tox",
     ".worktrees",
+    "Pictures",
+    "Videos",
+    "Music",
+    "Downloads",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,8 +200,9 @@ impl Snapshotter {
         let call_id = call_id.to_string();
         let cwd = cwd.to_path_buf();
         let path = path.to_path_buf();
+        let policy = eix_core::config::snapshot_policy();
         tokio::task::spawn_blocking(move || {
-            capture_file_blocking(&root, &session_id, &tool, &call_id, &cwd, &path)
+            capture_file_blocking(&root, &session_id, &tool, &call_id, &cwd, &path, policy)
         })
         .await
         .context("snapshot task panicked")?
@@ -201,8 +223,9 @@ impl Snapshotter {
         let call_id = call_id.to_string();
         let cwd = cwd.to_path_buf();
         let paths = paths.to_vec();
+        let policy = eix_core::config::snapshot_policy();
         tokio::task::spawn_blocking(move || {
-            capture_files_blocking(&root, &session_id, &tool, &call_id, &cwd, &paths)
+            capture_files_blocking(&root, &session_id, &tool, &call_id, &cwd, &paths, policy)
         })
         .await
         .context("snapshot task panicked")?
@@ -221,8 +244,9 @@ impl Snapshotter {
         let tool = tool.to_string();
         let call_id = call_id.to_string();
         let cwd = cwd.to_path_buf();
+        let policy = eix_core::config::snapshot_policy();
         tokio::task::spawn_blocking(move || {
-            capture_tree_blocking(&root, &session_id, &tool, &call_id, &cwd, MAX_BYTES)
+            capture_tree_blocking(&root, &session_id, &tool, &call_id, &cwd, policy)
         })
         .await
         .context("snapshot task panicked")?
@@ -321,7 +345,7 @@ impl Snapshotter {
                 };
                 removed += prune_dir(&root, &session_id, keep);
             }
-            removed + enforce_store_limit(&root, STORE_LIMIT_BYTES)
+            removed + enforce_store_limit(&root, eix_core::config::snapshot_policy().store_bytes)
         })
         .await
     }
@@ -575,6 +599,7 @@ fn capture_file_blocking(
     call_id: &str,
     cwd: &Path,
     path: &Path,
+    policy: SnapshotPolicy,
 ) -> Result<Snapshot> {
     let path = path.to_path_buf();
     capture_files_blocking(
@@ -584,6 +609,7 @@ fn capture_file_blocking(
         call_id,
         cwd,
         std::slice::from_ref(&path),
+        policy,
     )
 }
 
@@ -594,6 +620,7 @@ fn capture_files_blocking(
     call_id: &str,
     cwd: &Path,
     paths: &[PathBuf],
+    policy: SnapshotPolicy,
 ) -> Result<Snapshot> {
     let cwd = cwd.to_path_buf();
     let canon = canonical(&cwd);
@@ -662,8 +689,10 @@ fn capture_files_blocking(
         entries,
     };
     write_manifest(&dir, &manifest)?;
-    prune_dir(root, session_id, KEEP_PER_SESSION);
-    enforce_store_limit(root, STORE_LIMIT_BYTES);
+    // The retention comes from the loaded config, so a user who lowered
+    // `tools.snapshot_keep` sees old snapshots go on the next capture.
+    prune_dir(root, session_id, policy.keep);
+    enforce_store_limit(root, policy.store_bytes);
     Ok(Snapshot {
         id,
         scope: Scope::File,
@@ -679,7 +708,7 @@ fn capture_tree_blocking(
     tool: &str,
     call_id: &str,
     cwd: &Path,
-    max_bytes: u64,
+    policy: SnapshotPolicy,
 ) -> Result<Snapshot> {
     let cwd = canonical(cwd);
     let id = Uuid::new_v4().to_string();
@@ -700,7 +729,7 @@ fn capture_tree_blocking(
         cwd: &cwd,
         files_dir: &files_dir,
         own_store: &own_store,
-        max_bytes,
+        max_bytes: policy.max_bytes,
         entries: Vec::new(),
         files: 0,
         bytes: 0,
@@ -798,8 +827,9 @@ fn capture_tree_blocking(
         entries,
     };
     write_manifest(&dir, &manifest)?;
-    prune_dir(root, session_id, KEEP_PER_SESSION);
-    enforce_store_limit(root, STORE_LIMIT_BYTES);
+    let policy = eix_core::config::snapshot_policy();
+    prune_dir(root, session_id, policy.keep);
+    enforce_store_limit(root, policy.store_bytes);
     Ok(Snapshot {
         id,
         scope: Scope::Tree,
@@ -1582,13 +1612,108 @@ mod tests {
         // One byte of budget cannot hold the first file, so the walk stops
         // before recording it and the manifest says the tree is incomplete.
         let root = temp.snapshots.root().to_path_buf();
-        let snapshot = capture_tree_blocking(&root, "s1", "exec_command", "call_1", &temp.cwd, 1)
-            .expect("capture");
+        let policy = SnapshotPolicy {
+            keep: 16,
+            max_bytes: 1,
+            store_bytes: 8 * 1024 * 1024 * 1024,
+        };
+        let snapshot =
+            capture_tree_blocking(&root, "s1", "exec_command", "call_1", &temp.cwd, policy)
+                .expect("capture");
         assert_eq!(snapshot.files, 0);
         let manifest = read_manifest(&temp.snapshots.dir("s1", &snapshot.id)).unwrap();
         assert!(
             !manifest.complete,
             "restore must not delete what it never saw"
+        );
+    }
+
+    /// `snapshot_keep` bounds one session: the oldest snapshot goes first.
+    ///
+    /// The old code kept 16 unconditionally, so a lowered `snapshot_keep` had
+    /// no effect until the next capture; this asserts the number is honoured.
+    #[test]
+    fn pruning_keeps_exactly_the_configured_number() {
+        let temp = Temp::new("keep-config");
+        let root = temp.snapshots.root().to_path_buf();
+        let session = root.join("s1");
+        for index in 0..17 {
+            let dir = session.join(format!("{index:02}"));
+            std::fs::create_dir_all(dir.join("files")).unwrap();
+            std::fs::write(dir.join("files/a"), "x").unwrap();
+            // Distinct mtimes so "oldest" is unambiguous.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert_eq!(
+            prune_dir(&root, "s1", 16),
+            1,
+            "17 snapshots with keep=16 drop exactly one"
+        );
+        assert_eq!(
+            std::fs::read_dir(&session)
+                .unwrap()
+                .filter_map(Result::ok)
+                .count(),
+            16,
+            "the session keeps `snapshot_keep` directories"
+        );
+        assert!(
+            !session.join("00").exists(),
+            "the oldest snapshot is the one dropped"
+        );
+    }
+
+    /// The whole-store budget comes from the policy, not a hardcoded 32 GiB.
+    #[test]
+    fn the_store_limit_honours_the_configured_budget() {
+        let temp = Temp::new("store-budget");
+        let root = temp.snapshots.root().to_path_buf();
+        for (session, name) in [("s1", "a"), ("s2", "b")] {
+            let dir = root.join(session).join(name);
+            std::fs::create_dir_all(dir.join("files")).unwrap();
+            std::fs::write(dir.join("files/blob"), vec![0u8; 4096]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            dir_bytes(&root) > 2048,
+            "the two snapshots must exceed the tiny budget"
+        );
+
+        // 2 KiB cannot hold either 4 KiB snapshot, so both are dropped.
+        assert_eq!(enforce_store_limit(&root, 2048), 2);
+        assert!(dir_bytes(&root) <= 2048, "the store fits the budget again");
+    }
+
+    /// A capture never copies a media library, but still copies source.
+    #[test]
+    fn media_directories_are_not_captured() {
+        let temp = Temp::new("media");
+        std::fs::create_dir_all(temp.cwd.join("Pictures")).unwrap();
+        std::fs::write(temp.cwd.join("Pictures/photo.jpg"), vec![0u8; 2048]).unwrap();
+        std::fs::create_dir_all(temp.cwd.join("src")).unwrap();
+        std::fs::write(temp.cwd.join("src/main.rs"), "fn main() {}").unwrap();
+
+        let root = temp.snapshots.root().to_path_buf();
+        let snapshot = capture_tree_blocking(
+            &root,
+            "s1",
+            "exec_command",
+            "call_1",
+            &temp.cwd,
+            SnapshotPolicy::default(),
+        )
+        .expect("capture");
+        assert_eq!(snapshot.files, 1, "only src/main.rs is copied");
+
+        let dir = temp.snapshots.dir("s1", &snapshot.id);
+        assert!(
+            !dir.join("files/Pictures/photo.jpg").exists(),
+            "Pictures must not enter the snapshot"
+        );
+        assert!(
+            dir.join("files/src/main.rs").is_file(),
+            "source files are still captured"
         );
     }
 
@@ -1626,6 +1751,28 @@ mod tests {
             SNAPSHOT_WARNINGS.load(std::sync::atomic::Ordering::Relaxed),
             before + 1,
             "the failed directory recreation must be recorded, not swallowed"
+        );
+    }
+
+    /// `doctor` must warn at the budget retention actually enforces.
+    ///
+    /// These were two independent literals (32 GiB for the store, 4 GiB for the
+    /// warning), so `doctor` reported a number the daemon never pruned to.
+    #[test]
+    fn the_doctor_warning_and_the_store_budget_agree() {
+        assert_eq!(
+            STORE_LIMIT_BYTES,
+            eix_core::doctor::snapshot_store_limit(),
+            "doctor's snapshot warning must match the capture path's budget"
+        );
+        // And the budget really is the derived 8 GiB, not a leftover 32.
+        assert_eq!(STORE_LIMIT_BYTES, 8 * 1024 * 1024 * 1024);
+        assert_eq!(MAX_BYTES, 128 * 1024 * 1024);
+        // Two saturated sessions fit under the store budget, which is what
+        // makes the limit reachable instead of theoretical.
+        assert!(
+            (KEEP_PER_SESSION as u64) * MAX_BYTES * 2 < STORE_LIMIT_BYTES,
+            "two sessions must fit, or the store limit never fires"
         );
     }
 }

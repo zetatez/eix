@@ -181,6 +181,12 @@ approval = "auto"                    # auto | ask | deny; ask keeps a card even 
 # Set false to run with no outbound connectivity (`--unshare-net`).
 sandbox_network = true
 snapshots = true
+# Rollback snapshots: kept per session, byte cap for one capture, and the
+# whole-store budget that drops the oldest first. A capture past its cap is
+# marked incomplete, so `undo` restores only what it copied.
+snapshot_keep = 16
+snapshot_max_mb = 128
+snapshot_store_mb = 8192
 # sandbox_read_paths = ["~/.cargo", "~/.rustup", "~/.cache", "~/.npm"]
 # sandbox_writable_roots = ["../shared"]
 # sandbox_protected_paths = [".git", ".eix", ".agents", ".codex", ".aws", ".ssh"]

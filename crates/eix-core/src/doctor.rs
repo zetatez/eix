@@ -353,7 +353,14 @@ const STORAGE_MAX_DEPTH: usize = 8;
 /// incidental, and the small `processes/` tree gets a tighter bound because it
 /// only holds spill files.
 const STORAGE_ITEM_LIMITS: &[(&str, u64)] = &[
-    ("snapshots", 4 * 1024 * 1024 * 1024),
+    // Same number the capture path prunes with
+    // (`eix_core::config::DEFAULT_SNAPSHOT_STORE_MB`): the store is dropped to
+    // that budget, so `doctor` warns exactly when retention has failed rather
+    // than at a threshold nobody enforces.
+    (
+        "snapshots",
+        crate::config::DEFAULT_SNAPSHOT_STORE_MB * 1024 * 1024,
+    ),
     ("eix.sqlite3", 512 * 1024 * 1024),
     ("processes", 256 * 1024 * 1024),
     ("blobs", 1024 * 1024 * 1024),
@@ -552,6 +559,18 @@ pub fn format_bytes(bytes: u64) -> String {
         unit += 1;
     }
     format!("{value:.1} {}", UNITS[unit])
+}
+
+/// The snapshot budget `storage_check` warns at.
+///
+/// Read from the same table the check uses, so the capture path's test can
+/// assert that retention and this warning never drift apart again.
+pub fn snapshot_store_limit() -> u64 {
+    STORAGE_ITEM_LIMITS
+        .iter()
+        .find(|(name, _)| *name == "snapshots")
+        .map(|(_, limit)| *limit)
+        .unwrap_or(crate::config::DEFAULT_SNAPSHOT_STORE_MB * 1024 * 1024)
 }
 
 /// The `storage` verdict: one line per item, then the file system.
@@ -1364,9 +1383,13 @@ mod tests {
     /// own budget rather than a shared one.
     #[test]
     fn an_oversized_tree_warns() {
+        // Derive the size and the sentence from the live budget: a retention
+        // change must not leave this asserting a number nobody enforces.
+        let limit = snapshot_store_limit();
+        let over = limit + 1024 * 1024 * 1024;
         let usage = StorageUsage {
             items: vec![
-                ("snapshots", Some(5 * 1024 * 1024 * 1024)),
+                ("snapshots", Some(over)),
                 ("eix.sqlite3", Some(1024)),
                 ("processes", Some(0)),
                 ("blobs", Some(0)),
@@ -1377,9 +1400,21 @@ mod tests {
         };
         let check = storage_check(&usage);
         assert_eq!(check.level, Level::Warn);
+        let expected = format!("snapshots {} > {}", format_bytes(over), format_bytes(limit));
         assert!(
-            check.message.contains("snapshots 5.0 GiB > 4.0 GiB"),
-            "{check:?}"
+            check.message.contains(&expected),
+            "{expected} not in {check:?}"
+        );
+        // A size under the budget warns about nothing.
+        let under = StorageUsage {
+            items: vec![("snapshots", Some(limit))],
+            fs_total: Some(500 * 1024 * 1024 * 1024),
+            fs_available: Some(100 * 1024 * 1024 * 1024),
+        };
+        assert_eq!(
+            storage_check(&under).level,
+            Level::Ok,
+            "exactly at the budget is not over it"
         );
         assert!(!check.message.contains("eix.sqlite3"), "{check:?}");
         assert_eq!(exit_code(&[check]), 1, "a warn is a non-zero exit");
