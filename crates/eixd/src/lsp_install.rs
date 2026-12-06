@@ -325,12 +325,18 @@ fn recipe(name: &str, prefix: &Path, bin: &Path) -> Option<Recipe> {
         "sql" => ("sqls", vec![go("github.com/sqls-server/sqls@latest")]),
         "toml" => (
             "taplo",
-            vec![download(
-                "https://github.com/tamasfe/taplo/releases/latest/download",
-                taplo_asset()?,
-                true,
-                &format!("taplo{EXE}"),
-            )],
+            // The release assets need a loader Android does not provide, but
+            // the npm package is plain JavaScript on the bundled Node.
+            if cfg!(target_os = "android") {
+                vec![npm("@taplo/cli")]
+            } else {
+                vec![download(
+                    "https://github.com/tamasfe/taplo/releases/latest/download",
+                    taplo_asset()?,
+                    true,
+                    &format!("taplo{EXE}"),
+                )]
+            },
         ),
         "typescript" => (
             "typescript-language-server",
@@ -343,7 +349,20 @@ fn recipe(name: &str, prefix: &Path, bin: &Path) -> Option<Recipe> {
 }
 
 fn marksman_asset() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    marksman_asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Release asset for `marksman`, keyed by target triple components.
+///
+/// Android is its own `OS` here, so matching on `"linux"` alone left a Termux
+/// host with no download at all. It still gets none: both published Linux
+/// builds are dynamically linked against a loader Android does not have —
+/// `marksman-linux-arm64` wants `/lib/ld-linux-aarch64.so.1` and
+/// `marksman-linux-musl-arm64` wants `/lib/ld-musl-aarch64.so.1`, while a
+/// Termux host only provides `/system/bin/linker64`. Handing back the closest
+/// name would install a binary that cannot exec.
+fn marksman_asset_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Some("marksman-linux-x64"),
         ("linux", "aarch64") => Some("marksman-linux-arm64"),
         ("macos", _) => Some("marksman-macos"),
@@ -353,7 +372,15 @@ fn marksman_asset() -> Option<&'static str> {
 }
 
 fn taplo_asset() -> Option<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+    taplo_asset_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// Release asset for `taplo`, keyed by target triple components.
+///
+/// Android takes the npm build instead (see [`recipe`]), for the same loader
+/// reason as [`marksman_asset_for`].
+fn taplo_asset_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
         ("linux", "x86_64") => Some("taplo-linux-x86_64.gz"),
         ("linux", "aarch64") => Some("taplo-linux-aarch64.gz"),
         ("macos", "x86_64") => Some("taplo-darwin-x86_64.gz"),
@@ -379,7 +406,6 @@ mod tests {
             "go",
             "html",
             "json",
-            "markdown",
             "python",
             "rust",
             "sql",
@@ -389,6 +415,14 @@ mod tests {
         ] {
             assert!(recipe(name, &dir, &bin).is_some(), "{name} has no recipe");
         }
+        // `marksman` ships only glibc and musl builds, and neither loader
+        // exists on Android. A recipe there would download a binary that
+        // cannot run, so the honest answer is "no recipe".
+        assert_eq!(
+            recipe("markdown", &dir, &bin).is_some(),
+            !cfg!(target_os = "android"),
+            "markdown"
+        );
         assert!(recipe("lua", &dir, &bin).is_none());
         assert!(recipe("unknown", &dir, &bin).is_none());
     }
