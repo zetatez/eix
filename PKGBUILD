@@ -18,14 +18,22 @@ sha256sums=()
 
 build() {
   cd "$startdir"
-  CARGO_TARGET_DIR="$startdir/target" cargo build --workspace --release --locked
+  # makepkg is not a supported path on Android: eix-desktop needs X11/Wayland.
+  # Skip it the way the Makefile does so the split packages stay buildable.
+  local -a exclude=()
+  if [ "$(uname -o 2>/dev/null)" = Android ] || [ -n "${TERMUX_VERSION}" ]; then
+    exclude=(--exclude eix-desktop)
+  fi
+  CARGO_TARGET_DIR="$startdir/target" cargo build --workspace --release --locked "${exclude[@]}"
 }
 
 package() {
   cd "$startdir"
   install -Dm755 "$startdir/target/release/eix" "$pkgdir/usr/bin/eix"
   install -Dm755 "$startdir/target/release/eixd" "$pkgdir/usr/bin/eixd"
-  install -Dm755 "$startdir/target/release/eix-desktop" "$pkgdir/usr/bin/eix-desktop"
+  if [ -x "$startdir/target/release/eix-desktop" ]; then
+    install -Dm755 "$startdir/target/release/eix-desktop" "$pkgdir/usr/bin/eix-desktop"
+  fi
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
   install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
   install -Dm644 docs/DESIGN.md "$pkgdir/usr/share/doc/$pkgname/DESIGN.md"

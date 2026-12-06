@@ -47,6 +47,17 @@ UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
 UNAME_O := $(shell uname -o 2>/dev/null || echo unknown)
 ANDROID_HOST := $(if $(or $(filter Android,$(UNAME_O)),$(TERMUX_VERSION)),1)
 DESKTOP_UNSUPPORTED = printf 'eix-desktop needs X11/Wayland and cannot build on Android (Termux)\n' >&2; exit 1;
+PACKAGING_UNSUPPORTED = printf 'packaging installs eix-desktop, which cannot build on Android (Termux); use `make install`\n' >&2; exit 1;
+
+# Termux runs on phone-class aarch64 cores, where thin LTO over a single codegen
+# unit turns every relink into a ten-minute wait. The local profile keeps its
+# release optimizations but drops both on an Android host; `make install
+# INSTALL_LTO=1` asks for the inherited defaults back.
+ifneq ($(strip $(ANDROID_HOST)),)
+  ifeq ($(strip $(INSTALL_LTO)),)
+    INSTALL_PROFILE_ENV := CARGO_PROFILE_LOCAL_LTO=false CARGO_PROFILE_LOCAL_CODEGEN_UNITS=4
+  endif
+endif
 
 # Relinking the two large binaries dominates an incremental install build, and
 # lld is several times faster than the default GNU linker. Use it for the local
@@ -60,7 +71,7 @@ ifeq ($(INSTALL_PROFILE),local)
     endif
   endif
 endif
-INSTALL_BUILD_ENV = $(if $(strip $(INSTALL_RUSTFLAGS)),RUSTFLAGS='$(strip $(INSTALL_RUSTFLAGS))',)
+INSTALL_BUILD_ENV = $(strip $(if $(strip $(INSTALL_RUSTFLAGS)),RUSTFLAGS='$(strip $(INSTALL_RUSTFLAGS))') $(INSTALL_PROFILE_ENV))
 
 # Artifact names use host labels (x86_64/arm64/armv7); Debian, RPM, and the
 # Homebrew formula keep their own spellings. Unknown keys map to themselves,
@@ -144,10 +155,12 @@ stage-launcher = $(if $(wildcard $(DESKTOP_ENTRY)),, $(error missing $(DESKTOP_E
 	command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database '$(1)/applications' >/dev/null 2>&1 || true
 
 # $(call stage,bin_dir,doc_dir[,share_dir]): install release binaries, docs, and
-# (when share_dir is given) the application-menu entry into a tree.
+# (when share_dir is given) the application-menu entry into a tree. eix-desktop
+# is staged only where it builds, so a staging tree never claims a binary the
+# build could not produce.
 stage = install -m 0755 '$(CARGO_TARGET_DIR)/release/eix' '$(1)/eix' \
 	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eixd' '$(1)/eixd' \
-	&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(1)/eix-desktop' \
+	$(if $(ANDROID_HOST),,&& install -m 0755 '$(CARGO_TARGET_DIR)/release/eix-desktop' '$(1)/eix-desktop') \
 	&& install -m 0644 README.md docs/DESIGN.md '$(2)/' \
 	$(if $(3),&& $(call stage-launcher,$(3)))
 
@@ -157,9 +170,15 @@ unstage = rm -rf '$(1)'; rmdir '$(STAGE_DIR)' 2>/dev/null || true
 .DEFAULT_GOAL := help
 
 .PHONY: help build build-install build-release build-glibc test run build-desktop run-desktop \
-	install-desktop deps install release package \
+	install-desktop deps install release package android-packaging-guard \
 	package-arch package-deb package-rpm package-darwin package-tar \
 	compat compat-glibc dist dist-linux dist-glibc clean
+
+# Every packaging path installs eix-desktop, so a package built on an Android
+# host would either fail late or ship two binaries while claiming three. Refuse
+# before the build starts, the way build-desktop already does.
+android-packaging-guard:
+	$(if $(ANDROID_HOST),$(PACKAGING_UNSUPPORTED))
 
 help: ## Show this help
 	@printf 'Usage: make [target]\n\nTargets:\n'
@@ -174,8 +193,8 @@ help: ## Show this help
 build: ## Build debug binaries (eix, eixd, eix-desktop)
 	$(CARGO) build --workspace $(if $(ANDROID_HOST),--exclude eix-desktop)
 
-build-release: ## Build release binaries (workspace)
-	$(CARGO) build --workspace --release --locked
+build-release: ## Build release binaries (also used by packaging)
+	$(CARGO) build --workspace --release --locked $(if $(ANDROID_HOST),--exclude eix-desktop)
 
 build-install: ## Build the install binaries (eix + eixd + eix-desktop)
 	@# Show what the build directory costs before it grows again. Printing only:
@@ -244,7 +263,7 @@ install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin
 		printf 'installed eix and eixd to %s (eix-desktop skipped: needs X11/Wayland)\n' '$(BINDIR)'; \
 	fi
 
-package: glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
+package: android-packaging-guard glibc-note package-$(NATIVE_FORMAT) ## Build the native package for this OS/arch
 
 # Warn (never fail) when packaging against a newer glibc than the supported
 # floor: the binaries work here, but not on the oldest distributions.
@@ -258,7 +277,7 @@ glibc-note:
 		fi; \
 	fi
 
-package-arch: $(BUILD_DEPS) ## Build an Arch Linux package with makepkg
+package-arch: android-packaging-guard $(BUILD_DEPS) ## Build an Arch Linux package with makepkg
 	@command -v makepkg >/dev/null 2>&1 || { \
 		printf 'makepkg not found (Arch Linux only)\n' >&2; exit 1; \
 	}
@@ -266,7 +285,7 @@ package-arch: $(BUILD_DEPS) ## Build an Arch Linux package with makepkg
 	BUILDDIR='$(MAKEPKG_BUILDDIR)' PKGDEST='$(abspath $(DIST_DIR))' makepkg -f --noconfirm
 	@printf 'Arch package: %s\n' "$$(ls -t '$(DIST_DIR)'/*.pkg.tar.* | head -n 1)"
 
-package-deb: $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
+package-deb: android-packaging-guard $(BUILD_DEPS) ## Build a Debian/Ubuntu .deb for this arch
 	@command -v dpkg-deb >/dev/null 2>&1 || { \
 		printf 'dpkg-deb not found (install dpkg or run on Debian/Ubuntu)\n' >&2; exit 1; \
 	}
@@ -303,7 +322,7 @@ package-rpm: package-tar ## Build a Fedora/RHEL RPM (rpmbuild, or a Fedora conta
 	@rm -rf '$(RPM_BUILDDIR)'
 	@printf 'RPM package: %s\n' "$$(ls '$(DIST_DIR)'/*.rpm | tail -n 1)"
 
-package-tar: $(BUILD_DEPS) ## Build a portable tar.gz for this OS/arch
+package-tar: android-packaging-guard $(BUILD_DEPS) ## Build a portable tar.gz for this OS/arch
 	@mkdir -p '$(DIST_DIR)'
 	@rm -rf '$(STAGE_DIR)/tar' '$(ARCHIVE)'
 	@mkdir -p '$(STAGE_DIR)/tar/eix-$(VERSION)'
