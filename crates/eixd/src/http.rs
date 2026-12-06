@@ -45,6 +45,16 @@ const READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// daemon closes it. Long enough for a phone polling every few
 /// seconds, short enough to reclaim a permit from a dead peer.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+/// How long a freshly accepted connection has to send its first request byte.
+///
+/// A permit is held for the life of a connection, and there are only
+/// [`MAX_CONNECTIONS`] of them. `IDLE_TIMEOUT` is tuned for a phone that polls
+/// every few seconds, which is far too generous for a peer that has not spoken
+/// at all: 128 silent sockets refreshed three times a second would starve every
+/// real client without presenting a token. Five seconds is longer than any
+/// healthy handshake needs and short enough that a refresh loop cannot hold the
+/// table.
+const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Requests one connection may serve. Bounds the permit a single
 /// keep-alive client can hold.
 const MAX_REQUESTS_PER_CONN: usize = 1000;
@@ -75,6 +85,41 @@ async fn handle(daemon: Arc<Daemon>, stream: TcpStream, token: &str) -> Result<(
     handle_with(daemon, stream, token, IDLE_TIMEOUT).await
 }
 
+/// Which deadline applies to the next request head on this connection.
+///
+/// `served` counts the requests this connection has already answered: a silent
+/// newborn gets the short first-byte window, a proven peer gets the long idle
+/// one. Keeping this a function lets a test assert the mapping without waiting
+/// five real seconds.
+fn first_request_wait(served: usize, first: Duration, idle: Duration) -> Duration {
+    if served == 0 {
+        first
+    } else {
+        idle
+    }
+}
+
+/// The framing refusal this request needs, if any.
+///
+/// RFC 9112 §6.3: `Content-Length` plus `Transfer-Encoding` is a request
+/// smuggling vector, so the message is refused rather than interpreted. A
+/// chunked body is only understood by the PCM upload, whose reader streams it;
+/// every other route would treat the request as bodyless and lose the payload
+/// already.
+fn framing_violation(
+    has_content_length: bool,
+    chunked: bool,
+    pcm_upload: bool,
+) -> Option<&'static str> {
+    if has_content_length && chunked {
+        return Some("both Content-Length and Transfer-Encoding were sent");
+    }
+    if chunked && !pcm_upload {
+        return Some("a chunked body is only accepted on /asr/<id>/pcm");
+    }
+    None
+}
+
 /// [`handle`] with the keep-alive idle window injected.
 ///
 /// Production always passes [`IDLE_TIMEOUT`]; a test passes a short window so
@@ -84,6 +129,22 @@ async fn handle_with(
     stream: TcpStream,
     token: &str,
     idle: Duration,
+) -> Result<()> {
+    handle_with_timeouts(daemon, stream, token, idle, FIRST_BYTE_TIMEOUT).await
+}
+
+/// [`handle_with`] with both keep-alive windows injected.
+///
+/// `first` bounds a connection that has not sent a byte yet; `idle` bounds the
+/// gap between two requests on a connection that has already served one. They
+/// are separate so the first can be short without cutting a polling client's
+/// idle window.
+async fn handle_with_timeouts(
+    daemon: Arc<Daemon>,
+    stream: TcpStream,
+    token: &str,
+    idle: Duration,
+    first: Duration,
 ) -> Result<()> {
     let (mut reader, mut writer) = stream.into_split();
     // One connection may carry several requests. The idle wait also bounds a
@@ -96,6 +157,9 @@ async fn handle_with(
         if served >= MAX_REQUESTS_PER_CONN {
             return Ok(());
         }
+        // Only the very first request pays the first-byte deadline: once a
+        // client has proven it speaks, the longer idle window applies.
+        let wait = first_request_wait(served, first, idle);
         served += 1;
         // No timeout wraps the whole request: an SSE stream lives for hours.
         // The idle wait belongs to reading the next header, inside `handle_one`.
@@ -107,7 +171,7 @@ async fn handle_with(
             token,
             &mut keep_alive,
             &mut carry,
-            idle,
+            wait,
         )
         .await?;
         if !keep_alive {
@@ -179,6 +243,7 @@ async fn handle_one(
     let path = path.to_string();
     let query = parse_query(query);
     let mut content_length = 0usize;
+    let mut has_content_length = false;
     let mut expect_continue = false;
     let mut chunked = false;
     // A client may ask for a single request on this connection even when the
@@ -194,7 +259,10 @@ async fn handle_one(
         let key = key.trim().to_ascii_lowercase();
         let value = value.trim();
         match key.as_str() {
-            "content-length" => content_length = value.parse().unwrap_or(0),
+            "content-length" => {
+                has_content_length = true;
+                content_length = value.parse().unwrap_or(0);
+            }
             "transfer-encoding" => chunked = value.eq_ignore_ascii_case("chunked"),
             "connection" => {
                 connection_close = value
@@ -222,6 +290,22 @@ async fn handle_one(
             }
             _ => {}
         }
+    }
+
+    // Only `/asr/<id>/pcm` reads a chunked body; every other route would
+    // ignore the transfer coding and treat the request as bodyless, which is
+    // how a body silently went missing. Answer explicitly instead.
+    let pcm_upload = method == "POST"
+        && path
+            .strip_prefix("/asr/")
+            .and_then(|rest| rest.strip_suffix("/pcm"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
+
+    // `Connection: close` comes with `write_json`, so the connection cannot be
+    // reused after a framing refusal.
+    if let Some(reason) = framing_violation(has_content_length, chunked, pcm_upload) {
+        *keep_alive = false;
+        return write_json(&mut writer, 400, &serde_json::json!({ "error": reason })).await;
     }
 
     if method == "OPTIONS" {
@@ -262,6 +346,9 @@ async fn handle_one(
     }
 
     if path == "/openapi.json" && method == "GET" {
+        // Deliberately not reusable: this route is unauthenticated, so keeping
+        // the socket open would let a client with no token park a permit for
+        // `IDLE_TIMEOUT` — the exposure the first-byte window exists to close.
         return write_json(&mut writer, 200, &openapi_document()).await;
     }
 
@@ -354,7 +441,10 @@ async fn handle_one(
 
     if path == "/stats" && method == "GET" {
         return match daemon.stats().await {
-            Ok(stats) => write_json(writer, 200, &stats).await,
+            Ok(stats) => {
+                *keep_alive = !connection_close;
+                write_json_keep_alive(writer, 200, &stats).await
+            }
             Err(err) => {
                 crate::log_info!("http: stats: {err:#}");
                 write_json(
@@ -3507,5 +3597,265 @@ mod tests {
         assert!(text.contains("\r\nContent-Length: 9\r\n"), "{text}");
         assert!(text.contains("Connection: close"), "{text}");
         assert!(!text.contains("keep-alive"), "{text}");
+    }
+
+    /// The first byte gets its own short deadline; only a proven peer gets the
+    /// long idle window. Sharing one constant is what let 128 silent sockets
+    /// hold every permit for 45 seconds.
+    #[test]
+    fn a_newborn_connection_waits_for_the_first_byte_not_the_idle_window() {
+        assert_eq!(FIRST_BYTE_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(IDLE_TIMEOUT, Duration::from_secs(45));
+        assert!(
+            FIRST_BYTE_TIMEOUT < IDLE_TIMEOUT,
+            "the first-byte window must be the shorter one"
+        );
+
+        let first = Duration::from_secs(5);
+        let idle = Duration::from_secs(45);
+        assert_eq!(
+            first_request_wait(0, first, idle),
+            Duration::from_secs(5),
+            "a connection that has served nothing gets the first-byte window"
+        );
+        assert_eq!(
+            first_request_wait(1, first, idle),
+            Duration::from_secs(45),
+            "a reused connection gets the idle window"
+        );
+        assert_eq!(first_request_wait(3, first, idle), idle);
+    }
+
+    /// A silent peer is dropped after the short window, and the permit it held
+    /// becomes available again at once — otherwise a refresh loop starves every
+    /// real client without presenting a token.
+    #[tokio::test]
+    async fn a_silent_connection_is_dropped_and_its_permit_returns() {
+        let permits = Arc::new(Semaphore::new(1));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+
+        let held = Arc::clone(&permits);
+        let silent = tokio::spawn(async move {
+            let permit = Arc::clone(&held).acquire_owned().await.expect("permit");
+            let client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+            let (server, _) = listener.accept().await.expect("accept");
+            // The client writes nothing and stays open: only the timeout ends it.
+            let (_client_read, _client_write) = client.into_split();
+            let (mut reader, mut writer) = server.into_split();
+            let mut carry = Vec::new();
+            let started = std::time::Instant::now();
+            let got = read_head(
+                &mut reader,
+                &mut writer,
+                &mut carry,
+                Duration::from_millis(120),
+            )
+            .await
+            .expect("read_head");
+            drop(permit);
+            (got, started.elapsed())
+        });
+
+        let (got, elapsed) = silent.await.expect("silent task");
+        assert!(got.is_none(), "a silent peer must not look like a request");
+        assert!(
+            elapsed >= Duration::from_millis(120),
+            "the window must actually elapse: {elapsed:?}"
+        );
+        // The permit is back: a second connection acquires it immediately.
+        let again = tokio::time::timeout(
+            Duration::from_millis(200),
+            Arc::clone(&permits).acquire_owned(),
+        )
+        .await
+        .expect("the permit must be free again")
+        .expect("semaphore open");
+        drop(again);
+    }
+
+    /// Both framings at once is refused, and a chunked body outside the PCM
+    /// upload is refused too, never silently treated as empty.
+    #[test]
+    fn framing_conflicts_and_stray_chunked_bodies_are_refused() {
+        assert_eq!(
+            framing_violation(true, true, true),
+            Some("both Content-Length and Transfer-Encoding were sent"),
+            "CL+TE is refused even on the chunked reader"
+        );
+        assert_eq!(
+            framing_violation(true, true, false),
+            Some("both Content-Length and Transfer-Encoding were sent")
+        );
+        assert_eq!(
+            framing_violation(false, true, false),
+            Some("a chunked body is only accepted on /asr/<id>/pcm"),
+            "a chunked body outside /asr is refused"
+        );
+        assert_eq!(
+            framing_violation(false, true, true),
+            None,
+            "the PCM upload streams it"
+        );
+        assert_eq!(
+            framing_violation(true, false, false),
+            None,
+            "a plain length is fine"
+        );
+        assert_eq!(
+            framing_violation(false, false, false),
+            None,
+            "no body is fine"
+        );
+    }
+
+    /// The refusal reaches the wire as a 400 that cannot be reused.
+    #[tokio::test]
+    async fn a_framing_refusal_is_a_400_that_closes_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let (_, mut writer) = server.into_split();
+        let reason = framing_violation(true, true, false).expect("a violation");
+        write_json(&mut writer, 400, &serde_json::json!({ "error": reason }))
+            .await
+            .expect("write");
+        drop(writer);
+
+        let (status, head, body) = read_http_response(&mut client).await;
+        assert_eq!(status, 400);
+        assert!(head.contains("Connection: close"), "{head}");
+        assert!(!head.contains("keep-alive"), "{head}");
+        assert!(
+            body.contains("both Content-Length and Transfer-Encoding"),
+            "{body}"
+        );
+    }
+
+    /// A request that arrives inside the idle window is served, not dropped:
+    /// only a peer that stays silent for the whole window loses the connection.
+    #[tokio::test]
+    async fn a_request_inside_the_idle_window_keeps_the_connection() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let mut client = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let (server, _) = listener.accept().await.expect("accept");
+        let (mut reader, mut writer) = server.into_split();
+
+        let sender = tokio::spawn(async move {
+            // Well inside the 300 ms window below, so only a correct idle wait
+            // reads this request.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            client
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                .await
+                .expect("write");
+            client.flush().await.expect("flush");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+
+        let mut carry = Vec::new();
+        let started = std::time::Instant::now();
+        let got = read_head(
+            &mut reader,
+            &mut writer,
+            &mut carry,
+            Duration::from_millis(300),
+        )
+        .await
+        .expect("read_head");
+        let elapsed = started.elapsed();
+        let (head, _) = got.expect("a request inside the window must be read");
+        assert!(head.starts_with("GET /health HTTP/1.1"), "{head}");
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "the wait must reach the request: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(300),
+            "the idle window must not expire first: {elapsed:?}"
+        );
+        sender.await.expect("sender");
+    }
+
+    /// The framing refusals reach the wire through the real header parser:
+    /// CL+TE is a 400 that closes, and so is a chunked body outside `/asr`.
+    #[tokio::test]
+    async fn framing_refusals_reach_the_wire_as_a_closed_400() {
+        let dir = std::env::temp_dir().join(format!(
+            "eix-http-framing-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("probe");
+            probe.local_addr().expect("addr").port()
+        };
+        let mut config = eix_core::Config::default();
+        config.server.http = Some(format!("127.0.0.1:{port}"));
+        config.server.token = Some("framing-token".to_string());
+        config.load_cwd = dir.clone();
+        let socket = dir.join("eix.sock");
+        let daemon = tokio::spawn(crate::server::run(config, socket, dir.join("data")));
+
+        let mut ready = false;
+        for _ in 0..200 {
+            if tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .is_ok()
+            {
+                ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(ready, "the http listener never came up");
+
+        // No token: a framing refusal happens before auth, and must not be
+        // mistaken for an unauthenticated 401.
+        for (label, request) in [
+            (
+                "CL+TE",
+                "POST /rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n",
+            ),
+            (
+                "chunked outside /asr",
+                "POST /api/v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                 Transfer-Encoding: chunked\r\n\r\n",
+            ),
+        ] {
+            let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .expect("connect");
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("write request");
+            stream.flush().await.expect("flush");
+            let (status, head, body) = read_http_response(&mut stream).await;
+            assert_eq!(status, 400, "{label}: {head}");
+            assert!(head.contains("Connection: close"), "{label}: {head}");
+            assert!(!head.contains("keep-alive"), "{label}: {head}");
+            assert!(
+                body.contains("Transfer-Encoding") || body.contains("chunked"),
+                "{label}: {body}"
+            );
+        }
+
+        daemon.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
