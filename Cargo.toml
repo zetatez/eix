@@ -72,12 +72,17 @@ tokio = { version = "1", features = [
 ] }
 
 # `make install` builds with this profile: the same optimizations as the
-# release profile, plus incremental compilation so repeated installs only
-# rebuild the crates that changed. Packaging keeps using `--release` so its
-# artifacts stay pristine and reproducible.
+# release profile, without incremental compilation. Packaging keeps using
+# `--release` so its artifacts stay pristine and reproducible.
+#
+# Incremental is off on purpose. With `lto = "thin"` and `codegen-units = 1`
+# the cache is written per codegen unit and dwarfs what it saves: a
+# `target/debug/incremental` from ordinary test runs reached 46 GB, and the
+# install profile adds its own. A relink after an edit dominates a local
+# install anyway, so the cache mostly buys disk growth.
 [profile.local]
 inherits = "release"
-incremental = true
+incremental = false
 
 # The daemon and TUI are the product; a slower one-time link buys a smaller,
 # faster binary. Thin LTO keeps build time reasonable, one codegen unit lets

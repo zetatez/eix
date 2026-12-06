@@ -8,7 +8,7 @@
 #   make test             all workspace tests
 #   make run ARGS=doctor  run eix with arguments
 #   make run-desktop      run the desktop client (requires a display)
-#   make install          incremental build, then install to ~/.local/bin
+#   make install          optimized build, then install to ~/.local/bin
 #   make clean            remove build and packaging artifacts
 #
 # Packaging is distribution-aware: `ID`/`ID_LIKE` from /etc/os-release picks
@@ -19,9 +19,9 @@ CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
-# Local installs use an incremental release profile so repeated `make install`
-# runs only rebuild changed crates. Packaging keeps the plain release profile,
-# so its artifacts are unaffected by the incremental caches.
+# Local installs use the release profile's optimizations without incremental
+# compilation: the per-CGU cache under LTO costs far more disk than it saves.
+# Packaging keeps the plain release profile.
 INSTALL_PROFILE ?= local
 INSTALL_TARGET_DIR = $(CARGO_TARGET_DIR)/$(INSTALL_PROFILE)
 
@@ -177,7 +177,18 @@ build: ## Build debug binaries (eix, eixd, eix-desktop)
 build-release: ## Build release binaries (workspace)
 	$(CARGO) build --workspace --release --locked
 
-build-install: ## Build the incremental install binaries (eix + eixd + eix-desktop)
+build-install: ## Build the install binaries (eix + eixd + eix-desktop)
+	@# Show what the build directory costs before it grows again. Printing only:
+	@# nothing here deletes a cache, and a missing directory is not an error.
+	@if [ -d '$(INSTALL_TARGET_DIR)/incremental' ]; then \
+		printf 'target: %s total, %s in %s/incremental before this build\n' \
+			"$$(du -sh '$(CARGO_TARGET_DIR)' 2>/dev/null | cut -f1)" \
+			"$$(du -sh '$(INSTALL_TARGET_DIR)/incremental' 2>/dev/null | cut -f1)" \
+			'$(INSTALL_TARGET_DIR)'; \
+	else \
+		printf 'target: %s total before this build (no incremental cache for %s)\n' \
+			"$$(du -sh '$(CARGO_TARGET_DIR)' 2>/dev/null | cut -f1)" '$(INSTALL_PROFILE)'; \
+	fi
 	$(INSTALL_BUILD_ENV) $(CARGO) build --profile $(INSTALL_PROFILE) --locked \
 		-p eix-tui -p eixd $(if $(ANDROID_HOST),,-p eix-desktop)
 
@@ -221,7 +232,7 @@ deps: ## Check build tools and print this distribution's install command
 
 release: package ## Build release and package for this OS/arch
 
-install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin (fast incremental build)
+install: build-install ## Install eix/eixd/eix-desktop to PREFIX/bin
 	@mkdir -p '$(DESTDIR)$(BINDIR)'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eix' '$(DESTDIR)$(BINDIR)/eix'
 	install -m 0755 '$(INSTALL_TARGET_DIR)/eixd' '$(DESTDIR)$(BINDIR)/eixd'
