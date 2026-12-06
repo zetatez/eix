@@ -224,8 +224,8 @@ async fn read_head(
 /// streamed body (SSE, PCM upload) owns the socket and ends the connection.
 async fn handle_one(
     daemon: &Arc<Daemon>,
-    mut reader: &mut tokio::net::tcp::OwnedReadHalf,
-    mut writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
     token: &str,
     keep_alive: &mut bool,
     carry: &mut Vec<u8>,
@@ -305,11 +305,11 @@ async fn handle_one(
     // reused after a framing refusal.
     if let Some(reason) = framing_violation(has_content_length, chunked, pcm_upload) {
         *keep_alive = false;
-        return write_json(&mut writer, 400, &serde_json::json!({ "error": reason })).await;
+        return write_json(writer, 400, &serde_json::json!({ "error": reason })).await;
     }
 
     if method == "OPTIONS" {
-        return write_empty(&mut writer, 204).await;
+        return write_empty(writer, 204).await;
     }
 
     // Share links authenticate with their own cookie, not the daemon token, so
@@ -330,12 +330,12 @@ async fn handle_one(
         .await;
     }
     if path == "/share" {
-        return write_status(&mut writer, 404, "not found").await;
+        return write_status(writer, 404, "not found").await;
     }
 
     if path == "/health" && method == "GET" {
         return write_json(
-            &mut writer,
+            writer,
             200,
             &serde_json::json!({
                 "ok": true,
@@ -349,7 +349,7 @@ async fn handle_one(
         // Deliberately not reusable: this route is unauthenticated, so keeping
         // the socket open would let a client with no token park a permit for
         // `IDLE_TIMEOUT` — the exposure the first-byte window exists to close.
-        return write_json(&mut writer, 200, &openapi_document()).await;
+        return write_json(writer, 200, &openapi_document()).await;
     }
 
     // Pairing is deliberately unauthenticated: the one-time code *is* the
@@ -357,8 +357,8 @@ async fn handle_one(
     // send its token here.
     if path == "/pair" && method == "POST" {
         let Some(body) = read_body(
-            &mut reader,
-            &mut writer,
+            reader,
+            writer,
             &body_prefix,
             content_length,
             expect_continue,
@@ -371,7 +371,7 @@ async fn handle_one(
             Ok(params) => params,
             Err(err) => {
                 return write_json(
-                    &mut writer,
+                    writer,
                     400,
                     &serde_json::json!({ "error": format!("invalid JSON body: {err}") }),
                 )
@@ -389,7 +389,7 @@ async fn handle_one(
         let scope = match scope {
             Ok(scope) => scope,
             Err(message) => {
-                return write_json(&mut writer, 400, &json!({ "error": message })).await;
+                return write_json(writer, 400, &json!({ "error": message })).await;
             }
         };
         let code = params
@@ -403,7 +403,7 @@ async fn handle_one(
         return match daemon.pair_client(code, name, scope) {
             Ok((paired, client)) => {
                 write_json(
-                    &mut writer,
+                    writer,
                     200,
                     &serde_json::json!({ "token": paired, "client": client }),
                 )
@@ -413,7 +413,7 @@ async fn handle_one(
                 let (status, code) = pair_error(&err);
                 crate::log_error!("http: pair rejected: {err:#}");
                 write_json_with_headers(
-                    &mut writer,
+                    writer,
                     status,
                     &serde_json::json!({ "error": code, "message": format!("{err:#}") }),
                     if status == 429 {
@@ -431,12 +431,7 @@ async fn handle_one(
         .as_deref()
         .and_then(|given| daemon.token_scope(given, Some(token)))
     else {
-        return write_json(
-            &mut writer,
-            401,
-            &serde_json::json!({ "error": "unauthorized" }),
-        )
-        .await;
+        return write_json(writer, 401, &serde_json::json!({ "error": "unauthorized" })).await;
     };
 
     if path == "/stats" && method == "GET" {
@@ -448,7 +443,7 @@ async fn handle_one(
             Err(err) => {
                 crate::log_info!("http: stats: {err:#}");
                 write_json(
-                    &mut writer,
+                    writer,
                     500,
                     &serde_json::json!({ "error": "cannot collect stats" }),
                 )
@@ -530,11 +525,11 @@ async fn handle_one(
     }
 
     if path != "/rpc" || method != "POST" {
-        return write_status(&mut writer, 404, "not found").await;
+        return write_status(writer, 404, "not found").await;
     }
     let Some((body, leftover)) = read_body_leaving(
-        &mut reader,
-        &mut writer,
+        reader,
+        writer,
         &body_prefix,
         content_length,
         expect_continue,
@@ -552,7 +547,7 @@ async fn handle_one(
         Ok(value) => value,
         Err(err) => {
             return write_json(
-                &mut writer,
+                writer,
                 400,
                 &serde_json::json!({ "error": format!("invalid JSON request: {err}") }),
             )
@@ -560,7 +555,7 @@ async fn handle_one(
         }
     };
     match parse_payload(value) {
-        Err(message) => write_json(&mut writer, 400, &json!({ "error": message })).await,
+        Err(message) => write_json(writer, 400, &json!({ "error": message })).await,
         Ok(Payload::Single(request)) => {
             let response = daemon
                 .handle_remote_scoped(&request, scope, Origin::Remote)
@@ -1750,15 +1745,15 @@ $("prompt").addEventListener("keydown", (event) => {
 /// utterance length up front.
 async fn upload_pcm(
     daemon: Arc<Daemon>,
-    mut reader: &mut tokio::net::tcp::OwnedReadHalf,
-    mut writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    reader: &mut tokio::net::tcp::OwnedReadHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
     body_prefix: Vec<u8>,
     content_length: usize,
     chunked: bool,
     utterance_id: &str,
 ) -> Result<()> {
     if !chunked && (content_length == 0 || content_length > MAX_BODY) {
-        return write_status(&mut writer, 413, "invalid body size").await;
+        return write_status(writer, 413, "invalid body size").await;
     }
     let mut total = 0u64;
 
@@ -1766,7 +1761,7 @@ async fn upload_pcm(
         let mut buf = body_prefix;
         let mut pos = 0usize;
         loop {
-            let line = match take_line(&mut reader, &mut buf, &mut pos).await? {
+            let line = match take_line(reader, &mut buf, &mut pos).await? {
                 Some(line) => line,
                 None => break,
             };
@@ -1780,11 +1775,11 @@ async fn upload_pcm(
                 break;
             }
             if total as usize + size > MAX_BODY {
-                return write_status(&mut writer, 413, "audio exceeds the body limit").await;
+                return write_status(writer, 413, "audio exceeds the body limit").await;
             }
-            let pcm = take_bytes(&mut reader, &mut buf, &mut pos, size).await?;
+            let pcm = take_bytes(reader, &mut buf, &mut pos, size).await?;
             if let Err(err) = push_pcm(&daemon, utterance_id, pcm, &mut total).await {
-                return write_json(&mut writer, 400, &serde_json::json!({ "error": err })).await;
+                return write_json(writer, 400, &serde_json::json!({ "error": err })).await;
             }
         }
         Ok(())
@@ -1798,8 +1793,7 @@ async fn upload_pcm(
             if !buf.is_empty() {
                 let pcm = std::mem::take(&mut buf);
                 if let Err(err) = push_pcm(&daemon, utterance_id, pcm, &mut total).await {
-                    return write_json(&mut writer, 400, &serde_json::json!({ "error": err }))
-                        .await;
+                    return write_json(writer, 400, &serde_json::json!({ "error": err })).await;
                 }
             }
             if remaining == 0 {
@@ -1816,7 +1810,7 @@ async fn upload_pcm(
     };
     result?;
     write_json(
-        &mut writer,
+        writer,
         200,
         &serde_json::json!({ "utterance_id": utterance_id, "bytes": total }),
     )
@@ -1983,28 +1977,28 @@ async fn write_bytes(writer: &mut tokio::net::tcp::OwnedWriteHalf, bytes: &[u8])
 
 async fn events(
     daemon: Arc<Daemon>,
-    mut writer: &mut tokio::net::tcp::OwnedWriteHalf,
+    writer: &mut tokio::net::tcp::OwnedWriteHalf,
     filter: Option<HashSet<String>>,
 ) -> Result<()> {
     // Subscribe before the client can observe the response headers; otherwise
     // an event emitted right after the connection opens can be missed.
     let mut rx = daemon.bus.subscribe();
     write_bytes(
-        &mut writer,
+        writer,
         format!(
             "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\n{CORS}\r\n"
         )
         .as_bytes(),
     )
     .await?;
-    write_bytes(&mut writer, b": connected\n\n").await?;
+    write_bytes(writer, b": connected\n\n").await?;
     loop {
         match rx.recv().await {
             Ok(notification) => {
                 if !notification_matches(&notification, filter.as_ref()) {
                     continue;
                 }
-                write_event(&mut writer, &notification).await?;
+                write_event(writer, &notification).await?;
             }
             Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
                 crate::server::BUS_LAG.lagged(skipped as usize);

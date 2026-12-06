@@ -1393,7 +1393,7 @@ mod tests {
         let bytes = temp.snapshots.store_bytes().await;
         assert!(bytes > 0, "the capture is on disk");
         assert!(
-            STAGE_RUNS.load(Ordering::Relaxed) >= before + 1,
+            STAGE_RUNS.load(Ordering::Relaxed) > before,
             "the filesystem stage must run through the blocking bridge"
         );
         // `spawn_blocking` always runs the closure on a blocking-pool thread,

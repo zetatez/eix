@@ -1623,14 +1623,7 @@ fn trim_sector(entries: &mut [Entry], sector: Sector, cap: usize) {
     let candidates: Vec<usize> = entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
-            entry.trimmable
-                && entry.info.sector == sector
-                && !entry.summary
-                && !entry.info.pinned
-                && !entry.info.dropped
-                && !(entry.info.kind == "user" && entry.seq == latest_user)
-        })
+        .filter(|(_, entry)| may_drop(entry, sector, latest_user))
         .map(|(index, _)| index)
         .collect();
     let keep = KEEP_NEWEST.min(candidates.len());
@@ -1650,16 +1643,23 @@ fn trimmable_candidates(entries: &[Entry], sector: Sector, latest_user: Option<u
     entries
         .iter()
         .enumerate()
-        .filter(|(_, entry)| {
-            entry.trimmable
-                && entry.info.sector == sector
-                && !entry.summary
-                && !entry.info.pinned
-                && !entry.info.dropped
-                && !(entry.info.kind == "user" && entry.seq == latest_user)
-        })
+        .filter(|(_, entry)| may_drop(entry, sector, latest_user))
         .map(|(index, _)| index)
         .collect()
+}
+
+/// Whether `entry` is a drop candidate when trimming `sector` to fit.
+///
+/// Pinned, already-dropped and summary entries stay, and so does the newest
+/// user message: dropping the turn the model is answering loses more than the
+/// tokens it frees.
+fn may_drop(entry: &Entry, sector: Sector, latest_user: Option<u64>) -> bool {
+    entry.trimmable
+        && entry.info.sector == sector
+        && !entry.summary
+        && !entry.info.pinned
+        && !entry.info.dropped
+        && (entry.info.kind != "user" || entry.seq != latest_user)
 }
 
 fn active_tokens(entries: &[Entry]) -> usize {

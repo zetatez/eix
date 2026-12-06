@@ -199,13 +199,15 @@ async fn auto_applied_write_records_its_diff_body() -> anyhow::Result<()> {
     // Defaults apply in-workspace edits immediately, so this write never
     // produces a `patch_proposed` event. The formatter changes the bytes after
     // the write; the recorded diff must show the formatted result.
-    let mut config = Config::default();
-    config.formatter = FormatterConfig {
-        command: Some("perl -pi -e 's/hello/HELLO/'".into()),
-        extensions: vec!["txt".into()],
-        timeout_secs: 30,
-    }
-    .into();
+    let mut config = Config {
+        formatter: FormatterConfig {
+            command: Some("perl -pi -e 's/hello/HELLO/'".into()),
+            extensions: vec!["txt".into()],
+            timeout_secs: 30,
+        }
+        .into(),
+        ..Config::default()
+    };
     config.default_provider_mut().base_url = format!("http://{addr}/v1");
     config.default_provider_mut().model = "mock-model".to_string();
     config.default_provider_mut().api_key = None;

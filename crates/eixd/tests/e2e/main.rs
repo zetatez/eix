@@ -3064,8 +3064,6 @@ pub struct TempDaemon {
     /// Directory this test created; its name carries our pid, so `Drop` can
     /// prove the path is ours before deleting it.
     owner: PathBuf,
-    /// Socket the daemon listens on, inside `owner`.
-    socket: std::path::PathBuf,
     /// A real child process standing in for a daemon launched as a process.
     /// `Drop` kills and reaps it, which is what a panic used to leave behind.
     child: Option<std::process::Child>,
@@ -3090,7 +3088,6 @@ impl TempDaemon {
                 let _ = future.await;
             }),
             owner,
-            socket,
             child: None,
         }
     }
@@ -3109,7 +3106,6 @@ impl TempDaemon {
         Self {
             handle: tokio::spawn(async {}),
             owner,
-            socket,
             child: Some(child).filter(|child| child.id() == expected),
         }
     }

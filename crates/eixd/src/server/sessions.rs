@@ -1122,8 +1122,7 @@ impl Daemon {
             .lock()
             .ok()
             .and_then(|finished| finished.get(session_id).cloned());
-        !finished
-            .is_some_and(|params| params.get("turn_id").and_then(Value::as_str) == Some(turn_id))
+        finished.is_none_or(|params| params.get("turn_id").and_then(Value::as_str) != Some(turn_id))
     }
 
     /// Cancel every unfinished task of a session that is going away.
@@ -1558,7 +1557,7 @@ impl Daemon {
             .await
             .get(&session_id)
             .cloned()
-            .unwrap_or_else(|| crate::cancel::Cancel::new());
+            .unwrap_or_else(crate::cancel::Cancel::new);
         let result = self
             .run_btw_inner(&session_id, &btw_id, &question, &model, &cancel)
             .await;

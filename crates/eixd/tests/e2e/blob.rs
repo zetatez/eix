@@ -102,7 +102,7 @@ async fn owner_blob_route_serves_only_the_sessions_own_images_body() -> anyhow::
     }
     assert!(ready, "http listener did not start");
     let url = format!("{base}/api/v1/blob/{imported_id}/{blob}");
-    let auth = format!("Bearer blob-secret");
+    let auth = "Bearer {eix_secret_7f9762364425ad86}".to_string();
 
     // The owner's token reads the bytes the session references, with the
     // MIME recorded on the attachment.

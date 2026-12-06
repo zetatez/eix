@@ -497,7 +497,12 @@ mod wake_queue_tests {
     /// Drives the real `RecvError::Lagged` arm in `util::spawn_bus`, not the
     /// counter in isolation: a one-slot bus and a stalled sink force the
     /// forwarder to report a gap, which must reach `BUS_LAG`.
+    ///
+    /// The guard is held across the awaits on purpose: it serialises the whole
+    /// test body against the other `BUS_LAG` test, and the process-wide
+    /// counter is only meaningful if nothing interleaves.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn a_real_lagged_forwarder_feeds_the_bus_lag_counter() {
         let _serial = serial_lag();
         let before = BUS_LAG.snapshot();
@@ -539,7 +544,7 @@ mod wake_queue_tests {
         // The counter is process-wide and tests run in parallel, so growth is
         // asserted rather than an exact delta.
         assert!(
-            after.0 >= before.0 + 1,
+            after.0 > before.0,
             "the Lagged arm must increment the lag count"
         );
     }

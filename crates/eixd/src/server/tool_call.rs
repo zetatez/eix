@@ -1450,10 +1450,10 @@ impl Daemon {
         // `SandboxMode::Required` is enforced on purpose and never escalates.
         if tool == "exec_command"
             && sandboxed
-            && !args
+            && args
                 .get("sandbox_permissions")
                 .and_then(Value::as_str)
-                .is_some_and(|value| value == "require_escalated")
+                .is_none_or(|value| value != "require_escalated")
             && self.config.load().tools.sandbox == eix_core::SandboxMode::Auto
             && tools::sandbox_denial(&output)
         {

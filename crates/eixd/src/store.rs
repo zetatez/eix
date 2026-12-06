@@ -2781,7 +2781,7 @@ impl Store {
         }
         let mut written = Vec::with_capacity(events.len());
         for (kind, payload) in events {
-            written.push(self.append_event_single(id, kind.clone(), payload.clone())?);
+            written.push(self.append_event_single(id, *kind, payload.clone())?);
         }
         Ok(written)
     }
@@ -2844,7 +2844,7 @@ impl Store {
                     session_id: id.to_string(),
                     seq: next as u64,
                     ts,
-                    kind: kind.clone(),
+                    kind: *kind,
                     payload: payload.clone(),
                 });
                 next += 1;
