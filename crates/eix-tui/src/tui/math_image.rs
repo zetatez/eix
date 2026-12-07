@@ -730,6 +730,8 @@ fn wait_readable(timeout: std::time::Duration) -> bool {
         revents: 0,
     };
     let millis = timeout.as_millis().min(i32::MAX as u128) as i32;
+    // SAFETY: `fd` points at one initialised `pollfd` and the count matches the
+    // slice; `poll` only reads the descriptor and writes `revents`.
     let ready = unsafe { libc::poll(&mut fd, 1, millis) };
     ready > 0 && (fd.revents & libc::POLLIN) != 0
 }
@@ -739,6 +741,8 @@ fn wait_readable(timeout: std::time::Duration) -> bool {
 #[cfg(unix)]
 fn read_stdin(buf: &mut [u8]) -> usize {
     loop {
+        // SAFETY: `buf` is a live, exclusive slice and we pass its exact
+        // length, so `read` writes at most that many bytes into it.
         let count = unsafe { libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast(), buf.len()) };
         if count > 0 {
             return count as usize;
@@ -800,7 +804,10 @@ struct RawMode {
 impl RawMode {
     fn enable() -> Option<Self> {
         let fd = libc::STDIN_FILENO;
+        // SAFETY: `termios` is a plain C struct with no invalid bit patterns,
+        // so zeroing it is a valid initial value for `tcgetattr` to overwrite.
         let mut original: libc::termios = unsafe { std::mem::zeroed() };
+        // SAFETY: `original` is a live, writable `termios` and `fd` is stdin.
         if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
             return None;
         }
@@ -808,6 +815,8 @@ impl RawMode {
         raw.c_lflag &= !(libc::ICANON | libc::ECHO);
         raw.c_cc[libc::VMIN] = 0;
         raw.c_cc[libc::VTIME] = 0;
+        // SAFETY: `raw` is a fully initialised `termios` copied from `original`
+        // with only the flag bits changed.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
             return None;
         }
@@ -818,6 +827,8 @@ impl RawMode {
 #[cfg(unix)]
 impl Drop for RawMode {
     fn drop(&mut self) {
+        // SAFETY: `original` was filled by `tcgetattr` in `enable`, and `fd`
+        // still refers to the same terminal.
         unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &self.original) };
     }
 }

@@ -127,6 +127,9 @@ pub(in crate::tui::app) fn opener_command(
         use std::os::unix::process::CommandExt;
         // `setsid` detaches the child from the terminal's session, so the
         // alternate screen and the TUI's signals never reach it.
+        //
+        // SAFETY: `pre_exec` runs in the forked child before `exec`, and
+        // `setsid` is async-signal-safe there; it touches no shared state.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {

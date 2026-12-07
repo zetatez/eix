@@ -463,6 +463,8 @@ fn copy_file(src: &Path, dst: &Path) -> std::io::Result<u64> {
                 .create_new(true)
                 .open(dst)
             {
+                // SAFETY: both descriptors come from live `File`s and `FICLONE`
+                // only reads the input fd and writes the (empty) output fd.
                 let rc = unsafe { libc::ioctl(output.as_raw_fd(), FICLONE, input.as_raw_fd()) };
                 if rc == 0 {
                     return std::fs::metadata(dst).map(|meta| meta.len());
