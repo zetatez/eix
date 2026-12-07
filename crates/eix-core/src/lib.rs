@@ -29,6 +29,7 @@ pub mod risk;
 pub mod sandbox;
 pub mod session;
 pub mod skills;
+pub mod syntax_lang;
 pub mod text;
 pub mod transport;
 pub mod version;

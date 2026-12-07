@@ -274,24 +274,10 @@ fn syntax_for<'a>(path: &str, syntaxes: &'a SyntaxSet) -> Option<&'a SyntaxRefer
 }
 
 fn syntax_for_language<'a>(language: &str, syntaxes: &'a SyntaxSet) -> Option<&'a SyntaxReference> {
-    let language = language
-        .split(|ch: char| ch.is_whitespace() || matches!(ch, ',' | '{' | '}'))
-        .next()?
-        .trim();
+    let language = eix_core::syntax_lang::syntax_token(language);
     if language.is_empty() {
         return None;
     }
-    // Common fence aliases that are not the syntax's file extension or name.
-    let language = match language.to_ascii_lowercase().as_str() {
-        "sh" | "shell" | "zsh" => "bash",
-        "yml" => "yaml",
-        // The bundled syntax set has no TypeScript grammar; JavaScript is a
-        // close enough fallback for highlighting fenced code.
-        "ts" | "tsx" | "jsx" | "typescript" => "javascript",
-        "golang" => "go",
-        "csharp" => "c#",
-        _ => language,
-    };
     syntaxes.find_syntax_by_token(language)
 }
 

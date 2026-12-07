@@ -46,47 +46,18 @@ fn theme(dark: bool) -> &'static Theme {
 
 fn syntax_for(language: &str) -> &'static syntect::parsing::SyntaxReference {
     let assets = assets();
-    let language = language.trim();
-    if let Some(found) = assets.syntaxes.find_syntax_by_token(language) {
-        return found;
+    let language = eix_core::syntax_lang::syntax_token(language);
+    if !language.is_empty() {
+        if let Some(found) = assets.syntaxes.find_syntax_by_token(language) {
+            return found;
+        }
+        // Some fence tokens are file extensions (`md`, `yaml`) rather than
+        // grammar names; try the extension table before giving up.
+        if let Some(found) = assets.syntaxes.find_syntax_by_extension(language) {
+            return found;
+        }
     }
-    let lower = language.to_ascii_lowercase();
-    let extension = match lower.as_str() {
-        "rust" | "rs" => "rs",
-        "python" | "py" => "py",
-        "javascript" | "js" => "js",
-        "typescript" | "ts" => "ts",
-        "tsx" => "tsx",
-        "jsx" => "jsx",
-        "shell" | "bash" | "sh" | "zsh" => "sh",
-        "yaml" | "yml" => "yaml",
-        "c++" | "cpp" => "cpp",
-        "c#" | "csharp" | "cs" => "cs",
-        "golang" | "go" => "go",
-        "markdown" | "md" => "md",
-        "docker" | "dockerfile" => "Dockerfile",
-        "toml" => "toml",
-        "json" | "jsonc" => "json",
-        "html" => "html",
-        "css" => "css",
-        "sql" => "sql",
-        "diff" | "patch" => "diff",
-        "xml" => "xml",
-        "ruby" | "rb" => "rb",
-        "java" => "java",
-        "kotlin" | "kt" => "kt",
-        "swift" => "swift",
-        "php" => "php",
-        "lua" => "lua",
-        "haskell" | "hs" => "hs",
-        "elixir" | "ex" => "ex",
-        "nix" => "nix",
-        other => other,
-    };
-    assets
-        .syntaxes
-        .find_syntax_by_extension(extension)
-        .unwrap_or_else(|| assets.syntaxes.find_syntax_plain_text())
+    assets.syntaxes.find_syntax_plain_text()
 }
 
 fn key(code: &str, language: &str, dark: bool) -> u64 {
