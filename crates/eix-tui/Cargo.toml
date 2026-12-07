@@ -15,12 +15,13 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 eix-core = { path = "../eix-core" }
-# Keep ratatui on the same crossterm as the rest of the TUI, and skip the
-# backend/underline features we do not use: their weak optional deps would
-# still be locked and would pull in a second sha2/block-buffer generation.
+# Keep ratatui on the same crossterm as the rest of the TUI (0.29: 0.28 also
+# arrives through ratatui-image's default backend and would be built twice), and
+# skip the backend/underline features we do not use: their weak optional deps
+# would still be locked and would pull in a second sha2/block-buffer generation.
 ratatui = { workspace = true, default-features = false, features = [
     "all-widgets",
-    "crossterm_0_28",
+    "crossterm_0_29",
     "layout-cache",
     "macros",
 ] }
