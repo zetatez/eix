@@ -3209,8 +3209,10 @@ cp '{}' "$out""#,
     fn a_cached_formula_is_never_queued_for_a_compile() {
         // Set the flag explicitly instead of trusting `MathConfig::default()`:
         // the assertions below must not depend on a host-或-layer default.
-        let mut settings = Settings::default();
-        settings.math_images = true;
+        let settings = Settings {
+            math_images: true,
+            ..Default::default()
+        };
         let shared = Shared::new(settings);
         assert!(shared.settings.images_for(Kind::Latex));
         let source = r"\frac{a}{b}";
@@ -3230,8 +3232,10 @@ cp '{}' "$out""#,
     /// in-flight task, not three.
     #[test]
     fn three_requests_for_one_formula_queue_a_single_job() {
-        let mut settings = Settings::default();
-        settings.math_images = true;
+        let settings = Settings {
+            math_images: true,
+            ..Default::default()
+        };
         let shared = Shared::new(settings);
         let source = r"\sqrt{2}";
 
@@ -3284,8 +3288,10 @@ cp '{}' "$out""#,
     /// source line instead of panicking.
     #[test]
     fn a_failed_formula_falls_back_instead_of_retrying() {
-        let mut settings = Settings::default();
-        settings.math_images = true;
+        let settings = Settings {
+            math_images: true,
+            ..Default::default()
+        };
         let shared = Shared::new(settings);
         let source = r"\bad{";
         shared
