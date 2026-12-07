@@ -280,3 +280,39 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, Theme};
+
+    #[test]
+    fn mode_names_round_trip_and_parse_case_insensitively() {
+        assert_eq!(Mode::Dark.name(), "dark");
+        assert_eq!(Mode::parse("  LIGHT "), Some(Mode::Light));
+        assert_eq!(Mode::parse("sepia"), None);
+        assert_eq!(Theme::from_name("dark").unwrap().mode, Mode::Dark);
+        assert!(Theme::from_name("nope").is_none());
+    }
+
+    #[test]
+    fn toggle_swaps_the_palette() {
+        let dark = Theme::dark();
+        assert_eq!(dark.toggle().mode, Mode::Light);
+        assert_eq!(dark.toggle().toggle().mode, Mode::Dark);
+    }
+
+    #[test]
+    fn scaled_clamps_to_the_documented_range() {
+        let theme = Theme::dark().scaled(9.0);
+        assert_eq!(theme.text_scale, 1.8);
+        assert_eq!(Theme::dark().scaled(0.1).text_scale, 0.8);
+        assert_eq!(Theme::dark().scaled(f32::NAN).text_scale, 1.0);
+    }
+
+    #[test]
+    fn text_scale_only_touches_transcript_sizes() {
+        let theme = Theme::dark().scaled(1.5);
+        assert!((theme.size(10.0) - 15.0).abs() < 1e-4);
+        assert_eq!(theme.monospace(10.0).size, 15.0);
+    }
+}

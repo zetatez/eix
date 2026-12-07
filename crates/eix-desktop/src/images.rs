@@ -266,3 +266,28 @@ mod tests {
         assert_eq!(path_key(path, 1_000), "path:/tmp/figure.png:1000");
     }
 }
+
+#[cfg(test)]
+mod fit_tests {
+    use super::fit;
+    use egui::vec2;
+
+    #[test]
+    fn fit_only_shrinks_and_keeps_aspect() {
+        let size = fit(vec2(1000.0, 500.0), 400.0, 800.0);
+        assert!((size.x - 400.0).abs() < 1e-4);
+        assert!((size.y - 200.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn fit_never_upscales_a_small_image() {
+        assert_eq!(fit(vec2(100.0, 50.0), 400.0, 400.0), vec2(100.0, 50.0));
+    }
+
+    #[test]
+    fn fit_honours_the_height_cap() {
+        let size = fit(vec2(100.0, 1000.0), 400.0, 200.0);
+        assert!((size.y - 200.0).abs() < 1e-4);
+        assert!((size.x - 20.0).abs() < 1e-4);
+    }
+}

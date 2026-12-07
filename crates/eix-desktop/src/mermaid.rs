@@ -267,3 +267,28 @@ mod tests {
         assert_eq!(trim_error("Error: boom\nmore"), "boom");
     }
 }
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::{first_line, trim_error};
+
+    #[test]
+    fn comments_and_blank_lines_skip_to_the_directive() {
+        assert_eq!(first_line("\n\n%% note\nflowchart LR\nA-->B"), "flowchart");
+        assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn trim_error_takes_the_first_line_and_drops_the_prefix() {
+        assert_eq!(trim_error("Error: boom  \nmore"), "boom");
+        assert_eq!(trim_error("plain"), "plain");
+    }
+
+    #[test]
+    fn trim_error_truncates_a_very_long_line() {
+        let long = "x".repeat(300);
+        let short = trim_error(&long);
+        assert_eq!(short.chars().count(), 181);
+        assert!(short.ends_with('…'));
+    }
+}
