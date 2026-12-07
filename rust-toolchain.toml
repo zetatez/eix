@@ -1,0 +1,7 @@
+[toolchain]
+# Pin the compiler the workspace is developed and released with. CI used to
+# track `stable`, so a toolchain bump could turn `-D warnings` red on a commit
+# that never changed. The MSRV job still checks 1.90 separately; update this
+# file (and the CI `@stable` uses) deliberately, in one commit.
+channel = "1.97.1"
+components = ["rustfmt", "clippy"]

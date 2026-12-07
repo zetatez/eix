@@ -1,6 +1,6 @@
 # Maintainer: eix contributors
 pkgname=eix
-pkgver=$(sed -n 's/^version = "\(.*\)"/\1/p' "$startdir/Cargo.toml" | head -n 1)
+pkgver=$(cd "$startdir" && git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
 pkgrel=1
 pkgdesc='Coding agent with a multi-session TUI and editor plugin support'
 arch=('x86_64' 'aarch64')

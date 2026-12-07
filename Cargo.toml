@@ -87,6 +87,12 @@ incremental = false
 # The daemon and TUI are the product; a slower one-time link buys a smaller,
 # faster binary. Thin LTO keeps build time reasonable, one codegen unit lets
 # inlining cross module boundaries. `profile.local` inherits both.
+#
+# `strip = "symbols"` drops the symbol table the linker keeps by default:
+# release binaries lose ~14% of their size and the packaged archives shrink
+# with them. Do not add `panic = "abort"`: the dylib plugin host and the TUI
+# panic hook both rely on unwinding.
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"

@@ -13,9 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
+          override: true
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
@@ -33,7 +34,11 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          # `rust-toolchain.toml` pins the version the project develops with;
+          # CI restates it here so a bump is a deliberate commit.
+          override: true
       - uses: Swatinem/rust-cache@v2
         with:
           key: distro
@@ -49,7 +54,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          # `rust-toolchain.toml` pins the version the project develops with;
+          # CI restates it here so a bump is a deliberate commit.
+          override: true
       - uses: Swatinem/rust-cache@v2
         with:
           key: math
@@ -75,9 +84,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: aarch64-linux-android
+          override: true
       - uses: Swatinem/rust-cache@v2
         with:
           key: android
@@ -95,7 +105,11 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          # `rust-toolchain.toml` pins the version the project develops with;
+          # CI restates it here so a bump is a deliberate commit.
+          override: true
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --workspace
@@ -106,6 +120,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          # `rust-toolchain.toml` pins the dev version, so the MSRV job has to
+          # insist on 1.90 explicitly or rustup would silently use the pin.
+          override: true
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv

@@ -36,7 +36,12 @@ STAGE_DIR = $(DIST_DIR)/stage
 RPM_BUILDDIR = $(abspath $(DIST_DIR))/rpm
 MAKEPKG_BUILDDIR = $(abspath $(DIST_DIR))/makepkg
 
-VERSION ?= $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+# The workspace version stays a placeholder (`0.0.0`); a release tags a commit
+# (`v0.1.0`) and this derives the package version from the tag. Without a tag
+# (local `make dist`), fall back to Cargo.toml so the target still works.
+VERSION ?= $(or \
+	$(shell git describe --tags --abbrev=0 2>/dev/null | sed 's/^v//'), \
+	$(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1))
 UNAME_S := $(shell uname -s 2>/dev/null || echo unknown)
 UNAME_M := $(shell uname -m 2>/dev/null || echo unknown)
 
