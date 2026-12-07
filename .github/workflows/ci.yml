@@ -12,7 +12,7 @@ jobs:
   check:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy
@@ -33,7 +33,7 @@ jobs:
     # README. Keep this pinned to ubuntu-22.04 (glibc 2.35).
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           # `rust-toolchain.toml` pins the version the project develops with;
@@ -53,7 +53,7 @@ jobs:
     name: Math rendering
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           # `rust-toolchain.toml` pins the version the project develops with;
@@ -83,7 +83,7 @@ jobs:
     # every entry point, so this job fails the moment the stub drifts.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           targets: aarch64-linux-android
@@ -104,7 +104,7 @@ jobs:
     name: macOS test
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           # `rust-toolchain.toml` pins the version the project develops with;
@@ -118,7 +118,7 @@ jobs:
     name: MSRV 1.90
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.90.0
         with:
           # `rust-toolchain.toml` pins the dev version, so the MSRV job has to
@@ -137,7 +137,7 @@ jobs:
     # paid run.
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Scoring math
         run: python3 evals/agent/test_score.py
       - name: Task definitions
