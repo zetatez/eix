@@ -39,11 +39,12 @@ fn lsp_query_definitions() -> Vec<ToolDefinition> {
             "column": {"type": "integer", "minimum": 1, "description": "One-based UTF-16 column."}
         }, "required": ["path", "line", "column"]});
         if name == "lsp_document_symbols" {
-            schema["properties"].as_object_mut().unwrap().remove("line");
-            schema["properties"]
-                .as_object_mut()
-                .unwrap()
-                .remove("column");
+            // The literal above always has both keys, but keep the schema edit
+            // total instead of panicking if it is ever reshaped.
+            if let Some(properties) = schema["properties"].as_object_mut() {
+                properties.remove("line");
+                properties.remove("column");
+            }
             schema["required"] = json!(["path"]);
         }
         if name == "lsp_references" {
