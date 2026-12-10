@@ -530,6 +530,9 @@ impl App {
                 }
             }
             view.line_count = history_len + tail_len;
+            // Remembered for the status bar's scroll indicator: the transcript
+            // is virtualised, so only this frame knows how many rows are visible.
+            view.viewport_rows = inner_height;
             view.slots.truncate(history_len);
             view.slots.extend_from_slice(&view.tail.slots);
         }

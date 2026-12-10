@@ -645,6 +645,13 @@ impl App {
                     warn,
                 );
             }
+            // Where the reader is in the transcript. Only shown when it can
+            // actually move: a transcript that fits the pane has no position to
+            // report, and a stale "100%" would just be noise.
+            if let Some(percent) = scroll_percent(view.scroll, view.line_count, view.viewport_rows)
+            {
+                push(&mut spans, format!("{percent}%"), muted);
+            }
         }
         let attention = self.attention_count();
         if attention > 0 {
@@ -752,4 +759,25 @@ impl App {
             );
         }
     }
+}
+
+/// How far down the transcript the viewport sits, as a whole percent.
+///
+/// `None` when there is nothing to scroll: a transcript that fits the pane has
+/// no position, and reporting "100%" there would imply the reader had moved.
+/// The top reads 0% and the first material scroll always reads at least 1%, so
+/// a reader can tell "at the top" from "barely moved" without the bar lying.
+pub(super) fn scroll_percent(scroll: usize, lines: usize, rows: usize) -> Option<u8> {
+    if rows == 0 {
+        return None;
+    }
+    let max = lines.saturating_sub(rows);
+    if max == 0 {
+        return None;
+    }
+    if scroll == 0 {
+        return Some(0);
+    }
+    let percent = (scroll.min(max) * 100 / max) as u8;
+    Some(percent.max(1))
 }

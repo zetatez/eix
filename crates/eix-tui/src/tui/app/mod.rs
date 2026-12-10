@@ -670,6 +670,10 @@ struct SessionView {
     /// Total rendered lines (history + tail), used for scroll bounds without
     /// materialising the text of every line.
     line_count: usize,
+    /// Rows the transcript viewport covered in the last frame. Written by
+    /// `view.rs` while drawing, read by the status bar to turn the scroll
+    /// offset into a percentage. Zero means "not laid out yet".
+    viewport_rows: usize,
     /// Whether `text_lines` matches the current history and tail. It is rebuilt
     /// lazily for search, copy and click-to-fold.
     text_lines_valid: bool,
@@ -743,6 +747,7 @@ impl SessionView {
             tail: transcript::Transcript::new(),
             tail_key: None,
             line_count: 0,
+            viewport_rows: 0,
             text_lines_valid: true,
             text_lines_rev: 0,
             search_cache: SearchCache::default(),

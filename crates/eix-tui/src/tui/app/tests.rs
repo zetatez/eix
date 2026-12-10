@@ -1,4 +1,36 @@
 use super::*;
+
+/// The footer reports a position only when the transcript can move: 0% at the
+/// top, 100% at the bottom, nothing when it fits the pane.
+#[test]
+fn the_footer_reports_scroll_position_only_when_there_is_room_to_move() {
+    use super::status::scroll_percent;
+
+    // 100 lines in a 20-row pane: 80 rows of travel.
+    assert_eq!(scroll_percent(0, 100, 20), Some(0), "the top reads 0%");
+    assert_eq!(
+        scroll_percent(80, 100, 20),
+        Some(100),
+        "the bottom reads 100%"
+    );
+    assert_eq!(
+        scroll_percent(40, 100, 20),
+        Some(50),
+        "halfway down reads 50%"
+    );
+    // A first scroll that rounds to zero still shows movement.
+    assert_eq!(scroll_percent(1, 100, 20), Some(1));
+    // Past the end clamps instead of overflowing.
+    assert_eq!(scroll_percent(9_999, 100, 20), Some(100));
+    // Nothing to scroll, or no frame yet: no indicator.
+    assert_eq!(
+        scroll_percent(0, 20, 20),
+        None,
+        "a fitted transcript has no position"
+    );
+    assert_eq!(scroll_percent(0, 5, 20), None);
+    assert_eq!(scroll_percent(3, 100, 0), None, "no viewport measured yet");
+}
 use eix_core::InputOption;
 
 /// Point the global skill/command/agent directories at a scratch directory.
