@@ -8,6 +8,91 @@
 
 use crate::tui::glyphs;
 use ratatui::layout::Rect;
+use ratatui::style::{Color, Modifier, Style};
+
+/// Fallback danger colour when the theme leaves its `error` slot unset.
+///
+/// A basic ANSI name rather than an indexed colour, so it still renders on a
+/// 16-colour terminal and never collapses into the background on 256.
+pub const EMPTY_DANGER: Color = Color::Red;
+
+/// Which of the three "there is nothing to read here yet" states a pane is in.
+///
+/// The text and glyph are carried together so a caller cannot render the
+/// explanation without the marker: on a monochrome terminal, or with
+/// `NO_COLOR`, the glyph and the wording are the whole signal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmptyPane {
+    /// A thread with no messages yet.
+    NewSession,
+    /// History is being fetched from the daemon.
+    Loading,
+    /// The load failed.
+    Failed,
+}
+
+impl EmptyPane {
+    /// Marker and message as one borrowed line: `○ no sessions yet`,
+    /// `◌ loading session…`, `! could not load the session`.
+    ///
+    /// The marker is what carries the state on a terminal without colour, and
+    /// it is pre-joined so an empty pane redraws without allocating.
+    pub fn line(self) -> &'static str {
+        match self {
+            Self::NewSession => "○ no sessions yet",
+            Self::Loading => "◌ loading session…",
+            Self::Failed => "! could not load the session",
+        }
+    }
+
+    /// What the reader can do next; empty when nothing is actionable.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::NewSession => "press n to create one",
+            Self::Loading => "",
+            // `r` is the layout chord, not a retry key, so the hint names the
+            // two keys that really do leave this screen.
+            Self::Failed => "press p to pick another one, or n for a new session",
+        }
+    }
+
+    /// Style for the explanation line. Only the failure is red, and it keeps
+    /// the text so colour is never the only difference.
+    pub fn style(self, error: Option<Color>) -> Style {
+        match self {
+            Self::NewSession => Style::default().add_modifier(Modifier::BOLD),
+            Self::Loading => Style::default().add_modifier(Modifier::DIM),
+            Self::Failed => Style::default().fg(error.unwrap_or(EMPTY_DANGER)),
+        }
+    }
+}
+
+/// Body style for a pane, dimmer when the pane does not hold focus.
+///
+/// Applied to transcript text, never to approval or question cards: a card is
+/// the only thing a reader may act on, so [`card_style`] ignores focus.
+pub fn pane_body_style(focused: bool, normal: Option<Color>, comment: Option<Color>) -> Style {
+    if focused {
+        Style::default().fg(normal.unwrap_or(Color::Reset))
+    } else {
+        Style::default()
+            .fg(comment.unwrap_or(Color::Gray))
+            .add_modifier(Modifier::DIM)
+    }
+}
+
+/// Style for an approval or question card. Deliberately independent of focus:
+/// dimming the options of an unfocused card would make a decision that needs
+/// the user harder to read than the prose around it.
+///
+/// Still unwired: cards are drawn from `app/mod.rs` (`draw_approval_card`,
+/// `draw_input_card`), and `app/view.rs` only calls them for the focused pane,
+/// so no card can currently appear dimmed. Wiring this needs those two
+/// functions, which are outside this task's files.
+#[allow(dead_code)] // Needs `app/mod.rs::draw_approval_card`/`draw_input_card`.
+pub fn card_style(normal: Option<Color>) -> Style {
+    Style::default().fg(normal.unwrap_or(Color::Reset))
+}
 
 /// Most workers that share the row at once; more scroll instead of shrinking.
 pub const MAX_COLUMNS: usize = 5;
@@ -309,5 +394,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The three empty states must be distinguishable without colour: their
+    /// wording and their marker both differ, and only the failure is
+    /// actionable and red.
+    #[test]
+    fn the_three_empty_states_read_differently() {
+        use super::{EmptyPane, EMPTY_DANGER};
+
+        let states = [EmptyPane::NewSession, EmptyPane::Loading, EmptyPane::Failed];
+        let messages: Vec<&str> = states.iter().map(|state| state.line()).collect();
+        for (index, message) in messages.iter().enumerate() {
+            assert!(!message.is_empty(), "state {index} has no text");
+            let duplicate = messages
+                .iter()
+                .enumerate()
+                .any(|(other, candidate)| other != index && candidate == message);
+            assert!(!duplicate, "state {index} repeats {message:?}");
+        }
+        assert_eq!(EmptyPane::NewSession.line(), "○ no sessions yet");
+        assert_eq!(EmptyPane::Loading.line(), "◌ loading session…");
+        assert_eq!(EmptyPane::Failed.line(), "! could not load the session");
+        assert_eq!(EmptyPane::NewSession.hint(), "press n to create one");
+
+        // The marker is the first glyph of `line()`, which is what carries the
+        // state when colour is unavailable.
+        let markers: Vec<char> = states
+            .iter()
+            .map(|state| state.line().chars().next().expect("a marker"))
+            .collect();
+        assert_eq!(markers, vec!['○', '◌', '!'], "each state has its own glyph");
+
+        assert_eq!(EmptyPane::Loading.hint(), "", "a spinner needs no advice");
+        assert!(
+            EmptyPane::Failed
+                .hint()
+                .contains("press p to pick another one"),
+            "{}",
+            EmptyPane::Failed.hint()
+        );
+        assert_eq!(EmptyPane::Failed.style(None).fg, Some(EMPTY_DANGER));
+        assert_eq!(EMPTY_DANGER, Color::Red, "a basic colour survives 256 mode");
+        assert_ne!(
+            EmptyPane::Failed.style(None).fg,
+            EmptyPane::NewSession.style(None).fg,
+            "failure must not look like a fresh thread"
+        );
+    }
+
+    /// An unfocused pane's body is dimmer than the focused one, and the theme's
+    /// comment slot is honoured instead of a hard-coded grey.
+    #[test]
+    fn an_unfocused_pane_body_is_suppressed() {
+        use super::{card_style, pane_body_style};
+
+        let focus = pane_body_style(true, Some(Color::White), Some(Color::DarkGray));
+        let idle = pane_body_style(false, Some(Color::White), Some(Color::DarkGray));
+
+        assert_eq!(focus.fg, Some(Color::White));
+        assert_eq!(idle.fg, Some(Color::DarkGray));
+        assert!(idle.add_modifier.contains(Modifier::DIM));
+        assert!(
+            !focus.add_modifier.contains(Modifier::DIM),
+            "the focused pane keeps full contrast"
+        );
+        assert_ne!(focus, idle);
+
+        assert_eq!(pane_body_style(false, None, None).fg, Some(Color::Gray));
+        assert_eq!(pane_body_style(true, None, None).fg, Some(Color::Reset));
+
+        // A card is answerable, so it never takes the suppressed style.
+        let card = card_style(Some(Color::White));
+        assert_eq!(card, focus, "an answerable card matches the focused body");
+        assert!(!card.add_modifier.contains(Modifier::DIM));
     }
 }

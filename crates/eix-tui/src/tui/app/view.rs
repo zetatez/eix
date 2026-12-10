@@ -748,6 +748,18 @@ impl App {
             .border_style(border_style)
             .title_style(title_style);
         let pane_inner = block.inner(area);
+        // Suppress an unfocused pane's body one step. The style goes on the
+        // lines, not on `Paragraph::style`: patching the whole paragraph area
+        // would paint DIM over the border and title as well, and the title has
+        // to stay readable. Patching lines is allocation-free and leaves the
+        // measure indent and the `|` rail exactly where they were.
+        if !focused {
+            let dim =
+                crate::tui::widgets::blocks::pane_body_style(false, theme.normal, theme.comment);
+            for line in lines.iter_mut() {
+                line.style = line.style.patch(dim);
+            }
+        }
         let mut paragraph = Paragraph::new(lines).block(block);
         if let Some(background) = theme.background {
             paragraph = paragraph.style(Style::default().bg(background));
@@ -1047,27 +1059,21 @@ impl App {
     }
 
     pub(super) fn draw_empty_pane(&self, frame: &mut Frame, area: Rect) {
+        use crate::tui::widgets::blocks::EmptyPane;
         let mut lines = Vec::new();
+        // The failure line is error semantics, so it reads the `Danger` slot
+        // (configured `error`, else the slot's fallback) instead of the raw
+        // theme field: the slot is where that colour is defined for every
+        // consumer.
+        let danger = Some(self.theme.color(crate::tui::theme::Slot::Danger));
         if !self.initialized {
             lines.push(Line::from("starting…"));
         } else if self.sessions.is_empty() && self.error.is_none() {
-            lines.push(Line::from(Span::styled(
-                "no sessions yet",
-                Style::default().add_modifier(Modifier::BOLD),
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from("press n to create one"));
+            push_empty_state(&mut lines, EmptyPane::NewSession, danger);
         } else if self.pending_attach.is_some() {
-            lines.push(Line::from("loading session…"));
+            push_empty_state(&mut lines, EmptyPane::Loading, danger);
         } else if self.error.is_some() {
-            lines.push(Line::from(Span::styled(
-                "could not load the session",
-                Style::default().fg(composer_danger(self.theme)),
-            )));
-            lines.push(Line::from(""));
-            lines.push(Line::from(
-                "press p to pick another one, or n for a new session",
-            ));
+            push_empty_state(&mut lines, EmptyPane::Failed, danger);
         } else {
             lines.push(Line::from("no pane open"));
             lines.push(Line::from(""));
@@ -1273,6 +1279,23 @@ impl App {
 /// east-asian-ambiguous, one cell by that table and two in a CJK font. The
 /// separator is what keeps the next element out of the cell the glyph may
 /// paint into, whatever width the terminal resolved.
+/// One empty-state block: the marker and the wording share the state's style,
+/// so a terminal without colour still tells the three states apart.
+fn push_empty_state(
+    lines: &mut Vec<Line<'static>>,
+    state: crate::tui::widgets::blocks::EmptyPane,
+    error: Option<Color>,
+) {
+    let style = state.style(error);
+    // Borrowed, not formatted: an empty pane redraws every frame.
+    lines.push(Line::from(Span::styled(state.line(), style)));
+    let hint = state.hint();
+    if !hint.is_empty() {
+        lines.push(Line::from(""));
+        lines.push(Line::from(hint));
+    }
+}
+
 fn title_glyph(glyph: &str) -> String {
     format!("{glyph} ")
 }
@@ -1852,5 +1875,134 @@ mod worker_strip_tests {
         );
         assert_eq!(tiles[0].id, "busy0000");
         assert_eq!(tiles[0].running, 1);
+    }
+}
+
+#[cfg(test)]
+mod empty_state_tests {
+    use super::*;
+    use crate::tui::widgets::blocks::EmptyPane;
+
+    fn render(app: &mut App, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn an_empty_session_pane_shows_its_marker_and_wording() {
+        let mut app = App::new(None);
+        app.initialized = true;
+        let text = render(&mut app, 80, 20);
+        assert!(text.contains(EmptyPane::NewSession.line()), "{text}");
+        assert!(text.contains("○"), "the marker reaches the buffer: {text}");
+        assert!(text.contains("no sessions yet"), "{text}");
+        assert!(text.contains("press n to create one"), "{text}");
+    }
+
+    #[test]
+    fn loading_and_failed_states_read_differently() {
+        let mut loading = App::new(None);
+        loading.initialized = true;
+        // A pending attach implies the list is already known; without one the
+        // "no sessions yet" branch answers first, which is what the daemon
+        // list would have settled before the attach went out.
+        loading.sessions = vec![Session::new("s1", "one", "/tmp")];
+        loading.pending_attach = Some(PendingAttach {
+            session_id: "s1".into(),
+            slot: AttachSlot::New,
+        });
+        let loading_text = render(&mut loading, 80, 20);
+
+        let mut failed = App::new(None);
+        failed.initialized = true;
+        failed.error = Some("boom".into());
+        let failed_text = render(&mut failed, 80, 20);
+
+        assert_ne!(
+            EmptyPane::Loading.line(),
+            EmptyPane::Failed.line(),
+            "the two states must not share a sentence"
+        );
+        assert!(loading_text.contains("loading session…"), "{loading_text}");
+        assert!(
+            failed_text.contains("could not load the session"),
+            "{failed_text}"
+        );
+        assert!(failed_text.contains('!'), "failure keeps a non-colour cue");
+        assert!(
+            failed_text.contains("press p to pick another one"),
+            "{failed_text}"
+        );
+        assert_ne!(loading_text, failed_text);
+    }
+
+    /// Two panes, focus on the first: the second body is dimmed, the first is
+    /// not, and the unfocused pane keeps the measure indent and the `|` rail.
+    #[test]
+    fn an_unfocused_pane_body_is_dimmed_and_keeps_its_layout() {
+        let mut app = App::new(None);
+        for id in ["s1", "s2"] {
+            let events = vec![SessionEvent::new(
+                id,
+                1,
+                EventKind::AssistantMessage,
+                serde_json::json!({"text": "answer from the agent", "model": "test"}),
+            )];
+            app.views.push(SessionView::new(
+                Session::new(id, format!("session {id}"), "/tmp"),
+                events,
+            ));
+        }
+        app.focused = 0;
+        app.connected = true;
+        let buffer = buffer(&mut app, 100, 30);
+        assert_eq!(app.pane_areas.len(), 2, "both panes were laid out");
+
+        let sample = |rect: Rect| -> ratatui::buffer::Cell {
+            // One row in from the top border, one column in from the left.
+            buffer[(rect.x + 1, rect.y + 1)].clone()
+        };
+        let focused_cell = sample(app.pane_areas[0]);
+        let idle_cell = sample(app.pane_areas[1]);
+
+        assert!(
+            idle_cell.modifier.contains(Modifier::DIM),
+            "an unfocused body must be suppressed: {:?}",
+            idle_cell.modifier
+        );
+        assert!(
+            !focused_cell.modifier.contains(Modifier::DIM),
+            "the focused body keeps full contrast: {:?}",
+            focused_cell.modifier
+        );
+
+        let text: String = (0..buffer.area.height)
+            .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buffer[(x, y)].symbol().to_string())
+            .collect();
+        assert!(
+            // Same glyph as `transcript::ASSISTANT_ANCHOR`, which is private to
+            // that module; the rail must survive the dim: no allocation, no
+            // restyling of the indent.
+            text.matches('|').count() >= 2,
+            "both panes keep the role rail: {text}"
+        );
     }
 }
