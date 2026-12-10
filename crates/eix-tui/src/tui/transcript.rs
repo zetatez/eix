@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::app::{tool_call_summary, truncate, wrap_text};
 use super::markdown;
 use super::math_image;
-use super::theme::Theme;
+use super::theme::{Slot, Theme};
 
 /// Tool output is capped so a verbose command cannot flood the transcript.
 /// File-change diffs are not capped: they stay open by default so a write is
@@ -2991,8 +2991,20 @@ fn status_label(block: &ToolBlock) -> &'static str {
     "running"
 }
 
+/// Colour of a tool card's status line.
+///
+/// A dispatched `spawn_task` that is still in flight is the one card that reads
+/// as *work in progress the reader started*, so it takes the theme's success
+/// green instead of the generic accent. The colour comes from the semantic slot,
+/// so `[theme]` still decides which green this is and a 16-colour terminal gets
+/// its own downsampled one. The status glyph is unchanged: the green is an extra
+/// encoding, not the only one.
 fn status_color(block: &ToolBlock, theme: Theme) -> Color {
-    match status_label(block) {
+    let label = status_label(block);
+    if label == "running" && block.tool == "spawn_task" {
+        return theme.color(Slot::Success);
+    }
+    match label {
         "ok" | "applied" | "approved" => theme.diff_add.unwrap_or(SUCCESS),
         "failed" | "rejected" | "conflict" | "denied" => theme.error.unwrap_or(DANGER),
         "needs approval" | "staged" => theme.function.unwrap_or(WARN),
@@ -3081,7 +3093,15 @@ fn task_status(block: &ToolBlock, theme: Theme) -> Option<(String, Color)> {
             ));
         }
     }
-    Some((text, task_state_color(state, theme)))
+    // A running `spawn_task` is the card that reads as work in progress, so it
+    // takes the success green from the semantic slot. Every other tool and
+    // every other lifecycle state keeps `task_state_color`.
+    let color = if block.tool == "spawn_task" && state == "running" {
+        theme.color(Slot::Success)
+    } else {
+        task_state_color(state, theme)
+    };
+    Some((text, color))
 }
 
 /// Task and session ids are already opaque; keep the first eight characters
@@ -4418,6 +4438,201 @@ mod tests {
         assert!(
             !user.contains(ASSISTANT_ANCHOR),
             "the user bubble must not carry the agent rail: {user}"
+        );
+    }
+
+    fn tool_fixture(result: Option<ToolResultPayload>) -> ToolBlock {
+        ToolBlock {
+            seq: 1,
+            call_id: "call_1".to_string(),
+            tool: "exec_command".to_string(),
+            arguments: serde_json::json!({"command": "cargo test"}),
+            result,
+            approval: None,
+            approval_resolved: None,
+            patch: None,
+        }
+    }
+
+    /// A tool's state is readable without colour: the glyph changes *and* the
+    /// colour changes, so an 8-colour terminal and a colour-blind reader both
+    /// still see which call failed.
+    #[test]
+    fn a_tool_state_is_encoded_by_symbol_and_colour() {
+        let theme = Theme::default();
+        let ok = tool_fixture(Some(ToolResultPayload {
+            call_id: "call_1".into(),
+            tool: "exec_command".into(),
+            ok: true,
+            denied: false,
+            output: "passed".into(),
+            truncated: false,
+            duration_ms: None,
+            spill: None,
+        }));
+        let failed = tool_fixture(Some(ToolResultPayload {
+            call_id: "call_1".into(),
+            tool: "exec_command".into(),
+            ok: false,
+            denied: false,
+            output: "boom".into(),
+            truncated: false,
+            duration_ms: None,
+            spill: None,
+        }));
+        let running = tool_fixture(None);
+
+        assert_ne!(
+            status_dot(&ok),
+            status_dot(&failed),
+            "ok and failed must not share a glyph"
+        );
+        assert_ne!(
+            status_dot(&ok),
+            status_dot(&running),
+            "running must not look like success"
+        );
+        assert_ne!(
+            status_color(&ok, theme),
+            status_color(&failed, theme),
+            "ok and failed must not share a colour"
+        );
+        assert_eq!(status_label(&ok), "ok");
+        assert_eq!(status_label(&failed), "failed");
+        assert_eq!(status_label(&running), "running");
+    }
+
+    /// A dispatched `spawn_task` that is still in flight reads as work in
+    /// progress: it takes the theme's success green, while every other tool and
+    /// every finished card keeps the colour it had.
+    #[test]
+    fn a_running_spawn_task_is_green_and_nothing_else_is() {
+        let theme = Theme::default();
+        let spawning = task_block(
+            "spawn_task",
+            serde_json::json!({ "title": "Add retry backoff" }),
+            None,
+        );
+        let dispatched = task_block(
+            "spawn_task",
+            serde_json::json!({ "title": "Add retry backoff" }),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"running"}"#),
+        );
+        // `task_status` reads a result, so a dispatched-but-running card is the
+        // one that shows up in flight; an undispatched call has no result either.
+        assert_eq!(status_label(&spawning), "running");
+        assert_eq!(status_label(&dispatched), "ok");
+        assert_eq!(
+            task_status(&dispatched, theme).map(|(_, color)| color),
+            Some(theme.color(Slot::Success)),
+            "a dispatched card reports its lifecycle state and stays green while running"
+        );
+
+        // The green is the semantic slot's own value, not a literal here.
+        assert_eq!(status_color(&spawning, theme), theme.color(Slot::Success));
+        assert_eq!(status_color(&spawning, theme), Color::Rgb(86, 182, 110));
+        // Before this change that card used the generic accent, which is `Reset`
+        // on the default theme: a real difference, so the test has teeth.
+        assert_ne!(status_color(&spawning, theme), Color::Reset);
+
+        // Other tools keep the accent, in flight or not.
+        let other = tool_fixture(None);
+        assert_eq!(status_color(&other, theme), Color::Reset);
+        assert_ne!(
+            status_color(&other, theme),
+            theme.color(Slot::Success),
+            "only spawn_task turns green"
+        );
+
+        // A finished spawn_task keeps its finished colour (that path is `ok`).
+        let finished = task_block(
+            "spawn_task",
+            serde_json::json!({ "title": "Add retry backoff" }),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"done"}"#),
+        );
+        assert_eq!(status_label(&finished), "ok");
+        assert_ne!(status_color(&finished, theme), theme.color(Slot::Success));
+
+        // The glyph is untouched: the green is an added encoding, not the only
+        // one, so a monochrome terminal still shows a running mark.
+        assert_eq!(status_dot(&spawning), glyphs::current().running);
+        assert_eq!(status_dot(&spawning), status_dot(&other));
+        assert_ne!(status_dot(&spawning), glyphs::current().ok);
+    }
+
+    /// `[theme]` decides which green: a palette that sets `string` overrides
+    /// the slot, so the card is not hard-wired to one RGB.
+    #[test]
+    fn a_palette_overrides_the_running_green() {
+        let spawning = task_block(
+            "spawn_task",
+            serde_json::json!({ "title": "Add retry backoff" }),
+            None,
+        );
+        let custom = Theme {
+            string: Some(Color::Rgb(1, 2, 3)),
+            ..Theme::default()
+        };
+        assert_eq!(status_color(&spawning, custom), Color::Rgb(1, 2, 3));
+        assert_eq!(custom.color(Slot::Success), Color::Rgb(1, 2, 3));
+        // The palette's own green, not the default fallback.
+        assert_ne!(status_color(&spawning, custom), Color::Rgb(86, 182, 110));
+    }
+
+    /// A dispatched card is coloured by [`task_status`], which overrides
+    /// [`status_color`]; the green has to come from there too, or the card the
+    /// reader actually sees stays on the accent.
+    #[test]
+    fn a_dispatched_running_spawn_task_is_green_through_task_status() {
+        let theme = Theme::default();
+        let running = task_block(
+            "spawn_task",
+            serde_json::json!({ "title": "Add retry backoff" }),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"running"}"#),
+        );
+        let (label, color) = task_status(&running, theme).expect("a dispatched card");
+        // The label carries the lifecycle plus the task id, so only the prefix
+        // is the status itself.
+        assert!(label.starts_with("running"), "{label}");
+        assert_eq!(color, theme.color(Slot::Success));
+        assert_eq!(color, Color::Rgb(86, 182, 110));
+        // The old lifecycle colour for `running`, which this replaces.
+        assert_eq!(accent(theme), Color::Reset);
+        assert_ne!(color, accent(theme));
+
+        // Other lifecycles of the same tool keep `task_state_color`.
+        let queued = task_block(
+            "spawn_task",
+            serde_json::json!({}),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"queued"}"#),
+        );
+        assert_eq!(
+            task_status(&queued, theme).map(|(_, color)| color),
+            Some(theme.function.unwrap_or(WARN))
+        );
+        let done = task_block(
+            "spawn_task",
+            serde_json::json!({}),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"done"}"#),
+        );
+        assert_eq!(
+            task_status(&done, theme).map(|(_, color)| color),
+            Some(theme.diff_add.unwrap_or(SUCCESS))
+        );
+
+        // Another task tool in flight keeps the accent: only spawn_task is green.
+        let routing = task_block(
+            "route_task",
+            serde_json::json!({}),
+            Some(r#"{"task_id":"3f9a2c1b99","state":"running"}"#),
+        );
+        assert_eq!(
+            task_status(&routing, theme).map(|(_, color)| color),
+            Some(accent(theme))
+        );
+        assert_ne!(
+            task_status(&routing, theme).map(|(_, color)| color),
+            Some(theme.color(Slot::Success))
         );
     }
 
