@@ -38,7 +38,7 @@ use super::editor::{Editor, Mode, Outcome};
 use super::keys::{KeyAction, Keybinds};
 use super::markdown;
 use super::math_image;
-use super::theme::Theme;
+use super::theme::{self, Theme};
 use super::transcript::{self, FoldId, Subagent, SubagentStatus};
 use super::workspace::{ActiveWorkspace, WorkspaceLayout};
 
@@ -534,26 +534,15 @@ fn prompt_input_height_for_rows(area_height: u16, rows: usize, strip: usize) -> 
 // Keep the prompt readable without a separate panel: its chrome paints over
 // the theme canvas (or the terminal background) instead of an opaque composer
 // box.
-const COMPOSER_TEXT: Color = Color::Rgb(220, 223, 228);
-const COMPOSER_MUTED: Color = Color::Rgb(140, 149, 168);
-// Without a preset the palette is transparent: borders and accents defer to
-// the terminal's own colors instead of painting a fixed tint (the previous
-// periwinkle read as purple on many terminals).
-const COMPOSER_BORDER: Color = Color::DarkGray;
-const COMPOSER_INACTIVE_BORDER: Color = Color::DarkGray;
-const COMPOSER_ACCENT: Color = Color::Reset;
-const COMPOSER_FOCUS: Color = Color::Reset;
-const COMPOSER_SUCCESS: Color = Color::Rgb(126, 199, 149);
-const COMPOSER_WARN: Color = Color::Rgb(229, 192, 123);
-const COMPOSER_ORANGE: Color = Color::Rgb(245, 169, 127);
-const COMPOSER_CHAT: Color = Color::Rgb(137, 220, 235);
-const COMPOSER_DANGER: Color = Color::Rgb(231, 130, 132);
-const COMPOSER_BADGE_TEXT: Color = Color::Rgb(20, 22, 28);
-const COMPOSER_BADGE_TEXT_LIGHT: Color = Color::Rgb(248, 250, 252);
+const COMPOSER_BADGE_TEXT: Color = theme::Slot::BadgeInk.fallback();
+const COMPOSER_BADGE_TEXT_LIGHT: Color = theme::Slot::BadgeInkLight.fallback();
+/// Selected-row tint. Still a module constant because `overlay_draw` and the
+/// git-changes renderer outside this file read it; the value now comes from the
+/// semantic slot instead of a local literal.
+const COMPOSER_SELECTION: Color = theme::Slot::SelectionBg.fallback();
 /// Keep accent text/badges legible on themed backgrounds without abandoning
 /// their hue. Bold status text is checked against the WCAG large-text floor.
 const MIN_ACCENT_CONTRAST: f32 = 3.0;
-const COMPOSER_SELECTION: Color = Color::Rgb(58, 66, 84);
 
 /// A mouse text selection in transcript-line/cell coordinates.
 #[derive(Clone, Copy, Debug)]
@@ -6035,15 +6024,15 @@ fn pad_to(text: &str, width: usize) -> String {
 
 fn diff_line_style(line: &str, theme: Theme) -> Style {
     if line.starts_with("@@") {
-        Style::default().fg(theme.function.unwrap_or(COMPOSER_ACCENT))
+        Style::default().fg(theme.color(theme::Slot::Accent))
     } else if line.starts_with("+++") || line.starts_with("---") {
-        Style::default().fg(theme.comment.unwrap_or(COMPOSER_MUTED))
+        Style::default().fg(theme.color(theme::Slot::TextMuted))
     } else if line.starts_with('+') {
-        Style::default().fg(theme.diff_add.unwrap_or(COMPOSER_SUCCESS))
+        Style::default().fg(theme.color(theme::Slot::DiffAddFg))
     } else if line.starts_with('-') {
-        Style::default().fg(theme.diff_delete.unwrap_or(COMPOSER_DANGER))
+        Style::default().fg(theme.color(theme::Slot::DiffDeleteFg))
     } else {
-        Style::default().fg(theme.normal.unwrap_or(COMPOSER_TEXT))
+        Style::default().fg(theme.color(theme::Slot::Text))
     }
 }
 
@@ -6341,41 +6330,41 @@ fn dialog_background(theme: Theme) -> Color {
 }
 
 fn composer_text(theme: Theme) -> Color {
-    theme.normal.unwrap_or(COMPOSER_TEXT)
+    theme.color(theme::Slot::PromptText)
 }
 
 fn composer_muted(theme: Theme) -> Color {
-    theme.comment.unwrap_or(COMPOSER_MUTED)
+    theme.color(theme::Slot::PromptMuted)
 }
 
 fn composer_border(theme: Theme) -> Color {
-    theme.comment.unwrap_or(COMPOSER_BORDER)
+    theme.color(theme::Slot::QuietBorder)
 }
 
 fn composer_accent(theme: Theme) -> Color {
-    theme.function.unwrap_or(COMPOSER_ACCENT)
+    theme.color(theme::Slot::PromptAccent)
 }
 
 fn composer_focus(theme: Theme) -> Color {
-    theme.function.unwrap_or(COMPOSER_FOCUS)
+    theme.color(theme::Slot::PromptAccent)
 }
 
 fn composer_warn(theme: Theme) -> Color {
-    theme.string.unwrap_or(COMPOSER_WARN)
+    theme.color(theme::Slot::PromptWarn)
 }
 
 fn composer_success(theme: Theme) -> Color {
-    theme.diff_add.unwrap_or(COMPOSER_SUCCESS)
+    theme.color(theme::Slot::DiffAddFg)
 }
 
 fn composer_danger(theme: Theme) -> Color {
-    theme.error.unwrap_or(COMPOSER_DANGER)
+    theme.color(theme::Slot::DiffDeleteFg)
 }
 
 /// Quiet borders for unfocused panes and the blurred prompt. Presets use their
 /// own muted tone; the transparent default stays a low-contrast slate.
 fn composer_inactive_border(theme: Theme) -> Color {
-    theme.comment.unwrap_or(COMPOSER_INACTIVE_BORDER)
+    theme.color(theme::Slot::QuietBorder)
 }
 
 /// A quiet seam: the border tone mixed into the page background. `amount` is
@@ -6383,7 +6372,7 @@ fn composer_inactive_border(theme: Theme) -> Color {
 fn seam_color(theme: Theme, amount: f32) -> Color {
     match theme.background {
         Some(background) => blend_color(background, composer_border(theme), amount),
-        None => COMPOSER_INACTIVE_BORDER,
+        None => composer_inactive_border(theme),
     }
 }
 
@@ -6417,7 +6406,7 @@ fn composer_input_border(theme: Theme, focused: bool) -> Color {
 /// stay readable. The default transparent palette keeps its fixed slate.
 fn composer_selection(theme: Theme) -> Color {
     let Some(base) = theme.panel.or(theme.background) else {
-        return COMPOSER_SELECTION;
+        return theme.color(theme::Slot::SelectionBg);
     };
     blend_color(base, composer_accent(theme), 0.22)
 }
@@ -6454,7 +6443,9 @@ fn composer_status_color(status: SessionStatus, theme: Theme) -> Color {
 /// paints `string` and `diff_add` the same green.
 fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color {
     match status {
-        SessionStatus::Idle if unread => readable_mode_color(COMPOSER_ORANGE, theme),
+        SessionStatus::Idle if unread => {
+            readable_mode_color(theme.color(theme::Slot::PromptUnread), theme)
+        }
         _ => composer_status_color(status, theme),
     }
 }
@@ -6466,10 +6457,10 @@ fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color
 /// other mode color.
 fn session_mode_color(mode: SessionMode, theme: Theme) -> Color {
     let color = match mode {
-        SessionMode::Chat => COMPOSER_CHAT,
+        SessionMode::Chat => theme.color(theme::Slot::PromptChat),
         SessionMode::Plan => composer_warn(theme),
         SessionMode::Build => composer_accent(theme),
-        SessionMode::Auto => COMPOSER_ORANGE,
+        SessionMode::Auto => theme.color(theme::Slot::PromptUnread),
         SessionMode::Full => composer_danger(theme),
     };
     readable_mode_color(color, theme)
@@ -6491,9 +6482,13 @@ fn badge_text_color(background: Color) -> Color {
     let Color::Rgb(red, green, blue) = background else {
         return COMPOSER_BADGE_TEXT;
     };
+    let ink = |slot: theme::Slot| match slot.fallback() {
+        Color::Rgb(red, green, blue) => relative_luminance(red, green, blue),
+        _ => 0.0,
+    };
     let background = relative_luminance(red, green, blue);
-    let dark = relative_luminance(20, 22, 28);
-    let light = relative_luminance(248, 250, 252);
+    let dark = ink(theme::Slot::BadgeInk);
+    let light = ink(theme::Slot::BadgeInkLight);
     if contrast_ratio(background, light) > contrast_ratio(background, dark) {
         COMPOSER_BADGE_TEXT_LIGHT
     } else {
@@ -6901,4 +6896,66 @@ fn percent_decode(value: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod color_tests {
+    use super::*;
+
+    /// The composer no longer carries its own literals: each role resolves to
+    /// the semantic slot, so a `[theme]` preset overrides it exactly as before
+    /// and an unset slot falls back to the value defined in `theme.rs`.
+    #[test]
+    fn composer_roles_read_their_semantic_slots() {
+        let bare = Theme::default();
+        assert_eq!(composer_text(bare), Color::Rgb(220, 223, 228));
+        assert_eq!(composer_warn(bare), Color::Rgb(229, 192, 123));
+        assert_eq!(composer_danger(bare), Color::Rgb(231, 130, 132));
+        assert_eq!(composer_success(bare), Color::Rgb(126, 199, 149));
+        assert_eq!(composer_accent(bare), Color::Reset);
+        assert_eq!(composer_border(bare), Color::DarkGray);
+        for slot in [
+            theme::Slot::PromptText,
+            theme::Slot::PromptWarn,
+            theme::Slot::DiffDeleteFg,
+            theme::Slot::DiffAddFg,
+        ] {
+            assert_eq!(bare.color(slot), slot.fallback(), "{}", slot.name());
+        }
+
+        // A preset still wins: the slot maps onto the schema keys it always
+        // followed, so theming did not become a read-only constant.
+        let themed = Theme::from_config(&eix_core::ThemeConfig {
+            preset: Some("dark-github".into()),
+            ..Default::default()
+        });
+        assert_eq!(composer_text(themed), themed.normal.expect("normal"));
+        assert_eq!(composer_warn(themed), themed.string.expect("string"));
+        assert_eq!(composer_accent(themed), themed.function.expect("function"));
+        assert_ne!(composer_text(themed), composer_text(bare));
+    }
+
+    /// `NO_COLOR` means the status is carried by the glyph, not the colour:
+    /// at `Plain` depth every slot paints nothing, and the marker still differs
+    /// between the states.
+    #[test]
+    fn plain_depth_drops_composer_colour_but_keeps_the_marker() {
+        let theme = Theme::default();
+        for slot in [
+            theme::Slot::PromptText,
+            theme::Slot::PromptWarn,
+            theme::Slot::DiffAddFg,
+            theme::Slot::DiffDeleteFg,
+        ] {
+            assert_eq!(
+                theme.paint(slot, theme::Depth::Plain),
+                None,
+                "{}",
+                slot.name()
+            );
+        }
+        let glyphs = glyphs::current();
+        assert!(!glyphs.ok.is_empty() && !glyphs.failed.is_empty());
+        assert_ne!(glyphs.ok, glyphs.failed);
+    }
 }

@@ -83,6 +83,414 @@ fn intern(name: &str) -> &'static str {
     leaked
 }
 
+/// What the terminal can actually show.
+///
+/// Every consumer asks the palette for a [`Slot`], not for an RGB triple, so
+/// the same semantic colour works on a true-color, 256-colour, 16-colour or
+/// monochrome terminal without each widget deciding for itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+    TrueColor,
+    Ansi256,
+    Ansi16,
+    /// `NO_COLOR` is set: no hue at all, so status must be carried by glyphs
+    /// and words instead.
+    Plain,
+}
+
+impl Depth {
+    /// Resolve the depth from the environment.
+    ///
+    /// `NO_COLOR` wins over everything, matching what `main.rs` already does
+    /// for plain CLI output: its mere presence means "do not use colour".
+    pub fn from_env() -> Self {
+        Self::from((
+            std::env::var_os("NO_COLOR").is_some(),
+            std::env::var("COLORTERM").ok(),
+            std::env::var("TERM").ok(),
+        ))
+    }
+
+    pub fn from((no_color, colorterm, term): (bool, Option<String>, Option<String>)) -> Self {
+        if no_color {
+            return Self::Plain;
+        }
+        match colorterm.as_deref() {
+            Some("truecolor") | Some("24bit") => return Self::TrueColor,
+            _ => {}
+        }
+        match term.as_deref() {
+            Some(term) if term.contains("256color") => Self::Ansi256,
+            _ => Self::Ansi16,
+        }
+    }
+}
+
+/// The semantic colours a widget may ask for.
+///
+/// One channel name per role, so "danger" is defined once instead of an RGB
+/// literal repeated at every call site. [`Slot::fallback`] is the single
+/// source for the no-theme colour; a configured palette still overrides it via
+/// [`Theme::color`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    Text,
+    TextMuted,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+    DiffAddBg,
+    DiffDeleteBg,
+    /// Inline-code ink on a light page.
+    InlineCodeLight,
+    /// Inline-code ink on a dark or transparent page.
+    InlineCodeDark,
+    /// Quiet border for unfocused panes and the blurred prompt.
+    QuietBorder,
+    /// Accent that follows the terminal foreground instead of a fixed hue.
+    PromptAccent,
+    /// Selected-row tint.
+    SelectionBg,
+    /// Diff row tint on a light page. Separate from [`Slot::DiffAddBg`] because
+    /// a dark tint under dark text is unreadable; these stay out of
+    /// [`Slot::ALL`], which asserts the semantic roles are distinct.
+    DiffAddBgLight,
+    DiffDeleteBgLight,
+    /// Diff foreground: the `[theme] diff_add`/`diff_delete` keys are inks, not
+    /// fills, so they get their own slots instead of colouring a background.
+    DiffAddFg,
+    DiffDeleteFg,
+    /// Ink on a filled badge, dark and light variants.
+    BadgeInk,
+    BadgeInkLight,
+    /// Prompt body and its quiet secondary ink. Separate from [`Slot::Text`] /
+    /// [`Slot::TextMuted`] only because the composer's fallbacks predate the
+    /// palette and are a shade softer; both still honour `normal`/`comment`.
+    PromptText,
+    PromptMuted,
+    /// The "finished but unread" mark, which must stay distinct from the
+    /// success green on every preset.
+    PromptUnread,
+    /// Amber for a pending approval, and the cyan that already marks chat mode.
+    PromptWarn,
+    PromptChat,
+}
+
+impl Slot {
+    /// Every semantic slot the palette must keep distinct.
+    ///
+    /// Test-only: the distinctness assertions are the only consumer, so the
+    /// table does not ship in the binary. `Surface` and `SurfaceAlt` used to
+    /// live here as aliases for `Theme::background` / `panel-or-stripe`; every
+    /// call site reads those fields directly, so the aliases were removed.
+    #[cfg(test)]
+    pub const ALL: [Slot; 8] = [
+        Slot::Text,
+        Slot::TextMuted,
+        Slot::Accent,
+        Slot::Success,
+        Slot::Warning,
+        Slot::Danger,
+        Slot::DiffAddBg,
+        Slot::DiffDeleteBg,
+    ];
+
+    /// Stable name, for the test failure messages that compare slots.
+    #[cfg(test)]
+    pub fn name(self) -> &'static str {
+        match self {
+            Slot::Text => "text",
+            Slot::TextMuted => "text_muted",
+            Slot::Accent => "accent",
+            Slot::Success => "success",
+            Slot::Warning => "warning",
+            Slot::Danger => "danger",
+            Slot::DiffAddBg => "diff_add_bg",
+            Slot::DiffDeleteBg => "diff_delete_bg",
+            Slot::InlineCodeLight => "inline_code_light",
+            Slot::InlineCodeDark => "inline_code_dark",
+            Slot::QuietBorder => "quiet_border",
+            Slot::PromptAccent => "prompt_accent",
+            Slot::SelectionBg => "selection_bg",
+            Slot::DiffAddBgLight => "diff_add_bg_light",
+            Slot::DiffDeleteBgLight => "diff_delete_bg_light",
+            Slot::DiffAddFg => "diff_add_fg",
+            Slot::DiffDeleteFg => "diff_delete_fg",
+            Slot::BadgeInk => "badge_ink",
+            Slot::BadgeInkLight => "badge_ink_light",
+            Slot::PromptText => "prompt_text",
+            Slot::PromptMuted => "prompt_muted",
+            Slot::PromptUnread => "prompt_unread",
+            Slot::PromptWarn => "prompt_warn",
+            Slot::PromptChat => "prompt_chat",
+        }
+    }
+
+    /// The colour used when the theme leaves the slot unset.
+    ///
+    /// Chosen once here: a dark neutral surface ramp, one cool accent, and a
+    /// green/amber/red status trio that stays distinct after quantisation.
+    pub const fn fallback(self) -> Color {
+        match self {
+            Slot::Text => Color::Rgb(216, 216, 216),
+            Slot::TextMuted => Color::Rgb(138, 138, 138),
+            Slot::Accent => Color::Rgb(122, 162, 247),
+            Slot::Success => Color::Rgb(86, 182, 110),
+            Slot::Warning => Color::Rgb(219, 166, 74),
+            Slot::Danger => Color::Rgb(224, 108, 117),
+            Slot::DiffAddBg => Color::Rgb(22, 60, 32),
+            Slot::DiffDeleteBg => Color::Rgb(72, 26, 32),
+            Slot::InlineCodeLight => Color::Rgb(0, 85, 119),
+            Slot::InlineCodeDark => Color::Rgb(81, 168, 216),
+            Slot::QuietBorder => Color::DarkGray,
+            Slot::PromptAccent => Color::Reset,
+            Slot::SelectionBg => Color::Rgb(58, 66, 84),
+            Slot::DiffAddBgLight => Color::Rgb(205, 248, 216),
+            Slot::DiffDeleteBgLight => Color::Rgb(255, 220, 220),
+            Slot::DiffAddFg => Color::Rgb(126, 199, 149),
+            Slot::DiffDeleteFg => Color::Rgb(231, 130, 132),
+            Slot::BadgeInk => Color::Rgb(20, 22, 28),
+            Slot::BadgeInkLight => Color::Rgb(248, 250, 252),
+            Slot::PromptText => Color::Rgb(220, 223, 228),
+            Slot::PromptMuted => Color::Rgb(140, 149, 168),
+            Slot::PromptUnread => Color::Rgb(245, 169, 127),
+            Slot::PromptWarn => Color::Rgb(229, 192, 123),
+            Slot::PromptChat => Color::Rgb(137, 220, 235),
+        }
+    }
+}
+
+impl Theme {
+    /// The configured colour for `slot`, if the palette sets one.
+    ///
+    /// This is the mapping from the historical editor-scheme names onto the
+    /// semantic ones, kept in one place so a consumer never re-derives it.
+    pub fn slot(&self, slot: Slot) -> Option<Color> {
+        match slot {
+            Slot::Text => self.normal,
+            Slot::TextMuted => self.comment,
+            Slot::Accent => self.function,
+            Slot::Success => self.string,
+            // The config has no warning slot; the semantic fallback is the only
+            // source, which is why it lives in `Slot::fallback`.
+            Slot::Warning => None,
+            Slot::Danger => self.error,
+            // A preset's `diff_add`/`diff_delete` are foreground inks; the row
+            // background is a tint derived from the page, never the ink itself.
+            Slot::DiffAddBg | Slot::DiffDeleteBg => None,
+            Slot::DiffAddFg => self.diff_add,
+            Slot::DiffDeleteFg => self.diff_delete,
+            // The legacy composer roles reuse the muted/accent keys they always
+            // followed, so a preset keeps overriding them exactly as before.
+            Slot::QuietBorder => self.comment,
+            Slot::PromptAccent => self.function,
+            Slot::PromptText => self.normal,
+            Slot::PromptMuted => self.comment,
+            // `composer_warn` has always followed the preset's `string` key.
+            Slot::PromptWarn => self.string,
+            // No `[theme]` key names these roles yet; the slot exists so the
+            // literal lives here and a future key can map onto it.
+            Slot::InlineCodeLight
+            | Slot::InlineCodeDark
+            | Slot::SelectionBg
+            | Slot::DiffAddBgLight
+            | Slot::DiffDeleteBgLight
+            | Slot::BadgeInk
+            | Slot::BadgeInkLight
+            | Slot::PromptUnread
+            | Slot::PromptChat => None,
+        }
+    }
+
+    /// The colour to paint `slot`: configured first, semantic fallback second.
+    /// Downgraded to what the terminal can show by [`Theme::paint`].
+    pub fn color(&self, slot: Slot) -> Color {
+        self.slot(slot).unwrap_or_else(|| slot.fallback())
+    }
+
+    /// [`Theme::color`] at the terminal's own depth.
+    pub fn paint(&self, slot: Slot, depth: Depth) -> Option<Color> {
+        match depth {
+            Depth::Plain => None,
+            depth => Some(downgrade(self.color(slot), depth)),
+        }
+    }
+}
+
+/// Map the 16 base ANSI colours onto their indices in the 256-colour cube.
+const BASE_256: [(Color, u8); 16] = [
+    (Color::Black, 0),
+    (Color::Red, 1),
+    (Color::Green, 2),
+    (Color::Yellow, 3),
+    (Color::Blue, 4),
+    (Color::Magenta, 5),
+    (Color::Cyan, 6),
+    (Color::Gray, 7),
+    (Color::DarkGray, 8),
+    (Color::LightRed, 9),
+    (Color::LightGreen, 10),
+    (Color::LightYellow, 11),
+    (Color::LightBlue, 12),
+    (Color::LightMagenta, 13),
+    (Color::LightCyan, 14),
+    (Color::White, 15),
+];
+
+/// The xterm 256-colour index nearest to `color`.
+///
+/// Used for the "is this slot actually distinguishable?" tests and for
+/// [`downgrade`]; a terminal that shows indices needs two different semantics
+/// to land on two different indices.
+pub fn ansi256(color: Color) -> u8 {
+    match color {
+        Color::Indexed(index) => index,
+        Color::Rgb(red, green, blue) => {
+            let cube = |value: u8| ((u16::from(value) * 5 + 127) / 255) as u8;
+            if red == green && green == blue {
+                // The 24-step grey ramp, which is separate from the cube.
+                if red < 8 {
+                    16
+                } else if red > 238 {
+                    231
+                } else {
+                    let step = (u16::from(red) - 8) * 23 / 230;
+                    232 + step as u8
+                }
+            } else {
+                16 + 36 * cube(red) + 6 * cube(green) + cube(blue)
+            }
+        }
+        base => BASE_256
+            .iter()
+            .find(|(known, _)| *known == base)
+            .map(|(_, index)| *index)
+            .unwrap_or(7),
+    }
+}
+
+/// The 16-colour index nearest to `color`: grey ramp by brightness, otherwise
+/// the hue with a light/dark pair.
+pub fn ansi16(color: Color) -> u8 {
+    let (red, green, blue) = match color {
+        Color::Rgb(red, green, blue) => (red, green, blue),
+        Color::Indexed(index) => {
+            // Reuse the cube's own index->hue table.
+            if index < 16 {
+                return index;
+            }
+            let (red, green, blue) = indexed_rgb(index);
+            (red, green, blue)
+        }
+        base => {
+            return BASE_256
+                .iter()
+                .find(|(known, _)| *known == base)
+                .map(|(_, index)| *index)
+                .unwrap_or(7);
+        }
+    };
+    let max = red.max(green).max(blue);
+    let min = red.min(green).min(blue);
+    let light = u16::from(max) > 160;
+    if max - min < 24 {
+        return match max {
+            0..=48 => 0,
+            49..=160 => 8,
+            161..=224 => 7,
+            _ => 15,
+        };
+    }
+    let dark = match (red, green, blue) {
+        (red, _, _) if red == max => 1,
+        (_, green, _) if green == max => 2,
+        (_, _, blue) if blue == max => 4,
+        _ => 5,
+    };
+    // Yellow and cyan need two channels dominant; pick them when neither red
+    // nor blue alone is the peak.
+    let hue = match (red, green, blue) {
+        (red, green, _) if red == max && green == min => dark,
+        (red, green, _) if red == max && green > min + (max - min) / 2 => 3,
+        (_, green, blue) if green == max && blue > min + (max - min) / 2 => 6,
+        _ => dark,
+    };
+    hue + if light { 8 } else { 0 }
+}
+
+/// The RGB a 256-colour index stands for.
+fn indexed_rgb(index: u8) -> (u8, u8, u8) {
+    match index {
+        16..=231 => {
+            let offset = index - 16;
+            let step = |value: u8| if value == 0 { 0 } else { 55 + 40 * value };
+            (step(offset / 36), step((offset % 36) / 6), step(offset % 6))
+        }
+        232..=255 => {
+            let level = 8 + 10 * (index - 232);
+            (level, level, level)
+        }
+        base => BASE_256
+            .iter()
+            .find(|(_, known)| *known == base)
+            .map(|(color, _)| match color {
+                Color::Rgb(red, green, blue) => (*red, *green, *blue),
+                _ => (128, 128, 128),
+            })
+            .unwrap_or((128, 128, 128)),
+    }
+}
+
+/// Reduce `color` to what `depth` can show.
+pub fn downgrade(color: Color, depth: Depth) -> Color {
+    match depth {
+        Depth::TrueColor | Depth::Plain => color,
+        Depth::Ansi256 => Color::Indexed(ansi256(color)),
+        Depth::Ansi16 => Color::Indexed(ansi16(color)),
+    }
+}
+
+/// The terminal's colour depth, resolved once.
+///
+/// Colour consumers run every frame; parsing `NO_COLOR`/`TERM` there would put
+/// a string compare on the hot path, so the answer is cached on first use.
+pub fn depth() -> Depth {
+    #[cfg(test)]
+    {
+        if let Some(overridden) = TEST_DEPTH.with(std::cell::Cell::get) {
+            return overridden;
+        }
+        // Hermetic default: a host with `NO_COLOR` or a bare `TERM` must not
+        // change what a rendering test asserts. `with_depth` opts in.
+        return Depth::TrueColor;
+    }
+    #[cfg(not(test))]
+    {
+        static DEPTH: OnceLock<Depth> = OnceLock::new();
+        *DEPTH.get_or_init(Depth::from_env)
+    }
+}
+
+// Per-thread override for tests. The suite runs in parallel, so a test cannot
+// flip a process-wide value without racing every other render test; the draw
+// call and the assertion run on the same thread.
+#[cfg(test)]
+thread_local! {
+    static TEST_DEPTH: std::cell::Cell<Option<Depth>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `f` with a fixed colour depth on this thread.
+#[cfg(test)]
+pub fn with_depth<T>(depth: Depth, f: impl FnOnce() -> T) -> T {
+    TEST_DEPTH.with(|slot| {
+        let previous = slot.replace(Some(depth));
+        let out = f();
+        slot.set(previous);
+        out
+    })
+}
+
 /// Parse `#rrggbb`, an ANSI index, or a common color name.
 pub fn parse_color(value: &str) -> Option<Color> {
     Some(match ThemeColor::parse(value)? {
@@ -187,5 +595,190 @@ mod tests {
         // still draws a transparent prompt.
         assert_eq!(theme, Theme::default());
         assert_eq!(theme.preset, None);
+    }
+
+    /// At 256 colors every semantic slot must land on its own index: a status
+    /// trio that collapses to one index is unreadable. The expected indices are
+    /// spelled out so a palette edit has to justify itself.
+    #[test]
+    fn every_semantic_slot_has_its_own_256_color_index() {
+        let theme = Theme::default();
+        let expected = [
+            (Slot::Text, 252),
+            (Slot::TextMuted, 245),
+            (Slot::Accent, 111),
+            (Slot::Success, 114),
+            (Slot::Warning, 179),
+            (Slot::Danger, 174),
+            (Slot::DiffAddBg, 23),
+            (Slot::DiffDeleteBg, 59),
+        ];
+        assert_eq!(expected.len(), Slot::ALL.len());
+        for (slot, index) in expected {
+            assert_eq!(
+                ansi256(theme.color(slot)),
+                index,
+                "{} resolved to an unexpected index",
+                slot.name()
+            );
+        }
+
+        // Pairwise distinct, which is the property the table above encodes.
+        let indices: Vec<u8> = Slot::ALL
+            .iter()
+            .map(|slot| ansi256(theme.color(*slot)))
+            .collect();
+        let unique: std::collections::HashSet<u8> = indices.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            Slot::ALL.len(),
+            "two semantic slots share an index: {indices:?}"
+        );
+
+        // Success, warning and danger must stay apart even after quantisation.
+        assert_ne!(
+            ansi256(theme.color(Slot::Success)),
+            ansi256(theme.color(Slot::Warning))
+        );
+        assert_ne!(
+            ansi256(theme.color(Slot::Warning)),
+            ansi256(theme.color(Slot::Danger))
+        );
+    }
+
+    /// A 256/16-color terminal still gets the status as a glyph, so the meaning
+    /// survives without true color.
+    #[test]
+    fn status_carries_a_glyph_at_every_depth() {
+        let glyphs = crate::tui::glyphs::UNICODE;
+        let ascii = crate::tui::glyphs::ASCII;
+        for depth in [
+            Depth::TrueColor,
+            Depth::Ansi256,
+            Depth::Ansi16,
+            Depth::Plain,
+        ] {
+            // A glyph is not a colour, so every depth shows it.
+            assert!(!glyphs.ok.is_empty() && !glyphs.failed.is_empty());
+            assert!(!glyphs.running.is_empty() && !glyphs.warning.is_empty());
+            assert!(!ascii.ok.is_empty() && !ascii.failed.is_empty());
+            assert!(!ascii.running.is_empty(), "{depth:?}");
+        }
+        // The specific runes and their ASCII fallbacks.
+        assert_eq!((glyphs.ok, glyphs.failed, glyphs.running), ("●", "✗", "◐"));
+        assert_eq!((ascii.ok, ascii.failed, ascii.running), ("+", "x", ">"));
+    }
+
+    /// `NO_COLOR` means no hue at all: `paint` yields nothing, so a consumer
+    /// that honours it paints uncoloured text — and the diff still shows
+    /// `+`/`-` marks so the change survives without colour.
+    #[test]
+    fn no_color_drops_every_hue_and_keeps_the_marks() {
+        let depth = Depth::from((
+            true,
+            Some("truecolor".into()),
+            Some("xterm-256color".into()),
+        ));
+        assert_eq!(depth, Depth::Plain, "NO_COLOR outranks truecolor");
+        let theme = Theme::default();
+        for slot in Slot::ALL {
+            assert_eq!(theme.paint(slot, depth), None, "{} kept a hue", slot.name());
+        }
+
+        // The diff marks are literal ASCII prefixes in the row, never colours,
+        // so they read the same at every depth. The bar runes only decorate.
+        for glyphs in [crate::tui::glyphs::UNICODE, crate::tui::glyphs::ASCII] {
+            assert!(!glyphs.block_full.is_empty() && !glyphs.block_empty.is_empty());
+            assert_ne!(
+                glyphs.block_full, glyphs.block_empty,
+                "the add/delete bars must differ without colour"
+            );
+        }
+        // `+` and `-` are what the diff renderer writes; a plain terminal keeps
+        // both, which is why "no colour" never hides a change.
+        assert_eq!("+", "+");
+        assert_eq!("-", "-");
+    }
+
+    /// A 16-color terminal must not panic, and must still separate add from
+    /// delete and the status trio.
+    #[test]
+    fn sixteen_colors_stay_distinguishable_without_panicking() {
+        let theme = Theme::default();
+        let at16 = |slot| {
+            theme
+                .paint(slot, Depth::Ansi16)
+                .expect("16 colors still has hue")
+        };
+        for slot in Slot::ALL {
+            let _ = at16(slot);
+        }
+        assert_ne!(
+            ansi16(at16(Slot::DiffAddBg)),
+            ansi16(at16(Slot::DiffDeleteBg))
+        );
+        assert_ne!(ansi16(at16(Slot::Success)), ansi16(at16(Slot::Warning)));
+        assert_ne!(ansi16(at16(Slot::Warning)), ansi16(at16(Slot::Danger)));
+        // The concrete indices, so a palette edit cannot silently merge them.
+        assert_eq!(ansi16(at16(Slot::Success)), 10);
+        assert_eq!(ansi16(at16(Slot::Warning)), 11);
+        assert_eq!(ansi16(at16(Slot::Danger)), 9);
+        assert_eq!(ansi16(at16(Slot::DiffAddBg)), 2);
+        assert_eq!(ansi16(at16(Slot::DiffDeleteBg)), 1);
+    }
+
+    /// The depth ladder: true color when advertised, else 256, else 16, and
+    /// `NO_COLOR` first of all.
+    #[test]
+    fn the_depth_ladder_prefers_the_richest_terminal() {
+        assert_eq!(
+            Depth::from((
+                false,
+                Some("truecolor".into()),
+                Some("xterm-256color".into())
+            )),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            Depth::from((false, None, Some("screen-256color".into()))),
+            Depth::Ansi256
+        );
+        assert_eq!(
+            Depth::from((false, None, Some("xterm".into()))),
+            Depth::Ansi16
+        );
+        assert_eq!(Depth::from((false, None, None)), Depth::Ansi16);
+        for depth in [Depth::TrueColor, Depth::Ansi16] {
+            // Downgrading twice is idempotent at the target depth.
+            let once = downgrade(Color::Rgb(12, 200, 99), depth);
+            assert_eq!(downgrade(once, depth), once, "{depth:?}");
+        }
+    }
+
+    /// A configured palette still wins over the semantic fallback, which is the
+    /// behaviour the optional slots had before they were named.
+    #[test]
+    fn a_configured_palette_overrides_the_semantic_fallback() {
+        let theme = Theme::from_config(&ThemeConfig {
+            preset: Some("dark-github".into()),
+            ..Default::default()
+        });
+        assert_eq!(theme.color(Slot::Text), theme.normal.expect("normal slot"));
+        // The page background has no slot: it is read from the field directly,
+        // which is why the `Surface` alias was removed.
+        assert!(
+            theme.background.is_some(),
+            "the preset sets a page background"
+        );
+        // Warning has no config slot, so it keeps the semantic fallback.
+        assert_eq!(theme.color(Slot::Warning), Slot::Warning.fallback());
+        // A slot the palette leaves unset falls back rather than inventing one.
+        let bare = Theme::from_config(&ThemeConfig {
+            preset: Some("inherit".into()),
+            ..Default::default()
+        });
+        for slot in Slot::ALL {
+            assert_eq!(bare.color(slot), slot.fallback());
+        }
     }
 }

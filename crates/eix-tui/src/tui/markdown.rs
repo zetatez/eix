@@ -26,17 +26,19 @@ use super::app::wrap_text;
 use super::math;
 use super::math_image;
 use super::syntax::{light_background, CodeHighlighter};
-use super::theme::Theme;
+use super::theme::{self, Theme};
 
-const MUTED: Color = Color::Rgb(110, 116, 129);
+// Semantic fallbacks, defined once in `theme.rs` so this file cannot drift from
+// the palette the rest of the UI uses. A configured palette still wins through
+// `theme.color(..)` at every call site below.
+const MUTED: Color = theme::Slot::TextMuted.fallback();
 /// Transparent palettes have no accent hue; follow the terminal foreground.
-const ACCENT: Color = Color::Reset;
-const SUCCESS: Color = Color::Rgb(126, 199, 149);
-/// Inline code borrows dwm's default bar blue (#005577). On a dark terminal the
-/// same hue is lifted just enough to stay readable against a transparent
-/// background; neither variant paints a fill.
-const INLINE_CODE_LIGHT: Color = Color::Rgb(0, 85, 119);
-const INLINE_CODE_DARK: Color = Color::Rgb(81, 168, 216);
+const ACCENT: Color = theme::Slot::PromptAccent.fallback();
+const SUCCESS: Color = theme::Slot::Success.fallback();
+/// Inline code keeps its own slot: a bar blue that reads on a light page and a
+/// lifted variant for dark/transparent pages; neither paints a fill.
+const INLINE_CODE_LIGHT: Color = theme::Slot::InlineCodeLight.fallback();
+const INLINE_CODE_DARK: Color = theme::Slot::InlineCodeDark.fallback();
 
 /// Render a transcript message. Lines are indented by two cells, matching the
 /// transcript's left gutter.

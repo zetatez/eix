@@ -10,8 +10,8 @@ use eix_core::HunkInfo;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use super::syntax::{luminance, rgb, CodeHighlighter};
-use super::theme::Theme;
+use super::syntax::{luminance, CodeHighlighter};
+use super::theme::{self, Depth, Slot, Theme};
 
 /// Column divider between the old and new side of a side-by-side diff.
 fn separator() -> &'static str {
@@ -52,12 +52,30 @@ pub(super) fn highlight_diff(
     theme: Theme,
     base: Color,
 ) -> Vec<Line<'static>> {
-    let (add_bg, delete_bg) = diff_backgrounds(base);
-    let text_fg = theme.normal.unwrap_or(Color::Gray);
-    let muted = theme.comment.unwrap_or(Color::DarkGray);
-    let add_fg = theme.diff_add.unwrap_or(Color::Green);
-    let delete_fg = theme.diff_delete.unwrap_or(Color::Red);
-    let header_fg = theme.function.unwrap_or(Color::Cyan);
+    let depth = theme::depth();
+    let plain = depth == Depth::Plain;
+    let (add_bg, delete_bg) = diff_backgrounds(base, theme, depth);
+    // Semantic slots through the depth ladder: a preset overrides the slot, and
+    // the terminal's own capability decides whether it becomes RGB, a 256/16
+    // index, or no colour at all. `Reset` is "whatever the terminal uses", so a
+    // monochrome session sees no hue from this file at all.
+    let body = if plain {
+        Color::Reset
+    } else {
+        theme.color(Slot::Text)
+    };
+    let ink = |slot: Slot| {
+        if plain {
+            body
+        } else {
+            theme.paint(slot, depth).unwrap_or(body)
+        }
+    };
+    let text_fg = body;
+    let muted = ink(Slot::TextMuted);
+    let add_fg = ink(Slot::DiffAddFg);
+    let delete_fg = ink(Slot::DiffDeleteFg);
+    let header_fg = ink(Slot::Accent);
     // An untracked file is shown as bare `+`-prefixed contents, so the caller
     // passes its path; tracked diffs name their file in the headers below.
     let mut old = path_hint.map(|path| CodeHighlighter::new(path, theme));
@@ -107,8 +125,16 @@ pub(super) fn highlight_diff(
         // inside it. Skip exactly the marker's own length.
         let text = &line[marker.len_utf8()..];
         let (marker_fg, background, highlighter) = match marker {
-            '+' => (add_fg, add_bg, Some(&mut new)),
-            '-' => (delete_fg, delete_bg, Some(&mut old)),
+            '+' => (
+                if plain { text_fg } else { add_fg },
+                if plain { base } else { add_bg },
+                Some(&mut new),
+            ),
+            '-' => (
+                if plain { text_fg } else { delete_fg },
+                if plain { base } else { delete_bg },
+                Some(&mut old),
+            ),
             ' ' => {
                 // A context line feeds both sides so neither parser drifts.
                 if let Some(old) = old.as_mut() {
@@ -127,7 +153,10 @@ pub(super) fn highlight_diff(
             marker.to_string(),
             Style::default().fg(marker_fg).bg(background),
         ));
-        spans.extend(content_spans(highlighter, text, text_fg, background));
+        // In plain mode the syntax colours would be invisible anyway; keep the
+        // body ink so the marker stays the only difference.
+        let body = if plain { None } else { highlighter };
+        spans.extend(content_spans(body, text, text_fg, background));
         rows.push(Line::from(spans));
     }
     rows
@@ -540,7 +569,7 @@ impl DiffRenderer {
         base_bg: Color,
     ) -> Option<Self> {
         let (num_width, text_width) = layout(rows, width, indent)?;
-        let (add_bg, delete_bg) = diff_backgrounds(base_bg);
+        let (add_bg, delete_bg) = diff_backgrounds(base_bg, theme, theme::depth());
         Some(Self {
             indent: indent.to_string(),
             theme,
@@ -606,18 +635,18 @@ impl DiffRenderer {
             let check = if checked { "[x] " } else { "[ ] " };
             let style = if focused {
                 Style::default()
-                    .fg(Color::Yellow)
+                    .fg(self.theme.color(Slot::Warning))
                     .add_modifier(Modifier::BOLD)
             } else if checked {
-                Style::default().fg(Color::Cyan)
+                Style::default().fg(self.theme.color(Slot::Accent))
             } else {
-                Style::default().fg(Color::DarkGray)
+                Style::default().fg(self.theme.color(Slot::TextMuted))
             };
             (format!("{marker}{check}{header}"), style)
         } else {
             (
                 header.to_string(),
-                Style::default().fg(self.theme.function.unwrap_or(Color::Cyan)),
+                Style::default().fg(self.theme.color(Slot::Accent)),
             )
         };
         self.full_line(&text, style)
@@ -627,16 +656,13 @@ impl DiffRenderer {
         self.full_line(
             &format!("{}{path}", glyphs::file_header()),
             Style::default()
-                .fg(self.theme.function.unwrap_or(Color::Cyan))
+                .fg(self.theme.color(Slot::Accent))
                 .add_modifier(Modifier::BOLD),
         )
     }
 
     fn meta_line(&self, text: &str) -> Line<'static> {
-        self.full_line(
-            text,
-            Style::default().fg(self.theme.comment.unwrap_or(Color::DarkGray)),
-        )
+        self.full_line(text, Style::default().fg(self.theme.color(Slot::TextMuted)))
     }
 
     fn full_line(&self, text: &str, style: Style) -> Line<'static> {
@@ -685,7 +711,7 @@ impl DiffRenderer {
         spans.push(Span::styled(
             separator(),
             Style::default()
-                .fg(self.theme.comment.unwrap_or(Color::DarkGray))
+                .fg(self.theme.color(Slot::TextMuted))
                 .bg(self.base_bg),
         ));
         spans.extend(side_spans(
@@ -725,16 +751,16 @@ fn side_spans(
         .map(|number| format!("{number:>num_width$}"))
         .unwrap_or_else(|| " ".repeat(num_width));
     let marker_color = if marker == "-" {
-        theme.diff_delete.unwrap_or(Color::Red)
+        theme.color(Slot::DiffDeleteFg)
     } else if marker == "+" {
-        theme.diff_add.unwrap_or(Color::Green)
+        theme.color(Slot::DiffAddFg)
     } else {
-        theme.comment.unwrap_or(Color::DarkGray)
+        theme.color(Slot::TextMuted)
     };
     spans.push(Span::styled(
         format!("{number} "),
         Style::default()
-            .fg(theme.comment.unwrap_or(Color::DarkGray))
+            .fg(theme.color(Slot::TextMuted))
             .bg(background),
     ));
     spans.push(Span::styled(
@@ -772,37 +798,28 @@ fn side_spans(
     spans
 }
 
-fn diff_backgrounds(base: Color) -> (Color, Color) {
-    // A reset base means the terminal background; tinting it would paint an
-    // opaque patch over the user's own background.
-    if base == Color::Reset {
+/// Row tint for added and deleted lines.
+///
+/// The tint comes from the semantic slots, so a page that is dark gets the dark
+/// pair and a light page the light pair; the foreground stays
+/// `DiffAddFg`/`DiffDeleteFg`, which a preset *can* override, because an ink is
+/// readable on either. The background slots deliberately have no `[theme]` key:
+/// a preset's `diff_add` is a saturated ink, and painting a row with it would
+/// leave the text unreadable.
+fn diff_backgrounds(base: Color, theme: Theme, depth: Depth) -> (Color, Color) {
+    // A reset base means the terminal background; an opaque row would cover
+    // whatever the user chose there.
+    if base == Color::Reset || depth == Depth::Plain {
         return (Color::Reset, Color::Reset);
     }
-    let light = luminance(base) > 0.6;
-    if light {
-        (
-            tint(base, (205, 248, 216), 0.72),
-            tint(base, (255, 220, 220), 0.72),
-        )
+    let (add, delete) = if luminance(base) > 0.6 {
+        (Slot::DiffAddBgLight, Slot::DiffDeleteBgLight)
     } else {
-        (
-            tint(base, (38, 92, 54), 0.55),
-            tint(base, (105, 42, 48), 0.55),
-        )
-    }
-}
-
-fn tint(base: Color, target: (u8, u8, u8), amount: f32) -> Color {
-    let (red, green, blue) = rgb(base).unwrap_or((0, 0, 0));
-    let blend = |base: u8, target: u8| -> u8 {
-        (f32::from(base) * (1.0 - amount) + f32::from(target) * amount)
-            .round()
-            .clamp(0.0, 255.0) as u8
+        (Slot::DiffAddBg, Slot::DiffDeleteBg)
     };
-    Color::Rgb(
-        blend(red, target.0),
-        blend(green, target.1),
-        blend(blue, target.2),
+    (
+        theme.paint(add, depth).unwrap_or(Color::Reset),
+        theme.paint(delete, depth).unwrap_or(Color::Reset),
     )
 }
 
@@ -1036,7 +1053,7 @@ mod tests {
         let rows = highlight_diff(&raw, None, Theme::default(), base);
         // One row per input line keeps the overlay's scroll offsets valid.
         assert_eq!(rows.len(), raw.len());
-        let (add_bg, delete_bg) = diff_backgrounds(base);
+        let (add_bg, delete_bg) = diff_backgrounds(base, Theme::default(), theme::depth());
         assert_eq!(rows[4].spans[0].content.as_ref(), "-");
         assert_eq!(rows[4].spans[0].style.bg, Some(delete_bg));
         assert_eq!(rows[5].spans[0].content.as_ref(), "+");
@@ -1048,7 +1065,55 @@ mod tests {
 
     #[test]
     fn reset_diff_backgrounds_do_not_tint_the_terminal() {
-        assert_eq!(diff_backgrounds(Color::Reset), (Color::Reset, Color::Reset));
+        assert_eq!(
+            diff_backgrounds(Color::Reset, Theme::default(), theme::depth()),
+            (Color::Reset, Color::Reset)
+        );
+    }
+
+    /// At 256 colours the row tints must be the semantic pair (23 and 59), and
+    /// they must differ from each other and from the page.
+    #[test]
+    fn diff_rows_are_tinted_with_the_semantic_backgrounds() {
+        let raw = lines(&["@@ -1,1 +1,1 @@", "-let old = 1;", "+let new = 2;"]);
+        let theme = Theme::default();
+        let base = Color::Rgb(18, 18, 18);
+        let (delete, add) = theme::with_depth(Depth::Ansi256, || {
+            let rows = highlight_diff(&raw, None, theme, base);
+            (rows[1].spans[0].style.bg, rows[2].spans[0].style.bg)
+        });
+        assert_eq!(add, Some(Color::Indexed(23)), "add tint");
+        assert_eq!(delete, Some(Color::Indexed(59)), "delete tint");
+        assert_ne!(add, delete, "add and delete must not share a tint");
+        assert_ne!(add, Some(base), "the tint must differ from the page");
+    }
+
+    /// `NO_COLOR` drops the tint entirely; the `+`/`-` markers are what carries
+    /// the change.
+    #[test]
+    fn plain_depth_drops_the_tint_and_keeps_the_markers() {
+        let raw = lines(&["@@ -1,1 +1,1 @@", "-old", "+new"]);
+        let theme = Theme::default();
+        let base = Color::Rgb(18, 18, 18);
+        let (delete, add) = theme::with_depth(Depth::Plain, || {
+            let rows = highlight_diff(&raw, None, theme, base);
+            (
+                (
+                    rows[1].spans[0].content.to_string(),
+                    rows[1].spans[0].style.bg,
+                ),
+                (
+                    rows[2].spans[0].content.to_string(),
+                    rows[2].spans[0].style.bg,
+                ),
+            )
+        });
+        assert_eq!(delete.0, "-");
+        assert_eq!(add.0, "+");
+        // No semantic tint survives: the row keeps the page background.
+        assert_eq!(delete.1, Some(base));
+        assert_eq!(add.1, Some(base));
+        assert!(theme.paint(Slot::DiffAddFg, Depth::Plain).is_none());
     }
 
     #[test]
@@ -1108,17 +1173,26 @@ mod tests {
             "-let old = 1;",
             "+let new = 2;",
         ]);
-        let rows = highlight_diff(&raw, None, Theme::default(), Color::Black);
-        // Syntect resolves bundled themes to real RGB colors; the unstyled
-        // fallback is a named color, so any RGB foreground proves the parse.
-        let syntax = |row: &Line<'static>| {
+        let theme = Theme::default();
+        let rows = highlight_diff(&raw, None, theme, Color::Black);
+        // The unstyled fallbacks are semantic slots too, and several are RGB, so
+        // "is RGB" no longer proves a parse. A span must differ from both the
+        // body ink and the diff ink to count as a syntax colour.
+        let body = theme.color(Slot::Text);
+        let syntax = |row: &Line<'static>, ink: Color| {
             row.spans
                 .iter()
                 .filter_map(|span| span.style.fg)
-                .any(|color| matches!(color, Color::Rgb(..)))
+                .any(|color| color != body && color != ink)
         };
-        assert!(syntax(&rows[3]), "deleted code should be highlighted");
-        assert!(syntax(&rows[4]), "added code should be highlighted");
+        assert!(
+            syntax(&rows[3], theme.color(Slot::DiffDeleteFg)),
+            "deleted code should be highlighted"
+        );
+        assert!(
+            syntax(&rows[4], theme.color(Slot::DiffAddFg)),
+            "added code should be highlighted"
+        );
     }
 
     #[test]
@@ -1126,18 +1200,21 @@ mod tests {
         // An untracked file arrives as bare `+` lines with no `+++` header, so
         // the path passed by the git changes window is the only syntax signal.
         let raw = lines(&["+fn main() {}", "+let answer = 1;"]);
-        let hinted = highlight_diff(&raw, Some("src/lib.rs"), Theme::default(), Color::Black);
+        let theme = Theme::default();
+        let add_ink = theme.color(Slot::DiffAddFg);
+        let hinted = highlight_diff(&raw, Some("src/lib.rs"), theme, Color::Black);
         assert!(
             colors(&hinted[0])
                 .iter()
-                .any(|color| matches!(color, Some(Color::Rgb(..)))),
+                .any(|color| color.is_some_and(|color| color != add_ink)),
             "the path hint should select a syntax"
         );
-        let plain = highlight_diff(&raw, None, Theme::default(), Color::Black);
+        let plain = highlight_diff(&raw, None, theme, Color::Black);
+        let body = theme.color(Slot::Text);
         assert!(
             colors(&plain[0])
                 .iter()
-                .all(|color| !matches!(color, Some(Color::Rgb(..)))),
+                .all(|color| color.is_none_or(|color| color == add_ink || color == body)),
             "without a syntax the row stays on the fallback color"
         );
     }
