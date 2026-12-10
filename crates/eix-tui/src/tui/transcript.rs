@@ -863,7 +863,7 @@ fn append_tail(
         {
             // A compaction in flight is the only thing on screen; the dots
             // would claim the model is answering when it is summarizing.
-            assistant_message(
+            assistant_turn(
                 out,
                 waiting_dots(tick),
                 &[],
@@ -872,6 +872,7 @@ fn append_tail(
                 theme,
                 true,
                 base,
+                None,
             );
         }
     }
@@ -1270,16 +1271,32 @@ impl Transcript {
         }
     }
 
-    /// One blank separator, never two in a row.
-    fn blank(&mut self) {
-        if self
-            .lines
-            .last()
-            .is_some_and(|line| glyphs::line_width(line) == 0)
-        {
+    /// Up to `rows` blank separators, never doubling an existing one.
+    ///
+    /// A section break asks for more air than a turn break, and the collapse
+    /// rule still holds: the extras are trimmed so two blocks can never add up to
+    /// a double gap already the author intended.
+    fn gap(&mut self, rows: usize) {
+        // Nothing to separate at the top of a transcript: a leading block must
+        // not open with the section air that belongs *between* blocks.
+        if self.lines.is_empty() {
             return;
         }
-        self.push(Line::from(""), None);
+        let mut have = 0;
+        for line in self.lines.iter().rev() {
+            if glyphs::line_width(line) != 0 {
+                break;
+            }
+            have += 1;
+        }
+        for _ in have..rows {
+            self.push(Line::from(""), None);
+        }
+    }
+
+    /// One blank separator, never two in a row.
+    fn blank(&mut self) {
+        self.gap(TURN_GAP);
     }
 }
 
@@ -1326,9 +1343,103 @@ fn right_align(mut line: Line<'static>, width: usize) -> Line<'static> {
 /// Horizontal padding inside the bubble's left/right borders.
 const BUBBLE_PAD: usize = 1;
 
+/// Widest a prose line may get before it stops being readable.
+///
+/// A terminal can be 300 cells wide, but a sentence laid out across all of them
+/// forces the eye back and forth on every line. Capping the *measure* (the text
+/// column) rather than the pane keeps wide panes useful for code and diffs while
+/// prose stays a comfortable column.
+pub const READABLE_MAX_COLS: usize = 96;
+
+/// The text column a paragraph is laid out in: the pane width, capped at
+/// [`READABLE_MAX_COLS`], never below a usable minimum.
+fn readable_width(width: usize) -> usize {
+    width.min(READABLE_MAX_COLS).max(8)
+}
+
+/// Column the agent's body starts in: the same column as every other block.
+///
+/// Kept as a function so a caller can say "where does the body begin" without
+/// knowing the constant, and so the tests can assert the single source.
+fn measure_indent(_width: usize) -> usize {
+    BODY_LEFT
+}
+
+/// The glyph that opens each agent turn.
+///
+/// A rail is a *character*, so the distinction survives a monochrome terminal
+/// and a colour-blind reader: the user's turn is a box, the agent's is a rail.
+///
+/// It is deliberately ASCII `|` rather than a box or block drawing glyph.
+/// `▍`, `│` and `▏` are all East Asian *Ambiguous* width, which
+/// [`glyphs::width`] counts as two cells whenever the terminal is configured
+/// for CJK: the rail then paints as a fat bar and every wrapped line is
+/// mis-measured. `|` is one cell under both `width` and `width_cjk`, so the
+/// measure column stays exact and the rail stays thin.
+const ASSISTANT_ANCHOR: &str = "|";
+
+/// Blank rows between a turn's last block and the next turn.
+const TURN_GAP: usize = 1;
+/// Blank rows before a section heading (compaction summary, note, error).
+const SECTION_GAP: usize = 2;
+
+/// Cells [`assistant_turn`] reserves for the rail and its separating space.
+const ASSISTANT_RAIL_CELLS: usize = 2;
+
+/// Column the agent's body and its rail start in.
+///
+/// The thinking header, a tool card's icon, a note's marker and the pane title
+/// all lead with two spaces, so their first glyph sits at column 2. The body
+/// uses the same column: one left edge for every block in a pane. It is a fixed
+/// offset rather than a share of the width, because a centred column pushed the
+/// prose to the right of everything else — at 300 cells the rail started at
+/// column 102 and the transcript looked broken. The measure itself is still
+/// capped by [`readable_width`], so a wide pane keeps whitespace on the *right*.
+const BODY_LEFT: usize = 2;
+
+/// Put the role rail into the two cells [`assistant_turn`] reserved for it.
+///
+/// Markdown clones the indent onto every line it flushes, so an anchor baked
+/// into the indent also landed on the padding rows a paragraph or a code block
+/// ends with — that is the stray block seen at the end of a section. Stamping
+/// afterwards touches only the *first* reserved cell of an indented line, which
+/// keeps the text column and every column offset exactly where markdown put
+/// them, and leaves a row markdown did never indent (a full-width image) alone.
+fn anchor_line(mut line: Line<'static>, anchor: &str, margin: usize) -> Line<'static> {
+    let lead = margin + ASSISTANT_RAIL_CELLS;
+    // The indent is its own leading span of exactly `lead` plain spaces.
+    let indented = line.spans.first().is_some_and(|first| {
+        let text = first.content.as_ref();
+        text.len() == lead && text.bytes().all(|byte| byte == b' ')
+    });
+    if !indented {
+        return line;
+    }
+    // An indent-only row is the padding a paragraph or a code block ends with.
+    // It carries nothing to attribute, so it keeps pure spaces: stamping these
+    // is exactly the stray block that used to appear at the end of a section.
+    if line
+        .spans
+        .iter()
+        .skip(1)
+        .all(|span| span.content.is_empty())
+    {
+        return line;
+    }
+    let style = line.spans[0].style;
+    line.spans.remove(0);
+    let spans = std::mem::take(&mut line.spans);
+    let mut rebuilt: Vec<Span<'static>> = Vec::with_capacity(spans.len() + 2);
+    rebuilt.push(Span::styled(" ".repeat(margin), style));
+    rebuilt.push(Span::styled(format!("{anchor} "), style));
+    rebuilt.extend(spans);
+    Line::from(rebuilt)
+}
+
 /// Longest content line that still leaves room for both borders and the
 /// inner horizontal padding.
 fn bubble_content_limit(width: usize) -> usize {
+    let width = readable_width(width);
     let available = width.saturating_sub(2 * (BUBBLE_PAD + 1)).max(1);
     let preferred = (width * 3 / 4).max(8);
     preferred.min(available).max(1)
@@ -1406,7 +1517,12 @@ fn push_bubble(
     }
     let content_width = content_width.max(1);
     let box_width = content_width + 2 * (BUBBLE_PAD + 1);
-    let body_pad = width.saturating_sub(box_width);
+    // The bubble right-aligns inside the centred measure column. Its right edge
+    // then lines up with the prose column and the agent rail stays on the left,
+    // instead of the bubble drifting to the pane's far edge on a wide terminal.
+    // A narrow pane has no margin, which is exactly the old geometry.
+    let body_pad = measure_indent(width) + readable_width(width).saturating_sub(box_width);
+    let body_pad = body_pad.min(width.saturating_sub(box_width));
 
     let border = bubble_border_style(theme);
     let panel = with_panel(Style::default(), theme.panel);
@@ -1577,16 +1693,71 @@ fn assistant_message(
     images: bool,
     base: Option<&Path>,
 ) {
+    assistant_turn(
+        out,
+        text,
+        attachments,
+        cancelled,
+        width,
+        theme,
+        images,
+        base,
+        Some(ASSISTANT_ANCHOR),
+    );
+}
+
+/// One agent turn, optionally opening with a role rail.
+///
+/// The waiting dots are not a turn: they are the absence of one. They keep the
+/// centred measure but take no rail, so the rail always means "the agent is
+/// speaking" and never "the next thing is on its way".
+#[allow(clippy::too_many_arguments)]
+fn assistant_turn(
+    out: &mut Transcript,
+    text: &str,
+    attachments: &[ImageAttachment],
+    cancelled: bool,
+    width: usize,
+    theme: Theme,
+    images: bool,
+    base: Option<&Path>,
+    anchor: Option<&'static str>,
+) {
+    // The agent's turn is left-anchored at [`BODY_LEFT`], the same column the
+    // thinking header and a tool card's icon use, and opens with a one-cell
+    // rail. The offset is part of the *indent* rather than a narrower paragraph
+    // rect: the spaces and the rail really occupy those cells, so mouse
+    // columns, search highlights and image placements keep one coordinate
+    // system.
+    let measure = readable_width(width);
+    let margin = BODY_LEFT;
+    // The indent is pure spaces. The rail is *not* part of it: markdown copies
+    // the indent onto every flushed line, so an anchor inside it also landed on
+    // the padding rows a paragraph or code block ends with — the stray block at
+    // the end of a section. Two cells are reserved here so the text column is
+    // unchanged, and `anchor_line` puts the rail in them.
+    let mut indent = String::with_capacity(margin + ASSISTANT_RAIL_CELLS);
+    indent.extend(std::iter::repeat_n(' ', margin));
+    indent.extend(std::iter::repeat_n(' ', ASSISTANT_RAIL_CELLS));
+    let total = (margin + measure).min(width);
     let mut rendered = markdown::render_with_indent_detailed(
         text.trim_end_matches('\n'),
-        width.max(1),
+        total.max(1),
         theme,
-        "  ",
+        &indent,
         images,
         base,
     );
     if rendered.lines.is_empty() && attachments.is_empty() {
-        rendered.lines.push(Line::from("  "));
+        // Carries the indent, so the rail still marks an otherwise empty turn.
+        rendered.lines.push(Line::from(indent.clone()));
+    }
+    if let Some(anchor) = anchor {
+        rendered.lines = rendered
+            .lines
+            .into_iter()
+            .map(|line| anchor_line(line, anchor, margin))
+            .collect();
     }
     if cancelled {
         if let Some(last) = rendered.lines.last_mut() {
@@ -1667,6 +1838,10 @@ fn image_label(attachment: &ImageAttachment) -> &str {
 
 /// A one-line status note (context changes, errors).
 fn note(out: &mut Transcript, marker: char, text: &str, color: Color, width: usize) {
+    // A section break gets more air than a turn break, so the eye can tell
+    // "new topic" from "new speaker". `gap` folds this into any separator the
+    // previous block already left, so the total is `SECTION_GAP`, never a sum.
+    out.gap(SECTION_GAP);
     let prefix = format!("  {marker} ");
     let prefix_width = glyphs::width(prefix.as_str());
     let style = Style::default().fg(color);
@@ -3513,6 +3688,16 @@ mod tests {
             .join("\n")
     }
 
+    /// Cells before the first non-space glyph on a rendered line.
+    fn leading_spaces(line: &Line<'static>) -> usize {
+        let raw: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        raw.len() - raw.trim_start_matches(' ').len()
+    }
+
     #[test]
     fn thinking_renders_display_math_instead_of_raw_tex() {
         let mut out = Transcript::new();
@@ -4088,4 +4273,446 @@ mod tests {
         // padding and the original column(2).
         assert_eq!(placement.column, 34);
     }
+    /// Prose stops growing past a comfortable measure even on a very wide
+    /// terminal, while narrow panes keep their own width.
+    #[test]
+    fn prose_width_is_capped_at_a_readable_measure() {
+        assert_eq!(READABLE_MAX_COLS, 96);
+        assert_eq!(
+            readable_width(300),
+            96,
+            "a 300-cell pane caps the text column"
+        );
+        assert_eq!(readable_width(120), 96);
+        assert_eq!(readable_width(96), 96);
+        assert_eq!(readable_width(60), 60, "a narrow pane keeps all its cells");
+        // A tiny pane still gets a usable column instead of collapsing to zero.
+        assert_eq!(readable_width(3), 8);
+        // The body is left-anchored at the shared block edge, never centred:
+        // a centred column pushed it far right of the thinking header and cards.
+        assert_eq!(BODY_LEFT, 2, "the shared left edge is column 2");
+        assert_eq!(measure_indent(300), 2, "a wide pane left-anchors");
+        assert_eq!(measure_indent(96), 2);
+        assert_eq!(measure_indent(40), 2, "a narrow pane left-anchors too");
+
+        // An agent paragraph wraps at the cap and starts at the block edge: the
+        // prose column is at most the cap, and the slack is all on the right.
+        let text = "word ".repeat(120);
+        let mut out = Transcript::new();
+        assistant_message(
+            &mut out,
+            &text,
+            &[],
+            false,
+            300,
+            Theme::default(),
+            false,
+            None,
+        );
+        let (widest, narrowest_lead) = out
+            .lines
+            .iter()
+            .filter(|line| glyphs::line_width(line) > 0)
+            .fold((0usize, usize::MAX), |(wide, lead), line| {
+                (
+                    wide.max(glyphs::line_width(line)),
+                    lead.min(leading_spaces(line)),
+                )
+            });
+        // The prose column excludes the left edge and the two-cell anchor.
+        let column = widest.saturating_sub(narrowest_lead + 2);
+        assert!(
+            column <= READABLE_MAX_COLS,
+            "the prose column is {column} cells, past the {READABLE_MAX_COLS} cap"
+        );
+        assert!(
+            column > 40,
+            "the paragraph should still use the column: {column}"
+        );
+        // Left-anchored, not centred: every line starts at the block edge and
+        // the leftover cells are all on the right.
+        assert_eq!(
+            narrowest_lead, BODY_LEFT,
+            "the body starts at the block edge"
+        );
+        let right = 300 - widest;
+        assert!(
+            right > 150,
+            "a wide pane keeps its slack on the right: {right}"
+        );
+    }
+
+    /// The user's own turn keeps a bubble and the agent's does not: the
+    /// distinction must be visible without colour.
+    #[test]
+    fn a_user_turn_is_boxed_and_an_assistant_turn_is_not() {
+        let theme = Theme::default();
+        let mut out = Transcript::new();
+        user_message(&mut out, "hello there", &[], 60, theme, None);
+        let user = all_text(&out);
+        assert!(
+            user.contains('╭') || user.contains('+'),
+            "no bubble: {user}"
+        );
+
+        let mut agent = Transcript::new();
+        assistant_message(
+            &mut agent,
+            "hello there",
+            &[],
+            false,
+            60,
+            theme,
+            false,
+            None,
+        );
+        let assistant = all_text(&agent);
+        assert!(
+            !assistant.contains('╭') && !assistant.contains('+'),
+            "the agent turn must not be boxed: {assistant}"
+        );
+        assert!(assistant.contains("hello there"), "{assistant}");
+        // The rail is a character, so who is speaking survives a monochrome
+        // terminal: the agent's lines open with it, the user's box does not
+        // contain it at all.
+        // One cell under both `width` and `width_cjk`, unlike the block glyphs
+        // this replaced, so the rail cannot paint as a fat bar.
+        assert_eq!(ASSISTANT_ANCHOR, "|");
+        assert_ne!(ASSISTANT_ANCHOR, "▍");
+        // Single cell even when the terminal counts East Asian ambiguous glyphs
+        // as double width: the measure column is measured with this function,
+        // so a two-cell rail would shift every wrapped line.
+        assert_eq!(glyphs::width(ASSISTANT_ANCHOR), 1);
+        assert_eq!(
+            glyphs::with_ambiguous_wide(true, || glyphs::width(ASSISTANT_ANCHOR)),
+            1,
+            "the rail must stay one cell in a CJK-width terminal"
+        );
+        let agent_lines: Vec<String> = agent
+            .lines
+            .iter()
+            .filter(|line| glyphs::line_width(line) > 0)
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(!agent_lines.is_empty(), "no agent text lines");
+        for line in &agent_lines {
+            // The body is left-anchored one block edge in, so the rail sits at
+            // that column rather than at cell 0. Both are the same edge every
+            // other block uses; the old expectation was "starts at column 0".
+            let body = line.trim_start_matches(' ');
+            let column = line.len() - body.len();
+            assert!(
+                body.starts_with(ASSISTANT_ANCHOR),
+                "agent line does not carry the rail: {line:?}"
+            );
+            assert_eq!(
+                column, BODY_LEFT,
+                "the rail left the shared block edge: {line:?}"
+            );
+        }
+        assert!(
+            !user.contains(ASSISTANT_ANCHOR),
+            "the user bubble must not carry the agent rail: {user}"
+        );
+    }
+
+    /// Consecutive turns are separated by exactly one blank row, however many
+    /// blocks each turn contributes.
+    #[test]
+    fn turns_are_separated_by_exactly_one_blank_row() {
+        let theme = Theme::default();
+        let mut out = Transcript::new();
+        let mut user = Transcript::new();
+        user_message(&mut user, "first question", &[], 60, theme, None);
+        append_piece(&mut out, user);
+        let mut agent = Transcript::new();
+        assistant_message(
+            &mut agent,
+            "first answer",
+            &[],
+            false,
+            60,
+            theme,
+            false,
+            None,
+        );
+        append_piece(&mut out, agent);
+
+        let blanks = out
+            .lines
+            .windows(2)
+            .filter(|pair| glyphs::line_width(&pair[0]) == 0 && glyphs::line_width(&pair[1]) == 0)
+            .count();
+        assert_eq!(blanks, 0, "two blank rows in a row: {:?}", all_text(&out));
+        let empty = out
+            .lines
+            .iter()
+            .filter(|line| glyphs::line_width(line) == 0)
+            .count();
+        // The transcript may end with one trailing blank row; the separator
+        // between the turns is what must be exactly one.
+        let trailing = out
+            .lines
+            .last()
+            .is_some_and(|line| glyphs::line_width(line) == 0);
+        let separator = empty - usize::from(trailing);
+        assert_eq!(separator, 1, "one separator between the two turns");
+
+        // A section break gets more air than a turn break, so "new speaker" and
+        // "new topic" do never look the same. The second block is a note, which
+        // asks for `SECTION_GAP` and tops the turn's single blank up to it.
+        assert_eq!(TURN_GAP, 1);
+        assert_eq!(SECTION_GAP, 2);
+        let mut with_note = Transcript::new();
+        let mut first = Transcript::new();
+        assistant_message(&mut first, "answer", &[], false, 60, theme, false, None);
+        append_piece(&mut with_note, first);
+        note(&mut with_note, '◇', "new section", comment(theme), 60);
+        let heading = with_note
+            .lines
+            .iter()
+            .position(|line| {
+                line.spans
+                    .iter()
+                    .any(|span| span.content.contains("new section"))
+            })
+            .expect("the note line");
+        let before = with_note.lines[..heading]
+            .iter()
+            .rev()
+            .take_while(|line| glyphs::line_width(line) == 0)
+            .count();
+        assert_eq!(
+            before, SECTION_GAP,
+            "a section break is wider than a turn break"
+        );
+    }
+
+    /// The rail belongs to the start of a row and nowhere else.
+    ///
+    /// Markdown copies its indent onto every flushed row, including the padding
+    /// rows a paragraph or a fenced block ends with; an anchor baked into that
+    /// indent therefore reappeared mid-paragraph and as a stray block after the
+    /// last line of a section.
+    #[test]
+    fn the_role_rail_appears_only_at_the_start_of_a_row() {
+        let theme = Theme::default();
+        let text = "A paragraph long enough that it must wrap across several rows, \
+                    because a measure of sixty cells cannot hold it in one.\n\n\
+                    1. first item\n2. second item\n\n```rust\nfn main() {}\n```";
+        let mut out = Transcript::new();
+        assistant_message(&mut out, text, &[], false, 60, theme, false, None);
+        // The body starts at the shared block edge, so the rail sits in column 2
+        // here as it does for a thinking header or a tool card.
+        assert_eq!(
+            measure_indent(60),
+            BODY_LEFT,
+            "the fixture pins the rail to the block edge"
+        );
+
+        let rows: Vec<String> = out
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        let filled: Vec<&String> = rows.iter().filter(|row| !row.trim().is_empty()).collect();
+        assert!(
+            filled.len() >= 6,
+            "the fixture must wrap and carry a list and a fence: {rows:#?}"
+        );
+
+        for row in &filled {
+            let body = row.trim_start();
+            assert!(
+                body.starts_with(ASSISTANT_ANCHOR),
+                "a text row without its rail: {row:?}"
+            );
+            let rest = &body[ASSISTANT_ANCHOR.len()..];
+            assert!(
+                !rest.contains(ASSISTANT_ANCHOR),
+                "the rail repeated inside a row: {row:?}"
+            );
+            assert!(
+                !rest.trim().is_empty(),
+                "a row holding nothing but the rail: {row:?}"
+            );
+        }
+        // Every filled row carries exactly one rail, so the count is the row
+        // count: no extra stamp on padding.
+        assert_eq!(
+            rows.iter()
+                .filter(|row| row.contains(ASSISTANT_ANCHOR))
+                .count(),
+            filled.len()
+        );
+    }
+
+    /// The waiting dots are the *absence* of a turn, so they take no rail: a
+    /// rail there would claim the agent is speaking before anything arrived.
+    #[test]
+    fn the_waiting_dots_carry_no_rail() {
+        let theme = Theme::default();
+        for tick in [0u64, 2, 4] {
+            let dots = waiting_dots(tick);
+            let mut out = Transcript::new();
+            assistant_turn(&mut out, dots, &[], false, 60, theme, false, None, None);
+            let rows: Vec<String> = out
+                .lines
+                .iter()
+                .map(|line| {
+                    line.spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect();
+            assert!(
+                rows.iter().any(|row| row.contains(dots)),
+                "tick {tick} dropped its dots: {rows:#?}"
+            );
+            assert!(
+                rows.iter().all(|row| !row.contains(ASSISTANT_ANCHOR)),
+                "tick {tick} put a rail on the waiting dots: {rows:#?}"
+            );
+        }
+    }
+
+    /// The rail, a thinking header and a tool card share one left edge.
+    ///
+    /// The body used to be centred: at 300 cells its rail started at column 102
+    /// while the thinking header sat at column 2, so a pane read as two ragged
+    /// columns. Both now start at [`BODY_LEFT`].
+    #[test]
+    fn the_body_rail_and_every_other_block_share_the_left_edge() {
+        let theme = Theme::default();
+        let width = 300;
+
+        let mut thinking_out = Transcript::new();
+        thinking(
+            &mut thinking_out,
+            FoldId::Event(1),
+            "pondering",
+            false,
+            width,
+            theme,
+            &HashMap::new(),
+            false,
+        );
+        let header = thinking_out.lines.first().expect("a thinking header");
+        let thinking_column = leading_spaces(header);
+        assert_eq!(thinking_column, 2, "a thinking header starts at column 2");
+
+        let mut body = Transcript::new();
+        assistant_message(
+            &mut body,
+            "the agent answers",
+            &[],
+            false,
+            width,
+            theme,
+            false,
+            None,
+        );
+        let first_body = body
+            .lines
+            .iter()
+            .find(|line| glyphs::line_width(line) > 0)
+            .expect("a body line");
+        let rail_column = leading_spaces(first_body);
+        assert_eq!(rail_column, thinking_column, "the rail left the block edge");
+        assert_eq!(rail_column, BODY_LEFT);
+
+        let mut card = Transcript::new();
+        tool_block(
+            &mut card,
+            &tool_fixture(None),
+            width,
+            theme,
+            &HashMap::new(),
+            None,
+        );
+        let card_head = card.lines.first().expect("a tool header");
+        assert_eq!(
+            leading_spaces(card_head),
+            2,
+            "a tool card starts at column 2"
+        );
+    }
+
+    /// Frame evidence: a thinking block and an agent answer share one edge.
+    ///
+    /// Rendered at 120 columns and printed row by row with a column ruler, so
+    /// the alignment can be checked by eye as well as by the assertion.
+    #[test]
+    fn a_thinking_block_and_the_answer_start_in_the_same_column() {
+        let theme = Theme::default();
+        let events = vec![SessionEvent::new(
+            "s1",
+            1,
+            EventKind::AssistantMessage,
+            serde_json::json!({
+                "text": "The retry helper belongs in http.rs: it is the only place \
+                         that already knows the connection deadline, and a helper \
+                         anywhere else would have to take the deadline as a \
+                         parameter it cannot validate.",
+                "model": "test",
+                "reasoning": "Weighing where the retry belongs.",
+            }),
+        )];
+        let out = render_events(&events, 120, theme, None);
+        let rows: Vec<String> = out
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+
+        let thinking_row = rows
+            .iter()
+            .find(|row| row.contains("Thinking"))
+            .expect("a thinking header");
+        let body_row = rows
+            .iter()
+            .find(|row| row.trim_start().starts_with(ASSISTANT_ANCHOR))
+            .expect("an answer row");
+        // The thinking header leads with two spaces; the body leads with the
+        // same `BODY_LEFT` and then its rail. Both first glyphs land on the one
+        // shared edge, which is the whole point of left-anchoring the body.
+        let thinking_col = thinking_row.len() - thinking_row.trim_start().len();
+        let rail_col = body_row.len() - body_row.trim_start().len();
+        assert_eq!(thinking_col, 2, "the thinking header starts at the inset");
+        assert_eq!(
+            rail_col, thinking_col,
+            "the rail must sit on the header's edge, not across the pane"
+        );
+
+        let ruler: String = (0..120)
+            .map(|column| {
+                if column % 10 == 0 {
+                    char::from_digit(((column / 10) % 10) as u32, 10).unwrap_or('.')
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        eprintln!("RULER {ruler}");
+        for (index, row) in rows.iter().take(20).enumerate() {
+            eprintln!("{index:>2} |{row}");
+        }
+    }
+
 }
