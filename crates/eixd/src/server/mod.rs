@@ -1893,8 +1893,9 @@ pub(crate) struct Daemon {
     /// that turn ends, so a completion landing during a user turn is not lost.
     pending_wakes: std::sync::Mutex<HashMap<String, WakeReason>>,
     /// Turns started automatically to report verified `Done` work. They are
-    /// report-only: routing tools are refused so a finished batch cannot grow
-    /// a second verification round.
+    /// report-only: board reads, shell/file inspection and verification spawns
+    /// are refused so a finished batch cannot grow a second checking round. A
+    /// `spawn_task` that declares a write set is new work and stays allowed.
     report_only_turns: std::sync::Mutex<HashMap<SessionId, String>>,
     /// Last turn in which each coordinator called `list_tasks`, with its count.
     /// The board is already injected at turn start, so a second call is polling.

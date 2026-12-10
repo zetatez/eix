@@ -142,23 +142,19 @@ impl Daemon {
         // report that the wake prompt already contains.
         if session.is_coordinator()
             && self.is_report_only_turn(session_id, turn_id)
-            && matches!(
-                tool,
-                "list_tasks"
-                    | "spawn_task"
-                    | "route_task"
-                    | "update_task"
-                    | "cancel_task"
-                    | "spawn_worker"
-                    | "read_file"
-                    | "search_workspace"
-                    | "exec_command"
-            )
+            && report_only_denies(tool, &args)
         {
-            let output = "This turn was started automatically to report work that is already \
-                          finished. Do not inspect the board, read files, or run commands; summarize \
-                          the report above and stop."
-                .to_string();
+            let output = if tool == "spawn_task" {
+                "This turn was started automatically to report work that is already finished. A \
+                 task that declares no write set is another verification pass; summarize the \
+                 report above and stop."
+                    .to_string()
+            } else {
+                "This turn was started automatically to report work that is already finished. Do \
+                 not inspect the board, read files, or run commands; summarize the report above \
+                 and stop."
+                    .to_string()
+            };
             self.record_tool_result(
                 session_id,
                 call,
@@ -1581,5 +1577,67 @@ impl Daemon {
         );
         messages.push(ChatMessage::tool(call.id.clone(), output));
         Ok(())
+    }
+}
+
+/// Whether a report-only turn must refuse a call.
+///
+/// The wake that starts such a turn already carries every finished report, so
+/// the turn exists to relay it: it must not re-read the board, inspect files or
+/// run commands. `spawn_task` is the one routing tool a report can still need:
+/// the result may reveal real follow-up work. A task that declares a write set
+/// is that work; a task without one is another verification pass over the
+/// report the wake already delivered, which is what this guard exists to stop.
+fn report_only_denies(tool: &str, args: &Value) -> bool {
+    match tool {
+        "spawn_task" => args
+            .get("write_set")
+            .and_then(Value::as_array)
+            .is_none_or(|paths| paths.is_empty()),
+        "list_tasks" | "route_task" | "update_task" | "cancel_task" | "spawn_worker"
+        | "read_file" | "search_workspace" | "exec_command" => true,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_turn_blocks_board_reads_and_empty_spawns() {
+        for tool in [
+            "list_tasks",
+            "route_task",
+            "update_task",
+            "cancel_task",
+            "spawn_worker",
+            "read_file",
+            "search_workspace",
+            "exec_command",
+        ] {
+            assert!(report_only_denies(tool, &json!({})), "{tool}");
+        }
+        // A verification task declares no files to change.
+        assert!(report_only_denies(
+            "spawn_task",
+            &json!({"title": "verify the work", "body": "check it again"})
+        ));
+        assert!(report_only_denies(
+            "spawn_task",
+            &json!({"title": "verify", "write_set": []})
+        ));
+    }
+
+    #[test]
+    fn a_report_turn_allows_a_spawn_with_a_write_set() {
+        assert!(!report_only_denies(
+            "spawn_task",
+            &json!({
+                "title": "remove the column cap",
+                "body": "the report shows the cap is still there",
+                "write_set": ["crates/eix-tui/src/tui/transcript.rs"],
+            })
+        ));
     }
 }

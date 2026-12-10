@@ -377,10 +377,12 @@ struct Task {
   完成或失败说成成功；报告里带 PNG 路径时必须把图片嵌进该任务的小结。任务头同时带上 daemon
   解析出的 `mode` 与来源，协调者按它汇报，不能从自己的 Plan 模式推断 worker 也是 plan。
   干净 `Done` 的唤醒是 **report-only turn**：daemon 通过 `report_only_turns` 记录该 turn，
-  代码直接拒绝 `list_tasks`、`spawn_task`、`route_task`、`update_task`、`cancel_task`、
-  `spawn_worker`，只能把已有报告转述给用户后结束。写集越界、失败、取消则走可决策的 `Act`
-  唤醒，仍可在检查证据后派生后续任务。这样「worker 已完成」与「是否还要再查一轮」被彻底解耦：
-  成功结果不会触发任何二次检查，只有真正的失败/歧义才进入协调者决策。
+  代码直接拒绝 `list_tasks`、`route_task`、`update_task`、`cancel_task`、`spawn_worker`，以及
+  没有写集的 `spawn_task`（这种任务只是对已交付结果再做一轮检查），只能把已有报告转述给用户
+  后结束。报告揭示了真实后续工作时仍可 `spawn_task`，但必须声明写集；这样新增工作与二次验证
+  被区分开。写集越界、失败、取消则走可决策的 `Act` 唤醒，仍可在检查证据后派生后续任务。
+  这样「worker 已完成」与「是否还要再查一轮」被彻底解耦：成功结果不会触发任何二次检查，
+  只有真正的失败/歧义才进入协调者决策。
   可选的 `[projects] task_timeout_secs`（默认 0 = 关）是停滞保护：
   超过时限的 running 任务走既有取消路径并以 `timed out after Ns` 通知协调者，不是进度轮询。
 - **可随时切过去对话**：`/project` 页面 `Tab` 在「子会话条 → 收件箱 → 输入框」之间循环，
