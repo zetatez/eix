@@ -1717,3 +1717,97 @@ fn clicking_a_code_block_copy_button_copies_the_fence() {
     assert!(app.input.has_register_text());
     assert!(app.views[0].selection.is_none());
 }
+
+/// Right-aligned blocks leave the same margin on the right that the agent's
+/// prose leaves on the left, even on a pane wide enough to hit the prose guard.
+#[test]
+fn right_aligned_blocks_match_the_left_margin_on_a_wide_pane() {
+    let session = Session::new("s1", "align", "/tmp");
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::UserMessage,
+            serde_json::json!({ "text": "question" }),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::AssistantMessage,
+            serde_json::json!({ "text": "answer", "model": "test" }),
+        ),
+        SessionEvent::new(
+            "s1",
+            3,
+            EventKind::ToolCall,
+            serde_json::json!({
+                "call_id": "c1",
+                "tool": "spawn_agent",
+                "arguments": {"name": "worker"},
+            }),
+        ),
+        SessionEvent::new(
+            "s1",
+            4,
+            EventKind::ToolResult,
+            serde_json::json!({
+                "call_id": "c1",
+                "tool": "spawn_agent",
+                "ok": true,
+                "output": "finished:\nthe child answers",
+            }),
+        ),
+    ];
+    let mut app = App::new(None);
+    let mut view = SessionView::new(session, events);
+    let mut subagent = transcript::Subagent::new("c1", "worker");
+    subagent.status = transcript::SubagentStatus::Completed;
+    subagent.result = Some("the child answers".to_string());
+    view.subagents.insert("c1".to_string(), subagent);
+    app.views.push(view);
+    app.focused = 0;
+    let rendered = render_text(&mut app, 300, 24);
+
+    let find_row = |needle: &str| -> Vec<char> {
+        rendered
+            .lines()
+            .find(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("no row with {needle:?}: {rendered}"))
+            .chars()
+            .collect()
+    };
+    let index_of = |cells: &[char], needle: &str| -> usize {
+        let needle: Vec<char> = needle.chars().collect();
+        cells
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+            .unwrap_or_else(|| panic!("no {needle:?}"))
+    };
+
+    // The agent's rail sits two blank cells in from the left border.
+    let agent = find_row("| answer");
+    assert_eq!(agent[0], '┊', "expected a bordered pane: {rendered}");
+    assert_eq!(index_of(&agent, "| answer"), 3);
+    let left_gap = index_of(&agent, "| answer") - 1;
+
+    // A finished child's answer ends the same distance from the right border.
+    let child = find_row("the child answers");
+    let child_end = index_of(&child, "the child answers") + "the child answers".len();
+    let right_gap = child.len() - 1 - child_end;
+    assert_eq!(
+        right_gap, left_gap,
+        "right margin {right_gap} must match the left margin {left_gap}: {rendered}"
+    );
+
+    // The user's bubble ends on that same right margin.
+    let user = find_row("question");
+    let box_right = user
+        .iter()
+        .rposition(|cell| *cell == '│')
+        .expect("bubble side border");
+    assert_eq!(
+        user.len() - 1 - box_right - 1,
+        left_gap,
+        "the bubble leaves {left_gap} cells on both sides: {rendered}"
+    );
+}

@@ -876,6 +876,9 @@ impl SessionView {
     /// per-block identities, so a new event or a single fold toggle only
     /// re-renders the blocks it actually touched.
     fn ensure_history(&mut self, width: usize, rows: usize, theme: Theme) {
+        // Keep the same two-cell right gutter the live tail reserves, so a
+        // right-aligned block does not change columns when the turn is stored.
+        let width = width.saturating_sub(2).max(1);
         let stale = self.history_cache.as_ref().is_none_or(|cache| {
             cache.needs_render(
                 width,
