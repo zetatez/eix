@@ -386,9 +386,7 @@ fn user_messages_render_in_a_bubble() {
     assert!(rendered.contains("│ hi there │"), "{rendered}");
     assert!(rendered.contains("╰"), "{rendered}");
     assert!(
-        lines
-            .iter()
-            .all(|line| line.starts_with("  ") && glyphs::width(line) <= 38),
+        lines.iter().all(|line| glyphs::width(line) == 38),
         "{rendered:?}"
     );
     assert!(!rendered.contains("you>"), "{rendered}");
@@ -571,7 +569,7 @@ fn transcript_cache_refreshes_after_new_events() {
 }
 
 #[test]
-fn transcript_puts_user_and_agent_on_the_same_edge() {
+fn transcript_aligns_user_right_and_agent_left() {
     let session = Session::new("s1", "align", "/tmp");
     let events = vec![
         SessionEvent::new(
@@ -606,26 +604,26 @@ fn transcript_puts_user_and_agent_on_the_same_edge() {
         text.len().saturating_sub(text.trim_start().len())
     };
     assert!(
-        indent(user) == indent(agent),
-        "user and agent lines must share the left edge: {:?} vs {:?}",
+        indent(user) > indent(agent),
+        "user line should sit right of the agent line: {:?} vs {:?}",
         text_line(user),
         text_line(agent)
     );
 
     let rendered = render_text(&mut app, 40, 20);
-    let user_left = rendered
+    let user_x = rendered
         .lines()
         .find(|line| line.contains("question"))
-        .and_then(|line| line.find('│'))
+        .and_then(|line| line.find("question"))
         .expect("rendered user line");
-    let agent_left = rendered
+    let agent_x = rendered
         .lines()
-        .find(|line| line.contains("| answer"))
-        .and_then(|line| line.find('|'))
+        .find(|line| line.contains("answer"))
+        .and_then(|line| line.find("answer"))
         .expect("rendered agent line");
     assert!(
-        user_left == agent_left,
-        "user and agent blocks should open on the same edge: {rendered}"
+        user_x > agent_x,
+        "user text should render right of agent text: {rendered}"
     );
 }
 

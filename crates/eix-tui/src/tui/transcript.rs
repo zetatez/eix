@@ -1,7 +1,7 @@
 //! Chat-style transcript rendering.
 //!
-//! The transcript is a conversation, not a log: user turns sit in a rounded
-//! bubble on the same left edge as agent output. The agent's chain
+//! The transcript is a conversation, not a log: user turns sit on the right in
+//! a rounded bubble, while agent output stays on the left. The agent's chain
 //! of thought and every tool invocation render as compact headers that expand
 //! into their details, and the same line map powers click-to-fold. Blocks still
 //! streaming live under a synthetic [`FoldId::Live`] key so they collapse once
@@ -1374,6 +1374,16 @@ fn italic_dim(theme: Theme) -> Style {
         .add_modifier(Modifier::ITALIC)
 }
 
+/// Prefix spaces so a line ends at the right edge. The padding stays in the
+/// spans so mouse selection and search use the same coordinates as the screen.
+fn right_align(mut line: Line<'static>, width: usize) -> Line<'static> {
+    let padding = width.saturating_sub(glyphs::line_width(&line));
+    if padding > 0 {
+        line.spans.insert(0, Span::raw(" ".repeat(padding)));
+    }
+    line
+}
+
 /// Horizontal padding inside the bubble's left/right borders.
 const BUBBLE_PAD: usize = 1;
 
@@ -1495,7 +1505,7 @@ fn bubble_border_style(theme: Theme) -> Style {
     )
 }
 
-/// Draw a left-aligned rounded bubble around the rendered content. Padding
+/// Draw a right-aligned rounded bubble around the rendered content. Padding
 /// and borders are normal spans, so click selection, search, and horizontal
 /// positioning all see exactly what is drawn.
 #[allow(clippy::too_many_arguments)]
@@ -1553,10 +1563,12 @@ fn push_bubble(
     }
     let content_width = content_width.max(1);
     let box_width = content_width + 2 * (BUBBLE_PAD + 1);
-    // Every block shares one left edge: the user's bubble opens at `BODY_LEFT`,
-    // where the agent's rail and a tool card's icon start. The box grows to the
-    // right up to the pane width, so a long prompt wraps instead of drifting.
-    let body_pad = measure_indent(width).min(width.saturating_sub(box_width));
+    // The user's bubble right-aligns inside the same measure the prose fills, so
+    // its right edge lands where an agent line ends and the agent's rail keeps
+    // the left edge. The measure is the pane width, so the bubble tracks the
+    // window instead of sitting in a fixed column.
+    let body_pad = measure_indent(width) + readable_width(width).saturating_sub(box_width);
+    let body_pad = body_pad.min(width.saturating_sub(box_width));
 
     let border = bubble_border_style(theme);
     let panel = with_panel(Style::default(), theme.panel);
@@ -1646,8 +1658,8 @@ fn push_bubble(
     out.push(Line::from(bottom), None);
 }
 
-/// A user turn: Markdown wrapped in a boxed bubble on the same left edge as
-/// the agent's answer, so the conversation reads as one column.
+/// A user turn: Markdown wrapped in a right-aligned boxed bubble, opposite the
+/// left-aligned agent output.
 fn user_message(
     out: &mut Transcript,
     text: &str,
@@ -2680,25 +2692,22 @@ fn subagent_result(
     } else {
         Style::default().fg(color)
     };
-    // The answer is the child agent speaking, so it starts on the transcript's
-    // shared left edge rather than one level in under the card header.
-    let indent = " ".repeat(BODY_LEFT);
+    // The child agent's answer reads like a message from the other side of the
+    // conversation, so it is right-aligned against the same edge the user's
+    // bubble ends at.
     let wrapped: Vec<String> = text
         .lines()
-        .flat_map(|line| wrap_text(line, width.saturating_sub(BODY_LEFT).max(1)))
+        .flat_map(|line| wrap_text(line, width.max(1)))
         .collect();
     for segment in wrapped.iter().take(SUBAGENT_RESULT_ROWS) {
         out.push(
-            Line::from(vec![
-                Span::raw(indent.clone()),
-                Span::styled(segment.clone(), style),
-            ]),
+            right_align(Line::from(Span::styled(segment.clone(), style)), width),
             Some(fold),
         );
     }
     if wrapped.len() > SUBAGENT_RESULT_ROWS {
         out.push(
-            Line::from(Span::styled(format!("{indent}…"), dim(theme))),
+            right_align(Line::from(Span::styled("…", dim(theme))), width),
             Some(fold),
         );
     }
@@ -2851,7 +2860,10 @@ fn queued_prompt(
             Span::raw(" ".repeat(prefix_width))
         };
         let line = out.lines.len();
-        out.push(Line::from(vec![lead, Span::styled(segment, body)]), None);
+        out.push(
+            right_align(Line::from(vec![lead, Span::styled(segment, body)]), width),
+            None,
+        );
         out.queued_lines.push((line, index));
     }
 }
@@ -3948,10 +3960,9 @@ mod tests {
             Theme::default(),
         );
         let placement = out.math.first().expect("image-only placement");
-        // The top border occupies line 0; both placeholder rows survive. The
-        // box opens at BODY_LEFT, then its border and inner padding.
+        // The top border occupies line 0; both placeholder rows survive.
         assert_eq!(placement.line, 1);
-        assert_eq!(placement.column, 4);
+        assert_eq!(placement.column, 36);
     }
 
     #[test]
@@ -3976,10 +3987,9 @@ mod tests {
             Theme::default(),
         );
         let link = out.links.first().expect("link");
-        // Top border at line 0; the box opens at BODY_LEFT, then its border and
-        // inner padding precede the content.
+        // Top border at line 0; the box's left padding precedes the content.
         assert_eq!(link.line, 1);
-        assert_eq!((link.start, link.end), (4, 8));
+        assert_eq!((link.start, link.end), (34, 38));
     }
 
     #[test]
@@ -4323,11 +4333,11 @@ mod tests {
             Theme::default(),
         );
         let placement = out.math.first().expect("placement");
-        // Top border at line 0, so the content image lands on line 2. The box
-        // opens at BODY_LEFT; then its border, inner padding and the original
-        // column(2).
+        // Top border at line 0, so the content image lands on line 2.
         assert_eq!(placement.line, 2);
-        assert_eq!(placement.column, 6);
+        // content_width(6) leaves body_pad(30); then left border, bubble
+        // padding and the original column(2).
+        assert_eq!(placement.column, 34);
     }
     /// Prose fills the pane; a very wide terminal only hits the extreme guard.
     #[test]
@@ -4955,16 +4965,16 @@ mod tests {
         );
     }
 
-    /// Every kind of message lands on the transcript's shared left edge.
+    /// The human's prompt is a right-side bubble; everything the daemon or the
+    /// agent says stays on the left.
     ///
-    /// A real prompt keeps its box but starts where the agent's rail and a tool
-    /// card's icon start; the agent's answer is left-anchored; and a relayed
-    /// coordinator report — delivered as a `user_message` but marked
-    /// `origin: "relay"` — reads as the daemon speaking, so it takes the agent's
-    /// column instead of the bubble. All three are in one frame, so none of
-    /// them depends on another.
+    /// A real prompt keeps its box on the right edge of the pane; the agent's
+    /// answer is left-anchored; and a relayed coordinator report — delivered as
+    /// a `user_message` but marked `origin: "relay"` — reads as the daemon
+    /// speaking, so it takes the agent's column instead of the bubble. All
+    /// three are in one frame, so none of them depends on another.
     #[test]
-    fn every_message_shares_the_left_edge() {
+    fn user_is_right_aligned_while_the_agent_and_a_relayed_report_are_left() {
         let theme = Theme::default();
         let events = vec![
             SessionEvent::new(
@@ -5008,11 +5018,15 @@ mod tests {
             (row.len() - row.trim_start().len(), row.clone())
         };
 
-        // The human's prompt opens on the same edge as the agent's answer.
+        // The human's prompt is on the right half and runs to the pane edge.
         let (user_col, user_row) = column_of("typed by the human");
-        assert_eq!(
-            user_col, BODY_LEFT,
-            "a real prompt must start at the shared edge: column {user_col} in {user_row:?}"
+        assert!(
+            user_col >= 60,
+            "a real prompt must start past the midline: column {user_col} in {user_row:?}"
+        );
+        assert!(
+            glyphs::width(&user_row) >= 110,
+            "the bubble must reach the right edge: {user_row:?}"
         );
         // The bubble's top border is its own row, so the content row proves the
         // box by opening with a side border rather than a corner.
@@ -5106,10 +5120,10 @@ mod tests {
         }
     }
 
-    /// A user bubble opens on the same edge every other block uses, so the
-    /// conversation reads as one column on any pane width.
+    /// A user bubble right-aligns against the same edge the pane fills to, so
+    /// on a wide pane it is not stranded on the left.
     #[test]
-    fn a_user_bubble_opens_on_the_shared_left_edge() {
+    fn a_user_bubble_right_aligns_with_the_filled_pane() {
         let theme = Theme::default();
         for width in [200usize, 120, 60] {
             let mut out = Transcript::new();
@@ -5119,6 +5133,11 @@ mod tests {
                 widest <= width,
                 "the bubble overflowed a {width}-cell pane: {widest}"
             );
+            assert!(
+                width.saturating_sub(widest) <= 2,
+                "the bubble's right edge left {} columns: {widest} of {width}",
+                width.saturating_sub(widest)
+            );
             let left = out
                 .lines
                 .iter()
@@ -5126,17 +5145,17 @@ mod tests {
                 .map(leading_spaces)
                 .min()
                 .unwrap_or(usize::MAX);
-            assert_eq!(
-                left, BODY_LEFT,
-                "the bubble left the shared edge on a {width}-cell pane"
+            assert!(
+                left > BODY_LEFT,
+                "a user bubble must not sit on the agent's edge on a {width}-cell pane"
             );
         }
     }
 
-    /// A finished child agent's answer starts on the same left edge as its
-    /// parent's prose, not one level in under the card header.
+    /// A finished child agent's answer reads as the other side of the
+    /// conversation, so it ends on the same right edge as a user bubble.
     #[test]
-    fn a_subagent_result_shares_the_left_edge() {
+    fn a_subagent_result_right_aligns() {
         let theme = Theme::default();
         let events = vec![
             SessionEvent::new(
@@ -5188,9 +5207,13 @@ mod tests {
             })
             .unwrap_or_else(|| panic!("no subagent answer row: {:#?}", out.lines));
         assert_eq!(
-            leading_spaces(row),
-            BODY_LEFT,
-            "the subagent answer left the shared edge"
+            glyphs::line_width(row),
+            120 - 2,
+            "the subagent answer must reach the pane's right edge"
+        );
+        assert!(
+            leading_spaces(row) > BODY_LEFT,
+            "the subagent answer must not sit on the agent's edge"
         );
     }
 
