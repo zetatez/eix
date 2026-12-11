@@ -1402,14 +1402,6 @@ fn readable_width(width: usize) -> usize {
     width.clamp(8, READABLE_MAX_COLS)
 }
 
-/// Column the agent's body starts in: the same column as every other block.
-///
-/// Kept as a function so a caller can say "where does the body begin" without
-/// knowing the constant, and so the tests can assert the single source.
-fn measure_indent(_width: usize) -> usize {
-    BODY_LEFT
-}
-
 /// The glyph that opens each agent turn.
 ///
 /// A rail is a *character*, so the distinction survives a monochrome terminal
@@ -1563,12 +1555,11 @@ fn push_bubble(
     }
     let content_width = content_width.max(1);
     let box_width = content_width + 2 * (BUBBLE_PAD + 1);
-    // The user's bubble right-aligns inside the same measure the prose fills, so
-    // its right edge lands where an agent line ends and the agent's rail keeps
-    // the left edge. The measure is the pane width, so the bubble tracks the
-    // window instead of sitting in a fixed column.
-    let body_pad = measure_indent(width) + readable_width(width).saturating_sub(box_width);
-    let body_pad = body_pad.min(width.saturating_sub(box_width));
+    // A user bubble sits against the right edge of the transcript, so the gap
+    // between it and the pane border is the same two cells the agent's prose
+    // leaves on the left. Measuring against `width` (not a capped readable
+    // measure) keeps it there on a very wide terminal too.
+    let body_pad = width.saturating_sub(box_width);
 
     let border = bubble_border_style(theme);
     let panel = with_panel(Style::default(), theme.panel);
@@ -4361,9 +4352,6 @@ mod tests {
         // The body is left-anchored at the shared block edge, never centred:
         // a centred column pushed it far right of the thinking header and cards.
         assert_eq!(BODY_LEFT, 2, "the shared left edge is column 2");
-        assert_eq!(measure_indent(300), 2, "a wide pane left-anchors");
-        assert_eq!(measure_indent(96), 2);
-        assert_eq!(measure_indent(40), 2, "a narrow pane left-anchors too");
 
         // An agent paragraph wraps at the pane width, never at a fixed column.
         let text = "word ".repeat(120);
@@ -4773,11 +4761,7 @@ mod tests {
         assistant_message(&mut out, text, &[], false, 60, theme, false, None);
         // The body starts at the shared block edge, so the rail sits in column 2
         // here as it does for a thinking header or a tool card.
-        assert_eq!(
-            measure_indent(60),
-            BODY_LEFT,
-            "the fixture pins the rail to the block edge"
-        );
+        assert_eq!(BODY_LEFT, 2, "the fixture pins the rail to the block edge");
 
         let rows: Vec<String> = out
             .lines
