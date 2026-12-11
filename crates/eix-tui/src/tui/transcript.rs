@@ -1387,19 +1387,14 @@ fn right_align(mut line: Line<'static>, width: usize) -> Line<'static> {
 /// Horizontal padding inside the bubble's left/right borders.
 const BUBBLE_PAD: usize = 1;
 
-/// Guard against a pathologically wide terminal, never the column the body uses.
+/// The text column a paragraph is laid out in: exactly the pane width.
 ///
-/// The body fills the pane: a 120-column window lays prose out across 120
-/// columns, which is what a reader expects from a full-screen conversation. This
-/// cap only stops a 400-column wall from producing single lines hundreds of
-/// cells long, where the eye loses its place. It is deliberately far above any
-/// ordinary window so it can never be the reason a pane looks half empty.
-pub const READABLE_MAX_COLS: usize = 200;
-
-/// The text column a paragraph is laid out in: the pane width, held under
-/// [`READABLE_MAX_COLS`] only on an extreme screen, never below a usable minimum.
+/// There is deliberately no ceiling. A conversation should fill the window the
+/// reader gave it — a fixed cap (96, then 200) made a 250-column terminal render
+/// prose as a narrow strip with a wall of whitespace beside it. Only a tiny pane
+/// is floored, so wrapping never degenerates to one cell per line.
 fn readable_width(width: usize) -> usize {
-    width.clamp(8, READABLE_MAX_COLS)
+    width.max(8)
 }
 
 /// The glyph that opens each agent turn.
@@ -1431,8 +1426,7 @@ const ASSISTANT_RAIL_CELLS: usize = 2;
 /// offset rather than a share of the width, because a centred column pushed the
 /// prose to the right of everything else — at 300 cells the rail started at
 /// column 102 and the transcript looked broken. The measure itself fills the
-/// pane from here to its right edge; only an extreme width meets
-/// [`READABLE_MAX_COLS`].
+/// pane from here to its right edge, at any width.
 const BODY_LEFT: usize = 2;
 
 /// Put the role rail into the two cells [`assistant_turn`] reserved for it.
@@ -2281,9 +2275,9 @@ fn rich_text_inner(
 }
 
 /// A tool invocation: a compact summary with the status on the following line,
-/// expanding into args, approval diff and output. The summary already carries
-/// the command/path, so the body stays quiet: four spaces, no `input`/`output`
-/// labels.
+/// expanding into args, approval diff and output. The summary is one line; a
+/// long shell command moves into the body, which otherwise stays quiet: four
+/// spaces, no `input`/`output` labels.
 fn tool_block(
     out: &mut Transcript,
     block: &ToolBlock,
@@ -2322,28 +2316,20 @@ fn tool_block(
     let prefix_width = 5;
     let summary = tool_summary(block);
     let room = width.saturating_sub(prefix_width + 1).max(8);
-    // Expanded shell calls wrap the command instead of truncating it and then
-    // repeating the full command in the body.
-    let summary_lines = if open && is_command_tool(&block.tool) {
-        wrap_text(&summary, room)
-    } else {
-        vec![truncate(&summary, room)]
-    };
+    // The header is always one line: a long command would otherwise wrap into a
+    // wall of text and push the status line far down. The full command moves to
+    // the body, which only exists while the card is open.
+    let summary = truncate(&summary, room);
     let summary_style = Style::default()
         .fg(text_color(theme))
         .add_modifier(Modifier::BOLD);
-    for (index, summary) in summary_lines.iter().enumerate() {
-        let first = index == 0;
-        let mut spans = Vec::new();
-        if first {
-            spans.push(Span::styled(format!("  {}", icon_cell(icon)), dim(theme)));
-        } else {
-            // Continuation lines align under the summary column (the `$`).
-            spans.push(Span::raw(" ".repeat(prefix_width)));
-        }
-        spans.push(Span::styled(summary.clone(), summary_style));
-        out.push(Line::from(spans), Some(fold));
-    }
+    out.push(
+        Line::from(vec![
+            Span::styled(format!("  {}", icon_cell(icon)), dim(theme)),
+            Span::styled(summary, summary_style),
+        ]),
+        Some(fold),
+    );
 
     // Keep statuses under the command instead of right-aligning them: user
     // turns also live on the right, so a second right edge looks noisy.
@@ -2364,6 +2350,9 @@ fn tool_block(
         // `push_*` subtracts `BODY_INDENT` itself, so pass the full line width.
         if matches!(block.tool.as_str(), "spawn_task" | "update_task") {
             push_task_detail(out, block, width, theme, fold);
+        } else if is_command_tool(&block.tool) {
+            // The header shows a truncated command; the body carries all of it.
+            push_command_body(out, block, width, theme, fold);
         } else {
             push_body(out, &detail_text(block), width, theme, fold);
         }
@@ -3430,7 +3419,8 @@ fn is_image_preview(block: &ToolBlock) -> bool {
 }
 
 /// The expanded argument detail, tailored to the tool. The header already
-/// carries the command/path, so the body never repeats it.
+/// carries the path or ids, so the body never repeats them. The full shell
+/// command is handled by `push_command_body` instead.
 fn detail_text(block: &ToolBlock) -> String {
     let string = |key: &str| {
         block
@@ -3440,15 +3430,8 @@ fn detail_text(block: &ToolBlock) -> String {
             .unwrap_or_default()
     };
     match block.tool.as_str() {
-        "exec_command" => {
-            let cwd = string("workdir");
-            let cwd = if cwd.is_empty() { string("cwd") } else { cwd };
-            if cwd.is_empty() {
-                String::new()
-            } else {
-                format!("cwd: {cwd}")
-            }
-        }
+        // `exec_command` has its own body renderer (`push_command_body`), which
+        // shows the whole command and the working directory.
         // The diff preview carries the change; raw old/new strings or
         // `patchText` would only duplicate it.
         "apply_patch" | "view_image" => String::new(),
@@ -3495,6 +3478,125 @@ fn detail_text(block: &ToolBlock) -> String {
             .map(|_| serde_json::to_string_pretty(&block.arguments).unwrap_or_default())
             .unwrap_or_default(),
     }
+}
+
+/// The full `exec_command` text, below the one-line header. The header cannot
+/// hold a long command, so the body wraps it at word and shell-separator
+/// boundaries with a hanging indent; the working directory follows in dim text.
+fn push_command_body(
+    out: &mut Transcript,
+    block: &ToolBlock,
+    width: usize,
+    theme: Theme,
+    fold: Fold,
+) {
+    let string = |key: &str| {
+        block
+            .arguments
+            .get(key)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    };
+    let command = block
+        .arguments
+        .get("cmd")
+        .and_then(Value::as_str)
+        .or_else(|| block.arguments.get("command").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim_end();
+    if !command.is_empty() {
+        let prompt = format!("{BODY_INDENT}$ ");
+        let hang = " ".repeat(glyphs::width(&prompt));
+        let room = width.saturating_sub(glyphs::width(&prompt)).max(1);
+        let mut first = true;
+        for line in command.lines() {
+            for segment in wrap_command(line, room) {
+                let lead = if first { prompt.clone() } else { hang.clone() };
+                out.push(
+                    Line::from(vec![
+                        Span::styled(lead, dim(theme)),
+                        Span::styled(segment, Style::default().fg(text_color(theme))),
+                    ]),
+                    Some(fold),
+                );
+                first = false;
+            }
+        }
+    }
+    let cwd = {
+        let cwd = string("workdir");
+        if cwd.is_empty() {
+            string("cwd")
+        } else {
+            cwd
+        }
+    };
+    if !cwd.is_empty() {
+        out.push(
+            Line::from(vec![
+                Span::raw(BODY_INDENT),
+                Span::styled(format!("cwd: {cwd}"), dim(theme)),
+            ]),
+            Some(fold),
+        );
+    }
+}
+
+/// Wrap one command line, preferring breaks at spaces and shell separators
+/// (`&&`, `||`, `|`, `;`) over cutting a token in half. Only a token wider than
+/// the room is split, and then at a character boundary.
+fn wrap_command(line: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let mut end = start;
+        let mut used = 0;
+        while end < chars.len() {
+            let cell = glyphs::char_width(chars[end]);
+            if used + cell > width {
+                break;
+            }
+            used += cell;
+            end += 1;
+        }
+        // A single glyph wider than the room still has to consume something.
+        if end == start {
+            end = (start + 1).min(chars.len());
+        }
+        if end == chars.len() {
+            out.push(chars[start..end].iter().collect());
+            break;
+        }
+        // Back up to the last space or the end of a separator run, so a flag or
+        // a path is not cut mid-token unless it cannot fit on a line at all.
+        let mut cut = end;
+        for i in (start + 1..=end).rev() {
+            let prev = chars[i - 1];
+            let after_separator = matches!(prev, '&' | '|' | ';')
+                && chars
+                    .get(i)
+                    .is_none_or(|next| !matches!(next, '&' | '|' | ';'));
+            if prev.is_whitespace() || after_separator {
+                cut = i;
+                break;
+            }
+        }
+        let segment: String = chars[start..cut].iter().collect::<String>();
+        let segment = segment.trim_end().to_string();
+        if !segment.is_empty() || !out.is_empty() {
+            out.push(segment);
+        }
+        start = cut;
+        while start < chars.len() && chars[start].is_whitespace() {
+            start += 1;
+        }
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
 }
 
 fn push_body(out: &mut Transcript, text: &str, width: usize, theme: Theme, fold: Fold) {
@@ -4282,6 +4384,25 @@ mod tests {
     }
 
     #[test]
+    fn a_command_wraps_at_shell_separators_and_keeps_tokens_whole() {
+        let parts = wrap_command("echo first && echo second", 12);
+        assert_eq!(parts, vec!["echo first", "&& echo", "second"]);
+        assert!(
+            parts.iter().all(|part| glyphs::width(part) <= 12),
+            "{parts:?}"
+        );
+
+        // A token that cannot fit is split, but only as a last resort.
+        let long = "y".repeat(20);
+        let parts = wrap_command(&long, 8);
+        assert_eq!(parts.len(), 3, "{parts:?}");
+        assert!(
+            parts.iter().all(|part| glyphs::width(part) <= 8),
+            "{parts:?}"
+        );
+    }
+
+    #[test]
     fn thinking_header_uses_the_brain_icon() {
         let mut out = Transcript::new();
         let mut folds = HashMap::new();
@@ -4330,22 +4451,18 @@ mod tests {
         // padding and the original column(2).
         assert_eq!(placement.column, 34);
     }
-    /// Prose fills the pane; a very wide terminal only hits the extreme guard.
+    /// Prose fills the pane at every width: there is no ceiling left to hit.
     #[test]
-    fn prose_width_is_capped_at_a_readable_measure() {
-        assert_eq!(READABLE_MAX_COLS, 200, "the guard is far above a real pane");
+    fn prose_width_follows_the_pane_with_no_ceiling() {
         assert_eq!(
             readable_width(120),
             120,
-            "a 120-cell pane must fill, not stop at the old 96"
+            "a 120-cell pane must fill, not stop at a fixed column"
         );
         assert_eq!(readable_width(96), 96);
         assert_eq!(readable_width(200), 200);
-        assert_eq!(
-            readable_width(300),
-            200,
-            "only a wall-width terminal is held by the guard"
-        );
+        assert_eq!(readable_width(250), 250, "the reported 250-column window");
+        assert_eq!(readable_width(400), 400, "no cap at any real width");
         assert_eq!(readable_width(60), 60, "a narrow pane keeps all its cells");
         // A tiny pane still gets a usable column instead of collapsing to zero.
         assert_eq!(readable_width(3), 8);
@@ -4379,23 +4496,23 @@ mod tests {
         // The prose column excludes the left edge and the two-cell anchor.
         let column = widest.saturating_sub(narrowest_lead + 2);
         assert!(
-            column <= READABLE_MAX_COLS,
-            "the prose column is {column} cells, past the {READABLE_MAX_COLS} guard"
+            column <= 300,
+            "the prose column is {column} cells, past the 300-cell pane"
         );
         assert!(
             column > 40,
             "the paragraph should still use the column: {column}"
         );
         // Left-anchored, not centred: every line starts at the block edge and
-        // whatever slack there is stays on the right.
+        // wrapping fills the pane rather than stopping at a fixed column.
         assert_eq!(
             narrowest_lead, BODY_LEFT,
             "the body starts at the block edge"
         );
         let right = 300 - widest;
         assert!(
-            right < 110,
-            "a 300-cell pane uses the columns up to the guard: {right} left over"
+            right < 5,
+            "a 300-cell pane must be filled, not stopped early: {right} left over"
         );
     }
 
@@ -5065,13 +5182,13 @@ mod tests {
             .unwrap_or(0)
     }
 
-    /// The prose fills the pane, so a wide window has no dead column on the
-    /// right. Before the cap was raised, a 200-cell pane stopped at 96 and the
-    /// body looked like a narrow strip against a wall of whitespace.
+    /// The prose fills the pane at any width, so a wide window has no dead
+    /// column on the right. Fixed caps (96, then 200) left the body as a narrow
+    /// strip with a wall of whitespace beside it on a 250-column terminal.
     #[test]
-    fn the_body_fills_a_wide_pane_instead_of_stopping_at_ninety_six() {
+    fn the_body_fills_the_pane_at_any_width() {
         let theme = Theme::default();
-        for width in [200usize, 120] {
+        for width in [400usize, 300, 250, 200, 120] {
             let mut out = Transcript::new();
             assistant_message(
                 &mut out,
@@ -5088,7 +5205,7 @@ mod tests {
             // Wrapping rounds down to the last whole word, so the slack is a
             // few cells rather than zero. Past that it is a gutter again.
             assert!(
-                width.saturating_sub(widest) < 4,
+                width.saturating_sub(widest) < 5,
                 "a {width}-cell pane wrapped at {widest}, leaving {} columns empty",
                 width.saturating_sub(widest)
             );
@@ -5096,10 +5213,11 @@ mod tests {
                 widest <= width,
                 "the body overflowed a {width}-cell pane: {widest}"
             );
-            // The old behaviour: everything past 96 stayed blank.
-            if width > 96 {
-                assert!(widest > 96, "a {width}-cell pane still stopped at {widest}");
-            }
+            // Nothing is held back by a fixed ceiling any more.
+            assert!(
+                widest + 5 >= width,
+                "a {width}-cell pane still stopped at {widest}"
+            );
             assert_eq!(rail_and_anchor, 4);
         }
     }

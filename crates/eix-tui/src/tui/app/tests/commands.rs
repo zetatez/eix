@@ -510,7 +510,7 @@ fn expanded_command_omits_redundant_labels_and_gutter() {
 }
 
 #[test]
-fn long_command_wraps_in_header_without_repeating_in_body() {
+fn long_command_keeps_a_one_line_header_and_wraps_in_the_body() {
     let session = Session::new("s1", "tools", "/tmp");
     let command = format!("echo {}", "x".repeat(120));
     let events = vec![
@@ -542,35 +542,36 @@ fn long_command_wraps_in_header_without_repeating_in_body() {
     let expanded = render_transcript(&view, 60);
     let lines: Vec<&str> = expanded.lines().collect();
 
-    // The command is no longer elided and its status sits on the line
-    // below the wrapped command instead of at the right edge.
+    // The header is one truncated line, so the status stays right under it.
     assert!(lines[0].contains("$ echo"), "{expanded}");
+    assert!(lines[0].ends_with('…'), "{expanded}");
     assert!(!lines[0].contains("ok"), "{expanded}");
-    assert!(!expanded.contains('…'), "{expanded}");
-    let status_line = lines
+    assert_eq!(lines[1].trim(), "● ok", "{expanded}");
+
+    // The full command moves into the body, hanging under its `$` prompt and
+    // wrapping instead of being elided.
+    let body_start = lines
         .iter()
-        .position(|line| line.trim() == "● ok")
-        .expect("status line");
-    assert!(status_line > 0, "{expanded}");
+        .position(|line| line.starts_with("    $ echo"))
+        .unwrap_or_else(|| panic!("no command body: {expanded}"));
+    assert!(body_start > 1, "{expanded}");
+    let body: String = lines
+        .iter()
+        .filter(|line| line.starts_with("    $ echo") || line.starts_with("      "))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("");
+    assert_eq!(body.matches('x').count(), 120, "{expanded}");
     assert!(
-        lines[status_line - 1].starts_with("     ") && lines[status_line - 1].contains('x'),
-        "{expanded}"
-    );
-    // The command wraps onto continuation lines aligned under the summary.
-    assert!(
-        lines
+        lines[body_start..]
             .iter()
-            .any(|line| line.starts_with("     ") && line.contains('x')),
-        "{expanded}"
+            .filter(|line| line.contains('x'))
+            .count()
+            > 1,
+        "the body must wrap: {expanded}"
     );
-    // No truncated header plus a full repeated command line in the body.
-    assert_eq!(expanded.matches("$ echo").count(), 1, "{expanded}");
-    assert!(
-        !lines.iter().any(|line| line.starts_with("    $ ")),
-        "{expanded}"
-    );
-    // Every byte of the command is shown exactly once.
-    assert_eq!(expanded.matches('x').count(), 120, "{expanded}");
+    // The body still reports the working directory, once, in dim text.
+    assert_eq!(expanded.matches("cwd: /tmp").count(), 1, "{expanded}");
 }
 
 #[test]
