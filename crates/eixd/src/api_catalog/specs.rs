@@ -765,7 +765,11 @@ pub fn specs() -> Vec<MethodSpec> {
                 json!({
                     "session_id": { "type": "string" },
                     "text": { "type": "string" },
-                    "images": { "type": "array", "items": { "type": "string" } }
+                    "images": { "type": "array", "items": { "type": "string" } },
+                    "origin": {
+                        "type": "string",
+                        "description": "`relay` marks machine-generated content delivered by the coordinator; omit for a person typing."
+                    }
                 }),
             ),
             obj(

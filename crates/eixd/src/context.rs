@@ -2318,6 +2318,9 @@ mod tests {
             payload(&UserMessagePayload {
                 text: text.into(),
                 images: Vec::new(),
+                // Test fixture: a plain prompt typed by a person, so no
+                // daemon provenance is attached.
+                origin: None,
             }),
         )
     }

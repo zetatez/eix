@@ -1,7 +1,7 @@
 //! Chat-style transcript rendering.
 //!
-//! The transcript is a conversation, not a log: user turns sit on the right in
-//! a rounded bubble, while agent output stays on the left. The agent's chain
+//! The transcript is a conversation, not a log: user turns sit in a rounded
+//! bubble on the same left edge as agent output. The agent's chain
 //! of thought and every tool invocation render as compact headers that expand
 //! into their details, and the same line map powers click-to-fold. Blocks still
 //! streaming live under a synthetic [`FoldId::Live`] key so they collapse once
@@ -211,7 +211,7 @@ pub struct Transcript {
     pub copy: Vec<(usize, String)>,
     /// Clickable link ranges, in final transcript coordinates.
     pub links: Vec<markdown::LinkSpan>,
-    /// `[copy]` buttons on code-block headers, with the source they copy.
+    /// Copy icons on code-block headers, with the source they copy.
     pub copies: Vec<markdown::CopySpan>,
     /// Queued-prompt rows: `(line, queue index)` for every wrapped line of a
     /// queued prompt, so a double click can map a row back to its queue entry.
@@ -255,12 +255,39 @@ enum PatchOutcome {
     Conflict,
 }
 
+/// Where a `user_message` came from.
+///
+/// A coordinator's "finished work follows" prompt is delivered as a
+/// `user_message` on the protocol, but it is not something a human typed, and
+/// right-aligning it in a chat bubble read as the user talking. `origin` on the
+/// payload says which it is; a payload without one is a real user turn, so an
+/// older daemon keeps today's right-aligned bubble.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum MessageOrigin {
+    #[default]
+    User,
+    /// Injected by the daemon (coordinator wake, relayed report).
+    Relay,
+}
+
+impl MessageOrigin {
+    /// Read the marker from a raw payload. Only an explicit `"relay"` diverts a
+    /// message, so a typo in the field cannot silently re-align user text.
+    fn from_payload(payload: &serde_json::Value) -> Self {
+        match payload.get("origin").and_then(serde_json::Value::as_str) {
+            Some("relay") => Self::Relay,
+            _ => Self::User,
+        }
+    }
+}
+
 /// Intermediate representation, built in one pass before rendering.
 enum Block {
     User {
         seq: u64,
         text: String,
         images: Vec<ImageAttachment>,
+        origin: MessageOrigin,
     },
     Assistant {
         seq: u64,
@@ -436,10 +463,26 @@ fn render_block(
 ) -> Transcript {
     let mut out = Transcript::new();
     match block {
-        Block::User { seq, text, images } => {
+        Block::User {
+            seq,
+            text,
+            images,
+            origin,
+        } => {
             let line = out.lines.len();
-            user_message(&mut out, text, images, width, theme, base);
-            out.user_lines.push((*seq, line));
+            match origin {
+                MessageOrigin::User => {
+                    user_message(&mut out, text, images, width, theme, base);
+                    out.user_lines.push((*seq, line));
+                }
+                // A relayed report is not the user speaking, so it takes the
+                // agent's left-anchored column instead of a right-side bubble.
+                // It keeps no `user_lines` entry: that list drives the
+                // rewind/fork menu on the user's own turns.
+                MessageOrigin::Relay => {
+                    assistant_message(&mut out, text, images, false, width, theme, true, base);
+                }
+            }
         }
         Block::Assistant {
             seq,
@@ -936,6 +979,7 @@ fn collect_into(
                             seq: event.seq,
                             text: payload.text,
                             images: payload.images,
+                            origin: MessageOrigin::from_payload(&event.payload),
                         }
                     );
                 }
@@ -1330,31 +1374,22 @@ fn italic_dim(theme: Theme) -> Style {
         .add_modifier(Modifier::ITALIC)
 }
 
-/// Prefix spaces so a line ends at the right edge. The padding stays in the
-/// spans so mouse selection and search use the same coordinates as the screen.
-fn right_align(mut line: Line<'static>, width: usize) -> Line<'static> {
-    let padding = width.saturating_sub(glyphs::line_width(&line));
-    if padding > 0 {
-        line.spans.insert(0, Span::raw(" ".repeat(padding)));
-    }
-    line
-}
-
 /// Horizontal padding inside the bubble's left/right borders.
 const BUBBLE_PAD: usize = 1;
 
-/// Widest a prose line may get before it stops being readable.
+/// Guard against a pathologically wide terminal, never the column the body uses.
 ///
-/// A terminal can be 300 cells wide, but a sentence laid out across all of them
-/// forces the eye back and forth on every line. Capping the *measure* (the text
-/// column) rather than the pane keeps wide panes useful for code and diffs while
-/// prose stays a comfortable column.
-pub const READABLE_MAX_COLS: usize = 96;
+/// The body fills the pane: a 120-column window lays prose out across 120
+/// columns, which is what a reader expects from a full-screen conversation. This
+/// cap only stops a 400-column wall from producing single lines hundreds of
+/// cells long, where the eye loses its place. It is deliberately far above any
+/// ordinary window so it can never be the reason a pane looks half empty.
+pub const READABLE_MAX_COLS: usize = 200;
 
-/// The text column a paragraph is laid out in: the pane width, capped at
-/// [`READABLE_MAX_COLS`], never below a usable minimum.
+/// The text column a paragraph is laid out in: the pane width, held under
+/// [`READABLE_MAX_COLS`] only on an extreme screen, never below a usable minimum.
 fn readable_width(width: usize) -> usize {
-    width.min(READABLE_MAX_COLS).max(8)
+    width.clamp(8, READABLE_MAX_COLS)
 }
 
 /// Column the agent's body starts in: the same column as every other block.
@@ -1393,8 +1428,9 @@ const ASSISTANT_RAIL_CELLS: usize = 2;
 /// uses the same column: one left edge for every block in a pane. It is a fixed
 /// offset rather than a share of the width, because a centred column pushed the
 /// prose to the right of everything else — at 300 cells the rail started at
-/// column 102 and the transcript looked broken. The measure itself is still
-/// capped by [`readable_width`], so a wide pane keeps whitespace on the *right*.
+/// column 102 and the transcript looked broken. The measure itself fills the
+/// pane from here to its right edge; only an extreme width meets
+/// [`READABLE_MAX_COLS`].
 const BODY_LEFT: usize = 2;
 
 /// Put the role rail into the two cells [`assistant_turn`] reserved for it.
@@ -1459,7 +1495,7 @@ fn bubble_border_style(theme: Theme) -> Style {
     )
 }
 
-/// Draw a right-aligned rounded bubble around the rendered content. Padding
+/// Draw a left-aligned rounded bubble around the rendered content. Padding
 /// and borders are normal spans, so click selection, search, and horizontal
 /// positioning all see exactly what is drawn.
 #[allow(clippy::too_many_arguments)]
@@ -1517,12 +1553,10 @@ fn push_bubble(
     }
     let content_width = content_width.max(1);
     let box_width = content_width + 2 * (BUBBLE_PAD + 1);
-    // The bubble right-aligns inside the centred measure column. Its right edge
-    // then lines up with the prose column and the agent rail stays on the left,
-    // instead of the bubble drifting to the pane's far edge on a wide terminal.
-    // A narrow pane has no margin, which is exactly the old geometry.
-    let body_pad = measure_indent(width) + readable_width(width).saturating_sub(box_width);
-    let body_pad = body_pad.min(width.saturating_sub(box_width));
+    // Every block shares one left edge: the user's bubble opens at `BODY_LEFT`,
+    // where the agent's rail and a tool card's icon start. The box grows to the
+    // right up to the pane width, so a long prompt wraps instead of drifting.
+    let body_pad = measure_indent(width).min(width.saturating_sub(box_width));
 
     let border = bubble_border_style(theme);
     let panel = with_panel(Style::default(), theme.panel);
@@ -1612,8 +1646,8 @@ fn push_bubble(
     out.push(Line::from(bottom), None);
 }
 
-/// A user turn: Markdown wrapped in a right-aligned chat bubble, opposite the
-/// left-aligned agent output.
+/// A user turn: Markdown wrapped in a boxed bubble on the same left edge as
+/// the agent's answer, so the conversation reads as one column.
 fn user_message(
     out: &mut Transcript,
     text: &str,
@@ -2646,14 +2680,17 @@ fn subagent_result(
     } else {
         Style::default().fg(color)
     };
+    // The answer is the child agent speaking, so it starts on the transcript's
+    // shared left edge rather than one level in under the card header.
+    let indent = " ".repeat(BODY_LEFT);
     let wrapped: Vec<String> = text
         .lines()
-        .flat_map(|line| wrap_text(line, width.saturating_sub(BODY_INDENT.len()).max(1)))
+        .flat_map(|line| wrap_text(line, width.saturating_sub(BODY_LEFT).max(1)))
         .collect();
     for segment in wrapped.iter().take(SUBAGENT_RESULT_ROWS) {
         out.push(
             Line::from(vec![
-                Span::raw(BODY_INDENT),
+                Span::raw(indent.clone()),
                 Span::styled(segment.clone(), style),
             ]),
             Some(fold),
@@ -2661,7 +2698,7 @@ fn subagent_result(
     }
     if wrapped.len() > SUBAGENT_RESULT_ROWS {
         out.push(
-            Line::from(Span::styled(format!("{BODY_INDENT}…"), dim(theme))),
+            Line::from(Span::styled(format!("{indent}…"), dim(theme))),
             Some(fold),
         );
     }
@@ -2814,10 +2851,7 @@ fn queued_prompt(
             Span::raw(" ".repeat(prefix_width))
         };
         let line = out.lines.len();
-        out.push(
-            right_align(Line::from(vec![lead, Span::styled(segment, body)]), width),
-            None,
-        );
+        out.push(Line::from(vec![lead, Span::styled(segment, body)]), None);
         out.queued_lines.push((line, index));
     }
 }
@@ -3914,9 +3948,10 @@ mod tests {
             Theme::default(),
         );
         let placement = out.math.first().expect("image-only placement");
-        // The top border occupies line 0; both placeholder rows survive.
+        // The top border occupies line 0; both placeholder rows survive. The
+        // box opens at BODY_LEFT, then its border and inner padding.
         assert_eq!(placement.line, 1);
-        assert_eq!(placement.column, 36);
+        assert_eq!(placement.column, 4);
     }
 
     #[test]
@@ -3941,9 +3976,10 @@ mod tests {
             Theme::default(),
         );
         let link = out.links.first().expect("link");
-        // Top border at line 0; the box's left padding precedes the content.
+        // Top border at line 0; the box opens at BODY_LEFT, then its border and
+        // inner padding precede the content.
         assert_eq!(link.line, 1);
-        assert_eq!((link.start, link.end), (34, 38));
+        assert_eq!((link.start, link.end), (4, 8));
     }
 
     #[test]
@@ -4287,24 +4323,28 @@ mod tests {
             Theme::default(),
         );
         let placement = out.math.first().expect("placement");
-        // Top border at line 0, so the content image lands on line 2.
+        // Top border at line 0, so the content image lands on line 2. The box
+        // opens at BODY_LEFT; then its border, inner padding and the original
+        // column(2).
         assert_eq!(placement.line, 2);
-        // content_width(6) leaves body_pad(30); then left border, bubble
-        // padding and the original column(2).
-        assert_eq!(placement.column, 34);
+        assert_eq!(placement.column, 6);
     }
-    /// Prose stops growing past a comfortable measure even on a very wide
-    /// terminal, while narrow panes keep their own width.
+    /// Prose fills the pane; a very wide terminal only hits the extreme guard.
     #[test]
     fn prose_width_is_capped_at_a_readable_measure() {
-        assert_eq!(READABLE_MAX_COLS, 96);
+        assert_eq!(READABLE_MAX_COLS, 200, "the guard is far above a real pane");
+        assert_eq!(
+            readable_width(120),
+            120,
+            "a 120-cell pane must fill, not stop at the old 96"
+        );
+        assert_eq!(readable_width(96), 96);
+        assert_eq!(readable_width(200), 200);
         assert_eq!(
             readable_width(300),
-            96,
-            "a 300-cell pane caps the text column"
+            200,
+            "only a wall-width terminal is held by the guard"
         );
-        assert_eq!(readable_width(120), 96);
-        assert_eq!(readable_width(96), 96);
         assert_eq!(readable_width(60), 60, "a narrow pane keeps all its cells");
         // A tiny pane still gets a usable column instead of collapsing to zero.
         assert_eq!(readable_width(3), 8);
@@ -4315,8 +4355,7 @@ mod tests {
         assert_eq!(measure_indent(96), 2);
         assert_eq!(measure_indent(40), 2, "a narrow pane left-anchors too");
 
-        // An agent paragraph wraps at the cap and starts at the block edge: the
-        // prose column is at most the cap, and the slack is all on the right.
+        // An agent paragraph wraps at the pane width, never at a fixed column.
         let text = "word ".repeat(120);
         let mut out = Transcript::new();
         assistant_message(
@@ -4343,22 +4382,22 @@ mod tests {
         let column = widest.saturating_sub(narrowest_lead + 2);
         assert!(
             column <= READABLE_MAX_COLS,
-            "the prose column is {column} cells, past the {READABLE_MAX_COLS} cap"
+            "the prose column is {column} cells, past the {READABLE_MAX_COLS} guard"
         );
         assert!(
             column > 40,
             "the paragraph should still use the column: {column}"
         );
         // Left-anchored, not centred: every line starts at the block edge and
-        // the leftover cells are all on the right.
+        // whatever slack there is stays on the right.
         assert_eq!(
             narrowest_lead, BODY_LEFT,
             "the body starts at the block edge"
         );
         let right = 300 - widest;
         assert!(
-            right > 150,
-            "a wide pane keeps its slack on the right: {right}"
+            right < 110,
+            "a 300-cell pane uses the columns up to the guard: {right} left over"
         );
     }
 
@@ -4914,20 +4953,297 @@ mod tests {
             rail_col, thinking_col,
             "the rail must sit on the header's edge, not across the pane"
         );
+    }
 
-        let ruler: String = (0..120)
-            .map(|column| {
-                if column % 10 == 0 {
-                    char::from_digit(((column / 10) % 10) as u32, 10).unwrap_or('.')
-                } else {
-                    '-'
-                }
+    /// Every kind of message lands on the transcript's shared left edge.
+    ///
+    /// A real prompt keeps its box but starts where the agent's rail and a tool
+    /// card's icon start; the agent's answer is left-anchored; and a relayed
+    /// coordinator report — delivered as a `user_message` but marked
+    /// `origin: "relay"` — reads as the daemon speaking, so it takes the agent's
+    /// column instead of the bubble. All three are in one frame, so none of
+    /// them depends on another.
+    #[test]
+    fn every_message_shares_the_left_edge() {
+        let theme = Theme::default();
+        let events = vec![
+            SessionEvent::new(
+                "s1",
+                1,
+                EventKind::UserMessage,
+                serde_json::json!({"text": "typed by the human"}),
+            ),
+            SessionEvent::new(
+                "s1",
+                2,
+                EventKind::AssistantMessage,
+                serde_json::json!({"text": "the agent answers", "model": "test"}),
+            ),
+            SessionEvent::new(
+                "s1",
+                3,
+                EventKind::UserMessage,
+                serde_json::json!({
+                    "text": "Finished work follows. The worker's report is the evidence.",
+                    "origin": "relay",
+                }),
+            ),
+        ];
+        let out = render_events(&events, 120, theme, None);
+        let rows: Vec<String> = out
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
             })
             .collect();
-        eprintln!("RULER {ruler}");
-        for (index, row) in rows.iter().take(20).enumerate() {
-            eprintln!("{index:>2} |{row}");
+        let column_of = |needle: &str| -> (usize, String) {
+            let row = rows
+                .iter()
+                .find(|row| row.contains(needle))
+                .unwrap_or_else(|| panic!("no row with {needle:?}: {rows:#?}"));
+            (row.len() - row.trim_start().len(), row.clone())
+        };
+
+        // The human's prompt opens on the same edge as the agent's answer.
+        let (user_col, user_row) = column_of("typed by the human");
+        assert_eq!(
+            user_col, BODY_LEFT,
+            "a real prompt must start at the shared edge: column {user_col} in {user_row:?}"
+        );
+        // The bubble's top border is its own row, so the content row proves the
+        // box by opening with a side border rather than a corner.
+        assert!(
+            user_row.trim_start().starts_with('│') || user_row.trim_start().starts_with('|'),
+            "a real prompt keeps its bubble: {user_row:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains('╭') || row.contains('+')),
+            "the bubble's top border is missing: {rows:#?}"
+        );
+
+        // The agent's answer is at the shared block edge, rail first.
+        let (agent_col, agent_row) = column_of("the agent answers");
+        assert_eq!(agent_col, BODY_LEFT, "the answer left the block edge");
+        assert!(
+            agent_row.trim_start().starts_with(ASSISTANT_ANCHOR),
+            "no rail on the answer: {agent_row:?}"
+        );
+
+        // The relayed report sits in the *same* column as the answer, and is
+        // not a bubble: before this change it was on the right, like a prompt.
+        let (relay_col, relay_row) = column_of("Finished work follows");
+        assert_eq!(
+            relay_col, agent_col,
+            "a relayed report must share the agent's column: {relay_row:?}"
+        );
+        assert_eq!(relay_col, BODY_LEFT);
+        assert!(
+            relay_row.trim_start().starts_with(ASSISTANT_ANCHOR),
+            "a relayed report needs its own rail: {relay_row:?}"
+        );
+        assert!(
+            !relay_row.contains('╭') && !relay_row.contains('+'),
+            "a relayed report must not reuse the user bubble: {relay_row:?}"
+        );
+        // And it is not the user's turn for rewind/fork purposes.
+        assert!(
+            out.user_lines.iter().all(|(seq, _)| *seq == 1),
+            "only the human's prompt counts as a user turn: {:?}",
+            out.user_lines
+        );
+    }
+    /// Widest row whose left edge is the body's block edge.
+    fn widest_body_row(out: &Transcript) -> usize {
+        out.lines
+            .iter()
+            .filter(|line| glyphs::line_width(line) > 0 && leading_spaces(line) == BODY_LEFT)
+            .map(glyphs::line_width)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The prose fills the pane, so a wide window has no dead column on the
+    /// right. Before the cap was raised, a 200-cell pane stopped at 96 and the
+    /// body looked like a narrow strip against a wall of whitespace.
+    #[test]
+    fn the_body_fills_a_wide_pane_instead_of_stopping_at_ninety_six() {
+        let theme = Theme::default();
+        for width in [200usize, 120] {
+            let mut out = Transcript::new();
+            assistant_message(
+                &mut out,
+                &"word ".repeat(400),
+                &[],
+                false,
+                width,
+                theme,
+                false,
+                None,
+            );
+            let widest = widest_body_row(&out);
+            let rail_and_anchor = BODY_LEFT + 2;
+            // Wrapping rounds down to the last whole word, so the slack is a
+            // few cells rather than zero. Past that it is a gutter again.
+            assert!(
+                width.saturating_sub(widest) < 4,
+                "a {width}-cell pane wrapped at {widest}, leaving {} columns empty",
+                width.saturating_sub(widest)
+            );
+            assert!(
+                widest <= width,
+                "the body overflowed a {width}-cell pane: {widest}"
+            );
+            // The old behaviour: everything past 96 stayed blank.
+            if width > 96 {
+                assert!(widest > 96, "a {width}-cell pane still stopped at {widest}");
+            }
+            assert_eq!(rail_and_anchor, 4);
         }
     }
 
+    /// A user bubble opens on the same edge every other block uses, so the
+    /// conversation reads as one column on any pane width.
+    #[test]
+    fn a_user_bubble_opens_on_the_shared_left_edge() {
+        let theme = Theme::default();
+        for width in [200usize, 120, 60] {
+            let mut out = Transcript::new();
+            user_message(&mut out, "hi there", &[], width, theme, None);
+            let widest = out.lines.iter().map(glyphs::line_width).max().unwrap_or(0);
+            assert!(
+                widest <= width,
+                "the bubble overflowed a {width}-cell pane: {widest}"
+            );
+            let left = out
+                .lines
+                .iter()
+                .filter(|line| glyphs::line_width(line) > 0)
+                .map(leading_spaces)
+                .min()
+                .unwrap_or(usize::MAX);
+            assert_eq!(
+                left, BODY_LEFT,
+                "the bubble left the shared edge on a {width}-cell pane"
+            );
+        }
+    }
+
+    /// A finished child agent's answer starts on the same left edge as its
+    /// parent's prose, not one level in under the card header.
+    #[test]
+    fn a_subagent_result_shares_the_left_edge() {
+        let theme = Theme::default();
+        let events = vec![
+            SessionEvent::new(
+                "s1",
+                1,
+                EventKind::ToolCall,
+                serde_json::json!({
+                    "call_id": "c1",
+                    "tool": "spawn_agent",
+                    "arguments": {"name": "worker"},
+                }),
+            ),
+            SessionEvent::new(
+                "s1",
+                2,
+                EventKind::ToolResult,
+                serde_json::json!({
+                    "call_id": "c1",
+                    "tool": "spawn_agent",
+                    "ok": true,
+                    "output": "finished:\nthe subagent answer",
+                }),
+            ),
+        ];
+        let mut subagent = Subagent::new("c1", "worker");
+        subagent.status = SubagentStatus::Completed;
+        subagent.result = Some("the subagent answer".to_string());
+        let subagents = HashMap::from([("c1".to_string(), subagent)]);
+        let out = render_with_subagents(
+            &events,
+            None,
+            &[],
+            &HashMap::new(),
+            120,
+            theme,
+            0,
+            &subagents,
+            None,
+        );
+        let row = out
+            .lines
+            .iter()
+            .find(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+                    .contains("the subagent answer")
+            })
+            .unwrap_or_else(|| panic!("no subagent answer row: {:#?}", out.lines));
+        assert_eq!(
+            leading_spaces(row),
+            BODY_LEFT,
+            "the subagent answer left the shared edge"
+        );
+    }
+
+    /// A narrow pane keeps its old geometry: starts at the block edge, no
+    /// extra indent, and nothing spills past the width.
+    #[test]
+    fn a_narrow_pane_still_starts_at_the_block_edge() {
+        let theme = Theme::default();
+        let mut out = Transcript::new();
+        assistant_message(
+            &mut out,
+            &"word ".repeat(80),
+            &[],
+            false,
+            60,
+            theme,
+            false,
+            None,
+        );
+        let filled: Vec<&Line<'static>> = out
+            .lines
+            .iter()
+            .filter(|line| glyphs::line_width(line) > 0)
+            .collect();
+        assert!(!filled.is_empty());
+        for line in &filled {
+            assert_eq!(
+                leading_spaces(line),
+                BODY_LEFT,
+                "a narrow pane must never indent past the block edge"
+            );
+            assert!(
+                glyphs::line_width(line) <= 60,
+                "a narrow pane overflowed: {}",
+                glyphs::line_width(line)
+            );
+        }
+    }
+
+    /// Every block kind stays inside a 200-cell pane.
+    #[test]
+    fn every_block_kind_fits_a_wide_pane() {
+        let theme = Theme::default();
+        let text = "A paragraph that is long enough to wrap more than once on a \
+                    two-hundred column pane, because a single sentence can run on.\n\n\
+                    - first item\n- second item\n\n\
+                    | a | b |\n|---|---|\n| one | two |\n\n\
+                    ```rust\nfn main() { let value = 1; }\n```";
+        let mut out = Transcript::new();
+        assistant_message(&mut out, text, &[], false, 200, theme, false, None);
+        assert!(
+            out.lines.iter().all(|line| glyphs::line_width(line) <= 200),
+            "a block overflowed the pane"
+        );
+    }
 }

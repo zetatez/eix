@@ -1029,6 +1029,9 @@ impl Daemon {
                 session_id: session_id.clone(),
                 text: prompt,
                 images: Vec::new(),
+                // A dispatched task's prompt is machine-authored work
+                // instructions for a worker session, not a report from one.
+                origin: None,
             })
             .await;
         if let Err(err) = submitted {

@@ -3572,6 +3572,9 @@ impl Daemon {
             session_id: session.id.clone(),
             text: prompt,
             images: Vec::new(),
+            // An integration repair prompt is written by the daemon from a
+            // failing merge, not by the person at the keyboard.
+            origin: None,
         };
         if let Err(err) = self.submit_inner(params, true).await {
             return self.retry_integration(session, repairing, format!("repair turn: {err:#}"));
@@ -4045,6 +4048,9 @@ impl Daemon {
                 session_id: coordinator.id.clone(),
                 text,
                 images: Vec::new(),
+                // A coordinator wake carries a worker's finished report, not a
+                // person typing: the TUI renders it as a relay.
+                origin: Some("relay".to_string()),
             })
             .await;
         match submitted {
@@ -4498,6 +4504,8 @@ impl Daemon {
                 session_id: schedule.session_id.clone(),
                 text: schedule.prompt.clone(),
                 images: Vec::new(),
+                // A schedule replays text the user wrote when they created it.
+                origin: None,
             };
             if let Err(err) = self.submit(params).await {
                 crate::log_error!(

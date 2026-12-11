@@ -1657,6 +1657,7 @@ curl -s "$EIX/rpc" \
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `images` | array | no |  |
+| `origin` | string | no | `relay` marks machine-generated content delivered by the coordinator; omit for a person typing. |
 | `session_id` | string | yes |  |
 | `text` | string | yes |  |
 

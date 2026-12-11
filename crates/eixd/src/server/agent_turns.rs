@@ -2270,6 +2270,9 @@ impl Daemon {
                 payload(&UserMessagePayload {
                     text: prompt.to_string(),
                     images: Vec::new(),
+                    // A child agent's prompt is the parent's instructions, not
+                    // a person typing into this session.
+                    origin: None,
                 }),
             )],
         )?;

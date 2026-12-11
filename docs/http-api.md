@@ -106,7 +106,7 @@ drift; `/rpc` remains the escape hatch for anything not listed here.
 | `DELETE` | `/api/v1/sessions/{id}`                         | 204    | Delete (409 while running)                                                   |
 | `GET`    | `/api/v1/sessions/{id}/events`                  | 200    | Persisted events; `after_seq`, `before_seq`, `limit`                         |
 | `GET`    | `/api/v1/blob/{id}/{blob}`                      | 200    | Raw image bytes; only blobs that session references                          |
-| `POST`   | `/api/v1/sessions/{id}/prompts`                 | 202    | `{"text","images"}`; returns `turn_id`                                       |
+| `POST`   | `/api/v1/sessions/{id}/prompts`                 | 202    | `{"text","images","origin?"}`; returns `turn_id`; `origin` stays out of the body for a local prompt |
 | `DELETE` | `/api/v1/sessions/{id}/prompts`                 | 200    | Cancel the turn and drop the queue                                           |
 | `POST`   | `/api/v1/sessions/{id}/wait`                    | 200    | Block until settled; same body as `session.wait`                             |
 | `GET`    | `/api/v1/sessions/{id}/approvals`               | 200    | Pending approvals                                                            |

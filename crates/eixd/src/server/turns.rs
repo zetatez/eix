@@ -1,5 +1,22 @@
 use super::*;
 
+/// The stored `user_message` payload for a prompt.
+///
+/// Both store sites (a fresh turn and a steering delta) build it here so the
+/// provenance that the coordinator wake set on `SubmitParams` cannot be
+/// dropped on one path and kept on the other.
+pub(super) fn user_message_payload(
+    text: String,
+    images: Vec<eix_core::ImageAttachment>,
+    origin: Option<String>,
+) -> Value {
+    payload(&UserMessagePayload {
+        text,
+        images,
+        origin,
+    })
+}
+
 impl Daemon {
     pub(super) async fn submit(self: &Arc<Self>, params: SubmitParams) -> Result<SubmitResult> {
         self.submit_inner(params, false).await
@@ -132,10 +149,9 @@ impl Daemon {
                 .append_event_async(
                     session_id,
                     EventKind::UserMessage,
-                    payload(&UserMessagePayload {
-                        text: prompt.text,
-                        images,
-                    }),
+                    // A steered prompt is what the user typed while the turn
+                    // ran, so it stays a normal user message.
+                    user_message_payload(prompt.text, images, None),
                 )
                 .await?;
             self.emit_event(&event);
@@ -180,6 +196,9 @@ impl Daemon {
                 session_id: session_id.to_string(),
                 text: prompt.text.clone(),
                 images: prompt.images.clone(),
+                // The queue stores text and images only, so a queued prompt has
+                // no provenance to replay; it was user input when queued.
+                origin: None,
             };
             match self.start_turn(params, false).await {
                 Ok((session, turn_id, cancel)) => {
@@ -248,6 +267,9 @@ impl Daemon {
         if text.is_empty() && params.images.is_empty() {
             return Err(rpc("invalid_params", "prompt must not be empty"));
         }
+        // Provenance travels with the prompt so the stored `user_message` can
+        // say a coordinator wake carried a worker's report.
+        let origin = params.origin.clone();
         let session = self.require_session(&params.session_id)?;
         let text = if internal || text.is_empty() {
             text
@@ -319,7 +341,9 @@ impl Daemon {
         drop(integration_guard);
 
         let session_id = session.id.clone();
-        let setup = self.submit_setup(session_id.clone(), text, images).await;
+        let setup = self
+            .submit_setup(session_id.clone(), text, images, origin)
+            .await;
         let (session, turn_id) = match setup {
             Ok(setup) => setup,
             Err(err) => {
@@ -762,6 +786,7 @@ impl Daemon {
         session_id: SessionId,
         text: String,
         images: Vec<eix_core::ImageAttachment>,
+        origin: Option<String>,
     ) -> Result<(Session, String)> {
         let session = self.require_session(&session_id)?;
         if session.status.is_busy() {
@@ -778,7 +803,7 @@ impl Daemon {
             .append_event_async(
                 &session.id,
                 EventKind::UserMessage,
-                payload(&UserMessagePayload { text, images }),
+                user_message_payload(text, images, origin),
             )
             .await?;
         self.emit_event(&event);

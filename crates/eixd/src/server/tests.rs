@@ -1,5 +1,56 @@
+use super::turns::user_message_payload;
 use super::*;
 use eix_core::{ProcessInfo, ProcessStatus};
+
+/// The marker the coordinator wake sets and the TUI renders left-aligned.
+#[test]
+fn user_message_origin_reaches_the_store() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-origin-{}-{}",
+        std::process::id(),
+        eix_core::now_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = Store::open(&dir.join("eix.sqlite3")).unwrap();
+    let session = eix_core::Session::new("s1", "origin", "/tmp");
+    store.create_session(&session).unwrap();
+
+    // A coordinator wake is stored as a relay, so the renderer can tell it
+    // apart from the person typing.
+    let relay = store
+        .append_event(
+            "s1",
+            EventKind::UserMessage,
+            user_message_payload(
+                "worker report".to_string(),
+                Vec::new(),
+                Some("relay".to_string()),
+            ),
+        )
+        .unwrap();
+    assert_eq!(relay.payload["origin"], "relay");
+    assert_eq!(relay.payload["text"], "worker report");
+
+    // A prompt typed locally carries no key at all, which decodes as `None`.
+    let human = store
+        .append_event(
+            "s1",
+            EventKind::UserMessage,
+            user_message_payload("typed here".to_string(), Vec::new(), None),
+        )
+        .unwrap();
+    assert!(human.payload.get("origin").is_none(), "{:?}", human.payload);
+    let back: UserMessagePayload = serde_json::from_value(human.payload.clone()).unwrap();
+    assert_eq!(back.origin, None);
+
+    // Both rows survive a read-back, so the marker is in the event log and not
+    // only in the returned value.
+    let stored = store.events("s1").unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(stored[0].payload["origin"], "relay");
+    assert!(stored[1].payload.get("origin").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[tokio::test]
 async fn write_locks_allow_distinct_files_and_refuse_an_overlap_immediately() {
@@ -799,6 +850,7 @@ fn share_projection_keeps_text_and_images_only() {
         serde_json::to_value(UserMessagePayload {
             text: "look at this".into(),
             images: vec![image.clone()],
+            origin: None,
         })
         .unwrap(),
     );
@@ -817,6 +869,7 @@ fn share_projection_keeps_text_and_images_only() {
         serde_json::to_value(UserMessagePayload {
             text: String::new(),
             images: vec![image],
+            origin: None,
         })
         .unwrap(),
     );
@@ -838,6 +891,7 @@ fn share_projection_keeps_text_and_images_only() {
                 blob: None,
                 bytes: None,
             }],
+            origin: None,
         })
         .unwrap(),
     );

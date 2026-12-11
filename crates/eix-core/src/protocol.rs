@@ -675,6 +675,12 @@ pub struct SubmitParams {
     /// inside an allowed `external_directory`).
     #[serde(default)]
     pub images: Vec<String>,
+    /// Optional provenance of the prompt, copied into the stored
+    /// `user_message`. `None` (the default, and what every local client sends)
+    /// is a person typing; the daemon sets `"relay"` for a coordinator wake so
+    /// the TUI can render that summary as a relay rather than a user bubble.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 /// `session.cd`: move a session to another working directory.
@@ -1547,6 +1553,32 @@ mod tests {
         assert_eq!(back.id, 7);
         assert_eq!(back.method, "session.create");
         assert_eq!(back.params["name"], "auth");
+    }
+
+    #[test]
+    fn submit_params_carry_an_optional_origin() {
+        // A client that predates the field, or a person typing, sends nothing.
+        let legacy: SubmitParams =
+            serde_json::from_value(json!({"session_id": "s1", "text": "hi"})).unwrap();
+        assert_eq!(legacy.origin, None);
+        assert_eq!(legacy.session_id, "s1");
+        let wire = serde_json::to_value(&legacy).unwrap();
+        assert!(
+            wire.get("origin").is_none(),
+            "None must not be serialized: {wire}"
+        );
+
+        // The daemon's coordinator wake marks itself for the renderer.
+        let relay = SubmitParams {
+            session_id: "s1".to_string(),
+            text: "report".to_string(),
+            images: Vec::new(),
+            origin: Some("relay".to_string()),
+        };
+        let wire = serde_json::to_value(&relay).unwrap();
+        assert_eq!(wire["origin"], "relay");
+        let back: SubmitParams = serde_json::from_value(wire).unwrap();
+        assert_eq!(back.origin, Some("relay".to_string()));
     }
 
     #[test]

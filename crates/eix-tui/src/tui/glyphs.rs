@@ -169,26 +169,30 @@ pub fn init(config: &ThemeConfig) {
     AMBIGUOUS_WIDE.store(ambiguous, Ordering::Relaxed);
 }
 
-fn resolve(config: &ThemeConfig, env: impl Fn(&str) -> Option<String>) -> (u8, bool) {
-    let env_mode = env("EIX_GLYPHS").and_then(|value| parse_mode(&value));
-    let mode = env_mode
+/// The set the user named outright, ignoring locale auto-detection.
+fn explicit_mode(config: &ThemeConfig, env: impl Fn(&str) -> Option<String>) -> Option<u8> {
+    env("EIX_GLYPHS")
+        .and_then(|value| parse_mode(&value))
         .or(match config.glyphs {
             GlyphMode::Ascii => Some(ASCII_MODE),
             GlyphMode::Unicode => Some(UNICODE_MODE),
             GlyphMode::Auto => None,
         })
-        .unwrap_or_else(|| {
-            if locale_is_utf8(
-                env("LC_ALL").as_deref(),
-                env("LC_CTYPE").as_deref(),
-                env("LANG").as_deref(),
-            ) && env("TERM").as_deref() != Some("dumb")
-            {
-                UNICODE_MODE
-            } else {
-                ASCII_MODE
-            }
-        });
+}
+
+fn resolve(config: &ThemeConfig, env: impl Fn(&str) -> Option<String>) -> (u8, bool) {
+    let mode = explicit_mode(config, &env).unwrap_or_else(|| {
+        if locale_is_utf8(
+            env("LC_ALL").as_deref(),
+            env("LC_CTYPE").as_deref(),
+            env("LANG").as_deref(),
+        ) && env("TERM").as_deref() != Some("dumb")
+        {
+            UNICODE_MODE
+        } else {
+            ASCII_MODE
+        }
+    });
     (mode, config.ambiguous_wide)
 }
 

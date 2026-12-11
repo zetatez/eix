@@ -162,6 +162,13 @@ pub struct UserMessagePayload {
     /// blobs; legacy events may still carry inline base64.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<ImageAttachment>,
+    /// Where the prompt came from. `None` is a person typing at the prompt;
+    /// `"relay"` is the coordinator wake whose text is a worker's finished
+    /// report. The TUI renders a relay left-aligned like an assistant reply
+    /// instead of as a user bubble. Older events omit the key, which is the
+    /// same as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -609,8 +616,13 @@ mod tests {
         let user = payload(&UserMessagePayload {
             text: "hi".into(),
             images: Vec::new(),
+            origin: None,
         });
         assert_eq!(user["text"], "hi");
+        assert!(
+            user.get("origin").is_none(),
+            "a local prompt must not write the key: {user}"
+        );
 
         let assistant = payload(&AssistantMessagePayload {
             text: "yo".into(),
@@ -626,6 +638,23 @@ mod tests {
         assert!(assistant.get("usage").is_none());
         assert!(assistant.get("images").is_none());
         assert!(assistant.get("tool_calls").is_none());
+
+        // A coordinator wake keeps its provenance on the wire, so a frontend
+        // that rendered an old log without it still decodes either shape.
+        let relay = payload(&UserMessagePayload {
+            text: "worker report".into(),
+            images: Vec::new(),
+            origin: Some("relay".into()),
+        });
+        assert_eq!(relay["origin"], "relay");
+        assert_eq!(relay["text"], "worker report");
+
+        // Older events have no `origin` field at all.
+        let legacy: UserMessagePayload =
+            serde_json::from_value(serde_json::json!({"text": "old"})).unwrap();
+        assert_eq!(legacy.origin, None);
+        assert_eq!(legacy.text, "old");
+        assert!(legacy.images.is_empty());
 
         let call = payload(&ToolCallPayload {
             call_id: "call_1".into(),

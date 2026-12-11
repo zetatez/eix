@@ -658,6 +658,10 @@ impl Daemon {
             session_id: session.id,
             text,
             images: Vec::new(),
+            // A prompt from a share link is still a person typing it, and the
+            // TUI session it lands in belongs to the owner. It stays a normal
+            // user message rather than a relayed report.
+            origin: None,
         })
         .await
     }
