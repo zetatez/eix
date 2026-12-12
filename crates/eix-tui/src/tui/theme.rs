@@ -65,6 +65,17 @@ impl Theme {
     }
 }
 
+/// Blend one colour channel toward the background.
+///
+/// A terminal has no alpha channel, so an opacity is approximated by picking
+/// the RGB mix of the two colours. Callers fall back to `DIM` when either side
+/// is not an RGB (or basic ANSI) colour.
+pub(super) fn blend_channel(foreground: u8, background: u8, opacity: f32) -> u8 {
+    (background as f32 + (foreground as f32 - background as f32) * opacity)
+        .round()
+        .clamp(0.0, 255.0) as u8
+}
+
 /// `Theme` is `Copy` and travels by value through every draw call, so the name
 /// stays a `&'static str` even when it came from `[theme.custom]`. Names are
 /// interned once each, which bounds the leak to the number of distinct palettes

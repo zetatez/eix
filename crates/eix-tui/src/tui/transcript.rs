@@ -2017,20 +2017,14 @@ fn fade_line(mut line: Line<'static>, theme: Theme, opacity: f32) -> Line<'stati
             super::syntax::rgb(background),
         ) {
             (Some((red, green, blue)), Some((bg_red, bg_green, bg_blue))) => style.fg(Color::Rgb(
-                blend_channel(red, bg_red, opacity),
-                blend_channel(green, bg_green, opacity),
-                blend_channel(blue, bg_blue, opacity),
+                crate::tui::theme::blend_channel(red, bg_red, opacity),
+                crate::tui::theme::blend_channel(green, bg_green, opacity),
+                crate::tui::theme::blend_channel(blue, bg_blue, opacity),
             )),
             _ => style.add_modifier(Modifier::DIM),
         };
     }
     line
-}
-
-fn blend_channel(foreground: u8, background: u8, opacity: f32) -> u8 {
-    (background as f32 + (foreground as f32 - background as f32) * opacity)
-        .round()
-        .clamp(0.0, 255.0) as u8
 }
 
 /// A piece of plain text with the display-math spans pulled out.

@@ -7,8 +7,10 @@
 //! marker.
 
 use crate::tui::glyphs;
+use crate::tui::theme::Theme;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
 
 /// Fallback danger colour when the theme leaves its `error` slot unset.
 ///
@@ -67,17 +69,57 @@ impl EmptyPane {
     }
 }
 
-/// Body style for a pane, dimmer when the pane does not hold focus.
+/// How far an unfocused body is blended toward the page: one step down in
+/// contrast, not a fade into illegibility.
+const PANE_IDLE_OPACITY: f32 = 0.55;
+
+/// Suppress one line of an unfocused pane's body.
+///
+/// Patching only `line.style` only reaches the spans that leave `fg` unset:
+/// a span carrying its own colour keeps full contrast, and one that sets
+/// BOLD still renders bright under DIM. An idle pane therefore mixed
+/// comment-grey runs with full-strength ones. Blend every span toward the
+/// page instead, and drop BOLD, so the whole body steps down by the same
+/// amount and keeps its relative colour hierarchy. A page has to be known to
+/// blend toward; without one, the terminal's own faint attribute is used.
 ///
 /// Applied to transcript text, never to approval or question cards: a card is
 /// the only thing a reader may act on, so [`card_style`] ignores focus.
-pub fn pane_body_style(focused: bool, normal: Option<Color>, comment: Option<Color>) -> Style {
-    if focused {
-        Style::default().fg(normal.unwrap_or(Color::Reset))
-    } else {
-        Style::default()
-            .fg(comment.unwrap_or(Color::Gray))
-            .add_modifier(Modifier::DIM)
+pub fn suppress_line(line: &mut Line<'static>, theme: Theme) {
+    let background = theme.background.or(theme.panel);
+    for span in &mut line.spans {
+        span.style = match background {
+            Some(page) if crate::tui::syntax::rgb(page).is_some() => {
+                let style = span.style.remove_modifier(Modifier::BOLD);
+                let foreground = style
+                    .fg
+                    .or(theme.normal)
+                    .or(theme.comment)
+                    .unwrap_or(Color::Reset);
+                blend_style(style, foreground, style.bg.unwrap_or(page))
+            }
+            _ => span
+                .style
+                .remove_modifier(Modifier::BOLD)
+                .add_modifier(Modifier::DIM),
+        };
+    }
+    line.style = line.style.remove_modifier(Modifier::BOLD);
+}
+
+/// Blend `foreground` toward `background`. Non-RGB colours (the inherited
+/// terminal palette, 256-colour slots) keep their colour and take DIM instead.
+fn blend_style(style: Style, foreground: Color, background: Color) -> Style {
+    match (
+        crate::tui::syntax::rgb(foreground),
+        crate::tui::syntax::rgb(background),
+    ) {
+        (Some((red, green, blue)), Some((bg_red, bg_green, bg_blue))) => style.fg(Color::Rgb(
+            crate::tui::theme::blend_channel(red, bg_red, PANE_IDLE_OPACITY),
+            crate::tui::theme::blend_channel(green, bg_green, PANE_IDLE_OPACITY),
+            crate::tui::theme::blend_channel(blue, bg_blue, PANE_IDLE_OPACITY),
+        )),
+        _ => style.fg(foreground).add_modifier(Modifier::DIM),
     }
 }
 
@@ -276,6 +318,7 @@ pub fn tile_inner(width: u16) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::text::Span;
 
     fn tile(id: &str, running: usize, queued: usize) -> WorkerTile {
         WorkerTile {
@@ -443,30 +486,75 @@ mod tests {
         );
     }
 
-    /// An unfocused pane's body is dimmer than the focused one, and the theme's
-    /// comment slot is honoured instead of a hard-coded grey.
+    /// An unfocused body steps every span down by the same amount, including
+    /// the runs that carry their own colour: patching only the line style used
+    /// to leave those at full contrast beside the grey ones.
     #[test]
-    fn an_unfocused_pane_body_is_suppressed() {
-        use super::{card_style, pane_body_style};
+    fn an_unfocused_pane_body_is_blended_uniformly() {
+        use super::{card_style, suppress_line};
 
-        let focus = pane_body_style(true, Some(Color::White), Some(Color::DarkGray));
-        let idle = pane_body_style(false, Some(Color::White), Some(Color::DarkGray));
+        let page = Color::Rgb(252, 253, 253);
+        let ink = Color::Rgb(51, 51, 51);
+        let accent = Color::Rgb(30, 102, 245);
+        let theme = Theme {
+            background: Some(page),
+            normal: Some(ink),
+            comment: Some(Color::Rgb(153, 153, 153)),
+            ..Theme::default()
+        };
+        let mut line = Line::from(vec![
+            Span::raw("plain"),
+            Span::styled("heading", Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled("accent", Style::default().fg(accent)),
+        ]);
+        suppress_line(&mut line, theme);
 
-        assert_eq!(focus.fg, Some(Color::White));
-        assert_eq!(idle.fg, Some(Color::DarkGray));
-        assert!(idle.add_modifier.contains(Modifier::DIM));
-        assert!(
-            !focus.add_modifier.contains(Modifier::DIM),
-            "the focused pane keeps full contrast"
+        let blend = |channel: u8, background: u8| {
+            crate::tui::theme::blend_channel(channel, background, PANE_IDLE_OPACITY)
+        };
+        let blended_ink = Color::Rgb(blend(51, 252), blend(51, 253), blend(51, 253));
+        // The plain run and the bold one both fall back to the theme's normal
+        // colour, so they must land on the same suppressed tone.
+        assert_eq!(line.spans[0].style.fg, Some(blended_ink));
+        assert_eq!(line.spans[1].style.fg, Some(blended_ink));
+        assert_eq!(
+            line.spans[2].style.fg,
+            Some(Color::Rgb(blend(30, 252), blend(102, 253), blend(245, 253),)),
+            "a coloured run is blended, not left at full strength"
         );
-        assert_ne!(focus, idle);
-
-        assert_eq!(pane_body_style(false, None, None).fg, Some(Color::Gray));
-        assert_eq!(pane_body_style(true, None, None).fg, Some(Color::Reset));
+        for span in &line.spans {
+            assert!(
+                !span.style.add_modifier.contains(Modifier::BOLD),
+                "BOLD would out-render the blend on a dim terminal"
+            );
+            assert!(
+                !span.style.add_modifier.contains(Modifier::DIM),
+                "an RGB page is blended instead of asking the terminal for faint"
+            );
+        }
 
         // A card is answerable, so it never takes the suppressed style.
-        let card = card_style(Some(Color::White));
-        assert_eq!(card, focus, "an answerable card matches the focused body");
-        assert!(!card.add_modifier.contains(Modifier::DIM));
+        let card = card_style(Some(ink));
+        assert_eq!(card.fg, Some(ink));
+    }
+
+    /// Without a known page, there is no colour to blend toward: the terminal
+    /// owns the foreground, so the body keeps its colour and takes DIM.
+    #[test]
+    fn a_body_without_a_known_page_falls_back_to_dim() {
+        use super::suppress_line;
+
+        let mut line = Line::from(Span::styled(
+            "text",
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ));
+        suppress_line(&mut line, Theme::default());
+
+        let style = line.spans[0].style;
+        assert_eq!(style.fg, Some(Color::White));
+        assert!(style.add_modifier.contains(Modifier::DIM));
+        assert!(!style.add_modifier.contains(Modifier::BOLD));
     }
 }
