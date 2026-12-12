@@ -1784,11 +1784,11 @@ fn right_aligned_blocks_match_the_left_margin_on_a_wide_pane() {
             .unwrap_or_else(|| panic!("no {needle:?}"))
     };
 
-    // The agent's rail sits two blank cells in from the left border.
-    let agent = find_row("| answer");
+    // The agent's body sits two blank cells in from the left border.
+    let agent = find_row("answer");
     assert_eq!(agent[0], '┊', "expected a bordered pane: {rendered}");
-    assert_eq!(index_of(&agent, "| answer"), 3);
-    let left_gap = index_of(&agent, "| answer") - 1;
+    assert_eq!(index_of(&agent, "answer"), 3);
+    let left_gap = index_of(&agent, "answer") - 1;
 
     // A finished child's answer ends the same distance from the right border.
     let child = find_row("the child answers");
