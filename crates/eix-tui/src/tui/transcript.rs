@@ -300,10 +300,16 @@ enum Block {
     Note {
         text: String,
     },
-    /// A compaction summary. Automatic and manual compactions both render it,
-    /// so the user can read what replaced the history instead of a count.
+    /// A compaction summary. Automatic compactions fold to a single divider so
+    /// a long session does not grow by a wall of summary text; manual ones open
+    /// because the user asked for that summary. Clicking either header toggles
+    /// the body.
     Compaction {
+        seq: u64,
         summary: String,
+        /// Automatic summary that absorbed the previous one. It folds by
+        /// default and replaces older summary blocks.
+        rolling: bool,
     },
     Error {
         text: String,
@@ -530,9 +536,21 @@ fn render_block(
             }
         }
         Block::Note { text } => note(&mut out, '◇', text, comment(theme), width),
-        Block::Compaction { summary } => {
-            compaction_summary(&mut out, summary, width, theme, images, base)
-        }
+        Block::Compaction {
+            seq,
+            summary,
+            rolling,
+        } => compaction_summary(
+            &mut out,
+            FoldId::Event(*seq),
+            summary,
+            *rolling,
+            folds,
+            width,
+            theme,
+            images,
+            base,
+        ),
         Block::Error { text } => note(&mut out, '!', text, theme.error.unwrap_or(DANGER), width),
     }
     out
@@ -659,6 +677,7 @@ fn block_key(
                 .is_some_and(|text| !text.trim().is_empty()),
         ),
         Block::Tool(tool) => (tool.seq, true),
+        Block::Compaction { seq, .. } => (*seq, true),
         _ => (0, false),
     };
     BlockKey {
@@ -882,7 +901,7 @@ fn append_tail(
 ) {
     if let Some(live) = live {
         if let Some(summary) = live.compaction.filter(|text| !text.trim().is_empty()) {
-            compaction_summary(out, summary, width, theme, true, base);
+            compaction_live(out, summary, width, theme, true, base);
         }
         if !live.reasoning.is_empty() {
             // The box is live only until the answer starts streaming; after
@@ -1193,7 +1212,9 @@ fn collect_into(
                         push_block!(
                             event.seq,
                             Block::Compaction {
+                                seq: event.seq,
                                 summary: summary.to_string(),
+                                rolling: payload.rolling,
                             }
                         );
                     }
@@ -1811,10 +1832,62 @@ fn note(out: &mut Transcript, marker: char, text: &str, color: Color, width: usi
     out.blank();
 }
 
-/// A compaction shows the bookkeeping line and the summary that replaced the
-/// compacted messages, so the user can read what the next model continues
-/// from. The summary is Markdown because that is what the model generated.
+/// A stored compaction: one quiet divider, folded for automatic summaries and
+/// open for manual ones. Expanding it shows the Markdown the next model
+/// continues from, which is the only record of what replaced the history.
+///
+/// In-flight compactions use [`compaction_live`] instead: their text is still
+/// arriving, so folding it would hide the progress the user is waiting for.
+#[allow(clippy::too_many_arguments)]
 fn compaction_summary(
+    out: &mut Transcript,
+    id: FoldId,
+    summary: &str,
+    automatic: bool,
+    folds: &HashMap<FoldId, bool>,
+    width: usize,
+    theme: Theme,
+    images: bool,
+    base: Option<&Path>,
+) {
+    let indent = "    ";
+    let content_width = width.saturating_sub(indent.len()).max(1);
+    let body = display_summary(summary);
+    // Automatic summaries start folded so a long session does not grow by a
+    // wall of text; a manual compaction opens because the user asked for it.
+    let open = folds.get(&id).copied().unwrap_or(!automatic);
+    let fold = Fold { id, open };
+    let rows = body
+        .lines()
+        .map(|line| wrap_text(line, content_width).len())
+        .sum::<usize>()
+        .max(1);
+    out.gap(SECTION_GAP);
+    let style = Style::default().fg(comment(theme));
+    let header = if rows == 1 {
+        "context compacted · 1 line".to_string()
+    } else {
+        format!("context compacted · {rows} lines")
+    };
+    out.push(
+        Line::from(vec![
+            Span::styled("  ◇ ".to_string(), style.add_modifier(Modifier::BOLD)),
+            Span::styled(header, style),
+        ]),
+        Some(fold),
+    );
+    if open {
+        let rendered =
+            markdown::render_with_indent_detailed(body, content_width, theme, indent, images, base);
+        out.push_rendered(rendered);
+    }
+    out.blank();
+}
+
+/// A compaction that is still writing its summary. The text streams in, so it
+/// stays fully visible; the stored event replaces it with the foldable divider
+/// once the daemon finishes.
+fn compaction_live(
     out: &mut Transcript,
     summary: &str,
     width: usize,
@@ -2251,17 +2324,49 @@ fn tool_block(
     // Keep statuses under the command instead of right-aligning them: user
     // turns also live on the right, so a second right edge looks noisy.
     let status = truncate(&status, width.saturating_sub(prefix_width + 2).max(4));
-    out.push(
-        Line::from(vec![
-            Span::raw(" ".repeat(prefix_width)),
-            Span::styled(
-                format!("{} ", status_dot(block)),
-                Style::default().fg(color),
-            ),
-            Span::styled(status, Style::default().fg(color)),
-        ]),
-        Some(fold),
-    );
+    let mut status_line = Line::from(vec![
+        Span::raw(" ".repeat(prefix_width)),
+        Span::styled(
+            format!("{} ", status_dot(block)),
+            Style::default().fg(color),
+        ),
+        Span::styled(status, Style::default().fg(color)),
+    ]);
+    // A finished call offers its output for copying. The button rides on the
+    // status row so a collapsed card still has it, and it is dropped rather
+    // than overwriting the status when the row is too narrow.
+    const COPY_BUTTON: &str = "[copy]";
+    let copy_content = block
+        .result
+        .as_ref()
+        .map(|result| result.output.trim_end())
+        .filter(|output| !output.is_empty());
+    let status_line_index = out.lines.len();
+    let mut copy_start = None;
+    if let Some(content) = copy_content {
+        let button_width = glyphs::width(COPY_BUTTON);
+        let start = width.saturating_sub(button_width);
+        let used = glyphs::line_width(&status_line);
+        if used < start {
+            status_line.spans.push(Span::raw(" ".repeat(start - used)));
+            status_line.spans.push(Span::styled(
+                COPY_BUTTON,
+                Style::default()
+                    .fg(accent(theme))
+                    .add_modifier(Modifier::BOLD),
+            ));
+            copy_start = Some((start, content.to_string()));
+        }
+    }
+    out.push(status_line, Some(fold));
+    if let Some((start, content)) = copy_start {
+        out.copies.push(markdown::CopySpan {
+            line: status_line_index,
+            start,
+            end: start + glyphs::width(COPY_BUTTON),
+            content,
+        });
+    }
 
     if open {
         // `push_*` subtracts `BODY_INDENT` itself, so pass the full line width.
@@ -4506,6 +4611,48 @@ mod tests {
             approval_resolved: None,
             patch: None,
         }
+    }
+
+    /// A finished call puts one `[copy]` button on its status row, and the
+    /// button carries the complete output even while the card is collapsed.
+    #[test]
+    fn a_finished_tool_offers_its_output_for_copying() {
+        let theme = Theme::default();
+        let block = tool_fixture(Some(ToolResultPayload {
+            call_id: "call_1".into(),
+            tool: "exec_command".into(),
+            ok: true,
+            denied: false,
+            output: "line one\nline two".into(),
+            truncated: false,
+            duration_ms: None,
+            spill: None,
+        }));
+        let mut out = Transcript::new();
+        tool_block(&mut out, &block, 60, theme, &HashMap::new(), None);
+
+        let copy = out.copies.first().cloned().expect("copy button");
+        assert_eq!(copy.content, "line one\nline two");
+        assert!(
+            copy.start + glyphs::width("[copy]") <= 60,
+            "the button must stay inside the measure: {copy:?}"
+        );
+        let text = all_text(&out);
+        assert!(text.contains("[copy]"), "{text}");
+
+        let mut running = Transcript::new();
+        tool_block(
+            &mut running,
+            &tool_fixture(None),
+            60,
+            theme,
+            &HashMap::new(),
+            None,
+        );
+        assert!(
+            running.copies.is_empty(),
+            "an unfinished call has no output to copy"
+        );
     }
 
     /// A tool's state is readable without colour: the glyph changes *and* the

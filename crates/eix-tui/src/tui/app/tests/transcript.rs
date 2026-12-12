@@ -245,8 +245,12 @@ fn transcript_renders_tool_cards() {
         .position(|line| line.contains("apply_patch out.txt"))
         .expect("summary line");
     assert!(!lines[summary_line].contains("ok"), "{expanded}");
-    assert_eq!(lines[summary_line + 1].trim(), "● ok", "{expanded}");
+    assert!(lines[summary_line + 1].contains("● ok"), "{expanded}");
     assert!(lines[summary_line + 1].starts_with("     "), "{expanded}");
+    assert!(
+        lines[summary_line + 1].ends_with("[copy]"),
+        "the status row offers its output: {expanded}"
+    );
     assert!(expanded.contains("applied 1 hunk to out.txt"));
     // The raw patch text is not dumped next to the result.
     assert!(!expanded.contains("Begin Patch"), "{expanded}");
