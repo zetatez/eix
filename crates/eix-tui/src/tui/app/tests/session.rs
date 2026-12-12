@@ -230,6 +230,36 @@ fn sending_and_status_changes_keep_the_session_order() {
 }
 
 #[test]
+fn sending_a_prompt_keeps_a_scrolled_up_reader_in_place() {
+    let mut app = app_with_panes(&["a", "b"]);
+    app.focused = 0;
+    app.views[0].follow = false;
+    app.views[0].scroll = 7;
+
+    let submitted = SubmitResult {
+        session: app.views[0].session.clone(),
+        turn_id: "turn-a".into(),
+        queued: false,
+    };
+    app.submitted(submitted);
+    assert!(
+        !app.views[0].follow,
+        "sending must not resume following behind the reader"
+    );
+    assert_eq!(app.views[0].scroll, 7, "the viewport must not jump");
+
+    // Someone already at the tail still follows the new answer.
+    app.views[0].follow = true;
+    let submitted = SubmitResult {
+        session: app.views[0].session.clone(),
+        turn_id: "turn-b".into(),
+        queued: false,
+    };
+    app.submitted(submitted);
+    assert!(app.views[0].follow, "the tail keeps following");
+}
+
+#[test]
 fn every_tab_shows_its_session_status_icon() {
     let mut app = app_with_panes(&["a", "b", "c"]);
     app.layout = PaneLayout::Tabby;

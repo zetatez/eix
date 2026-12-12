@@ -707,12 +707,15 @@ impl App {
             .find(|view| view.session.id == submitted.session.id)
         {
             view.session = submitted.session.clone();
+            // Sending a prompt must not yank a reader who scrolled up back to
+            // the tail. `follow` is already true for someone at the bottom, so
+            // leaving it alone keeps the old auto-scroll there and preserves
+            // the viewport here; the footer still reports the position.
             if submitted.queued {
                 // The daemon queued the prompt behind a running turn. Its
                 // `turn.started` notification carries the real turn id; a
                 // stream keyed on an empty id would drop every delta.
                 view.folds.remove(&FoldId::Live);
-                view.follow = true;
                 self.status = "queued · waiting for the running turn".into();
             } else {
                 // Older deltas may already have created the stream through
@@ -725,7 +728,6 @@ impl App {
                     view.stream = Some(StreamState::new(submitted.turn_id));
                 }
                 view.folds.remove(&FoldId::Live);
-                view.follow = true;
                 self.status = "running".into();
             }
         }

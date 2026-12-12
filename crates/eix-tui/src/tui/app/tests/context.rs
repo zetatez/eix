@@ -55,11 +55,18 @@ fn automatic_compaction_shows_the_summary_it_wrote() {
             "rolling": true,
         }),
     )];
-    let view = SessionView::new(session, events);
+    let mut view = SessionView::new(session, events);
+    // An automatic compaction is one quiet divider: the summary it replaced
+    // the history with is one click away, not a wall of text in the transcript.
+    let folded = render_transcript(&view, 60);
+    assert!(folded.contains("context compacted"), "{folded}");
+    assert!(
+        !folded.contains("internal rolling summary"),
+        "an automatic summary starts folded: {folded}"
+    );
+    // Expanding shows the text the next model continues from.
+    view.folds.insert(FoldId::Event(1), true);
     let rendered = render_transcript(&view, 60);
-    assert!(rendered.contains("context compacted"));
-    // An automatic compaction shows the text the next model continues from:
-    // hiding it left the user unable to tell what had been replaced.
     assert!(rendered.contains("internal rolling summary"));
 }
 
@@ -94,9 +101,12 @@ fn a_rolling_compaction_replaces_the_summary_it_absorbed() {
         ),
     ];
     let view = SessionView::new(session, events);
+    let mut view = view;
+    // The rolling summary already contains the earlier one; newer history is
+    // what the model uses, so the block replaces the older one. It starts
+    // folded, and expanding reveals the surviving summary.
+    view.folds.insert(FoldId::Event(2), true);
     let rendered = render_transcript(&view, 60);
-    // The rolling summary already contains the earlier one; repeating it would
-    // print the same state twice, and the newer block is what the model uses.
     assert!(rendered.contains("later notes"));
     assert!(!rendered.contains("early notes"), "{rendered}");
     assert_eq!(rendered.matches("context compacted").count(), 1);

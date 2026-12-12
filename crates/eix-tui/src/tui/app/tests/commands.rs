@@ -546,7 +546,9 @@ fn long_command_keeps_a_one_line_header_and_wraps_in_the_body() {
     assert!(lines[0].contains("$ echo"), "{expanded}");
     assert!(lines[0].ends_with('…'), "{expanded}");
     assert!(!lines[0].contains("ok"), "{expanded}");
-    assert_eq!(lines[1].trim(), "● ok", "{expanded}");
+    // The status row also carries the copy button on its right edge.
+    assert!(lines[1].contains("● ok"), "{expanded}");
+    assert!(lines[1].ends_with("[copy]"), "{expanded}");
 
     // The full command moves into the body, hanging under its `$` prompt and
     // wrapping instead of being elided.
