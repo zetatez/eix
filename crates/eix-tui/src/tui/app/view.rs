@@ -755,7 +755,7 @@ impl App {
         // lines, not on `Paragraph::style`: patching the whole paragraph area
         // would paint DIM over the border and title as well, and the title has
         // to stay readable. Patching lines is allocation-free and leaves the
-        // measure indent and the `|` rail exactly where they were.
+        // body's indent and columns exactly where they were.
         if !focused {
             let dim =
                 crate::tui::widgets::blocks::pane_body_style(false, theme.normal, theme.comment);
@@ -1957,7 +1957,7 @@ mod empty_state_tests {
     }
 
     /// Two panes, focus on the first: the second body is dimmed, the first is
-    /// not, and the unfocused pane keeps the measure indent and the `|` rail.
+    /// not, and the unfocused pane keeps the body's measure indent.
     #[test]
     fn an_unfocused_pane_body_is_dimmed_and_keeps_its_layout() {
         let mut app = App::new(None);
@@ -2000,12 +2000,10 @@ mod empty_state_tests {
             .flat_map(|y| (0..buffer.area.width).map(move |x| (x, y)))
             .map(|(x, y)| buffer[(x, y)].symbol().to_string())
             .collect();
-        assert!(
-            // Same glyph as `transcript::ASSISTANT_ANCHOR`, which is private to
-            // that module; the rail must survive the dim: no allocation, no
-            // restyling of the indent.
-            text.matches('|').count() >= 2,
-            "both panes keep the role rail: {text}"
+        assert_eq!(
+            text.matches("answer from the agent").count(),
+            2,
+            "both panes keep the dimmed body visible: {text}"
         );
     }
 }
