@@ -732,10 +732,26 @@ pub(super) async fn workspace_diff(cwd: &Path, staged: bool) -> Result<Workspace
     })
 }
 
-pub(super) fn goal_context(text: &str) -> String {
-    format!(
-        "Goal for this session (persists across turns; keep it in scope until the user clears or completes it):\n{text}"
-    )
+pub(super) fn goal_context(goal: &eix_core::Goal) -> String {
+    let mut context = format!(
+        "Goal for this session (persists across turns; keep it in scope until the user clears or completes it):\n{}",
+        goal.text
+    );
+    context.push_str(&format!("\nStatus: {}", goal.status.as_str()));
+    if let Some(budget) = goal.token_budget {
+        context.push_str(&format!(
+            "\nToken budget: {} used of {}",
+            goal.tokens_used, budget
+        ));
+    }
+    if goal.status == eix_core::GoalStatus::Paused {
+        context.push_str(
+            "\nThe user paused automatic continuation; finish the current turn and report.",
+        );
+    } else if goal.status == eix_core::GoalStatus::Blocked {
+        context.push_str("\nThis goal is blocked; report the blocker instead of continuing.");
+    }
+    context
 }
 
 pub(super) fn render_todos(items: &[eix_core::TodoItem]) -> String {

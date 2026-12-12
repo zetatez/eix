@@ -177,6 +177,67 @@ impl App {
         );
     }
 
+    /// Floating read-only transcript of another session (normally a sub-agent).
+    /// Like `/btw`, it owns the keyboard until dismissed.
+    pub(super) fn draw_side(&mut self, frame: &mut Frame, area: Rect) {
+        let width = (area.width as u32 * 4 / 5).max(50).min(area.width as u32) as u16;
+        let height = (area.height as u32 * 4 / 5)
+            .clamp(12, 30)
+            .min(area.height as u32) as u16;
+        let rect = centered(area, width, height);
+        let inner_width = width.saturating_sub(4) as usize;
+        let inner_height = height.saturating_sub(2) as usize;
+
+        let dialog_bg = dialog_background(self.theme);
+        let Some(side) = self.side.as_mut() else {
+            return;
+        };
+        let theme = self.theme;
+        let rendered = transcript::render_events(&side.events, inner_width, theme, None);
+        let mut lines = rendered.lines;
+        if lines.is_empty() {
+            lines.push(Line::from(Span::styled(
+                if side.loading {
+                    "  loading transcript…"
+                } else {
+                    "  this agent has no transcript yet"
+                },
+                Style::default().fg(composer_muted(theme)),
+            )));
+        }
+        let max_scroll = lines.len().saturating_sub(inner_height);
+        if side.scroll == usize::MAX {
+            side.scroll = max_scroll;
+        }
+        side.scroll = side.scroll.min(max_scroll);
+        let border = if side.loading {
+            composer_accent(theme)
+        } else {
+            composer_success(theme)
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(border))
+            .style(Style::default().bg(dialog_bg))
+            .title(Span::styled(
+                format!(" side · {} ", side.title),
+                Style::default().fg(border).add_modifier(Modifier::BOLD),
+            ))
+            .title_bottom(Span::styled(
+                " Esc close · j/k scroll · r refresh · C-c copy answer ",
+                Style::default().fg(composer_muted(theme)),
+            ));
+        frame.render_widget(
+            Paragraph::new(lines)
+                .block(block)
+                .style(Style::default().bg(dialog_bg))
+                .scroll((side.scroll.min(u16::MAX as usize) as u16, 0)),
+            rect,
+        );
+    }
+
     /// Floating `/btw` answer. It owns the keyboard until dismissed.
     pub(super) fn draw_btw(&mut self, frame: &mut Frame, area: Rect) {
         let width = (area.width as u32 * 3 / 4).max(46).min(area.width as u32) as u16;

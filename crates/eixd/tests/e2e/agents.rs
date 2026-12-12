@@ -95,6 +95,99 @@ async fn cancelling_only_the_child_reports_a_failed_spawn_to_the_parent_body() -
 }
 
 #[tokio::test]
+async fn agents_can_be_messaged_and_stopped_through_the_rpc() -> anyhow::Result<()> {
+    run_test(
+        "agents_can_be_messaged_and_stopped_through_the_rpc",
+        agents_can_be_messaged_and_stopped_through_the_rpc_body(),
+    )
+    .await
+}
+
+async fn agents_can_be_messaged_and_stopped_through_the_rpc_body() -> anyhow::Result<()> {
+    let dir = temp_dir("agent-message-stop");
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let (started, mut child_request) = mpsc::channel(1);
+    let release = Arc::new(tokio::sync::Notify::new());
+    let mock = tokio::spawn(subagent_approval_provider_inner(
+        listener,
+        Some((started, Arc::clone(&release))),
+    ));
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".to_string();
+    config.default_provider_mut().api_key = None;
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session.id;
+    let turn: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": parent, "text": "delegate"}),
+        )
+        .await?;
+
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        let spawned = wait_notification(&mut client, "agent.spawned").await?;
+        let child = spawned["agent_id"].as_str().expect("spawned child id");
+        assert_eq!(child_request.recv().await, Some(()));
+
+        // The child is mid-turn, so the message joins its queue instead of
+        // starting a competing turn.
+        let message: eix_core::AgentMessageResult = client
+            .request(
+                "agent.message",
+                json!({"agent_id": child, "message": "status?", "from": "parent"}),
+            )
+            .await?;
+        assert!(message.queued);
+
+        // `agent.stop` is for sub-agents only; the parent is a person's session.
+        assert_eq!(
+            client
+                .request_error("agent.stop", json!({"agent_id": parent}))
+                .await?,
+            "invalid_params"
+        );
+
+        let stopped: eix_core::AgentStopResult = client
+            .request("agent.stop", json!({"agent_id": child, "reason": "test"}))
+            .await?;
+        assert!(stopped.stopped);
+        // A second stop finds nothing to do, which callers can use to tell
+        // "stopped now" from "was already idle".
+        let again: eix_core::AgentStopResult = client
+            .request("agent.stop", json!({"agent_id": child}))
+            .await?;
+        assert!(!again.stopped);
+
+        let completed = wait_notification(&mut client, "agent.completed").await?;
+        assert_eq!(completed["session_id"], parent);
+        assert_eq!(completed["agent_id"], child);
+        assert_eq!(completed["ok"], false, "{completed}");
+        let finished = wait_for_turn_completed(&mut client, &parent).await?;
+        assert_eq!(finished["turn_id"], turn.turn_id);
+        assert_eq!(finished["cancelled"], false, "{finished}");
+        assert!(finished["error"].is_null(), "{finished}");
+        Ok::<(), anyhow::Error>(())
+    })
+    .await;
+    release.notify_one();
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    result?
+}
+
+#[tokio::test]
 async fn subagents_inherit_persisted_full_mode() -> anyhow::Result<()> {
     run_test(
         "subagents_inherit_persisted_full_mode",

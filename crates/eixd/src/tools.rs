@@ -318,6 +318,8 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .shared(),
     ToolSpec::new("lsp_diagnostics").subagent().optional(),
     ToolSpec::new("spawn_agent").optional(),
+    ToolSpec::new("agent_message").subagent().optional(),
+    ToolSpec::new("stop_agent").optional(),
     // Only a project coordinator routes work; the schema is filtered out of
     // every other session's list.
     ToolSpec::new("spawn_task").coordinator_only(),
@@ -961,6 +963,30 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
+            "agent_message",
+            "Message a sub-agent you work with; it arrives as a tagged user message.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "message": {"type": "string"}
+                },
+                "required": ["agent_id", "message"]
+            }),
+        ),
+        ToolDefinition::function(
+            "stop_agent",
+            "Stop a sub-agent you spawned: cancel its turn and drop queued work.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string"},
+                    "reason": {"type": "string"}
+                },
+                "required": ["agent_id"]
+            }),
+        ),
+        ToolDefinition::function(
             "request_user_input",
             "Request user input for one to three short questions and wait for the answer.",
             json!({
@@ -1171,6 +1197,10 @@ pub fn summarize(tool: &str, args: &Value) -> String {
         "spawn_agent" => {
             let name = optional_string(args, "name").unwrap_or("agent");
             format!("spawn_agent {name}")
+        }
+        "agent_message" | "stop_agent" => {
+            let id = optional_string(args, "agent_id").unwrap_or_default();
+            format!("{tool} {}", truncate(id, 12))
         }
         "ready" => "ready for integration".to_string(),
         "spawn_task" => {
@@ -4612,7 +4642,7 @@ mod tests {
         let optional = optional_definitions();
         // Optional capabilities stay one `tool_search` away instead of riding
         // in every request: web, images, LSP, sub-agents, memory, context use.
-        assert_eq!(optional.len(), 11);
+        assert_eq!(optional.len(), 13);
         for tool in optional.iter() {
             assert!(is_optional(&tool.function.name));
             assert!(

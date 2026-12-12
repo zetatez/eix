@@ -894,20 +894,136 @@ impl App {
                     self.status = "no session yet".into();
                     return true;
                 };
-                let (text, done, clear) = match args {
-                    "" | "status" => (None, None, false),
-                    "clear" | "off" => (None, None, true),
-                    "done" | "complete" => (None, Some(true), false),
-                    "reopen" | "open" => (None, Some(false), false),
-                    text => (Some(text.to_string()), None, false),
-                };
+                let mut text = None;
+                let done = None;
+                let mut status = None;
+                let mut token_budget = None;
+                let mut reset_usage = false;
+                let mut clear = false;
+                match args {
+                    "" | "status" => {}
+                    "clear" | "off" => clear = true,
+                    "done" | "complete" => status = Some(eix_core::GoalStatus::Complete),
+                    "pause" | "paused" => status = Some(eix_core::GoalStatus::Paused),
+                    "resume" | "active" => status = Some(eix_core::GoalStatus::Active),
+                    "block" | "blocked" => status = Some(eix_core::GoalStatus::Blocked),
+                    "reset" => reset_usage = true,
+                    "reopen" | "open" => {
+                        status = Some(eix_core::GoalStatus::Active);
+                        reset_usage = true;
+                    }
+                    other => {
+                        if let Some(value) = other.strip_prefix("budget ") {
+                            match value.trim() {
+                                "off" | "none" | "clear" | "0" => token_budget = Some(0),
+                                value => match value.parse::<i64>() {
+                                    Ok(value) if value > 0 => token_budget = Some(value),
+                                    _ => {
+                                        self.status =
+                                            "goal budget must be a positive token count or off"
+                                                .into();
+                                        return true;
+                                    }
+                                },
+                            }
+                        } else if let Some(value) = other.strip_prefix("text ") {
+                            text = Some(value.trim().to_string());
+                        } else {
+                            text = Some(other.to_string());
+                        }
+                    }
+                }
                 let _ = tx.send(Command::Goal {
                     session_id,
                     text,
                     done,
+                    status,
+                    token_budget,
+                    reset_usage,
                     clear,
                 });
                 self.status = "updating goal…".into();
+                true
+            }
+            "side" | "peek" => {
+                if matches!(args, "off" | "close" | "hide") {
+                    self.side = None;
+                    self.status = "side view closed".into();
+                    return true;
+                }
+                let session_id = if args.is_empty() {
+                    // No argument: peek at the focused session's most recent
+                    // sub-agent, preferring one that is still running.
+                    self.focused_view().and_then(|view| {
+                        let running = view
+                            .subagents
+                            .iter()
+                            .find(|(_, subagent)| {
+                                subagent.status == transcript::SubagentStatus::Running
+                            })
+                            .map(|(id, _)| id.clone());
+                        running.or_else(|| view.subagents.keys().next().cloned())
+                    })
+                } else {
+                    Some(args.to_string())
+                };
+                let Some(session_id) = session_id else {
+                    self.status = "no sub-agent to peek at; use /side <session-id>".into();
+                    return true;
+                };
+                let title = self
+                    .views
+                    .iter()
+                    .find(|view| view.session.id == session_id)
+                    .map(|view| view.session.name.clone())
+                    .or_else(|| {
+                        self.sessions
+                            .iter()
+                            .find(|session| session.id == session_id)
+                            .map(|session| session.name.clone())
+                    })
+                    .unwrap_or_else(|| session_id.clone());
+                self.side = Some(SideView {
+                    session_id: session_id.clone(),
+                    title,
+                    events: Vec::new(),
+                    has_more: false,
+                    loading: true,
+                    scroll: 0,
+                });
+                let _ = tx.send(Command::Peek { session_id });
+                self.status = "loading side view…".into();
+                true
+            }
+            "copy" => {
+                let Some(view) = self.focused_view() else {
+                    self.status = "no session yet".into();
+                    return true;
+                };
+                let text = if args == "all" {
+                    view.text_lines.join("\n")
+                } else {
+                    // Copy the last completed answer instead of the whole
+                    // decorated transcript: that is what people paste.
+                    view.events
+                        .iter()
+                        .rev()
+                        .find(|event| event.kind == EventKind::AssistantMessage)
+                        .and_then(|event| {
+                            event
+                                .payload
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| view.text_lines.join("\n"))
+                };
+                if text.trim().is_empty() {
+                    self.status = "nothing to copy".into();
+                    return true;
+                }
+                self.pending_clipboard = Some(text);
+                self.status = "copied to clipboard".into();
                 true
             }
             "loop" => {

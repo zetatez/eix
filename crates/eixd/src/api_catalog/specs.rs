@@ -721,6 +721,9 @@ pub fn specs() -> Vec<MethodSpec> {
                     "session_id": { "type": "string" },
                     "text": { "type": ["string", "null"] },
                     "done": { "type": ["boolean", "null"] },
+                    "status": { "type": ["string", "null"], "enum": ["active", "paused", "blocked", "usage_limited", "budget_limited", "complete", null] },
+                    "token_budget": { "type": ["integer", "null"] },
+                    "reset_usage": { "type": "boolean" },
                     "clear": { "type": "boolean" }
                 }),
             ),
@@ -732,6 +735,10 @@ pub fn specs() -> Vec<MethodSpec> {
                         "properties": {
                             "text": { "type": "string" },
                             "done": { "type": "boolean" },
+                            "status": { "type": "string", "enum": ["active", "paused", "blocked", "usage_limited", "budget_limited", "complete"] },
+                            "token_budget": { "type": ["integer", "null"] },
+                            "tokens_used": { "type": "integer" },
+                            "time_used_seconds": { "type": "integer" },
                             "created_at": { "type": "integer" },
                             "updated_at": { "type": "integer" }
                         }
@@ -1189,6 +1196,33 @@ pub fn specs() -> Vec<MethodSpec> {
                 &["agents"],
                 json!({ "agents": { "type": "array", "items": { "type": "object" } } }),
             ),
+            P,
+        ),
+        d(
+            "agent.message",
+            "Send a message to a sub-agent session; a busy turn folds it in.",
+            obj(
+                &["agent_id", "message"],
+                json!({
+                    "agent_id": { "type": "string" },
+                    "message": { "type": "string" },
+                    "from": { "type": ["string", "null"] }
+                }),
+            ),
+            obj(&["queued"], json!({ "queued": { "type": "boolean" } })),
+            P,
+        ),
+        d(
+            "agent.stop",
+            "Cancel a sub-agent's turn and drop its queued work.",
+            obj(
+                &["agent_id"],
+                json!({
+                    "agent_id": { "type": "string" },
+                    "reason": { "type": ["string", "null"] }
+                }),
+            ),
+            obj(&["stopped"], json!({ "stopped": { "type": "boolean" } })),
             P,
         ),
         d(

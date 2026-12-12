@@ -820,43 +820,62 @@ impl Daemon {
             return None;
         }
 
+        let config = self.config.load_full();
+        let review = config.tools.review;
+        if review == ReviewMode::Off {
+            return None;
+        }
+        let max_context = config.tools.review_max_context_chars.max(1_000);
+        let min_confidence = config.tools.review_min_confidence.clamp(0.0, 1.0);
+        let timeout = std::time::Duration::from_secs(config.tools.review_timeout_secs.max(1));
+
         if crate::classifier::screen(tool, &decision.risk, crate::classifier::MAX_RISK)
             != crate::classifier::Screening::Risky
-            || !crate::classifier::arguments_fit(args, crate::classifier::MAX_CONTEXT_CHARS)
+            || !crate::classifier::arguments_fit(args, max_context)
         {
             return None;
         }
 
-        let config = self.config.load_full();
-        let intent =
-            crate::classifier::intent_from_messages(messages, crate::classifier::MAX_CONTEXT_CHARS);
+        let intent = crate::classifier::intent_from_messages(messages, max_context);
         if intent.trim().is_empty() {
             return None;
         }
-        let model = self.model_for_background(session);
+        let evidence = crate::classifier::evidence_from_messages(messages, max_context / 2);
+        let model = config
+            .tools
+            .review_model
+            .clone()
+            .unwrap_or_else(|| self.model_for_background(session));
         let route = config.route(&model);
         let key = classifier_cache_key(session, tool, args, decision, &intent, &model);
         let now = Instant::now();
 
-        let mut cache = self.classifier_cache.lock().await;
-        cache.retain(|_, item| item.expires > now);
-        if let Some(item) = cache.get(&key) {
-            let verdict = item.verdict.clone();
-            if verdict.allow
-                && verdict.confidence + f64::EPSILON >= crate::classifier::MIN_CONFIDENCE
-            {
-                apply_classifier_verdict(decision, &verdict);
-                return Some(ClassifierAuditPayload {
-                    decision: "allow".to_string(),
-                    confidence: verdict.confidence,
-                    reason: verdict.reason,
-                    model,
-                    cached: true,
-                    latency_ms: 0,
-                });
+        // Shadow reviews never read or write the allow cache: a cached allow
+        // must not hide a verdict the shadow run would have reached.
+        if review == ReviewMode::Enforce {
+            let mut cache = self.classifier_cache.lock().await;
+            cache.retain(|_, item| item.expires > now);
+            if let Some(item) = cache.get(&key) {
+                let verdict = item.verdict.clone();
+                if verdict.allow && verdict.confidence + f64::EPSILON >= min_confidence {
+                    apply_classifier_verdict(decision, &verdict);
+                    return Some(ClassifierAuditPayload {
+                        decision: "allow".to_string(),
+                        confidence: verdict.confidence,
+                        reason: verdict.reason,
+                        model,
+                        cached: true,
+                        latency_ms: 0,
+                        mode: review.as_str().to_string(),
+                        applied: true,
+                        shadow: false,
+                        evidence_chars: evidence.chars().count(),
+                    });
+                }
             }
+        } else {
+            self.classifier_cache.lock().await.clear();
         }
-        drop(cache);
 
         let prompt = crate::classifier::prompt(
             &crate::classifier::ClassifierInput {
@@ -866,33 +885,36 @@ impl Daemon {
                 args,
                 risk: &decision.risk,
                 intent: &intent,
+                evidence: &evidence,
             },
-            crate::classifier::MAX_CONTEXT_CHARS,
+            max_context,
         );
         let started = Instant::now();
         let provider = self.provider.load_full();
         let verdict = match tokio::time::timeout(
-            crate::classifier::TIMEOUT,
+            timeout,
             provider.stream_chat(&prompt, &route, &[], cancel, |_| {}, |_| {}),
         )
         .await
         {
-            Ok(Ok(completion)) => crate::classifier::parse_response(
-                &completion.text,
-                crate::classifier::MIN_CONFIDENCE,
-            ),
+            Ok(Ok(completion)) => {
+                crate::classifier::parse_response(&completion.text, min_confidence)
+            }
             Ok(Err(err)) => {
-                crate::classifier::ClassifierVerdict::ask(format!("classifier unavailable: {err}"))
+                crate::classifier::ClassifierVerdict::ask(format!("reviewer unavailable: {err}"))
             }
             Err(_) => crate::classifier::ClassifierVerdict::ask(format!(
-                "classifier timed out after {}s",
-                crate::classifier::TIMEOUT.as_secs()
+                "reviewer timed out after {}s",
+                timeout.as_secs()
             )),
         };
         let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        apply_classifier_verdict(decision, &verdict);
+        let applied = review == ReviewMode::Enforce;
+        if applied {
+            apply_classifier_verdict(decision, &verdict);
+        }
 
-        if verdict.allow {
+        if applied && verdict.allow {
             let mut cache = self.classifier_cache.lock().await;
             cache.retain(|_, item| item.expires > Instant::now());
             cache.insert(
@@ -913,6 +935,10 @@ impl Daemon {
             model,
             cached: false,
             latency_ms,
+            mode: review.as_str().to_string(),
+            applied,
+            shadow: review == ReviewMode::Shadow,
+            evidence_chars: evidence.chars().count(),
         })
     }
 
@@ -1442,6 +1468,67 @@ impl Daemon {
                 crate::log_error!("eixd: cannot remove spill dir {}: {err}", dir.display());
             }
         }
+    }
+
+    /// Handle `agent_message` / `stop_agent` from a tool call. The relationship
+    /// check is the authorization: an agent may talk to its parent, its children
+    /// and its siblings, and may stop only its own children.
+    pub(super) async fn agent_control(
+        self: &Arc<Self>,
+        session_id: &str,
+        tool: &str,
+        args: &Value,
+    ) -> Result<String> {
+        let target_id = args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .context("agent_id is required")?;
+        if target_id == session_id {
+            bail!("an agent cannot message or stop itself");
+        }
+        let sender = self.require_session(session_id)?;
+        let target = self.require_session(target_id)?;
+        if target.origin != SessionOrigin::Agent {
+            bail!("{target_id} is not a sub-agent session");
+        }
+        let sender_parent = sender.parent_id.as_deref();
+        let target_parent = target.parent_id.as_deref();
+        let is_child = target_parent == Some(sender.id.as_str());
+        let is_parent = Some(target.id.as_str()) == sender_parent;
+        let is_sibling = sender_parent.is_some() && sender_parent == target_parent;
+        match tool {
+            "stop_agent" if !is_child => {
+                bail!("only the agent that spawned {target_id} can stop it");
+            }
+            "agent_message" if !(is_child || is_parent || is_sibling) => {
+                bail!("{target_id} is not your parent, child or sibling agent");
+            }
+            _ => {}
+        }
+        if tool == "stop_agent" {
+            let stopped = self
+                .stop_agent(eix_core::AgentStopParams {
+                    agent_id: target_id.to_string(),
+                    reason: args
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+                .await?;
+            return Ok(json!({ "stopped": stopped.stopped }).to_string());
+        }
+        let message = args
+            .get("message")
+            .and_then(Value::as_str)
+            .context("message is required")?;
+        let result = self
+            .message_agent(eix_core::AgentMessageParams {
+                agent_id: target_id.to_string(),
+                message: message.to_string(),
+                from: Some(sender.id.clone()),
+            })
+            .await?;
+        Ok(json!({ "queued": result.queued }).to_string())
     }
 
     /// Ask the user one to three questions and block until they answer or the

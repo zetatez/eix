@@ -95,6 +95,9 @@ impl App {
         } else if self.cd_menu_open() {
             self.draw_cd_menu(frame, chunks[1]);
         }
+        if self.side.is_some() {
+            self.draw_side(frame, chunks[0]);
+        }
         if self.btw.is_some() {
             self.draw_btw(frame, chunks[0]);
         }

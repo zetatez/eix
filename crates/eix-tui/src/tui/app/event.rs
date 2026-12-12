@@ -881,6 +881,33 @@ impl App {
                 events,
                 has_more,
             } => self.history_page(session_id, events, has_more),
+            Event::Peeked {
+                session_id,
+                events,
+                has_more,
+                error,
+            } => {
+                let status = {
+                    let Some(side) = self
+                        .side
+                        .as_mut()
+                        .filter(|side| side.session_id == session_id)
+                    else {
+                        return;
+                    };
+                    side.loading = false;
+                    side.has_more = has_more;
+                    match error {
+                        Some(error) => format!("side view failed: {error}"),
+                        None => {
+                            side.events = events;
+                            side.scroll = 0;
+                            format!("side view · {}", side.title)
+                        }
+                    }
+                };
+                self.status = status;
+            }
             Event::Created(session) => {
                 self.creating = false;
                 let id = session.id.clone();
@@ -1590,10 +1617,20 @@ impl App {
                     None => self.goals.remove(&session_id).is_some(),
                 };
                 self.status = match goal {
-                    Some(goal) if goal.done => {
+                    Some(goal) if goal.status == eix_core::GoalStatus::Complete => {
                         format!("goal completed · {}", truncate(&goal.text, 80))
                     }
-                    Some(goal) => format!("goal · {}", truncate(&goal.text, 100)),
+                    Some(goal) => {
+                        let budget = goal
+                            .token_budget
+                            .map(|budget| format!(" · {}/{} tokens", goal.tokens_used, budget))
+                            .unwrap_or_default();
+                        format!(
+                            "goal {} · {}{budget}",
+                            goal.status.as_str(),
+                            truncate(&goal.text, 80)
+                        )
+                    }
                     // `/goal` with no argument is a query, so an empty answer
                     // means "none set", not "just cleared".
                     None if had_goal => "goal cleared".into(),
@@ -2058,6 +2095,77 @@ impl App {
                 {
                     if let Some(btw) = self.btw.as_mut() {
                         btw.scroll = btw.scroll.saturating_add(8);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // The side view is read-only and owns the keyboard while open.
+        if self.side.is_some() {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.side = None;
+                    self.status = "side view closed".into();
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.scroll = side.scroll.saturating_add(1);
+                    }
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.scroll = side.scroll.saturating_sub(1);
+                    }
+                }
+                KeyCode::PageDown => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.scroll = side.scroll.saturating_add(8);
+                    }
+                }
+                KeyCode::PageUp => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.scroll = side.scroll.saturating_sub(8);
+                    }
+                }
+                KeyCode::Char('g') => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.scroll = 0;
+                    }
+                }
+                KeyCode::Char('G') => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.scroll = usize::MAX;
+                    }
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') => {
+                    if let Some(side) = self.side.as_mut() {
+                        side.loading = true;
+                        let _ = tx.send(Command::Peek {
+                            session_id: side.session_id.clone(),
+                        });
+                        self.status = "refreshing side view…".into();
+                    }
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(side) = self.side.as_ref() {
+                        let text = side
+                            .events
+                            .iter()
+                            .rev()
+                            .find(|event| event.kind == EventKind::AssistantMessage)
+                            .and_then(|event| {
+                                event
+                                    .payload
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string)
+                            });
+                        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+                            self.pending_clipboard = Some(text);
+                            self.status = "copied side view answer".into();
+                        }
                     }
                 }
                 _ => {}

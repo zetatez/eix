@@ -33,6 +33,9 @@ impl Daemon {
         params: SubmitParams,
     ) -> Result<SubmitResult> {
         let session_id = params.session_id.clone();
+        // A prompt from a person is a fresh intent: the goal continuation
+        // guard starts over even when the daemon queued the prompt.
+        let _ = self.store.reset_goal_continuations(&session_id);
         if self.turns.lock().await.contains_key(&session_id) {
             return self.enqueue_prompt(params).await;
         }
@@ -50,6 +53,103 @@ impl Daemon {
                 }
             }
         }
+    }
+
+    /// Cancel a session's running turn and drop prompts queued behind it.
+    /// Returns true when something was actually cancelled or dropped, so a
+    /// caller can distinguish "stopped" from "was already idle".
+    pub(super) async fn cancel_turn(&self, session_id: &str) -> Result<bool> {
+        let flag = self.turns.lock().await.get(session_id).cloned();
+        // Cancelling also discards prompts queued behind the running turn, so
+        // the result reflects both.
+        let dropped = self.store.clear_queued(session_id)?;
+        let cancelled = flag.is_some() || dropped > 0;
+        if let Some(flag) = flag {
+            flag.cancel();
+        }
+        if dropped > 0 {
+            // Other clients may be showing "queued"; tell them the queue is
+            // gone instead of leaving them waiting.
+            self.emit_value(
+                "prompt.cancelled",
+                json!({
+                    "session_id": session_id,
+                    "dropped": dropped,
+                }),
+            );
+        }
+        // Unblock a turn waiting on approval; it will notice the flag. Both the
+        // visible card and any queued sub-agent requests are dropped, so a
+        // cancelled turn cannot leave a child waiting.
+        self.clear_approvals(session_id, "turn cancelled").await;
+        // Drop a pending question; the waiting tool sees a closed channel and
+        // reports that the user did not answer.
+        self.inputs.lock().await.remove(session_id);
+        Ok(cancelled)
+    }
+
+    /// Send a message to a sub-agent session. The message is tagged with its
+    /// sender so the child can tell it apart from a person typing, and it goes
+    /// through the normal queue so a busy turn folds it in instead of racing
+    /// the model.
+    pub(super) async fn message_agent(
+        self: &Arc<Self>,
+        params: eix_core::AgentMessageParams,
+    ) -> Result<eix_core::AgentMessageResult> {
+        let target = self.require_session(&params.agent_id)?;
+        if target.origin != SessionOrigin::Agent {
+            return Err(rpc(
+                "invalid_params",
+                "agent.message targets a sub-agent session, not a regular session",
+            ));
+        }
+        let message = params.message.trim();
+        if message.is_empty() {
+            return Err(rpc("invalid_params", "message must not be empty"));
+        }
+        let text = format!(
+            "<agent-message from=\"{}\">\n{message}\n</agent-message>",
+            params.from.as_deref().unwrap_or("client")
+        );
+        let result = self
+            .submit_or_queue(SubmitParams {
+                session_id: params.agent_id,
+                text,
+                images: Vec::new(),
+                origin: Some("agent".into()),
+            })
+            .await?;
+        Ok(eix_core::AgentMessageResult {
+            queued: result.queued,
+        })
+    }
+
+    /// Stop one sub-agent. The session must really be an agent: `agent.stop` is
+    /// the explicit sibling of `prompt.cancel`, not a way to stop a person's
+    /// session through an agent-shaped API.
+    pub(super) async fn stop_agent(
+        &self,
+        params: eix_core::AgentStopParams,
+    ) -> Result<eix_core::AgentStopResult> {
+        let target = self.require_session(&params.agent_id)?;
+        if target.origin != SessionOrigin::Agent {
+            return Err(rpc(
+                "invalid_params",
+                "agent.stop targets a sub-agent session, not a regular session",
+            ));
+        }
+        let stopped = self.cancel_turn(&params.agent_id).await?;
+        if stopped {
+            self.emit_value(
+                "agent.stopped",
+                json!({
+                    "session_id": target.parent_id,
+                    "agent_id": params.agent_id,
+                    "reason": params.reason,
+                }),
+            );
+        }
+        Ok(eix_core::AgentStopResult { stopped })
     }
 
     pub(super) async fn enqueue_prompt(

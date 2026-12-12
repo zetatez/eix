@@ -28,7 +28,7 @@ Implemented:
 | Lifecycle | `disabled` / `starting` / `ready` / `degraded` / `failed` / `stopped`; three consecutive backend failures enter `degraded` and one success restores `ready`; `lazy` startup, backoff restart, and config-diff reload |
 | Dependencies | Manifest `inject = ["other"]`; providers start first, dependents stop first, a cycle is reported at load time, and a plugin whose dependency is not running stays stopped with the reason on its status row. `provides` plus `isolate` let a realm substitute the provider of a key |
 | Host API | `host.log/info/ping`, `storage.*`, `fs.*`, `net.request`, `secrets.get`, `session.*`, `ui.*`, `notify`, `rpc.call`, `blob.*`, `job.*` |
-| Hooks | `tool.before` / `tool.after` / `prompt.build` / `turn.stop` / `turn.end`, ordered by priority then plugin name |
+| Hooks | `tool.before` / `tool.after` / `prompt.build` / `turn.start` / `turn.stop` / `turn.end` / `compact.before` / `compact.after` / `session.start` / `context.section` / `agent.spawn` / `agent.complete` / `goal.complete`, ordered by priority then plugin name |
 | Action commands | `action` in a manifest or runtime `commands`; the host calls `commands/run`, which may return a prompt or text output |
 | Declarative plugins | A package containing only `[[contributes.commands]]` never starts a process |
 | Tool results | Content blocks (text/image/resource/diff/json) plus `structured` and `is_error` |
@@ -63,7 +63,8 @@ Solved in this kernel:
 
 Solved in later milestones:
 
-4. Hooks: `tool.before` / `tool.after` / `prompt.build` / `turn.stop` / `turn.end` are wired into the turn
+4. Hooks: `tool.before` / `tool.after` / `prompt.build` / `turn.start` / `turn.stop` / `turn.end` and the
+   contributor/agent/goal notifications are wired into the turn
   and tool pipelines.
 5. UI contributions: `panel` / `status` / `picker`, `host.notify`, the `UiNode` view tree, and
  `ui.render` / `ui.action` / `ui.pick` are wired into the TUI.
@@ -526,7 +527,11 @@ never mixed.
 | `tool.after` | After the tool ran, before the result is recorded | Replace the tool output with `output` | Log the error and continue |
 | `prompt.build` | After the user submits, before the event is written | Replace the user message with `prompt` | Log the error and continue |
 | `turn.stop` | After the model's final answer, before the turn completes | Return `block` to prevent completion; `reason` becomes a reminder for the next round | `on_error` = `allow` / `deny` / `ignore`; `deny` counts as blocking |
+| `turn.start` | Before the first model round of a turn | Read-only notification | Log the error and continue |
 | `turn.end` | After the turn succeeds or fails | Read-only notification, sent as a `hooks/run` request | Log the error and continue |
+| `context.section` | While building the request context | Return `section` (or `text`) to add a bounded block after history | Log the error and continue |
+| `agent.spawn` / `agent.complete` | When a sub-agent starts or finishes | Read-only notification | Log the error and continue |
+| `goal.complete` | When the session goal is marked complete | Read-only notification | Log the error and continue |
 
 Hooks are declared in `initialize.hooks`, and a non-empty declaration requires the `hooks`
 capability:

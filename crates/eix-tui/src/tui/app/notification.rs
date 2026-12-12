@@ -209,6 +209,29 @@ impl App {
                     self.upsert_session(session, false);
                 }
             }
+            "goal.updated" => {
+                if let Some(session_id) = notification
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                {
+                    let goal = notification
+                        .params
+                        .get("goal")
+                        .filter(|value| !value.is_null())
+                        .and_then(|value| {
+                            serde_json::from_value::<eix_core::Goal>(value.clone()).ok()
+                        });
+                    match goal {
+                        Some(goal) => {
+                            self.goals.insert(session_id.to_string(), goal);
+                        }
+                        None => {
+                            self.goals.remove(session_id);
+                        }
+                    }
+                }
+            }
             "turn.started" => {
                 // The daemon queue starts the next turn without a submit RPC,
                 // so adopt its id here; otherwise the stream stays keyed on
@@ -561,6 +584,14 @@ impl App {
                             format!("sub-agent {} failed", params.name)
                         };
                     }
+                }
+            }
+            "agent.stopped" => {
+                if let Ok(params) =
+                    serde_json::from_value::<AgentStoppedParams>(notification.params)
+                {
+                    let label = params.reason.unwrap_or_else(|| "stopped by request".into());
+                    self.status = format!("sub-agent {}: {label}", params.agent_id);
                 }
             }
             "agent.lock" => {

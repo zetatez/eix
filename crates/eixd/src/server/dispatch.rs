@@ -1612,6 +1612,13 @@ impl Daemon {
                 self.require_session(&params.session_id)?;
                 if params.clear {
                     self.store.clear_goal(&params.session_id)?;
+                    self.emit_value(
+                        "goal.updated",
+                        serde_json::json!({
+                            "session_id": &params.session_id,
+                            "goal": null,
+                        }),
+                    );
                     return Ok(serde_json::to_value(GoalResult { goal: None })?);
                 }
                 if let Some(text) = params.text.as_deref() {
@@ -1621,12 +1628,37 @@ impl Daemon {
                     }
                     self.store.set_goal(&params.session_id, text)?;
                 }
-                if let Some(done) = params.done {
+                if let Some(status) = params.status {
+                    self.store.set_goal_status(&params.session_id, status)?;
+                } else if let Some(done) = params.done {
                     self.store.set_goal_done(&params.session_id, done)?;
                 }
-                Ok(serde_json::to_value(GoalResult {
-                    goal: self.store.goal(&params.session_id)?,
-                })?)
+                if let Some(budget) = params.token_budget {
+                    if budget < 0 {
+                        return Err(rpc(
+                            "invalid_params",
+                            "goal token budget must not be negative",
+                        ));
+                    }
+                    self.store
+                        .set_goal_budget(&params.session_id, Some(budget))?;
+                }
+                if params.reset_usage {
+                    self.store.reset_goal_usage(&params.session_id)?;
+                }
+                let goal = self.store.goal(&params.session_id)?;
+                let completed = goal
+                    .as_ref()
+                    .is_some_and(|goal| goal.status == eix_core::GoalStatus::Complete);
+                let payload = serde_json::json!({
+                    "session_id": &params.session_id,
+                    "goal": goal.clone(),
+                });
+                self.emit_value("goal.updated", payload.clone());
+                if completed {
+                    self.plugins.run_notice("goal.complete", payload).await;
+                }
+                Ok(serde_json::to_value(GoalResult { goal })?)
             }
             "schedule.list" => {
                 let params: ScheduleListParams = parse_params(request.params.clone())?;
@@ -1749,34 +1781,18 @@ impl Daemon {
             }
             "prompt.cancel" => {
                 let params: SessionRef = parse_params(request.params.clone())?;
-                let flag = self.turns.lock().await.get(&params.session_id).cloned();
-                // Cancelling also discards prompts queued behind the running
-                // turn, so `cancelled` reflects both.
-                let dropped = self.store.clear_queued(&params.session_id)?;
-                let cancelled = flag.is_some() || dropped > 0;
-                if let Some(flag) = flag {
-                    flag.cancel();
-                }
-                if dropped > 0 {
-                    // Other clients may be showing "queued"; tell them the
-                    // queue is gone instead of leaving them waiting.
-                    self.emit_value(
-                        "prompt.cancelled",
-                        json!({
-                            "session_id": params.session_id,
-                            "dropped": dropped,
-                        }),
-                    );
-                }
-                // Unblock a turn waiting on approval; it will notice the flag.
-                // Both the visible card and any queued sub-agent requests are
-                // dropped, so a cancelled turn cannot leave a child waiting.
-                self.clear_approvals(&params.session_id, "turn cancelled")
-                    .await;
-                // Drop a pending question; the waiting tool sees a closed
-                // channel and reports that the user did not answer.
-                self.inputs.lock().await.remove(&params.session_id);
+                let cancelled = self.cancel_turn(&params.session_id).await?;
                 Ok(serde_json::to_value(CancelResult { cancelled })?)
+            }
+            "agent.message" => {
+                let params: AgentMessageParams = parse_params(request.params.clone())?;
+                let result = self.message_agent(params).await?;
+                Ok(serde_json::to_value(result)?)
+            }
+            "agent.stop" => {
+                let params: AgentStopParams = parse_params(request.params.clone())?;
+                let result = self.stop_agent(params).await?;
+                Ok(serde_json::to_value(result)?)
             }
             "approval.list" => {
                 let params: ApprovalListParams = parse_params(request.params.clone())?;

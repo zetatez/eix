@@ -1,8 +1,31 @@
 use super::*;
 
+/// Consecutive automatic continuations allowed for one goal before the daemon
+/// pauses it. A user prompt resets the counter, so long-lived goals keep
+/// working without letting a confused model loop forever.
+const MAX_GOAL_CONTINUATIONS: i64 = 8;
+
 enum TurnOutcome {
     Completed(String),
     Cancelled,
+}
+
+fn goal_continuation_prompt(goal: &eix_core::Goal) -> String {
+    let remaining = goal
+        .token_budget
+        .map(|budget| {
+            format!(
+                "\nToken budget remaining: {}",
+                (budget - goal.tokens_used).max(0)
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        "<goal-continuation>\nThe session goal is still active. Take the next concrete step \
+         toward it, verify the result, and stop when it is complete, blocked, or needs a user \
+         decision. Do not invent unrelated work.\n\nObjective:\n{}{}\n</goal-continuation>",
+        goal.text, remaining
+    )
 }
 
 impl Daemon {
@@ -168,6 +191,18 @@ impl Daemon {
         // model actually needs into a later request instead of paying for every
         // schema on every round. Sub-agents search only the optional built-ins;
         // MCP and plugin schemas stay out of their catalog.
+        self.plugins
+            .run_notice(
+                "turn.start",
+                json!({
+                    "session_id": &session_id,
+                    "turn_id": &turn_id,
+                    "workspace": session.as_ref().map(|session| session.cwd.clone()),
+                    "mode": mode.as_str(),
+                    "agent": sub_agent,
+                }),
+            )
+            .await;
         match self
             .run_turn_inner(&session_id, &turn_id, &cancel, &definitions, None)
             .await
@@ -206,6 +241,151 @@ impl Daemon {
         tokio::spawn(async move {
             daemon.maybe_auto_name_session(&name_session).await;
         });
+    }
+
+    /// Account a finished turn against its goal and, when persistent mode is
+    /// on, queue one bounded continuation. The continuation is skipped when
+    /// the turn did no tool work: a text-only final answer is the model's way
+    /// of saying it is done, and looping it would only burn budget.
+    /// Re-arm active goals after a daemon restart. A goal that was mid-run when
+    /// the daemon died keeps its objective and usage; the next continuation
+    /// starts from the persisted state instead of silently disappearing.
+    pub(super) fn resume_goals(self: &Arc<Self>) {
+        if !self.config.load().provider_runtime.persistent_mode {
+            return;
+        }
+        let goals = match self.store.continuable_goals() {
+            Ok(goals) => goals,
+            Err(err) => {
+                crate::log_error!(
+                    "eixd: cannot read goals to resume: {}",
+                    redact(&format!("{err:#}"))
+                );
+                return;
+            }
+        };
+        for (session_id, goal) in goals {
+            let Ok(session) = self.require_session(&session_id) else {
+                continue;
+            };
+            if session.archived || !goal.may_continue() {
+                continue;
+            }
+            if self
+                .store
+                .list_queued(&session_id)
+                .map(|queued| !queued.is_empty())
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            let count = match self.store.bump_goal_continuation(&session_id) {
+                Ok(count) => count,
+                Err(_) => continue,
+            };
+            if count > MAX_GOAL_CONTINUATIONS {
+                let _ = self
+                    .store
+                    .set_goal_status(&session_id, eix_core::GoalStatus::Paused);
+                continue;
+            }
+            if self
+                .store
+                .push_queued(&session_id, &goal_continuation_prompt(&goal), &[], false)
+                .is_ok()
+            {
+                let daemon = Arc::clone(self);
+                let id = session_id.clone();
+                tokio::spawn(async move {
+                    daemon.pump_queued(&id).await;
+                });
+            }
+        }
+    }
+
+    /// Publish the current goal so attached clients do not have to poll.
+    fn emit_goal(&self, session_id: &str) {
+        if let Ok(Some(goal)) = self.store.goal(session_id) {
+            self.emit_value(
+                "goal.updated",
+                json!({ "session_id": session_id, "goal": goal }),
+            );
+        }
+    }
+
+    async fn account_goal_turn(
+        &self,
+        session: &Session,
+        tokens: u64,
+        duration_ms: u64,
+        tool_calls: usize,
+    ) {
+        let Ok(Some(goal)) = self.store.goal(&session.id) else {
+            return;
+        };
+        if !goal.is_open() {
+            return;
+        }
+        let seconds = (duration_ms / 1_000) as i64;
+        if let Err(err) = self
+            .store
+            .add_goal_usage(&session.id, tokens as i64, seconds)
+        {
+            crate::log_warn!(
+                "eixd: cannot account goal usage for {}: {err:#}",
+                session.id
+            );
+            return;
+        }
+        self.emit_goal(&session.id);
+        let config = self.config.load();
+        if session.origin == SessionOrigin::Agent
+            || session.archived
+            || !config.provider_runtime.persistent_mode
+            || tool_calls == 0
+        {
+            return;
+        }
+        let Ok(Some(goal)) = self.store.goal(&session.id) else {
+            return;
+        };
+        if !goal.may_continue() {
+            return;
+        }
+        // A user prompt already waiting means the next turn is theirs; do not
+        // append an automatic continuation behind it.
+        if self
+            .store
+            .list_queued(&session.id)
+            .map(|queued| !queued.is_empty())
+            .unwrap_or(false)
+        {
+            return;
+        }
+        let count = match self.store.bump_goal_continuation(&session.id) {
+            Ok(count) => count,
+            Err(err) => {
+                crate::log_warn!(
+                    "eixd: cannot count a goal continuation for {}: {err:#}",
+                    session.id
+                );
+                return;
+            }
+        };
+        if count > MAX_GOAL_CONTINUATIONS {
+            let _ = self
+                .store
+                .set_goal_status(&session.id, eix_core::GoalStatus::Paused);
+            self.emit_goal(&session.id);
+            return;
+        }
+        let prompt = goal_continuation_prompt(&goal);
+        if let Err(err) = self.store.push_queued(&session.id, &prompt, &[], false) {
+            crate::log_warn!(
+                "eixd: cannot queue a goal continuation for {}: {err:#}",
+                session.id
+            );
+        }
     }
 
     /// The model for an automatic planning pass, when one is configured.
@@ -1232,6 +1412,8 @@ impl Daemon {
                     "duration_ms": duration_ms,
                     "rounds": round + 1,
                 }));
+                self.account_goal_turn(&session, turn_tokens, duration_ms, tool_calls_run)
+                    .await;
                 return Ok(TurnOutcome::Completed(final_text));
             }
 
@@ -2134,16 +2316,15 @@ impl Daemon {
             .lock()
             .await
             .insert(child.id.clone(), Arc::clone(&child_cancel));
-        self.emit_value(
-            "agent.spawned",
-            json!({
-                "session_id": parent.id,
-                "agent_id": child.id,
-                "call_id": parent_call_id,
-                "name": child.name,
-                "parent_turn_id": parent_turn,
-            }),
-        );
+        let spawned = json!({
+            "session_id": parent.id,
+            "agent_id": child.id,
+            "call_id": parent_call_id,
+            "name": child.name,
+            "parent_turn_id": parent_turn,
+        });
+        self.emit_value("agent.spawned", spawned.clone());
+        self.plugins.run_notice("agent.spawn", spawned).await;
 
         // Cancelling the parent must also stop the child. The watcher keeps the
         // child's own `turns` entry authoritative, so `prompt.cancel` on the
@@ -2205,17 +2386,16 @@ impl Daemon {
                 } else {
                     cap_text(trimmed, self.config.load().tools.max_output_bytes)
                 };
-                self.emit_value(
-                    "agent.completed",
-                    json!({
-                        "session_id": parent.id,
-                        "agent_id": child.id,
-                        "call_id": parent_call_id,
-                        "name": child.name,
-                        "ok": true,
-                        "result": body.clone(),
-                    }),
-                );
+                let completed = json!({
+                    "session_id": parent.id,
+                    "agent_id": child.id,
+                    "call_id": parent_call_id,
+                    "name": child.name,
+                    "ok": true,
+                    "result": body.clone(),
+                });
+                self.emit_value("agent.completed", completed.clone());
+                self.plugins.run_notice("agent.complete", completed).await;
                 let mut output = format!(
                     "<subagent_result agent=\"{}\" status=\"{}\">\n{}\n</subagent_result>",
                     child.name,
@@ -2229,17 +2409,16 @@ impl Daemon {
             }
             Err(err) => {
                 let message = format!("{err:#}");
-                self.emit_value(
-                    "agent.completed",
-                    json!({
-                        "session_id": parent.id,
-                        "agent_id": child.id,
-                        "call_id": parent_call_id,
-                        "name": child.name,
-                        "ok": false,
-                        "error": message,
-                    }),
-                );
+                let failed = json!({
+                    "session_id": parent.id,
+                    "agent_id": child.id,
+                    "call_id": parent_call_id,
+                    "name": child.name,
+                    "ok": false,
+                    "error": message.clone(),
+                });
+                self.emit_value("agent.completed", failed.clone());
+                self.plugins.run_notice("agent.complete", failed).await;
                 match staged {
                     // The note is still worth reporting: the child may have
                     // staged it before failing, and the parent can keep it.

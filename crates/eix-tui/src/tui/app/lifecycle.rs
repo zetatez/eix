@@ -174,6 +174,7 @@ impl App {
             cmdline_history_index: None,
             cmdline_history_draft: String::new(),
             btw: None,
+            side: None,
             git_changes: git_changes::GitChanges::default(),
             git_changes_scan: None,
             git_changes_scanned_at: None,
