@@ -751,16 +751,14 @@ impl App {
             .border_style(border_style)
             .title_style(title_style);
         let pane_inner = block.inner(area);
-        // Suppress an unfocused pane's body one step. The style goes on the
-        // lines, not on `Paragraph::style`: patching the whole paragraph area
-        // would paint DIM over the border and title as well, and the title has
-        // to stay readable. Patching lines is allocation-free and leaves the
-        // body's indent and columns exactly where they were.
+        // Suppress an unfocused pane's body one step. Each span is blended in
+        // place, not just the line, because a span's own `fg` wins over the
+        // line style and used to stay at full contrast beside grey runs. The
+        // work stays per line: a paragraph-wide style would paint DIM over
+        // the border and title as well, and the title has to stay readable.
         if !focused {
-            let dim =
-                crate::tui::widgets::blocks::pane_body_style(false, theme.normal, theme.comment);
             for line in lines.iter_mut() {
-                line.style = line.style.patch(dim);
+                crate::tui::widgets::blocks::suppress_line(line, theme);
             }
         }
         let mut paragraph = Paragraph::new(lines).block(block);
