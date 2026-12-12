@@ -1090,6 +1090,8 @@ normal 模式下的 `:` 命令行接受同样的命令名（不带 `/`），并�
 | `/clear` | 清空模型上下文（更早的 turn 仍留在转录和事件日志里，只是不再发给模型） |
 | `/compact` | 无参数，异步让模型压缩当前会话，用摘要替换历史；生成的 summary 在对话中显示 |
 | `/btw <question>` | 用一次性上下文回答旁支问题；不写入事件日志，也不进入主对话；`Esc` 关闭 |
+| `/side [session-id\|off]` | 在浮层里只读查看某个子 agent 的转录（省略 id 时取当前 session 最近的子 agent）；`j/k` 滚动、`r` 刷新、`C-c` 复制最后一条回答、`Esc` 关闭 |
+| `/copy [all]` | 把最后一条回答（或 `all`：整段转录）复制到剪贴板 |
 | `/cd [path]` | 切换当前 session 的 cwd（支持 `~` 和相对路径）；输入路径前缀时列出匹配的子目录，`Tab` 补全、`Enter` 切换；省略时显示当前路径 |
 | `/init` | 生成一份 AGENTS.md 初始化 prompt，放进输入框供你审阅后再发送 |
 | `/sessions` | 打开 session picker：已打开的 session 直接聚焦，否则开新 pane |
@@ -1157,6 +1159,8 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 | `web_fetch` | 抓取 http(s) URL 并转成纯文本（HTML 去标签，约 100 KB 上限） | 默认放行（只读 GET）；配置 `network_allow` 后只放行命中域名 |
 | `web_search` | DuckDuckGo HTML 搜索，返回标题和链接（无需 API key） | 默认放行；配置 `network_allow` 时需包含 `duckduckgo.com` |
 | `spawn_agent` | 起一个子 agent 并发处理独立任务，可用 `agent` 指定自定义 agent；子 agent 与父 session 共享工作区，写操作串行化，需要审批时显示在父 session 的卡片上并标注子 agent 名字 | 自动放行（子 agent 的写/询问由父 session 审批） |
+| `agent_message` | 给相关的子 agent 发一条消息（父 ↔ 子、同父兄弟）；以 `<agent-message from=…>` 形式进入对方的 prompt 队列，忙碌的 turn 在下一步折入 | 自动放行（只允许父子/兄弟关系） |
+| `stop_agent` | 停止自己创建的子 agent：取消其运行中的 turn 并丢弃排队消息；已返回的结果不受影响 | 自动放行（只能停自己的子 agent） |
 | `request_user_input` | 1-3 个问题，每题 2-3 个互斥选项；TUI 每问一个 tab，客户端自动追加 Other 自由输入 | 交互，不修改文件 |
 | `tool_search` | 用 BM25 在 MCP / 插件 / 可选内置工具里检索，命中的 schema 加入本 turn 后续请求；plan 不可见；sub-agent 只检索可选内置工具 | 自动放行（只读元数据） |
 | `mcp__*` | MCP server 暴露的工具 | 默认询问；已注册的只读类工具（`get_*` / `list_*` / `read_*` / `search_*`）自动放行；resource/prompt 只读 |

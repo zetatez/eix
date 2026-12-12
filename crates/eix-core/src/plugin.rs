@@ -959,11 +959,16 @@ pub const PLUGIN_HOOK_POINTS: &[&str] = &[
     "tool.before",
     "tool.after",
     "prompt.build",
+    "turn.start",
     "turn.stop",
     "turn.end",
     "compact.before",
     "compact.after",
     "session.start",
+    "context.section",
+    "agent.spawn",
+    "agent.complete",
+    "goal.complete",
 ];
 
 /// UI surfaces the host knows how to render.

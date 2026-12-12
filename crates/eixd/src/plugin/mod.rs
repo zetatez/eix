@@ -10,6 +10,7 @@
 
 mod backend;
 mod client;
+mod command_hook;
 mod disposal;
 mod dylib;
 mod host_api;
@@ -42,7 +43,8 @@ use tokio::sync::{broadcast, mpsc, Mutex};
 use crate::store::Store;
 use crate::tools::ToolOutcome;
 
-use backend::ExtensionBackend;
+use backend::{BackendFuture, ExtensionBackend};
+use command_hook::CommandHookBackend;
 use disposal::Disposal;
 use host_api::RpcCallRequest;
 
@@ -57,6 +59,9 @@ const MAX_SETTINGS_SCHEMA: usize = 256 * 1024;
 /// A plugin that returns a normal tool `is_error` result is not counted: only
 /// transport/protocol failures mean the backend itself is unhealthy.
 const DEGRADED_AFTER_FAILURES: u32 = 3;
+/// Synthetic backend name prefix for `[[hooks]]` entries. Invalid as a plugin
+/// name (colons are rejected), so a real plugin cannot shadow one.
+const CONFIG_HOOK_PREFIX: &str = "config-hook:";
 
 #[derive(Debug, Clone)]
 struct PluginEvent {
@@ -425,6 +430,10 @@ impl PluginManager {
                 return;
             }
         };
+
+        // Config hooks are declarative and live outside `plugins`, so they are
+        // reconciled here instead of in the plugin tree.
+        self.sync_config_hooks(&config.hooks).await;
 
         // Reconciliation key (§5.2.1) is the entry `id`, not its name, so a
         // rename stays one entry moving instead of an unrelated removal and
@@ -1155,6 +1164,48 @@ impl PluginManager {
     async fn refresh_has_hooks(&self) {
         let has_hooks = !self.hooks.lock().await.is_empty();
         self.has_hooks.store(has_hooks, Ordering::Relaxed);
+    }
+
+    /// Reconcile the `[[hooks]]` array from the trusted config. Each entry gets
+    /// a synthetic plugin name so it shares the plugin hook registry, ordering
+    /// and error handling; the name is not a valid plugin name, so it cannot
+    /// collide with a real extension.
+    async fn sync_config_hooks(&self, hooks: &[eix_core::HookConfig]) {
+        {
+            let mut registry = self.hooks.lock().await;
+            registry.retain(|hook| !hook.plugin.starts_with(CONFIG_HOOK_PREFIX));
+        }
+        {
+            let mut backends = self.backends.lock().await;
+            backends.retain(|name, _| !name.starts_with(CONFIG_HOOK_PREFIX));
+        }
+        if !hooks.is_empty() {
+            let mut registry = self.hooks.lock().await;
+            let mut backends = self.backends.lock().await;
+            for (index, hook) in hooks.iter().enumerate() {
+                let name = format!("{CONFIG_HOOK_PREFIX}{index}");
+                let on_error = match hook.on_error.trim() {
+                    "" => "allow",
+                    other => other,
+                };
+                registry.push(HookRef {
+                    plugin: name.clone(),
+                    point: hook.point.clone(),
+                    priority: hook.priority,
+                    timeout: (hook.timeout_ms > 0).then(|| Duration::from_millis(hook.timeout_ms)),
+                    on_error: on_error.to_string(),
+                });
+                backends.insert(
+                    name.clone(),
+                    Arc::new(CommandHookBackend::new(
+                        name,
+                        hook.command.clone(),
+                        hook.args.clone(),
+                    )),
+                );
+            }
+        }
+        self.refresh_has_hooks().await;
     }
 
     async fn check_tool_conflicts(&self, tools: &[ToolRef]) -> Result<()> {
@@ -2218,6 +2269,82 @@ impl PluginManager {
             schema: status.settings_schema,
             values,
         })
+    }
+
+    /// Run a notification-only hook point. The result cannot change the turn;
+    /// failures are logged (and counted) so a broken observer is visible without
+    /// failing the work it was watching.
+    pub async fn run_notice(&self, point: &str, payload: Value) {
+        if !self.has_hooks.load(Ordering::Relaxed) {
+            return;
+        }
+        for hook in self.hook_refs(point).await {
+            let Some(backend) = self.hook_backend(&hook).await else {
+                continue;
+            };
+            match call_hook(&backend, &hook, payload.clone()).await {
+                Ok(_) => self.record_result(&hook.plugin, true, None).await,
+                Err(err) => {
+                    let message = redact(&format!("{err:#}"));
+                    crate::log_error!(
+                        "eixd: plugin {} hook {point} failed: {message}",
+                        hook.plugin
+                    );
+                    self.record_result(&hook.plugin, false, Some(&message))
+                        .await;
+                }
+            }
+        }
+    }
+
+    /// Run `context.section` hooks and collect their contributed context text.
+    /// This is the contributor extension point: a plugin can add a prompt
+    /// section without advertising tools or owning a turn. Text only, so it
+    /// cannot widen permissions.
+    pub async fn run_context_sections(
+        &self,
+        session_id: &str,
+        mode: &str,
+        cwd: &Path,
+    ) -> Vec<String> {
+        if !self.has_hooks.load(Ordering::Relaxed) {
+            return Vec::new();
+        }
+        let mut sections = Vec::new();
+        for hook in self.hook_refs("context.section").await {
+            let Some(backend) = self.hook_backend(&hook).await else {
+                continue;
+            };
+            let request = serde_json::json!({
+                "point": "context.section",
+                "session_id": session_id,
+                "mode": mode,
+                "workspace": cwd,
+            });
+            match call_hook(&backend, &hook, request).await {
+                Ok(value) => {
+                    self.record_result(&hook.plugin, true, None).await;
+                    let text = value
+                        .get("section")
+                        .or_else(|| value.get("text"))
+                        .or_else(|| value.get("content"))
+                        .and_then(Value::as_str);
+                    if let Some(text) = text.map(str::trim).filter(|text| !text.is_empty()) {
+                        sections.push(format!("{}: {text}", hook.plugin));
+                    }
+                }
+                Err(err) => {
+                    let message = redact(&format!("{err:#}"));
+                    crate::log_error!(
+                        "eixd: plugin {} hook context.section failed: {message}",
+                        hook.plugin
+                    );
+                    self.record_result(&hook.plugin, false, Some(&message))
+                        .await;
+                }
+            }
+        }
+        sections
     }
 
     /// Run `tool.before` hooks. Returns a denial reason when a hook vetoes the
@@ -4071,6 +4198,50 @@ mod tests {
                 settings_schema: None,
             },
         );
+    }
+
+    #[test]
+    fn config_hooks_run_commands_in_priority_order() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let manager = test_manager();
+            let log = std::env::temp_dir().join(format!(
+                "eix-hook-order-{}-{}.log",
+                std::process::id(),
+                eix_core::now_ms()
+            ));
+            let _ = std::fs::remove_file(&log);
+            let hook = |priority: i32, tag: &str| eix_core::HookConfig {
+                point: "turn.start".into(),
+                command: "sh".into(),
+                args: vec![
+                    "-c".into(),
+                    "cat >/dev/null; printf '%s\\n' \"$1\" >> \"$2\"; echo '{}'".into(),
+                    "sh".into(),
+                    tag.into(),
+                    log.display().to_string(),
+                ],
+                priority,
+                timeout_ms: 5_000,
+                on_error: "allow".into(),
+            };
+            manager
+                .sync_config_hooks(&[hook(20, "second"), hook(10, "first")])
+                .await;
+            assert!(manager.has_hooks.load(Ordering::Relaxed));
+
+            manager
+                .run_notice("turn.start", serde_json::json!({"session_id": "s1"}))
+                .await;
+            let text = std::fs::read_to_string(&log).expect("hooks wrote their order");
+            assert_eq!(text, "first\nsecond\n");
+            let _ = std::fs::remove_file(&log);
+
+            // Reloading with an empty list withdraws both command hooks.
+            manager.sync_config_hooks(&[]).await;
+            assert!(!manager.has_hooks.load(Ordering::Relaxed));
+            assert!(manager.backends.lock().await.is_empty());
+        });
     }
 
     #[test]

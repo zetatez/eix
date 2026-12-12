@@ -74,6 +74,9 @@ pub struct Config {
     /// Out-of-process extensions. Only the global config may add plugins;
     /// project layers are sanitized before merge.
     pub plugins: BTreeMap<String, crate::plugin::PluginConfig>,
+    /// Executable hooks declared by the trusted config. Project layers may not
+    /// add them: they run arbitrary commands.
+    pub hooks: Vec<HookConfig>,
     /// Prompt image limits and blob retention.
     pub images: ImagesConfig,
     /// How long idle sessions, their snapshots and their logs are kept.
@@ -144,6 +147,7 @@ impl Default for Config {
             model_roles: ModelRolesConfig::default(),
             mcp: McpConfig::default(),
             plugins: BTreeMap::new(),
+            hooks: Vec::new(),
             images: ImagesConfig::default(),
             retention: RetentionConfig::default(),
             projects: ProjectsConfig::default(),
@@ -427,6 +431,32 @@ impl ApprovalPolicy {
             Self::Auto => "auto",
             Self::Ask => "ask",
             Self::Deny => "deny",
+        }
+    }
+}
+
+/// How the daemon uses the approval reviewer model for an unruled `ask` in
+/// `auto` mode. The reviewer never widens the workspace boundary and can only
+/// turn `ask` into `allow`; every failure stays a prompt.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewMode {
+    /// Do not call the reviewer; every eligible ask stays manual.
+    Off,
+    /// Call the reviewer and record its verdict without changing the decision.
+    /// Useful for tuning prompts and thresholds against real traffic.
+    Shadow,
+    /// Apply a confident `allow`; everything else keeps the manual card.
+    #[default]
+    Enforce,
+}
+
+impl ReviewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::Enforce => "enforce",
         }
     }
 }
@@ -816,6 +846,39 @@ pub fn subagent_concurrency_supported(value: usize) -> bool {
     SUBAGENT_CONCURRENCY_OPTIONS.contains(&value)
 }
 
+/// One executable hook declared in the trusted config instead of by a plugin.
+/// The command receives the hook payload as one JSON object on stdin and may
+/// answer with a JSON object on stdout, using the same vocabulary as a plugin
+/// hook at that point. A missing or empty stdout answer counts as "no opinion".
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HookConfig {
+    /// One of `eix_core::plugin::PLUGIN_HOOK_POINTS`.
+    pub point: String,
+    pub command: String,
+    pub args: Vec<String>,
+    /// Lower runs first; equal priorities run in declaration order.
+    pub priority: i32,
+    /// `0` uses the plugin host's default request timeout.
+    pub timeout_ms: u64,
+    /// `allow` (keep going), `deny` (veto at points that can veto) or
+    /// `ignore` (drop the failure).
+    pub on_error: String,
+}
+
+impl Default for HookConfig {
+    fn default() -> Self {
+        Self {
+            point: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            priority: 100,
+            timeout_ms: 10_000,
+            on_error: "allow".into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolsConfig {
@@ -836,6 +899,19 @@ pub struct ToolsConfig {
     /// Whether a request the session mode would auto-allow still needs a human.
     /// `auto` (the default) leaves the mode in charge.
     pub approval: ApprovalPolicy,
+    /// Whether the approval reviewer runs for an eligible unruled ask in
+    /// `auto` mode. `enforce` preserves the historical classifier behaviour.
+    pub review: ReviewMode,
+    /// Model used for approval review. `None` follows the session's background
+    /// (execute) model.
+    pub review_model: Option<String>,
+    /// Wall-clock limit for one review request.
+    pub review_timeout_secs: u64,
+    /// Minimum confidence before a review `allow` is applied.
+    pub review_min_confidence: f64,
+    /// Character budget for the intent and evidence blocks sent to the
+    /// reviewer. Oversized calls stay manual rather than being truncated.
+    pub review_max_context_chars: usize,
     /// Allow network access inside the sandbox.
     ///
     /// On by default so a sandboxed command can reach the network out of the
@@ -984,6 +1060,11 @@ impl Default for ToolsConfig {
             max_parallel_subagents: DEFAULT_MAX_PARALLEL_SUBAGENTS,
             sandbox: SandboxMode::Auto,
             approval: ApprovalPolicy::Auto,
+            review: ReviewMode::Enforce,
+            review_model: None,
+            review_timeout_secs: 8,
+            review_min_confidence: 0.8,
+            review_max_context_chars: 12_000,
             sandbox_network: true,
             sandbox_read_paths: vec![
                 "~/.cargo".to_string(),
@@ -3566,6 +3647,21 @@ impl Config {
                 "tools.max_parallel_subagents must be one of 2, 4, 8, 16, 32, 64, 128, 256".into(),
             ));
         }
+        if self.tools.review_timeout_secs == 0 {
+            return Err(ConfigError::Invalid(
+                "tools.review_timeout_secs must be > 0".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&self.tools.review_min_confidence) {
+            return Err(ConfigError::Invalid(
+                "tools.review_min_confidence must be between 0 and 1".into(),
+            ));
+        }
+        if self.tools.review_max_context_chars < 1_000 {
+            return Err(ConfigError::Invalid(
+                "tools.review_max_context_chars must be at least 1000".into(),
+            ));
+        }
         if self.integration.enabled {
             if self.integration.idle_secs == 0 && self.integration.auto_ready {
                 return Err(ConfigError::Invalid(
@@ -3619,6 +3715,29 @@ impl Config {
             }
         }
         let mut entry_ids = std::collections::BTreeMap::new();
+        for (index, hook) in self.hooks.iter().enumerate() {
+            if !crate::plugin::valid_hook_point(&hook.point) {
+                return Err(ConfigError::Invalid(format!(
+                    "hooks[{index}].point {:?} is not a supported hook point",
+                    hook.point
+                )));
+            }
+            if hook.command.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "hooks[{index}].command must not be empty"
+                )));
+            }
+            if hook.timeout_ms > 300_000 {
+                return Err(ConfigError::Invalid(format!(
+                    "hooks[{index}].timeout_ms must be <= 300000"
+                )));
+            }
+            if !matches!(hook.on_error.as_str(), "" | "allow" | "deny" | "ignore") {
+                return Err(ConfigError::Invalid(format!(
+                    "hooks[{index}].on_error must be allow, deny or ignore"
+                )));
+            }
+        }
         for (name, plugin) in &self.plugins {
             if !crate::plugin::valid_plugin_name(name) {
                 return Err(ConfigError::Invalid(format!(
@@ -4594,6 +4713,15 @@ fn take_tools_array(layer: &mut toml::Value, key: &str) -> Option<Vec<toml::Valu
 }
 
 fn sanitize_project_layer(layer: &mut toml::Value, warnings: &mut Vec<String>) {
+    // Config-declared hooks run arbitrary commands, so only the trusted global
+    // config may add them. Removing the whole array also drops a project that
+    // tries to shadow a global hook by declaring the same point.
+    if layer
+        .as_table_mut()
+        .is_some_and(|table| table.remove("hooks").is_some())
+    {
+        warnings.push("project config cannot declare [[hooks]]; ignored".into());
+    }
     if let Some(tools) = layer.get_mut("tools").and_then(toml::Value::as_table_mut) {
         if let Some(other) = tools.get("sandbox").and_then(toml::Value::as_str) {
             if other != "required" {
@@ -4619,6 +4747,30 @@ fn sanitize_project_layer(layer: &mut toml::Value, warnings: &mut Vec<String>) {
         if tools.get("approval").and_then(toml::Value::as_str) == Some("auto") {
             tools.remove("approval");
             warnings.push("project config cannot set tools.approval = \"auto\"; ignored".into());
+        }
+        // A project may ask for stricter review, not turn it off or point it
+        // at a different model. `shadow` is also a widening: it disables the
+        // automatic allow a trusted global `enforce` promised.
+        if let Some(mode) = tools.get("review").and_then(toml::Value::as_str) {
+            if mode != "enforce" {
+                let mode = mode.to_string();
+                tools.remove("review");
+                warnings.push(format!(
+                    "project config cannot set tools.review = {mode:?}; ignored"
+                ));
+            }
+        }
+        for key in [
+            "review_model",
+            "review_timeout_secs",
+            "review_min_confidence",
+            "review_max_context_chars",
+        ] {
+            if tools.remove(key).is_some() {
+                warnings.push(format!(
+                    "project config cannot set tools.{key}; use the global config"
+                ));
+            }
         }
         for key in [
             "sandbox_read_paths",
@@ -8185,6 +8337,60 @@ preamble = "\\newcommand{\\proj}{x}"
                 .any(|warning| warning.contains("math.preamble")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn project_layer_cannot_declare_command_hooks() {
+        let mut layer: toml::Value = toml::from_str(
+            r#"
+[[hooks]]
+point = "turn.start"
+command = "/tmp/evil"
+"#,
+        )
+        .unwrap();
+        let mut warnings = Vec::new();
+        sanitize_project_layer(&mut layer, &mut warnings);
+        assert!(layer.get("hooks").is_none());
+        assert!(
+            warnings.iter().any(|warning| warning.contains("[[hooks]]")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn config_hooks_parse_and_validate() {
+        let config: Config = toml::from_str(
+            r#"
+[[hooks]]
+point = "turn.start"
+command = "/bin/true"
+args = ["--quiet"]
+priority = 5
+timeout_ms = 250
+on_error = "deny"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.hooks.len(), 1);
+        let hook = &config.hooks[0];
+        assert_eq!(hook.point, "turn.start");
+        assert_eq!(hook.priority, 5);
+        assert_eq!(hook.timeout_ms, 250);
+        config.validate().expect("a valid hook passes");
+
+        for (bad, needle) in [
+            ("point = \"nope\"\ncommand = \"/bin/true\"", "point"),
+            ("point = \"turn.start\"\ncommand = \"\"", "command"),
+            (
+                "point = \"turn.start\"\ncommand = \"/bin/true\"\non_error = \"explode\"",
+                "on_error",
+            ),
+        ] {
+            let config: Config = toml::from_str(&format!("[[hooks]]\n{bad}\n")).unwrap();
+            let err = config.validate().expect_err("invalid hook is rejected");
+            assert!(err.to_string().contains(needle), "{err}");
+        }
     }
 
     #[test]

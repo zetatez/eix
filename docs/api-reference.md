@@ -1579,8 +1579,11 @@ curl -s "$EIX/rpc" \
 | --- | --- | --- | --- |
 | `clear` | boolean | no |  |
 | `done` | boolean|null | no |  |
+| `reset_usage` | boolean | no |  |
 | `session_id` | string | yes |  |
+| `status` | string|null | no |  |
 | `text` | string|null | no |  |
+| `token_budget` | integer|null | no |  |
 
 **Response**
 
@@ -2417,6 +2420,59 @@ curl -s "$EIX/rpc" \
   "agents": [
     {}
   ]
+}
+```
+
+### `agent.message`
+
+Send a message to a sub-agent session; a busy turn folds it in. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"agent.message","params":{"agent_id":"string","message":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `agent_id` | string | yes |  |
+| `from` | string|null | no |  |
+| `message` | string | yes |  |
+
+**Response**
+
+```json
+{
+  "queued": false
+}
+```
+
+### `agent.stop`
+
+Cancel a sub-agent's turn and drop its queued work. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"agent.stop","params":{"agent_id":"string","reason":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `agent_id` | string | yes |  |
+| `reason` | string|null | no |  |
+
+**Response**
+
+```json
+{
+  "stopped": false
 }
 ```
 

@@ -75,6 +75,9 @@ pub struct Sections {
     /// prefix, so they are appended after history instead.
     pub directives: Option<String>,
     pub environment: Option<String>,
+    /// Text contributed by plugins through the `context.section` hook. One
+    /// string per contributor, each already prefixed with its source.
+    pub contributors: Vec<String>,
 }
 
 impl StaticContext {
@@ -425,6 +428,7 @@ impl Ledger {
             sections.goal.as_deref(),
             sections.directives.as_deref(),
             sections.environment.as_deref(),
+            &sections.contributors,
             &policy,
         ));
 
@@ -522,6 +526,7 @@ impl Ledger {
             sections.goal.as_deref(),
             sections.directives.as_deref(),
             sections.environment.as_deref(),
+            &sections.contributors,
             &policy,
         ));
         let mut entries = apply_compactions(entries, &policy.compactions, budget_tokens);
@@ -942,6 +947,7 @@ fn volatile_entries(
     goal: Option<&str>,
     directives: Option<&str>,
     environment: Option<&str>,
+    contributors: &[String],
     policy: &Policy,
 ) -> Vec<Entry> {
     let mut entries = Vec::new();
@@ -960,6 +966,17 @@ fn volatile_entries(
             Sector::Memory,
             "goal",
             format!("<goal>\n{text}\n</goal>"),
+            policy,
+        ));
+    }
+    // Contributor sections are untrusted additions from plugins or config
+    // hooks, so they get their own tag and stay in the mutable memory sector.
+    for (index, text) in contributors.iter().enumerate() {
+        entries.push(volatile(
+            "contributor",
+            Sector::Memory,
+            &format!("contributor-{index}"),
+            format!("<contributed_context>\n{text}\n</contributed_context>"),
             policy,
         ));
     }
@@ -2431,6 +2448,33 @@ mod tests {
         assert!(!messages[3].transient);
         assert!(messages[4].transient);
         assert!(messages[5].transient);
+    }
+
+    #[test]
+    fn contributor_sections_follow_history_in_their_own_blocks() {
+        let events = vec![user(1, "do it")];
+        let ledger = Ledger::assemble_full(
+            "sys".into(),
+            Vec::new(),
+            Sections {
+                contributors: vec!["demo: always run the tests".into()],
+                ..Sections::default()
+            },
+            &events,
+            10_000,
+            4_000,
+            IMAGE_TOKEN_ESTIMATE,
+            &HashMap::new(),
+            &[],
+            1.0,
+        );
+        let messages = ledger.messages();
+        let contributed = messages
+            .iter()
+            .find(|message| message.content.contains("<contributed_context>"))
+            .expect("contributor section is rendered");
+        assert!(contributed.content.contains("demo: always run the tests"));
+        assert!(contributed.transient, "contributed text stays on the tail");
     }
 
     #[test]

@@ -7,15 +7,16 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use eix_core::{
-    now_ms, Event, EventKind, Goal, IntegrationState, IntegrationStatus, InterruptPolicy,
-    ModeSource, NameSource, Project, ProjectRole, Schedule, Session, SessionMode, SessionStatus,
-    Task, TaskState, WriteIntent,
+    now_ms, Event, EventKind, Goal, GoalStatus, IntegrationState, IntegrationStatus,
+    InterruptPolicy, ModeSource, NameSource, Project, ProjectRole, Schedule, Session, SessionMode,
+    SessionStatus, Task, TaskState, WriteIntent,
 };
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row};
 use serde::Serialize;
@@ -325,11 +326,16 @@ impl Store {
             -- One persistent goal per session. Injected into the context on
             -- every turn until marked done or cleared.
             CREATE TABLE IF NOT EXISTS session_goals (
-                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-                text       TEXT NOT NULL,
-                done       INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
+                session_id        TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                text              TEXT NOT NULL,
+                done              INTEGER NOT NULL DEFAULT 0,
+                status            TEXT NOT NULL DEFAULT 'active',
+                token_budget      INTEGER,
+                tokens_used       INTEGER NOT NULL DEFAULT 0,
+                time_used_seconds INTEGER NOT NULL DEFAULT 0,
+                continuations     INTEGER NOT NULL DEFAULT 0,
+                created_at        INTEGER NOT NULL,
+                updated_at        INTEGER NOT NULL
             );
 
             -- Prompt schedulers owned by the daemon. `loop` repeats every
@@ -629,6 +635,40 @@ impl Store {
             [],
         )?;
         add_column(&conn, "events", "undone", "INTEGER NOT NULL DEFAULT 0")?;
+        // Goals grew a lifecycle, a budget and usage counters. Existing rows
+        // keep their objective; `done = 1` rows become complete and all other
+        // rows stay active, which matches the old behaviour.
+        add_column(
+            &conn,
+            "session_goals",
+            "status",
+            "TEXT NOT NULL DEFAULT 'active'",
+        )?;
+        add_column(&conn, "session_goals", "token_budget", "INTEGER")?;
+        add_column(
+            &conn,
+            "session_goals",
+            "tokens_used",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column(
+            &conn,
+            "session_goals",
+            "time_used_seconds",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column(
+            &conn,
+            "session_goals",
+            "continuations",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        conn.execute_batch(
+            "UPDATE session_goals SET status = 'complete'
+                 WHERE done = 1 AND (status IS NULL OR status = 'active');
+             UPDATE session_goals SET done = 1
+                 WHERE status = 'complete' AND done = 0;",
+        )?;
         // Pairing tokens predate capability scopes and were unrestricted, so
         // existing rows keep the `full` level.
         add_column(
@@ -2177,15 +2217,29 @@ impl Store {
     pub fn goal(&self, id: &str) -> Result<Option<Goal>> {
         let conn = self.read_conn();
         conn.query_row(
-            "SELECT text, done, created_at, updated_at FROM session_goals
-             WHERE session_id = ?1",
+            "SELECT text, done, status, token_budget, tokens_used, time_used_seconds,
+                    created_at, updated_at
+             FROM session_goals WHERE session_id = ?1",
             params![id],
             |row| {
+                let done = row.get::<_, i64>(1)? != 0;
+                let stored_status: String = row.get(2)?;
+                let status = GoalStatus::from_str(&stored_status).unwrap_or_else(|_| {
+                    if done {
+                        GoalStatus::Complete
+                    } else {
+                        GoalStatus::Active
+                    }
+                });
                 Ok(Goal {
                     text: row.get(0)?,
-                    done: row.get::<_, i64>(1)? != 0,
-                    created_at: row.get(2)?,
-                    updated_at: row.get(3)?,
+                    done,
+                    status,
+                    token_budget: row.get(3)?,
+                    tokens_used: row.get(4)?,
+                    time_used_seconds: row.get(5)?,
+                    created_at: row.get(6)?,
+                    updated_at: row.get(7)?,
                 })
             },
         )
@@ -2193,16 +2247,24 @@ impl Store {
         .map_err(Into::into)
     }
 
-    /// Create or replace the session goal. Replacing reopens a completed goal.
+    /// Create or replace the session goal. Replacing reopens a completed goal
+    /// and clears usage, because the new objective starts a new run.
     pub fn set_goal(&self, id: &str, text: &str) -> Result<Option<Goal>> {
         let now = now_ms();
         let conn = self.conn();
         let changed = conn.execute(
-            "INSERT INTO session_goals (session_id, text, done, created_at, updated_at)
-             VALUES (?1, ?2, 0, ?3, ?3)
+            "INSERT INTO session_goals
+                (session_id, text, done, status, tokens_used, time_used_seconds,
+                 continuations, created_at, updated_at)
+             VALUES (?1, ?2, 0, 'active', 0, 0, 0, ?3, ?3)
              ON CONFLICT(session_id) DO UPDATE SET
                  text = excluded.text,
                  done = 0,
+                 status = 'active',
+                 token_budget = NULL,
+                 tokens_used = 0,
+                 time_used_seconds = 0,
+                 continuations = 0,
                  updated_at = excluded.updated_at",
             params![id, text, now],
         )?;
@@ -2214,16 +2276,141 @@ impl Store {
     }
 
     pub fn set_goal_done(&self, id: &str, done: bool) -> Result<Option<Goal>> {
+        self.set_goal_status(
+            id,
+            if done {
+                GoalStatus::Complete
+            } else {
+                GoalStatus::Active
+            },
+        )
+    }
+
+    /// Move a goal between lifecycle states. `done` mirrors completion for
+    /// clients that predate the status field.
+    pub fn set_goal_status(&self, id: &str, status: GoalStatus) -> Result<Option<Goal>> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE session_goals SET done = ?1, updated_at = ?2 WHERE session_id = ?3",
-            params![done as i64, now_ms(), id],
+            "UPDATE session_goals
+             SET status = ?1, done = ?2, updated_at = ?3
+             WHERE session_id = ?4",
+            params![status.as_str(), status.is_complete() as i64, now_ms(), id],
         )?;
         drop(conn);
         if changed == 0 {
             return Ok(None);
         }
         self.goal(id)
+    }
+
+    /// Set (`Some(n > 0)`) or clear (`Some(0)` / `None`) the token budget.
+    /// `None` leaves the stored value unchanged.
+    pub fn set_goal_budget(&self, id: &str, budget: Option<i64>) -> Result<Option<Goal>> {
+        let Some(budget) = budget else {
+            return self.goal(id);
+        };
+        let value = if budget > 0 { Some(budget) } else { None };
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE session_goals SET token_budget = ?1, updated_at = ?2
+             WHERE session_id = ?3",
+            params![value, now_ms(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.goal(id)
+    }
+
+    /// Reset the usage counters without touching the objective or budget.
+    pub fn reset_goal_usage(&self, id: &str) -> Result<Option<Goal>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE session_goals
+             SET tokens_used = 0, time_used_seconds = 0, continuations = 0, updated_at = ?1
+             WHERE session_id = ?2",
+            params![now_ms(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.goal(id)
+    }
+
+    /// Account one finished turn against the goal. Over-budget goals move to
+    /// `budget_limited` so continuation stops without the caller having to
+    /// re-check the numbers.
+    pub fn add_goal_usage(&self, id: &str, tokens: i64, seconds: i64) -> Result<Option<Goal>> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "UPDATE session_goals
+             SET tokens_used = tokens_used + ?1,
+                 time_used_seconds = time_used_seconds + ?2,
+                 status = CASE
+                     WHEN status = 'active' AND token_budget IS NOT NULL
+                          AND tokens_used + ?1 >= token_budget
+                     THEN 'budget_limited'
+                     ELSE status
+                 END,
+                 updated_at = ?3
+             WHERE session_id = ?4",
+            params![tokens.max(0), seconds.max(0), now_ms(), id],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.goal(id)
+    }
+
+    /// A real user prompt starts a fresh continuation run: reset the guard that
+    /// stops a confused model from looping.
+    pub fn reset_goal_continuations(&self, id: &str) -> Result<()> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE session_goals SET continuations = 0 WHERE session_id = ?1",
+            params![id],
+        )?;
+        Ok(())
+    }
+
+    /// Count one automatic continuation and return the new count.
+    pub fn bump_goal_continuation(&self, id: &str) -> Result<i64> {
+        let conn = self.conn();
+        conn.execute(
+            "UPDATE session_goals
+             SET continuations = continuations + 1, updated_at = ?1
+             WHERE session_id = ?2",
+            params![now_ms(), id],
+        )?;
+        Ok(conn.query_row(
+            "SELECT continuations FROM session_goals WHERE session_id = ?1",
+            params![id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Goals that could continue after a daemon restart, oldest first.
+    pub fn continuable_goals(&self) -> Result<Vec<(String, Goal)>> {
+        let conn = self.read_conn();
+        let mut statement = conn.prepare(
+            "SELECT session_id FROM session_goals
+             WHERE status = 'active' ORDER BY updated_at",
+        )?;
+        let ids: Vec<String> = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(statement);
+        drop(conn);
+        let mut goals = Vec::new();
+        for id in ids {
+            if let Some(goal) = self.goal(&id)? {
+                goals.push((id, goal));
+            }
+        }
+        Ok(goals)
     }
 
     pub fn clear_goal(&self, id: &str) -> Result<bool> {
@@ -5147,6 +5334,63 @@ mod tests {
         assert!(store.clear_goal("s1").unwrap());
         assert!(store.goal("s1").unwrap().is_none());
         assert!(!store.clear_goal("s1").unwrap());
+    }
+
+    #[test]
+    fn goal_status_budget_and_usage_drive_continuation() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        let goal = store.set_goal("s1", "ship the release").unwrap().unwrap();
+        assert_eq!(goal.status, GoalStatus::Active);
+
+        let goal = store
+            .set_goal_status("s1", GoalStatus::Paused)
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.status, GoalStatus::Paused);
+        assert!(!goal.done);
+        assert!(goal.is_open());
+        assert!(store.continuable_goals().unwrap().is_empty());
+
+        let goal = store
+            .set_goal_status("s1", GoalStatus::Active)
+            .unwrap()
+            .unwrap();
+        assert!(goal.may_continue());
+        assert!(store
+            .set_goal_budget("s1", Some(100))
+            .unwrap()
+            .unwrap()
+            .token_budget
+            .is_some());
+
+        let goal = store.add_goal_usage("s1", 60, 5).unwrap().unwrap();
+        assert_eq!(goal.status, GoalStatus::Active);
+        assert_eq!(goal.tokens_used, 60);
+        assert_eq!(goal.time_used_seconds, 5);
+
+        // Crossing the budget moves the goal out of `active` by itself.
+        let goal = store.add_goal_usage("s1", 40, 2).unwrap().unwrap();
+        assert_eq!(goal.status, GoalStatus::BudgetLimited);
+        assert!(!goal.may_continue());
+        assert_eq!(store.continuable_goals().unwrap().len(), 0);
+
+        let goal = store.reset_goal_usage("s1").unwrap().unwrap();
+        assert_eq!(goal.tokens_used, 0);
+        assert_eq!(store.bump_goal_continuation("s1").unwrap(), 1);
+        assert!(store
+            .set_goal_status("s1", GoalStatus::Active)
+            .unwrap()
+            .is_some());
+        let resumed = store.continuable_goals().unwrap();
+        assert_eq!(resumed.len(), 1);
+        assert_eq!(resumed[0].0, "s1");
+
+        // Replacing the objective clears the old budget and counter.
+        let goal = store.set_goal("s1", "a new objective").unwrap().unwrap();
+        assert_eq!(goal.status, GoalStatus::Active);
+        assert_eq!(goal.token_budget, None);
+        assert_eq!(goal.tokens_used, 0);
     }
 
     #[test]

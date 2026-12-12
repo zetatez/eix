@@ -480,7 +480,7 @@ mod tests {
             stale.is_empty(),
             "catalog names with no dispatch arm: {stale:?}"
         );
-        assert_eq!(arms.len(), 112, "dispatch grew or shrank: {}", arms.len());
+        assert_eq!(arms.len(), 114, "dispatch grew or shrank: {}", arms.len());
     }
 
     #[test]

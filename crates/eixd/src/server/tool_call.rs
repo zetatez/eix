@@ -1104,6 +1104,28 @@ impl Daemon {
             return Ok(());
         }
 
+        // Agent messaging and stopping only change daemon state, so they bypass the
+        // approval card like `update_plan`. The relationship check keeps one
+        // agent from messaging or stopping an unrelated session.
+        if tool == "agent_message" || tool == "stop_agent" {
+            let output = self.agent_control(session_id, tool, &args).await;
+            let ok = output.is_ok();
+            let text = match output {
+                Ok(text) => text,
+                Err(err) => format!("{err:#}"),
+            };
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &text,
+                tool_call_elapsed_ms(started),
+            )?;
+            messages.push(ChatMessage::tool(call.id.clone(), text));
+            return Ok(());
+        }
+
         // `request_user_input` is interactive rather than mutating: it blocks
         // the turn until the user answers (or the turn is cancelled).
         if tool == "request_user_input" {

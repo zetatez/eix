@@ -232,6 +232,16 @@ fn builtin_commands() -> Vec<CommandSpec> {
             "<question>",
             "ask a one-off question without touching history",
         ),
+        builtin(
+            "side",
+            "[session-id|off]",
+            "peek at a sub-agent transcript without leaving this session",
+        ),
+        builtin(
+            "copy",
+            "[all]",
+            "copy the last answer, or the whole transcript, to the clipboard",
+        ),
         builtin("cd", "[path]", "change the session cwd, with directory completion"),
         builtin("init", "", "draft an AGENTS.md for this workspace"),
         builtin(
@@ -2328,6 +2338,18 @@ struct BtwView {
     scroll: usize,
 }
 
+/// A read-only side view of another session, usually a running sub-agent. It
+/// renders a snapshot of the child's event log in a floating box so the user
+/// can watch it without opening a pane or leaving the current prompt.
+struct SideView {
+    session_id: String,
+    title: String,
+    events: Vec<SessionEvent>,
+    has_more: bool,
+    loading: bool,
+    scroll: usize,
+}
+
 /// Cross-session list of pending approvals, opened with `Space a`.
 struct InboxView {
     items: Vec<InboxItem>,
@@ -3119,6 +3141,8 @@ pub struct App {
     cmdline_history_draft: String,
     /// Streaming `/btw` side answer, shown above the prompt.
     btw: Option<BtwView>,
+    /// Read-only transcript peek at another session (a sub-agent side view).
+    side: Option<SideView>,
 }
 
 /// Rows for the `/subagents` picker. The runtime override exposes exactly the
@@ -3954,7 +3978,9 @@ fn command_category(name: &str) -> CommandCategory {
         "help" | "fzf" | "grep" | "sessions" | "abort" | "perm" => CommandCategory::Common,
         "diff" | "image" => CommandCategory::Files,
         "btw" | "clear" | "compact" | "context" | "stats" | "goal" | "init" | "loop" | "redo"
-        | "rewind" | "revert" | "schedule" | "timeline" => CommandCategory::Conversation,
+        | "rewind" | "revert" | "schedule" | "timeline" | "side" | "copy" => {
+            CommandCategory::Conversation
+        }
         "new" | "new-worktree" | "ready" | "integrate" | "cd" | "projects" | "rename"
         | "archive" | "delete" | "fork" | "branch" | "close" | "exit" | "q" => {
             CommandCategory::Sessions
@@ -4205,6 +4231,13 @@ struct AgentCompletedParams {
 }
 
 #[derive(Deserialize)]
+struct AgentStoppedParams {
+    agent_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct AttentionParams {
     session_id: String,
     status: SessionStatus,
@@ -4432,6 +4465,14 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "one-off answer (/btw <question>); kept out of the conversation",
             },
             HelpEntry {
+                key: "/side [session-id|off]",
+                description: "read-only side view of a sub-agent transcript; click a ↳ header or use /side",
+            },
+            HelpEntry {
+                key: "/copy [all]",
+                description: "copy the last answer, or the whole transcript, to the clipboard",
+            },
+            HelpEntry {
                 key: "/clear",
                 description: "delete this session's history, context and memory",
             },
@@ -4460,8 +4501,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "restore the most recently rewound turn and its files",
             },
             HelpEntry {
-                key: "/goal [text|done|reopen|clear]",
-                description: "set a goal that persists across turns and is injected into context",
+                key: "/goal [text|pause|resume|block|done|budget N|reset|clear]",
+                description: "set a goal with a lifecycle and optional token budget",
             },
             HelpEntry {
                 key: "/loop <interval> <prompt>",

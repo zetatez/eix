@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// Compact a token count for the status line: 950, 12.3k, 1.4m.
+fn compact_goal_tokens(tokens: i64) -> String {
+    let tokens = tokens.max(0);
+    if tokens < 1_000 {
+        tokens.to_string()
+    } else if tokens < 1_000_000 {
+        format!("{:.1}k", tokens as f64 / 1_000.0)
+    } else {
+        format!("{:.1}m", tokens as f64 / 1_000_000.0)
+    }
+}
+
 impl App {
     /// Turn a changed app status into a notification only when it reports a
     /// failure that is not already visible in a dialog or overlay. Most call
@@ -589,13 +601,36 @@ impl App {
         )];
         // An open goal is the reason the turn exists, so it rides next to the
         // workspace instead of scrolling away with a one-off status line.
-        if let Some(goal) = self.goals.get(&session.id).filter(|goal| !goal.done) {
+        if let Some(goal) = self.goals.get(&session.id).filter(|goal| goal.is_open()) {
             spans.push(Span::styled(
                 glyphs::sep(),
                 Style::default().fg(muted).bg(panel),
             ));
+            let marker = match goal.status {
+                eix_core::GoalStatus::Active => "◎ ",
+                eix_core::GoalStatus::Paused => "Ⅱ ",
+                eix_core::GoalStatus::Blocked
+                | eix_core::GoalStatus::UsageLimited
+                | eix_core::GoalStatus::BudgetLimited => "⊘ ",
+                eix_core::GoalStatus::Complete => "✓ ",
+            };
+            let budget = goal
+                .token_budget
+                .map(|budget| {
+                    format!(
+                        " {}/{}",
+                        compact_goal_tokens(goal.tokens_used),
+                        compact_goal_tokens(budget)
+                    )
+                })
+                .unwrap_or_default();
             spans.push(Span::styled(
-                format!("{}{}", glyphs::pick("◎ ", "o "), truncate(&goal.text, 40)),
+                format!(
+                    "{}{}{}",
+                    glyphs::pick(marker, "o "),
+                    truncate(&goal.text, 34),
+                    budget
+                ),
                 Style::default().fg(accent).bg(panel),
             ));
         }

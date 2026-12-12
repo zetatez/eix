@@ -460,13 +460,93 @@ pub struct DoctorReport {
     pub lines: Vec<String>,
 }
 
+/// Lifecycle of a session goal. `Active` permits a continuation turn after the
+/// current turn ends when persistent mode is on; the other non-complete states
+/// stop continuation and stay visible in the status line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum GoalStatus {
+    #[default]
+    Active,
+    /// The user stopped continuation but kept the objective.
+    Paused,
+    /// The agent reported a blocker that needs the user.
+    Blocked,
+    UsageLimited,
+    BudgetLimited,
+    Complete,
+}
+
+impl GoalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Paused => "paused",
+            Self::Blocked => "blocked",
+            Self::UsageLimited => "usage_limited",
+            Self::BudgetLimited => "budget_limited",
+            Self::Complete => "complete",
+        }
+    }
+
+    /// A goal is finished only when complete; paused and blocked goals are
+    /// still open and are injected into the model's context.
+    pub fn is_complete(self) -> bool {
+        self == Self::Complete
+    }
+}
+
+impl std::str::FromStr for GoalStatus {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value {
+            "active" => Self::Active,
+            "paused" => Self::Paused,
+            "blocked" => Self::Blocked,
+            "usage_limited" => Self::UsageLimited,
+            "budget_limited" => Self::BudgetLimited,
+            "complete" | "done" => Self::Complete,
+            _ => return Err(()),
+        })
+    }
+}
+
 /// A session goal that persists across turns and is injected into the context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Goal {
     pub text: String,
+    /// Legacy mirror of `status == Complete`, kept so older clients and stored
+    /// event payloads keep deserialising.
     pub done: bool,
+    #[serde(default)]
+    pub status: GoalStatus,
+    /// Hard token budget for the goal, if the user set one. `None` means only
+    /// the global context guard applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_budget: Option<i64>,
+    #[serde(default)]
+    pub tokens_used: i64,
+    #[serde(default)]
+    pub time_used_seconds: i64,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+impl Goal {
+    /// Open means the objective is still being worked on and may continue.
+    pub fn is_open(&self) -> bool {
+        !self.status.is_complete()
+    }
+
+    /// Continuation is only allowed for an active goal with budget left.
+    pub fn may_continue(&self) -> bool {
+        self.status == GoalStatus::Active
+            && self
+                .token_budget
+                .map(|budget| self.tokens_used < budget)
+                .unwrap_or(true)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -475,9 +555,19 @@ pub struct GoalParams {
     /// New goal text. Omitted leaves the text unchanged.
     #[serde(default)]
     pub text: Option<String>,
-    /// Mark the goal done (or reopen it).
+    /// Mark the goal done (or reopen it). Kept for compatibility; `status`
+    /// wins when both are present.
     #[serde(default)]
     pub done: Option<bool>,
+    /// Explicit lifecycle transition.
+    #[serde(default)]
+    pub status: Option<GoalStatus>,
+    /// Positive token budget; `0` clears it. Omitted leaves it unchanged.
+    #[serde(default)]
+    pub token_budget: Option<i64>,
+    /// Reset usage counters (useful when reopening a goal).
+    #[serde(default)]
+    pub reset_usage: bool,
     /// Remove the goal entirely; wins over the other fields.
     #[serde(default)]
     pub clear: bool,
@@ -773,6 +863,39 @@ pub struct ModelUseResult {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentListResult {
     pub agents: Vec<crate::AgentSpec>,
+}
+
+/// `agent.message`: send a message to a running (or idle) sub-agent session.
+/// The daemon queues it like a prompt so a busy turn folds it in at its next
+/// step.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessageParams {
+    pub agent_id: SessionId,
+    pub message: String,
+    /// Sender label shown to the child (`user`, a sibling name, ...). Omitted
+    /// means an external client.
+    #[serde(default)]
+    pub from: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentMessageResult {
+    /// True when the target already had a turn running, so the message was
+    /// queued for it instead of starting a new turn.
+    pub queued: bool,
+}
+
+/// `agent.stop`: cancel a sub-agent's turn and drop anything queued behind it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStopParams {
+    pub agent_id: SessionId,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentStopResult {
+    pub stopped: bool,
 }
 
 /// `mcp.list`: configured MCP servers and how many tools each exposes.

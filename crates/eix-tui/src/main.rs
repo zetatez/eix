@@ -4500,9 +4500,10 @@ fn render_events(events: &[Event]) {
                         .as_ref()
                         .map(|item| {
                             format!(
-                                " · classify {} {:.2}{}{}",
+                                " · review {} {:.2}{}{}{}",
                                 item.decision,
                                 item.confidence,
+                                if item.shadow { " shadow" } else { "" },
                                 if item.cached { " cached" } else { "" },
                                 if item.reason.is_empty() {
                                     String::new()

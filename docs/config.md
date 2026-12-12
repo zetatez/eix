@@ -252,6 +252,11 @@ action = "deny"
 | `max_parallel_subagents`     | `32`         | One of 2, 4, 8, 16, 32, 64, 128, 256                       |
 | `sandbox`                    | `auto`       | `auto` (bwrap when present), `required`, `off`             |
 | `approval`                   | `auto`       | `auto` (the mode decides), `ask` (always card), `deny`     |
+| `review`                     | `enforce`     | `off`, `shadow` (record only), `enforce` (apply a confident allow)      |
+| `review_model`               | execute model | Model for the approval reviewer                                         |
+| `review_timeout_secs`        | `8`           | Wall clock for one review; a timeout keeps the card                     |
+| `review_min_confidence`      | `0.8`         | Minimum confidence before an `allow` is applied                         |
+| `review_max_context_chars`   | `12000`       | Intent/evidence budget; larger calls stay manual                        |
 | `sandbox_network`            | `true`       | Let sandboxed commands reach the network; `false` jails them |
 | `snapshots`                  | `true`       | Rollback snapshots before mutating tools                   |
 | `snapshot_keep`              | `16`         | Snapshots kept per session; older ones are pruned first    |
@@ -409,6 +414,17 @@ servers spawn lazily. Fields, transports, tool-name filters, and OAuth are cover
 `[plugins.<name>]` registers an out-of-process JSON-RPC plugin or an in-process dylib. Only the
 global config may add plugins, and every capability is requested by the manifest and granted here.
 See [Plugins](./plugins.md) and [dylib plugins](./plugin-dylib.md).
+
+### Config-declared command hooks
+
+`[[hooks]]` adds a small executable hook without writing a plugin. Only the global config may add
+them; a project layer that declares one is refused with a warning. Each entry takes `point`,
+`command`, optional `args`, `priority` (lower runs first), `timeout_ms` (0 uses the default), and
+`on_error` (`allow`, `deny`, `ignore`). The command gets one JSON line on stdin with the event
+payload (`{"method":"hooks/run","params":{...}}`) and may print one JSON object on stdout; empty
+output means "no opinion". Supported points are `tool.before`, `tool.after`, `prompt.build`,
+`turn.start`, `turn.stop`, `turn.end`, `compact.before`, `compact.after`, `session.start`,
+`agent.spawn`, `agent.complete`, and `goal.complete`.
 
 ## 12. Voice
 

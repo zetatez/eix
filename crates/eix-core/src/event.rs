@@ -421,8 +421,8 @@ pub struct PermissionEvaluatedPayload {
     pub classifier: Option<ClassifierAuditPayload>,
 }
 
-/// One classifier verdict, kept beside the static permission audit so users
-/// can see why a call ran without a prompt.
+/// One reviewer verdict, kept beside the static permission audit so users can
+/// see why a call ran without a prompt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClassifierAuditPayload {
     /// `allow` or `ask`.
@@ -436,6 +436,19 @@ pub struct ClassifierAuditPayload {
     /// Wall-clock classification latency in milliseconds.
     #[serde(default)]
     pub latency_ms: u64,
+    /// `off`, `shadow`, or `enforce`.
+    #[serde(default)]
+    pub mode: String,
+    /// True when the verdict changed the permission decision. Shadow reviews
+    /// record the verdict but leave the card up.
+    #[serde(default = "default_true")]
+    pub applied: bool,
+    /// Convenience mirror of `mode == "shadow"`.
+    #[serde(default)]
+    pub shadow: bool,
+    /// Characters of recent tool evidence sent with the request.
+    #[serde(default)]
+    pub evidence_chars: usize,
 }
 
 /// Metadata for a pre-execution snapshot. The bytes live in

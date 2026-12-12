@@ -913,6 +913,25 @@ fn ctrl_b_f_page_dialog_overlays() {
     assert_eq!(app.btw.as_ref().unwrap().scroll, 8);
     app.handle_key(control('b'), &tx);
     assert_eq!(app.btw.as_ref().unwrap().scroll, 0);
+    app.btw = None;
+
+    // Read-only side view of another session.
+    app.side = Some(SideView {
+        session_id: "child".into(),
+        title: "scout".into(),
+        events: Vec::new(),
+        has_more: false,
+        loading: false,
+        scroll: 0,
+    });
+    app.handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.side.as_ref().unwrap().scroll, 1);
+    app.handle_key(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.side.as_ref().unwrap().scroll, usize::MAX);
+    app.handle_key(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), &tx);
+    assert_eq!(app.side.as_ref().unwrap().scroll, 0);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.side.is_none());
 
     // Diff review.
     let mut diff_app = app_with_hunks(

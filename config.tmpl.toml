@@ -176,6 +176,13 @@ command_timeout_secs = 60
 max_parallel_subagents = 32          # 2/4/8/16/32/64/128/256
 sandbox = "auto"                     # auto | required | off
 approval = "auto"                    # auto | ask | deny; ask keeps a card even in full mode
+# Approval reviewer for unruled asks in auto mode. It can only turn `ask`
+# into `allow`; timeouts, parse errors, and low confidence keep the card.
+review = "enforce"                   # off | shadow | enforce
+# review_model = "openrouter/gpt-5"  # default: the session's execute model
+review_timeout_secs = 8
+review_min_confidence = 0.8
+review_max_context_chars = 12000
 # Let sandboxed commands reach the network. On by default; the namespace stays
 # isolated from the host, and deny rules plus the secret guard still apply.
 # Set false to run with no outbound connectivity (`--unshare-net`).
@@ -212,6 +219,21 @@ snapshot_store_mb = 8192
 # tool = "apply_patch"
 # path = "src/**"
 # action = "ask"
+
+# --- Hooks ------------------------------------------------------------------
+# Lightweight executable hooks declared by the trusted config (project layers
+# cannot add them). The command receives one JSON line on stdin and may print
+# one JSON object on stdout, using the same vocabulary as a plugin hook at that
+# point. Points: tool.before, tool.after, prompt.build, turn.start, turn.stop,
+# turn.end, compact.before, compact.after, session.start, agent.spawn,
+# agent.complete, goal.complete.
+# [[hooks]]
+# point = "turn.start"
+# command = "/home/me/bin/notify-turn"
+# args = ["--quiet"]
+# priority = 100            # lower runs first
+# timeout_ms = 10000
+# on_error = "allow"        # allow | deny | ignore
 
 # [[tools.rules]]
 # id = "docs-web"

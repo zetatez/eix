@@ -56,6 +56,11 @@ pub enum Command {
         session_id: String,
         before_seq: u64,
     },
+    /// Fetch the recent transcript of another session for the read-only side
+    /// view. No attach: this is a snapshot, not a subscription.
+    Peek {
+        session_id: String,
+    },
     Create {
         /// `Some(true)` creates a worktree now; `None` lets the daemon create
         /// one lazily from the first prompt; `Some(false)` shares the cwd.
@@ -297,6 +302,9 @@ pub enum Command {
         session_id: String,
         text: Option<String>,
         done: Option<bool>,
+        status: Option<eix_core::GoalStatus>,
+        token_budget: Option<i64>,
+        reset_usage: bool,
         clear: bool,
     },
     /// List loop/once prompts for a session (or all sessions).
@@ -428,6 +436,7 @@ impl Command {
             Self::RecordPicker { .. } => "picker",
             Self::MemoryAccept { .. } => "memory",
             Self::LoadHistory { .. } | Self::InputHistory { .. } => "history",
+            Self::Peek { .. } => "side",
             Self::Create { .. } => "create",
             Self::CreateWorktree { .. } => "worktree",
             Self::Ready { .. } => "ready",
@@ -528,6 +537,14 @@ pub enum Event {
         session_id: String,
         events: Vec<eix_core::Event>,
         has_more: bool,
+    },
+    /// A snapshot for the side view. `error` carries the failure instead of
+    /// leaving the overlay stuck on "loading".
+    Peeked {
+        session_id: String,
+        events: Vec<eix_core::Event>,
+        has_more: bool,
+        error: Option<String>,
     },
     Created(Session),
     /// A session's cwd or mode changed; the view replays it.
@@ -1027,6 +1044,37 @@ async fn dispatch(
                     has_more: result.has_more,
                 },
             )
+        }
+        Command::Peek { session_id } => {
+            let value = requester
+                .request(
+                    "session.events",
+                    json!({
+                        "session_id": session_id,
+                        "limit": 200,
+                    }),
+                )
+                .await;
+            match value.and_then(|value| Ok(decode::<EventsResult>(value)?)) {
+                Ok(result) => send(
+                    events,
+                    Event::Peeked {
+                        session_id,
+                        events: result.events,
+                        has_more: result.has_more,
+                        error: None,
+                    },
+                ),
+                Err(err) => send(
+                    events,
+                    Event::Peeked {
+                        session_id,
+                        events: Vec::new(),
+                        has_more: false,
+                        error: Some(err.to_string()),
+                    },
+                ),
+            }
         }
         Command::Create {
             worktree,
@@ -1695,6 +1743,9 @@ async fn dispatch(
             session_id,
             text,
             done,
+            status,
+            token_budget,
+            reset_usage,
             clear,
         } => {
             let value = requester
@@ -1704,6 +1755,9 @@ async fn dispatch(
                         "session_id": session_id,
                         "text": text,
                         "done": done,
+                        "status": status,
+                        "token_budget": token_budget,
+                        "reset_usage": reset_usage,
                         "clear": clear,
                     }),
                 )

@@ -55,7 +55,8 @@ struct LedgerFingerprint {
     tool_output_cap: usize,
     budget: usize,
     model: String,
-    goal: Option<(String, bool)>,
+    goal: Option<(String, eix_core::GoalStatus, i64, Option<i64>)>,
+    contributors: Vec<String>,
 }
 
 pub(super) struct CachedLedgerInfo {
@@ -405,8 +406,34 @@ impl Daemon {
                 .goal(&session.id)
                 .ok()
                 .flatten()
-                .map(|goal| (goal.text, goal.done)),
+                .map(|goal| (goal.text, goal.status, goal.tokens_used, goal.token_budget)),
+            contributors: self
+                .contributor_sections(session, self.session_mode(session))
+                .await,
         }
+    }
+
+    /// Collect `context.section` contributions for one request. Each section is
+    /// capped so one plugin cannot crowd out the budget, and the combined
+    /// result is capped again for the same reason.
+    async fn contributor_sections(&self, session: &Session, mode: SessionMode) -> Vec<String> {
+        const MAX_SECTION_CHARS: usize = 4_000;
+        const MAX_TOTAL_CHARS: usize = 12_000;
+        let sections = self
+            .plugins
+            .run_context_sections(&session.id, mode.as_str(), &session.cwd)
+            .await;
+        let mut total = 0usize;
+        let mut out = Vec::new();
+        for section in sections {
+            let section = eix_core::truncate_ellipsis(&section, MAX_SECTION_CHARS);
+            if total + section.chars().count() > MAX_TOTAL_CHARS {
+                break;
+            }
+            total += section.chars().count();
+            out.push(section);
+        }
+        out
     }
 
     /// The tools a normal turn would see, without starting MCP servers.
@@ -585,8 +612,8 @@ impl Daemon {
         let goal = self
             .store
             .goal(&session.id)?
-            .filter(|goal| !goal.done)
-            .map(|goal| goal_context(&goal.text));
+            .filter(|goal| goal.is_open())
+            .map(|goal| goal_context(&goal));
         let memory = self.context_memory(mode, &session, static_context).await;
         let model = self.model_for_session(&session);
         let route = config.route(&model);
@@ -599,6 +626,7 @@ impl Daemon {
         };
         let session_rules = self.session_rules(&session).await;
         let directives = session_directives(&config, &session, mode, tools, &session_rules);
+        let contributors = self.contributor_sections(&session, mode).await;
         let sections = Sections {
             skills: (!mode.is_chat() && !session.is_coordinator() && !resources.skills.is_empty())
                 .then(|| resources.skills.clone()),
@@ -615,6 +643,7 @@ impl Daemon {
                 )
                 .await,
             ),
+            contributors,
             workspace: None,
         };
         let mut ledger = Ledger::build_with_state_and_static(
@@ -670,8 +699,8 @@ impl Daemon {
         let goal = self
             .store
             .goal(&session.id)?
-            .filter(|goal| !goal.done)
-            .map(|goal| goal_context(&goal.text));
+            .filter(|goal| goal.is_open())
+            .map(|goal| goal_context(&goal));
         let memory = self.context_memory(mode, &session, static_context).await;
         let model = self.model_for_session(&session);
         let route = config.route(&model);
@@ -684,6 +713,7 @@ impl Daemon {
         };
         let session_rules = self.session_rules(&session).await;
         let directives = session_directives(&config, &session, mode, tools, &session_rules);
+        let contributors = self.contributor_sections(&session, mode).await;
         let sections = Sections {
             skills: (!mode.is_chat() && !session.is_coordinator() && !resources.skills.is_empty())
                 .then(|| resources.skills.clone()),
@@ -700,6 +730,7 @@ impl Daemon {
                 )
                 .await,
             ),
+            contributors,
             workspace: None,
         };
         // Only the new events can contribute images to appended entries.
@@ -1573,6 +1604,7 @@ mod tests {
             budget: 100_000,
             model: "mock-model".into(),
             goal: None,
+            contributors: Vec::new(),
         }
     }
 

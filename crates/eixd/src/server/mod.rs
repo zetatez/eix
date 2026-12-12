@@ -22,28 +22,29 @@ use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use eix_core::event::COMPACTION_PREFIX;
 use eix_core::{
-    now_ms, payload, AgentListResult, ApprovalDecision, ApprovalInfo, ApprovalListParams,
-    ApprovalListResult, ApprovalRequiredPayload, ApprovalRespondParams, ApprovalResult,
-    ApprovalScope, AttachParams, AttachResult, AuthParams, BtwParams, BtwResult, CancelResult,
-    ChatMessage, ClassifierAuditPayload, Config, ContextClearParams, ContextCompactParams,
-    ContextCompactResult, ContextCompactedPayload, ContextInfoParams, CreateSessionParams,
-    DoctorReport, DraftParams, DraftResult, ErrorPayload, Event, EventKind, EventsParams,
-    EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult, HelloResult, ImageAttachment,
-    ImagePart, InputAnsweredPayload, InputRequiredPayload, InputRespondParams, InputResult,
-    IntegrationContinueParams, IntegrationListParams, IntegrationListResult, IntegrationState,
-    IntegrationStatus, InterruptParams, LspWorkspaceParams, McpListResult, McpServerInfo,
-    ModeParams, ModelListParams, ModelListResult, ModelRole, ModelUseParams, ModelUseResult,
-    Notification, PatchApplyParams, PatchGetParams, PatchGetResult, PatchProposedPayload,
-    PatchRejectParams, PatchResult, PatchResultPayload, PatchReviseParams, PermissionAction,
-    PermissionRule, PickerParams, PickerPreviewParams, PickerPreviewResult, PluginCommandList,
-    PluginCommandRunParams, PluginListResult, PluginLogsParams, PluginSettingsResult,
-    PluginUiActionParams, PluginUiPickParams, PluginUiRenderParams, ProcessKillParams,
-    ProcessKillResult, ProcessList, ProcessListParams, ProcessOutputParams, ProviderAuthInfo,
-    RenameParams, Request, Response, RevertParams, RevertResult, RewindParams, RewindResult,
-    RewindScope, RewindToParams, RewindToResult, RuleSource, ScheduleAddParams, ScheduleListParams,
-    ScheduleListResult, ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session,
-    SessionAgentParams, SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult,
-    SessionId, SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
+    now_ms, payload, AgentListResult, AgentMessageParams, AgentStopParams, ApprovalDecision,
+    ApprovalInfo, ApprovalListParams, ApprovalListResult, ApprovalRequiredPayload,
+    ApprovalRespondParams, ApprovalResult, ApprovalScope, AttachParams, AttachResult, AuthParams,
+    BtwParams, BtwResult, CancelResult, ChatMessage, ClassifierAuditPayload, Config,
+    ContextClearParams, ContextCompactParams, ContextCompactResult, ContextCompactedPayload,
+    ContextInfoParams, CreateSessionParams, DoctorReport, DraftParams, DraftResult, ErrorPayload,
+    Event, EventKind, EventsParams, EventsResult, ForkParams, FunctionCall, GoalParams, GoalResult,
+    HelloResult, ImageAttachment, ImagePart, InputAnsweredPayload, InputRequiredPayload,
+    InputRespondParams, InputResult, IntegrationContinueParams, IntegrationListParams,
+    IntegrationListResult, IntegrationState, IntegrationStatus, InterruptParams,
+    LspWorkspaceParams, McpListResult, McpServerInfo, ModeParams, ModelListParams, ModelListResult,
+    ModelRole, ModelUseParams, ModelUseResult, Notification, PatchApplyParams, PatchGetParams,
+    PatchGetResult, PatchProposedPayload, PatchRejectParams, PatchResult, PatchResultPayload,
+    PatchReviseParams, PermissionAction, PermissionRule, PickerParams, PickerPreviewParams,
+    PickerPreviewResult, PluginCommandList, PluginCommandRunParams, PluginListResult,
+    PluginLogsParams, PluginSettingsResult, PluginUiActionParams, PluginUiPickParams,
+    PluginUiRenderParams, ProcessKillParams, ProcessKillResult, ProcessList, ProcessListParams,
+    ProcessOutputParams, ProviderAuthInfo, RenameParams, Request, Response, RevertParams,
+    RevertResult, ReviewMode, RewindParams, RewindResult, RewindScope, RewindToParams,
+    RewindToResult, RuleSource, ScheduleAddParams, ScheduleListParams, ScheduleListResult,
+    ScheduleRemoveParams, ScheduleRemoveResult, ServerMessage, Session, SessionAgentParams,
+    SessionArchiveParams, SessionCdParams, SessionExport, SessionExportResult, SessionId,
+    SessionImportParams, SessionList, SessionMode, SessionModelParams, SessionOrigin,
     SessionReadyParams, SessionRef, SessionResult, SessionStatus, SessionWaitParams,
     SessionWaitResult, ShareCreateParams, ShareCreated, ShareInfo, ShareListResult,
     ShareStopParams, ShareStopResult, ShellRunParams, ShellRunResult, SnapshotPayload, StatsResult,
@@ -1110,6 +1111,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
     }
     daemon.recover().await;
     daemon.resume_queues();
+    daemon.resume_goals();
     // One queue owner per daemon. It serializes merges so a session branch is
     // never rebased while another session is updating the base worktree.
     let integration = Arc::clone(&daemon);

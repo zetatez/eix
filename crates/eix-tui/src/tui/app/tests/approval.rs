@@ -1130,10 +1130,27 @@ fn rename_diff_doctor_goal_and_schedules_dispatch_to_the_daemon() {
     assert!(matches!(
         find_command(&mut rx, |command| matches!(command, Command::Goal { .. })),
         Some(Command::Goal {
-            done: Some(true),
+            status: Some(eix_core::GoalStatus::Complete),
             ..
         })
     ));
+
+    assert!(app.handle_prompt_command("/goal budget 50000", &tx));
+    assert!(matches!(
+        find_command(&mut rx, |command| matches!(command, Command::Goal { .. })),
+        Some(Command::Goal {
+            token_budget: Some(50_000),
+            ..
+        })
+    ));
+
+    assert!(app.handle_prompt_command("/side child-session", &tx));
+    assert!(matches!(
+        find_command(&mut rx, |command| matches!(command, Command::Peek { .. })),
+        Some(Command::Peek { session_id }) if session_id == "child-session"
+    ));
+    assert!(app.handle_prompt_command("/side off", &tx));
+    assert!(app.side.is_none());
 
     assert!(app.handle_prompt_command("/loop 10m check the build", &tx));
     assert!(matches!(

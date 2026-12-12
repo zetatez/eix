@@ -47,6 +47,10 @@ fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
     let goal = eix_core::Goal {
         text: "ship the release".into(),
         done: false,
+        status: eix_core::GoalStatus::Active,
+        token_budget: None,
+        tokens_used: 0,
+        time_used_seconds: 0,
         created_at: 1,
         updated_at: 2,
     };
@@ -72,6 +76,7 @@ fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
             session_id: "s1".into(),
             goal: Some(eix_core::Goal {
                 done: true,
+                status: eix_core::GoalStatus::Complete,
                 ..goal.clone()
             }),
         },
