@@ -92,15 +92,14 @@ genuinely **invisible**, not "visible but rejected".
 ## 4. Resources and prompts
 
 Besides tools, MCP servers expose resources and prompts. They do not become model tools; instead
-five fixed tools read them:
+three deferred tools read them. Like the other optional capabilities, they enter the request only
+after `tool_search` discovers them, and only when a server is configured:
 
 | Tool | Purpose |
 | --- | --- |
-| `mcp_list_resources` | List resources, optionally filtered by server |
-| `mcp_list_resource_templates` | List RFC 6570 resource templates |
+| `mcp_list_resources` | List resources, optionally filtered by server; `templates` lists RFC 6570 templates |
 | `mcp_read_resource` | Read one URI |
-| `mcp_list_prompts` | List prompt templates |
-| `mcp_get_prompt` | Fetch a prompt, with arguments |
+| `mcp_prompt` | `action=list` lists prompt templates; `action=get` fetches one with arguments |
 
 For a resource template the caller expands `{var}` first, then reads the URI with
 `mcp_read_resource`.

@@ -1007,11 +1007,7 @@ pub(super) fn needs_auto_name(session: &Session) -> bool {
 pub(super) fn is_mcp_meta(tool: &str) -> bool {
     matches!(
         tool,
-        crate::mcp::LIST_RESOURCES
-            | crate::mcp::LIST_TEMPLATES
-            | crate::mcp::READ_RESOURCE
-            | crate::mcp::LIST_PROMPTS
-            | crate::mcp::GET_PROMPT
+        crate::mcp::LIST_RESOURCES | crate::mcp::READ_RESOURCE | crate::mcp::PROMPT
     )
 }
 

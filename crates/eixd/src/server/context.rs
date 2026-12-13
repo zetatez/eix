@@ -305,11 +305,9 @@ impl Daemon {
                 break;
             }
             outcome = match tool {
-                "mcp_read_resource"
-                | "mcp_list_resources"
-                | "mcp_list_resource_templates"
-                | "mcp_list_prompts"
-                | "mcp_get_prompt" => self.call_mcp_meta(tool, args).await,
+                "mcp_read_resource" | "mcp_list_resources" | "mcp_prompt" => {
+                    self.call_mcp_meta(tool, args).await
+                }
                 _ => {
                     tools::execute_in(
                         tool,
@@ -460,16 +458,6 @@ impl Daemon {
             // what the context ledger charges the request for.
             tools::turn_definitions_for(mode != SessionMode::Full, asks).to_vec()
         };
-        let mcp_configured = self
-            .config
-            .load()
-            .mcp
-            .servers
-            .values()
-            .any(|server| server.enabled);
-        if !mcp_configured || sub_agent || session.is_coordinator() {
-            definitions.retain(|tool| !is_mcp_meta(&tool.function.name));
-        }
         let plugin_tools = if sub_agent || session.is_coordinator() {
             // A plugin can contribute a writing tool. The coordinator's promise
             // is "never edits", so it gets built-ins only.
@@ -523,13 +511,20 @@ impl Daemon {
         // Optional built-ins first: they need no setup, so `tool_search` can
         // always recover web, image and LSP access within the same turn.
         let mut tools = tools::optional_definitions().to_vec();
+        let mcp_configured = config.mcp.servers.values().any(|server| server.enabled);
+        if !mcp_configured {
+            // The meta-tool schemas are optional like the other deferred
+            // capabilities, but a session without a server has nothing to
+            // browse or read.
+            tools.retain(|tool| !is_mcp_meta(&tool.function.name));
+        }
         if session.origin == SessionOrigin::Agent {
             // Children search only the optional built-ins they may actually
             // call; `spawn_agent` and MCP/plugin schemas stay out.
             tools.retain(|tool| tools::subagent_allowed(&tool.function.name));
             return tools;
         }
-        if config.mcp.servers.values().any(|server| server.enabled) {
+        if mcp_configured {
             let mut mcp = self.mcp.lock().await;
             mcp.ensure_loaded(&config).await;
             mcp.refresh(&config).await;
@@ -1581,6 +1576,10 @@ impl Daemon {
             cancel.cancel();
         }
         self.staging.clear_session(&params.session_id);
+        let _ = self
+            .new_context_requests
+            .lock()
+            .map(|mut pending| pending.remove(&params.session_id));
         self.remove_spill(&params.session_id);
         self.clear_compaction_guard(&params.session_id);
         let ledger = self.build_ledger(&params.session_id).await?;

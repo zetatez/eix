@@ -1126,6 +1126,56 @@ impl Daemon {
             return Ok(());
         }
 
+        // A fresh context window is a daemon state change, not a file write.
+        // It takes effect on the next turn so this turn keeps the history it
+        // is already using.
+        if tool == "new_context" {
+            self.request_new_context(session_id);
+            let output = "A new context window will start at your next turn: earlier messages \
+                          stay in the transcript but are no longer sent. Finish this turn \
+                          normally; no summary is needed."
+                .to_string();
+            self.record_tool_result(
+                session_id,
+                call,
+                true,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
+
+        // Sub-agent listing and follow-ups read or extend daemon state, so they
+        // bypass approval like `agent_message`. `followup_task` runs the child's
+        // turn here and returns its answer in the tool result.
+        if tool == "list_agents" || tool == "followup_task" {
+            let output = if tool == "list_agents" {
+                self.list_agents(session_id)
+            } else {
+                self.followup_agent_outer(session_id, turn_id, call, &args)
+                    .await
+            };
+            let ok = output.is_ok();
+            let text = match output {
+                Ok(text) => text,
+                Err(err) => format!("{err:#}"),
+            };
+            if tool == "list_agents" {
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    ok,
+                    false,
+                    &text,
+                    tool_call_elapsed_ms(started),
+                )?;
+            }
+            messages.push(ChatMessage::tool(call.id.clone(), text));
+            return Ok(());
+        }
+
         // `request_user_input` is interactive rather than mutating: it blocks
         // the turn until the user answers (or the turn is cancelled).
         if tool == "request_user_input" {
@@ -1156,47 +1206,50 @@ impl Daemon {
                 .await;
         }
 
-        if matches!(
-            tool,
-            "lsp_definition" | "lsp_references" | "lsp_hover" | "lsp_document_symbols"
-        ) {
-            let result = async {
-                let config = self.tool_config(&session);
-                let raw = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .context("LSP query needs path")?;
-                let path = tools::resolve_path_in(&session.cwd, raw, &config)?;
-                self.lsp
-                    .lock()
-                    .await
-                    .query(&config, &session.cwd, &path, tool, &args)
-                    .await
-            }
-            .await;
-            let (ok, output) = match result {
-                Ok(value) => (
-                    true,
-                    tools::cap_output(
-                        serde_json::to_string_pretty(&value)?,
-                        self.config.load().tools.max_output_bytes,
+        // Language-server queries and diagnostics are read-only and bypass
+        // approvals. `action` selects the LSP method; `diagnostics` uses the
+        // publishDiagnostics cache instead of a request.
+        if tool == "lsp" {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if action != "diagnostics" {
+                let result = async {
+                    let config = self.tool_config(&session);
+                    let raw = args
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .context("LSP query needs path")?;
+                    let path = tools::resolve_path_in(&session.cwd, raw, &config)?;
+                    self.lsp
+                        .lock()
+                        .await
+                        .query(&config, &session.cwd, &path, action, &args)
+                        .await
+                }
+                .await;
+                let (ok, output) = match result {
+                    Ok(value) => (
+                        true,
+                        tools::cap_output(
+                            serde_json::to_string_pretty(&value)?,
+                            self.config.load().tools.max_output_bytes,
+                        ),
                     ),
-                ),
-                Err(err) => (false, format!("LSP query failed: {err:#}")),
-            };
-            self.record_tool_result(
-                session_id,
-                call,
-                ok,
-                false,
-                &output,
-                tool_call_elapsed_ms(started),
-            )?;
-            messages.push(ChatMessage::tool(call.id.clone(), output));
-            return Ok(());
-        }
-        // Language-server diagnostics are read-only and bypass approvals.
-        if tool == "lsp_diagnostics" {
+                    Err(err) => (false, format!("LSP query failed: {err:#}")),
+                };
+                self.record_tool_result(
+                    session_id,
+                    call,
+                    ok,
+                    false,
+                    &output,
+                    tool_call_elapsed_ms(started),
+                )?;
+                messages.push(ChatMessage::tool(call.id.clone(), output));
+                return Ok(());
+            }
             let config = self.tool_config(&session);
             let raw = args.get("path").and_then(Value::as_str).unwrap_or_default();
             let output = match tools::resolve_path_in(&session.cwd, raw, &config) {
@@ -1617,7 +1670,7 @@ fn report_only_denies(tool: &str, args: &Value) -> bool {
             .and_then(Value::as_array)
             .is_none_or(|paths| paths.is_empty()),
         "list_tasks" | "route_task" | "update_task" | "cancel_task" | "spawn_worker"
-        | "read_file" | "search_workspace" | "exec_command" => true,
+        | "read_file" | "exec_command" => true,
         _ => false,
     }
 }
@@ -1635,7 +1688,6 @@ mod tests {
             "cancel_task",
             "spawn_worker",
             "read_file",
-            "search_workspace",
             "exec_command",
         ] {
             assert!(report_only_denies(tool, &json!({})), "{tool}");

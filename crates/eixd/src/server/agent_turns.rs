@@ -162,19 +162,9 @@ impl Daemon {
             // not on the turn, so the prefix stays stable while work continues.
             tools::turn_definitions_for(approvals, asks).to_vec()
         };
-        // MCP tools always need approval. Starting the servers lazily keeps
-        // startup cheap. Resource and prompt helpers remain visible when
-        // configured so the meta-tool catalog is mode-stable.
-        let mcp_configured = self
-            .config
-            .load()
-            .mcp
-            .servers
-            .values()
-            .any(|server| server.enabled);
-        if !mcp_configured || sub_agent {
-            definitions.retain(|tool| !is_mcp_meta(&tool.function.name));
-        }
+        // MCP meta tools are optional now: they enter the request only through
+        // `tool_search`, and only when a server is configured. Starting the
+        // servers lazily keeps startup cheap.
         // `ready` follows the integration feature, not this session's worktree
         // state: adding the schema after a mid-session worktree creation would
         // rewrite the cached tool prefix.
@@ -2338,7 +2328,12 @@ impl Daemon {
             })
         };
         let run = self
-            .run_child_turn(&child, prompt, static_context, Arc::clone(&child_cancel))
+            .run_child_turn(
+                &child,
+                prompt,
+                Some(static_context),
+                Arc::clone(&child_cancel),
+            )
             .await;
         watcher.abort();
         self.turns.lock().await.remove(&child.id);
@@ -2350,6 +2345,21 @@ impl Daemon {
         // `run_child_turn` turns a cancelled child into an error, so the flag
         // is the only remaining record of why it stopped.
         let cancelled = child_cancel.is_cancelled();
+        self.finish_child_agent(&parent.id, parent_call_id, &child, run, cancelled)
+            .await
+    }
+
+    /// Turn a finished child turn into the parent's tool output: drain staged
+    /// memory, emit `agent.completed`, and wrap the answer. Shared by
+    /// `spawn_agent` and `followup_task`, so both report the same shape.
+    async fn finish_child_agent(
+        self: &Arc<Self>,
+        parent_id: &str,
+        parent_call_id: &str,
+        child: &Session,
+        run: Result<String>,
+        cancelled: bool,
+    ) -> Result<String> {
         let staged = if cancelled {
             self.memory.discard_staging(&child.cwd, &child.id).await;
             None
@@ -2363,7 +2373,7 @@ impl Daemon {
             self.emit_value(
                 "memory.suggested",
                 json!({
-                    "session_id": parent.id,
+                    "session_id": parent_id,
                     "text": text,
                     "source": child.name,
                 }),
@@ -2387,7 +2397,7 @@ impl Daemon {
                     cap_text(trimmed, self.config.load().tools.max_output_bytes)
                 };
                 let completed = json!({
-                    "session_id": parent.id,
+                    "session_id": parent_id,
                     "agent_id": child.id,
                     "call_id": parent_call_id,
                     "name": child.name,
@@ -2410,7 +2420,7 @@ impl Daemon {
             Err(err) => {
                 let message = format!("{err:#}");
                 let failed = json!({
-                    "session_id": parent.id,
+                    "session_id": parent_id,
                     "agent_id": child.id,
                     "call_id": parent_call_id,
                     "name": child.name,
@@ -2429,13 +2439,166 @@ impl Daemon {
         }
     }
 
-    /// Run one bounded turn for a sub-agent and return its answer.
+    /// Request a fresh context window for the next turn. The current turn keeps
+    /// its history; the boundary is written when the next turn starts, before
+    /// that turn's user message.
+    pub(super) fn request_new_context(&self, session_id: &str) {
+        if let Ok(mut pending) = self.new_context_requests.lock() {
+            pending.insert(session_id.to_string());
+        }
+    }
+
+    pub(super) fn take_new_context(&self, session_id: &str) -> bool {
+        self.new_context_requests
+            .lock()
+            .map(|mut pending| pending.remove(session_id))
+            .unwrap_or(false)
+    }
+
+    /// `list_agents`: the parent's sub-agent sessions with ids and state.
+    pub(super) fn list_agents(&self, session_id: &str) -> Result<String> {
+        self.require_session(session_id)?;
+        let children = self.store.child_sessions(session_id)?;
+        let agents: Vec<Value> = children
+            .iter()
+            .map(|child| {
+                json!({
+                    "agent_id": child.id,
+                    "name": child.name,
+                    "status": child.status.as_str(),
+                    "agent": child.agent,
+                    "model": self.model_for_session(child),
+                })
+            })
+            .collect();
+        Ok(json!({ "agents": agents }).to_string())
+    }
+
+    /// `followup_task`: run another turn on a child this parent spawned and
+    /// wait for the answer, so the parent does not pay for a fresh spawn.
+    pub(super) async fn followup_agent_outer(
+        self: &Arc<Self>,
+        parent_id: &str,
+        parent_turn: &str,
+        call: &ToolCall,
+        args: &Value,
+    ) -> Result<String> {
+        // `spawn_agent` records its own call event because the batch runner
+        // starts it outside the normal tool path; this branch is synchronous
+        // but still bypasses the generic recorder, so do the same here.
+        let event = self
+            .store
+            .append_event_async(
+                parent_id,
+                EventKind::ToolCall,
+                payload(&ToolCallPayload {
+                    call_id: call.id.clone(),
+                    tool: "followup_task".to_string(),
+                    arguments: args.clone(),
+                }),
+            )
+            .await?;
+        self.emit_event(&event);
+
+        let started = Instant::now();
+        let result = Box::pin(self.followup_agent_inner(parent_id, &call.id, args)).await;
+        let (ok, output) = match result {
+            Ok(output) => (true, output),
+            Err(err) => (false, format!("{err:#}")),
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        self.record_tool_result(parent_id, call, ok, false, &output, duration_ms)?;
+        self.emit_value(
+            "tool.completed",
+            json!({
+                "session_id": parent_id,
+                "turn_id": parent_turn,
+                "call_id": call.id,
+                "tool": "followup_task",
+                "ok": ok,
+                "denied": false,
+                "duration_ms": duration_ms,
+            }),
+        );
+        Ok(output)
+    }
+
+    async fn followup_agent_inner(
+        self: &Arc<Self>,
+        parent_id: &str,
+        parent_call_id: &str,
+        args: &Value,
+    ) -> Result<String> {
+        let prompt = args
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("followup_task needs a non-empty `prompt`"))?;
+        let agent_id = args
+            .get("agent_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!("followup_task needs `agent_id` from spawn_agent or list_agents")
+            })?;
+        let parent = self.require_session(parent_id)?;
+        if parent.origin == SessionOrigin::Agent {
+            bail!("sub-agents cannot task another agent (depth limit is 1)");
+        }
+        let child = self.require_session(agent_id)?;
+        if child.origin != SessionOrigin::Agent || child.parent_id.as_deref() != Some(parent_id) {
+            bail!("{agent_id} is not a sub-agent you spawned");
+        }
+        // One turn per child at a time. `agent_message` already queues into a
+        // running child; running a second turn here would interleave history.
+        if child.status.is_busy() {
+            bail!(
+                "sub-agent {} is still running; wait for it or use agent_message",
+                child.name
+            );
+        }
+
+        let child_cancel = crate::cancel::Cancel::new();
+        let parent_cancel = {
+            let mut turns = self.turns.lock().await;
+            if turns.contains_key(&child.id) {
+                bail!(
+                    "sub-agent {} is still running; wait for it or use agent_message",
+                    child.name
+                );
+            }
+            let parent_cancel = turns.get(parent_id).cloned();
+            turns.insert(child.id.clone(), Arc::clone(&child_cancel));
+            parent_cancel
+        };
+        // Cancelling the parent also stops this turn, exactly like a spawn.
+        let watcher = parent_cancel.map(|parent_cancel| {
+            let child_cancel = Arc::clone(&child_cancel);
+            tokio::spawn(async move {
+                wait_for_cancel(&parent_cancel).await;
+                child_cancel.cancel();
+            })
+        });
+        let run = self
+            .run_child_turn(&child, prompt, None, Arc::clone(&child_cancel))
+            .await;
+        if let Some(watcher) = watcher {
+            watcher.abort();
+        }
+        self.turns.lock().await.remove(&child.id);
+        let cancelled = child_cancel.is_cancelled();
+        self.finish_child_agent(parent_id, parent_call_id, &child, run, cancelled)
+            .await
+    }
+
     /// Run one bounded turn for a sub-agent and return its answer.
     pub(super) async fn run_child_turn(
         self: &Arc<Self>,
         child: &Session,
         prompt: &str,
-        static_context: Arc<StaticContext>,
+        static_context: Option<Arc<StaticContext>>,
         cancel: Arc<crate::cancel::Cancel>,
     ) -> Result<String> {
         // The prompt and the running status are one fact for this child. One
@@ -2474,13 +2637,7 @@ impl Daemon {
             }),
         );
         match self
-            .run_turn_inner(
-                &child.id,
-                &turn_id,
-                &cancel,
-                &child_tools,
-                Some(static_context),
-            )
+            .run_turn_inner(&child.id, &turn_id, &cancel, &child_tools, static_context)
             .await
         {
             Ok(TurnOutcome::Completed(text)) => Ok(text),

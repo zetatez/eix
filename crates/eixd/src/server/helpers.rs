@@ -20,17 +20,11 @@ pub(super) fn tool_retry_safe(tool: &str) -> bool {
         tool,
         "web_fetch"
             | "web_search"
-            | "lsp_diagnostics"
-            | "lsp_definition"
-            | "lsp_references"
-            | "lsp_hover"
-            | "lsp_document_symbols"
+            | "lsp"
             | "view_image"
             | "mcp_read_resource"
             | "mcp_list_resources"
-            | "mcp_list_resource_templates"
-            | "mcp_list_prompts"
-            | "mcp_get_prompt"
+            | "mcp_prompt"
     )
 }
 
@@ -580,8 +574,8 @@ pub(super) fn call_produces_change(call: &ToolCall, cwd: &Path) -> bool {
 /// inspection nor reset the streak.
 pub(super) fn call_is_inspection(call: &ToolCall, cwd: &Path) -> bool {
     match call.function.name.as_str() {
-        "view_image" | "lsp_diagnostics" | "web_fetch" | "web_search" | "mcp_read_resource"
-        | "spawn_agent" => true,
+        "view_image" | "lsp" | "web_fetch" | "web_search" | "mcp_read_resource" | "spawn_agent"
+        | "list_agents" => true,
         "exec_command" => serde_json::from_str::<Value>(&call.function.arguments)
             .ok()
             .is_some_and(|args| command_is_parallel_readonly(&args, cwd)),

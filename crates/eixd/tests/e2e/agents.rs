@@ -433,3 +433,304 @@ async fn memory_tool_persists_across_sessions_body() -> anyhow::Result<()> {
     let _ = tokio::fs::remove_dir_all(&dir).await;
     Ok(())
 }
+
+/// A parent searches for agent tools, spawns a child, lists agents, then
+/// follows up on the same child; the child answers each turn.
+async fn followup_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            bodies.lock().await.push(body);
+
+            let has_user = |needle: &str| {
+                value["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        message["role"] == "user"
+                            && message["content"]
+                                .as_str()
+                                .is_some_and(|text| text.contains(needle))
+                    })
+                })
+            };
+            let latest_agents = || -> Option<String> {
+                value["messages"]
+                    .as_array()?
+                    .iter()
+                    .rev()
+                    .find_map(|message| {
+                        if message["role"] != "tool" {
+                            return None;
+                        }
+                        let parsed: Value =
+                            serde_json::from_str(message["content"].as_str()?).ok()?;
+                        parsed["agents"][0]["agent_id"].as_str().map(str::to_string)
+                    })
+            };
+            let events = if has_user("child two") {
+                final_text("child two answer")
+            } else if has_user("child work") {
+                final_text("child one answer")
+            } else if used_tool(&value, "followup_task") {
+                final_text("parent done")
+            } else if used_tool(&value, "list_agents") {
+                let id = latest_agents().expect("list_agents result carries an id");
+                tool_call_event(
+                    json!({"agent_id": id, "prompt": "child two"}),
+                    "followup_task",
+                    "call_follow",
+                )
+            } else if used_tool(&value, "spawn_agent") {
+                tool_call_event(json!({}), "list_agents", "call_list")
+            } else if used_tool(&value, "tool_search") {
+                tool_call_event(
+                    json!({"prompt": "child work", "name": "scout"}),
+                    "spawn_agent",
+                    "call_spawn",
+                )
+            } else {
+                tool_call_event(
+                    json!({"query": "spawn a sub-agent"}),
+                    "tool_search",
+                    "call_search",
+                )
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn list_agents_and_followup_task_continue_an_idle_child() -> anyhow::Result<()> {
+    run_test(
+        "list_agents_and_followup_task_continue_an_idle_child",
+        list_agents_and_followup_task_continue_an_idle_child_body(),
+    )
+    .await
+}
+
+async fn list_agents_and_followup_task_continue_an_idle_child_body() -> anyhow::Result<()> {
+    let dir = temp_dir("followup-task");
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mock = tokio::spawn(followup_provider(listener, Arc::clone(&bodies)));
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".into();
+    config.default_provider_mut().api_key = None;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "parent", "cwd": dir}))
+        .await?;
+    let parent = created.session.id;
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": parent, "text": "delegate and follow up"}),
+        )
+        .await?;
+    let finished = tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_turn_completed(&mut client, &parent),
+    )
+    .await??;
+    assert!(finished["error"].is_null(), "{finished}");
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": parent}))
+        .await?;
+    let result_of = |tool: &str| {
+        attached
+            .events
+            .iter()
+            .find(|event| event.kind == EventKind::ToolResult && event.payload["tool"] == tool)
+            .unwrap_or_else(|| panic!("transcript has a {tool} result"))
+    };
+    let listed = result_of("list_agents");
+    assert_eq!(listed.payload["ok"], true, "{:?}", listed.payload);
+    assert!(
+        listed.payload["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("\"agents\"")),
+        "{:?}",
+        listed.payload
+    );
+    let followed = result_of("followup_task");
+    assert_eq!(followed.payload["ok"], true, "{:?}", followed.payload);
+    assert!(
+        followed.payload["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("child two answer")),
+        "{:?}",
+        followed.payload
+    );
+
+    let list: eix_core::SessionList = client.request("session.list", Value::Null).await?;
+    let child = list
+        .sessions
+        .iter()
+        .find(|session| session.parent_id.as_deref() == Some(parent.as_str()))
+        .expect("child session exists");
+    assert_eq!(child.status, eix_core::SessionStatus::Idle);
+
+    let bodies = bodies.lock().await;
+    assert!(
+        bodies
+            .iter()
+            .any(|body| body.contains("child one answer") && body.contains("child two")),
+        "the follow-up must reuse the child's history"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+/// Finds `new_context` through `tool_search`, asks for it, then reports what
+/// the next turn's provider request could see.
+async fn new_context_provider(listener: TcpListener) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let text = last_user_text(&value);
+            let events = if text == "first task" {
+                if used_tool(&value, "new_context") {
+                    final_text("first done")
+                } else if has_tool(&value, "new_context") {
+                    tool_call_event(json!({}), "new_context", "call_context")
+                } else {
+                    tool_call_event(
+                        json!({"query": "start a new context window"}),
+                        "tool_search",
+                        "call_search",
+                    )
+                }
+            } else if text == "second task" {
+                let leaked = value["messages"].as_array().is_some_and(|messages| {
+                    messages.iter().any(|message| {
+                        (message["role"] == "tool"
+                            || message["tool_calls"]
+                                .as_array()
+                                .is_some_and(|calls| !calls.is_empty()))
+                            || (message["role"] == "user"
+                                && message["content"]
+                                    .as_str()
+                                    .is_some_and(|text| text.contains("first task")))
+                    })
+                });
+                final_text(if leaked { "leaked" } else { "clean" })
+            } else {
+                final_text("unexpected prompt")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn new_context_starts_the_next_turn_without_old_history() -> anyhow::Result<()> {
+    run_test(
+        "new_context_starts_the_next_turn_without_old_history",
+        new_context_starts_the_next_turn_without_old_history_body(),
+    )
+    .await
+}
+
+async fn new_context_starts_the_next_turn_without_old_history_body() -> anyhow::Result<()> {
+    let dir = temp_dir("new-context");
+    std::fs::create_dir_all(&dir)?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(new_context_provider(listener));
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-agent".into();
+    config.default_provider_mut().api_key = None;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+    config.context.auto_compact = false;
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "fresh", "cwd": dir}))
+        .await?;
+    let session = created.session.id;
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session, "text": "first task"}),
+        )
+        .await?;
+    let first = tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_turn_completed(&mut client, &session),
+    )
+    .await??;
+    assert!(first["error"].is_null(), "{first}");
+
+    client
+        .request::<SubmitResult>(
+            "prompt.submit",
+            json!({"session_id": session, "text": "second task"}),
+        )
+        .await?;
+    let second = tokio::time::timeout(
+        Duration::from_secs(20),
+        wait_for_turn_completed(&mut client, &session),
+    )
+    .await??;
+    assert!(second["error"].is_null(), "{second}");
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session}))
+        .await?;
+    let cleared = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::ContextCleared)
+        .count();
+    assert_eq!(cleared, 1, "exactly one boundary was written");
+    // The transcript keeps the cleared history; only the provider sees a gap.
+    assert!(user_texts(&attached).contains(&"first task".to_string()));
+    assert!(user_texts(&attached).contains(&"second task".to_string()));
+    let answer = attached
+        .events
+        .iter()
+        .rev()
+        .find(|event| event.kind == EventKind::AssistantMessage)
+        .and_then(|event| event.payload["text"].as_str())
+        .unwrap_or_default();
+    assert_eq!(answer, "clean", "the next turn kept old history");
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}

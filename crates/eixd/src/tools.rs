@@ -24,37 +24,6 @@ pub struct ToolOutcome {
     pub duration_ms: u64,
 }
 
-fn lsp_query_definitions() -> Vec<ToolDefinition> {
-    [
-        ("lsp_definition", "Find symbol definitions via LSP."),
-        ("lsp_references", "Find symbol references via LSP."),
-        ("lsp_hover", "Read symbol type and documentation via LSP."),
-        ("lsp_document_symbols", "List document symbols via LSP."),
-    ]
-    .into_iter()
-    .map(|(name, description)| {
-        let mut schema = json!({"type": "object", "properties": {
-            "path": {"type": "string"},
-            "line": {"type": "integer", "minimum": 1, "description": "One-based line."},
-            "column": {"type": "integer", "minimum": 1, "description": "One-based UTF-16 column."}
-        }, "required": ["path", "line", "column"]});
-        if name == "lsp_document_symbols" {
-            // The literal above always has both keys, but keep the schema edit
-            // total instead of panicking if it is ever reshaped.
-            if let Some(properties) = schema["properties"].as_object_mut() {
-                properties.remove("line");
-                properties.remove("column");
-            }
-            schema["required"] = json!(["path"]);
-        }
-        if name == "lsp_references" {
-            schema["properties"]["include_declaration"] = json!({"type": "boolean"});
-        }
-        ToolDefinition::function(name, description, schema)
-    })
-    .collect()
-}
-
 /// Resolve patch headers without reading file contents, before taking locks.
 pub fn patch_lock_paths(args: &Value, cwd: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     let text = patch_text(args).context("apply_patch needs a patch")?;
@@ -271,10 +240,9 @@ impl ToolSpec {
 }
 
 const TOOL_SPECS: &[ToolSpec] = &[
-    ToolSpec::new("lsp_definition").subagent().optional(),
-    ToolSpec::new("lsp_references").subagent().optional(),
-    ToolSpec::new("lsp_hover").subagent().optional(),
-    ToolSpec::new("lsp_document_symbols").subagent().optional(),
+    // One deferred entry for every language-server capability: the action
+    // argument selects navigation or diagnostics.
+    ToolSpec::new("lsp").subagent().optional(),
     // Children may edit, but only one child writes at a time; the daemon takes
     // the workspace write lock around the call.
     ToolSpec::new("apply_patch").subagent().hard_mutating(),
@@ -289,10 +257,6 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .shared(),
     // Read-only and bounded; children benefit from the same line window.
     ToolSpec::new("read_file").subagent().parallel().shared(),
-    ToolSpec::new("search_workspace")
-        .subagent()
-        .parallel()
-        .shared(),
     ToolSpec::new("use_skill").subagent().planning(),
     ToolSpec::new("update_plan").subagent().chat().shared(),
     ToolSpec::new("get_context_remaining")
@@ -316,10 +280,14 @@ const TOOL_SPECS: &[ToolSpec] = &[
         .chat()
         .planning()
         .shared(),
-    ToolSpec::new("lsp_diagnostics").subagent().optional(),
     ToolSpec::new("spawn_agent").optional(),
     ToolSpec::new("agent_message").subagent().optional(),
     ToolSpec::new("stop_agent").optional(),
+    // Session-control tools a parent uses around delegation. Deferred with
+    // `spawn_agent`: a session that never delegates should not pay for them.
+    ToolSpec::new("list_agents").optional(),
+    ToolSpec::new("followup_task").optional(),
+    ToolSpec::new("new_context").optional(),
     // Only a project coordinator routes work; the schema is filtered out of
     // every other session's list.
     ToolSpec::new("spawn_task").coordinator_only(),
@@ -334,11 +302,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec::new("answer_question").coordinator_only(),
     ToolSpec::new("request_user_input").chat().shared(),
     ToolSpec::new("tool_search").subagent(),
-    ToolSpec::new("mcp_list_resources").subagent(),
-    ToolSpec::new("mcp_list_resource_templates").subagent(),
-    ToolSpec::new("mcp_read_resource").subagent(),
-    ToolSpec::new("mcp_list_prompts").subagent(),
-    ToolSpec::new("mcp_get_prompt").subagent(),
+    // MCP meta tools reach outside the workspace, so they are parent-only. They
+    // are deferred like the other optional capabilities and only enter the
+    // catalog when a server is configured: an MCP session rarely reads a
+    // resource, so paying for these schemas on every request is wasteful.
+    ToolSpec::new("mcp_list_resources").optional(),
+    ToolSpec::new("mcp_read_resource").optional(),
+    ToolSpec::new("mcp_prompt").optional(),
 ];
 
 fn spec(tool: &str) -> Option<&'static ToolSpec> {
@@ -628,7 +598,7 @@ fn coordinator_only_definitions() -> Vec<ToolDefinition> {
 /// daemon serializes their writes), but nested agents, interactive questions
 /// and worktree integration are not.
 pub fn subagent_allowed(tool: &str) -> bool {
-    !tool.starts_with("mcp_") && spec(tool).is_some_and(|spec| spec.subagent_allowed)
+    spec(tool).is_some_and(|spec| spec.subagent_allowed)
 }
 
 /// Tools a chat-mode session may call. Everything else is denied, including
@@ -677,7 +647,6 @@ pub fn optional_definitions() -> Arc<[ToolDefinition]> {
             .iter()
             .filter(|tool| is_optional(&tool.function.name))
             .cloned()
-            .chain(lsp_query_definitions())
             .collect::<Vec<_>>()
             .into()
     }))
@@ -832,23 +801,6 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
-            "search_workspace",
-            "Search workspace text files by regular expression; prefer it over `grep`. Returns \
-             `path:line: text`, skipping binary and secret files. Narrow with `include` (for \
-             example `*.rs`) or `path`; `max_results` defaults to 100.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string", "description": "Regular expression matched per line."},
-                    "path": {"type": "string", "description": "Workspace-relative file or directory (default: workspace root)."},
-                    "include": {"type": "string", "description": "Optional glob filter such as `*.rs` or `src/**/*.toml`."},
-                    "case_sensitive": {"type": "boolean", "description": "Match case exactly (default false)."},
-                    "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matching lines to return (default 100)."}
-                },
-                "required": ["pattern"]
-            }),
-        ),
-        ToolDefinition::function(
             "use_skill",
             "Load a skill's full instructions before matching work.",
             json!({
@@ -937,14 +889,24 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
-            "lsp_diagnostics",
-            "Return LSP diagnostics for one file.",
+            "lsp",
+            "Query a language server for one file; `action` picks definition, references, \
+             hover, document_symbols or diagnostics. Navigation needs `line` and \
+             `column`; the last two need only `path`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File to check."}
+                    "action": {
+                        "type": "string",
+                        "enum": ["definition", "references", "hover", "document_symbols", "diagnostics"],
+                        "description": "Query to run."
+                    },
+                    "path": {"type": "string", "description": "File path."},
+                    "line": {"type": "integer", "minimum": 1, "description": "One-based line."},
+                    "column": {"type": "integer", "minimum": 1, "description": "One-based UTF-16 column."},
+                    "include_declaration": {"type": "boolean", "description": "references: include the declaration (default true)."}
                 },
-                "required": ["path"]
+                "required": ["action", "path"]
             }),
         ),
         ToolDefinition::function(
@@ -984,6 +946,42 @@ fn build_definitions() -> Vec<ToolDefinition> {
                     "reason": {"type": "string"}
                 },
                 "required": ["agent_id"]
+            }),
+        ),
+        ToolDefinition::function(
+            "list_agents",
+            "List the sub-agents this session spawned, with their ids, names, live status \
+             and agent type. Use it to recover an id after a parallel `spawn_agent` batch.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+        ),
+        ToolDefinition::function(
+            "followup_task",
+            "Send a new task to a sub-agent you spawned earlier and wait for its answer. The \
+             child keeps its own history and workspace, so this is cheaper than `spawn_agent` \
+             when continuing the same line of work. The child must be idle.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "agent_id": {"type": "string", "description": "Id from spawn_agent or list_agents."},
+                    "prompt": {"type": "string", "description": "Complete task for this turn."}
+                },
+                "required": ["agent_id", "prompt"]
+            }),
+        ),
+        ToolDefinition::function(
+            "new_context",
+            "Start a fresh context window at your next turn: earlier messages stay in the \
+             transcript but are no longer sent to the model. Call it when the conversation is \
+             long and the next step needs only a self-contained summary; finish this turn \
+             normally.",
+            json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
             }),
         ),
         ToolDefinition::function(
@@ -1027,7 +1025,7 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "tool_search",
-            "Search tools that are not loaded yet (MCP, plugin and optional built-ins: web, images, LSP, sub-agents, memory) and expose the best matches for the next model call. For MCP discovery always use this instead of listing resources.",
+            "Search tools that are not loaded yet (MCP, plugin and optional built-ins: web, images, LSP, sub-agents, agent follow-ups, memory, context) and expose the best matches for the next model call. For MCP discovery always use this instead of listing resources.",
             json!({
                 "type": "object",
                 "properties": {
@@ -1039,23 +1037,13 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "mcp_list_resources",
-            "List resources exposed by configured MCP servers.",
+            "List MCP resources; set `templates` for RFC 6570 resource templates. \
+             Expand a template URI and read it with `mcp_read_resource`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "MCP server (omit for all)."},
-                    "cursor": {"type": "string", "description": "Opaque cursor from a previous call; omit for the first page."}
-                }
-            }),
-        ),
-        ToolDefinition::function(
-            "mcp_list_resource_templates",
-            "List parameterized resource templates exposed by configured MCP servers.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "server": {"type": "string", "description": "MCP server (omit for all)."},
-                    "cursor": {"type": "string", "description": "Opaque cursor from a previous call; omit for the first page."}
+                    "server": {"type": "string", "description": "Server; omit for all."},
+                    "templates": {"type": "boolean", "description": "List resource templates instead."}
                 }
             }),
         ),
@@ -1072,26 +1060,17 @@ fn build_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         ToolDefinition::function(
-            "mcp_list_prompts",
-            "List prompt templates exposed by configured MCP servers.",
+            "mcp_prompt",
+            "List MCP prompt templates or expand one with `arguments`.",
             json!({
                 "type": "object",
                 "properties": {
-                    "server": {"type": "string", "description": "MCP server (omit for all)."}
-                }
-            }),
-        ),
-        ToolDefinition::function(
-            "mcp_get_prompt",
-            "Expand one MCP prompt template.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "server": {"type": "string", "description": "MCP server."},
-                    "name": {"type": "string", "description": "Prompt name."},
+                    "action": {"type": "string", "enum": ["list", "get"], "description": "List or expand."},
+                    "server": {"type": "string", "description": "MCP server; required for get."},
+                    "name": {"type": "string", "description": "Prompt name; get only."},
                     "arguments": {"type": "object", "description": "Prompt arguments."}
                 },
-                "required": ["server", "name"]
+                "required": ["action"]
             }),
         ),
     ]
@@ -1157,7 +1136,11 @@ pub fn hard_mutating(tool: &str) -> bool {
 /// One-line description shown in the approval card / notification.
 pub fn summarize(tool: &str, args: &Value) -> String {
     match tool {
-        "lsp_diagnostics" => format!("lsp_diagnostics {}", string_arg(args, "path")),
+        "lsp" => format!(
+            "lsp {} {}",
+            string_arg(args, "action"),
+            string_arg(args, "path")
+        ),
         "view_image" => format!("view_image {}", string_arg(args, "path")),
         "apply_patch" => {
             let text = patch_text(args).unwrap_or_default();
@@ -1202,6 +1185,12 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             let id = optional_string(args, "agent_id").unwrap_or_default();
             format!("{tool} {}", truncate(id, 12))
         }
+        "followup_task" => {
+            let id = optional_string(args, "agent_id").unwrap_or_default();
+            format!("followup_task {}", truncate(id, 12))
+        }
+        "list_agents" => "list_agents".to_string(),
+        "new_context" => "new_context".to_string(),
         "ready" => "ready for integration".to_string(),
         "spawn_task" => {
             let title = optional_string(args, "title").unwrap_or("task");
@@ -1226,10 +1215,6 @@ pub fn summarize(tool: &str, args: &Value) -> String {
                 .or_else(|| optional_string(args, "file_path"))
                 .unwrap_or_default()
         ),
-        "search_workspace" => {
-            let pattern = string_arg(args, "pattern");
-            format!("search_workspace: {}", truncate(&pattern, 80))
-        }
         "update_task" => {
             let id = optional_string(args, "task_id").unwrap_or_default();
             format!("update_task {}", truncate(id, 12))
@@ -1749,11 +1734,9 @@ pub async fn execute_in(
         // callers that want a bounded command.
         "exec_command" => exec_command(args, cwd, config, cancel, sandbox_root).await,
         "write_stdin" | "view_image" => Err(anyhow::anyhow!("{tool} is handled by the daemon")),
-        "mcp_list_resources"
-        | "mcp_list_resource_templates"
-        | "mcp_read_resource"
-        | "mcp_list_prompts"
-        | "mcp_get_prompt" => Err(anyhow::anyhow!("{tool} is handled by the daemon")),
+        "mcp_list_resources" | "mcp_read_resource" | "mcp_prompt" => {
+            Err(anyhow::anyhow!("{tool} is handled by the daemon"))
+        }
         other => Err(anyhow::anyhow!("unknown tool {other:?}")),
     };
     match result {
@@ -3619,22 +3602,6 @@ pub fn resolve_path_in(cwd: &Path, raw: &str, config: &Config) -> Result<PathBuf
 const MAX_READ_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_FILE_CHARS: usize = 60_000;
 const MAX_READ_LINE_CHARS: usize = 2_000;
-const MAX_SEARCH_FILE_BYTES: u64 = 2 * 1024 * 1024;
-const MAX_SEARCH_FILES: usize = 50_000;
-const MAX_SEARCH_LINE_CHARS: usize = 300;
-const SKIPPED_SEARCH_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    "target",
-    "node_modules",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".next",
-    ".cache",
-];
 
 /// Read one workspace text file.
 ///
@@ -3659,10 +3626,7 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
         message
     })?;
     if !meta.is_file() {
-        bail!(
-            "{} is not a regular file; use search_workspace or exec_command",
-            path.display()
-        );
+        bail!("{} is not a regular file; use exec_command", path.display());
     }
     if meta.len() > MAX_READ_FILE_BYTES {
         bail!(
@@ -3732,263 +3696,6 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
         ));
     }
     Ok(out)
-}
-
-/// Search workspace text files with a regex, as a bounded read-only tool.
-///
-/// It deliberately walks the tree itself instead of shelling out: a coordinator
-/// should not need `rg` installed, and the walk can skip binary and secret files
-/// that an unconstrained shell search would read.
-pub fn search_workspace(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
-    let pattern = args
-        .get("pattern")
-        .and_then(Value::as_str)
-        .filter(|pattern| !pattern.is_empty())
-        .context("search_workspace needs a pattern")?;
-    let case_sensitive = args
-        .get("case_sensitive")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let regex = regex::RegexBuilder::new(pattern)
-        .case_insensitive(!case_sensitive)
-        .build()
-        .with_context(|| format!("invalid search pattern {pattern:?}"))?;
-    let raw = args.get("path").and_then(Value::as_str).unwrap_or(".");
-    let root = resolve_path_in(cwd, raw, config)?;
-    let include = args
-        .get("include")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|include| !include.is_empty())
-        .map(glob::Pattern::new)
-        .transpose()
-        .context("invalid include glob")?;
-    let max_results = args
-        .get("max_results")
-        .and_then(Value::as_u64)
-        .unwrap_or(100)
-        .clamp(1, 500) as usize;
-    let mut results = Vec::new();
-    let mut scanned = 0usize;
-    if root.is_file() {
-        search_file(
-            &root,
-            cwd,
-            include.as_ref(),
-            &regex,
-            max_results,
-            &mut results,
-        )?;
-    } else if !search_git_files(
-        &root,
-        cwd,
-        include.as_ref(),
-        &regex,
-        max_results,
-        &mut scanned,
-        &mut results,
-    ) {
-        walk_search(
-            &root,
-            cwd,
-            include.as_ref(),
-            &regex,
-            max_results,
-            &mut scanned,
-            &mut results,
-        )?;
-    }
-    if results.is_empty() {
-        return Ok(format!("no matches for {pattern:?}"));
-    }
-    let hit_limit = results.len() >= max_results;
-    let mut out = results.join("\n");
-    if hit_limit {
-        out.push_str(&format!(
-            "\n[stopped after {max_results} matches; narrow the pattern or path]"
-        ));
-    }
-    Ok(out)
-}
-
-fn search_file(
-    path: &Path,
-    cwd: &Path,
-    include: Option<&glob::Pattern>,
-    regex: &regex::Regex,
-    max_results: usize,
-    results: &mut Vec<String>,
-) -> Result<()> {
-    let relative = display(path, cwd);
-    if eix_core::path_is_secret(&relative) {
-        return Ok(());
-    }
-    if let Some(include) = include {
-        if !include_matches(include, path, &relative) {
-            return Ok(());
-        }
-    }
-    if std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > MAX_SEARCH_FILE_BYTES {
-        return Ok(());
-    }
-    let Ok(bytes) = std::fs::read(path) else {
-        return Ok(());
-    };
-    if bytes.iter().take(8192).any(|byte| *byte == 0) {
-        return Ok(());
-    }
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        return Ok(());
-    };
-    for (index, line) in text.lines().enumerate() {
-        if results.len() >= max_results {
-            break;
-        }
-        if regex.is_match(line) {
-            results.push(format!(
-                "{relative}:{}: {}",
-                index + 1,
-                truncate(line.trim_end(), MAX_SEARCH_LINE_CHARS)
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Search a git repository by its tracked plus untracked-but-not-ignored file
-/// list. This respects every `.gitignore` (including nested ones) so generated
-/// trees such as `out/`, `coverage/` or `__pycache__/` never dominate a result
-/// or a scan. Returns `false` outside a repository or when git is unavailable,
-/// where the caller falls back to a directory walk.
-fn search_git_files(
-    root: &Path,
-    cwd: &Path,
-    include: Option<&glob::Pattern>,
-    regex: &regex::Regex,
-    max_results: usize,
-    scanned: &mut usize,
-    results: &mut Vec<String>,
-) -> bool {
-    let root_real = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let Some(toplevel) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&root_real)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-    else {
-        return false;
-    };
-    let repo = PathBuf::from(String::from_utf8_lossy(&toplevel.stdout).trim());
-    let repo = repo.canonicalize().unwrap_or(repo);
-    let Ok(prefix) = root_real.strip_prefix(&repo) else {
-        return false;
-    };
-    let pathspec = if prefix.as_os_str().is_empty() {
-        Some(".")
-    } else {
-        prefix.to_str()
-    };
-    let Some(pathspec) = pathspec else {
-        return false;
-    };
-    let Some(listing) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&repo)
-        .args([
-            "ls-files",
-            "-z",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "--",
-        ])
-        .arg(pathspec)
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-    else {
-        return false;
-    };
-    let mut paths: Vec<PathBuf> = listing
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|path| !path.is_empty())
-        .map(|path| repo.join(PathBuf::from(String::from_utf8_lossy(path).into_owned())))
-        .collect();
-    // `ls-files` groups tracked and untracked entries separately; sort so a
-    // result list is deterministic like the walk path.
-    paths.sort();
-    for path in paths {
-        if results.len() >= max_results || *scanned >= MAX_SEARCH_FILES {
-            break;
-        }
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        // Match the walk path: never follow a symlink out of the workspace.
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            continue;
-        }
-        *scanned += 1;
-        // One unreadable file (permissions, racing deletion, a non-UTF-8 name)
-        // must not end the search.
-        let _ = search_file(&path, cwd, include, regex, max_results, results);
-    }
-    true
-}
-
-fn walk_search(
-    dir: &Path,
-    cwd: &Path,
-    include: Option<&glob::Pattern>,
-    regex: &regex::Regex,
-    max_results: usize,
-    scanned: &mut usize,
-    results: &mut Vec<String>,
-) -> Result<()> {
-    if results.len() >= max_results || *scanned >= MAX_SEARCH_FILES {
-        return Ok(());
-    }
-    let mut entries: Vec<std::fs::DirEntry> = match std::fs::read_dir(dir) {
-        Ok(entries) => entries.flatten().collect(),
-        Err(_) => return Ok(()),
-    };
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        if results.len() >= max_results || *scanned >= MAX_SEARCH_FILES {
-            return Ok(());
-        }
-        let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
-            continue;
-        };
-        if file_type.is_symlink() {
-            continue;
-        }
-        if file_type.is_dir() {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if SKIPPED_SEARCH_DIRS.contains(&name.as_ref()) {
-                continue;
-            }
-            walk_search(&path, cwd, include, regex, max_results, scanned, results)?;
-        } else if file_type.is_file() {
-            *scanned += 1;
-            search_file(&path, cwd, include, regex, max_results, results)?;
-        }
-    }
-    Ok(())
-}
-
-fn include_matches(include: &glob::Pattern, path: &Path, relative: &str) -> bool {
-    if include.as_str().contains('/') {
-        include.matches_path(Path::new(relative))
-    } else {
-        path.file_name()
-            .is_some_and(|name| include.matches(&name.to_string_lossy()))
-    }
 }
 
 fn resolve_path_inner(cwd: &Path, raw: &str, config: Option<&Config>) -> Result<PathBuf> {
@@ -4247,26 +3954,15 @@ mod tests {
     fn navigation_tools_are_deferred_and_available_to_subagents() {
         // Navigation is read-only and a child can use it, unlike MCP: those
         // calls reach outside the workspace, so only the parent may make them.
-        for name in [
-            "lsp_definition",
-            "lsp_references",
-            "lsp_hover",
-            "lsp_document_symbols",
-        ] {
-            assert!(super::is_optional(name));
-            assert!(super::subagent_allowed(name));
-            assert!(super::optional_definitions()
-                .iter()
-                .any(|tool| tool.function.name == name));
-            assert!(!super::subagent_definitions(true)
-                .iter()
-                .any(|tool| tool.function.name == name));
-        }
-        for name in [
-            "mcp__server__write",
-            "mcp_read_resource",
-            "mcp_list_prompts",
-        ] {
+        assert!(super::is_optional("lsp"));
+        assert!(super::subagent_allowed("lsp"));
+        assert!(super::optional_definitions()
+            .iter()
+            .any(|tool| tool.function.name == "lsp"));
+        assert!(!super::subagent_definitions(true)
+            .iter()
+            .any(|tool| tool.function.name == "lsp"));
+        for name in ["mcp__server__write", "mcp_read_resource", "mcp_prompt"] {
             assert!(
                 !super::subagent_allowed(name),
                 "{name} must stay parent-only"
@@ -4294,8 +3990,9 @@ mod tests {
         let tokens = crate::context::estimate_tool_schema_tokens(&definitions());
         // Every request pays for these schemas. Keep room for a few additions,
         // but fail before descriptions drift back into paragraphs. Adding
-        // first-class read_file/search_workspace moved this from 2,500.
-        assert!(tokens < 3_100, "built-in tool schemas are {tokens} tokens");
+        // first-class read_file moved this from 2,500;
+        // list_agents/followup_task/new_context moved it from 3,100.
+        assert!(tokens < 3_500, "built-in tool schemas are {tokens} tokens");
     }
 
     #[test]
@@ -4342,7 +4039,6 @@ mod tests {
             "exec_command",
             "tool_search",
             "read_file",
-            "search_workspace",
             "use_skill",
         ] {
             assert!(names.contains(&tool.to_string()), "{tool}: {names:?}");
@@ -4446,45 +4142,6 @@ mod tests {
             .to_string();
         assert!(err.contains("did you mean boot.rs"), "{err}");
         let _ = std::fs::remove_dir_all(&cwd);
-    }
-
-    #[test]
-    fn search_workspace_honours_include_and_skips_secret_files() {
-        let cwd = temp_cwd("search-workspace");
-        std::fs::create_dir_all(cwd.join("src")).unwrap();
-        std::fs::write(cwd.join("src/lib.rs"), "fn target() {}\n").unwrap();
-        std::fs::write(cwd.join("src/other.txt"), "target in text\n").unwrap();
-        std::fs::write(cwd.join(".env"), "target=secret\n").unwrap();
-        let output = search_workspace(
-            &json!({"pattern": "target", "include": "*.rs"}),
-            &cwd,
-            &Config::default(),
-        )
-        .unwrap();
-        assert!(output.contains("src/lib.rs:1:"), "{output}");
-        assert!(!output.contains("other.txt"), "{output}");
-        assert!(!output.contains(".env"), "{output}");
-    }
-
-    #[test]
-    fn search_workspace_skips_gitignored_trees() {
-        let cwd = temp_cwd("search-gitignore");
-        std::fs::create_dir_all(cwd.join("ignored")).unwrap();
-        std::fs::create_dir_all(cwd.join("src")).unwrap();
-        std::fs::write(cwd.join(".gitignore"), "ignored/\n").unwrap();
-        std::fs::write(cwd.join("ignored/generated.rs"), "needle\n").unwrap();
-        std::fs::write(cwd.join("src/kept.rs"), "needle\n").unwrap();
-        let git = std::process::Command::new("git")
-            .arg("-C")
-            .arg(&cwd)
-            .args(["init", "-q"])
-            .status()
-            .expect("git is available");
-        assert!(git.success());
-        let output =
-            search_workspace(&json!({"pattern": "needle"}), &cwd, &Config::default()).unwrap();
-        assert!(output.contains("src/kept.rs:1:"), "{output}");
-        assert!(!output.contains("generated.rs"), "{output}");
     }
 
     #[test]
@@ -4641,8 +4298,9 @@ mod tests {
         let base = turn_definitions(true);
         let optional = optional_definitions();
         // Optional capabilities stay one `tool_search` away instead of riding
-        // in every request: web, images, LSP, sub-agents, memory, context use.
-        assert_eq!(optional.len(), 13);
+        // in every request: web, images, LSP, sub-agents, memory, context use,
+        // and the MCP meta tools.
+        assert_eq!(optional.len(), 15);
         for tool in optional.iter() {
             assert!(is_optional(&tool.function.name));
             assert!(
@@ -4663,7 +4321,19 @@ mod tests {
         assert!(lower.contains("http") && lower.contains("url"), "{lower}");
         // Deferring is only safe if the tool still runs when it is asked for,
         // and the sub-agent guardrail moved into its schema with it.
-        for name in ["spawn_agent", "memory", "get_context_remaining"] {
+        for name in [
+            "spawn_agent",
+            "agent_message",
+            "stop_agent",
+            "list_agents",
+            "followup_task",
+            "new_context",
+            "memory",
+            "get_context_remaining",
+            "mcp_list_resources",
+            "mcp_read_resource",
+            "mcp_prompt",
+        ] {
             assert!(
                 optional.iter().any(|tool| tool.function.name == name),
                 "{name}"
@@ -5592,8 +5262,10 @@ mod tests {
             "view_image",
             "web_fetch",
             "web_search",
-            "lsp_diagnostics",
             "get_context_remaining",
+            "list_agents",
+            "followup_task",
+            "new_context",
             "mcp_list_resources",
         ] {
             assert!(
@@ -5611,7 +5283,7 @@ mod tests {
             "view_image",
             "web_fetch",
             "web_search",
-            "lsp_diagnostics",
+            "lsp",
             "get_context_remaining",
         ] {
             assert!(subagent_allowed(name));
@@ -5678,6 +5350,15 @@ mod tests {
         assert!(is_known("update_plan"));
         assert!(is_known("tool_search"));
         assert!(is_known("apply_patch"));
+        assert_eq!(
+            summarize(
+                "followup_task",
+                &json!({"agent_id": "abcdef123456", "prompt": "x"})
+            ),
+            "followup_task abcdef123456"
+        );
+        assert_eq!(summarize("list_agents", &json!({})), "list_agents");
+        assert_eq!(summarize("new_context", &json!({})), "new_context");
         assert!(hard_mutating("apply_patch"));
         assert!(hard_mutating("write_stdin"));
         assert!(!hard_mutating("exec_command"));

@@ -1158,6 +1158,28 @@ impl Store {
         Ok(sessions)
     }
 
+    /// Sub-agent sessions spawned by `parent_id`, in spawn order.
+    ///
+    /// `list_agents` uses this to recover the ids a parent lost track of after
+    /// a parallel `spawn_agent` batch. Archived rows are included: a child the
+    /// user hid is still a real session the model may follow up on.
+    pub fn child_sessions(&self, parent_id: &str) -> Result<Vec<Session>> {
+        let conn = self.read_conn();
+        let mut stmt = conn.prepare(
+            "SELECT id, name, cwd, status, model, created_at, updated_at,
+                    parent_id, forked_from_seq, worktree, origin, mode, agent, archived, plan_model,
+                    interrupt, ask, project_id, role, name_source, auto_name_turns
+             FROM sessions WHERE parent_id = ?1 AND origin = 'agent'
+             ORDER BY created_at ASC",
+        )?;
+        let rows = stmt.query_map(params![parent_id], row_to_session)?;
+        let mut sessions = Vec::new();
+        for row in rows {
+            sessions.push(row?);
+        }
+        Ok(sessions)
+    }
+
     /// Sessions that hold a worktree and may enter the integration queue.
     ///
     /// The integration loop used to load every session and filter in Rust on
@@ -4302,6 +4324,7 @@ fn migrate_session_mode_names(conn: &Connection) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eix_core::SessionOrigin;
 
     fn session(id: &str) -> Session {
         Session::new(id, "test", "/tmp")
@@ -4341,6 +4364,37 @@ mod tests {
         names.sort();
         let expected: Vec<String> = (1..=8).map(|n| format!("parent/explore-{n}")).collect();
         assert_eq!(names, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_sessions_only_returns_the_parents_agents_in_spawn_order() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("eix-store-children-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::open(&dir.join("eix.sqlite3")).unwrap();
+        let mut parent = session("parent");
+        parent.origin = SessionOrigin::User;
+        store.create_session(&parent).unwrap();
+        for (id, parent_id) in [("a", "parent"), ("b", "parent"), ("c", "other")] {
+            let mut child = Session::new(id, String::new(), "/tmp");
+            child.origin = SessionOrigin::Agent;
+            child.parent_id = Some(parent_id.to_string());
+            store
+                .create_agent_session(child, "test", "explore")
+                .unwrap();
+        }
+        let children: Vec<String> = store
+            .child_sessions("parent")
+            .unwrap()
+            .into_iter()
+            .map(|child| child.id)
+            .collect();
+        assert_eq!(children, ["a", "b"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

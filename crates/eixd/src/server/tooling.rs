@@ -369,8 +369,8 @@ impl Daemon {
 
     /// Execute a built-in that needs daemon state. The concurrent read-only
     /// path and the sequential fallback both go through this, so a batched
-    /// `read_file`/`search_workspace`/`exec_command` behaves exactly like a
-    /// single call (process registry, sandboxing, output formatting, limits).
+    /// `read_file`/`exec_command` behaves exactly like a single call (process
+    /// registry, sandboxing, output formatting, limits).
     /// Returning `None` means the caller should use `tools::execute_in`.
     pub(super) async fn builtin_outcome(
         &self,
@@ -380,7 +380,7 @@ impl Daemon {
         cancel: &crate::cancel::Cancel,
     ) -> Option<tools::ToolOutcome> {
         match tool {
-            "read_file" | "search_workspace" => {
+            "read_file" => {
                 let started = std::time::Instant::now();
                 let session = match self.require_session(session_id) {
                     Ok(session) => session,
@@ -395,20 +395,13 @@ impl Daemon {
                 let config = self.tool_config(&session);
                 let cwd = session.cwd.clone();
                 let args = args.clone();
-                let name = tool.to_string();
-                // `search_workspace` can walk tens of thousands of files and
-                // both tools read synchronously. Running them on a runtime
-                // worker stalls unrelated sessions' streams, so keep the
-                // blocking pass off the async scheduler.
-                let result = tokio::task::spawn_blocking(move || {
-                    if name == "read_file" {
-                        tools::read_file(&args, &cwd, &config)
-                    } else {
-                        tools::search_workspace(&args, &cwd, &config)
-                    }
-                })
-                .await
-                .unwrap_or_else(|err| Err(anyhow::anyhow!("file tool task failed: {err}")));
+                // Reading is synchronous. Running it on a runtime worker
+                // stalls unrelated sessions' streams, so keep the blocking
+                // pass off the async scheduler.
+                let result =
+                    tokio::task::spawn_blocking(move || tools::read_file(&args, &cwd, &config))
+                        .await
+                        .unwrap_or_else(|err| Err(anyhow::anyhow!("file tool task failed: {err}")));
                 Some(match result {
                     Ok(output) => tools::ToolOutcome {
                         ok: true,
@@ -1140,22 +1133,20 @@ impl Daemon {
             mcp.ensure_loaded(&config).await;
             mcp.refresh(&config).await;
             match tool {
-                crate::mcp::LIST_RESOURCES => Call::Done(mcp.list_resources(server)),
-                crate::mcp::LIST_TEMPLATES => Call::Done(mcp.list_resource_templates(server)),
-                crate::mcp::LIST_PROMPTS => Call::Done(mcp.list_prompts(server)),
-                crate::mcp::READ_RESOURCE => {
-                    match (server, args.get("uri").and_then(Value::as_str)) {
-                        (Some(server), Some(uri)) => match mcp.server_client(server) {
-                            Ok(target) => Call::ReadResource(target, uri.to_string()),
-                            Err(err) => Call::Done(Err(err)),
-                        },
-                        _ => Call::Done(Err(anyhow::anyhow!(
-                            "mcp_read_resource needs `server` and `uri`"
-                        ))),
+                crate::mcp::LIST_RESOURCES => {
+                    if args
+                        .get("templates")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        Call::Done(mcp.list_resource_templates(server))
+                    } else {
+                        Call::Done(mcp.list_resources(server))
                     }
                 }
-                crate::mcp::GET_PROMPT => {
-                    match (server, args.get("name").and_then(Value::as_str)) {
+                crate::mcp::PROMPT => match args.get("action").and_then(Value::as_str) {
+                    Some("list") => Call::Done(mcp.list_prompts(server)),
+                    Some("get") => match (server, args.get("name").and_then(Value::as_str)) {
                         (Some(server), Some(name)) => match mcp.server_client(server) {
                             Ok(target) => Call::GetPrompt(
                                 target,
@@ -1165,7 +1156,24 @@ impl Daemon {
                             Err(err) => Call::Done(Err(err)),
                         },
                         _ => Call::Done(Err(anyhow::anyhow!(
-                            "mcp_get_prompt needs `server` and `name`"
+                            "mcp_prompt action=get needs `server` and `name`"
+                        ))),
+                    },
+                    Some(other) => Call::Done(Err(anyhow::anyhow!(
+                        "mcp_prompt action must be `list` or `get`, not {other:?}"
+                    ))),
+                    None => Call::Done(Err(anyhow::anyhow!(
+                        "mcp_prompt needs `action = list` or `get`"
+                    ))),
+                },
+                crate::mcp::READ_RESOURCE => {
+                    match (server, args.get("uri").and_then(Value::as_str)) {
+                        (Some(server), Some(uri)) => match mcp.server_client(server) {
+                            Ok(target) => Call::ReadResource(target, uri.to_string()),
+                            Err(err) => Call::Done(Err(err)),
+                        },
+                        _ => Call::Done(Err(anyhow::anyhow!(
+                            "mcp_read_resource needs `server` and `uri`"
                         ))),
                     }
                 }
