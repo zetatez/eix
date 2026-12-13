@@ -728,7 +728,7 @@ struct SessionView {
     copy_overrides: HashMap<usize, String>,
     /// Clickable link ranges for the current transcript.
     links: Vec<markdown::LinkSpan>,
-    /// `[copy]` buttons on code-block headers, in transcript coordinates.
+    /// Copy buttons on code-block headers, in transcript coordinates.
     code_copies: Vec<markdown::CopySpan>,
     /// Stored user-message sequence -> first rendered line, for `/timeline`.
     user_lines: Vec<(u64, usize)>,
@@ -1179,7 +1179,7 @@ impl SessionView {
             .map(|link| link.url.as_str())
     }
 
-    /// The code source copied by a `[copy]` button covering `column` on `line`.
+    /// The code source copied by a copy button covering `column` on `line`.
     fn code_copy_at(&self, line: usize, column: usize) -> Option<&str> {
         self.code_copies
             .iter()

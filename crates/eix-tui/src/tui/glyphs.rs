@@ -282,6 +282,13 @@ pub fn file_header() -> &'static str {
     pick("── ", "-- ")
 }
 
+/// Icon on a Markdown code block's header; clicking it copies the fence.
+/// `⧉` is neutral-width, so the right-aligned button stays one cell in both
+/// the Unicode and the ASCII glyph sets.
+pub fn copy() -> &'static str {
+    pick("⧉", "[c]")
+}
+
 /// The running spinner frame for `tick`.
 pub fn spinner(tick: u64) -> &'static str {
     let frames = current().spinner;

@@ -2324,7 +2324,7 @@ fn tool_block(
     // Keep statuses under the command instead of right-aligning them: user
     // turns also live on the right, so a second right edge looks noisy.
     let status = truncate(&status, width.saturating_sub(prefix_width + 2).max(4));
-    let mut status_line = Line::from(vec![
+    let status_line = Line::from(vec![
         Span::raw(" ".repeat(prefix_width)),
         Span::styled(
             format!("{} ", status_dot(block)),
@@ -2332,41 +2332,7 @@ fn tool_block(
         ),
         Span::styled(status, Style::default().fg(color)),
     ]);
-    // A finished call offers its output for copying. The button rides on the
-    // status row so a collapsed card still has it, and it is dropped rather
-    // than overwriting the status when the row is too narrow.
-    const COPY_BUTTON: &str = "[copy]";
-    let copy_content = block
-        .result
-        .as_ref()
-        .map(|result| result.output.trim_end())
-        .filter(|output| !output.is_empty());
-    let status_line_index = out.lines.len();
-    let mut copy_start = None;
-    if let Some(content) = copy_content {
-        let button_width = glyphs::width(COPY_BUTTON);
-        let start = width.saturating_sub(button_width);
-        let used = glyphs::line_width(&status_line);
-        if used < start {
-            status_line.spans.push(Span::raw(" ".repeat(start - used)));
-            status_line.spans.push(Span::styled(
-                COPY_BUTTON,
-                Style::default()
-                    .fg(accent(theme))
-                    .add_modifier(Modifier::BOLD),
-            ));
-            copy_start = Some((start, content.to_string()));
-        }
-    }
     out.push(status_line, Some(fold));
-    if let Some((start, content)) = copy_start {
-        out.copies.push(markdown::CopySpan {
-            line: status_line_index,
-            start,
-            end: start + glyphs::width(COPY_BUTTON),
-            content,
-        });
-    }
 
     if open {
         // `push_*` subtracts `BODY_INDENT` itself, so pass the full line width.
@@ -4616,10 +4582,10 @@ mod tests {
         }
     }
 
-    /// A finished call puts one `[copy]` button on its status row, and the
-    /// button carries the complete output even while the card is collapsed.
+    /// Tool cards are not code blocks: a finished call shows its output in the
+    /// card body but offers no copy affordance on the status row.
     #[test]
-    fn a_finished_tool_offers_its_output_for_copying() {
+    fn a_tool_card_offers_no_copy_button() {
         let theme = Theme::default();
         let block = tool_fixture(Some(ToolResultPayload {
             call_id: "call_1".into(),
@@ -4634,28 +4600,10 @@ mod tests {
         let mut out = Transcript::new();
         tool_block(&mut out, &block, 60, theme, &HashMap::new(), None);
 
-        let copy = out.copies.first().cloned().expect("copy button");
-        assert_eq!(copy.content, "line one\nline two");
-        assert!(
-            copy.start + glyphs::width("[copy]") <= 60,
-            "the button must stay inside the measure: {copy:?}"
-        );
+        assert!(out.copies.is_empty(), "tool cards must not copy");
         let text = all_text(&out);
-        assert!(text.contains("[copy]"), "{text}");
-
-        let mut running = Transcript::new();
-        tool_block(
-            &mut running,
-            &tool_fixture(None),
-            60,
-            theme,
-            &HashMap::new(),
-            None,
-        );
-        assert!(
-            running.copies.is_empty(),
-            "an unfinished call has no output to copy"
-        );
+        assert!(!text.contains("[copy]"), "{text}");
+        assert!(!text.contains("⧉"), "{text}");
     }
 
     /// A tool's state is readable without colour: the glyph changes *and* the
