@@ -898,6 +898,22 @@ impl Daemon {
         // A skill's tool restrictions last for one user turn.
         self.skill_tools.lock().await.remove(&session_id);
 
+        // `new_context` asked for a fresh window on the next turn. The
+        // boundary must land before this prompt's UserMessage: the ledger
+        // drops everything at or before the boundary, so appending it later
+        // would discard the prompt that starts the new turn. Sub-agents never
+        // request it, and their short lineage should stay intact.
+        if session.origin != SessionOrigin::Agent && self.take_new_context(&session.id) {
+            let event = self
+                .store
+                .append_event_async(
+                    &session.id,
+                    EventKind::ContextCleared,
+                    payload(&ContextClearedPayload {}),
+                )
+                .await?;
+            self.emit_event(&event);
+        }
         let event = self
             .store
             .append_event_async(

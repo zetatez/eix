@@ -209,14 +209,26 @@ for line in sys.stdin:
         .as_str()
         .unwrap()
         .contains("note body"));
-    assert!(tool_result("mcp_list_prompts").payload["output"]
-        .as_str()
-        .unwrap()
-        .contains("review"));
-    assert!(tool_result("mcp_get_prompt").payload["output"]
-        .as_str()
-        .unwrap()
-        .contains("review this"));
+    let prompt_outputs: Vec<&str> = attached
+        .events
+        .iter()
+        .filter(|event| {
+            event.kind == EventKind::ToolResult && event.payload["tool"] == "mcp_prompt"
+        })
+        .map(|event| event.payload["output"].as_str().unwrap_or_default())
+        .collect();
+    assert!(
+        prompt_outputs
+            .iter()
+            .any(|output| output.contains("review")),
+        "{prompt_outputs:?}"
+    );
+    assert!(
+        prompt_outputs
+            .iter()
+            .any(|output| output.contains("review this")),
+        "{prompt_outputs:?}"
+    );
 
     daemon.abort();
     mock.abort();

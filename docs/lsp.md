@@ -1,8 +1,9 @@
 # LSP and language servers
 
 eix treats language servers as a **diagnostics source**, not as an IDE backend. After a file is
-written it fetches compile and type errors once, and it exposes an `lsp_diagnostics` tool the model
-can call on demand. There is no completion, hover, go-to-definition, rename, or code action.
+written it fetches compile and type errors once, and it exposes an `lsp` tool the model can call on
+demand for diagnostics or read-only navigation (`definition`, `references`, `hover`,
+`document_symbols`). There is no completion, rename, code action, or edit.
 
 Configuration lives under `[lsp.servers.<name>]` (see `config.tmpl.toml`); the implementation is in
 `crates/eixd/src/lsp.rs`.
@@ -10,14 +11,16 @@ Configuration lives under `[lsp.servers.<name>]` (see `config.tmpl.toml`); the i
 ## 1. What it actually does
 
 Each server is a stdio child process speaking over stdin/stdout. eix consumes exactly one
-notification, `textDocument/publishDiagnostics`; every other LSP capability is out of scope.
+notification, `textDocument/publishDiagnostics`, and sends only read-only navigation requests
+(`definition`, `references`, `hover`, `documentSymbol`). Completion, rename, code actions and edits
+are out of scope.
 
 Three entry points:
 
 | Entry point | When | Where the result goes |
 | --- | --- | --- |
 | Post-write note | After a successful `apply_patch` or file write | Appended to tool output as an `LSP diagnostics:` section |
-| `lsp_diagnostics {path}` | The model calls it | Returned as a read-only tool result, **bypassing approvals** |
+| `lsp {action, path, line?, column?}` | The model calls it | Read-only tool result, **bypassing approvals**; diagnostics or navigation JSON |
 | `lsp.workspace` RPC | A frontend or script asks | Aggregated diagnostics; nothing is added to the conversation |
 
 The post-write note **never fails a write**: a broken server is a note, and the edit has already
@@ -348,10 +351,10 @@ and cleared on config reload.
 
 **No `LSP diagnostics:` section after a write.**
 First check whether any server claims the extension. "The server found nothing" and "no server at
-all" look identical in the post-write note; call `lsp_diagnostics` to tell them apart, since it
-reports `no language server configured for <path>` explicitly.
+all" look identical in the post-write note; call `lsp` with `action=diagnostics` to tell them apart,
+since it reports `no language server configured for <path>` explicitly.
 
-**`lsp_diagnostics` reports `lsp diagnostics failed: cannot start lsp server …`**
+**`lsp action=diagnostics` reports `lsp diagnostics failed: cannot start lsp server …`**
 The executable is not on `PATH`, and no automatic install is available (`auto_install = false`, no
 install recipe, or a custom `command`). Watch the suffix: the first attempt reads `cannot start …:
 rust-analyzer is not installed`, and later attempts hit the `missing` cache and read
@@ -384,7 +387,7 @@ client so the next request rebuilds it.
 
 ## 10. Relation to permissions and the sandbox
 
-- `lsp_diagnostics` is read-only and allowed automatically, without an approval.
+- `lsp` is read-only and allowed automatically, without an approval.
 - It still obeys read-path rules: `path` passes through `resolve_path_in` and
   `tools.external_path_allowed` first. See [Approvals, sandboxing, and permission rules](./permissions.md).
 - Language server children are **not** managed by the `exec_command` sandbox. They run with the

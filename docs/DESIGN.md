@@ -1155,12 +1155,15 @@ daemon 向模型暴露这些工具。下表的“默认审批”按默认配置�
 | `update_plan` | 整表替换当前 session 的计划（`explanation?` + `plan[{step,status}]`，状态 pending / in_progress / completed，最多一个 in_progress） | 自动放行 |
 | `memory` | 读写当前仓库的跨 session 记忆（`add` / `replace`（可带 `old` 做唯一子串替换）/ `clear`）；sub-agent 的 `add` 只写 staging | 自动放行（只改 daemon 数据目录） |
 | `ready` | 把当前 worktree 标记为就绪并排入集成队列 | 自动放行 |
-| `lsp_diagnostics` | 查询某个文件的语言服务器 diagnostics（未配置对应扩展时返回 no-op） | 自动放行 |
+| `lsp` | 查询某个文件的 language server：`action=diagnostics` 取诊断，`definition` / `references` / `hover` / `document_symbols` 做只读导航（未配置对应扩展时返回 no-op） | 自动放行 |
 | `web_fetch` | 抓取 http(s) URL 并转成纯文本（HTML 去标签，约 100 KB 上限） | 默认放行（只读 GET）；配置 `network_allow` 后只放行命中域名 |
 | `web_search` | DuckDuckGo HTML 搜索，返回标题和链接（无需 API key） | 默认放行；配置 `network_allow` 时需包含 `duckduckgo.com` |
 | `spawn_agent` | 起一个子 agent 并发处理独立任务，可用 `agent` 指定自定义 agent；子 agent 与父 session 共享工作区，写操作串行化，需要审批时显示在父 session 的卡片上并标注子 agent 名字 | 自动放行（子 agent 的写/询问由父 session 审批） |
 | `agent_message` | 给相关的子 agent 发一条消息（父 ↔ 子、同父兄弟）；以 `<agent-message from=…>` 形式进入对方的 prompt 队列，忙碌的 turn 在下一步折入 | 自动放行（只允许父子/兄弟关系） |
 | `stop_agent` | 停止自己创建的子 agent：取消其运行中的 turn 并丢弃排队消息；已返回的结果不受影响 | 自动放行（只能停自己的子 agent） |
+| `list_agents` | 列出本 session 创建的子 agent：`agent_id` / 名称 / 运行状态 / agent 类型 / 模型；用于并行 spawn 后找回 id | 自动放行（只读 daemon 状态） |
+| `followup_task` | 给已创建且空闲的子 agent 再跑一轮并等待结果；复用其历史与工作区，比重新 spawn 更省；忙碌或非亲生 child 会被拒绝 | 自动放行（写入由子 agent 自己的 turn 审批） |
+| `new_context` | 在下一轮开始时写入 `ContextCleared` 边界：旧消息仍留在 transcript，但不再发给模型；本轮不受影响 | 自动放行（只改 daemon 状态） |
 | `request_user_input` | 1-3 个问题，每题 2-3 个互斥选项；TUI 每问一个 tab，客户端自动追加 Other 自由输入 | 交互，不修改文件 |
 | `tool_search` | 用 BM25 在 MCP / 插件 / 可选内置工具里检索，命中的 schema 加入本 turn 后续请求；plan 不可见；sub-agent 只检索可选内置工具 | 自动放行（只读元数据） |
 | `mcp__*` | MCP server 暴露的工具 | 默认询问；已注册的只读类工具（`get_*` / `list_*` / `read_*` / `search_*`）自动放行；resource/prompt 只读 |
@@ -1237,7 +1240,7 @@ echo "$f"; done | sort | head` 可直接放行。
 
 隐私边界：daemon 在把消息发给 provider 之前，会把密码、`sk-…` / Stripe / GitHub / Slack
 等 token、Bearer、URL 凭据、PEM 私钥和 `password=` / `api_key:` 等赋值替换成带随机 salt 的
-占位符。占位符只在本地工具（`apply_patch` / `view_image` / `lsp_diagnostics` / `update_plan` /
+占位符。占位符只在本地工具（`apply_patch` / `view_image` / `lsp` / `update_plan` /
 `memory` / `request_user_input` / `tool_search` / `use_skill`）的参数和最终文本里还原；`exec_command`、`write_stdin`、
 `web_fetch`、`web_search` 和 MCP 参数不会还原，一旦出现占位符会被判定为 `secret-exfil`
 并硬拒绝。URL 在审批卡片和审计事件里只保留 `?…` 之前的部分。占位符映射只在当前 provider
@@ -1524,7 +1527,8 @@ typescript、yaml，无需配置；对应扩展名的文件第一次写入后懒
 避免每个文件重复等待收集窗口。没有匹配 server 的文件完全不受影响；server 启动失败只附一条
 `[lsp: ...]`（未安装的可执行文件同样如此），不会回滚写入。需要覆盖内置项或添加其他语言时，
 可写 `[lsp.servers.<name>]`；显式条目会与内置列表合并，同名项覆盖。模型也可以主动调用只读
-工具 `lsp_diagnostics {path}`。
+工具 `lsp`（`action=diagnostics` 或只读导航 `definition` / `references` / `hover` /
+`document_symbols`）。
 
 daemon 仍提供 `lsp.workspace` RPC，可扫描整个 workspace 并聚合 diagnostics（默认最多 200 个
 文件、上限 2000，跳过 `.git` / `target` / `node_modules` 等目录）。配置热重载会清掉缓存的
@@ -1538,13 +1542,14 @@ server 进程，下一条写入重新启动。
 `read_*`、`search_*`）默认放行；其余 MCP 工具仍需要审批，执行前会捕获一次工作区树快照。
 `plan` session 和 sub-agent 看不到 MCP 工具；普通 session 也要先经 `tool_search` 发现。
 
-资源、resource template 与 prompt 通过五个只读 meta-tool 暴露，不需要审批：
+资源、resource template 与 prompt 通过三个只读 meta-tool 暴露，不需要审批；它们和其他
+optional 工具一样经 `tool_search` 发现（未配置 MCP 时不出现在目录里）：
 
-- `mcp_list_resources {server?}` / `mcp_list_resource_templates {server?}`
+- `mcp_list_resources {server?, templates?}`（`templates: true` 时列出 resource template）
 - `mcp_read_resource {server, uri}`
-- `mcp_list_prompts {server?}` / `mcp_get_prompt {server, name, arguments?}`
+- `mcp_prompt {action: list|get, server?, name?, arguments?}`
 
-`mcp_list_resource_templates` 列出 RFC 6570 `uriTemplate`，由模型展开参数后再用
+`templates: true` 列出 RFC 6570 `uriTemplate`，由模型展开参数后再用
 `mcp_read_resource` 读取。`resources/list`、`resources/templates/list`、`resources/read`、
 `prompts/list`、`prompts/get` 都支持分页 cursor；二进制
 resource 只报告 MIME 和大小，不会把 base64 塞进上下文。server 发来的

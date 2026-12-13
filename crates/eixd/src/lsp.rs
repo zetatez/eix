@@ -1,9 +1,10 @@
 //! Minimal stdio Language Server Protocol client.
 //!
 //! eix asks a configured server for diagnostics after a write and exposes an
-//! `lsp_diagnostics` tool. Servers are spawned lazily per workspace and kept
-//! alive for the daemon's lifetime. Only `textDocument/publishDiagnostics` is
-//! consumed; completion, hover and other LSP features are out of scope.
+//! `lsp` tool for diagnostics plus read-only navigation. Servers are spawned
+//! lazily per workspace and kept alive for the daemon's lifetime. Only
+//! `textDocument/publishDiagnostics` is consumed passively; rename, completion
+//! and other editing features are out of scope.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -476,18 +477,18 @@ impl LspSet {
         config: &Config,
         cwd: &Path,
         path: &Path,
-        tool: &str,
+        action: &str,
         args: &Value,
     ) -> Result<Value> {
-        let method = match tool {
-            "lsp_definition" => "textDocument/definition",
-            "lsp_references" => "textDocument/references",
-            "lsp_hover" => "textDocument/hover",
-            "lsp_document_symbols" => "textDocument/documentSymbol",
-            _ => bail!("unsupported LSP query {tool}"),
+        let method = match action {
+            "definition" => "textDocument/definition",
+            "references" => "textDocument/references",
+            "hover" => "textDocument/hover",
+            "document_symbols" => "textDocument/documentSymbol",
+            _ => bail!("unsupported LSP action {action}"),
         };
         let mut params = json!({});
-        if tool != "lsp_document_symbols" {
+        if action != "document_symbols" {
             let line = args
                 .get("line")
                 .and_then(Value::as_u64)
@@ -500,7 +501,7 @@ impl LspSet {
                 .context("column must be a positive UTF-16 integer")?;
             params["position"] = json!({"line": line - 1, "character": column - 1});
         }
-        if tool == "lsp_references" {
+        if action == "references" {
             params["context"] = json!({"includeDeclaration": args.get("include_declaration").and_then(Value::as_bool).unwrap_or(true)});
         }
         let (name, server) =
@@ -1168,21 +1169,24 @@ while True:
         );
         let mut set = LspSet::new();
         let first = set.diagnostics(&config, &dir, &file).await.unwrap();
-        for (tool, method) in [
-            ("lsp_definition", "textDocument/definition"),
-            ("lsp_references", "textDocument/references"),
-            ("lsp_hover", "textDocument/hover"),
-            ("lsp_document_symbols", "textDocument/documentSymbol"),
+        for (action, method) in [
+            ("definition", "textDocument/definition"),
+            ("references", "textDocument/references"),
+            ("hover", "textDocument/hover"),
+            ("document_symbols", "textDocument/documentSymbol"),
         ] {
-            let args = if tool == "lsp_document_symbols" {
+            let args = if action == "document_symbols" {
                 json!({})
             } else {
                 json!({"line": 2, "column": 3, "include_declaration": false})
             };
-            let result = set.query(&config, &dir, &file, tool, &args).await.unwrap();
+            let result = set
+                .query(&config, &dir, &file, action, &args)
+                .await
+                .unwrap();
             assert_eq!(result["method"], method);
             assert_eq!(result["params"]["textDocument"]["uri"], path_to_uri(&file));
-            if tool != "lsp_document_symbols" {
+            if action != "document_symbols" {
                 assert_eq!(
                     result["params"]["position"],
                     json!({"line": 1, "character": 2})
@@ -1190,7 +1194,7 @@ while True:
             } else {
                 assert!(result["params"].get("position").is_none());
             }
-            if tool == "lsp_references" {
+            if action == "references" {
                 assert_eq!(result["params"]["context"]["includeDeclaration"], false);
             }
         }
@@ -1199,17 +1203,17 @@ while True:
                 &config,
                 &dir,
                 &file,
-                "lsp_hover",
+                "hover",
                 &json!({"line": 0, "column": 1})
             )
             .await
             .is_err());
         assert!(set
-            .query(&config, &dir, &file, "lsp_hover", &json!({"line": 1}))
+            .query(&config, &dir, &file, "hover", &json!({"line": 1}))
             .await
             .is_err());
         assert!(set
-            .query(&config, &dir, &file, "lsp_rename", &json!({}))
+            .query(&config, &dir, &file, "rename", &json!({}))
             .await
             .is_err());
         assert_eq!(first.len(), 1);

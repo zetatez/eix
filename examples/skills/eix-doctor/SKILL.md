@@ -53,8 +53,9 @@ Use for an overall environment/configuration audit or missing dependencies. Supp
 Prioritize project languages; exclude generated/dependency trees from inspection. Check managed
 `<data>/lsp/bin` (Windows `<data>/lsp`) as well as daemon PATH; configured `env.PATH` may override it.
 Do not run custom servers or package managers for a version check. With active-test permission,
-`lsp_diagnostics` on an existing source file may start/install a server; an empty result is not
-proof of health. eix LSP supplies diagnostics, not completion/hover/rename.
+`lsp` with `action=diagnostics` on an existing source file may start/install a server; an empty
+result is not proof of health. eix LSP supplies diagnostics and read-only navigation, not
+completion/rename.
 
 ## Report
 

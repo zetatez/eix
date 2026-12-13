@@ -105,14 +105,7 @@ pub fn assess_tool(
     mcp_known: bool,
 ) -> RiskAssessment {
     match tool {
-        "lsp_diagnostics"
-        | "lsp_definition"
-        | "lsp_references"
-        | "lsp_hover"
-        | "lsp_document_symbols"
-        | "view_image"
-        | "read_file"
-        | "search_workspace" => {
+        "lsp" | "view_image" | "read_file" => {
             let raw = args
                 .get("path")
                 .or_else(|| args.get("file_path"))
@@ -301,10 +294,7 @@ pub fn assess_tool(
             }
             if matches!(
                 tool,
-                crate::mcp::LIST_RESOURCES
-                    | crate::mcp::LIST_PROMPTS
-                    | crate::mcp::READ_RESOURCE
-                    | crate::mcp::GET_PROMPT
+                crate::mcp::LIST_RESOURCES | crate::mcp::READ_RESOURCE | crate::mcp::PROMPT
             ) {
                 risk.add(
                     RiskCategory::Read,

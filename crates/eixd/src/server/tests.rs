@@ -1475,7 +1475,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     // escape prompt the runtime notice reinforces, moving it to 1200. The
     // anti-survey contract ("never answer a request for work with
     // inspection alone") reinforces the escalating pressure notices, moving
-    // it to 1230. First-class read_file/search_workspace guidance adds one
+    // it to 1230. First-class read_file guidance adds one
     // short line, moving it to 1250. The math contract now asks for explicit
     // assumptions, justified steps and display math instead of a sketch,
     // moving it to 1350. The concurrency contract (batch reads and commands,
@@ -1573,7 +1573,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "don't restart",
         "If sampled again without a new request",
         "## Tools",
-        "Use `search_workspace` for content search",
+        "Use `rg` for content search",
         "Edits: `apply_patch`",
         "`view_image`",
         "`write_stdin`",
@@ -2219,7 +2219,7 @@ fn optional_builtins_are_discoverable_through_tool_search() {
     let fetch = search_deferred_tools(&deferred, "fetch url http text", 1);
     assert_eq!(fetch[0].function.name, "web_fetch");
     let lsp = search_deferred_tools(&deferred, "diagnostics language server", 1);
-    assert_eq!(lsp[0].function.name, "lsp_diagnostics");
+    assert_eq!(lsp[0].function.name, "lsp");
     let image = search_deferred_tools(&deferred, "look at an image file", 1);
     assert_eq!(image[0].function.name, "view_image");
 }
@@ -2307,14 +2307,7 @@ fn retries_only_transient_idempotent_tool_failures() {
     assert!(!tool_retry_safe("apply_patch"));
     assert!(!tool_retry_safe("mcp__payments__charge"));
     assert!(!tool_retry_safe("mcp__files__read"));
-    for tool in [
-        "lsp_definition",
-        "lsp_references",
-        "lsp_hover",
-        "lsp_document_symbols",
-    ] {
-        assert!(tool_retry_safe(tool));
-    }
+    assert!(tool_retry_safe("lsp"));
 
     assert!(tool_error_is_transient(
         "cannot fetch https://example.test: connection reset by peer"
@@ -2821,17 +2814,11 @@ fn no_retried_tool_can_hold_a_write_permit() {
     for tool in [
         "web_fetch",
         "web_search",
-        "lsp_diagnostics",
-        "lsp_definition",
-        "lsp_references",
-        "lsp_hover",
-        "lsp_document_symbols",
+        "lsp",
         "view_image",
         "mcp_read_resource",
         "mcp_list_resources",
-        "mcp_list_resource_templates",
-        "mcp_list_prompts",
-        "mcp_get_prompt",
+        "mcp_prompt",
     ] {
         assert!(tool_retry_safe(tool), "{tool} is retried");
         let risk = crate::permissions::assess_tool(tool, &json!({}), cwd, &config, false);

@@ -2555,7 +2555,7 @@ fn restore_tool_arguments(tool: &str) -> bool {
         tool,
         "apply_patch"
             | "view_image"
-            | "lsp_diagnostics"
+            | "lsp"
             | "update_plan"
             | "request_user_input"
             | "tool_search"
@@ -2969,7 +2969,7 @@ mod tests {
         for tool in [
             "apply_patch",
             "view_image",
-            "lsp_diagnostics",
+            "lsp",
             "update_plan",
             "request_user_input",
             "tool_search",

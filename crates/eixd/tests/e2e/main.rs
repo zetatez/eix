@@ -1834,10 +1834,13 @@ async fn mcp_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
                     "mcp_read_resource",
                     json!({"server": "mock", "uri": "file:///note"}).to_string(),
                 ),
-                3 => ("mcp_list_prompts", json!({"server": "mock"}).to_string()),
+                3 => (
+                    "mcp_prompt",
+                    json!({"action": "list", "server": "mock"}).to_string(),
+                ),
                 _ => (
-                    "mcp_get_prompt",
-                    json!({"server": "mock", "name": "review",
+                    "mcp_prompt",
+                    json!({"action": "get", "server": "mock", "name": "review",
                            "arguments": {"path": "src"}})
                     .to_string(),
                 ),

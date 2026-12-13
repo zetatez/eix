@@ -30,10 +30,8 @@ use tokio::sync::Mutex;
 pub const PREFIX: &str = "mcp__";
 
 pub const LIST_RESOURCES: &str = "mcp_list_resources";
-pub const LIST_TEMPLATES: &str = "mcp_list_resource_templates";
 pub const READ_RESOURCE: &str = "mcp_read_resource";
-pub const LIST_PROMPTS: &str = "mcp_list_prompts";
-pub const GET_PROMPT: &str = "mcp_get_prompt";
+pub const PROMPT: &str = "mcp_prompt";
 
 /// One tool advertised by an MCP server.
 #[derive(Debug, Clone)]
