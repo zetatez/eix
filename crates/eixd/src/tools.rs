@@ -986,30 +986,30 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "request_user_input",
-            "Request user input for one to three short questions and wait for the answer.",
+            "Ask one to three short questions and wait for the answers.",
             json!({
                 "type": "object",
                 "properties": {
                     "questions": {
                         "type": "array",
-                        "description": "Questions for the user. Prefer 1; never more than 3.",
+                        "description": "Questions to ask; prefer 1, max 3.",
                         "minItems": 1,
                         "maxItems": 3,
                         "items": {
                             "type": "object",
                             "properties": {
-                                "id": {"type": "string", "description": "Stable id (snake_case)."},
+                                "id": {"type": "string", "description": "Stable snake_case id."},
                                 "header": {"type": "string", "description": "Short label (<=12 chars)."},
-                                "question": {"type": "string", "description": "One sentence for the user."},
+                                "question": {"type": "string", "description": "One sentence."},
                                 "options": {
                                     "type": "array",
                                     "minItems": 2,
                                     "maxItems": 3,
-                                    "description": "2-3 exclusive choices; put the recommended one first with \"(Recommended)\" in its label. The client adds a free-form \"Other\".",
+                                    "description": "2-3 exclusive choices; recommended first, labelled \"(Recommended)\"; the client adds a free-form \"Other\".",
                                     "items": {
                                         "type": "object",
                                         "properties": {
-                                            "label": {"type": "string", "description": "Label (1-5 words)."},
+                                            "label": {"type": "string", "description": "1-5 words."},
                                             "description": {"type": "string", "description": "One sentence on the impact."}
                                         },
                                         "required": ["label", "description"]

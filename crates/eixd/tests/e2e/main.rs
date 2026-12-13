@@ -3184,6 +3184,15 @@ where
     }
 }
 
+/// Whether `pid` still exists, without `/proc`: that directory is Linux-only,
+/// so the guard test has to use the portable Unix existence check.
+fn process_is_running(pid: u32) -> bool {
+    // SAFETY: signal 0 performs the existence check without delivering a
+    // signal. `EPERM` still means the process exists, just not ours.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
 /// A test that panics still stops its daemon and removes its directory: the
 /// guard runs during unwinding, which is the case that once left a daemon
 /// holding the build tree for nearly three hours.
@@ -3200,10 +3209,7 @@ async fn a_panicking_test_reaps_its_child_process_and_directory() {
         .expect("spawn a stand-in daemon");
     let pid = child.id();
     let guard = TempDaemon::spawn_child(child, socket.clone());
-    assert!(
-        Path::new(&format!("/proc/{pid}")).exists(),
-        "child is running"
-    );
+    assert!(process_is_running(pid), "child is running");
 
     // The guard is dropped by stack unwinding only, which is the case that
     // once left a daemon holding the build tree for almost three hours.
@@ -3217,15 +3223,15 @@ async fn a_panicking_test_reaps_its_child_process_and_directory() {
     );
 
     // `Drop` kills *and* waits, so the pid disappears rather than lingering as
-    // a zombie (a zombie keeps its `/proc` entry).
+    // a zombie (a zombie keeps its process-table entry).
     for _ in 0..200 {
-        if !Path::new(&format!("/proc/{pid}")).exists() {
+        if !process_is_running(pid) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert!(
-        !Path::new(&format!("/proc/{pid}")).exists(),
+        !process_is_running(pid),
         "the child process {pid} outlived its test"
     );
     assert!(

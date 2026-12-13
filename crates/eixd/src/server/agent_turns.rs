@@ -971,7 +971,6 @@ impl Daemon {
 
                 if let Ok(completion) = &outcome {
                     self.observe_prompt_usage(&model, estimated_prompt, completion.usage.as_ref());
-                    let info = ledger.info();
                     // Grow from the prompt that actually fit the window, not
                     // from the untrimmed backlog: trimming can leave a huge
                     // amount of history out of one request, and using that
@@ -982,11 +981,12 @@ impl Daemon {
                         .as_ref()
                         .map(|usage| usage.prompt_tokens)
                         .filter(|tokens| *tokens > 0)
-                        .unwrap_or(info.total_tokens as u64);
-                    if let Some(budget) =
-                        self.context_limits
-                            .observe_success(&limit_key, sent, info.budget_tokens)
-                    {
+                        .unwrap_or(ledger.total_tokens() as u64);
+                    if let Some(budget) = self.context_limits.observe_success(
+                        &limit_key,
+                        sent,
+                        ledger.budget_tokens(),
+                    ) {
                         crate::log_info!(
                             "eixd: turn {turn_id} context budget raised to {budget} tokens after a {sent}-token request"
                         );
@@ -1376,7 +1376,6 @@ impl Daemon {
                     self.emit_turn_diff(session_id, turn_id, &session.cwd, baseline)
                         .await;
                 }
-                let info = ledger.info();
                 self.emit_value(
                     "turn.metrics",
                     json!({
@@ -1387,8 +1386,8 @@ impl Daemon {
                         "tokens": turn_tokens,
                         "auto_compactions": auto_compactions,
                         "context_recoveries": context_recoveries,
-                        "context_tokens": info.total_tokens,
-                        "context_budget": info.budget_tokens,
+                        "context_tokens": ledger.total_tokens(),
+                        "context_budget": ledger.budget_tokens(),
                         "duration_ms": duration_ms,
                     }),
                 );
@@ -1452,13 +1451,11 @@ impl Daemon {
                 completion.reasoning_signature.clone(),
             ));
 
-            let context = ContextStatus {
-                used_tokens: estimate_messages_tokens_with_images(
-                    &messages,
-                    config.context.image_tokens,
-                ) + estimate_tool_schema_tokens(&tools),
-                budget_tokens: ledger.info().budget_tokens,
-            };
+            // Only `get_context_remaining` reads this, and most batches never
+            // call it. Scanning the whole prompt and re-serializing every tool
+            // schema on each round was pure waste; the handler now computes the
+            // used tokens itself from the messages it already has.
+            let context_budget = ledger.budget_tokens();
             self.run_tool_batch(
                 session_id,
                 turn_id,
@@ -1468,7 +1465,7 @@ impl Daemon {
                 &mut tools,
                 cancel,
                 &mut batch_prefetched,
-                context,
+                context_budget,
                 &read_ledger,
             )
             .await?;
@@ -1544,7 +1541,7 @@ impl Daemon {
         tools: &mut Vec<ToolDefinition>,
         cancel: &Arc<crate::cancel::Cancel>,
         prefetched: &mut PrefetchBatch,
-        context: ContextStatus,
+        context_budget: usize,
         read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<()> {
         let session = self.require_session(session_id)?;
@@ -1619,7 +1616,7 @@ impl Daemon {
                         tools,
                         cancel.as_ref(),
                         prefetched,
-                        context,
+                        context_budget,
                         read_ledger,
                     )
                     .await
@@ -1673,7 +1670,7 @@ impl Daemon {
                                 tools,
                                 cancel.as_ref(),
                                 prefetched,
-                                context,
+                                context_budget,
                                 read_ledger,
                             )
                             .await

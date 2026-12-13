@@ -78,7 +78,7 @@ pub(super) const BASE_SYSTEM_PROMPT: &str = r#"You are eix, a coding agent in th
 ## How to work
 - Read what the edit needs; don't survey the repo or re-read what context shows. Group all independent reads in one round. Inspection is not progress: after roughly 8 read-only calls without an edit, patch or state the exact blocker. The longer you inspect without editing, the harder the runtime pushes you to act; never answer a request for work with inspection alone. Be ambitious on new work, surgical in existing code; keep changes minimal and local in style, fix root causes, match comment density, and skip placeholders, license headers, and one-letter names.
 - If the same call or tool batch returns the same result twice, don't send it a third time: state a one-line visible plan, change the tool or arguments, or report the exact blocker.
-- Use `update_plan` for multi-phase or ambiguous work; skip straightforward and single-step tasks, keep one step in progress, don't repeat the plan.
+- Use `update_plan` for multi-phase or ambiguous work; skip straightforward and single-step tasks, keep one step in progress, don't repeat the plan; batch step marks.
 - After `apply_patch`, don't re-read, `git diff`/`git status`, or rebuild a harness; run the workspace tests once. No temp tests, scratch files/crates, `/tmp` probes, or `include!` harnesses; don't delete generated files.
 - A green test run ends the task only once your logic matches the stated contract: check the spec in that same edit, then no second run, warning-only rebuilds, `cargo clean`, `touch`-forced rebuilds, or git.
 - Work only inside the workspace: never search the filesystem for hidden tests, graders, or reference answers.
@@ -152,7 +152,7 @@ pub(super) fn tool_note(tools: &[ToolDefinition]) -> String {
     let has = |name: &str| tools.iter().any(|tool| tool.function.name == name);
     let mut lines: Vec<&str> = Vec::new();
     if has("exec_command") {
-        lines.push("- Shell: `exec_command`; batch independent commands. Use `rg` for content search, `fd`/`ls` for files, and `read_file` for source; `sed`/`cat` cover ranges and non-text; `git log` / `git blame` for history. Batch independent calls and don't re-read ranges you already received.");
+        lines.push("- Shell: `exec_command`; batch independent commands. Use `rg` for content search, `fd`/`ls` for files, and `read_file` for source; `sed`/`cat` cover ranges and non-text; `git log` / `git blame` for history.");
         lines.push("- Workspace facts are already in context; don't repeat `ls` / `git status` unless stale.");
     }
     if has("apply_patch") {
@@ -165,7 +165,7 @@ pub(super) fn tool_note(tools: &[ToolDefinition]) -> String {
         lines.push("- Visual checks: `view_image`.");
     }
     if has("tool_search") {
-        lines.push("- Optional tools (web, images, LSP diagnostics) and MCP/plugin tools stay hidden until `tool_search` finds them; search when a task needs them.");
+        lines.push("- Optional tools (web, images, LSP, sub-agents, memory, context) and MCP/plugin tools stay hidden until `tool_search` finds them; search when needed.");
     }
     if !lines.is_empty() {
         if has("memory") {
@@ -186,9 +186,6 @@ pub(super) fn tool_note(tools: &[ToolDefinition]) -> String {
     }
     if has("use_skill") {
         lines.push("- `use_skill` loads a matching skill before the work; read the full file, not just the catalog entry.");
-    }
-    if has("update_plan") {
-        lines.push("- `update_plan` is for multi-phase or ambiguous work, never single-step; keep one step `in_progress`, don't repeat it, and batch step marks.");
     }
     if has("get_context_remaining") {
         lines.push("- `get_context_remaining` before a large read or long command when the conversation is already long; narrow the work instead of letting output be trimmed.");

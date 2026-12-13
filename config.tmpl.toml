@@ -709,50 +709,7 @@ position = "left"
 # [[git_changes.open]]
 # command = "xdg-open {file}"
 
-# --- MCP --------------------------------------------------------------------
-# Servers are off by default: enabling one lets a third-party process run
-# whenever the model asks for its tools. Turn one on here with
-# `enabled = true`, or at runtime from `/mcp` (Space toggles the highlighted
-# server and writes the flag back to this file).
-# stdio servers start lazily and need Node.js / npx.
-[mcp.servers.context7]
-command = "npx"
-args = ["-y", "@upstash/context7-mcp"]
-# enabled = true
-
-[mcp.servers.sequential-thinking]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-sequential-thinking"]
-# enabled = true
-
-[mcp.servers.memory]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-memory"]
-# enabled = true
-
-[mcp.servers.memory.env]
-MEMORY_FILE_PATH = "{env:HOME}/.config/eix/memory.json"
-
-# Remote server (Streamable HTTP; `url` and `command` are exclusive).
-# [mcp.servers.docs]
-# url = "https://mcp.example.com/mcp"
-# timeout_secs = 30
-# allowed_tools = ["search_*", "read_*"]
-# denied_tools = ["write_*"]
-#
-# [mcp.servers.docs.headers]
-# Authorization = "Bearer {env:MCP_TOKEN}"
-#
-# [mcp.servers.docs.oauth]
-# scopes = ["read"]                  # or run `eix mcp auth docs`
-
-# `enabled = false` is the default; set it explicitly to keep an entry listed
-# but off even if a later edit flips the global default.
-# [mcp.servers.playwright]
-# command = "npx"
-# args = ["-y", "@playwright/mcp"]
-# enabled = true
-
+# --- ASR --------------------------------------------------------------------
 # Speech to text. Nothing is recorded or sent until `/voice`, so an idle
 # session never opens a microphone. See docs/voice.md.
 [voice]
@@ -792,3 +749,40 @@ provider = "deepgram"     # default: "deepgram". deepgram | openai | transcribe 
 # Where only one-shot transcription is routed, use provider = "transcribe".
 # model, endpoint, credential follow the provider unless set; keys live in
 # `eix auth`, not here.
+
+# --- MCP --------------------------------------------------------------------
+# Servers are off by default: enabling one lets a third-party process run
+# whenever the model asks for its tools. Turn one on here with
+# `enabled = true`, or at runtime from `/mcp` (Space toggles the highlighted
+# server and writes the flag back to this file).
+[mcp.servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+enabled = false
+
+# GitHub's remote MCP server: issues, PRs, repo search and Actions. Read-only by default
+[mcp.servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+timeout_secs = 30
+enabled = false
+
+[mcp.servers.github.headers]
+# GitHub requires a token. Set GITHUB_TOKEN, then uncomment this line and set
+# `enabled = true` above. It stays commented so the shipped template still
+# loads in an environment that has no secrets.
+# Authorization = "Bearer {env:GITHUB_TOKEN}"
+X-MCP-Readonly = "true"
+X-MCP-Toolsets = "repos,issues,pull_requests,actions"
+
+[mcp.servers.playwright]
+command = "npx"
+args = ["-y", "@playwright/mcp"]
+enabled = false
+
+# Remote server (Streamable HTTP; `url` and `command` are exclusive).
+# [mcp.servers.docs]
+# url = "https://mcp.example.com/mcp"
+# timeout_secs = 30
+# allowed_tools = ["search_*", "read_*"]
+# denied_tools = ["write_*"]
+

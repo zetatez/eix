@@ -2246,12 +2246,10 @@ impl Store {
             |row| {
                 let done = row.get::<_, i64>(1)? != 0;
                 let stored_status: String = row.get(2)?;
-                let status = GoalStatus::from_str(&stored_status).unwrap_or_else(|_| {
-                    if done {
-                        GoalStatus::Complete
-                    } else {
-                        GoalStatus::Active
-                    }
+                let status = GoalStatus::from_str(&stored_status).unwrap_or(if done {
+                    GoalStatus::Complete
+                } else {
+                    GoalStatus::Active
                 });
                 Ok(Goal {
                     text: row.get(0)?,

@@ -19,8 +19,9 @@ eix-core = { path = "../eix-core" }
 # arrives through ratatui-image's default backend and would be built twice), and
 # skip the backend/underline features we do not use: their weak optional deps
 # would still be locked and would pull in a second sha2/block-buffer generation.
+# `all-widgets` only gates the calendar widget, which pulls `time` into the
+# graph; the TUI uses no calendar.
 ratatui = { workspace = true, default-features = false, features = [
-    "all-widgets",
     "crossterm_0_29",
     "layout-cache",
     "macros",

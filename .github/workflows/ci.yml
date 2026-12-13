@@ -8,9 +8,17 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
+# A new push to the same PR or branch supersedes the run in flight. Without
+# this, each push paid for a second full workspace build while the previous
+# one was still going.
+concurrency:
+  group: ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -32,6 +40,7 @@ jobs:
     # silently raises the runtime floor above the distributions listed in the
     # README. Keep this pinned to ubuntu-22.04 (glibc 2.35).
     runs-on: ubuntu-22.04
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -52,6 +61,7 @@ jobs:
   math:
     name: Math rendering
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -77,6 +87,7 @@ jobs:
 
   android:
     name: Android target
+    timeout-minutes: 45
     # `tui/math_image.rs` and `tui/math_image_android.rs` are picked by
     # `cfg(target_os)`, so a Linux-only CI never compiles the module Termux
     # actually builds. Shared callers construct `Pending` literals and call
@@ -103,6 +114,7 @@ jobs:
   macos:
     name: macOS test
     runs-on: macos-15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -117,6 +129,7 @@ jobs:
   msrv:
     name: MSRV 1.90
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.90.0
@@ -132,6 +145,7 @@ jobs:
 
   evals:
     name: Eval harness (offline)
+    timeout-minutes: 15
     # Running the benchmark needs provider credentials. Validate the scoring
     # math and every task definition here so a broken suite cannot reach a
     # paid run.

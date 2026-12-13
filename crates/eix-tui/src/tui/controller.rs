@@ -1055,7 +1055,7 @@ async fn dispatch(
                     }),
                 )
                 .await;
-            match value.and_then(|value| Ok(decode::<EventsResult>(value)?)) {
+            match value.and_then(decode::<EventsResult>) {
                 Ok(result) => send(
                     events,
                     Event::Peeked {

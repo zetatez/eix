@@ -552,14 +552,6 @@ pub(super) fn prefetch_safe(tool: &str) -> bool {
     matches!(tool, "web_fetch" | "web_search")
 }
 
-/// Token state handed to `get_context_remaining`. It mirrors the ledger's
-/// budget so the model reads the same numbers the daemon trims against.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct ContextStatus {
-    pub(super) used_tokens: usize,
-    pub(super) budget_tokens: usize,
-}
-
 /// Read-only calls started while the response streamed, keyed by call id.
 ///
 /// Dropping the batch aborts whatever is still running, so a retry, a

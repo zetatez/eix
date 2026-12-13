@@ -493,14 +493,28 @@ async fn queued_prompts_survive_a_daemon_restart_and_keep_their_order_body() -> 
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
         .await?;
-    // Restoring the queue also restarts it, so by the time the client gets
-    // here the daemon may already have taken the head. What has to hold is
-    // that nothing was lost: whatever is still queued plus what already ran
-    // is exactly the two prompts, in order.
+    // Restoring the queue also restarts it. A prompt the restarted daemon has
+    // already taken out of the queue is neither queued nor a user message
+    // until its turn records the message, so a single snapshot can legitimately
+    // miss one. Poll until that in-flight window closes; a genuinely dropped or
+    // reordered prompt never converges and still fails below.
     let mut users = user_texts(&attached);
     let mut queued = attached.queued.clone();
     let mut pending: Vec<String> = users.iter().skip(1).cloned().collect();
     pending.extend(queued.iter().cloned());
+    for _ in 0..100 {
+        if pending == ["second", "third"] {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let attached: AttachResult = client
+            .request("session.attach", json!({"session_id": session_id}))
+            .await?;
+        users = user_texts(&attached);
+        queued = attached.queued.clone();
+        pending = users.iter().skip(1).cloned().collect();
+        pending.extend(queued.iter().cloned());
+    }
     assert_eq!(
         pending,
         ["second", "third"],

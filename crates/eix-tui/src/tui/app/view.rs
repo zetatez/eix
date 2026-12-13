@@ -630,7 +630,10 @@ impl App {
             if search.session_id == self.views[index].session.id {
                 for (offset, line) in lines.iter_mut().enumerate() {
                     let absolute = scroll + offset;
-                    if !search.matches.contains(&absolute) {
+                    // Hits are collected in ascending line order; a binary
+                    // search keeps a many-match search from scanning the whole
+                    // list for every visible row.
+                    if search.matches.binary_search(&absolute).is_err() {
                         continue;
                     }
                     let style = if search.matches.get(search.current) == Some(&absolute) {
@@ -1025,26 +1028,31 @@ impl App {
             .as_ref()
             .map(|cache| cache.lines.len())
             .unwrap_or(0);
-        let mut images = Vec::new();
-        if let Some(cache) = view.history_cache.as_ref() {
-            images.extend(
+        let visible = |line: usize| line >= scroll && line < end;
+        // Clip before cloning: a long session can hold hundreds of placements
+        // and only the viewport's few are drawn each frame.
+        let placements = view
+            .history_cache
+            .as_ref()
+            .into_iter()
+            .flat_map(|cache| {
                 cache
                     .math
                     .iter()
-                    .map(|placement| (placement.line, placement.column, placement.image.clone())),
+                    .map(|placement| (placement.line, placement))
+            })
+            .chain(
+                view.tail
+                    .math
+                    .iter()
+                    .map(|placement| (history_len + placement.line, placement)),
             );
-        }
-        images.extend(view.tail.math.iter().map(|placement| {
-            (
-                history_len + placement.line,
-                placement.column,
-                placement.image.clone(),
-            )
-        }));
-        for (line, column, image) in images {
-            if line < scroll || line >= end {
+        for (line, placement) in placements {
+            if !visible(line) {
                 continue;
             }
+            let image = &placement.image;
+            let column = placement.column;
             let rect = Rect {
                 x: area.x.saturating_add(column),
                 y: area.y.saturating_add((line - scroll) as u16),
@@ -1055,7 +1063,7 @@ impl App {
             if rect.width == 0 || rect.height == 0 {
                 continue;
             }
-            crate::tui::math_image::paint(frame, rect, &image);
+            crate::tui::math_image::paint(frame, rect, image);
         }
     }
 
