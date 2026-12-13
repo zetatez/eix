@@ -1979,7 +1979,8 @@ pub(crate) struct Daemon {
     ledger_info_cache: std::sync::Mutex<HashMap<SessionId, context::CachedLedgerInfo>>,
     /// Last ledger broadcast per session. A rebuild that produces identical
     /// numbers must not resend the whole entry list to every client.
-    last_context_emit: std::sync::Mutex<HashMap<SessionId, eix_core::ContextLedgerResult>>,
+    last_context_emit:
+        std::sync::Mutex<HashMap<SessionId, std::sync::Arc<eix_core::ContextLedgerResult>>>,
     /// Top-level workspace listing captured when a session first builds its
     /// ledger. Refreshing it after the agent creates a file would rewrite the
     /// cached system prefix. Keyed by session and validated against `cwd` so
@@ -2170,6 +2171,12 @@ const PROMPT_CACHE_MAX_WORKSPACES: usize = 64;
 /// short: it absorbs immediate duplicates without hiding a real change.
 const READ_CACHE_TTL: Duration = Duration::from_secs(2);
 const READ_CACHE_MAX: usize = 64;
+/// The environment section runs `git rev-parse` and `git status`. Tool rounds
+/// are often seconds apart, so the command cache's 2 s window missed almost
+/// every round and spawned both processes again. The write epoch still
+/// invalidates it on an eix edit; this longer window only stretches how long a
+/// change made outside eix can stay invisible.
+const ENVIRONMENT_CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct CachedClassifier {
     verdict: crate::classifier::ClassifierVerdict,
@@ -2253,7 +2260,7 @@ impl ReadCache {
         self.environment = Some(CachedEnvironment {
             key,
             text,
-            expires: now + READ_CACHE_TTL,
+            expires: now + ENVIRONMENT_CACHE_TTL,
             epoch: self.epoch,
         });
     }

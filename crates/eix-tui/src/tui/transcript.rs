@@ -787,21 +787,22 @@ impl HistoryCache {
         }
         self.first_seq = events.first().map(|event| event.seq);
         self.last_seq = events.last().map(|event| event.seq);
-        let keys: Vec<BlockKey> = self
-            .blocks
-            .iter()
-            .map(|collected| block_key(&collected.block, collected.rev, folds, subagents_rev))
-            .collect();
+        // Build keys only while comparing the cached prefix, then for the suffix
+        // that actually gets replayed. Allocating a key for every block on every
+        // streaming event was the largest part of an otherwise incremental render.
         // The row budget sizes thumbnails, so a change reflows every block that
         // holds one; treat it like a width change rather than diffing keys.
-        let mut common = if width != self.width || rows != self.rows || theme != self.theme {
+        let common = if width != self.width || rows != self.rows || theme != self.theme {
             0
         } else {
             let mut common = 0;
-            while common < self.keys.len()
-                && common < keys.len()
-                && self.keys[common] == keys[common]
-            {
+            while common < self.keys.len() && common < self.blocks.len() {
+                let collected = &self.blocks[common];
+                if self.keys[common]
+                    != block_key(&collected.block, collected.rev, folds, subagents_rev)
+                {
+                    break;
+                }
                 common += 1;
             }
             // A formula that just became drawable only changes the block that
@@ -817,9 +818,6 @@ impl HistoryCache {
         };
         // A width/theme change or a newly displayable image invalidates every
         // block; otherwise reuse the matching prefix and repair only the suffix.
-        if common > keys.len() {
-            common = keys.len();
-        }
         if common < self.keys.len() {
             let cut = self.starts.get(common).copied().unwrap_or(self.lines.len());
             self.lines.truncate(cut);
@@ -833,9 +831,14 @@ impl HistoryCache {
             self.keys.truncate(common);
             self.starts.truncate(common);
         }
-        for (index, collected) in self.blocks.iter().enumerate().skip(common) {
+        for collected in self.blocks.iter().skip(common) {
             self.starts.push(self.lines.len());
-            self.keys.push(keys[index]);
+            self.keys.push(block_key(
+                &collected.block,
+                collected.rev,
+                folds,
+                subagents_rev,
+            ));
             let piece = render_block(&collected.block, folds, width, theme, subagents, true, base);
             append_piece_parts(
                 &mut self.lines,
@@ -2007,7 +2010,21 @@ fn thinking(
 /// grows the transcript.
 fn thinking_window(out: &mut Transcript, text: &str, width: usize, theme: Theme, fold: Fold) {
     let indent = thinking_indent();
-    let rich = rich_text(text, width, theme, &indent, italic_dim(theme), false);
+    // Only the newest rows are drawn. Rendering the whole reasoning buffer and
+    // throwing all but twelve rows away made the cost of every streaming delta
+    // grow with the whole turn. Keep enough chars to cover the window plus
+    // markdown/math context around it.
+    let keep = width
+        .saturating_mul(THINKING_WINDOW_ROWS.saturating_mul(8))
+        .max(1_024);
+    let rich = rich_text(
+        bounded_tail(text, keep),
+        width,
+        theme,
+        &indent,
+        italic_dim(theme),
+        false,
+    );
     let start = rich.lines.len().saturating_sub(THINKING_WINDOW_ROWS);
     let mut rows = Vec::with_capacity(THINKING_WINDOW_ROWS);
     for index in 0..THINKING_WINDOW_ROWS {
@@ -2574,6 +2591,26 @@ fn subagent_window(
         )),
         Some(fold),
     );
+}
+
+/// Last `chars` characters of `text`, starting after the first newline when
+/// the head was cut so the tail does not begin mid-line. `text.len()` is a
+/// cheap upper bound: when it fits, nothing is scanned.
+fn bounded_tail(text: &str, chars: usize) -> &str {
+    if chars == 0 || text.len() <= chars {
+        return text;
+    }
+    let start = text
+        .char_indices()
+        .rev()
+        .nth(chars - 1)
+        .map(|(index, _)| index)
+        .unwrap_or(0);
+    let tail = &text[start..];
+    match tail.find('\n') {
+        Some(index) if index + 1 < tail.len() => &tail[index + 1..],
+        _ => tail,
+    }
 }
 
 /// Wrap the end of `text` into at most `rows` lines. Thinking grows without
@@ -5331,6 +5368,21 @@ mod tests {
                 glyphs::line_width(line)
             );
         }
+    }
+
+    #[test]
+    fn bounded_tail_keeps_a_whole_line_and_multibyte_chars() {
+        // Short text is returned untouched, without scanning.
+        assert_eq!(bounded_tail("hello", 16), "hello");
+        // The cut lands inside a multibyte char; the suffix must still be valid
+        // and start at a line boundary.
+        let text = "old line\n新的一行在这里\nlast line";
+        let tail = bounded_tail(text, 12);
+        assert!(tail.ends_with("last line"));
+        assert!(tail.starts_with("last line"), "{tail:?}");
+        // A single very long line has no boundary to drop, so its tail is used.
+        let one = "x".repeat(500);
+        assert_eq!(bounded_tail(&one, 10).chars().count(), 10);
     }
 
     /// Every block kind stays inside a 200-cell pane.

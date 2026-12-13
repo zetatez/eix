@@ -1578,7 +1578,7 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "`view_image`",
         "`write_stdin`",
         "`git log` / `git blame`",
-        "Optional tools (web, images, LSP diagnostics) and MCP/plugin tools stay hidden",
+        "Optional tools (web, images, LSP, sub-agents, memory, context) and MCP/plugin tools stay hidden",
         "Workspace facts are already in context",
         "`spawn_agent` is for speed: delegate independent, well-scoped work",
         "Children share the workspace",

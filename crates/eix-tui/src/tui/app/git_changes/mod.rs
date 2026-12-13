@@ -835,6 +835,29 @@ struct GitChangesPreview {
     key: Option<PreviewKey>,
     cwd: Option<std::path::PathBuf>,
     view: TextView,
+    /// Split (`W`) rows, built once per width and theme. A big diff otherwise
+    /// re-paired and re-styled every line on every frame just to draw the
+    /// viewport.
+    split: Option<(usize, Theme, Vec<Line<'static>>)>,
+}
+
+impl GitChangesPreview {
+    /// Rows for the two-column diff view, rebuilt only when the pane width or
+    /// palette changes. The preview object is replaced whenever the diff text
+    /// changes, so its contents cannot go stale here.
+    fn split_rows(&mut self, width: usize, theme: Theme) -> &[Line<'static>] {
+        let fresh = self
+            .split
+            .as_ref()
+            .is_some_and(|(cached_width, cached_theme, _)| {
+                *cached_width == width && *cached_theme == theme
+            });
+        if !fresh {
+            let rows = split_diff_rows(&self.view.lines, width, theme);
+            self.split = Some((width, theme, rows));
+        }
+        &self.split.as_ref().expect("just built").2
+    }
 }
 
 /// Line cursor over the diff of one change: the file it belongs to, the half of

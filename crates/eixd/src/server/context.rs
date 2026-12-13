@@ -81,14 +81,17 @@ fn cached_ledger_info<'a>(
 /// previous one for this session. Callers skip the notification when it does
 /// not, so a turn that rebuilt an unchanged ledger does not resend it.
 fn record_context_emit(
-    last: &mut HashMap<SessionId, eix_core::ContextLedgerResult>,
+    last: &mut HashMap<SessionId, Arc<eix_core::ContextLedgerResult>>,
     session_id: &str,
-    info: &eix_core::ContextLedgerResult,
+    info: &Arc<eix_core::ContextLedgerResult>,
 ) -> bool {
-    if last.get(session_id) == Some(info) {
+    if last
+        .get(session_id)
+        .is_some_and(|previous| previous == info)
+    {
         return false;
     }
-    last.insert(session_id.to_string(), info.clone());
+    last.insert(session_id.to_string(), Arc::clone(info));
     true
 }
 
@@ -836,7 +839,7 @@ impl Daemon {
     }
 
     pub(super) fn emit_context(&self, session_id: &str, ledger: &Ledger) {
-        let info = ledger.info();
+        let info = ledger.shared_info();
         let mut last = self
             .last_context_emit
             .lock()
@@ -849,7 +852,7 @@ impl Daemon {
             "context.updated",
             json!({
                 "session_id": session_id,
-                "ledger": info,
+                "ledger": &*info,
             }),
         );
     }
@@ -1654,18 +1657,18 @@ mod tests {
     #[test]
     fn identical_ledgers_are_not_rebroadcast() {
         let mut last = HashMap::new();
-        let first = eix_core::ContextLedgerResult {
+        let first = Arc::new(eix_core::ContextLedgerResult {
             total_tokens: 42,
             ..Default::default()
-        };
+        });
         assert!(record_context_emit(&mut last, "s", &first));
         // The same numbers after a rebuild are a no-op.
         assert!(!record_context_emit(&mut last, "s", &first));
         // A real change, or a different session, emits again.
-        let changed = eix_core::ContextLedgerResult {
+        let changed = Arc::new(eix_core::ContextLedgerResult {
             total_tokens: 43,
             ..Default::default()
-        };
+        });
         assert!(record_context_emit(&mut last, "s", &changed));
         assert!(record_context_emit(&mut last, "t", &changed));
     }

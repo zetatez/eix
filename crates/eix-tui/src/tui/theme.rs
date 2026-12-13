@@ -114,6 +114,10 @@ impl Depth {
     ///
     /// `NO_COLOR` wins over everything, matching what `main.rs` already does
     /// for plain CLI output: its mere presence means "do not use colour".
+    ///
+    /// Only [`depth`] calls this, and tests pin their own depth, so the test
+    /// build never needs it.
+    #[cfg(not(test))]
     pub fn from_env() -> Self {
         Self::from((
             std::env::var_os("NO_COLOR").is_some(),
@@ -474,7 +478,7 @@ pub fn depth() -> Depth {
         }
         // Hermetic default: a host with `NO_COLOR` or a bare `TERM` must not
         // change what a rendering test asserts. `with_depth` opts in.
-        return Depth::TrueColor;
+        Depth::TrueColor
     }
     #[cfg(not(test))]
     {

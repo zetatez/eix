@@ -224,7 +224,13 @@ mod tests {
         ])
         .expect("flags parse");
         assert!(cli.version);
-        assert_eq!(cli.endpoint, Endpoint::Unix(PathBuf::from("/tmp/x.sock")));
+        // `--socket` names the local transport, not necessarily a Unix socket:
+        // Windows derives a named pipe from the same path. Compare against the
+        // platform's own resolution instead of assuming Unix.
+        assert_eq!(
+            cli.endpoint,
+            Endpoint::new(PathBuf::from("/tmp/x.sock"), None, None)
+        );
         assert_eq!(cli.data_dir, PathBuf::from("/tmp/data"));
     }
 

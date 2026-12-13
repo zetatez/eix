@@ -34,7 +34,7 @@ impl Daemon {
         tools: &mut Vec<ToolDefinition>,
         cancel: &crate::cancel::Cancel,
         prefetched: Option<tokio::task::JoinHandle<Option<tools::ToolOutcome>>>,
-        context: ContextStatus,
+        context_budget: usize,
         read_ledger: &Arc<Mutex<ReadLedger>>,
     ) -> Result<()> {
         let started = Instant::now();
@@ -939,11 +939,18 @@ impl Daemon {
         // `get_context_remaining` reports the same budget the ledger trims to,
         // so the model can decide to narrow its work before output is dropped.
         if tool == "get_context_remaining" {
-            let remaining = context.budget_tokens.saturating_sub(context.used_tokens);
+            // Estimate against the batch's current messages (it includes the
+            // assistant step and any earlier results) instead of paying for the
+            // whole-prompt scan on every tool round.
+            let config = self.config.load();
+            let used_tokens =
+                estimate_messages_tokens_with_images(messages, config.context.image_tokens)
+                    + estimate_tool_schema_tokens(tools);
+            let remaining = context_budget.saturating_sub(used_tokens);
             let output = json!({
                 "tokens_left": remaining,
-                "tokens_used": context.used_tokens,
-                "budget_tokens": context.budget_tokens,
+                "tokens_used": used_tokens,
+                "budget_tokens": context_budget,
             })
             .to_string();
             self.record_tool_result(

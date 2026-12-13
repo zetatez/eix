@@ -3232,6 +3232,27 @@ async fn write_empty(writer: &mut tokio::net::tcp::OwnedWriteHalf, status: u16) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
+
+    /// A scratch directory whose path can hold a Unix socket. macOS `TMPDIR`
+    /// lives under `/var/folders/...`, and adding a test name pushed the socket
+    /// past `sun_path` (104 bytes), so the daemon failed to bind before HTTP
+    /// ever started. `/tmp` is short there; elsewhere `TMPDIR` already is.
+    fn socket_temp_dir(label: &str) -> PathBuf {
+        let root = if cfg!(target_os = "macos") {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        root.join(format!(
+            "eix-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ))
+    }
 
     #[test]
     fn image_mime_detects_common_raster_formats_without_trusting_a_query() {
@@ -3440,14 +3461,7 @@ mod tests {
     async fn a_rest_connection_serves_several_requests_and_still_rejects_no_token() {
         // A real daemon on an ephemeral loopback port: this is the path that
         // decides `keep_alive`, not just the header formatter.
-        let dir = std::env::temp_dir().join(format!(
-            "eix-http-rest-keepalive-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = socket_temp_dir("http-rest-keepalive");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let port = {
@@ -3474,7 +3488,11 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(ready, "the http listener never came up");
+        assert!(
+            ready,
+            "the http listener never came up (daemon task finished early: {})",
+            daemon.is_finished()
+        );
 
         let request = |with_auth: bool| {
             let auth = if with_auth {
@@ -3783,14 +3801,7 @@ mod tests {
     /// CL+TE is a 400 that closes, and so is a chunked body outside `/asr`.
     #[tokio::test]
     async fn framing_refusals_reach_the_wire_as_a_closed_400() {
-        let dir = std::env::temp_dir().join(format!(
-            "eix-http-framing-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
+        let dir = socket_temp_dir("http-framing");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch dir");
         let port = {

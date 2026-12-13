@@ -233,7 +233,12 @@ impl App {
             },
             _ => TextView::new(panel.label(), "j/k to preview an entry"),
         };
-        self.git_changes.preview = Some(GitChangesPreview { key, cwd, view });
+        self.git_changes.preview = Some(GitChangesPreview {
+            key,
+            cwd,
+            view,
+            split: None,
+        });
         self.git_changes.preview_stale = false;
     }
 
@@ -651,10 +656,12 @@ impl App {
             if split {
                 // `W`: old on the left, new on the right, so a rewrite reads as
                 // one row instead of two distant ones.
-                split_diff_rows(&preview.view.lines, inner.width as usize, theme)
-                    .into_iter()
+                preview
+                    .split_rows(inner.width as usize, theme)
+                    .iter()
                     .skip(offset)
                     .take(height)
+                    .cloned()
                     .map(|line| shift_left(line, hscroll))
                     .collect()
             } else if preview.view.diff.is_some() {
