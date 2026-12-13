@@ -248,8 +248,8 @@ fn transcript_renders_tool_cards() {
     assert!(lines[summary_line + 1].contains("● ok"), "{expanded}");
     assert!(lines[summary_line + 1].starts_with("     "), "{expanded}");
     assert!(
-        lines[summary_line + 1].ends_with("[copy]"),
-        "the status row offers its output: {expanded}"
+        !lines[summary_line + 1].contains(glyphs::copy()),
+        "tool cards carry no copy button: {expanded}"
     );
     assert!(expanded.contains("applied 1 hunk to out.txt"));
     // The raw patch text is not dumped next to the result.

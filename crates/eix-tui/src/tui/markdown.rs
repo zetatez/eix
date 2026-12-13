@@ -83,7 +83,7 @@ pub(crate) struct LinkSpan {
     pub url: String,
 }
 
-/// The `[copy]` button on a code block's header line. `content` is the fenced
+/// The copy button on a code block's header line. `content` is the fenced
 /// source exactly as parsed, so a click copies the code rather than the
 /// highlighted (and possibly wrapped) rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,7 +189,7 @@ struct Renderer {
     /// Destinations of clickable links, in the order their start markers were
     /// emitted into `inline`. `finish` consumes them while stripping markers.
     link_dests: Vec<String>,
-    /// `[copy]` buttons and their code sources.
+    /// Copy buttons and their code sources.
     copies: Vec<CopySpan>,
 }
 
@@ -1427,14 +1427,14 @@ impl Renderer {
         }
     }
 
-    /// Right-align a `[copy]` button on a code block's header line and record
-    /// the cells a click must hit.
+    /// Right-align the copy icon on a code block's header line and record the
+    /// cells a click must hit.
     fn add_copy_button(&mut self, line: usize, source: &str) {
         if source.is_empty() {
             return;
         }
-        const BUTTON: &str = "[copy]";
-        let button_width = glyphs::width(BUTTON);
+        let button = glyphs::copy();
+        let button_width = glyphs::width(button);
         let Some(header) = self.lines.get_mut(line) else {
             return;
         };
@@ -1453,16 +1453,16 @@ impl Renderer {
         let background = code_background(self.theme);
         let filler =
             background.map_or_else(Style::default, |background| Style::default().bg(background));
-        let mut button = Style::default()
+        let mut button_style = Style::default()
             .fg(self.theme.function.unwrap_or(ACCENT))
             .add_modifier(Modifier::BOLD);
         if let Some(background) = background {
-            button = button.bg(background);
+            button_style = button_style.bg(background);
         }
         header
             .spans
             .push(Span::styled(" ".repeat(start - used), filler));
-        header.spans.push(Span::styled(BUTTON, button));
+        header.spans.push(Span::styled(button, button_style));
         self.copies.push(CopySpan {
             line,
             start,
@@ -2902,12 +2902,12 @@ mod tests {
             None,
         );
         let output = text(&rendered.lines);
-        assert!(output.contains("[copy]"), "{output}");
+        assert!(output.contains(glyphs::copy()), "{output}");
         let copy = rendered.copies.first().expect("copy button");
         assert_eq!(copy.line, 0);
         assert_eq!(copy.content, source);
         // The button is right-aligned to the render width.
-        assert_eq!(copy.start, 60 - glyphs::width("[copy]"));
+        assert_eq!(copy.start, 60 - glyphs::width(glyphs::copy()));
         assert_eq!(copy.end, 60);
         assert_eq!(glyphs::line_width(&rendered.lines[0]), 60);
     }
@@ -2924,7 +2924,7 @@ mod tests {
         );
         let output = text(&rendered.lines);
         assert!(output.contains("text"), "{output}");
-        assert!(output.contains("[copy]"), "{output}");
+        assert!(output.contains(glyphs::copy()), "{output}");
         assert_eq!(
             rendered.copies.first().map(|copy| copy.content.as_str()),
             Some("plain code")
@@ -2942,7 +2942,7 @@ mod tests {
             None,
         );
         assert!(rendered.copies.is_empty());
-        assert!(!text(&rendered.lines).contains("[copy]"));
+        assert!(!text(&rendered.lines).contains(glyphs::copy()));
     }
 
     #[test]
