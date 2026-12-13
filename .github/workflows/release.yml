@@ -60,7 +60,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
       - name: Build packages
         run: make ${{ matrix.package }}
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
           path: |
@@ -87,7 +87,7 @@ jobs:
           useradd -m builder
           chown -R builder:builder "$GITHUB_WORKSPACE"
           su builder -c "cd '$GITHUB_WORKSPACE' && make package-arch"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: arch-x86_64
           path: "dist/*.pkg.tar.*"
