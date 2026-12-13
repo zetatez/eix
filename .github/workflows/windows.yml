@@ -35,7 +35,7 @@ jobs:
         timeout-minutes: 5
 
       - name: rust toolchain
-        uses: dtolnay/rust-toolchain@1.97.1
+        uses: dtolnay/rust-toolchain@1.120.0
         timeout-minutes: 10
         with:
           targets: x86_64-pc-windows-msvc
