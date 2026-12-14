@@ -6,7 +6,7 @@
 //! literally instead of being hidden.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -67,44 +67,56 @@ struct SegmentKey {
     color: [u8; 4],
 }
 
-/// Small LRU: a hit moves the key to the back, a miss at capacity evicts the
-/// front. Written by hand because the workspace has no LRU crate and this is
-/// the only place that needs one.
+/// Small bounded LRU: each entry records the tick it was last used at, so a hit
+/// is one hash lookup and a write. A miss at capacity scans for the smallest
+/// tick once and evicts it.
+///
+/// The previous key-ordered deque made every cache hit scan the order to move
+/// the key to the back (`O(capacity)`, up to 1024 segment keys here). On a long
+/// transcript with many inline runs that scan, not the parse itself, was the
+/// per-frame cost.
 #[derive(Clone, Debug)]
 struct Lru<K: Eq + std::hash::Hash + Clone, V> {
-    order: VecDeque<K>,
-    map: HashMap<K, V>,
+    map: HashMap<K, (V, u64)>,
     capacity: usize,
+    tick: u64,
 }
 
 impl<K: Eq + std::hash::Hash + Clone, V: Clone> Lru<K, V> {
     fn new(capacity: usize) -> Self {
         Self {
-            order: VecDeque::new(),
             map: HashMap::new(),
             capacity,
+            tick: 0,
         }
     }
 
     fn get(&mut self, key: &K) -> Option<V> {
-        let value = self.map.get(key).cloned()?;
-        if let Some(position) = self.order.iter().position(|seen| seen == key) {
-            self.order.remove(position);
-        }
-        self.order.push_back(key.clone());
-        Some(value)
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        let (value, used) = self.map.get_mut(key)?;
+        *used = tick;
+        Some(value.clone())
     }
 
     fn insert(&mut self, key: K, value: V) {
-        if !self.map.contains_key(&key) {
-            if self.map.len() >= self.capacity {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.map.remove(&oldest);
-                }
-            }
-            self.order.push_back(key.clone());
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = (value, tick);
+            return;
         }
-        self.map.insert(key, value);
+        if self.map.len() >= self.capacity {
+            if let Some(oldest) = self
+                .map
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| key.clone())
+            {
+                self.map.remove(&oldest);
+            }
+        }
+        self.map.insert(key, (value, tick));
     }
 }
 
@@ -540,26 +552,52 @@ fn line_block(ui: &mut Ui, line: &str, theme: &Theme) {
     }
     if let Some(level) = heading_level(trimmed) {
         let size = match level {
-            1 => 19.0,
-            2 => 17.0,
+            1 => 21.5,
+            2 => 18.0,
+            3 => 16.0,
             _ => 15.0,
         };
         let body = trimmed.trim_start_matches('#').trim_start();
         let body = math_plain(body);
-        ui.add(Label::new(RichText::new(body).size(theme.size(size)).color(theme.text)).wrap());
+        ui.add_space(if level <= 2 { 4.0 } else { 2.0 });
+        ui.add(
+            Label::new(
+                RichText::new(body)
+                    .size(theme.size(size))
+                    .strong()
+                    .color(theme.text),
+            )
+            .wrap(),
+        );
+        if level <= 2 {
+            let rect = ui.min_rect();
+            let y = ui.cursor().top() - ui.spacing().item_spacing.y * 0.5;
+            ui.painter().hline(
+                rect.x_range(),
+                y,
+                Stroke::new(1.0_f32, theme.border.gamma_multiply(0.7)),
+            );
+        }
         ui.add_space(2.0);
         return;
     }
     if let Some(body) = trimmed.strip_prefix('>') {
-        inline_prefixed_at(
-            ui,
-            "│  ",
-            theme.dim,
-            body.trim(),
-            theme,
-            Some(theme.muted),
-            wrap,
-        );
+        Frame::new()
+            .fill(theme.raised.gamma_multiply(0.55))
+            .corner_radius(7)
+            .inner_margin(Margin::symmetric(11, 6))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                inline_prefixed_at(
+                    ui,
+                    "▍  ",
+                    theme.accent.gamma_multiply(0.8),
+                    body.trim(),
+                    theme,
+                    Some(theme.muted),
+                    wrap - 22.0,
+                );
+            });
         return;
     }
     if let Some(body) = trimmed
@@ -822,13 +860,15 @@ fn inline_flow(
     prefix: Option<(&str, Color32)>,
 ) {
     let body_color = override_color.unwrap_or(theme.text);
-    let mut flow = Flow::new(width, ui.text_style_height(&egui::TextStyle::Body));
+    let line_height = theme.size(22.0);
+    let mut flow = Flow::new(width, line_height);
     if let Some((prefix, color)) = prefix {
         flow.text(
             ui,
             prefix,
             TextFormat {
                 font_id: theme.proportional(14.5),
+                line_height: Some(line_height),
                 color,
                 ..Default::default()
             },
@@ -885,20 +925,30 @@ fn segments(text: &str, theme: &Theme, body_color: Color32) -> Vec<Segment> {
             let mut format = TextFormat {
                 font_id: if code {
                     theme.monospace(12.5)
+                } else if strong {
+                    theme.proportional(15.0)
                 } else {
                     theme.proportional(14.5)
                 },
-                color: if code { theme.accent } else { body_color },
+                line_height: Some(if code {
+                    theme.size(19.0)
+                } else {
+                    theme.size(22.0)
+                }),
+                color: if code {
+                    theme.accent
+                } else if strong {
+                    theme.text
+                } else {
+                    body_color
+                },
                 background: if code {
-                    theme.code_bg
+                    theme.raised
                 } else {
                     Color32::TRANSPARENT
                 },
                 ..Default::default()
             };
-            if strong && !code {
-                format.underline = Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.65));
-            }
             if italic && !code {
                 format.italics = true;
             }
@@ -1025,6 +1075,7 @@ fn inline_job(
             0.0,
             TextFormat {
                 font_id: theme.proportional(14.5),
+                line_height: Some(theme.size(20.0)),
                 color,
                 ..Default::default()
             },
@@ -1159,6 +1210,7 @@ fn inline_job(
             0.0,
             TextFormat {
                 font_id: theme.proportional(14.5),
+                line_height: Some(theme.size(20.0)),
                 color: body_color,
                 ..Default::default()
             },
@@ -1182,20 +1234,30 @@ fn flush(
     let mut format = TextFormat {
         font_id: if code {
             theme.monospace(12.5)
+        } else if strong {
+            theme.proportional(15.0)
         } else {
             theme.proportional(14.5)
         },
-        color: if code { theme.accent } else { body_color },
+        line_height: Some(if code {
+            theme.size(19.0)
+        } else {
+            theme.size(20.0)
+        }),
+        color: if code {
+            theme.accent
+        } else if strong {
+            theme.text
+        } else {
+            body_color
+        },
         background: if code {
-            theme.code_bg
+            theme.raised
         } else {
             Color32::TRANSPARENT
         },
         ..Default::default()
     };
-    if strong && !code {
-        format.underline = Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.65));
-    }
     if italic && !code {
         format.italics = true;
     }
@@ -1217,12 +1279,12 @@ fn table(ui: &mut Ui, rows: &[Vec<String>], theme: &Theme, id: usize, salt: u64)
             egui::Frame::new()
                 .fill(theme.card)
                 .stroke(Stroke::new(1.0_f32, theme.border))
-                .corner_radius(6)
-                .inner_margin(egui::Margin::symmetric(8, 6))
+                .corner_radius(9)
+                .inner_margin(egui::Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     egui::Grid::new(("eix-md-table", salt, id))
                         .striped(true)
-                        .spacing([14.0, 3.0])
+                        .spacing([16.0, 5.0])
                         .show(ui, |ui| {
                             let mut header = true;
                             for cells in rows {
@@ -1288,19 +1350,25 @@ fn draw_code(ui: &mut Ui, code: &str, language: &str, theme: &Theme, note: Optio
     egui::Frame::new()
         .fill(theme.code_bg)
         .stroke(Stroke::new(1.0_f32, theme.border))
-        .corner_radius(egui::CornerRadius::same(9))
-        .inner_margin(egui::Margin::symmetric(11, 8))
+        .corner_radius(egui::CornerRadius::same(10))
+        .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("●")
+                        .size(theme.size(6.0))
+                        .color(theme.accent.gamma_multiply(0.75)),
+                );
                 ui.label(
                     RichText::new(if language.is_empty() {
                         "code"
                     } else {
                         language
                     })
+                    .monospace()
                     .size(theme.size(10.0))
-                    .color(theme.dim),
+                    .color(theme.muted),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
@@ -1317,6 +1385,13 @@ fn draw_code(ui: &mut Ui, code: &str, language: &str, theme: &Theme, note: Optio
                     }
                 });
             });
+            let rule_y = ui.cursor().top() - 2.0;
+            ui.painter().hline(
+                ui.min_rect().x_range(),
+                rule_y,
+                Stroke::new(1.0_f32, theme.border.gamma_multiply(0.6)),
+            );
+            ui.add_space(4.0);
             if let Some(note) = note {
                 ui.add(
                     Label::new(
@@ -1327,15 +1402,19 @@ fn draw_code(ui: &mut Ui, code: &str, language: &str, theme: &Theme, note: Optio
                     .wrap(),
                 );
             }
-            let job = crate::syntax::code_job(
+            let mut job = crate::syntax::code_job(
                 code,
                 language,
                 matches!(theme.mode, crate::theme::Mode::Dark),
                 ui.available_width(),
             );
+            for section in &mut job.sections {
+                section.format.font_id.size = theme.size(12.0);
+                section.format.line_height = Some(theme.size(19.0));
+            }
             ui.add(Label::new(job).wrap());
         });
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 }
 
 /// Replace math delimiters with the compact Unicode approximation. Used where
@@ -1796,7 +1875,19 @@ pub fn plain(ui: &mut Ui, text: &str, theme: &Theme, color: Color32) {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_stats, math_text, parsed, reset_caches, segments, Block, Segment};
+    use super::{cache_stats, math_text, parsed, reset_caches, segments, Block, Lru, Segment};
+
+    #[test]
+    fn the_lru_keeps_recent_entries_and_evicts_the_oldest() {
+        let mut lru: Lru<u8, u8> = Lru::new(2);
+        lru.insert(1, 10);
+        lru.insert(2, 20);
+        assert_eq!(lru.get(&1), Some(10));
+        lru.insert(3, 30);
+        assert_eq!(lru.get(&2), None, "the untouched entry is evicted");
+        assert_eq!(lru.get(&1), Some(10));
+        assert_eq!(lru.get(&3), Some(30));
+    }
 
     /// Repaint with the same message: the second pass must reuse the parse.
     #[test]

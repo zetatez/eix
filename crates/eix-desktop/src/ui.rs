@@ -428,13 +428,15 @@ impl App {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() - 30.0).max(80.0);
                     let new = ui.add_sized(
-                        [width, 30.0],
+                        [width, 32.0],
                         Button::new(
                             RichText::new("+   New thread")
                                 .size(12.5)
                                 .color(self.theme.text),
                         )
-                        .frame(false),
+                        .fill(self.theme.card)
+                        .stroke(Stroke::new(1.0_f32, self.theme.border))
+                        .corner_radius(9),
                     );
                     if new.clicked() {
                         self.open_new_thread();
@@ -828,6 +830,12 @@ impl App {
                         });
                     });
                 });
+                let edge = ui.max_rect().right() + 13.5;
+                ui.painter().vline(
+                    edge,
+                    ui.ctx().screen_rect().y_range(),
+                    Stroke::new(1.0_f32, self.theme.border),
+                );
             });
     }
 
@@ -1182,21 +1190,49 @@ impl App {
                     .auto_shrink([false, false])
                     .max_height(output_height)
                     .show(ui, |ui| {
-                        if self.terminal.lines.is_empty() {
+                        let theme = self.theme;
+                        let terminal = &mut self.terminal;
+                        if terminal.lines.is_empty() {
                             ui.label(
                                 RichText::new(
                                     "Run build, test or git commands here. Ctrl+` toggles the panel.",
                                 )
                                 .size(11.0)
-                                .color(self.theme.dim),
+                                .color(theme.dim),
                             );
+                            return;
                         }
-                        for line in &self.terminal.lines {
+                        // Terminal output can hold thousands of lines. Measure
+                        // each wrapped row once and, like the transcript, skip
+                        // rows far outside the viewport instead of laying them
+                        // out on every frame.
+                        let clip = ui.clip_rect();
+                        let width = ui.available_width();
+                        if (terminal.heights_width - width).abs() > 0.5 {
+                            terminal.heights.clear();
+                            terminal.heights_width = width;
+                        }
+                        let spacing = ui.spacing().item_spacing.y;
+                        let overscan = 160.0;
+                        for line in &terminal.lines {
+                            let top = ui.cursor().top();
+                            if let Some(height) = terminal.heights.get(&line.id).copied() {
+                                if top + height < clip.top() - overscan
+                                    || top > clip.bottom() + overscan
+                                {
+                                    ui.allocate_space(Vec2::new(
+                                        width,
+                                        (height - spacing).max(0.0),
+                                    ));
+                                    continue;
+                                }
+                            }
+                            let before = ui.cursor().top();
                             let color = match line.kind {
-                                crate::terminal::Kind::Command => self.theme.accent,
-                                crate::terminal::Kind::Stdout => self.theme.text,
-                                crate::terminal::Kind::Stderr => self.theme.danger,
-                                crate::terminal::Kind::Exit => self.theme.dim,
+                                crate::terminal::Kind::Command => theme.accent,
+                                crate::terminal::Kind::Stdout => theme.text,
+                                crate::terminal::Kind::Stderr => theme.danger,
+                                crate::terminal::Kind::Exit => theme.dim,
                             };
                             ui.add(
                                 Label::new(
@@ -1207,6 +1243,14 @@ impl App {
                                 )
                                 .wrap(),
                             );
+                            let height = (ui.cursor().top() - before).max(0.0);
+                            if terminal
+                                .heights
+                                .get(&line.id)
+                                .is_none_or(|old| (old - height).abs() > 0.5)
+                            {
+                                terminal.heights.insert(line.id, height);
+                            }
                         }
                     });
                 ui.horizontal(|ui| {
@@ -1485,16 +1529,20 @@ impl App {
         }
 
         let border = if focused {
-            self.theme.accent.gamma_multiply(0.34)
+            self.theme.accent.gamma_multiply(0.55)
         } else {
             self.theme.border
         };
         // No halo: a slightly stronger border is enough to show focus.
         let shadow = Shadow {
-            offset: [0, 1],
-            blur: 6,
+            offset: [0, 2],
+            blur: 8,
             spread: 0,
-            color: self.theme.shadow,
+            color: if focused {
+                self.theme.accent.gamma_multiply(0.16)
+            } else {
+                self.theme.shadow
+            },
         };
         Frame::new()
             .fill(self.theme.card)
@@ -1529,7 +1577,17 @@ impl App {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let running = self.current.as_ref().is_some_and(|view| view.is_running());
-                    // One quiet footer: state and actions on the trailing edge.
+                    // One quiet footer: shortcut hint on the left, state and
+                    // actions on the trailing edge.
+                    ui.label(
+                        RichText::new(if running {
+                            "Ctrl+. to stop the turn"
+                        } else {
+                            "Enter to send · Shift+Enter newline"
+                        })
+                        .size(9.5)
+                        .color(self.theme.dim),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if running {
                             if ui
@@ -3732,14 +3790,19 @@ fn thread_row(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::click());
     let painter = ui.painter();
     if selected {
-        painter.rect_filled(rect, CornerRadius::same(7), theme.raised);
+        painter.rect_filled(rect, CornerRadius::same(8), theme.accent_soft);
+        let bar = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 1.0, rect.top() + 7.0),
+            Vec2::new(2.5, rect.height() - 14.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), theme.accent);
     } else {
         // Ease the hover tint in instead of popping a hard block.
         let hover = ui.ctx().animate_bool(response.id, response.hovered());
         if hover > 0.0 {
             painter.rect_filled(
                 rect,
-                CornerRadius::same(7),
+                CornerRadius::same(8),
                 theme.raised.gamma_multiply(0.55 * hover),
             );
         }

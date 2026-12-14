@@ -89,9 +89,13 @@ fn cache() -> &'static Mutex<Lru<Option<Entry>>> {
 
 /// Load an event attachment. Returns `None` for remote URLs or missing bytes;
 /// callers show a compact placeholder in that case.
+///
+/// The cache is consulted before the payload is decoded from base64 or read
+/// from disk: figures are requested on every frame, and the hot path should be
+/// a key lookup, not a file read.
 pub fn attachment(ctx: &Context, data_dir: &Path, image: &ImageAttachment) -> Option<LoadedImage> {
-    let (key, bytes) = resolve(data_dir, image)?;
-    load(ctx, &key, bytes)
+    let key = attachment_key(image)?;
+    load_cached(ctx, &key, || attachment_bytes(data_dir, image))
 }
 
 /// Load a local file path, used for composer thumbnails and figures.
@@ -100,15 +104,9 @@ pub fn attachment(ctx: &Context, data_dir: &Path, image: &ImageAttachment) -> Op
 /// figure path when they redraw one, and a path-only key would keep showing
 /// the previous PNG until the window restarts.
 pub fn file(ctx: &Context, path: &Path) -> Option<LoadedImage> {
-    let modified = std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|delta| delta.as_millis())
-        .unwrap_or(0);
+    let modified = modified_millis(path);
     let key = path_key(path, modified);
-    let bytes = std::fs::read(path).ok()?;
-    load(ctx, &key, bytes)
+    load_cached(ctx, &key, || std::fs::read(path).ok())
 }
 
 /// Cache identity for a file figure. The mtime keeps an overwritten path from
@@ -117,48 +115,65 @@ fn path_key(path: &Path, modified: u128) -> String {
     format!("path:{}:{modified}", path.display())
 }
 
-fn resolve(data_dir: &Path, image: &ImageAttachment) -> Option<(String, Vec<u8>)> {
+fn modified_millis(path: &Path) -> u128 {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|delta| delta.as_millis())
+        .unwrap_or(0)
+}
+
+fn attachment_key(image: &ImageAttachment) -> Option<String> {
     if !image.data.is_empty() {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(image.data.as_bytes())
-            .ok()?;
         // Hash the payload so two different inline images never share a slot.
-        return Some((format!("data:{}", hash(&bytes)), bytes));
+        return Some(format!("data:{}", hash(image.data.as_bytes())));
     }
     if let Some(blob) = image.blob.as_deref().filter(|blob| blob.len() >= 2) {
-        let path: PathBuf = data_dir.join("blobs").join(&blob[..2]).join(blob);
-        let bytes = std::fs::read(path).ok()?;
-        return Some((format!("blob:{blob}"), bytes));
+        return Some(format!("blob:{blob}"));
     }
     if image.path.starts_with("http://") || image.path.starts_with("https://") {
         return None;
     }
     let path = PathBuf::from(&image.path);
-    let bytes = std::fs::read(&path).ok()?;
-    let modified = std::fs::metadata(&path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|delta| delta.as_millis())
-        .unwrap_or(0);
-    Some((format!("file:{}:{modified}", path.display()), bytes))
+    let modified = modified_millis(&path);
+    Some(format!("file:{}:{modified}", path.display()))
 }
 
-fn load(ctx: &Context, key: &str, bytes: Vec<u8>) -> Option<LoadedImage> {
+fn attachment_bytes(data_dir: &Path, image: &ImageAttachment) -> Option<Vec<u8>> {
+    if !image.data.is_empty() {
+        return base64::engine::general_purpose::STANDARD
+            .decode(image.data.as_bytes())
+            .ok();
+    }
+    if let Some(blob) = image.blob.as_deref().filter(|blob| blob.len() >= 2) {
+        let path: PathBuf = data_dir.join("blobs").join(&blob[..2]).join(blob);
+        return std::fs::read(path).ok();
+    }
+    std::fs::read(PathBuf::from(&image.path)).ok()
+}
+
+fn loaded(entry: &Entry) -> LoadedImage {
+    LoadedImage {
+        id: entry.texture.id(),
+        size: entry.size,
+    }
+}
+
+fn load_cached(
+    ctx: &Context,
+    key: &str,
+    bytes: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<LoadedImage> {
     if let Ok(mut cache) = cache().lock() {
         if let Some(hit) = cache.get_mut(key) {
-            return hit.as_ref().map(|entry| LoadedImage {
-                id: entry.texture.id(),
-                size: entry.size,
-            });
+            return hit.as_ref().map(loaded);
         }
     }
 
+    let bytes = bytes()?;
     let entry = decode(ctx, key, bytes);
-    let result = entry.as_ref().map(|entry| LoadedImage {
-        id: entry.texture.id(),
-        size: entry.size,
-    });
+    let result = entry.as_ref().map(loaded);
     if let Ok(mut cache) = cache().lock() {
         cache.insert(key.to_string(), entry);
     }
@@ -213,7 +228,7 @@ fn hash(bytes: &[u8]) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{path_key, Lru, CACHE_CAPACITY};
+    use super::{load_cached, path_key, Lru, CACHE_CAPACITY};
     use std::path::Path;
 
     /// Past capacity the oldest key goes, so the texture map cannot grow with
@@ -255,6 +270,26 @@ mod tests {
             "the first five entries are gone"
         );
         assert!(lru.map.contains_key("k23"));
+    }
+
+    /// A cached entry (even a failed decode) must be served without touching
+    /// the source again: the transcript asks for the same figure every frame.
+    #[test]
+    fn a_cached_entry_is_served_without_reading_again() {
+        let ctx = egui::Context::default();
+        let reads = std::cell::Cell::new(0);
+        let key = "test:lazy-read";
+        let first = load_cached(&ctx, key, || {
+            reads.set(reads.get() + 1);
+            Some(b"not an image".to_vec())
+        });
+        assert!(first.is_none());
+        let second = load_cached(&ctx, key, || {
+            reads.set(reads.get() + 1);
+            Some(b"not an image".to_vec())
+        });
+        assert!(second.is_none());
+        assert_eq!(reads.get(), 1, "the second lookup read the source again");
     }
 
     /// Rewriting a figure in place must decode again rather than serve the

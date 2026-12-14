@@ -17,8 +17,14 @@ pub enum Kind {
     Exit,
 }
 
+/// Messages drained per frame. Large enough that interactive output is never
+/// behind by more than a frame, small enough that a flood cannot block the UI.
+const POLL_BUDGET: usize = 512;
+
 #[derive(Debug, Clone)]
 pub struct Line {
+    /// Stable across `lines` drains, so cached render heights stay aligned.
+    pub id: u64,
     pub kind: Kind,
     pub text: String,
 }
@@ -36,6 +42,11 @@ pub struct Terminal {
     pub running: bool,
     pub history: Vec<String>,
     history_index: Option<usize>,
+    /// Rendered height per line, used to skip off-screen output. The width is
+    /// part of the identity because a wrapped line changes height on resize.
+    pub heights: std::collections::HashMap<u64, f32>,
+    pub heights_width: f32,
+    next_id: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     pid: Option<u32>,
@@ -52,6 +63,9 @@ impl Terminal {
             running: false,
             history: Vec::new(),
             history_index: None,
+            heights: std::collections::HashMap::new(),
+            heights_width: 0.0,
+            next_id: 0,
             tx,
             rx,
             pid: None,
@@ -143,12 +157,19 @@ impl Terminal {
 
     pub fn clear(&mut self) {
         self.lines.clear();
+        self.heights.clear();
     }
 
     /// Drain background output. Returns true when something changed.
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
-        while let Ok(msg) = self.rx.try_recv() {
+        // A command can print a whole test log faster than a frame; draining
+        // it all here would stall the UI. The rest stays in the channel and
+        // the repaint requested for `changed` brings the next slice.
+        for _ in 0..POLL_BUDGET {
+            let Ok(msg) = self.rx.try_recv() else {
+                break;
+            };
             changed = true;
             match msg {
                 Msg::Line(text, stderr) => {
@@ -168,6 +189,7 @@ impl Terminal {
         }
         if self.lines.len() > 4000 {
             self.lines.drain(..self.lines.len() - 4000);
+            self.heights.clear();
         }
         changed
     }
@@ -198,7 +220,9 @@ impl Terminal {
     }
 
     fn push(&mut self, kind: Kind, text: String) {
-        self.lines.push(Line { kind, text });
+        let id = self.next_id;
+        self.next_id += 1;
+        self.lines.push(Line { id, kind, text });
     }
 }
 
@@ -241,7 +265,24 @@ fn reader<R: std::io::Read + Send + 'static>(pipe: R, tx: Sender<Msg>, stderr: b
 
 #[cfg(test)]
 mod tests {
-    use super::Terminal;
+    use super::{Msg, Terminal, POLL_BUDGET};
+
+    #[test]
+    fn a_flood_of_output_is_drained_over_several_frames() {
+        let mut terminal = Terminal::new(std::env::temp_dir());
+        let total = POLL_BUDGET + 10;
+        for index in 0..total {
+            terminal
+                .tx
+                .send(Msg::Line(format!("line {index}"), false))
+                .unwrap();
+        }
+        assert!(terminal.poll());
+        assert_eq!(terminal.lines.len(), POLL_BUDGET);
+        assert!(terminal.poll());
+        assert_eq!(terminal.lines.len(), total);
+        assert!(!terminal.poll());
+    }
 
     #[test]
     fn history_walks_backwards_and_forwards() {

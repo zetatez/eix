@@ -534,13 +534,13 @@ fn draw_event(
             let Some(payload) = decode::<UserMessagePayload>(&event.payload) else {
                 return;
             };
-            ui.add_space(20.0);
+            ui.add_space(22.0);
             // Right-aligned bubble, like a chat client: the user's voice sits
             // apart from the assistant's prose without a second border. The
             // bubble hugs its text up to a comfortable reading measure instead
             // of stretching across the whole column.
-            let pad = 15.0;
-            let max_width = (ui.available_width() * 0.8).clamp(280.0, 960.0);
+            let pad = 16.0;
+            let max_width = (ui.available_width() * 0.78).clamp(280.0, 920.0);
             let font = theme.proportional(14.5);
             // Standalone image lines render as figures, not text: measure only
             // the prose, and give an image-only prompt a readable base width.
@@ -585,9 +585,23 @@ fn draw_event(
                     .max_rect(anchor)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
                 |ui| {
+                    // One squared corner points back at the composer, the way
+                    // a chat tail would, while the other three stay soft.
                     Frame::new()
                         .fill(theme.accent_soft)
-                        .corner_radius(12)
+                        .stroke(Stroke::new(1.0_f32, theme.accent.gamma_multiply(0.18)))
+                        .corner_radius(egui::CornerRadius {
+                            nw: 14,
+                            ne: 14,
+                            sw: 14,
+                            se: 4,
+                        })
+                        .shadow(egui::epaint::Shadow {
+                            offset: [0, 1],
+                            blur: 5,
+                            spread: 0,
+                            color: theme.shadow,
+                        })
                         .inner_margin(Margin::symmetric(pad as i8, 11))
                         .show(ui, |ui| {
                             ui.set_width(content_width);
@@ -636,7 +650,7 @@ fn draw_event(
             let Some(payload) = decode::<AssistantMessagePayload>(&event.payload) else {
                 return;
             };
-            ui.add_space(8.0);
+            ui.add_space(12.0);
             if let Some(reasoning) = payload
                 .reasoning
                 .as_deref()
@@ -701,7 +715,7 @@ fn draw_event(
                     }
                 });
             });
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             if !payload.images.is_empty() {
                 draw_images(
                     ui,
@@ -724,8 +738,8 @@ fn draw_event(
             Frame::new()
                 .fill(theme.card)
                 .stroke(Stroke::new(1.0_f32, theme.border))
-                .corner_radius(9)
-                .inner_margin(Margin::symmetric(11, 7))
+                .corner_radius(10)
+                .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if fold_header(
@@ -1438,8 +1452,14 @@ fn toggle(expanded: &mut HashSet<String>, key: &str) {
     }
 }
 
-fn decode<T: serde::de::DeserializeOwned>(value: &Value) -> Option<T> {
-    serde_json::from_value(value.clone()).ok()
+/// Decode a stored payload without cloning the JSON tree first.
+///
+/// Every visible event is decoded on each frame; `from_value` needs an owned
+/// `Value`, so the old call copied whole tool outputs before parsing them.
+/// `&Value` is already a `Deserializer`, so borrowing the payload avoids that
+/// copy while producing the same values.
+fn decode<'de, T: serde::Deserialize<'de>>(value: &'de Value) -> Option<T> {
+    T::deserialize(value).ok()
 }
 
 fn argument_hint(arguments: &Value) -> String {
