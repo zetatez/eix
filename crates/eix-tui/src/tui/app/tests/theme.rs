@@ -749,6 +749,190 @@ fn picker_frame_is_inset_opaque_and_keeps_all_four_borders() {
     assert!(hint_row.contains("Enter apply"), "{hint_row}");
 }
 
+fn marker_app() -> App {
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::AssistantMessage,
+        serde_json::json!({
+            "text": "MARKER-TEXT stays under the dialog",
+            "model": "test",
+        }),
+    )];
+    let mut app = App::new(None);
+    app.views
+        .push(SessionView::new(Session::new("s1", "one", "/tmp"), events));
+    app.focused = 0;
+    app.connected = true;
+    app
+}
+
+fn render_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+fn region_text(buffer: &ratatui::buffer::Buffer, rect: Rect) -> String {
+    let mut out = String::new();
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            out.push_str(buffer[(x, y)].symbol());
+        }
+    }
+    out
+}
+
+#[test]
+fn the_open_picker_hides_the_transcript_underneath_in_true_color_and_plain() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = marker_app();
+
+    // Without the picker the marker text is visible in the transcript.
+    let base = render_buffer(&mut app, 100, 30);
+    assert!(
+        region_text(&base, base.area).contains("MARKER-TEXT"),
+        "marker text missing from the base frame"
+    );
+
+    app.open_picker(PickerKind::Themes, &tx);
+    let buffer = render_buffer(&mut app, 100, 30);
+    let rect = search_dialog_rect(buffer.area);
+    let corners = glyphs::border_set();
+    let inside = region_text(&buffer, rect);
+    assert!(
+        !inside.contains("MARKER-TEXT"),
+        "transcript leaked through the dialog: {inside}"
+    );
+    assert!(
+        !inside.contains("MARKER"),
+        "underlying text leaked through the dialog: {inside}"
+    );
+    assert_eq!(buffer[(rect.left(), rect.top())].symbol(), corners.top_left);
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.top())].symbol(),
+        corners.top_right
+    );
+    assert_eq!(
+        buffer[(rect.left(), rect.bottom() - 1)].symbol(),
+        corners.bottom_left
+    );
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(),
+        corners.bottom_right
+    );
+
+    // NO_COLOR / Plain depth: no colour is painted, yet the dialog still
+    // blanks the underlying cells and keeps its border runes.
+    let buffer = crate::tui::theme::with_depth(crate::tui::theme::Depth::Plain, || {
+        render_buffer(&mut app, 100, 30)
+    });
+    let rect = search_dialog_rect(buffer.area);
+    let inside = region_text(&buffer, rect);
+    assert!(
+        !inside.contains("MARKER-TEXT"),
+        "Plain depth leaked transcript text: {inside}"
+    );
+    assert_eq!(buffer[(rect.left(), rect.top())].symbol(), corners.top_left);
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.top())].symbol(),
+        corners.top_right
+    );
+    assert_eq!(
+        buffer[(rect.left(), rect.bottom() - 1)].symbol(),
+        corners.bottom_left
+    );
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(),
+        corners.bottom_right
+    );
+}
+
+#[test]
+fn a_tiny_terminal_never_panics_and_clamps_the_picker_frame() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = marker_app();
+    app.open_picker(PickerKind::Themes, &tx);
+
+    // width < 20 hits the early "terminal too small for eix" branch, so no
+    // dialog is drawn and nothing panics.
+    let narrow = render_text(&mut app, 10, 3);
+    assert!(narrow.contains("terminal"), "{narrow}");
+    assert!(
+        !narrow.contains('╭'),
+        "no dialog expected below the threshold: {narrow}"
+    );
+
+    // 20×5 sits exactly on the threshold (width is not < 20), so the normal
+    // layout runs and the frame is clamped inside the screen.
+    let buffer = render_buffer(&mut app, 20, 5);
+    let rect = search_dialog_rect(buffer.area);
+    let corners = glyphs::border_set();
+    assert_eq!(rect, Rect::new(1, 1, 18, 3), "clamped frame for 20x5");
+    assert_eq!(buffer[(rect.left(), rect.top())].symbol(), corners.top_left);
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.top())].symbol(),
+        corners.top_right
+    );
+    assert_eq!(
+        buffer[(rect.left(), rect.bottom() - 1)].symbol(),
+        corners.bottom_left
+    );
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(),
+        corners.bottom_right
+    );
+
+    // Just above the threshold the one-cell margin still holds and all four
+    // corners stay visible.
+    let buffer = render_buffer(&mut app, 22, 8);
+    let rect = search_dialog_rect(buffer.area);
+    assert_eq!(rect, Rect::new(1, 1, 20, 6), "clamped frame for 22x8");
+    assert_eq!(buffer[(rect.left(), rect.top())].symbol(), corners.top_left);
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.top())].symbol(),
+        corners.top_right
+    );
+    assert_eq!(
+        buffer[(rect.left(), rect.bottom() - 1)].symbol(),
+        corners.bottom_left
+    );
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(),
+        corners.bottom_right
+    );
+}
+
+#[test]
+fn the_transcript_outside_the_picker_frame_still_renders() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = marker_app();
+    app.open_picker(PickerKind::Themes, &tx);
+    let buffer = render_buffer(&mut app, 100, 30);
+    let rect = search_dialog_rect(buffer.area);
+    let mut outside = String::new();
+    for y in 0..buffer.area.height {
+        for x in 0..buffer.area.width {
+            let in_dialog =
+                x >= rect.left() && x < rect.right() && y >= rect.top() && y < rect.bottom();
+            if in_dialog {
+                continue;
+            }
+            outside.push_str(buffer[(x, y)].symbol());
+        }
+        outside.push('\n');
+    }
+    assert!(
+        outside.contains("MARKER-TEXT"),
+        "the frame outside the dialog was cleared: {outside}"
+    );
+    assert!(
+        !region_text(&buffer, rect).contains("MARKER-TEXT"),
+        "marker text leaked into the dialog"
+    );
+}
+
 #[test]
 fn default_theme_inverts_mode_badges_instead_of_filling_them() {
     let style = composer_mode_style(Mode::Normal, true, Theme::default());
