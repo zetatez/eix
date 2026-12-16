@@ -48,6 +48,10 @@ use super::math_image_shared::VIEWPORT_ROWS;
 pub use super::math_image_shared::{
     set_viewport_rows, viewport_rows, Kind, MathImage, Pending, Placement, Priority, Status,
 };
+// Re-exported for the image popup: it re-renders a placement from its source,
+// and reaches it through this module like every other image type.
+#[allow(unused_imports)]
+pub use super::math_image_shared::ImageSource;
 
 /// Paint an encoded image over the cells its placeholder reserved. Clipping
 /// keeps a scrolled image inside the pane that owns it.

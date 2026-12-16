@@ -21,7 +21,8 @@ use eix_core::config::{ImagesConfig, MathConfig, MermaidConfig};
 use ratatui::style::Color;
 
 pub use super::math_image_shared::{
-    set_viewport_rows, viewport_rows, Kind, MathImage, Pending, Placement, Priority, Status,
+    set_viewport_rows, viewport_rows, ImageSource, Kind, MathImage, Pending, Placement, Priority,
+    Status,
 };
 
 const NO_PROTOCOL: &str = "android build has no terminal graphics protocol";

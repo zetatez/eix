@@ -24,6 +24,7 @@ use serde_json::Value;
 use super::app::{tool_call_summary, truncate, wrap_text};
 use super::markdown;
 use super::math_image;
+use super::math_image_shared::ImageSource;
 use super::theme::{Slot, Theme};
 
 /// Tool output is capped so a verbose command cannot flood the transcript.
@@ -1781,7 +1782,24 @@ fn push_image_attachment(
         line: start,
         column: (prefix_width + pad).min(u16::MAX as usize) as u16,
         image,
+        source: attachment_source(attachment),
     });
+}
+
+/// The reopenable origin of an attachment, mirroring `render_attachment`'s
+/// branch order so a magnified view can reproduce what was drawn.
+fn attachment_source(attachment: &ImageAttachment) -> ImageSource {
+    if !attachment.data.is_empty() {
+        ImageSource::Base64(attachment.data.clone())
+    } else if attachment.path.starts_with("http://") || attachment.path.starts_with("https://") {
+        ImageSource::Remote(attachment.path.clone())
+    } else if attachment.path.starts_with("data:") {
+        ImageSource::DataUri(attachment.path.clone())
+    } else if !attachment.path.is_empty() {
+        ImageSource::File(PathBuf::from(&attachment.path))
+    } else {
+        ImageSource::None
+    }
 }
 
 /// Resolve one attachment to a thumbnail. Inline payloads are decoded
@@ -2252,6 +2270,8 @@ fn rich_text_inner(
                         line: start,
                         column,
                         image,
+                        // Compiled display math: regenerated from TeX, not reopened.
+                        source: ImageSource::None,
                     });
                 } else {
                     if images
@@ -3709,6 +3729,7 @@ fn push_thumbnail(
         line: start,
         column: (prefix_width + pad).min(u16::MAX as usize) as u16,
         image,
+        source: ImageSource::File(path.to_path_buf()),
     });
 }
 
@@ -3741,6 +3762,7 @@ fn thumbnail_rows(
             line: start,
             column: pad.min(u16::MAX as usize) as u16,
             image,
+            source: attachment_source(attachment),
         });
     }
     (lines, placements)
@@ -4068,6 +4090,7 @@ mod tests {
             line: 0,
             column: 0,
             image: test_image(2, 2),
+            source: ImageSource::File(PathBuf::from("fixture.png")),
         };
         push_bubble(
             &mut out,
@@ -4460,6 +4483,7 @@ mod tests {
             line: 1,
             column: 2,
             image: test_image(2, 1),
+            source: ImageSource::None,
         };
         push_bubble(
             &mut out,

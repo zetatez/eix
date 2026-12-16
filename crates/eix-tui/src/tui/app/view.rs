@@ -1067,19 +1067,10 @@ impl App {
             if !visible(line) {
                 continue;
             }
-            let image = &placement.image;
-            let column = placement.column;
-            let rect = Rect {
-                x: area.x.saturating_add(column),
-                y: area.y.saturating_add((line - scroll) as u16),
-                width: image.cols,
-                height: image.rows,
-            }
-            .intersection(area);
-            if rect.width == 0 || rect.height == 0 {
+            let Some(rect) = placement_rect(placement, line, area, scroll) else {
                 continue;
-            }
-            crate::tui::math_image::paint(frame, rect, image);
+            };
+            crate::tui::math_image::paint(frame, rect, &placement.image);
         }
     }
 
@@ -1295,6 +1286,32 @@ impl App {
             }
         }
     }
+}
+
+/// Screen rectangle for one image placement inside a pane, or `None` when the
+/// image is entirely outside the visible area.
+///
+/// `line` is the placement's absolute transcript line and `scroll` the first
+/// visible line. Draw code and click hit-testing both call this, so a click
+/// lands on exactly the cells the graphics protocol painted over: the same
+/// column offset, the same scroll subtraction, and the same clip to `area`.
+pub(super) fn placement_rect(
+    placement: &math_image::Placement,
+    line: usize,
+    area: Rect,
+    scroll: usize,
+) -> Option<Rect> {
+    // An image anchored above the viewport is not drawn at all, matching the
+    // caller's `line >= scroll` visibility check.
+    let row = line.checked_sub(scroll)?;
+    let rect = Rect {
+        x: area.x.saturating_add(placement.column),
+        y: area.y.saturating_add(row.min(u16::MAX as usize) as u16),
+        width: placement.image.cols,
+        height: placement.image.rows,
+    }
+    .intersection(area);
+    (rect.width > 0 && rect.height > 0).then_some(rect)
 }
 
 /// A decorative title glyph plus the one separator cell that follows it.
@@ -2227,6 +2244,109 @@ mod empty_state_tests {
             text.matches("answer from the agent").count(),
             2,
             "both panes keep the dimmed body visible: {text}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod placement_rect_tests {
+    use super::*;
+
+    #[cfg(not(target_os = "android"))]
+    fn test_image(cols: u16, rows: u16) -> math_image::MathImage {
+        let picker = ratatui_image::picker::Picker::halfblocks();
+        let decoded = image::DynamicImage::new_rgba8(u32::from(cols) * 10, u32::from(rows) * 20);
+        let protocol = picker
+            .new_protocol(
+                decoded,
+                ratatui::layout::Size::new(cols, rows),
+                ratatui_image::Resize::Fit(None),
+            )
+            .expect("protocol");
+        math_image::MathImage {
+            protocol: std::sync::Arc::new(protocol),
+            cols,
+            rows,
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn test_image(cols: u16, rows: u16) -> math_image::MathImage {
+        math_image::MathImage { cols, rows }
+    }
+
+    fn placement(line: usize, column: u16, cols: u16, rows: u16) -> math_image::Placement {
+        math_image::Placement {
+            line,
+            column,
+            image: test_image(cols, rows),
+            source: math_image::ImageSource::None,
+        }
+    }
+
+    /// A placement on the first line lands at the pane origin plus its column.
+    #[test]
+    fn placement_rect_maps_the_anchor_without_scroll() {
+        let area = Rect::new(5, 10, 80, 24);
+        let rect = placement_rect(&placement(0, 3, 20, 6), 0, area, 0).expect("visible");
+        assert_eq!(rect, Rect::new(8, 10, 20, 6));
+    }
+
+    /// Scrolling subtracts the first visible line from the anchor row.
+    #[test]
+    fn placement_rect_subtracts_the_scroll_offset() {
+        let area = Rect::new(5, 10, 80, 24);
+        let rect = placement_rect(&placement(30, 3, 20, 6), 30, area, 28).expect("visible");
+        assert_eq!(rect, Rect::new(8, 12, 20, 6));
+        let top = placement_rect(&placement(30, 3, 20, 6), 30, area, 30).expect("visible");
+        assert_eq!(top, Rect::new(8, 10, 20, 6));
+    }
+
+    /// An image hanging off the bottom or right edge is clipped to the pane.
+    #[test]
+    fn placement_rect_clips_to_the_pane() {
+        let area = Rect::new(5, 10, 80, 24);
+        // Row 22 of a 24-row pane: six rows only leave two visible.
+        let bottom =
+            placement_rect(&placement(42, 3, 20, 6), 42, area, 20).expect("partly visible");
+        assert_eq!(bottom, Rect::new(8, 32, 20, 2));
+        // Column 70 is inside, but 20 columns run past the right edge.
+        let right = placement_rect(&placement(0, 70, 20, 6), 0, area, 0).expect("partly visible");
+        assert_eq!(right, Rect::new(75, 10, 10, 6));
+    }
+
+    /// Anything wholly above, below or right of the pane is dropped.
+    #[test]
+    fn placement_rect_returns_none_outside_the_pane() {
+        let area = Rect::new(5, 10, 80, 24);
+        assert_eq!(
+            placement_rect(&placement(10, 3, 20, 6), 10, area, 30),
+            None,
+            "anchored above the scroll window"
+        );
+        assert_eq!(
+            placement_rect(&placement(100, 3, 20, 6), 100, area, 0),
+            None,
+            "below the pane bottom"
+        );
+        assert_eq!(
+            placement_rect(&placement(0, 200, 20, 6), 0, area, 0),
+            None,
+            "right of the pane"
+        );
+    }
+
+    /// The popup opens a placement through the public `math_image` path.
+    #[test]
+    fn image_source_is_reachable_through_the_math_image_module() {
+        let source: math_image::ImageSource = math_image::ImageSource::from_dest("diagram.png");
+        assert_eq!(
+            source,
+            math_image::ImageSource::File(std::path::PathBuf::from("diagram.png"))
+        );
+        assert_eq!(
+            math_image::ImageSource::from_dest("data:image/png;base64,AA=="),
+            math_image::ImageSource::DataUri("data:image/png;base64,AA==".into())
         );
     }
 }

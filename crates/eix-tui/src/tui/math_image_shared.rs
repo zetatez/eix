@@ -8,6 +8,7 @@
 //! second definition: a drifted copy would otherwise stay invisible until
 //! somebody compiled for Android.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 
 use ratatui::style::Color;
@@ -35,6 +36,39 @@ pub enum Kind {
     Mermaid,
 }
 
+/// Where a placed image came from, so a magnified view can re-render it at a
+/// larger size instead of upscaling the thumbnail.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ImageSource {
+    /// Nothing reopenable: a compiled formula or a rendered diagram.
+    #[default]
+    None,
+    /// A local image path (relative to the session cwd when not absolute).
+    File(PathBuf),
+    /// An inline `data:image/...` URI.
+    DataUri(String),
+    /// A bare base64 payload (provider-supplied image bytes).
+    Base64(String),
+    /// An `http://` or `https://` image URL.
+    Remote(String),
+}
+
+impl ImageSource {
+    /// Classify a Markdown image destination or an attachment path.
+    pub fn from_dest(dest: &str) -> Self {
+        if dest.is_empty() {
+            return Self::None;
+        }
+        if dest.starts_with("data:") {
+            return Self::DataUri(dest.to_string());
+        }
+        if dest.starts_with("http://") || dest.starts_with("https://") {
+            return Self::Remote(dest.to_string());
+        }
+        Self::File(PathBuf::from(dest))
+    }
+}
+
 /// One image pinned to a rendered transcript line. `line` is relative to the
 /// block that produced it; `column` is the first cell of the image.
 #[derive(Clone)]
@@ -42,6 +76,8 @@ pub struct Placement {
     pub line: usize,
     pub column: u16,
     pub image: MathImage,
+    /// Where the image came from; [`ImageSource::None`] for generated images.
+    pub source: ImageSource,
 }
 
 /// A formula waiting for its PNG. The transcript keeps these so the viewport

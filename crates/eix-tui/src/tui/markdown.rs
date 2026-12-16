@@ -25,6 +25,7 @@ use ratatui::text::{Line, Span};
 use super::app::wrap_text;
 use super::math;
 use super::math_image;
+use super::math_image_shared::ImageSource;
 use super::syntax::{light_background, CodeHighlighter};
 use super::theme::{self, Theme};
 
@@ -900,6 +901,9 @@ impl Renderer {
                         line: line_no,
                         column: column.min(u16::MAX as usize) as u16,
                         image,
+                        // Inline math comes from `inline_slots`, a compiled
+                        // formula, so there is no reopenable source.
+                        source: ImageSource::None,
                     });
                     line.push(Span::raw(" ".repeat(cols)));
                     column += cols;
@@ -1000,6 +1004,8 @@ impl Renderer {
             line: start,
             column,
             image,
+            // A Markdown image: the destination is the reopenable source.
+            source: ImageSource::from_dest(dest),
         });
         self.ensure_blank();
         true
@@ -1060,6 +1066,8 @@ impl Renderer {
             line: start,
             column,
             image,
+            // A rendered Mermaid diagram has no reopenable image file.
+            source: ImageSource::None,
         });
         // Copying the picture yields the Mermaid source that produced it.
         for index in start..self.lines.len() {
@@ -1132,6 +1140,9 @@ impl Renderer {
                 line: start,
                 column,
                 image,
+                // A compiled display-math formula, regenerated from its TeX
+                // source rather than reopened as a file.
+                source: ImageSource::None,
             });
             for index in start..self.lines.len() {
                 self.sources.push((index, source.to_string()));
@@ -1555,6 +1566,8 @@ impl Renderer {
                             line,
                             column: column.min(u16::MAX as usize) as u16,
                             image: image.clone(),
+                            // Table-cell images are compiled inline formulas.
+                            source: ImageSource::None,
                         });
                     }
                 }
