@@ -1164,10 +1164,11 @@ impl ThemeColor {
 }
 
 /// TUI colors. `[theme] preset` names either a built-in palette or an entry in
-/// `[theme.custom]`; without a preset the terminal palette is used
-/// (transparent background). Per-slot keys outside `custom` are rejected, so a
-/// typo cannot silently keep a fallback color.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// `[theme.custom]`; the default is `inherit`, which applies no palette, so
+/// the terminal's own background shows through while the semantic accents
+/// stay. Per-slot keys outside `custom` are rejected, so a typo cannot
+/// silently keep a fallback color.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
     /// Palette name (`dark-github`, `light-eix`, or a key of `custom`). Built-in
@@ -1180,6 +1181,17 @@ pub struct ThemeConfig {
     /// Read east-asian-ambiguous characters (`━ ● ▸`) as two cells, matching a
     /// CJK font that renders them double-wide. Off keeps the Western reading.
     pub ambiguous_wide: bool,
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self {
+            preset: Some(THEME_INHERIT.to_string()),
+            custom: BTreeMap::new(),
+            glyphs: GlyphMode::default(),
+            ambiguous_wide: false,
+        }
+    }
 }
 
 /// Decorative glyph set for the TUI. `auto` picks ASCII when the locale is not
@@ -3051,7 +3063,7 @@ impl Config {
                     "theme.preset {preset:?} is unknown (available: {}); using the default palette",
                     names.join(", ")
                 ));
-                self.theme.preset = None;
+                self.theme.preset = Some(THEME_INHERIT.to_string());
             }
         }
         warnings
@@ -5924,7 +5936,12 @@ persistent_mode = true
             theme_preset("Dark_GitHub").map(|preset| preset.name),
             Some("dark-github")
         );
-        assert!(Config::default().theme.preset.is_none());
+        // The default is the transparent palette, not a light page: a bare
+        // `Config::default()` must not paint a background over the terminal.
+        assert_eq!(
+            Config::default().theme.preset.as_deref(),
+            Some(THEME_INHERIT)
+        );
     }
 
     #[test]
@@ -5965,6 +5982,55 @@ persistent_mode = true
             toml::from_str("[theme.custom.inherit]\nnormal = \"#ffffff\"\n").unwrap();
         let error = shadow.validate().unwrap_err().to_string();
         assert!(error.contains("reserved"), "{error}");
+    }
+
+    /// The shipped default must be the transparent palette, not a light page:
+    /// a bare config has to leave the terminal background alone.
+    #[test]
+    fn the_default_theme_preset_is_transparent() {
+        let default = ThemeConfig::default();
+        assert_eq!(default.preset.as_deref(), Some(THEME_INHERIT));
+        // `inherit` resolves to no palette, so the TUI paints no background
+        // and no panel fill; only the semantic fallback accents remain.
+        assert!(default.source().is_none());
+        assert!(theme_name_is_inherit(default.preset.as_deref().unwrap()));
+
+        // An empty config and one without a `[theme]` section get the same
+        // default rather than falling back to a hard-coded light palette.
+        let empty: Config = toml::from_str("").unwrap();
+        assert_eq!(empty.theme.preset.as_deref(), Some(THEME_INHERIT));
+        let other_section: Config = toml::from_str("[layout]\nenabled = [\"tabby\"]\n").unwrap();
+        assert_eq!(other_section.theme.preset.as_deref(), Some(THEME_INHERIT));
+        // A `[theme]` table that omits `preset` keeps the same transparent
+        // default instead of an empty/None preset surprising the reader.
+        let bare_theme: Config = toml::from_str("[theme]\nglyphs = \"ascii\"\n").unwrap();
+        assert_eq!(bare_theme.theme.preset.as_deref(), Some(THEME_INHERIT));
+
+        // Choosing a light preset explicitly still selects that palette, so
+        // opt-in light pages keep working unchanged.
+        let explicit: Config = toml::from_str("[theme]\npreset = \"light-eix\"\n").unwrap();
+        explicit.validate().expect("light-eix is valid");
+        assert_eq!(explicit.theme.preset.as_deref(), Some("light-eix"));
+        assert_eq!(
+            explicit.theme.source().map(|source| source.name()),
+            Some("light-eix")
+        );
+        assert!(!theme_name_is_inherit(
+            explicit.theme.preset.as_deref().unwrap()
+        ));
+
+        // The shipped template states the same default, so copying it does
+        // not paint a light page over a dark terminal.
+        let template: Config = toml::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../config.tmpl.toml"
+            ))
+            .expect("template"),
+        )
+        .expect("template parses");
+        assert_eq!(template.theme.preset.as_deref(), Some(THEME_INHERIT));
+        assert_eq!(template.theme.preset, default.preset);
     }
 
     #[test]
@@ -6238,7 +6304,7 @@ preset = "nope"
         // to the default palette.
         let (config, warnings) =
             Config::load_for_relaxed(Some(&path), &dir).expect("relaxed load succeeds");
-        assert_eq!(config.theme.preset, None);
+        assert_eq!(config.theme.preset.as_deref(), Some(THEME_INHERIT));
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("ligth-eix"), "{warnings:?}");
         assert!(

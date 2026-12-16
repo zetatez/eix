@@ -567,9 +567,10 @@ enabled = true
 # dark-gruvbox, light-modus, dark-modus, dark-monokai, light-ocean, dark-ocean,
 # light-papercolor, light-peachpuff, dark-ron, light-rose-pine, light-sixteen,
 # light-solarized, dark-solarized, dark-vesper, dark-zenwritten.
-# `inherit` keeps the terminal's own colors and a transparent background.
+# `inherit` is the default: it keeps the terminal's own background and
+# foreground, and only the semantic accents are coloured.
 [theme]
-preset = "light-eix"
+preset = "inherit"
 
 # Decorative glyphs: "auto" (default), "ascii" or "unicode". Auto picks ASCII
 # when the locale is not UTF-8 (LC_ALL > LC_CTYPE > LANG) or TERM=dumb, and
