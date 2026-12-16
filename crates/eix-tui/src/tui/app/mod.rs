@@ -6110,16 +6110,17 @@ fn pad_to(text: &str, width: usize) -> String {
 }
 
 fn diff_line_style(line: &str, theme: Theme) -> Style {
+    let depth = theme::depth();
     if line.starts_with("@@") {
-        Style::default().fg(theme.color(theme::Slot::Accent))
+        Style::default().fg(theme.slot_color(theme::Slot::Accent, depth))
     } else if line.starts_with("+++") || line.starts_with("---") {
-        Style::default().fg(theme.color(theme::Slot::TextMuted))
+        Style::default().fg(theme.slot_color(theme::Slot::TextMuted, depth))
     } else if line.starts_with('+') {
-        Style::default().fg(theme.color(theme::Slot::DiffAddFg))
+        Style::default().fg(theme.slot_color(theme::Slot::DiffAddFg, depth))
     } else if line.starts_with('-') {
-        Style::default().fg(theme.color(theme::Slot::DiffDeleteFg))
+        Style::default().fg(theme.slot_color(theme::Slot::DiffDeleteFg, depth))
     } else {
-        Style::default().fg(theme.color(theme::Slot::Text))
+        Style::default().fg(theme.slot_color(theme::Slot::Text, depth))
     }
 }
 
@@ -6425,45 +6426,45 @@ fn dialog_background(theme: Theme) -> Color {
     theme
         .background
         .or(theme.panel)
-        .unwrap_or_else(|| theme.color(theme::Slot::OverlayBg))
+        .unwrap_or_else(|| theme.slot_color(theme::Slot::OverlayBg, theme::depth()))
 }
 
 fn composer_text(theme: Theme) -> Color {
-    theme.color(theme::Slot::PromptText)
+    theme.slot_color(theme::Slot::PromptText, theme::depth())
 }
 
 fn composer_muted(theme: Theme) -> Color {
-    theme.color(theme::Slot::PromptMuted)
+    theme.slot_color(theme::Slot::PromptMuted, theme::depth())
 }
 
 fn composer_border(theme: Theme) -> Color {
-    theme.color(theme::Slot::QuietBorder)
+    theme.slot_color(theme::Slot::QuietBorder, theme::depth())
 }
 
 fn composer_accent(theme: Theme) -> Color {
-    theme.color(theme::Slot::PromptAccent)
+    theme.slot_color(theme::Slot::PromptAccent, theme::depth())
 }
 
 fn composer_focus(theme: Theme) -> Color {
-    theme.color(theme::Slot::PromptAccent)
+    theme.slot_color(theme::Slot::PromptAccent, theme::depth())
 }
 
 fn composer_warn(theme: Theme) -> Color {
-    theme.color(theme::Slot::PromptWarn)
+    theme.slot_color(theme::Slot::PromptWarn, theme::depth())
 }
 
 fn composer_success(theme: Theme) -> Color {
-    theme.color(theme::Slot::DiffAddFg)
+    theme.slot_color(theme::Slot::DiffAddFg, theme::depth())
 }
 
 fn composer_danger(theme: Theme) -> Color {
-    theme.color(theme::Slot::DiffDeleteFg)
+    theme.slot_color(theme::Slot::DiffDeleteFg, theme::depth())
 }
 
 /// Quiet borders for unfocused panes and the blurred prompt. Presets use their
 /// own muted tone; the transparent default stays a low-contrast slate.
 fn composer_inactive_border(theme: Theme) -> Color {
-    theme.color(theme::Slot::QuietBorder)
+    theme.slot_color(theme::Slot::QuietBorder, theme::depth())
 }
 
 /// A quiet seam: the border tone mixed into the page background. `amount` is
@@ -6505,7 +6506,7 @@ fn composer_input_border(theme: Theme, focused: bool) -> Color {
 /// stay readable. The default transparent palette keeps its fixed slate.
 fn composer_selection(theme: Theme) -> Color {
     let Some(base) = theme.panel.or(theme.background) else {
-        return theme.color(theme::Slot::SelectionBg);
+        return theme.slot_color(theme::Slot::SelectionBg, theme::depth());
     };
     blend_color(base, composer_accent(theme), 0.22)
 }
@@ -6542,9 +6543,10 @@ fn composer_status_color(status: SessionStatus, theme: Theme) -> Color {
 /// paints `string` and `diff_add` the same green.
 fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color {
     match status {
-        SessionStatus::Idle if unread => {
-            readable_mode_color(theme.color(theme::Slot::PromptUnread), theme)
-        }
+        SessionStatus::Idle if unread => readable_mode_color(
+            theme.slot_color(theme::Slot::PromptUnread, theme::depth()),
+            theme,
+        ),
         _ => composer_status_color(status, theme),
     }
 }
@@ -6556,10 +6558,10 @@ fn status_icon_color(status: SessionStatus, unread: bool, theme: Theme) -> Color
 /// other mode color.
 fn session_mode_color(mode: SessionMode, theme: Theme) -> Color {
     let color = match mode {
-        SessionMode::Chat => theme.color(theme::Slot::PromptChat),
+        SessionMode::Chat => theme.slot_color(theme::Slot::PromptChat, theme::depth()),
         SessionMode::Plan => composer_warn(theme),
         SessionMode::Build => composer_accent(theme),
-        SessionMode::Auto => theme.color(theme::Slot::PromptUnread),
+        SessionMode::Auto => theme.slot_color(theme::Slot::PromptUnread, theme::depth()),
         SessionMode::Full => composer_danger(theme),
     };
     readable_mode_color(color, theme)
@@ -7029,7 +7031,14 @@ mod color_tests {
             ..Default::default()
         });
         assert_eq!(composer_text(themed), themed.normal.expect("normal"));
-        assert_eq!(composer_warn(themed), themed.string.expect("string"));
+        // `PromptWarn` has no `[theme]` key: it keeps its amber fallback on
+        // every preset instead of sharing the palette's `string` ink with
+        // `Success`.
+        assert_eq!(
+            composer_warn(themed),
+            theme::Slot::PromptWarn.fallback(),
+            "warning keeps its own amber fallback under a preset"
+        );
         assert_eq!(composer_accent(themed), themed.function.expect("function"));
         assert_ne!(composer_text(themed), composer_text(bare));
     }
@@ -7056,5 +7065,41 @@ mod color_tests {
         let glyphs = glyphs::current();
         assert!(!glyphs.ok.is_empty() && !glyphs.failed.is_empty());
         assert_ne!(glyphs.ok, glyphs.failed);
+    }
+
+    /// Every composer colour goes through the depth ladder: truecolor keeps
+    /// the palette value, 256-colour terminals get xterm indices, 16-colour
+    /// terminals quantise to the ANSI ramp, and `Plain` paints nothing.
+    #[test]
+    fn composer_colours_downgrade_to_the_terminal_depth() {
+        let theme = Theme::default();
+        // Truecolor matches the resolved slot value exactly.
+        assert_eq!(composer_text(theme), theme.color(theme::Slot::PromptText));
+        assert_eq!(composer_warn(theme), theme.color(theme::Slot::PromptWarn));
+        assert_eq!(composer_text(theme), Color::Rgb(220, 223, 228));
+
+        // 256 colours: xterm indices, not raw RGB.
+        let text256 = theme::with_depth(theme::Depth::Ansi256, || composer_text(theme));
+        assert_eq!(text256, Color::Indexed(188));
+        assert!(matches!(text256, Color::Indexed(_)));
+        let warn256 = theme::with_depth(theme::Depth::Ansi256, || composer_warn(theme));
+        assert_eq!(warn256, Color::Indexed(186));
+
+        // 16 colours: the base ANSI ramp; the transparent accent stays `Reset`.
+        let warn16 = theme::with_depth(theme::Depth::Ansi16, || composer_warn(theme));
+        assert_eq!(warn16, Color::Indexed(11));
+        let accent16 = theme::with_depth(theme::Depth::Ansi16, || composer_accent(theme));
+        assert_eq!(accent16, Color::Reset);
+
+        // `Plain` paints no hue at all, so the caller's glyph/text fallback
+        // carries the meaning.
+        assert_eq!(
+            theme::with_depth(theme::Depth::Plain, || composer_text(theme)),
+            Color::Reset
+        );
+        assert_eq!(
+            theme::with_depth(theme::Depth::Plain, || composer_warn(theme)),
+            Color::Reset
+        );
     }
 }

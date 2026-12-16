@@ -417,7 +417,7 @@ impl Renderer {
                     self.inline.push(Span::styled(
                         format!("[{label}] "),
                         Style::default()
-                            .fg(self.theme.function.unwrap_or(ACCENT))
+                            .fg(accent(self.theme))
                             .add_modifier(Modifier::BOLD),
                     ));
                     self.alert_label = true;
@@ -1254,7 +1254,7 @@ impl Renderer {
             Span::styled(
                 lang.to_string(),
                 Style::default()
-                    .fg(self.theme.function.unwrap_or(ACCENT))
+                    .fg(accent(self.theme))
                     .add_modifier(Modifier::BOLD),
             ),
         ];
@@ -1324,7 +1324,10 @@ impl Renderer {
             match highlighter {
                 Some(highlighter) => wrap_code_spans(&highlighter.spans(&line), avail),
                 None => {
-                    let style = Style::default().fg(self.theme.string.unwrap_or(SUCCESS));
+                    let style = Style::default().fg(theme::paint_color(
+                        self.theme.string.unwrap_or(SUCCESS),
+                        theme::depth(),
+                    ));
                     wrap_plain(&line, avail)
                         .into_iter()
                         .map(|segment| vec![Span::styled(segment, style)])
@@ -1465,7 +1468,7 @@ impl Renderer {
         let filler =
             background.map_or_else(Style::default, |background| Style::default().bg(background));
         let mut button_style = Style::default()
-            .fg(self.theme.function.unwrap_or(ACCENT))
+            .fg(accent(self.theme))
             .add_modifier(Modifier::BOLD);
         if let Some(background) = background {
             button_style = button_style.bg(background);
@@ -2143,15 +2146,18 @@ fn truncate_cell(text: &str, width: usize, align: Alignment) -> String {
 // ----- colors -------------------------------------------------------------
 
 fn comment(theme: Theme) -> Color {
-    theme.comment.unwrap_or(MUTED)
+    theme::paint_color(theme.comment.unwrap_or(MUTED), theme::depth())
 }
 
 fn text_color(theme: Theme) -> Color {
-    theme.normal.unwrap_or(Color::Rgb(220, 223, 228))
+    theme::paint_color(
+        theme.normal.unwrap_or(Color::Rgb(220, 223, 228)),
+        theme::depth(),
+    )
 }
 
 fn accent(theme: Theme) -> Color {
-    theme.function.unwrap_or(ACCENT)
+    theme::paint_color(theme.function.unwrap_or(ACCENT), theme::depth())
 }
 
 /// Surface behind fenced code, derived from the page so the block reads as its

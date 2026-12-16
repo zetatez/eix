@@ -62,7 +62,7 @@ pub(super) fn highlight_diff(
     let body = if plain {
         Color::Reset
     } else {
-        theme.color(Slot::Text)
+        theme.slot_color(Slot::Text, depth)
     };
     let ink = |slot: Slot| {
         if plain {
@@ -635,18 +635,18 @@ impl DiffRenderer {
             let check = if checked { "[x] " } else { "[ ] " };
             let style = if focused {
                 Style::default()
-                    .fg(self.theme.color(Slot::Warning))
+                    .fg(self.theme.slot_color(Slot::Warning, theme::depth()))
                     .add_modifier(Modifier::BOLD)
             } else if checked {
-                Style::default().fg(self.theme.color(Slot::Accent))
+                Style::default().fg(self.theme.slot_color(Slot::Accent, theme::depth()))
             } else {
-                Style::default().fg(self.theme.color(Slot::TextMuted))
+                Style::default().fg(self.theme.slot_color(Slot::TextMuted, theme::depth()))
             };
             (format!("{marker}{check}{header}"), style)
         } else {
             (
                 header.to_string(),
-                Style::default().fg(self.theme.color(Slot::Accent)),
+                Style::default().fg(self.theme.slot_color(Slot::Accent, theme::depth())),
             )
         };
         self.full_line(&text, style)
@@ -656,13 +656,16 @@ impl DiffRenderer {
         self.full_line(
             &format!("{}{path}", glyphs::file_header()),
             Style::default()
-                .fg(self.theme.color(Slot::Accent))
+                .fg(self.theme.slot_color(Slot::Accent, theme::depth()))
                 .add_modifier(Modifier::BOLD),
         )
     }
 
     fn meta_line(&self, text: &str) -> Line<'static> {
-        self.full_line(text, Style::default().fg(self.theme.color(Slot::TextMuted)))
+        self.full_line(
+            text,
+            Style::default().fg(self.theme.slot_color(Slot::TextMuted, theme::depth())),
+        )
     }
 
     fn full_line(&self, text: &str, style: Style) -> Line<'static> {
@@ -711,7 +714,7 @@ impl DiffRenderer {
         spans.push(Span::styled(
             separator(),
             Style::default()
-                .fg(self.theme.color(Slot::TextMuted))
+                .fg(self.theme.slot_color(Slot::TextMuted, theme::depth()))
                 .bg(self.base_bg),
         ));
         spans.extend(side_spans(
@@ -751,16 +754,16 @@ fn side_spans(
         .map(|number| format!("{number:>num_width$}"))
         .unwrap_or_else(|| " ".repeat(num_width));
     let marker_color = if marker == "-" {
-        theme.color(Slot::DiffDeleteFg)
+        theme.slot_color(Slot::DiffDeleteFg, theme::depth())
     } else if marker == "+" {
-        theme.color(Slot::DiffAddFg)
+        theme.slot_color(Slot::DiffAddFg, theme::depth())
     } else {
-        theme.color(Slot::TextMuted)
+        theme.slot_color(Slot::TextMuted, theme::depth())
     };
     spans.push(Span::styled(
         format!("{number} "),
         Style::default()
-            .fg(theme.color(Slot::TextMuted))
+            .fg(theme.slot_color(Slot::TextMuted, theme::depth()))
             .bg(background),
     ));
     spans.push(Span::styled(
@@ -813,6 +816,13 @@ fn diff_backgrounds(base: Color, theme: Theme, depth: Depth) -> (Color, Color) {
         return (Color::Reset, Color::Reset);
     }
     let (add, delete) = if luminance(base) > 0.6 {
+        // A 16-colour terminal has no second green/red pair: the light tints
+        // quantise onto `Success`(10) and `Danger`(9), so a tinted row would
+        // read as status green/red. Drop the fill and let the `+`/`-` markers
+        // carry the change.
+        if depth == Depth::Ansi16 {
+            return (Color::Reset, Color::Reset);
+        }
         (Slot::DiffAddBgLight, Slot::DiffDeleteBgLight)
     } else {
         (Slot::DiffAddBg, Slot::DiffDeleteBg)
@@ -1086,6 +1096,60 @@ mod tests {
         assert_eq!(delete, Some(Color::Indexed(59)), "delete tint");
         assert_ne!(add, delete, "add and delete must not share a tint");
         assert_ne!(add, Some(base), "the tint must differ from the page");
+    }
+
+    #[test]
+    fn light_presets_use_the_light_diff_tints() {
+        let base = Color::Rgb(255, 255, 255);
+        for preset in ["light-github", "light-eix"] {
+            let theme = Theme::from_config(&eix_core::ThemeConfig {
+                preset: Some(preset.to_string()),
+                ..Default::default()
+            });
+            let (add_bg, delete_bg) = diff_backgrounds(base, theme, Depth::TrueColor);
+            assert_eq!(add_bg, Slot::DiffAddBgLight.fallback(), "{preset} add tint");
+            assert_eq!(
+                delete_bg,
+                Slot::DiffDeleteBgLight.fallback(),
+                "{preset} delete tint"
+            );
+            assert_eq!(add_bg, Color::Rgb(205, 248, 216));
+            assert_eq!(delete_bg, Color::Rgb(255, 220, 220));
+        }
+    }
+
+    /// At 16 colours the light tints would quantise onto `Success`(10) and
+    /// `Danger`(9): the rows drop their fill and keep the `+`/`-` markers.
+    #[test]
+    fn sixteen_colors_drop_the_light_diff_tint_and_keep_the_markers() {
+        let theme = Theme::default();
+        let base = Color::Rgb(250, 250, 250);
+        assert_eq!(
+            diff_backgrounds(base, theme, Depth::Ansi16),
+            (Color::Reset, Color::Reset)
+        );
+        let add_light = theme.slot_color(Slot::DiffAddBgLight, Depth::Ansi16);
+        let delete_light = theme.slot_color(Slot::DiffDeleteBgLight, Depth::Ansi16);
+        let success = theme.slot_color(Slot::Success, Depth::Ansi16);
+        let danger = theme.slot_color(Slot::Danger, Depth::Ansi16);
+        assert_eq!(add_light, Color::Reset);
+        assert_eq!(delete_light, Color::Reset);
+        assert_eq!(success, Color::Indexed(10));
+        assert_eq!(danger, Color::Indexed(9));
+        assert_ne!(theme::ansi16(add_light), theme::ansi16(success));
+        assert_ne!(theme::ansi16(delete_light), theme::ansi16(danger));
+
+        let raw = lines(&["@@ -1,1 +1,1 @@", "-old", "+new"]);
+        let (delete, add) = theme::with_depth(Depth::Ansi16, || {
+            let rows = highlight_diff(&raw, None, theme, base);
+            (rows[1].clone(), rows[2].clone())
+        });
+        assert_eq!(delete.spans[0].content.as_ref(), "-");
+        assert_eq!(add.spans[0].content.as_ref(), "+");
+        assert_eq!(delete.spans[0].style.bg, Some(Color::Reset));
+        assert_eq!(add.spans[0].style.bg, Some(Color::Reset));
+        assert_eq!(delete.spans[0].style.fg, Some(Color::Indexed(9)));
+        assert_eq!(add.spans[0].style.fg, Some(Color::Indexed(10)));
     }
 
     /// `NO_COLOR` drops the tint entirely; the `+`/`-` markers are what carries

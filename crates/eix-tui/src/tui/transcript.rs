@@ -24,7 +24,7 @@ use serde_json::Value;
 use super::app::{tool_call_summary, truncate, wrap_text};
 use super::markdown;
 use super::math_image;
-use super::math_image_shared::ImageSource;
+use super::theme::{self, Slot, Theme};
 use super::theme::{Slot, Theme};
 
 /// Tool output is capped so a verbose command cannot flood the transcript.
@@ -552,7 +552,13 @@ fn render_block(
             images,
             base,
         ),
-        Block::Error { text } => note(&mut out, '!', text, theme.error.unwrap_or(DANGER), width),
+        Block::Error { text } => note(
+            &mut out,
+            '!',
+            text,
+            theme::paint_color(theme.error.unwrap_or(DANGER), theme::depth()),
+            width,
+        ),
     }
     out
 }
@@ -1377,15 +1383,15 @@ const DANGER: Color = Color::Rgb(231, 130, 132);
 const WARN: Color = Color::Rgb(229, 192, 123);
 
 fn comment(theme: Theme) -> Color {
-    theme.comment.unwrap_or(MUTED)
+    theme::paint_color(theme.comment.unwrap_or(MUTED), theme::depth())
 }
 
 fn text_color(theme: Theme) -> Color {
-    theme.normal.unwrap_or(TEXT)
+    theme::paint_color(theme.normal.unwrap_or(TEXT), theme::depth())
 }
 
 fn accent(theme: Theme) -> Color {
-    theme.function.unwrap_or(ACCENT)
+    theme::paint_color(theme.function.unwrap_or(ACCENT), theme::depth())
 }
 
 fn dim(theme: Theme) -> Style {
@@ -1454,10 +1460,7 @@ fn with_panel(style: Style, panel: Option<Color>) -> Style {
 }
 
 fn bubble_border_style(theme: Theme) -> Style {
-    with_panel(
-        Style::default().fg(theme.function.unwrap_or(ACCENT)),
-        theme.panel,
-    )
+    with_panel(Style::default().fg(accent(theme)), theme.panel)
 }
 
 /// Draw a right-aligned rounded bubble around the rendered content. Padding
@@ -2473,13 +2476,13 @@ fn subagent_block(
         (
             "failed",
             glyphs::current().failed,
-            theme.error.unwrap_or(DANGER),
+            theme::paint_color(theme.error.unwrap_or(DANGER), theme::depth()),
         )
     } else {
         (
             "done",
             glyphs::current().ok,
-            theme.diff_add.unwrap_or(SUCCESS),
+            theme::paint_color(theme.diff_add.unwrap_or(SUCCESS), theme::depth()),
         )
     };
 
@@ -2708,7 +2711,7 @@ fn subagent_result(
             .unwrap_or("(no result)")
     };
     let color = if error.is_some() {
-        theme.error.unwrap_or(DANGER)
+        theme::paint_color(theme.error.unwrap_or(DANGER), theme::depth())
     } else {
         text_color(theme)
     };
@@ -2871,7 +2874,10 @@ fn queued_prompt(
         glyphs::pick("  ⏳ queued  ", "  ~ queued  ")
     };
     let prefix_width = glyphs::width(prefix);
-    let mut head = Style::default().fg(theme.function.unwrap_or(WARN));
+    let mut head = Style::default().fg(theme::paint_color(
+        theme.function.unwrap_or(WARN),
+        theme::depth(),
+    ));
     let mut body = dim(theme);
     if prompt.cancelled {
         head = head.add_modifier(Modifier::CROSSED_OUT);
@@ -3076,13 +3082,19 @@ fn status_label(block: &ToolBlock) -> &'static str {
 fn status_color(block: &ToolBlock, theme: Theme) -> Color {
     let label = status_label(block);
     if label == "running" && block.tool == "spawn_task" {
-        return theme.color(Slot::Success);
+        return theme.slot_color(Slot::Success, theme::depth());
     }
     match label {
-        "ok" | "applied" | "approved" => theme.diff_add.unwrap_or(SUCCESS),
-        "failed" | "rejected" | "conflict" | "denied" => theme.error.unwrap_or(DANGER),
-        "needs approval" | "staged" => theme.function.unwrap_or(WARN),
-        _ => theme.function.unwrap_or(ACCENT),
+        "ok" | "applied" | "approved" => {
+            theme::paint_color(theme.diff_add.unwrap_or(SUCCESS), theme::depth())
+        }
+        "failed" | "rejected" | "conflict" | "denied" => {
+            theme::paint_color(theme.error.unwrap_or(DANGER), theme::depth())
+        }
+        "needs approval" | "staged" => {
+            theme::paint_color(theme.function.unwrap_or(WARN), theme::depth())
+        }
+        _ => accent(theme),
     }
 }
 
@@ -3111,10 +3123,10 @@ fn task_field(output: &str, key: &str) -> Option<String> {
 
 fn task_state_color(state: &str, theme: Theme) -> Color {
     match state {
-        "done" => theme.diff_add.unwrap_or(SUCCESS),
-        "failed" => theme.error.unwrap_or(DANGER),
+        "done" => theme::paint_color(theme.diff_add.unwrap_or(SUCCESS), theme::depth()),
+        "failed" => theme::paint_color(theme.error.unwrap_or(DANGER), theme::depth()),
         "cancelled" => comment(theme),
-        "queued" => theme.function.unwrap_or(WARN),
+        "queued" => theme::paint_color(theme.function.unwrap_or(WARN), theme::depth()),
         _ => accent(theme),
     }
 }
@@ -3171,7 +3183,7 @@ fn task_status(block: &ToolBlock, theme: Theme) -> Option<(String, Color)> {
     // takes the success green from the semantic slot. Every other tool and
     // every other lifecycle state keeps `task_state_color`.
     let color = if block.tool == "spawn_task" && state == "running" {
-        theme.color(Slot::Success)
+        theme.slot_color(Slot::Success, theme::depth())
     } else {
         task_state_color(state, theme)
     };
@@ -3747,7 +3759,7 @@ fn thumbnail_rows(
         let Some(image) = render_attachment(attachment, width, base) else {
             lines.push(Line::from(Span::styled(
                 format!("[image] {}", image_label(attachment)),
-                Style::default().fg(theme.comment.unwrap_or(MUTED)),
+                Style::default().fg(comment(theme)),
             )));
             continue;
         };
@@ -3829,8 +3841,8 @@ fn push_diff(out: &mut Transcript, path: &str, diff: &str, width: usize, theme: 
         }
     }
 
-    let add = theme.diff_add.unwrap_or(SUCCESS);
-    let delete = theme.diff_delete.unwrap_or(DANGER);
+    let add = theme::paint_color(theme.diff_add.unwrap_or(SUCCESS), theme::depth());
+    let delete = theme::paint_color(theme.diff_delete.unwrap_or(DANGER), theme::depth());
     for line in diff.lines() {
         let color = if line.starts_with('+') && !line.starts_with("+++") {
             add

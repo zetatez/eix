@@ -229,7 +229,7 @@ impl Slot {
     /// live here as aliases for `Theme::background` / `panel-or-stripe`; every
     /// call site reads those fields directly, so the aliases were removed.
     #[cfg(test)]
-    pub const ALL: [Slot; 8] = [
+    pub const ALL: [Slot; 10] = [
         Slot::Text,
         Slot::TextMuted,
         Slot::Accent,
@@ -238,6 +238,8 @@ impl Slot {
         Slot::Danger,
         Slot::DiffAddBg,
         Slot::DiffDeleteBg,
+        Slot::PromptWarn,
+        Slot::OverlayBg,
     ];
 
     /// Stable name, for the test failure messages that compare slots.
@@ -302,7 +304,7 @@ impl Slot {
             Slot::PromptUnread => Color::Rgb(245, 169, 127),
             Slot::PromptWarn => Color::Rgb(229, 192, 123),
             Slot::PromptChat => Color::Rgb(137, 220, 235),
-            Slot::OverlayBg => Color::Rgb(24, 26, 32),
+            Slot::OverlayBg => Color::Rgb(30, 30, 30),
         }
     }
 }
@@ -333,8 +335,9 @@ impl Theme {
             Slot::PromptAccent => self.function,
             Slot::PromptText => self.normal,
             Slot::PromptMuted => self.comment,
-            // `composer_warn` has always followed the preset's `string` key.
-            Slot::PromptWarn => self.string,
+            // Warning keeps its own amber fallback on every preset: mapping it
+            // onto `string` made it identical to `Success` under every palette.
+            Slot::PromptWarn => None,
             // No `[theme]` key names these roles yet; the slot exists so the
             // literal lives here and a future key can map onto it.
             Slot::InlineCodeLight
@@ -360,8 +363,35 @@ impl Theme {
     pub fn paint(&self, slot: Slot, depth: Depth) -> Option<Color> {
         match depth {
             Depth::Plain => None,
+            // A 16-colour terminal has no second green/red pair: the light diff
+            // tints quantise onto `Success`(10) and `Danger`(9), so leaving the
+            // rows untinted keeps status green/red unambiguous and lets the
+            // `+`/`-` markers carry the change.
+            Depth::Ansi16 if matches!(slot, Slot::DiffAddBgLight | Slot::DiffDeleteBgLight) => {
+                Some(Color::Reset)
+            }
             depth => Some(downgrade(self.color(slot), depth)),
         }
+    }
+
+    /// [`Theme::color`] downgraded to what `depth` can show, with `Plain`
+    /// collapsing to [`Color::Reset`] so widgets never paint a hue on a
+    /// monochrome terminal. This is the call every UI colour point should use
+    /// instead of [`Theme::color`], otherwise 256/16-colour terminals receive
+    /// raw 24-bit escapes.
+    pub fn slot_color(&self, slot: Slot, depth: Depth) -> Color {
+        self.paint(slot, depth).unwrap_or(Color::Reset)
+    }
+}
+
+/// Reduce an already-resolved colour to what `depth` can show, collapsing
+/// `Plain` to [`Color::Reset`]. Equivalent to [`Theme::slot_color`] for call
+/// sites that resolve their own fallback (for example a palette field with a
+/// local default) before painting.
+pub fn paint_color(color: Color, depth: Depth) -> Color {
+    match depth {
+        Depth::Plain => Color::Reset,
+        depth => downgrade(color, depth),
     }
 }
 
@@ -491,6 +521,11 @@ fn indexed_rgb(index: u8) -> (u8, u8, u8) {
 
 /// Reduce `color` to what `depth` can show.
 pub fn downgrade(color: Color, depth: Depth) -> Color {
+    // `Reset` means "terminal default": quantising it to an index turns a
+    // transparent foreground into a fixed grey/white.
+    if color == Color::Reset {
+        return Color::Reset;
+    }
     match depth {
         Depth::TrueColor | Depth::Plain => color,
         Depth::Ansi256 => Color::Indexed(ansi256(color)),
@@ -659,6 +694,8 @@ mod tests {
             (Slot::Danger, 174),
             (Slot::DiffAddBg, 23),
             (Slot::DiffDeleteBg, 59),
+            (Slot::PromptWarn, 186),
+            (Slot::OverlayBg, 234),
         ];
         assert_eq!(expected.len(), Slot::ALL.len());
         for (slot, index) in expected {
@@ -691,6 +728,112 @@ mod tests {
             ansi256(theme.color(Slot::Warning)),
             ansi256(theme.color(Slot::Danger))
         );
+        // `OverlayBg` must be a neutral grey and must not collide with the
+        // dark-green diff fill (the old Rgb(24, 26, 32) quantised to 23).
+        assert_eq!(ansi256(Slot::OverlayBg.fallback()), 234);
+        assert_eq!(Slot::OverlayBg.fallback(), Color::Rgb(30, 30, 30));
+        assert_ne!(
+            ansi256(Slot::OverlayBg.fallback()),
+            ansi256(Slot::DiffAddBg.fallback())
+        );
+        assert_eq!(ansi256(Slot::PromptWarn.fallback()), 186);
+    }
+
+    /// Truecolor terminals named by `TERM` alone (no `COLORTERM`) are judged
+    /// truecolor; every other terminal falls through to the 256/16 ladder.
+    #[test]
+    fn known_truecolor_terminals_skip_the_16_color_fallback() {
+        for term in ["xterm-kitty", "xterm-ghostty", "alacritty", "wezterm"] {
+            assert_eq!(
+                Depth::from((false, None, Some(term.into()))),
+                Depth::TrueColor,
+                "{term}"
+            );
+        }
+        assert_eq!(
+            Depth::from((false, None, Some("xterm-direct".into()))),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            Depth::from((false, None, Some("foot-direct".into()))),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            Depth::from((false, None, Some("xterm-256color".into()))),
+            Depth::Ansi256
+        );
+        assert_eq!(
+            Depth::from((false, Some("truecolor".into()), Some("xterm-direct".into()))),
+            Depth::TrueColor
+        );
+        assert_eq!(
+            Depth::from((true, Some("truecolor".into()), Some("xterm-kitty".into()))),
+            Depth::Plain
+        );
+        assert_eq!(
+            Depth::from((false, None, Some("dumb".into()))),
+            Depth::Ansi16
+        );
+    }
+
+    /// `Reset` is "whatever the terminal uses": quantising it would turn a
+    /// transparent accent into a fixed grey, so it passes through untouched.
+    #[test]
+    fn downgrade_short_circuits_reset_and_slot_color_honours_depth() {
+        assert_eq!(downgrade(Color::Reset, Depth::Ansi256), Color::Reset);
+        assert_eq!(downgrade(Color::Reset, Depth::Ansi16), Color::Reset);
+        let theme = Theme::default();
+        assert_eq!(
+            theme.slot_color(Slot::PromptAccent, Depth::Ansi256),
+            Color::Reset
+        );
+        assert_eq!(
+            theme.slot_color(Slot::PromptAccent, Depth::Ansi16),
+            Color::Reset
+        );
+        // RGB slots are quantised to the terminal's palette.
+        assert_eq!(
+            theme.slot_color(Slot::Text, Depth::Ansi256),
+            Color::Indexed(252)
+        );
+        assert_eq!(
+            theme.slot_color(Slot::Text, Depth::Ansi16),
+            Color::Indexed(7)
+        );
+        // `Plain` paints no hue at all.
+        for slot in Slot::ALL {
+            assert_eq!(theme.slot_color(slot, Depth::Plain), Color::Reset);
+        }
+        // Truecolor keeps the raw RGB.
+        assert_eq!(
+            theme.slot_color(Slot::Text, Depth::TrueColor),
+            Color::Rgb(216, 216, 216)
+        );
+    }
+
+    /// Every built-in preset must keep warning distinct from success: mapping
+    /// `PromptWarn` onto `string` made the two identical under every palette.
+    #[test]
+    fn warning_and_success_differ_under_every_preset() {
+        let bare = Theme::default();
+        assert_ne!(
+            bare.color(Slot::PromptWarn),
+            bare.color(Slot::Success),
+            "inherit"
+        );
+        assert_eq!(bare.color(Slot::PromptWarn), Color::Rgb(229, 192, 123));
+        for preset in eix_core::THEME_PRESETS {
+            let theme = Theme::from_config(&ThemeConfig {
+                preset: Some(preset.name.to_string()),
+                ..Default::default()
+            });
+            assert_ne!(
+                theme.color(Slot::PromptWarn),
+                theme.color(Slot::Success),
+                "{}: warning and success share a colour",
+                preset.name
+            );
+        }
     }
 
     /// A 256/16-color terminal still gets the status as a glyph, so the meaning
