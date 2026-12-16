@@ -22,20 +22,32 @@ fn startup_attaches_the_session_for_the_launch_directory() {
 }
 
 #[test]
-fn startup_creates_a_session_instead_of_opening_the_coordinator() {
+fn startup_opens_the_workspace_coordinator_when_no_layout_is_saved() {
     let cwd = std::env::current_dir().expect("cwd");
+    let root = cwd.to_string_lossy().into_owned();
     let mut app = App::new(None);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut coordinator = Session::new("coord", "coordinator · eix", cwd);
     coordinator.role = eix_core::ProjectRole::Coordinator;
     app.handle_event(
-        Event::Sessions(vec![coordinator], Vec::new(), Vec::new()),
+        Event::Sessions(
+            vec![coordinator],
+            vec![eix_core::Project {
+                id: "prj_1".into(),
+                root,
+                kind: "dir".into(),
+                name: "eix".into(),
+                coordinator_id: Some("coord".into()),
+                created_at: 0,
+                updated_at: 0,
+            }],
+            Vec::new(),
+        ),
         &tx,
     );
 
-    // The coordinator is the only session here, but a bare launch must still
-    // open an ordinary session and leave the coordinator for `/project`.
-    assert!(matches!(rx.try_recv(), Ok(Command::Create { .. })));
+    // The coordinator is the only session here, and a bare launch opens it.
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "coord"));
 }
 
 #[test]
@@ -201,6 +213,133 @@ fn startup_creates_a_session_when_the_launch_directory_has_none() {
             ..
         })
     ));
+}
+
+#[test]
+fn startup_opens_the_workspace_coordinator_by_launch_cwd() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-workspace-coord-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut app = App::new(None);
+    app.set_launch_cwd(&dir);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut coordinator = Session::new("coord", "coordinator · ws", dir.clone());
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    let worker = Session::new("worker", "worker", dir.clone());
+    app.handle_event(
+        Event::Sessions(
+            vec![worker, coordinator],
+            vec![eix_core::Project {
+                id: "prj_ws".into(),
+                root,
+                kind: "dir".into(),
+                name: "ws".into(),
+                coordinator_id: Some("coord".into()),
+                created_at: 0,
+                updated_at: 0,
+            }],
+            Vec::new(),
+        ),
+        &tx,
+    );
+
+    // No saved layout, so the workspace coordinator opens, not the worker.
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "coord"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_keeps_the_saved_layout_when_one_exists() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-workspace-saved-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut app = App::new(None);
+    app.set_launch_cwd(&dir);
+    app.restore_workspace(ActiveWorkspace {
+        sessions: vec!["worker".into()],
+        focused: Some("worker".into()),
+        layout: Some(WorkspaceLayout::Tabby),
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut coordinator = Session::new("coord", "coordinator · ws", dir.clone());
+    coordinator.role = eix_core::ProjectRole::Coordinator;
+    let worker = Session::new("worker", "worker", dir.clone());
+    app.handle_event(
+        Event::Sessions(
+            vec![worker, coordinator],
+            vec![eix_core::Project {
+                id: "prj_ws".into(),
+                root,
+                kind: "dir".into(),
+                name: "ws".into(),
+                coordinator_id: Some("coord".into()),
+                created_at: 0,
+                updated_at: 0,
+            }],
+            Vec::new(),
+        ),
+        &tx,
+    );
+
+    assert!(matches!(rx.try_recv(), Ok(Command::Attach(id)) if id == "worker"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn startup_falls_back_when_the_coordinator_is_missing() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-workspace-noc-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let root = dir.to_string_lossy().into_owned();
+    let mut app = App::new(None);
+    app.set_launch_cwd(&dir);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    app.handle_event(
+        Event::Sessions(
+            vec![Session::new("other", "other", "/tmp/eix-other-workspace")],
+            vec![eix_core::Project {
+                id: "prj_ws".into(),
+                root,
+                kind: "dir".into(),
+                name: "ws".into(),
+                coordinator_id: Some("gone".into()),
+                created_at: 0,
+                updated_at: 0,
+            }],
+            Vec::new(),
+        ),
+        &tx,
+    );
+
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Command::Create {
+            worktree: None,
+            cwd: None,
+            ..
+        })
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

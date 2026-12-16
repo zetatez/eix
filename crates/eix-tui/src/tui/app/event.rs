@@ -883,7 +883,12 @@ impl App {
                                     .iter()
                                     .position(|session| session.id == *first)
                             }
-                            None => self.last_session_for_cwd(),
+                            // No saved panes for this directory: open its
+                            // workspace coordinator, else the newest ordinary
+                            // session here, else fall through to a fresh one.
+                            None => self
+                                .workspace_coordinator()
+                                .or_else(|| self.last_session_for_cwd()),
                         }
                     };
                     match index {

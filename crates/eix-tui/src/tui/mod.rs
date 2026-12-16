@@ -235,6 +235,7 @@ pub async fn run(
     // starts in that key map before the first frame is drawn.
     app.set_plain_editor(saved_prefs.plain_editor());
     app.set_layout_order(&loaded.layout.enabled);
+    app.set_launch_cwd(&cli_cwd);
     let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
     app.restore_workspace(saved_workspace.clone());
     if let Ok(Some(defaults)) = eix_core::load_cli_config(&cli_cwd) {

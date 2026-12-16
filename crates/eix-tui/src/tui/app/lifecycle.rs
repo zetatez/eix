@@ -50,6 +50,7 @@ impl App {
             layout_restored: false,
             pending_attach: None,
             initial_session,
+            launch_cwd: None,
             restore_sessions: Vec::new(),
             restore_queue: Vec::new(),
             attach_queue: Vec::new(),
@@ -776,23 +777,60 @@ impl App {
     /// Fallback for a workspace with no saved panes: the most recently updated
     /// session bound to this directory. `list_sessions` is newest first.
     ///
-    /// A coordinator is never chosen automatically, even when it is the only
-    /// session in the directory. It is an ordinary session the user opens with
-    /// `/project` (or the coordinator picker), but its report loop keeps
-    /// `updated_at` fresh and its conversation routes work instead of doing
-    /// it. A launch must land on a session, so with no worker the caller
-    /// creates a fresh one.
+    /// A coordinator is still skipped here: [`Self::workspace_coordinator`]
+    /// already tried the workspace's coordinator before this fallback runs,
+    /// and picking a fresh coordinator for a directory with no project
+    /// would hide the ordinary sessions the user actually worked in. A launch
+    /// must land on a session, so with no worker the caller creates a fresh
+    /// one.
     pub(super) fn last_session_for_cwd(&self) -> Option<usize> {
-        match std::env::current_dir() {
-            Ok(cwd) => self.sessions.iter().position(|session| {
+        match self.startup_cwd() {
+            Some(cwd) => self.sessions.iter().position(|session| {
                 !session.is_agent() && !session.is_coordinator() && session.cwd_matches(&cwd)
             }),
             // Without a usable launch directory, fall back to the most recent
             // ordinary session rather than a coordinator.
-            Err(_) => self
+            None => self
                 .sessions
                 .iter()
                 .position(|session| !session.is_agent() && !session.is_coordinator()),
         }
+    }
+
+    /// Record the directory the client was started from. `None` keeps the
+    /// process cwd as the fallback.
+    pub fn set_launch_cwd(&mut self, cwd: &Path) {
+        self.launch_cwd = Some(cwd.to_path_buf());
+    }
+
+    /// Directory this launch belongs to: the recorded cwd, else the process
+    /// cwd. Both startup lookups use the same value so they cannot disagree.
+    fn startup_cwd(&self) -> Option<PathBuf> {
+        self.launch_cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+    }
+
+    /// Coordinator of the project rooted at the launch directory, when one
+    /// exists.
+    ///
+    /// A workspace with no saved pane state opens its coordinator instead of
+    /// a fresh ordinary session: the coordinator is the thread that routes
+    /// work in this directory. Matching uses the same canonical key
+    /// `workspace.rs` stores under, so a symlinked launch path and the
+    /// project's recorded root compare equal. Returns `None` when there is no
+    /// project, no coordinator, or the coordinator session is gone, leaving
+    /// the caller's existing fallbacks in charge.
+    pub(super) fn workspace_coordinator(&self) -> Option<usize> {
+        let cwd = self.startup_cwd()?;
+        let key = crate::tui::workspace::key(&cwd);
+        let coordinator_id = self.projects.iter().find_map(|project| {
+            (crate::tui::workspace::key(Path::new(&project.root)) == key)
+                .then(|| project.coordinator_id.clone())
+                .flatten()
+        })?;
+        self.sessions
+            .iter()
+            .position(|session| session.id == coordinator_id && !session.is_agent())
     }
 }

@@ -2881,6 +2881,10 @@ pub struct App {
     layout_restored: bool,
     pending_attach: Option<PendingAttach>,
     initial_session: Option<String>,
+    /// Directory the client was launched from. Used to pick the workspace's
+    /// coordinator when there is no saved layout; `None` falls back to the
+    /// process cwd.
+    launch_cwd: Option<PathBuf>,
     /// Session ids to re-open as panes after the first session list arrives.
     restore_sessions: Vec<String>,
     /// Restore ids still waiting for the previous attach to finish.
