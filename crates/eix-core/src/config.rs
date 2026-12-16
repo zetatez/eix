@@ -6114,29 +6114,34 @@ persistent_mode = true
             };
             0.2126 * linear(red) + 0.7152 * linear(green) + 0.0722 * linear(blue)
         }
+        fn contrast(a: f64, b: f64) -> f64 {
+            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        }
 
-        for name in [
-            "light-modus",
-            "dark-modus",
-            "light-everforest",
-            "dark-everforest",
-            "light-ayu",
-            "dark-ayu",
-            "light-papercolor",
-            "dark-vesper",
-            "dark-zenwritten",
-            "light-ocean",
-            "dark-ocean",
-            "light-solarized",
-            "light-gruvbox",
-            "light-peachpuff",
-        ] {
-            let preset = theme_preset(name).expect("new preset resolves");
+        for preset in THEME_PRESETS {
+            let name = preset.name;
             let mut config = Config::default();
             config.theme.preset = Some(name.into());
-            config.validate().expect("new preset is valid in config");
+            config
+                .validate()
+                .expect("built-in preset is valid in config");
             let background = luminance(preset.background.expect("background"));
-            assert_ne!(preset.background, preset.panel, "{name} panel is distinct");
+
+            // The name states which terminal background the page suits, so a
+            // light page must be light and a dark page dark.
+            if name.starts_with("light-") {
+                assert!(
+                    background > 0.6,
+                    "{name} is named light but its page luminance is {background:.3}"
+                );
+            } else {
+                assert!(
+                    background < 0.2,
+                    "{name} is named dark but its page luminance is {background:.3}"
+                );
+            }
+
+            // Every text slot clears WCAG AA on its own page.
             for slot in [
                 "normal",
                 "comment",
@@ -6147,9 +6152,39 @@ persistent_mode = true
                 "diff_delete",
             ] {
                 let foreground = luminance(preset.slot(slot).expect("text slot"));
-                let contrast =
-                    (foreground.max(background) + 0.05) / (foreground.min(background) + 0.05);
-                assert!(contrast >= 4.5, "{name} {slot} contrast is {contrast:.2}:1");
+                let ratio = contrast(foreground, background);
+                assert!(ratio >= 4.5, "{name} {slot} contrast is {ratio:.2}:1");
+            }
+
+            // Body text clears WCAG AAA.
+            let normal = luminance(preset.normal.expect("normal"));
+            let ratio = contrast(normal, background);
+            assert!(ratio >= 7.0, "{name} normal contrast is {ratio:.2}:1");
+
+            // A panel is a real step away from the page: an equal colour would
+            // make bubbles and dialogs invisible, and a wash under 1.05 is
+            // indistinguishable on most displays.
+            assert_ne!(preset.panel, preset.background, "{name} panel is distinct");
+            let panel = luminance(preset.panel.expect("panel"));
+            let panel_ratio = contrast(panel, background);
+            assert!(
+                panel_ratio >= 1.05,
+                "{name} panel contrast is {panel_ratio:.2}:1"
+            );
+
+            // A ruled palette, if any, must still be visible against the page.
+            if let Some(stripe) = preset.stripe {
+                assert_ne!(
+                    stripe,
+                    preset.background.expect("stripe needs a page"),
+                    "{name} stripe is distinct"
+                );
+                let stripe = luminance(stripe);
+                let stripe_ratio = contrast(stripe, background);
+                assert!(
+                    stripe_ratio >= 1.03,
+                    "{name} stripe contrast is {stripe_ratio:.2}:1"
+                );
             }
         }
     }

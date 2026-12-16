@@ -475,11 +475,13 @@ PaperColor uses the [default light palette](https://github.com/NLKNguyen/paperco
 [Vesper](https://github.com/raunofreiberg/vesper) uses a neutral black background with warm peach
 and mint accents. [Zenwritten Dark](https://github.com/mcchrish/zenbones.nvim) keeps syntax
 monochrome and reserves red/green for errors and diffs.
-Modus, Ayu, Everforest, PaperColor, Vesper, Zenwritten, Ocean, Solarized, Gruvbox and
-PeachPuff adapt some text colors for readability; all seven text slots in each of
-these presets have at least 4.5:1 contrast against their background. The two Ocean presets are the
-other way round: the light page is sea foam with deep-water ink, the dark page is deep water with
-foam-bright ink, so the pair reads as the same swell under sun and at night.
+Every built-in preset is tuned for readability on its own page: all seven text slots
+(`normal`, `comment`, `string`, `function`, `error`, `diff_add`, `diff_delete`) clear 4.5:1
+contrast against `background`, and body text (`normal`) clears 7:1. A preset's `panel` is a
+visible step away from the page, and every `light-*` preset has a light page while every `dark-*`
+preset has a dark one. The two Ocean presets are the other way round: the light page is sea foam
+with deep-water ink, the dark page is deep water with foam-bright ink, so the pair reads as the
+same swell under sun and at night.
 `preset = "inherit"` is the built-in default: no palette is applied, so every element keeps the
 terminal's own foreground and background and the prompt has no fill. The name is reserved and cannot
 be used for a `[theme.custom]` entry.
