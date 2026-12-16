@@ -820,14 +820,19 @@ mod tests {
         // The base and concise profiles both carry the same contract: a math
         // answer is a derivation with explicit assumptions and justified steps,
         // not a sketch that jumps to the result.
-        for prompt in [BASE_SYSTEM_PROMPT, CONCISE_SYSTEM_PROMPT] {
-            let lower = prompt.to_lowercase();
+        // The base profile says "justify each step" and "naming steps"; the
+        // concise one keeps "with its justification" and "never jump".
+        for (prompt, justification, steps) in [
+            (BASE_SYSTEM_PROMPT, "justify each step", "naming steps"),
+            (
+                CONCISE_SYSTEM_PROMPT,
+                "with its justification",
+                "never jump",
+            ),
+        ] {
             assert!(prompt.contains("assumption"), "{prompt}");
-            assert!(prompt.contains("justification"), "{prompt}");
-            assert!(
-                lower.contains("never skip") || lower.contains("never jump"),
-                "{prompt}"
-            );
+            assert!(prompt.contains(justification), "{prompt}");
+            assert!(prompt.contains(steps), "{prompt}");
             assert!(prompt.contains("$$...$$"), "{prompt}");
         }
         // A coordinator answers knowledge questions itself, so its note must
