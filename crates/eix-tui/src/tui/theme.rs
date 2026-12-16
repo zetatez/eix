@@ -134,11 +134,35 @@ impl Depth {
             Some("truecolor") | Some("24bit") => return Self::TrueColor,
             _ => {}
         }
-        match term.as_deref() {
-            Some(term) if term.contains("256color") => Self::Ansi256,
-            _ => Self::Ansi16,
+        if let Some(term) = term.as_deref() {
+            if is_known_truecolor_term(term) {
+                return Self::TrueColor;
+            }
+            if term.contains("256color") {
+                return Self::Ansi256;
+            }
         }
+        Self::Ansi16
     }
+}
+
+/// Terminals whose own documentation advertises 24-bit colour, so `TERM`
+/// alone identifies them even when a wrapper (tmux, ssh, a launcher) drops
+/// `COLORTERM`. kitty (`xterm-kitty`), ghostty (`xterm-ghostty`), foot/other
+/// `*-direct` terminals, alacritty and wezterm all document truecolor support.
+pub const KNOWN_TRUECOLOR_TERMS: &[&str] = &[
+    "xterm-kitty",
+    "xterm-ghostty",
+    "xterm-direct",
+    "alacritty",
+    "wezterm",
+];
+
+/// Whether `TERM` names a terminal family that advertises truecolor.
+fn is_known_truecolor_term(term: &str) -> bool {
+    KNOWN_TRUECOLOR_TERMS.contains(&term)
+        || term.ends_with("-direct")
+        || term.ends_with("-truecolor")
 }
 
 /// The semantic colours a widget may ask for.
