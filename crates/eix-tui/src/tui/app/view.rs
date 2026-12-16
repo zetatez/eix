@@ -11,6 +11,9 @@ pub(super) const WORKER_POPPED_MARK: &str = "*";
 
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
+        // Apply a staged theme before any widget reads `self.theme`, so the
+        // picker highlight and the previewed palette agree on the same frame.
+        self.flush_theme_preview();
         let area = frame.area();
         if area.height < 4 || area.width < 20 {
             let notice = Paragraph::new("terminal too small for eix")
@@ -80,9 +83,11 @@ impl App {
             self.paint_page_stripes(frame, chunks[0]);
         }
         // The frame that touches the terminal edge competes with the prompt for
-        // attention; keep its box glyphs muted while titles and internal
-        // dividers stay at full contrast.
-        soften_outer_border(frame, chunks[0], self.theme);
+        // attention; keep unfocused pane boxes muted while titles and internal
+        // dividers stay at full contrast. The focused pane keeps its accent
+        // frame even when its top or right edge sits on the terminal boundary.
+        let focused_pane = self.pane_areas.get(self.focused).copied();
+        soften_outer_border(frame, chunks[0], self.theme, focused_pane);
         if fullscreen_git {
             // The git window owns the frame; the prompt box stays hidden until
             // the window is closed again.
@@ -1453,11 +1458,14 @@ fn title_glyph(glyph: &str) -> String {
     format!("{glyph} ")
 }
 
-/// Lower the contrast of the box glyphs on the body's outer edges. Panes need
-/// their internal dividers, but the rectangle against the terminal edge is
-/// mostly chrome: muting only its box characters keeps session titles, status
-/// glyphs and transcript text untouched.
-fn soften_outer_border(frame: &mut Frame, area: Rect, theme: Theme) {
+/// Lower the contrast of the box glyphs on the body's outer edges. Unfocused
+/// panes need their internal dividers, but the rectangle against the terminal
+/// edge is mostly chrome: muting only its box characters keeps session titles,
+/// status glyphs and transcript text untouched.
+///
+/// The focused pane is the exception: its title, top border and right border
+/// carry the focus colour even when those edges lie on the terminal boundary.
+fn soften_outer_border(frame: &mut Frame, area: Rect, theme: Theme, focused: Option<Rect>) {
     if area.width < 2 || area.height < 2 {
         return;
     }
@@ -1474,6 +1482,26 @@ fn soften_outer_border(frame: &mut Frame, area: Rect, theme: Theme) {
     for y in top..=bottom {
         soften_border_cell(&mut buffer[(left, y)], muted);
         soften_border_cell(&mut buffer[(right, y)], muted);
+    }
+
+    let Some(rect) = focused else {
+        return;
+    };
+    let clip = rect.intersection(area);
+    if clip.is_empty() {
+        return;
+    }
+    let focus = composer_frame(theme);
+    if rect.top() >= clip.top() && rect.top() < clip.bottom() {
+        for x in clip.left()..clip.right() {
+            soften_border_cell(&mut buffer[(x, rect.top())], focus);
+        }
+    }
+    let right = rect.right().saturating_sub(1);
+    if right >= clip.left() && right < clip.right() {
+        for y in clip.top()..clip.bottom() {
+            soften_border_cell(&mut buffer[(right, y)], focus);
+        }
     }
 }
 

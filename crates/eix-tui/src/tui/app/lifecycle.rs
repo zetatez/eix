@@ -435,10 +435,6 @@ impl App {
         self.tick = self.tick.wrapping_add(1);
         self.advance_spinner();
         self.flush_theme_preview();
-        let now = Instant::now();
-        for view in &mut self.views {
-            view.expire_auto_folds(now);
-        }
         self.refresh_git_branch();
         self.refresh_git_changes();
         self.sync_stats(tx);

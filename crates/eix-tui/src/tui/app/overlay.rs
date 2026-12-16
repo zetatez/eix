@@ -764,10 +764,10 @@ impl App {
     /// palette is restored by Esc, so browsing never leaves a half-applied
     /// theme behind.
     ///
-    /// The palette is only staged here. A theme change re-renders the whole
-    /// transcript and re-encodes every formula image, so applying it per
-    /// keystroke makes a held arrow key reflow the session once per row. The
-    /// next tick applies whatever the cursor last landed on.
+    /// The palette is staged here and flushed at the start of the next draw,
+    /// before any widget reads `self.theme`. Flushing on tick without forcing a
+    /// redraw made the highlighted row run one step ahead of the painted
+    /// palette when navigating with the arrow keys.
     pub(super) fn preview_theme_selection(&mut self) {
         if self.picker.as_ref().map(|picker| picker.kind) != Some(PickerKind::Themes) {
             return;

@@ -19,9 +19,9 @@ CARGO ?= cargo
 CARGO_TARGET_DIR ?= target
 export CARGO_TARGET_DIR
 
-# Local installs use the release profile's optimizations without incremental
-# compilation: the per-CGU cache under LTO costs far more disk than it saves.
-# Packaging keeps the plain release profile.
+# Local installs use release optimizations without LTO, with parallel codegen
+# and incremental compilation for fast edit/build cycles. Packaging keeps the
+# plain release profile.
 INSTALL_PROFILE ?= local
 INSTALL_TARGET_DIR = $(CARGO_TARGET_DIR)/$(INSTALL_PROFILE)
 
@@ -54,16 +54,6 @@ ANDROID_HOST := $(if $(or $(filter Android,$(UNAME_O)),$(TERMUX_VERSION)),1)
 DESKTOP_UNSUPPORTED = printf 'eix-desktop needs X11/Wayland and cannot build on Android (Termux)\n' >&2; exit 1;
 PACKAGING_UNSUPPORTED = printf 'packaging installs eix-desktop, which cannot build on Android (Termux); use `make install`\n' >&2; exit 1;
 
-# Termux runs on phone-class aarch64 cores, where thin LTO over a single codegen
-# unit turns every relink into a ten-minute wait. The local profile keeps its
-# release optimizations but drops both on an Android host; `make install
-# INSTALL_LTO=1` asks for the inherited defaults back.
-ifneq ($(strip $(ANDROID_HOST)),)
-  ifeq ($(strip $(INSTALL_LTO)),)
-    INSTALL_PROFILE_ENV := CARGO_PROFILE_LOCAL_LTO=false CARGO_PROFILE_LOCAL_CODEGEN_UNITS=4
-  endif
-endif
-
 # Relinking the two large binaries dominates an incremental install build, and
 # lld is several times faster than the default GNU linker. Use it for the local
 # profile when present; `make install NO_LLD=1` opts out.
@@ -76,7 +66,7 @@ ifeq ($(INSTALL_PROFILE),local)
     endif
   endif
 endif
-INSTALL_BUILD_ENV = $(strip $(if $(strip $(INSTALL_RUSTFLAGS)),RUSTFLAGS='$(strip $(INSTALL_RUSTFLAGS))') $(INSTALL_PROFILE_ENV))
+INSTALL_BUILD_ENV = $(strip $(if $(strip $(INSTALL_RUSTFLAGS)),RUSTFLAGS='$(strip $(INSTALL_RUSTFLAGS))'))
 
 # Artifact names use host labels (x86_64/arm64/armv7); Debian, RPM, and the
 # Homebrew formula keep their own spellings. Unknown keys map to themselves,

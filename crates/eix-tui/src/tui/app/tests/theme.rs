@@ -190,6 +190,42 @@ fn theme_preview_waits_for_the_tick_so_a_held_key_reflows_once() {
 }
 
 #[test]
+fn theme_preview_matches_the_highlight_on_the_same_frame() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    let session = Session::new("s1", "theme preview", "/tmp");
+    app.views.push(SessionView::new(session, Vec::new()));
+    app.focused = 0;
+    app.open_picker(PickerKind::Themes, &tx);
+
+    // Move two rows without ticking: the next draw must already paint the
+    // second row's theme, not leave the palette one selection behind.
+    app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    let selected = app.picker.as_ref().expect("picker open").selected;
+    let expected = theme_picker_items(&app.theme_config.custom)[selected]
+        .value
+        .clone();
+
+    let backend = ratatui::backend::TestBackend::new(80, 24);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+
+    let expected_preset = (expected != THEME_INHERIT_VALUE).then_some(expected.as_str());
+    assert_eq!(
+        app.theme.preset, expected_preset,
+        "the drawn frame must use the highlighted palette"
+    );
+    if let Some(background) = app.theme.background {
+        assert_eq!(
+            terminal.backend().buffer()[(0, 0)].bg,
+            background,
+            "the rendered page must use the previewed theme"
+        );
+    }
+}
+
+#[test]
 fn cancelled_theme_preview_leaves_no_staged_palette() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
@@ -646,10 +682,9 @@ fn default_theme_keeps_the_prompt_transparent() {
     app.focus = Focus::Input;
     app.connected = true;
     assert!(app.theme.background.is_none());
-    // The prompt now gets the same opaque surface as floating dialogs, so its
-    // frame and light text stay readable on any terminal.
-    assert_eq!(composer_background(app.theme), Slot::OverlayBg.fallback());
-    assert_eq!(composer_background(app.theme), Color::Rgb(30, 30, 30));
+    // The prompt and bottom chrome stay transparent in the inherit palette;
+    // only floating dialogs paint an opaque surface.
+    assert_eq!(composer_background(app.theme), Color::Reset);
     assert_eq!(dialog_background(app.theme), Slot::OverlayBg.fallback());
 
     let backend = ratatui::backend::TestBackend::new(80, 24);
@@ -667,6 +702,22 @@ fn default_theme_keeps_the_prompt_transparent() {
                 "pane gained an opaque fill at ({x}, {y})"
             );
         }
+    }
+    // The prompt, status bar and command line are transparent too.
+    for (x, y) in [
+        (1, 17),
+        (1, 18),
+        (1, 19),
+        (1, 20),
+        (1, 21),
+        (30, 22),
+        (30, 23),
+    ] {
+        assert_eq!(
+            buffer[(x, y)].bg,
+            Color::Reset,
+            "inherit chrome gained an opaque fill at ({x}, {y})"
+        );
     }
 
     // Floating pickers paint an opaque surface so the transcript cannot show

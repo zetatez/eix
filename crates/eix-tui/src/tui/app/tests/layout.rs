@@ -88,6 +88,42 @@ fn split_panes_render_both_titles() {
 }
 
 #[test]
+fn focused_outermost_pane_colours_its_top_and_right_borders() {
+    let mut app = app_with_panes(&["a", "b"]);
+    app.layout = PaneLayout::Fibonacci;
+
+    // Focus the left pane: its shared right edge and outer top edge are accent;
+    // the unfocused right pane's outer right edge stays muted.
+    app.focused = 0;
+    let buffer = frame_buffer(&mut app, 80, 20);
+    let left = app.pane_areas[0];
+    let right = app.pane_areas[1];
+    let accent = composer_frame(app.theme);
+    let left_top = left.x + left.width - 3;
+    assert_eq!(buffer[(left_top, left.y)].symbol(), "─");
+    assert_eq!(buffer[(left_top, left.y)].fg, accent);
+    assert_eq!(buffer[(left.x + left.width - 1, left.y + 2)].fg, accent);
+    assert_eq!(
+        buffer[(right.x + right.width - 1, right.y + 2)].fg,
+        composer_outer_border(app.theme)
+    );
+
+    // Focus the right pane instead: its top and right borders sit on the
+    // terminal boundary and must still take the accent colour, while the left
+    // pane's top edge fades back to the muted outer frame.
+    app.focused = 1;
+    let buffer = frame_buffer(&mut app, 80, 20);
+    let right_top = right.x + right.width - 3;
+    assert_eq!(buffer[(right_top, right.y)].symbol(), "─");
+    assert_eq!(buffer[(right_top, right.y)].fg, accent);
+    assert_eq!(buffer[(right.x + right.width - 1, right.y + 2)].fg, accent);
+    assert_eq!(
+        buffer[(left_top, left.y)].fg,
+        composer_outer_border(app.theme)
+    );
+}
+
+#[test]
 fn focused_pane_border_uses_the_accent_color() {
     let mut app = app_with_panes(&["a", "b"]);
     // Two panes side by side: this test is about the shared border's colour,
@@ -101,8 +137,9 @@ fn focused_pane_border_uses_the_accent_color() {
     let buffer = terminal.backend().buffer();
     let left = app.pane_areas[0];
     let right = app.pane_areas[1];
-    // The shared edge belongs to the focused left pane; the terminal-edge
-    // frame is muted by `soften_outer_border`.
+    // The shared right edge belongs to the focused left pane; its outer left
+    // edge stays muted by `soften_outer_border`, while its top edge on the
+    // terminal boundary keeps the focus colour.
     let focused = &buffer[(left.x + left.width - 1, left.y + 2)];
     let outer = &buffer[(left.x, left.y + 2)];
     let inactive = &buffer[(right.x + right.width - 1, right.y + 2)];
@@ -141,8 +178,8 @@ fn focused_pane_border_uses_the_accent_color() {
     let corner = &buffer[(left.x, left.y)];
     assert_eq!(
         corner.fg,
-        composer_outer_border(app.theme),
-        "the outer corner should fade into the page"
+        composer_frame(app.theme),
+        "the focused pane's outermost top edge keeps the accent colour"
     );
     assert_eq!(corner.symbol(), "┌");
     assert_eq!(
@@ -2192,10 +2229,10 @@ fn frame_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buff
     terminal.backend().buffer().clone()
 }
 
-/// The composer must read as a box under the default `inherit` palette: an
-/// opaque surface, a visible accent frame and readable draft text. Before the
-/// fix `composer_background` was `Reset` and the focused border fell back to
-/// the terminal's own foreground, so the box vanished against a light page.
+/// The composer must read as a box under the default `inherit` palette: a
+/// transparent surface, a visible accent frame and readable draft text. The
+/// border falls back to the semantic accent instead of the terminal's own
+/// foreground, so the box stays visible on a light page without an opaque fill.
 #[test]
 fn composer_box_is_visible_in_the_inherit_theme() {
     let mut app = App::new(None);
@@ -2206,11 +2243,7 @@ fn composer_box_is_visible_in_the_inherit_theme() {
     app.input.set_text("hello composer");
 
     let theme = app.theme;
-    assert_eq!(
-        composer_background(theme),
-        crate::tui::theme::Slot::OverlayBg.fallback()
-    );
-    assert_eq!(composer_background(theme), Color::Rgb(30, 30, 30));
+    assert_eq!(composer_background(theme), Color::Reset);
     assert_eq!(
         composer_input_border(theme, true),
         Color::Rgb(122, 162, 247)
@@ -2223,8 +2256,12 @@ fn composer_box_is_visible_in_the_inherit_theme() {
     assert_eq!(buffer[(0, 21)].symbol(), "└");
     assert_eq!(buffer[(79, 21)].symbol(), "┘");
     assert_eq!(buffer[(0, 17)].fg, Color::Rgb(122, 162, 247));
-    assert_eq!(buffer[(1, 17)].bg, Color::Rgb(30, 30, 30));
-    assert_eq!(buffer[(1, 18)].bg, Color::Rgb(30, 30, 30));
+    assert_eq!(buffer[(1, 17)].bg, Color::Reset);
+    assert_eq!(buffer[(1, 18)].bg, Color::Reset);
+    for x in 0..80 {
+        assert_eq!(buffer[(x, 22)].bg, Color::Reset, "status bar at x={x}");
+        assert_eq!(buffer[(x, 23)].bg, Color::Reset, "cmdline at x={x}");
+    }
     let row: String = (0..80).map(|x| buffer[(x, 18)].symbol()).collect();
     assert!(row.contains("hello composer"), "{row}");
 }
@@ -2310,7 +2347,7 @@ fn composer_fits_a_tiny_terminal() {
     assert_eq!(buffer[(19, 3)].symbol(), "┐");
     assert_eq!(buffer[(0, 7)].symbol(), "└");
     assert_eq!(buffer[(19, 7)].symbol(), "┘");
-    assert_eq!(buffer[(1, 4)].bg, Color::Rgb(30, 30, 30));
+    assert_eq!(buffer[(1, 4)].bg, Color::Reset);
     let row: String = (0..20).map(|x| buffer[(x, 4)].symbol()).collect();
     assert!(row.contains("hi"), "{row}");
 }
@@ -2350,22 +2387,35 @@ fn pane_separator_is_visible_in_the_inherit_theme() {
     assert_ne!(buffer[(0, upper.y)].fg, Color::Reset);
 }
 
-/// A single full-height pane has no bottom frame (the composer closes it) and
-/// its terminal-edge frame is deliberately muted by `soften_outer_border`;
-/// its title and frame remain visible (never `Reset`).
+/// A single full-height pane has no bottom frame, and its focused top and
+/// right edges keep the accent colour even though they sit on the terminal
+/// boundary. The outer left edge stays muted by `soften_outer_border`; the
+/// title and frame remain visible (never `Reset`).
 #[test]
 fn single_pane_frame_is_visible_in_the_inherit_theme() {
     let mut app = app_with_panes(&["a"]);
     let buffer = frame_buffer(&mut app, 80, 20);
     let pane = app.pane_areas[0];
     assert_eq!(buffer[(pane.x, pane.y)].symbol(), "┌");
+    assert_eq!(buffer[(pane.x, pane.y)].fg, composer_frame(app.theme));
+    assert_ne!(buffer[(pane.x, pane.y)].fg, Color::Reset);
+    let pane_top = pane.x + pane.width - 3;
+    assert_eq!(buffer[(pane_top, pane.y)].symbol(), "─");
+    assert_eq!(buffer[(pane_top, pane.y)].fg, composer_frame(app.theme));
+    assert_eq!(buffer[(pane.x + pane.width - 1, pane.y)].symbol(), "┐");
     assert_eq!(
-        buffer[(pane.x, pane.y)].fg,
+        buffer[(pane.x + pane.width - 1, pane.y)].fg,
+        composer_frame(app.theme)
+    );
+    assert_eq!(buffer[(pane.x, pane.y + 1)].symbol(), "│");
+    assert_eq!(
+        buffer[(pane.x, pane.y + 1)].fg,
         composer_outer_border(app.theme)
     );
-    assert_ne!(buffer[(pane.x, pane.y)].fg, Color::Reset);
-    assert_eq!(buffer[(pane.x + pane.width - 1, pane.y)].symbol(), "┐");
-    assert_eq!(buffer[(pane.x, pane.y + 1)].symbol(), "│");
+    assert_eq!(
+        buffer[(pane.x + pane.width - 1, pane.y + 1)].fg,
+        composer_frame(app.theme)
+    );
     let title = (pane.x..pane.x + pane.width)
         .map(|x| &buffer[(x, pane.y)])
         .find(|cell| cell.symbol() == "a")

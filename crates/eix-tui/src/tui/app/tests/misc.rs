@@ -290,7 +290,8 @@ fn a_superseded_summary_does_not_detach_tool_results() {
     let rendered = render_transcript(&view, 60);
     // Dropping the absorbed block shifts later slots; a stale call-id index
     // would merge these results into the wrong card (or none at all).
-    assert_eq!(rendered.matches("ok").count(), 2, "{rendered}");
+    assert!(rendered.contains("$ one"), "{rendered}");
+    assert!(rendered.contains("$ two"), "{rendered}");
     assert!(!rendered.contains("running"), "{rendered}");
 }
 

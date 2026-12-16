@@ -688,9 +688,7 @@ impl App {
                 } else if let Some(fold) = fold {
                     let view = &mut self.views[index];
                     view.folds.insert(fold.id, !fold.open);
-                    // The user now owns this fold; do not auto-close it.
-                    view.auto_folds.remove(&fold.id);
-                    view.auto_collapse.remove(&fold.id);
+                    // The user now owns this fold.
                     view.selection = None;
                 } else if let Some(text) = copied {
                     self.push_toast(

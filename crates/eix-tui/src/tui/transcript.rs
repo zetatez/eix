@@ -2320,12 +2320,13 @@ fn tool_block(
     // File-writing tools keep their vimdiff-style preview visible after the
     // call finishes, and a successful `view_image` keeps its thumbnail: the
     // picture is the whole point of that call, so folding it away would hide
-    // the result behind a summary line. Other in-flight calls open so their
-    // arguments are visible; finished ones collapse to the summary line.
-    // Command cards stay open even while an approval is pending, and the app
-    // briefly reopens them when the result lands.
+    // the result behind a summary line. Failed calls open so their actual error
+    // is visible; other in-flight calls open so their arguments are visible,
+    // and successful finished calls collapse to the summary line.
+    let failed = failed_result(block);
     let default_open = is_file_change_tool(&block.tool)
         || is_image_preview(block)
+        || failed
         || (block.result.is_none() && (block.approval.is_none() || is_command_tool(&block.tool)));
     let open = folds.get(&id).copied().unwrap_or(default_open);
     let fold = Fold { id, open };
@@ -2341,46 +2342,112 @@ fn tool_block(
     // A routed task answers with its lifecycle state and id. That is more
     // useful than "ok", and it tells the reader which task the card is about.
     let (status, color) = task_status(block, theme).unwrap_or((status, color));
-    let icon = tool_icon(&block.tool, &block.arguments);
+    let shell = is_command_tool(&block.tool);
+    let shell_failed = shell && failed;
+    let shell_success = shell && !failed && block.result.is_some();
+    // A failed shell command gets the failed glyph so the outcome does not rely
+    // on colour alone. Successful commands keep their tool icon and the normal
+    // text colour: success is the default state rather than something to colour.
+    let icon = if shell_failed {
+        glyphs::current().failed
+    } else {
+        tool_icon(&block.tool, &block.arguments)
+    };
+    let shell_text_style = if shell_failed {
+        Style::default().fg(color)
+    } else if shell_success {
+        Style::default().fg(text_color(theme))
+    } else if shell {
+        Style::default().fg(color).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(text_color(theme))
+            .add_modifier(Modifier::BOLD)
+    };
+    let shell_lead_style = if shell_failed {
+        Style::default().fg(color)
+    } else if shell_success {
+        dim(theme)
+    } else if shell {
+        Style::default().fg(color)
+    } else {
+        dim(theme)
+    };
     // Two spaces plus a fixed two-cell icon column.
     let prefix_width = 5;
-    let summary = tool_summary(block);
+    let summary = if shell {
+        collapsed_command_summary(command_text(block))
+    } else {
+        tool_summary(block)
+    };
     let room = width.saturating_sub(prefix_width + 1).max(8);
-    // The header is always one line: a long command would otherwise wrap into a
-    // wall of text and push the status line far down. The full command moves to
-    // the body, which only exists while the card is open.
-    let summary = truncate(&summary, room);
-    let summary_style = Style::default()
-        .fg(text_color(theme))
-        .add_modifier(Modifier::BOLD);
-    out.push(
-        Line::from(vec![
-            Span::styled(format!("  {}", icon_cell(icon)), dim(theme)),
-            Span::styled(summary, summary_style),
-        ]),
-        Some(fold),
-    );
+    // Collapsed cards keep one truncated command line. Expanded shell cards
+    // wrap the full command in the header so the command appears exactly once.
+    // Finished shell cards encode failure with red text and a failed icon, and
+    // keep successful commands in the normal text colour instead of an extra
+    // ok/failed status row.
+    let command = if open && shell {
+        command_text(block).trim_end()
+    } else {
+        ""
+    };
+    if !command.is_empty() {
+        push_command_header(
+            out,
+            icon,
+            command,
+            width,
+            shell_text_style,
+            shell_lead_style,
+            fold,
+        );
+    } else {
+        // Collapsed summaries use all the room the pane gives them; shell
+        // summaries still truncate on a word or shell-separator boundary.
+        let summary = if shell {
+            truncate_command(&summary, room)
+        } else {
+            truncate(&summary, room)
+        };
+        out.push(
+            Line::from(vec![
+                Span::styled(format!("  {}", icon_cell(icon)), shell_lead_style),
+                Span::styled(summary, shell_text_style),
+            ]),
+            Some(fold),
+        );
+    }
 
-    // Keep statuses under the command instead of right-aligning them: user
-    // turns also live on the right, so a second right edge looks noisy.
-    let status = truncate(&status, width.saturating_sub(prefix_width + 2).max(4));
-    let status_line = Line::from(vec![
-        Span::raw(" ".repeat(prefix_width)),
-        Span::styled(
-            format!("{} ", status_dot(block)),
-            Style::default().fg(color),
-        ),
-        Span::styled(status, Style::default().fg(color)),
-    ]);
-    out.push(status_line, Some(fold));
+    // Finished shell cards already encode success/failure in the command
+    // colour and expand failures in place, so the extra status row is only
+    // kept while a command is running/awaiting approval or when truncation
+    // needs to be called out.
+    let finished_shell = shell
+        && block.result.is_some()
+        && !block.result.as_ref().is_some_and(|result| result.truncated);
+    if !finished_shell {
+        // Keep statuses under the command instead of right-aligning them: user
+        // turns also live on the right, so a second right edge looks noisy.
+        let status = truncate(&status, width.saturating_sub(prefix_width + 2).max(4));
+        let status_line = Line::from(vec![
+            Span::raw(" ".repeat(prefix_width)),
+            Span::styled(
+                format!("{} ", status_dot(block)),
+                Style::default().fg(color),
+            ),
+            Span::styled(status, Style::default().fg(color)),
+        ]);
+        out.push(status_line, Some(fold));
+    }
 
     if open {
         // `push_*` subtracts `BODY_INDENT` itself, so pass the full line width.
         if matches!(block.tool.as_str(), "spawn_task" | "update_task") {
             push_task_detail(out, block, width, theme, fold);
         } else if is_command_tool(&block.tool) {
-            // The header shows a truncated command; the body carries all of it.
-            push_command_body(out, block, width, theme, fold);
+            // The header already wraps the full command; the body adds only
+            // the working directory, never a second copy of the command.
+            push_command_cwd(out, block, width, theme, fold);
         } else {
             push_body(out, &detail_text(block), width, theme, fold);
         }
@@ -2415,6 +2482,11 @@ fn tool_block(
                     if let Some(id) = task_field(&result.output, "session_id") {
                         push_task_kv(out, "worker", &id, width, theme, fold);
                     }
+                }
+                _ if shell && failed => {
+                    // A failed command's reason is usually at the end (stderr
+                    // and the exit-code footer), so keep the tail visible.
+                    push_output_tail(out, result.output.trim_end(), width, theme, fold)
                 }
                 _ => push_output(out, result.output.trim_end(), width, theme, fold),
             }
@@ -3040,6 +3112,33 @@ fn program_icon(program: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether a finished call should open by default so its error is visible.
+/// A shell command that exited non-zero is a failure even when the tool itself
+/// returned normally: its output carries the `exit code: N` footer.
+fn failed_result(block: &ToolBlock) -> bool {
+    block
+        .result
+        .as_ref()
+        .is_some_and(|result| result.denied || !result.ok)
+        || command_failed(block)
+}
+
+/// `true` when a finished `exec_command` exited with a non-zero status.
+fn command_failed(block: &ToolBlock) -> bool {
+    is_command_tool(&block.tool)
+        && block
+            .result
+            .as_ref()
+            .is_some_and(|result| command_exit_code(&result.output).is_some_and(|code| code != 0))
+}
+
+/// Exit code appended by the daemon's process formatter. Read from the end so
+/// a command whose own output mentions `exit code:` is not misclassified.
+fn command_exit_code(output: &str) -> Option<i32> {
+    let (_, tail) = output.rsplit_once("exit code: ")?;
+    tail.lines().next()?.trim().parse().ok()
+}
+
 fn status_label(block: &ToolBlock) -> &'static str {
     if let Some(outcome) = block.patch.as_ref().and_then(|patch| patch.outcome) {
         return match outcome {
@@ -3051,7 +3150,7 @@ fn status_label(block: &ToolBlock) -> &'static str {
     if let Some(result) = &block.result {
         return if result.denied {
             "denied"
-        } else if result.ok {
+        } else if result.ok && !command_failed(block) {
             "ok"
         } else {
             "failed"
@@ -3459,6 +3558,218 @@ fn is_command_tool(tool: &str) -> bool {
     matches!(tool, "exec_command")
 }
 
+/// Summary for a collapsed shell card. Leading `cd <dir> &&` (or `;`) only
+/// sets the working directory; the expanded card still shows it verbatim, but
+/// the compact line jumps to the command that does the work.
+fn collapsed_command_summary(command: &str) -> String {
+    let compact = command.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("$ {}", strip_leading_cd(&compact))
+}
+
+/// Truncate a shell summary at a word or separator boundary when one is close
+/// enough to the cap. Hard cutting mid-token makes every long command end on
+/// an arbitrary letter and lines up all the ellipses in one column.
+fn truncate_command(text: &str, max: usize) -> String {
+    if max == 0 {
+        return String::new();
+    }
+    if glyphs::width(text) <= max {
+        return text.to_string();
+    }
+    let ellipsis = glyphs::current().ellipsis;
+    let budget = max.saturating_sub(glyphs::width(ellipsis));
+    if budget == 0 {
+        return glyphs::truncate(ellipsis, max);
+    }
+    let mut used = 0;
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let cells = glyphs::char_width(ch);
+        if used + cells > budget {
+            break;
+        }
+        used += cells;
+        end = index + ch.len_utf8();
+    }
+    let prefix = &text[..end];
+    // Prefer cutting before a shell separator (`&&`, `||`, `|`, `;`) while it
+    // is still close to the cap, so a chained command ends at a command
+    // boundary instead of halfway through the next segment. Quoted separators
+    // do not count.
+    let separator = last_shell_separator(text, end)
+        .map(|at| text[..at].trim_end())
+        .filter(|head| glyphs::width(head) >= budget * 2 / 3)
+        .filter(|head| !head.is_empty());
+    if let Some(head) = separator {
+        return format!("{head}{ellipsis}");
+    }
+    let candidate = if prefix.chars().last().is_some_and(char::is_whitespace) {
+        prefix.trim_end()
+    } else {
+        prefix
+            .rfind(char::is_whitespace)
+            .map_or(prefix, |cut| prefix[..cut].trim_end())
+    };
+    let head = (glyphs::width(candidate) >= budget * 2 / 3).then(|| {
+        let candidate = candidate.trim_end_matches(['&', '|', ';']).trim_end();
+        (!candidate.is_empty()).then_some(candidate)
+    });
+    let body = match head {
+        Some(Some(head)) => head,
+        _ => prefix.trim_end(),
+    };
+    format!("{body}{ellipsis}")
+}
+
+/// Byte offset of the last unquoted shell separator (`&&`, `||`, `|`, `;`).
+fn last_shell_separator(command: &str, limit: usize) -> Option<usize> {
+    let bytes = command.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut last = None;
+    let mut index = 0;
+    while index < bytes.len() && index < limit {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        if byte == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            index += 1;
+            continue;
+        }
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                index += 1;
+            }
+            b';' => {
+                last = Some(index);
+                index += 1;
+            }
+            b'|' => {
+                last = Some(index);
+                index += if bytes.get(index + 1) == Some(&b'|') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'&' if bytes.get(index + 1) == Some(&b'&') => {
+                last = Some(index);
+                index += 2;
+            }
+            _ => index += 1,
+        }
+    }
+    last
+}
+
+fn strip_leading_cd(mut command: &str) -> &str {
+    command = command.trim_start();
+    while let Some((start, len, separator)) = first_command_separator(command) {
+        let segment = command[..start].trim();
+        let after = command[start + len..].trim_start();
+        if !matches!(separator, "&&" | ";") || after.is_empty() || !is_cd_segment(segment) {
+            break;
+        }
+        command = after;
+    }
+    command
+}
+
+/// First unquoted `;` or `&&` in a single-line command, with its byte range.
+fn first_command_separator(command: &str) -> Option<(usize, usize, &'static str)> {
+    let bytes = command.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if escaped {
+            escaped = false;
+            index += 1;
+            continue;
+        }
+        if byte == b'\\' && quote != Some(b'\'') {
+            escaped = true;
+            index += 1;
+            continue;
+        }
+        if let Some(open) = quote {
+            if byte == open {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'\'' | b'"' => {
+                quote = Some(byte);
+                index += 1;
+            }
+            b';' => return Some((index, 1, ";")),
+            b'&' if bytes.get(index + 1) == Some(&b'&') => return Some((index, 2, "&&")),
+            _ => index += 1,
+        }
+    }
+    None
+}
+
+fn is_cd_segment(segment: &str) -> bool {
+    let mut words = segment.split_whitespace();
+    matches!(words.next(), Some("cd")) && words.next().is_some()
+}
+
+fn command_text(block: &ToolBlock) -> &str {
+    block
+        .arguments
+        .get("cmd")
+        .and_then(Value::as_str)
+        .or_else(|| block.arguments.get("command").and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
+/// Wrapped full command used as an expanded `exec_command` header. The icon and
+/// `$` prompt occupy the first line; continuation lines align under the command
+/// text, so the command is shown once instead of duplicating a truncated summary.
+fn push_command_header(
+    out: &mut Transcript,
+    icon: &str,
+    command: &str,
+    width: usize,
+    style: Style,
+    lead_style: Style,
+    fold: Fold,
+) {
+    let prefix = format!("  {}$ ", icon_cell(icon));
+    let hang = " ".repeat(glyphs::width(prefix.as_str()));
+    let room = width.saturating_sub(glyphs::width(prefix.as_str())).max(1);
+    let mut first = true;
+    for line in command.lines() {
+        for segment in wrap_command(line, room) {
+            let lead = if first { prefix.clone() } else { hang.clone() };
+            out.push(
+                Line::from(vec![
+                    Span::styled(lead, lead_style),
+                    Span::styled(segment, style),
+                ]),
+                Some(fold),
+            );
+            first = false;
+        }
+    }
+}
+
 /// Tools whose result is a reviewable file change. Their compact card already
 /// prints the path, so the expanded body is just the side-by-side diff.
 pub(super) fn is_file_change_tool(tool: &str) -> bool {
@@ -3490,8 +3801,9 @@ fn detail_text(block: &ToolBlock) -> String {
             .unwrap_or_default()
     };
     match block.tool.as_str() {
-        // `exec_command` has its own body renderer (`push_command_body`), which
-        // shows the whole command and the working directory.
+        // `exec_command` has its own header/body renderer (`push_command_header`
+        // + `push_command_cwd`), which shows the whole command once and adds the
+        // working directory.
         // The diff preview carries the change; raw old/new strings or
         // `patchText` would only duplicate it.
         "apply_patch" | "view_image" => String::new(),
@@ -3540,13 +3852,12 @@ fn detail_text(block: &ToolBlock) -> String {
     }
 }
 
-/// The full `exec_command` text, below the one-line header. The header cannot
-/// hold a long command, so the body wraps it at word and shell-separator
-/// boundaries with a hanging indent; the working directory follows in dim text.
-fn push_command_body(
+/// The working directory below an expanded shell card. The command itself is
+/// wrapped in the header above, so this body never repeats it.
+fn push_command_cwd(
     out: &mut Transcript,
     block: &ToolBlock,
-    width: usize,
+    _width: usize,
     theme: Theme,
     fold: Fold,
 ) {
@@ -3557,32 +3868,6 @@ fn push_command_body(
             .and_then(Value::as_str)
             .unwrap_or_default()
     };
-    let command = block
-        .arguments
-        .get("cmd")
-        .and_then(Value::as_str)
-        .or_else(|| block.arguments.get("command").and_then(Value::as_str))
-        .unwrap_or_default()
-        .trim_end();
-    if !command.is_empty() {
-        let prompt = format!("{BODY_INDENT}$ ");
-        let hang = " ".repeat(glyphs::width(&prompt));
-        let room = width.saturating_sub(glyphs::width(&prompt)).max(1);
-        let mut first = true;
-        for line in command.lines() {
-            for segment in wrap_command(line, room) {
-                let lead = if first { prompt.clone() } else { hang.clone() };
-                out.push(
-                    Line::from(vec![
-                        Span::styled(lead, dim(theme)),
-                        Span::styled(segment, Style::default().fg(text_color(theme))),
-                    ]),
-                    Some(fold),
-                );
-                first = false;
-            }
-        }
-    }
     let cwd = {
         let cwd = string("workdir");
         if cwd.is_empty() {
@@ -3667,6 +3952,24 @@ fn push_body(out: &mut Transcript, text: &str, width: usize, theme: Theme, fold:
 /// contain formulas (for example from `pdftotext` or a notebook), so it uses
 /// the math-aware text renderer.
 fn push_output(out: &mut Transcript, text: &str, width: usize, theme: Theme, fold: Fold) {
+    push_output_window(out, text, width, theme, fold, false);
+}
+
+/// Failed command output keeps its tail instead of its head, because stderr
+/// and the exit-code footer sit at the end. A leading ellipsis marks the rows
+/// that were left out.
+fn push_output_tail(out: &mut Transcript, text: &str, width: usize, theme: Theme, fold: Fold) {
+    push_output_window(out, text, width, theme, fold, true);
+}
+
+fn push_output_window(
+    out: &mut Transcript,
+    text: &str,
+    width: usize,
+    theme: Theme,
+    fold: Fold,
+    tail: bool,
+) {
     if text.is_empty() {
         return;
     }
@@ -3679,34 +3982,45 @@ fn push_output(out: &mut Transcript, text: &str, width: usize, theme: Theme, fol
         true,
     );
     let limit = OUTPUT_ROWS;
-    let truncated = rich.lines.len() > limit;
-    rich.lines.truncate(limit);
-    rich.math
-        .retain(|placement| placement.line + usize::from(placement.image.rows) <= limit);
+    let total = rich.lines.len();
+    let truncated = total > limit;
+    let start = if truncated && tail { total - limit } else { 0 };
+    let end = (start + limit).min(total);
+    if truncated && tail {
+        out.push(
+            Line::from(Span::styled(format!("{BODY_INDENT}…"), dim(theme))),
+            Some(fold),
+        );
+    }
     let base = out.lines.len();
-    for line in rich.lines {
+    for line in rich.lines.drain(start..end) {
         out.push(line, Some(fold));
     }
     for mut placement in rich.math {
-        placement.line += base;
-        out.math.push(placement);
-    }
-    rich.pending.retain(|pending| pending.line < limit);
-    for mut pending in rich.pending {
-        pending.line += base;
-        out.math_pending.push(pending);
-    }
-    for (line, source) in rich.sources {
-        if line < limit {
-            out.copy.push((base + line, source));
+        let rows = usize::from(placement.image.rows);
+        if placement.line >= start && placement.line + rows <= end {
+            placement.line = placement.line - start + base;
+            out.math.push(placement);
         }
     }
-    rich.links.retain(|link| link.line < limit);
-    for mut link in rich.links {
-        link.line += base;
-        out.links.push(link);
+    for mut pending in rich.pending {
+        if pending.line >= start && pending.line < end {
+            pending.line = pending.line - start + base;
+            out.math_pending.push(pending);
+        }
     }
-    if truncated {
+    for (line, source) in rich.sources {
+        if line >= start && line < end {
+            out.copy.push((base + line - start, source));
+        }
+    }
+    for mut link in rich.links {
+        if link.line >= start && link.line < end {
+            link.line = link.line - start + base;
+            out.links.push(link);
+        }
+    }
+    if truncated && !tail {
         out.push(
             Line::from(Span::styled(format!("{BODY_INDENT}…"), dim(theme))),
             Some(fold),
@@ -4207,6 +4521,84 @@ mod tests {
     }
 
     #[test]
+    fn collapsed_command_truncates_at_a_token_boundary() {
+        let command = "$ cargo test --package eix-tui --all-targets -- --nocapture";
+        let truncated = truncate_command(command, 40);
+        let kept = truncated
+            .strip_suffix(glyphs::current().ellipsis)
+            .expect("ellipsis");
+        assert!(glyphs::width(&truncated) <= 40, "{truncated}");
+        assert!(command.starts_with(kept), "{truncated}");
+        assert!(command[kept.len()..].starts_with(' '), "{truncated}");
+        assert_eq!(kept, "$ cargo test --package eix-tui");
+
+        // Connectors stay in the hidden part instead of dangling before `…`.
+        let chained = truncate_command("$ cargo build && cargo test --all-targets", 18);
+        let kept = chained
+            .strip_suffix(glyphs::current().ellipsis)
+            .expect("ellipsis");
+        assert!(!kept.ends_with('&'), "{chained}");
+        assert_eq!(kept, "$ cargo build");
+
+        // Near the cap, a shell separator wins so the next command is not
+        // shown in half.
+        let chained = truncate_command("$ cargo build --release && cargo test --all-targets", 35);
+        assert_eq!(
+            chained,
+            format!("$ cargo build --release{}", glyphs::current().ellipsis)
+        );
+        assert!(glyphs::width(&chained) <= 35, "{chained}");
+
+        // A separator too far back gives way to using more columns at the
+        // last word boundary.
+        let far = truncate_command("$ a && cargo test --all-targets -- --nocapture", 40);
+        let kept = far
+            .strip_suffix(glyphs::current().ellipsis)
+            .expect("ellipsis");
+        assert_eq!(kept, "$ a && cargo test --all-targets --");
+        assert!(glyphs::width(&far) <= 40, "{far}");
+
+        // `&&` inside quotes is not a separator.
+        let quoted = truncate_command("$ echo \"a && b\" && cargo test --all-targets", 24);
+        assert_eq!(
+            quoted,
+            format!("$ echo \"a && b\"{}", glyphs::current().ellipsis)
+        );
+
+        // A single very long token still has to be cut to fit the cap.
+        let token = format!("$ echo {}", "x".repeat(100));
+        let hard = truncate_command(&token, 24);
+        assert!(glyphs::width(&hard) <= 24, "{hard}");
+        assert!(hard.ends_with(glyphs::current().ellipsis), "{hard}");
+    }
+
+    #[test]
+    fn collapsed_command_strips_only_leading_cd_segments() {
+        assert_eq!(
+            collapsed_command_summary("cd /repo && rg -n TODO src"),
+            "$ rg -n TODO src"
+        );
+        assert_eq!(
+            collapsed_command_summary("cd \"/my repo\" && cd sub; cargo test"),
+            "$ cargo test"
+        );
+        assert_eq!(
+            collapsed_command_summary("cd /repo &&\n  cargo test"),
+            "$ cargo test"
+        );
+        // A lone `cd`, a guard, or a quoted `&&` is not a directory prefix.
+        assert_eq!(collapsed_command_summary("cd /repo"), "$ cd /repo");
+        assert_eq!(
+            collapsed_command_summary("cd /repo || exit 1"),
+            "$ cd /repo || exit 1"
+        );
+        assert_eq!(
+            collapsed_command_summary("echo 'cd /repo && x'"),
+            "$ echo 'cd /repo && x'"
+        );
+    }
+
+    #[test]
     fn icon_cell_keeps_a_two_cell_column() {
         assert_eq!(glyphs::width(thinking_icon()), 1);
         assert_eq!(glyphs::width(icon_cell("▤").as_str()), 3);
@@ -4414,8 +4806,9 @@ mod tests {
 
         // The picture is the result, so the card opens without a fold entry.
         assert!(render(true).contains("1200x800 png"));
-        // A failed call has no picture to keep and collapses like other tools.
-        assert!(!render(false).contains("1200x800 png"));
+        // A failed call opens too so its error is visible instead of hiding
+        // behind a folded summary.
+        assert!(render(false).contains("1200x800 png"));
     }
 
     #[test]
@@ -4725,6 +5118,112 @@ mod tests {
         assert_eq!(status_label(&ok), "ok");
         assert_eq!(status_label(&failed), "failed");
         assert_eq!(status_label(&running), "running");
+    }
+
+    /// A non-zero shell exit is a failed command even when the tool call itself
+    /// returned `ok`; the output's footer is the source of truth.
+    #[test]
+    fn command_failure_reads_the_exit_code_footer() {
+        let ok = tool_fixture(Some(ToolResultPayload {
+            call_id: "call_1".into(),
+            tool: "exec_command".into(),
+            ok: true,
+            denied: false,
+            output: "passed\n\nexit code: 0".into(),
+            truncated: false,
+            duration_ms: None,
+            spill: None,
+        }));
+        let exit_failed = tool_fixture(Some(ToolResultPayload {
+            call_id: "call_1".into(),
+            tool: "exec_command".into(),
+            ok: true,
+            denied: false,
+            output: "error: boom\n\nexit code: 2".into(),
+            truncated: false,
+            duration_ms: None,
+            spill: None,
+        }));
+        let tool_failed = tool_fixture(Some(ToolResultPayload {
+            call_id: "call_1".into(),
+            tool: "exec_command".into(),
+            ok: false,
+            denied: false,
+            output: "spawn failed".into(),
+            truncated: false,
+            duration_ms: None,
+            spill: None,
+        }));
+
+        assert!(!failed_result(&ok));
+        assert!(failed_result(&exit_failed));
+        assert!(failed_result(&tool_failed));
+        assert_eq!(status_label(&ok), "ok");
+        assert_eq!(status_label(&exit_failed), "failed");
+        assert_eq!(status_label(&tool_failed), "failed");
+        assert_eq!(
+            command_exit_code("echo exit code: 1\n\nexit code: 0"),
+            Some(0),
+            "only the daemon's trailing footer counts"
+        );
+        assert_eq!(command_exit_code("still running"), None);
+    }
+
+    /// Successful shell headers use normal text without bold or green; failed
+    /// ones use the theme error colour and a failed glyph instead of the tool
+    /// icon, still without a separate ok/failed row.
+    #[test]
+    fn finished_shell_headers_reflect_outcome_without_extra_colour() {
+        let theme = Theme::default();
+        let result = |output: &str| {
+            Some(ToolResultPayload {
+                call_id: "call_1".into(),
+                tool: "exec_command".into(),
+                ok: true,
+                denied: false,
+                output: output.into(),
+                truncated: false,
+                duration_ms: None,
+                spill: None,
+            })
+        };
+        let ok = tool_fixture(result("passed\n\nexit code: 0"));
+        let failed = tool_fixture(result("boom\n\nexit code: 1"));
+        let command_span = |block: &ToolBlock| {
+            let mut out = Transcript::new();
+            tool_block(&mut out, block, 60, theme, &HashMap::new(), None);
+            out.lines
+                .iter()
+                .flat_map(|line| line.spans.iter())
+                .find(|span| span.content.contains("cargo test"))
+                .cloned()
+                .expect("command span")
+        };
+
+        let ok_span = command_span(&ok);
+        assert_eq!(ok_span.style.fg, Some(text_color(theme)));
+        assert!(
+            !ok_span.style.add_modifier.contains(Modifier::BOLD),
+            "successful commands must not be bold"
+        );
+
+        let failed_span = command_span(&failed);
+        assert_eq!(failed_span.style.fg, Some(status_color(&failed, theme)));
+        assert_ne!(
+            ok_span.style.fg, failed_span.style.fg,
+            "success and failure must not share a colour"
+        );
+
+        let mut out = Transcript::new();
+        tool_block(&mut out, &failed, 60, theme, &HashMap::new(), None);
+        let text = all_text(&out);
+        assert!(
+            text.contains(glyphs::current().failed),
+            "failed command shows the failed glyph: {text}"
+        );
+        assert!(text.contains("$ cargo test"), "{text}");
+        assert!(!text.contains("● ok"), "{text}");
+        assert!(!text.contains("● failed"), "{text}");
     }
 
     /// A dispatched `spawn_task` that is still in flight reads as work in

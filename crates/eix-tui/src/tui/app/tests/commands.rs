@@ -410,7 +410,7 @@ fn subagent_picker_keeps_the_list_narrow_and_the_preview_wide() {
 }
 
 #[test]
-fn completed_command_result_stays_open_briefly_then_collapses() {
+fn successful_command_result_stays_collapsed() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(SessionView::new(
@@ -439,7 +439,7 @@ fn completed_command_result_stays_open_briefly_then_collapses() {
                     "tool": "exec_command",
                     "ok": true,
                     "denied": false,
-                    "output": "hi there",
+                    "output": "hi there\n\nexit code: 0",
                 }),
             ))
             .expect("event json"),
@@ -447,24 +447,86 @@ fn completed_command_result_stays_open_briefly_then_collapses() {
         &tx,
     );
 
-    // The result is expanded as soon as it lands, without a click.
-    let open = render_transcript(&app.views[0], 60);
-    assert!(open.contains("hi there"), "{open}");
-    assert_eq!(
-        app.views[0].folds.get(&FoldId::Event(1)),
-        Some(&true),
-        "the result card should be open"
-    );
-
-    // The next tick after the linger closes it again.
-    app.views[0]
-        .auto_collapse
-        .insert(FoldId::Event(1), Instant::now());
-    app.tick(&tx);
-    let closed = render_transcript(&app.views[0], 60);
-    assert!(!closed.contains("hi there"), "{closed}");
-    assert!(closed.contains("echo hi"), "{closed}");
+    let collapsed = render_transcript(&app.views[0], 60);
+    assert!(!collapsed.contains("hi there"), "{collapsed}");
+    assert!(!collapsed.contains("● ok"), "{collapsed}");
+    assert!(collapsed.contains("echo hi"), "{collapsed}");
     assert_eq!(app.views[0].folds.get(&FoldId::Event(1)), None);
+}
+
+#[test]
+fn failed_command_opens_with_the_error_reason() {
+    let session = Session::new("s1", "tools", "/tmp");
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::ToolCall,
+            serde_json::json!({
+                "call_id": "c1",
+                "tool": "exec_command",
+                "arguments": {"cmd": "cargo test"},
+            }),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::ToolResult,
+            serde_json::json!({
+                "call_id": "c1",
+                "tool": "exec_command",
+                "ok": true,
+                "denied": false,
+                "output": "error: test failed\n\nexit code: 101",
+            }),
+        ),
+    ];
+    let view = SessionView::new(session, events);
+    let rendered = render_transcript(&view, 60);
+    assert!(rendered.contains("error: test failed"), "{rendered}");
+    assert!(rendered.contains("exit code: 101"), "{rendered}");
+    assert!(!rendered.contains("● ok"), "{rendered}");
+    assert!(!rendered.contains("● failed"), "{rendered}");
+}
+
+#[test]
+fn failed_command_tail_keeps_the_error_at_the_end() {
+    let session = Session::new("s1", "tools", "/tmp");
+    let mut output: String = (1..=60).map(|line| format!("log line {line}\n")).collect();
+    output.push_str("fatal: actual failure reason\n\nexit code: 2");
+    let events = vec![
+        SessionEvent::new(
+            "s1",
+            1,
+            EventKind::ToolCall,
+            serde_json::json!({
+                "call_id": "c1",
+                "tool": "exec_command",
+                "arguments": {"cmd": "cargo test"},
+            }),
+        ),
+        SessionEvent::new(
+            "s1",
+            2,
+            EventKind::ToolResult,
+            serde_json::json!({
+                "call_id": "c1",
+                "tool": "exec_command",
+                "ok": true,
+                "denied": false,
+                "output": output,
+            }),
+        ),
+    ];
+    let view = SessionView::new(session, events);
+    let rendered = render_transcript(&view, 60);
+    assert!(
+        rendered.contains("fatal: actual failure reason"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("exit code: 2"), "{rendered}");
+    assert!(!rendered.contains("log line 1\n"), "{rendered}");
+    assert!(rendered.contains('…'), "{rendered}");
 }
 
 #[test]
@@ -499,6 +561,7 @@ fn expanded_command_omits_redundant_labels_and_gutter() {
     let expanded = render_transcript(&view, 60);
 
     // The header already shows `$ echo hi`; the body is only the output.
+    assert_eq!(expanded.matches("$ echo hi").count(), 1, "{expanded}");
     assert!(!expanded.contains("input"), "{expanded}");
     assert!(!expanded.contains("output"), "{expanded}");
     assert!(!expanded.contains('│'), "{expanded}");
@@ -510,7 +573,7 @@ fn expanded_command_omits_redundant_labels_and_gutter() {
 }
 
 #[test]
-fn long_command_keeps_a_one_line_header_and_wraps_in_the_body() {
+fn expanded_long_command_wraps_once_in_the_header() {
     let session = Session::new("s1", "tools", "/tmp");
     let command = format!("echo {}", "x".repeat(120));
     let events = vec![
@@ -542,38 +605,22 @@ fn long_command_keeps_a_one_line_header_and_wraps_in_the_body() {
     let expanded = render_transcript(&view, 60);
     let lines: Vec<&str> = expanded.lines().collect();
 
-    // The header is one truncated line, so the status stays right under it.
-    assert!(lines[0].contains("$ echo"), "{expanded}");
-    assert!(lines[0].ends_with('…'), "{expanded}");
-    assert!(!lines[0].contains("ok"), "{expanded}");
-    // The status row keeps its status and carries no copy button.
-    assert!(lines[1].contains("● ok"), "{expanded}");
-    assert!(!lines[1].contains(glyphs::copy()), "{expanded}");
-
-    // The full command moves into the body, hanging under its `$` prompt and
-    // wrapping instead of being elided.
-    let body_start = lines
+    // The full command wraps in the header, once, instead of duplicating a
+    // truncated summary line plus a body copy.
+    assert_eq!(expanded.matches("$ echo").count(), 1, "{expanded}");
+    let cwd = lines
         .iter()
-        .position(|line| line.starts_with("    $ echo"))
-        .unwrap_or_else(|| panic!("no command body: {expanded}"));
-    assert!(body_start > 1, "{expanded}");
-    let body: String = lines
-        .iter()
-        .filter(|line| line.starts_with("    $ echo") || line.starts_with("      "))
-        .copied()
-        .collect::<Vec<_>>()
-        .join("");
-    assert_eq!(body.matches('x').count(), 120, "{expanded}");
-    assert!(
-        lines[body_start..]
-            .iter()
-            .filter(|line| line.contains('x'))
-            .count()
-            > 1,
-        "the body must wrap: {expanded}"
-    );
+        .position(|line| line.contains("cwd: /tmp"))
+        .expect("cwd row");
+    assert!(cwd > 1, "the command must wrap: {expanded}");
+    let header: String = lines[..cwd].iter().copied().collect();
+    assert_eq!(header.matches('x').count(), 120, "{expanded}");
+    assert!(!header.contains('…'), "{expanded}");
+    // Finished shell cards show no separate ok/failed row.
+    assert!(!expanded.contains("● ok"), "{expanded}");
     // The body still reports the working directory, once, in dim text.
     assert_eq!(expanded.matches("cwd: /tmp").count(), 1, "{expanded}");
+    assert!(expanded.contains("    done"), "{expanded}");
 }
 
 #[test]
@@ -600,6 +647,60 @@ fn expanded_tool_card_shows_the_full_long_command() {
     let collapsed = render_transcript(&view, 60);
     assert!(!collapsed.contains("ENDMARK"), "{collapsed}");
     assert!(collapsed.contains('…'), "{collapsed}");
+}
+
+#[test]
+fn collapsed_command_skips_directory_changes_and_fills_its_width() {
+    let session = Session::new("s1", "tools", "/tmp");
+    let command = format!(
+        "cd /repo && cd /repo/crate && echo {} ENDMARK",
+        "x".repeat(120)
+    );
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::ToolCall,
+        serde_json::json!({
+            "call_id": "c1",
+            "tool": "exec_command",
+            "arguments": {"command": command},
+        }),
+    )];
+    let mut view = SessionView::new(session, events);
+    view.folds.insert(FoldId::Event(1), false);
+    let collapsed = render_transcript(&view, 140);
+    let line = collapsed
+        .lines()
+        .find(|line| line.contains("$ echo"))
+        .unwrap_or_else(|| panic!("no collapsed command line: {collapsed}"));
+
+    assert!(!collapsed.contains("$ cd"), "{collapsed}");
+    assert!(!collapsed.contains("ENDMARK"), "{collapsed}");
+    assert!(line.ends_with('…'), "{collapsed}");
+    // The collapsed line expands to the pane width instead of stopping at a
+    // fixed 80-cell cap.
+    let line_width = glyphs::width(line);
+    assert!(line_width > 5 + 80, "{line_width}: {collapsed}");
+    assert!(line_width <= 140, "{line_width}: {collapsed}");
+}
+
+#[test]
+fn collapsed_command_keeps_cd_without_a_following_command() {
+    let session = Session::new("s1", "tools", "/tmp");
+    let events = vec![SessionEvent::new(
+        "s1",
+        1,
+        EventKind::ToolCall,
+        serde_json::json!({
+            "call_id": "c1",
+            "tool": "exec_command",
+            "arguments": {"command": "cd /repo"},
+        }),
+    )];
+    let mut view = SessionView::new(session, events);
+    view.folds.insert(FoldId::Event(1), false);
+    let collapsed = render_transcript(&view, 80);
+    assert!(collapsed.contains("$ cd /repo"), "{collapsed}");
 }
 
 #[test]
