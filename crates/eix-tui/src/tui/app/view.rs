@@ -3,6 +3,12 @@
 use super::*;
 use crate::tui::glyphs;
 
+/// Prefix on a worker tile whose session is currently open in a pane.
+///
+/// One ASCII cell under both width modes, so a popped tile stays aligned in a
+/// CJK-width terminal, and it survives `NO_COLOR` because it is text, not hue.
+pub(super) const WORKER_POPPED_MARK: &str = "*";
+
 impl App {
     pub fn draw(&mut self, frame: &mut Frame) {
         let area = frame.area();
@@ -968,9 +974,12 @@ impl App {
                 continue;
             };
             let hovered = self.worker_tile_hover.as_deref() == Some(tile.session_id.as_str());
-            // Hover is the only affordance that says "click me"; otherwise the
-            // border carries the worker's state.
-            let border_color = if hovered {
+            // A session already open in a pane wins over the state colours, so
+            // "popped" is distinguishable no matter what state the tile is in.
+            let popped = self.open_session(&tile.session_id).is_some();
+            let border_color = if popped {
+                composer_success(theme)
+            } else if hovered {
                 composer_focus(theme)
             } else if tile.attention {
                 composer_warn(theme)
@@ -985,7 +994,14 @@ impl App {
                 .style(Style::default().bg(composer_background(theme)));
             let inner = block.inner(rect);
             frame.render_widget(block, rect);
-            let content = tile.lines(crate::tui::widgets::blocks::tile_inner(rect.width));
+            let inner_width = crate::tui::widgets::blocks::tile_inner(rect.width);
+            let mut content = tile.lines(inner_width);
+            if popped {
+                if let Some(first) = content.first_mut() {
+                    *first =
+                        glyphs::truncate(&format!("{WORKER_POPPED_MARK} {first}"), inner_width);
+                }
+            }
             let title_style = Style::default().fg(composer_text(theme));
             let detail_style = if tile.attention {
                 Style::default().fg(composer_warn(theme))
@@ -1884,6 +1900,207 @@ mod worker_strip_tests {
         );
         assert_eq!(tiles[0].id, "busy0000");
         assert_eq!(tiles[0].running, 1);
+    }
+
+    fn tile_border_color(buffer: &ratatui::buffer::Buffer, rect: Rect) -> Color {
+        buffer[(rect.x, rect.y)].fg
+    }
+
+    fn tile_title(buffer: &ratatui::buffer::Buffer, rect: Rect) -> String {
+        (rect.x + 1..rect.x + rect.width - 1)
+            .map(|x| buffer[(x, rect.y + 1)].symbol())
+            .collect()
+    }
+
+    fn two_running_workers() -> Vec<Session> {
+        vec![
+            worker("aaaaaaaa1111", "alpha", SessionStatus::Running, Some("prj")),
+            worker("bbbbbbbb2222", "beta", SessionStatus::Running, Some("prj")),
+        ]
+    }
+
+    #[test]
+    fn a_popped_worker_tile_has_the_success_border_and_marker() {
+        let workers = two_running_workers();
+        let mut app = coordinator_app(&workers);
+        let buffer = render(&mut app, 90, 24);
+        let areas = app.worker_tile_areas.clone();
+        assert_eq!(areas.len(), 2);
+        // Both running and unpopped: the accent border, no marker.
+        assert_eq!(
+            tile_border_color(&buffer, areas[0].0),
+            composer_accent(app.theme)
+        );
+        assert!(!tile_title(&buffer, areas[0].0).contains(WORKER_POPPED_MARK));
+
+        // Pop the first worker: a pane for its session exists.
+        app.views
+            .push(SessionView::new(workers[0].clone(), Vec::new()));
+        let buffer = render(&mut app, 90, 24);
+        let areas = app.worker_tile_areas.clone();
+        let popped = tile_border_color(&buffer, areas[0].0);
+        let unpopped = tile_border_color(&buffer, areas[1].0);
+        assert_eq!(popped, composer_success(app.theme));
+        assert_eq!(popped, Color::Rgb(126, 199, 149));
+        assert_ne!(popped, unpopped, "popped and unpopped borders must differ");
+        assert_eq!(unpopped, Color::Reset);
+        assert!(
+            tile_title(&buffer, areas[0].0).starts_with(&format!("{WORKER_POPPED_MARK} ")),
+            "popped tile lacks the marker: {:?}",
+            tile_title(&buffer, areas[0].0)
+        );
+        assert!(
+            !tile_title(&buffer, areas[1].0).contains(WORKER_POPPED_MARK),
+            "unpopped tile gained the marker: {:?}",
+            tile_title(&buffer, areas[1].0)
+        );
+    }
+
+    #[test]
+    fn collapsing_a_popped_tile_restores_its_border_and_drops_the_marker() {
+        let workers = two_running_workers();
+        let mut app = coordinator_app(&workers);
+        app.views
+            .push(SessionView::new(workers[0].clone(), Vec::new()));
+        let buffer = render(&mut app, 90, 24);
+        let (rect, id) = app.worker_tile_areas[0].clone();
+        assert_eq!(id, "aaaaaaaa1111");
+        assert_eq!(
+            tile_border_color(&buffer, rect),
+            composer_success(app.theme)
+        );
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.handle_mouse(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: rect.x + 1,
+                row: rect.y + 1,
+                modifiers: KeyModifiers::NONE,
+            },
+            &tx,
+        );
+        assert!(app.open_session("aaaaaaaa1111").is_none());
+        let buffer = render(&mut app, 90, 24);
+        let (rect, _) = app.worker_tile_areas[0].clone();
+        assert_eq!(
+            tile_border_color(&buffer, rect),
+            composer_accent(app.theme),
+            "collapsing must restore the unpopped border"
+        );
+        assert!(!tile_title(&buffer, rect).contains(WORKER_POPPED_MARK));
+    }
+
+    #[test]
+    fn both_popped_workers_are_highlighted_and_one_popped_leaves_the_other_plain() {
+        let workers = two_running_workers();
+        let mut app = coordinator_app(&workers);
+        app.views
+            .push(SessionView::new(workers[0].clone(), Vec::new()));
+        let buffer = render(&mut app, 90, 24);
+        let areas = app.worker_tile_areas.clone();
+        assert_eq!(
+            tile_border_color(&buffer, areas[0].0),
+            composer_success(app.theme)
+        );
+        assert_ne!(
+            tile_border_color(&buffer, areas[1].0),
+            composer_success(app.theme)
+        );
+
+        app.views
+            .push(SessionView::new(workers[1].clone(), Vec::new()));
+        let buffer = render(&mut app, 90, 24);
+        let areas = app.worker_tile_areas.clone();
+        assert_eq!(
+            tile_border_color(&buffer, areas[0].0),
+            composer_success(app.theme)
+        );
+        assert_eq!(
+            tile_border_color(&buffer, areas[1].0),
+            composer_success(app.theme)
+        );
+        assert!(tile_title(&buffer, areas[0].0).contains(WORKER_POPPED_MARK));
+        assert!(tile_title(&buffer, areas[1].0).contains(WORKER_POPPED_MARK));
+    }
+
+    #[test]
+    fn the_popped_marker_is_one_cell_and_survives_plain_colour() {
+        assert_eq!(WORKER_POPPED_MARK, "*");
+        assert_eq!(glyphs::width(WORKER_POPPED_MARK), 1);
+        assert_eq!(
+            glyphs::with_ambiguous_wide(true, || glyphs::width(WORKER_POPPED_MARK)),
+            1,
+            "the marker must stay one cell on a CJK-width terminal"
+        );
+
+        let workers = two_running_workers();
+        let mut app = coordinator_app(&workers);
+        app.views
+            .push(SessionView::new(workers[0].clone(), Vec::new()));
+        let buffer = crate::tui::theme::with_depth(crate::tui::theme::Depth::Plain, || {
+            render(&mut app, 90, 24)
+        });
+        let areas = app.worker_tile_areas.clone();
+        assert!(
+            tile_title(&buffer, areas[0].0).starts_with(&format!("{WORKER_POPPED_MARK} ")),
+            "Plain depth dropped the marker: {:?}",
+            tile_title(&buffer, areas[0].0)
+        );
+        assert!(!tile_title(&buffer, areas[1].0).contains(WORKER_POPPED_MARK));
+    }
+
+    #[test]
+    fn a_popped_tile_stays_distinct_while_hovered_or_waiting_on_attention() {
+        let workers = two_running_workers();
+        let mut app = coordinator_app(&workers);
+        // Both tiles carry attention: a pending approval for each session.
+        for id in ["aaaaaaaa1111", "bbbbbbbb2222"] {
+            app.approvals.insert(
+                id.to_string(),
+                PendingApproval {
+                    kind: PendingKind::Tool,
+                    approval_id: "a1".to_string(),
+                    call_id: "c1".to_string(),
+                    tool: "exec_command".to_string(),
+                    summary: "$ ls".to_string(),
+                    diff: None,
+                    path: None,
+                    hunks: Vec::new(),
+                    selected: Vec::new(),
+                    cursor: 0,
+                    diagnostics: Vec::new(),
+                },
+            );
+        }
+        app.views
+            .push(SessionView::new(workers[0].clone(), Vec::new()));
+        // Hover the unpopped tile: its border stays the focus colour.
+        app.worker_tile_hover = Some("bbbbbbbb2222".to_string());
+        let buffer = render(&mut app, 90, 24);
+        let areas = app.worker_tile_areas.clone();
+        let popped = tile_border_color(&buffer, areas[0].0);
+        let hovered_unpopped = tile_border_color(&buffer, areas[1].0);
+        assert_eq!(popped, composer_success(app.theme));
+        assert_eq!(hovered_unpopped, composer_focus(app.theme));
+        assert_ne!(popped, hovered_unpopped);
+
+        // Attention alone: the unpopped warning colour differs from popped.
+        app.worker_tile_hover = None;
+        let buffer = render(&mut app, 90, 24);
+        let areas = app.worker_tile_areas.clone();
+        assert_eq!(
+            tile_border_color(&buffer, areas[0].0),
+            composer_success(app.theme)
+        );
+        assert_eq!(
+            tile_border_color(&buffer, areas[1].0),
+            composer_warn(app.theme)
+        );
+        assert_ne!(
+            tile_border_color(&buffer, areas[0].0),
+            tile_border_color(&buffer, areas[1].0)
+        );
     }
 }
 
