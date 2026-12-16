@@ -308,7 +308,11 @@ impl App {
                 height: (strip as u16).min(inner.height.saturating_sub(draft_area.height)),
                 ..inner
             };
-            let label = attachment_label(&self.pending_images, strip_area.width as usize);
+            let label = attachment_label(
+                &self.pending_images,
+                &self.input.text(),
+                strip_area.width as usize,
+            );
             frame.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     label,
@@ -322,7 +326,9 @@ impl App {
             // The placeholder above already names the file, so a terminal
             // without a graphics protocol loses nothing.
             if strip_area.height > 1 && crate::tui::math_image::enabled() {
-                if let Some(path) = self.pending_images.first() {
+                let text = self.input.text();
+                let index = attachment_preview_index(&self.pending_images, &text);
+                if let Some(path) = self.pending_images.get(index) {
                     let slot = Rect {
                         y: strip_area.y.saturating_add(1),
                         height: strip_area.height.saturating_sub(1),
@@ -561,8 +567,14 @@ impl App {
                     Style::default().fg(muted).bg(panel),
                 ));
             }
+            let placeholders = event::image_placeholders(&self.input.text()).len();
+            let count = if placeholders > 0 {
+                placeholders
+            } else {
+                self.pending_images.len()
+            };
             spans.push(Span::styled(
-                format!("{} img", self.pending_images.len()),
+                format!("{count} img"),
                 Style::default().fg(warn).bg(panel),
             ));
         }

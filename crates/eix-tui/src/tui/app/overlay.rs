@@ -1280,17 +1280,15 @@ impl App {
                 };
                 if !values.is_empty() {
                     self.picker = None;
+                    let mut added = 0;
                     for value in &values {
                         if !self.pending_images.contains(value) {
                             self.pending_images.push(value.clone());
+                            added += 1;
                         }
                     }
-                    let text = values
-                        .iter()
-                        .map(|value| format!("@{value}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    self.insert_prompt(&text);
+                    self.insert_image_placeholders(added);
+                    self.focus = Focus::Input;
                     self.status = format!(
                         "attached {} image(s) for the next prompt",
                         self.pending_images.len()

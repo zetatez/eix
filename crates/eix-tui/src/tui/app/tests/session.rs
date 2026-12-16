@@ -609,17 +609,59 @@ fn attachment_label_names_the_file_and_stays_inside_the_strip() {
     std::fs::write(&file, vec![0u8; 2_048]).unwrap();
     let path = file.to_string_lossy().into_owned();
 
-    assert_eq!(attachment_label(&[], 40), "");
-    let label = attachment_label(std::slice::from_ref(&path), 40);
-    assert!(label.contains("[image]"), "{label}");
+    assert_eq!(attachment_label(&[], "", 40), "");
+    // A draft with no placeholder keeps the bare tag.
+    let label = attachment_label(std::slice::from_ref(&path), "", 40);
+    assert!(label.starts_with("[image] "), "{label}");
     assert!(label.contains("paste-1790.png"), "{label}");
     assert!(label.contains("2.0 KiB"), "{label}");
+    // With a placeholder in the draft the tag names the real `[image N]`.
+    let numbered = attachment_label(std::slice::from_ref(&path), "[image 1]", 40);
+    assert!(numbered.starts_with("[image 1] "), "{numbered}");
     // Several images are numbered so the strip says which one it previews.
-    let many = attachment_label(&[path.clone(), path.clone()], 40);
-    assert!(many.contains("[image 1/2]"), "{many}");
+    let many = attachment_label(&[path.clone(), path.clone()], "[image 1] [image 2]", 40);
+    assert!(many.starts_with("[image 1/2] "), "{many}");
     // A long name is cut instead of running into the border.
-    let narrow = attachment_label(std::slice::from_ref(&path), 12);
+    let narrow = attachment_label(std::slice::from_ref(&path), "", 12);
     assert!(narrow.chars().count() <= 12, "{narrow}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn attachment_label_follows_the_placeholders_left_in_the_draft() {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-strip-number-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let first = dir.join("a.png").to_string_lossy().into_owned();
+    let second = dir.join("b.png").to_string_lossy().into_owned();
+    let two = vec![first.clone(), second.clone()];
+
+    // `[image 1]` and `[image 2]` in the draft: the strip previews image 1.
+    let label = attachment_label(&two, "[image 1] [image 2]", 60);
+    assert!(
+        label.starts_with("[image 1/2] a.png"),
+        "two placeholders keep 1/2: {label}"
+    );
+
+    // Deleting `[image 1]` leaves only `[image 2]`: the strip must not claim
+    // `[image 1]` any more.
+    let label = attachment_label(&two, "keep [image 2]", 60);
+    assert!(
+        label.starts_with("[image 2] b.png"),
+        "deleted placeholder 1 must move the tag to 2: {label}"
+    );
+    assert!(!label.contains("[image 1"), "{label}");
+
+    // Deleting `[image 2]` instead leaves `[image 1]` and drops the count.
+    let label = attachment_label(&two, "keep [image 1]", 60);
+    assert!(label.starts_with("[image 1] a.png"), "{label}");
+    assert!(!label.contains("/2]"), "{label}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

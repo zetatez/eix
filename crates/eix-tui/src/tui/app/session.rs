@@ -522,6 +522,10 @@ impl App {
             return;
         }
         let images = std::mem::take(&mut self.pending_images);
+        // A draft can delete an `[image N]` placeholder with normal editing;
+        // only the attachments its text still names travel with the prompt.
+        // Without any placeholder every attachment is sent, as before.
+        let images = event::referenced_images(&text, images);
         if !images.is_empty()
             && self
                 .focused_session_id()

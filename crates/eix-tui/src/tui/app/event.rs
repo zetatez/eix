@@ -3,6 +3,41 @@
 use super::*;
 use crate::tui::glyphs;
 
+/// Every 1-based image index named by an `[image N]` placeholder in `text`,
+/// in first-seen order and without duplicates.
+pub(super) fn image_placeholders(text: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("[image ") {
+        let after = &rest[start + "[image ".len()..];
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        if let Ok(index) = after[..end].trim().parse::<usize>() {
+            if index > 0 && !out.contains(&index) {
+                out.push(index);
+            }
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+/// Keep the attachments a draft still references by `[image N]`, in index
+/// order. A draft with no placeholder keeps every attachment: images attached
+/// before placeholders existed must still send.
+pub(super) fn referenced_images(text: &str, images: Vec<String>) -> Vec<String> {
+    let mut indices = image_placeholders(text);
+    if indices.is_empty() {
+        return images;
+    }
+    indices.sort_unstable();
+    indices
+        .into_iter()
+        .filter_map(|index| images.get(index - 1).cloned())
+        .collect()
+}
+
 /// Pasted screenshots are copies, not documents: drop stale ones so the spill
 /// directory tracks recent work instead of growing forever. Anything still
 /// attached to a prompt survives, however old it is: deleting a file a queued
@@ -134,11 +169,14 @@ impl App {
             .map(|view| view.session.cwd.clone())
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         if let Some(paths) = parse_image_paths(text, &cwd) {
+            let mut added = 0;
             for path in paths {
                 if !self.pending_images.contains(&path) {
                     self.pending_images.push(path);
+                    added += 1;
                 }
             }
+            self.insert_image_placeholders(added);
             self.status = format!(
                 "attached {} image(s) for the next prompt · Backspace removes",
                 self.pending_images.len()
@@ -229,14 +267,42 @@ impl App {
         let mut referenced = self.pending_images.clone();
         referenced.extend(self.inflight_images.iter().cloned());
         prune_pasted_images(&self.pasted_dir, std::path::Path::new(&path), &referenced);
+        let mut added = false;
         if !self.pending_images.contains(&path) {
             self.pending_images.push(path);
+            added = true;
+        }
+        if added {
+            self.insert_image_placeholders(1);
         }
         self.status = format!(
             "pasted image · {} image(s) for the next prompt · Backspace removes",
             self.pending_images.len()
         );
         Ok(())
+    }
+
+    /// The next free `[image N]` number: one past the largest placeholder the
+    /// draft already contains, or 1 for an empty draft.
+    pub(super) fn next_image_index(&self) -> usize {
+        image_placeholders(&self.input.text())
+            .into_iter()
+            .max()
+            .unwrap_or(0)
+            + 1
+    }
+
+    /// Insert one placeholder per newly attached image at the prompt cursor,
+    /// space-separated so several pasted images read as one run.
+    pub(super) fn insert_image_placeholders(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let start = self.next_image_index();
+        let placeholders: Vec<String> = (0..count)
+            .map(|offset| format!("[image {}]", start + offset))
+            .collect();
+        self.input.insert_text(&placeholders.join(" "));
     }
 
     /// Drop the image the attachment strip is showing, so the thumbnail and the

@@ -56,12 +56,12 @@ fn clipboard_paste_prefers_images_then_falls_back_to_text() {
         Some("copied html".into()),
     );
     assert_eq!(app.pending_images.len(), 1);
-    assert_eq!(app.input.text(), "");
+    assert_eq!(app.input.text(), "[image 1]");
     assert!(app.status.contains("1 image(s)"), "{}", app.status);
 
     // Text alone still pastes as before.
     app.apply_clipboard(None, Some("hello".into()));
-    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.input.text(), "[image 1]hello");
     assert_eq!(app.status, "pasted 5 chars");
     assert_eq!(app.pending_images.len(), 1);
 
@@ -74,7 +74,7 @@ fn clipboard_paste_prefers_images_then_falls_back_to_text() {
     // shown rather than silently pasting whatever text happened to ride along.
     app.apply_clipboard(Some(b"<html></html>".to_vec()), Some("fallback".into()));
     assert_eq!(app.pending_images.len(), 1);
-    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.input.text(), "[image 1]hello");
     assert!(
         app.status.contains("PNG, JPEG, GIF or WebP"),
         "{}",
@@ -214,12 +214,12 @@ fn normal_paste_takes_clipboard_images_then_text() {
         true,
     ));
     assert_eq!(app.pending_images.len(), 1);
-    assert_eq!(app.input.text(), "");
+    assert_eq!(app.input.text(), "[image 1]");
     assert!(app.status.contains("1 image(s)"), "{}", app.status);
 
     // Text alone pastes like a yank in normal mode.
     assert!(app.apply_clipboard_normal(None, Some("hello".into()), true));
-    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.input.text(), "[image 1]hello");
     assert_eq!(app.status, "pasted 5 chars");
 
     // Bytes that are not an image are refused, but they still consumed the key.
@@ -233,7 +233,7 @@ fn normal_paste_takes_clipboard_images_then_text() {
 
     // An empty clipboard leaves `p` to Vim's own register handling.
     assert!(!app.apply_clipboard_normal(None, None, true));
-    assert_eq!(app.input.text(), "hello");
+    assert_eq!(app.input.text(), "[image 1]hello");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -350,4 +350,159 @@ fn pasted_images_show_inside_the_prompt() {
     let cleared = render_text(&mut app, 80, 24);
     assert!(!cleared.contains("paste-4242.png"), "{cleared}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn placeholder_dir(label: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "eix-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn pasting_images_inserts_numbered_placeholders() {
+    let dir = placeholder_dir("placeholder-numbered");
+    let mut app = app_with_panes(&["s1"]);
+    app.pasted_dir = dir.clone();
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+
+    app.attach_clipboard_image(b"\x89PNG\r\n\x1a\nbytes")
+        .expect("first image attaches");
+    assert_eq!(app.input.text(), "[image 1]");
+    assert_eq!(app.pending_images.len(), 1);
+    assert_eq!(app.next_image_index(), 2);
+
+    app.attach_clipboard_image(&[0xff, 0xd8, 0xff, 0xe0, 0x01])
+        .expect("second image attaches");
+    assert!(
+        app.input.text().contains("[image 1]"),
+        "{}",
+        app.input.text()
+    );
+    assert!(
+        app.input.text().contains("[image 2]"),
+        "{}",
+        app.input.text()
+    );
+    assert_eq!(app.pending_images.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pasting_several_image_paths_numbers_them_in_order() {
+    let dir = placeholder_dir("placeholder-multi");
+    for name in ["one.png", "two.jpg", "three.gif"] {
+        std::fs::write(dir.join(name), b"bytes").unwrap();
+    }
+    let mut app = app_with_panes(&["s1"]);
+    app.views[0].session.cwd = dir.clone();
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+
+    app.handle_paste("one.png\ntwo.jpg\nthree.gif");
+
+    assert_eq!(app.input.text(), "[image 1] [image 2] [image 3]");
+    assert_eq!(app.pending_images.len(), 3);
+    assert_eq!(app.next_image_index(), 4);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submitting_keeps_only_the_images_the_text_still_names() {
+    let dir = placeholder_dir("placeholder-submit");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.pasted_dir = dir.clone();
+    app.pending_images = vec![
+        dir.join("a.png").to_string_lossy().into_owned(),
+        dir.join("b.png").to_string_lossy().into_owned(),
+    ];
+    // Text before, between and after the placeholders survives untouched.
+    app.input
+        .set_text("before [image 1] middle [image 2] after");
+    app.submit(&tx);
+
+    let Some(Command::Submit {
+        session_id,
+        text,
+        images,
+    }) = find_command(&mut rx, |command| matches!(command, Command::Submit { .. }))
+    else {
+        panic!("expected a submit");
+    };
+    assert_eq!(session_id, "s1");
+    assert_eq!(text, "before [image 1] middle [image 2] after");
+    assert_eq!(images.len(), 2);
+    assert_eq!(images[0], dir.join("a.png").to_string_lossy());
+    assert_eq!(images[1], dir.join("b.png").to_string_lossy());
+
+    // Once the daemon accepts it, the draft and the attachments are gone.
+    app.submitted(SubmitResult {
+        session: app.views[0].session.clone(),
+        turn_id: "t1".into(),
+        queued: false,
+    });
+    assert!(app.input.is_empty(), "{}", app.input.text());
+    assert!(app.pending_images.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn deleting_a_placeholder_drops_only_that_image() {
+    let dir = placeholder_dir("placeholder-delete");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.pasted_dir = dir.clone();
+    app.pending_images = vec![
+        dir.join("a.png").to_string_lossy().into_owned(),
+        dir.join("b.png").to_string_lossy().into_owned(),
+    ];
+    // The first placeholder was edited away; only `[image 2]` remains.
+    app.input.set_text("keep [image 2]");
+    app.submit(&tx);
+
+    let Some(Command::Submit { text, images, .. }) =
+        find_command(&mut rx, |command| matches!(command, Command::Submit { .. }))
+    else {
+        panic!("expected a submit");
+    };
+    assert_eq!(text, "keep [image 2]");
+    assert_eq!(
+        images,
+        vec![dir.join("b.png").to_string_lossy().into_owned()]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submitting_attachments_without_placeholders_keeps_the_old_behavior() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.pending_images = vec!["/spill/a.png".into(), "/spill/b.png".into()];
+    app.input.set_text("plain prompt");
+    app.submit(&tx);
+
+    let Some(Command::Submit { text, images, .. }) =
+        find_command(&mut rx, |command| matches!(command, Command::Submit { .. }))
+    else {
+        panic!("expected a submit");
+    };
+    assert_eq!(text, "plain prompt");
+    assert_eq!(
+        images,
+        vec!["/spill/a.png".to_string(), "/spill/b.png".to_string()]
+    );
 }

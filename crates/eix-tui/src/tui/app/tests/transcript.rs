@@ -1000,13 +1000,49 @@ fn image_picker_searches_and_attaches_at_path() {
     );
     assert_eq!(app.picker.as_ref().unwrap().items.len(), 2);
 
-    // Typing filters locally; Enter attaches the row and inserts `@path`.
+    // Typing filters locally; Enter attaches the row and inserts `[image 1]`.
     app.picker.as_mut().unwrap().query = "two".into();
     assert_eq!(app.filtered_items().len(), 1);
     app.handle_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert!(app.picker.is_none());
-    assert_eq!(app.input.text(), "@shots/two.jpg");
+    assert_eq!(app.input.text(), "[image 1]");
     assert_eq!(app.pending_images, vec!["shots/two.jpg".to_string()]);
+}
+
+#[test]
+fn the_image_picker_submits_only_the_images_the_placeholders_name() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    assert!(app.handle_command_text("/image", &tx, true));
+    app.handle_event(
+        Event::PickerData {
+            kind: eix_core::KIND_IMAGES.into(),
+            items: vec![
+                PickerItem::new("shots/one.png"),
+                PickerItem::new("shots/two.jpg"),
+            ],
+            query: None,
+        },
+        &tx,
+    );
+    // Pick both images: the draft gains `[image 1] [image 2]`.
+    app.picker.as_mut().unwrap().marks =
+        vec!["shots/one.png".to_string(), "shots/two.jpg".to_string()];
+    app.handle_picker_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(app.input.text(), "[image 1] [image 2]");
+    assert_eq!(app.pending_images.len(), 2);
+
+    // Drop `[image 1]` by editing: only the second image rides along.
+    app.input.set_text("keep [image 2]");
+    app.submit(&tx);
+    let Some(Command::Submit { text, images, .. }) =
+        find_command(&mut rx, |command| matches!(command, Command::Submit { .. }))
+    else {
+        panic!("expected a submit");
+    };
+    assert_eq!(text, "keep [image 2]");
+    assert_eq!(images, vec!["shots/two.jpg".to_string()]);
 }
 
 #[test]
