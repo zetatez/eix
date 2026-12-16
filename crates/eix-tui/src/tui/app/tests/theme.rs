@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::tui::glyphs;
+use crate::tui::theme::Slot;
 
 #[test]
 fn command_palette_ids_are_unique() {
@@ -646,7 +647,7 @@ fn default_theme_keeps_the_prompt_transparent() {
     app.connected = true;
     assert!(app.theme.background.is_none());
     assert_eq!(composer_background(app.theme), Color::Reset);
-    assert_eq!(dialog_background(app.theme), Color::Reset);
+    assert_eq!(dialog_background(app.theme), Slot::OverlayBg.fallback());
 
     let backend = ratatui::backend::TestBackend::new(80, 24);
     let mut terminal = ratatui::Terminal::new(backend).unwrap();
@@ -665,22 +666,87 @@ fn default_theme_keeps_the_prompt_transparent() {
         }
     }
 
-    // Floating overlays also stay transparent; only the selected row may carry
-    // a highlight fill.
+    // Floating pickers paint an opaque surface so the transcript cannot show
+    // through; the pane outside the dialog keeps the terminal canvas.
     app.open_picker(PickerKind::Themes, &tx);
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let dialog = search_dialog_rect(terminal.backend().buffer().area);
     let buffer = terminal.backend().buffer();
+    let overlay_bg = Slot::OverlayBg.fallback();
     assert_eq!(
         buffer[(dialog.x + 2, dialog.y + 1)].bg,
-        Color::Reset,
-        "default picker painted an opaque dialog"
+        overlay_bg,
+        "default picker must paint an opaque dialog"
     );
     assert_eq!(
         buffer[(pane.x + 2, pane.y + 2)].bg,
         Color::Reset,
         "default picker repainted the pane background"
     );
+}
+
+#[test]
+fn picker_frame_is_inset_opaque_and_keeps_all_four_borders() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.connected = true;
+    app.open_picker(PickerKind::Themes, &tx);
+
+    let backend = ratatui::backend::TestBackend::new(100, 30);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let area = buffer.area;
+    let rect = search_dialog_rect(area);
+    let corners = glyphs::border_set();
+
+    // The frame never touches the terminal edge, so no status line or clip can
+    // swallow its corners.
+    assert!(rect.x >= 1 && rect.y >= 1, "{rect:?}");
+    assert!(rect.right() < area.right() && rect.bottom() < area.bottom());
+    // Every cell inside the frame is opaque, including the border and title;
+    // only the selected row may carry its own highlight fill.
+    let overlay_bg = Slot::OverlayBg.fallback();
+    for y in rect.top()..rect.bottom() {
+        for x in rect.left()..rect.right() {
+            assert_ne!(
+                buffer[(x, y)].bg,
+                Color::Reset,
+                "dialog cell ({x}, {y}) is transparent"
+            );
+        }
+    }
+    assert_eq!(buffer[(rect.left(), rect.top())].bg, overlay_bg);
+    assert_eq!(buffer[(rect.right() - 1, rect.bottom() - 1)].bg, overlay_bg);
+    // The title and hint never overwrite the frame itself.
+    assert_eq!(buffer[(rect.left(), rect.top())].symbol(), corners.top_left);
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.top())].symbol(),
+        corners.top_right
+    );
+    assert_eq!(
+        buffer[(rect.left(), rect.bottom() - 1)].symbol(),
+        corners.bottom_left
+    );
+    assert_eq!(
+        buffer[(rect.right() - 1, rect.bottom() - 1)].symbol(),
+        corners.bottom_right
+    );
+    let top: String = (rect.left()..rect.right())
+        .map(|x| buffer[(x, rect.top())].symbol())
+        .collect();
+    assert!(top.contains("colorschemes — live preview (29)"), "{top}");
+    let bottom: String = (rect.left()..rect.right())
+        .map(|x| buffer[(x, rect.bottom() - 1)].symbol())
+        .collect();
+    assert!(bottom.contains(corners.horizontal_bottom), "{bottom}");
+    assert!(!bottom.contains("Enter apply"), "{bottom}");
+    let hint_row: String = (rect.left()..rect.right())
+        .map(|x| buffer[(x, rect.bottom() - 2)].symbol())
+        .collect();
+    assert!(hint_row.contains("Enter apply"), "{hint_row}");
 }
 
 #[test]

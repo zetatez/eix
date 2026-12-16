@@ -1792,7 +1792,10 @@ fn ctrl_r_no_longer_changes_the_interrupt_policy() {
 fn message_action_dialog_fits_its_three_rows() {
     let area = Rect::new(0, 0, 100, 40);
     let compact = search_dialog_rect_fitting(area, 3);
-    assert_eq!(compact.height, 7, "borders, search line and three rows");
+    assert_eq!(
+        compact.height, 8,
+        "borders, search line, hint and three rows"
+    );
     assert!(compact.height < search_dialog_rect(area).height);
     assert_eq!(compact.width, search_dialog_rect(area).width);
 

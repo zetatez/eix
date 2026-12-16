@@ -190,6 +190,11 @@ pub enum Slot {
     /// Amber for a pending approval, and the cyan that already marks chat mode.
     PromptWarn,
     PromptChat,
+    /// Opaque surface behind floating dialogs and pickers. The default
+    /// `inherit` palette sets neither `background` nor `panel`, so without
+    /// this fallback an overlay would be transparent and let the transcript
+    /// (or a toast) show through its frame.
+    OverlayBg,
 }
 
 impl Slot {
@@ -239,6 +244,7 @@ impl Slot {
             Slot::PromptUnread => "prompt_unread",
             Slot::PromptWarn => "prompt_warn",
             Slot::PromptChat => "prompt_chat",
+            Slot::OverlayBg => "overlay_bg",
         }
     }
 
@@ -272,6 +278,7 @@ impl Slot {
             Slot::PromptUnread => Color::Rgb(245, 169, 127),
             Slot::PromptWarn => Color::Rgb(229, 192, 123),
             Slot::PromptChat => Color::Rgb(137, 220, 235),
+            Slot::OverlayBg => Color::Rgb(24, 26, 32),
         }
     }
 }
@@ -314,7 +321,8 @@ impl Theme {
             | Slot::BadgeInk
             | Slot::BadgeInkLight
             | Slot::PromptUnread
-            | Slot::PromptChat => None,
+            | Slot::PromptChat
+            | Slot::OverlayBg => None,
         }
     }
 

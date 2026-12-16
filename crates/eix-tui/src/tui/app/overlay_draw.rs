@@ -815,14 +815,37 @@ impl App {
         };
         let block = Block::default()
             .borders(Borders::ALL)
+            .border_set(glyphs::border_set())
             .border_style(Style::default().fg(accent).bg(dialog_bg))
             .title_style(Style::default().bg(dialog_bg))
             .style(Style::default().bg(dialog_bg))
-            .title(title)
-            .title_bottom(format!(" {hint} "));
+            .title(title);
         let inner = block.inner(rect);
         frame.render_widget(block, rect);
-        let body = draw_search_field(frame, inner, &query, accent, preview_text, muted, dialog_bg);
+        // The hint lives on its own row inside the frame: `title_bottom` draws
+        // over the bottom border and a long hint replaces its glyphs.
+        let (body_inner, hint_area) = if inner.height >= 4 {
+            let rows = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).split(inner);
+            (rows[0], Some(rows[1]))
+        } else {
+            (inner, None)
+        };
+        if let Some(hint_area) = hint_area {
+            frame.render_widget(
+                Paragraph::new(truncate(&format!(" {hint} "), hint_area.width as usize))
+                    .style(Style::default().fg(muted).bg(dialog_bg)),
+                hint_area,
+            );
+        }
+        let body = draw_search_field(
+            frame,
+            body_inner,
+            &query,
+            accent,
+            preview_text,
+            muted,
+            dialog_bg,
+        );
         let (list_area, preview_area) = if body.width >= 64 && kind.shows_preview() {
             let list_width = picker_list_width(kind, body.width);
             let columns = Layout::horizontal([Constraint::Length(list_width), Constraint::Min(0)])

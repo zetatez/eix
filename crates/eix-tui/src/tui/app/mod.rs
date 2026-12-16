@@ -6133,13 +6133,21 @@ fn search_dialog_rect_fitting(area: Rect, rows: usize) -> Rect {
 }
 
 fn search_dialog_rect_for(area: Rect, rows: Option<usize>) -> Rect {
-    let width = (area.width as u32 * 8 / 10).max(44).min(area.width as u32) as u16;
+    // Leave at least one cell of margin around the dialog when the screen can
+    // afford it, so the outer border is never flush with the terminal edge
+    // where a status line or a clipped corner could hide it.
+    let max_width = area.width.saturating_sub(2).max(3.min(area.width));
+    let max_height = area.height.saturating_sub(2).max(3.min(area.height));
+    let width = (area.width as u32 * 8 / 10)
+        .max(44)
+        .min(u32::from(max_width)) as u16;
     let mut height = (area.height as u32 * 7 / 10)
         .max(12)
-        .min(area.height as u32) as u16;
+        .min(u32::from(max_height)) as u16;
     if let Some(rows) = rows {
-        // Two borders, the search line and its separator take four rows.
-        let needed = rows.saturating_add(4).min(area.height as usize) as u16;
+        // Two borders, the search line, its separator and the hint row take
+        // five rows.
+        let needed = rows.saturating_add(5).min(max_height as usize) as u16;
         height = height.min(needed);
     }
     centered(area, width, height)
@@ -6372,10 +6380,14 @@ fn composer_background(theme: Theme) -> Color {
 }
 
 /// Background for floating dialogs. Presets may set a full-terminal
-/// background, a panel color, or neither; the default transparent theme falls
-/// back to the terminal background.
+/// background or a panel color; the default `inherit` palette sets neither, so
+/// it falls back to the opaque [`theme::Slot::OverlayBg`] — a dialog must not
+/// let the transcript show through its frame.
 fn dialog_background(theme: Theme) -> Color {
-    theme.background.or(theme.panel).unwrap_or(Color::Reset)
+    theme
+        .background
+        .or(theme.panel)
+        .unwrap_or_else(|| theme.color(theme::Slot::OverlayBg))
 }
 
 fn composer_text(theme: Theme) -> Color {

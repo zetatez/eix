@@ -192,6 +192,12 @@ impl App {
         if area.width < 2 || area.height < 2 {
             return;
         }
+        // A picker is modal: a toast drawn after it would overwrite cells of
+        // its frame. The status that would raise a toast is already suppressed
+        // while a picker is open, so skipping here only keeps stale ones off.
+        if self.picker.is_some() {
+            return;
+        }
         let available = area.width.saturating_sub(2);
         let rows = area.height.saturating_sub(1) as usize;
         for (row, toast) in self.toasts.iter().rev().take(rows).enumerate() {
