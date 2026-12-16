@@ -1845,7 +1845,14 @@ impl App {
                 return;
             };
             picker.set_items(message_action_picker_items());
-            self.status = format!("e{seq}: fork, revert or rewind here");
+            // `revert` and `rewind` are destructive and now lead the list, so
+            // the cursor starts on the one safe action instead of row 0.
+            picker.selected = picker
+                .items
+                .iter()
+                .position(|item| item.value == "fork")
+                .unwrap_or(0);
+            self.status = format!("e{seq}: revert, rewind or fork here");
         } else if kind == PickerKind::RewindScope {
             picker.set_items(rewind_scope_picker_items());
             self.status = "rewind: choose what to restore".into();

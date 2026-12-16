@@ -451,7 +451,7 @@ eix 不内置 Vim/Neovim 前端，也不管理 buffer、窗口或键位。Neovim
 
 | 键 | 行为 |
 | --- | --- |
-| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；协调者顶部的活跃 worker 磁贴显示当前工具与耗时，hover 高亮，点击在新 pane 打开该 session；worker 多到当前 pane 宽度放不下时，在磁贴条上滚动滚轮可左右滑动；滚轮滚动转录 |
+| 鼠标左键 / 右键 / 滚轮 | 聚焦 pane；拖拽选择转录文本并在松开时自动复制（右上角 `Copied N chars`）；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 revert / rewind / fork 菜单（每行可直接点击）；协调者顶部的活跃 worker 磁贴显示当前工具与耗时，hover 高亮，点击在新 pane 打开该 session；worker 多到当前 pane 宽度放不下时，在磁贴条上滚动滚轮可左右滑动；滚轮滚动转录 |
 | `j/k`、`PgUp/PgDn`、`<C-u>` / `<C-f>` / `<C-b>`、`gg/G` | 滚动（`Ctrl-D` 保留给退出） |
 | `/`、`n` / `N` | 搜索 transcript |
 | `za`、`zR` / `zM` | 折叠当前 / 全部 |
@@ -1068,7 +1068,7 @@ TCP/HTTP 端点不会自动拉起本地 daemon。
 
 | 操作 | 功能 |
 | --- | --- |
-| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 fork / revert / rewind 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session（磁贴显示当前工具与耗时并支持 hover 高亮）；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
+| 左键 / 右键点击 | 聚焦 pane；点击 `Thinking` / 工具块折叠或展开；点击用户消息打开 revert / rewind / fork 菜单（每行可直接点击）；点击协调者顶部活跃 worker 磁贴在新 pane 打开该 session（磁贴显示当前工具与耗时并支持 hover 高亮）；点击 subagent 卡片打开子 session；点击子 session 底部 `← parent agent` 返回 |
 | 拖拽选择 | 复制转录文本，右上角显示 `Copied N chars` |
 | 滚轮 | 滚动转录；在协调者 worker 磁贴条上滚动时，worker 超出当前 pane 宽度则左右滑动磁贴 |
 
@@ -1787,7 +1787,7 @@ pin 的 session；`config.reload` 保留覆盖，daemon 重启或 `model.use` �
 | 领域 | 已落地 |
 | --- | --- |
 | 内核与协议 | `eixd` daemon（SQLite 事件日志、attach / detach、广播、被 `eix` 自动拉起）；OpenAI 兼容流式（SSE / 取消 / 错误）；按连接订阅过滤（`session.subscribe`）；TCP + token 远程 attach |
-| TUI 与输入层 | 多 pane 自动平铺与焦点切换；自研 Vim 输入框（normal / insert / visual、motion + operator + count、undo、复制到剪贴板）；转录 Markdown / 公式 / 图片渲染，选择即复制、块折叠、`gf` / `gx`、fork / revert / rewind 菜单；统一 picker（sessions / files / grep / git / worktrees / branches / images / context）；草稿持久化、`@` 补全、自适应高度；attention 与通知；`[theme]` 与可配置键位；内嵌面板 `/stats`（`<Space>w`）、`/context`、`/timeline`、`/doctor` |
+| TUI 与输入层 | 多 pane 自动平铺与焦点切换；自研 Vim 输入框（normal / insert / visual、motion + operator + count、undo、复制到剪贴板）；转录 Markdown / 公式 / 图片渲染，选择即复制、块折叠、`gf` / `gx`、revert / rewind / fork 菜单；统一 picker（sessions / files / grep / git / worktrees / branches / images / context）；草稿持久化、`@` 补全、自适应高度；attention 与通知；`[theme]` 与可配置键位；内嵌面板 `/stats`（`<Space>w`）、`/context`、`/timeline`、`/doctor` |
 | 工具、沙箱与审批 | 工具面收敛为 `apply_patch` + `exec_command` + `write_stdin` / `view_image` / `update_plan` / `web_fetch` / `web_search`；workspace 沙箱（`..` / symlink 拒绝、bubblewrap）；审批门禁（mode × rules、风险分析、`auto` 分类器、deny 优先）；side-by-side diff 审批、hunk 勾选、编辑 / 打开 / 拒绝；staging store；执行前快照、写入后 formatter、prompt `!<cmd>` |
 | Session 与上下文 | 五种执行模式；sector 预算与 token 记账、AGENTS.md 注入、自动 drop / pin / compact；fork / rewind / revert / redo 与工作区回滚；git worktree；集成队列（rebase → 测试 → ff merge）；session archive / delete / export / import / timeline / undo / redo；`request_user_input` |
 | 项目与协调者 | `projects` 表与会话归属（`sessions.project_id`，可空，缺省行为不变）；项目根解析（git 归主仓、非 git 目录自身，不向上寻找）；建 session 自动创建只读协调者（Plan 模式、全局列表隐藏）；`project.list` / `project.coordinator` / `project.inbox`（待审批与提问的只读投影，处理复用 `approval.respond` / `input.respond`）；`RiskAssessment::is_read_only` 供并发判定；`.eix/PROJECT.md` 按项目根注入（worktree 内 session 同样生效，`.eix/project.toml` 待做）。设计见 `DESIGN-projects.md` |

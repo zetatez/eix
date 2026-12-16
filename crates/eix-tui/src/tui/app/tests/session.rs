@@ -1343,7 +1343,7 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
 
     // Fork opens the new pane without touching the original conversation.
     click_transcript_line(&mut app, request_line, &tx);
-    app.picker.as_mut().unwrap().selected = 0;
+    app.picker.as_mut().unwrap().selected = 2;
     app.picker_enter(PickerKind::MessageActions, &tx);
     let sent = drain_commands(&mut rx);
     assert!(
@@ -1363,7 +1363,7 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
     // `revert` runs immediately for the clicked turn: the message action
     // already identified the target, so no confirmation picker is shown.
     click_transcript_line(&mut app, request_line, &tx);
-    app.picker.as_mut().unwrap().selected = 1;
+    app.picker.as_mut().unwrap().selected = 0;
     app.picker_enter(PickerKind::MessageActions, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
@@ -1377,7 +1377,7 @@ fn user_message_actions_fork_and_rewind_at_the_clicked_turn() {
 
     // Rewind hides the message and everything after it, and restores files.
     click_transcript_line(&mut app, request_line, &tx);
-    app.picker.as_mut().unwrap().selected = 2;
+    app.picker.as_mut().unwrap().selected = 1;
     app.picker_enter(PickerKind::MessageActions, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,

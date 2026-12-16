@@ -1691,7 +1691,7 @@ impl PickerKind {
             Self::Tasks => "tasks — routed work in this project",
             Self::Plugin => "plugin picker",
             Self::Fork => "fork — pick a user message",
-            Self::MessageActions => "message — fork, revert or rewind here",
+            Self::MessageActions => "message — revert, rewind or fork here",
             Self::Effort => "effort — reasoning level",
             Self::Interrupt => "interrupt — when the agent may interrupt you",
             Self::Editor => "editor — prompt key map",
@@ -3367,7 +3367,6 @@ fn rewind_scope_picker_items() -> Vec<PickerItem> {
 /// checkpoint: every action rolls back to the state before it was sent.
 fn message_action_picker_items() -> Vec<PickerItem> {
     [
-        ("fork", "fork", "copy the history before it into a new pane"),
         (
             "revert",
             "revert",
@@ -3378,6 +3377,7 @@ fn message_action_picker_items() -> Vec<PickerItem> {
             "rewind",
             "roll the conversation and files back to here",
         ),
+        ("fork", "fork", "copy the history before it into a new pane"),
     ]
     .into_iter()
     .map(|(value, label, detail)| PickerItem::new(value).with_label(label).with_detail(detail))
@@ -4736,7 +4736,7 @@ const HELP_SECTIONS: &[HelpSection] = &[
             },
             HelpEntry {
                 key: "mouse",
-                description: "click folds Thinking / tool blocks; left or right click your own message to fork, revert or rewind (rows are clickable); click a subagent card to open it; click ← parent agent in a child to return; wheel scrolls",
+                description: "click folds Thinking / tool blocks; left or right click your own message to revert, rewind or fork (rows are clickable); click a subagent card to open it; click ← parent agent in a child to return; wheel scrolls",
             },
         ],
     },
