@@ -6472,6 +6472,20 @@ fn composer_focus(theme: Theme) -> Color {
     theme.slot_color(theme::Slot::PromptAccent, theme::depth())
 }
 
+/// Frame colour for a focused pane or its title.
+///
+/// `inherit` leaves `PromptAccent` on the terminal foreground (`Reset`), so a
+/// pane drawn with it has no visible divider or outer frame. Fall back to the
+/// semantic accent in that case; presets keep their own accent hue.
+fn composer_frame(theme: Theme) -> Color {
+    let focus = composer_focus(theme);
+    if focus == Color::Reset {
+        theme.slot_color(theme::Slot::Accent, theme::depth())
+    } else {
+        focus
+    }
+}
+
 fn composer_warn(theme: Theme) -> Color {
     theme.slot_color(theme::Slot::PromptWarn, theme::depth())
 }

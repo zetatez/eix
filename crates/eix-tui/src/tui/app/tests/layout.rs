@@ -109,8 +109,23 @@ fn focused_pane_border_uses_the_accent_color() {
 
     assert_eq!(
         focused.fg,
-        composer_focus(app.theme),
-        "shared focused pane border should be brighter"
+        composer_frame(app.theme),
+        "shared focused pane border should fall back to the semantic accent"
+    );
+    assert_eq!(
+        focused.fg,
+        Color::Rgb(122, 162, 247),
+        "inherit has no preset accent, so the frame takes Slot::Accent"
+    );
+    assert_ne!(
+        focused.fg,
+        Color::Reset,
+        "the focused frame must be visible"
+    );
+    assert_ne!(
+        focused.fg,
+        composer_pane_border(app.theme),
+        "focused and unfocused borders must differ"
     );
     assert_eq!(
         focused.symbol(),
@@ -135,6 +150,13 @@ fn focused_pane_border_uses_the_accent_color() {
         composer_pane_border(app.theme),
         "inactive pane border should stay muted"
     );
+    assert_eq!(inactive.fg, Color::DarkGray);
+    assert_eq!(composer_frame(app.theme), Color::Rgb(122, 162, 247));
+    assert_ne!(
+        focused.fg, inactive.fg,
+        "focused and inactive frames differ"
+    );
+    assert_ne!(focused.fg, Color::Reset);
     assert_eq!(inactive.symbol(), "│");
 
     let focused_name = (left.x..left.x + left.width)
@@ -147,7 +169,7 @@ fn focused_pane_border_uses_the_accent_color() {
     );
     assert_eq!(
         focused_name.fg,
-        composer_focus(app.theme),
+        composer_frame(app.theme),
         "the title should keep its accent color"
     );
 
@@ -2242,4 +2264,130 @@ fn composer_fits_a_tiny_terminal() {
     assert_eq!(buffer[(1, 4)].bg, Color::Rgb(30, 30, 30));
     let row: String = (0..20).map(|x| buffer[(x, 4)].symbol()).collect();
     assert!(row.contains("hi"), "{row}");
+}
+
+/// Two panes under the default `inherit` palette and the default `Buttom`
+/// layout: the separator between them is the focused lower pane's top frame,
+/// drawn in the semantic accent fallback rather than `Reset`; the terminal
+/// edge stays a visible muted frame.
+#[test]
+fn pane_separator_is_visible_in_the_inherit_theme() {
+    let mut app = app_with_panes(&["a", "b"]);
+    assert_eq!(app.layout, PaneLayout::Buttom);
+    assert_eq!(composer_frame(app.theme), Color::Rgb(122, 162, 247));
+    let buffer = frame_buffer(&mut app, 80, 20);
+    let lower = app.pane_areas[0];
+    let upper = app.pane_areas[1];
+    assert!(lower.y > upper.y, "Buttom stacks the focused master below");
+
+    // Horizontal separator: the lower pane's rounded top border.
+    let sep_row = lower.y;
+    assert_eq!(buffer[(lower.x, sep_row)].symbol(), "╭");
+    let sep_col = (lower.x..lower.x + lower.width)
+        .find(|x| buffer[(*x, sep_row)].symbol() == "┈")
+        .expect("horizontal separator glyph");
+    assert_eq!(buffer[(sep_col, sep_row)].fg, Color::Rgb(122, 162, 247));
+    assert_ne!(buffer[(sep_col, sep_row)].fg, Color::Reset);
+    // The unfocused pane keeps its muted frame.
+    assert_eq!(
+        buffer[(upper.x, upper.y + 1)].fg,
+        composer_pane_border(app.theme)
+    );
+    assert_eq!(buffer[(upper.x, upper.y + 1)].fg, Color::DarkGray);
+    assert_eq!(buffer[(upper.x, upper.y + 1)].symbol(), "│");
+    // Terminal-edge frame is visible (never Reset).
+    assert_eq!(buffer[(0, upper.y)].symbol(), "┌");
+    assert_eq!(buffer[(0, upper.y)].fg, composer_outer_border(app.theme));
+    assert_ne!(buffer[(0, upper.y)].fg, Color::Reset);
+}
+
+/// A single full-height pane has no bottom frame (the composer closes it) and
+/// its terminal-edge frame is deliberately muted by `soften_outer_border`;
+/// its title and frame remain visible (never `Reset`).
+#[test]
+fn single_pane_frame_is_visible_in_the_inherit_theme() {
+    let mut app = app_with_panes(&["a"]);
+    let buffer = frame_buffer(&mut app, 80, 20);
+    let pane = app.pane_areas[0];
+    assert_eq!(buffer[(pane.x, pane.y)].symbol(), "╭");
+    assert_eq!(
+        buffer[(pane.x, pane.y)].fg,
+        composer_outer_border(app.theme)
+    );
+    assert_ne!(buffer[(pane.x, pane.y)].fg, Color::Reset);
+    assert_eq!(buffer[(pane.x + pane.width - 1, pane.y)].symbol(), "╮");
+    assert_eq!(buffer[(pane.x, pane.y + 1)].symbol(), "┊");
+    let title = (pane.x..pane.x + pane.width)
+        .map(|x| &buffer[(x, pane.y)])
+        .find(|cell| cell.symbol() == "a")
+        .expect("pane title");
+    assert_eq!(title.fg, composer_frame(app.theme));
+    assert_eq!(title.fg, Color::Rgb(122, 162, 247));
+}
+
+/// Presets keep their own accent hue on the focused pane frame and title.
+#[test]
+fn pane_separator_follows_the_preset_accent() {
+    for (preset, accent) in [
+        ("light-eix", Color::Rgb(30, 102, 245)),
+        ("dark-github", Color::Rgb(210, 168, 255)),
+    ] {
+        let mut app = app_with_panes(&["a", "b"]);
+        app.theme = Theme::from_config(&eix_core::ThemeConfig {
+            preset: Some(preset.into()),
+            ..Default::default()
+        });
+        app.layout = PaneLayout::Fibonacci;
+        assert_eq!(composer_frame(app.theme), accent, "{preset}");
+        assert_ne!(accent, Color::Reset, "{preset}");
+        let buffer = frame_buffer(&mut app, 80, 20);
+        let left = app.pane_areas[0];
+        let right = app.pane_areas[1];
+        let shared = &buffer[(left.x + left.width - 1, left.y + 2)];
+        assert_eq!(shared.symbol(), "┊", "{preset}");
+        assert_eq!(shared.fg, accent, "{preset}");
+        // The right pane's only frame sits on the terminal edge, so it is the
+        // muted outer frame (still visible, and not the focused accent).
+        assert_eq!(
+            buffer[(right.x + right.width - 1, right.y + 2)].fg,
+            composer_outer_border(app.theme),
+            "{preset}"
+        );
+        assert_ne!(buffer[(right.x + right.width - 1, right.y + 2)].fg, accent);
+        assert_ne!(
+            buffer[(right.x + right.width - 1, right.y + 2)].fg,
+            Color::Reset
+        );
+    }
+}
+
+/// `NO_COLOR` keeps the box glyphs (`┊`/`┈`/`╭`) as the only frame signal.
+#[test]
+fn pane_separator_keeps_its_glyphs_without_colour() {
+    let mut app = app_with_panes(&["a", "b"]);
+    app.layout = PaneLayout::Fibonacci;
+    let buffer = crate::tui::theme::with_depth(crate::tui::theme::Depth::Plain, || {
+        frame_buffer(&mut app, 80, 20)
+    });
+    let left = app.pane_areas[0];
+    let shared = &buffer[(left.x + left.width - 1, left.y + 2)];
+    assert_eq!(shared.symbol(), "┊");
+    assert_eq!(shared.fg, Color::Reset);
+    let row: String = (0..80).map(|x| buffer[(x, left.y + 2)].symbol()).collect();
+    assert!(row.contains('┊') && row.contains('│'), "{row}");
+}
+
+/// A 20×10 terminal still renders two panes without panicking, with the frame
+/// glyphs inside the screen.
+#[test]
+fn tiny_terminal_keeps_pane_frames_on_screen() {
+    let mut app = app_with_panes(&["a", "b"]);
+    let buffer = frame_buffer(&mut app, 20, 10);
+    let lower = app.pane_areas[0];
+    let upper = app.pane_areas[1];
+    assert_eq!(buffer[(0, 0)].symbol(), "┌");
+    assert_eq!(lower.y + lower.height, 3, "body is three rows tall");
+    assert_eq!(buffer[(lower.x, lower.y)].symbol(), "╭");
+    assert_eq!(upper.y, 0);
+    assert!(lower.y < 10, "the frame stays on screen");
 }

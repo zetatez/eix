@@ -701,12 +701,12 @@ impl App {
             // Only the focused pane gets a colored frame; every other pane
             // melts into the page. Attention and unread state still ride on
             // the status glyph and marker in the title.
-            composer_focus(theme)
+            composer_frame(theme)
         } else {
             composer_pane_border(theme)
         };
         let title_color = if focused {
-            composer_focus(theme)
+            composer_frame(theme)
         } else {
             // Keep the session name readable even though its frame is almost
             // invisible; DIM would sink the muted tone into the background.
