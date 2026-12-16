@@ -1973,13 +1973,62 @@ fn themed_pane_borders_fade_towards_the_page() {
         "the divider should not be text"
     );
     assert!(
-        color_distance(pane, background) < color_distance(composer_border(theme), background) / 2,
-        "the divider should sit much closer to the page than the muted text tone"
+        color_distance(pane, background) < color_distance(composer_border(theme), background),
+        "the divider should stay quieter than the muted text tone"
+    );
+    assert!(
+        color_distance(pane, background) > 0,
+        "the divider must stay visible against the page"
     );
     assert!(
         color_distance(outer, background) < color_distance(pane, background),
         "the terminal edge should fade further than an internal divider"
     );
+    assert!(
+        color_distance(outer, background) > 0,
+        "the outer frame must stay visible against the page"
+    );
+}
+
+/// 256-colour terminals receive indexed slots, but pane and prompt borders are
+/// blended in RGB before quantising so they never collapse back to the page.
+#[test]
+fn themed_borders_stay_visible_at_256_colour_depth() {
+    let theme = Theme::from_config(&eix_core::ThemeConfig {
+        preset: Some("light-eix".into()),
+        ..Default::default()
+    });
+    let background = theme.background.expect("light palette has a page");
+    let distance = |color: Color| {
+        let (red, green, blue) = crate::tui::theme::rgb(color).expect("resolvable colour");
+        let (page_red, page_green, page_blue) =
+            crate::tui::theme::rgb(background).expect("page colour");
+        (i32::from(red) - i32::from(page_red)).abs()
+            + (i32::from(green) - i32::from(page_green)).abs()
+            + (i32::from(blue) - i32::from(page_blue)).abs()
+    };
+    let (pane, outer, focused, blurred) =
+        crate::tui::theme::with_depth(crate::tui::theme::Depth::Ansi256, || {
+            (
+                composer_pane_border(theme),
+                composer_outer_border(theme),
+                composer_input_border(theme, true),
+                composer_input_border(theme, false),
+            )
+        });
+    for border in [pane, outer, focused, blurred] {
+        assert!(
+            matches!(border, Color::Indexed(_)),
+            "256-colour border should be indexed: {border:?}"
+        );
+        assert!(
+            distance(border) > 150,
+            "256-colour border should stay visible against the page: {border:?}"
+        );
+    }
+    assert_ne!(pane, outer);
+    assert_ne!(outer, focused);
+    assert_ne!(focused, background);
 }
 
 #[test]
@@ -2188,14 +2237,14 @@ fn composer_box_is_visible_under_light_and_dark_presets() {
         (
             "light-eix",
             Color::Rgb(252, 253, 253),
-            Color::Rgb(152, 185, 249),
-            Color::Rgb(230, 231, 231),
+            Color::Rgb(63, 125, 246),
+            Color::Rgb(163, 163, 163),
         ),
         (
             "dark-github",
             Color::Rgb(13, 17, 23),
-            Color::Rgb(102, 85, 127),
-            Color::Rgb(33, 38, 45),
+            Color::Rgb(180, 145, 220),
+            Color::Rgb(95, 102, 111),
         ),
     ] {
         let mut app = App::new(None);

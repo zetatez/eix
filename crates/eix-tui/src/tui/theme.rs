@@ -519,6 +519,20 @@ fn indexed_rgb(index: u8) -> (u8, u8, u8) {
     }
 }
 
+/// The RGB channels a colour stands for, including indexed and base ANSI
+/// colours. Blend math resolves both sides to RGB before quantising, so a
+/// 256-colour slot is not mistaken for an unblendable value.
+pub fn rgb(color: Color) -> Option<(u8, u8, u8)> {
+    match color {
+        Color::Rgb(red, green, blue) => Some((red, green, blue)),
+        Color::Indexed(index) => Some(indexed_rgb(index)),
+        base => BASE_256
+            .iter()
+            .find(|(known, _)| *known == base)
+            .map(|(_, index)| indexed_rgb(*index)),
+    }
+}
+
 /// Reduce `color` to what `depth` can show.
 pub fn downgrade(color: Color, depth: Depth) -> Color {
     // `Reset` means "terminal default": quantising it to an index turns a

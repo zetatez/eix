@@ -6472,18 +6472,21 @@ fn composer_focus(theme: Theme) -> Color {
     theme.slot_color(theme::Slot::PromptAccent, theme::depth())
 }
 
-/// Frame colour for a focused pane or its title.
-///
-/// `inherit` leaves `PromptAccent` on the terminal foreground (`Reset`), so a
-/// pane drawn with it has no visible divider or outer frame. Fall back to the
-/// semantic accent in that case; presets keep their own accent hue.
-fn composer_frame(theme: Theme) -> Color {
-    let focus = composer_focus(theme);
+/// Raw accent colour for a focused pane or its title, before depth
+/// quantisation. `inherit` leaves `PromptAccent` on the terminal foreground
+/// (`Reset`), so fall back to the semantic accent in that case.
+fn focus_color(theme: Theme) -> Color {
+    let focus = theme.color(theme::Slot::PromptAccent);
     if focus == Color::Reset {
-        theme.slot_color(theme::Slot::Accent, theme::depth())
+        theme.color(theme::Slot::Accent)
     } else {
         focus
     }
+}
+
+/// Frame colour for a focused pane or its title.
+fn composer_frame(theme: Theme) -> Color {
+    theme::paint_color(focus_color(theme), theme::depth())
 }
 
 fn composer_warn(theme: Theme) -> Color {
@@ -6505,47 +6508,48 @@ fn composer_inactive_border(theme: Theme) -> Color {
 }
 
 /// A quiet seam: the border tone mixed into the page background. `amount` is
-/// how much of the border tone survives, so smaller values fade further.
+/// how much of the border tone survives. Blend in RGB before applying the
+/// terminal depth, otherwise 256-colour slots arrive as indices and collapse
+/// back to the page colour.
 fn seam_color(theme: Theme, amount: f32) -> Color {
     match theme.background {
-        Some(background) => blend_color(background, composer_border(theme), amount),
+        Some(background) => {
+            let border = theme.color(theme::Slot::QuietBorder);
+            let blended = blend_color(background, border, amount);
+            theme::paint_color(blended, theme::depth())
+        }
         None => composer_inactive_border(theme),
     }
 }
 
 /// Border for panes that do not own focus. Internal dividers separate two
 /// transcripts, so they keep slightly more of the border tone than the outer
-/// frame: visible as a seam, never as a drawn line.
+/// frame while staying readable at every colour depth.
 fn composer_pane_border(theme: Theme) -> Color {
-    seam_color(theme, 0.22)
+    seam_color(theme, 0.85)
 }
 
-/// The body's outer edge sits against the terminal itself, so it can fade even
+/// The body's outer edge sits against the terminal itself, so it can fade
 /// further than the dividers between panes.
 fn composer_outer_border(theme: Theme) -> Color {
-    seam_color(theme, 0.08)
+    seam_color(theme, 0.65)
 }
 
 /// Frame for the prompt box. Focus keeps a trace of the accent so the caret's
-/// target is still obvious, but well under full strength; a blurred prompt can
-/// fade further than a pane divider because nothing is being separated.
+/// target is still obvious; a blurred prompt fades further than a pane divider
+/// because nothing is being separated.
 fn composer_input_border(theme: Theme, focused: bool) -> Color {
     if !focused {
-        return seam_color(theme, 0.16);
+        return seam_color(theme, 0.65);
     }
     match theme.background {
-        Some(background) => blend_color(background, composer_focus(theme), 0.45),
-        // `inherit` leaves `PromptAccent` on the terminal foreground (`Reset`),
-        // which paints no visible frame. Fall back to the semantic accent so
-        // the focused box keeps a frame that reads on any terminal.
-        None => {
-            let focus = composer_focus(theme);
-            if focus == Color::Reset {
-                theme.slot_color(theme::Slot::Accent, theme::depth())
-            } else {
-                focus
-            }
+        Some(background) => {
+            let blended = blend_color(background, focus_color(theme), 0.85);
+            theme::paint_color(blended, theme::depth())
         }
+        // `inherit` leaves `PromptAccent` on the terminal foreground (`Reset`),
+        // so fall back to the semantic accent to keep a visible frame.
+        None => composer_frame(theme),
     }
 }
 
@@ -6555,11 +6559,12 @@ fn composer_selection(theme: Theme) -> Color {
     let Some(base) = theme.panel.or(theme.background) else {
         return theme.slot_color(theme::Slot::SelectionBg, theme::depth());
     };
-    blend_color(base, composer_accent(theme), 0.22)
+    let blended = blend_color(base, theme.color(theme::Slot::Accent), 0.22);
+    theme::paint_color(blended, theme::depth())
 }
 
 fn blend_color(base: Color, tint: Color, amount: f32) -> Color {
-    let (Color::Rgb(br, bg, bb), Color::Rgb(tr, tg, tb)) = (base, tint) else {
+    let (Some((br, bg, bb)), Some((tr, tg, tb))) = (theme::rgb(base), theme::rgb(tint)) else {
         return base;
     };
     let mix = |from: u8, to: u8| {
