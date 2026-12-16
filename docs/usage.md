@@ -461,6 +461,10 @@ expansion does not apply, and executable-policy tables (`plugins`, `integration`
 | `[server]`                             | HTTP / TCP listeners and token                                                                                                                   |
 | `[compations]`                         | Compatibility layer for other harnesses' global and project resources                                                                            |
 
+Color depth fallback (`NO_COLOR` / `COLORTERM` / `TERM`) and picking a `[theme] preset` that
+matches the terminal's light or dark background are described in
+[Color depth and terminal background](./config.md#color-depth-and-terminal-background).
+
 `~` is **not expanded** in paths; write an absolute or relative path instead.
 
 Permission rules live under `[tools]`, with the semantics **deny first, then the most specific

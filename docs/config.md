@@ -496,6 +496,56 @@ and `▸` as two cells. Set it when a CJK font renders them double-wide and the 
 and borders look a cell too narrow; the TUI measures and truncates with the same table in either
 mode.
 
+### Color depth and terminal background
+
+Every semantic color is downgraded to what the terminal can show. The depth is resolved from the
+environment once, in this order:
+
+1. `NO_COLOR` set (to any value, even empty) → **plain**: no hue at all, so status is carried by
+   glyphs and words (the spinner, `ok`/`warn`/`fail` in `eix doctor`) rather than color.
+2. `COLORTERM` is `truecolor` or `24bit` → **truecolor**: the preset's RGB values are sent as-is.
+3. `TERM` contains `256color` → **256 colors**: backgrounds and foregrounds are quantized to the
+   nearest xterm-256 index, with neutral greys on the 24-step grey ramp and everything else in the
+   6×6×6 cube.
+4. otherwise → **16 colors**: colors collapse to the nearest of the 16 base ANSI entries, so
+   several semantic slots (diff tints, panels, selection backgrounds) end up sharing a hue and are
+   told apart by glyphs and layout instead.
+
+The depth is read once at startup and cached for the whole run, so changing `NO_COLOR`,
+`COLORTERM` or `TERM` in another shell (or inside tmux) after `eix` started has no effect until
+`eix` is restarted. Over SSH and inside tmux `COLORTERM` is often dropped, which keeps a truecolor
+terminal at 256 or 16 colors. Check what eix sees with:
+
+```sh
+echo "$TERM $COLORTERM"
+```
+
+If `COLORTERM` is empty on a terminal you know is truecolor (kitty, Ghostty, WezTerm, Alacritty,
+foot, iTerm2), export it before starting eix:
+
+```sh
+export COLORTERM=truecolor
+```
+
+`COLORTERM` is not the only way eix recognises truecolor: when it is empty, `TERM` is checked
+against a known-truecolor table — `xterm-kitty`, `xterm-ghostty`, `xterm-direct`, `alacritty` and
+`wezterm`, plus any name ending in `-direct` or `-truecolor` — and those terminals are judged
+truecolor anyway. The full order is `NO_COLOR` → `COLORTERM` → the known terminal table → `TERM`
+containing `256color` → 16 colors, so only a terminal in none of those tables that also lacks
+both variables falls back to the 16-color palette, where every slot is quantized to one of the 16
+base ANSI entries.
+
+A preset sets **both** the page background and the foreground (and the panel, diff and
+inline-code colors derived from them), so pick one that matches the terminal's own light or dark
+setting: `light-*` presets (for example `light-eix`) paint a light page and assume a light
+terminal, `dark-*` presets (for example `dark-eix`) paint a dark page. `preset = "inherit"`
+applies no palette at all: every element keeps the terminal's own foreground and background, the
+prompt has no fill, and the page is transparent. A config that omits `[theme]` or the `preset`
+key resolves to the same `inherit` default, so a fresh config leaves the terminal background
+alone. Both the code default and the shipped `config.tmpl.toml` set `preset = "inherit"`;
+`light-*` and `dark-*` presets are opt-in. If the UI shows a large filled background that clashes
+with your terminal, check `[theme] preset` first and switch to a `dark-*` preset or to `inherit`.
+
 `[layout] enabled` chooses which pane layouts are available and the order `Space l` cycles
 through them. The list is both the enabled set and the walk order; names are matched
 case-insensitively and `_` works in place of `-`. All nine layouts are enabled by default, in
