@@ -8,7 +8,7 @@ pub(super) const CODE_REVIEW: &str = r#"Review the current changes for correctne
 
 Start by running `git diff HEAD --no-color --no-ext-diff` (and `git status --short`). Read the surrounding code when the diff alone is not enough. Do not modify files.
 
-Report findings grouped by severity (blocking, important, nit). For each finding give `path:line`, what is wrong, why it matters, and a concrete fix. If you find nothing, say so explicitly and list what you checked. Focus on: $ARGUMENTS"#;
+Only flag issues introduced or worsened by this change; pre-existing problems are out of scope unless the diff exposes them. Report findings grouped by severity (blocking, important, nit). For each finding give `path:line`, what is wrong, why it matters, and a concrete fix. If you find nothing, say so explicitly and list what you checked plus residual risks. Focus on: $ARGUMENTS"#;
 
 pub(super) const SECURITY_REVIEW: &str = r#"Perform a security review of the current changes.
 
