@@ -6743,9 +6743,9 @@ fn text_line(line: &Line<'static>) -> String {
 /// right-alignment padding.
 fn is_user_bubble_row(text: &str) -> bool {
     let text = text.trim_start();
-    (text.starts_with('╭') && text.contains('╮'))
+    (text.starts_with('┌') && text.contains('┐'))
         || (text.starts_with('│') && text.ends_with('│'))
-        || (text.starts_with('╰') && text.contains('╯'))
+        || (text.starts_with('└') && text.contains('┘'))
 }
 
 fn normalize_selection(selection: &TextSelection) -> ((usize, usize), (usize, usize)) {

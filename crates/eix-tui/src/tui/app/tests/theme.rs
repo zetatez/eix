@@ -863,7 +863,7 @@ fn a_tiny_terminal_never_panics_and_clamps_the_picker_frame() {
     let narrow = render_text(&mut app, 10, 3);
     assert!(narrow.contains("terminal"), "{narrow}");
     assert!(
-        !narrow.contains('╭'),
+        !narrow.contains('┌'),
         "no dialog expected below the threshold: {narrow}"
     );
 
@@ -991,7 +991,7 @@ fn a_running_coordinator_header_keeps_one_cell_between_badge_and_icon() {
     // the separator cell after it. Before the fix the row read ` 1 ⠋◆  lead`,
     // with the spinner sharing an edge with the diamond.
     assert!(
-        text.starts_with("╭ 1 ⠋ ◆ lead "),
+        text.starts_with("┌ 1 ⠋ ◆ lead "),
         "unexpected coordinator title row: {text}"
     );
     let icon = column_of(&buffer, row, "⠋");
@@ -1059,7 +1059,7 @@ fn an_empty_coordinator_name_does_not_collapse_the_icon_onto_the_badge() {
     let (buffer, row) = coordinator_header("", SessionStatus::Running);
     let text = header_row(&buffer, row);
     assert!(
-        text.starts_with("╭ 1 ⠋ ◆ "),
+        text.starts_with("┌ 1 ⠋ ◆ "),
         "an empty name collapsed the header: {text}"
     );
     let icon = column_of(&buffer, row, "⠋");
@@ -1077,7 +1077,7 @@ fn a_cjk_coordinator_name_leaves_the_icon_one_cell_after_its_last_cell() {
     let (buffer, row) = coordinator_header("协调者", SessionStatus::Running);
     let text = header_row(&buffer, row);
     assert!(
-        text.starts_with("╭ 1 ⠋ ◆ 协"),
+        text.starts_with("┌ 1 ⠋ ◆ 协"),
         "the wide name pushed the title out of place: {text}"
     );
     // A double-width name must not move the chrome in front of it, and it must

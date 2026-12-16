@@ -1538,9 +1538,9 @@ fn push_bubble(
     top.push(Span::styled(
         format!(
             "{}{}{}",
-            glyphs::pick("╭", "+"),
+            glyphs::pick("┌", "+"),
             glyphs::repeat_to(glyphs::current().rule, content_width + 2 * BUBBLE_PAD),
-            glyphs::pick("╮", "+"),
+            glyphs::pick("┐", "+"),
         ),
         border,
     ));
@@ -1606,9 +1606,9 @@ fn push_bubble(
     bottom.push(Span::styled(
         format!(
             "{}{}{}",
-            glyphs::pick("╰", "+"),
+            glyphs::pick("└", "+"),
             glyphs::repeat_to(glyphs::current().rule, content_width + 2 * BUBBLE_PAD),
-            glyphs::pick("╯", "+"),
+            glyphs::pick("┘", "+"),
         ),
         border,
     ));
@@ -2569,9 +2569,9 @@ fn subagent_window(
         Line::from(Span::styled(
             format!(
                 "{BODY_INDENT}{}{}{}",
-                glyphs::pick("╭", "+"),
+                glyphs::pick("┌", "+"),
                 glyphs::repeat_to(glyphs::current().rule, box_width.saturating_sub(2)),
-                glyphs::pick("╮", "+"),
+                glyphs::pick("┐", "+"),
             ),
             dim(theme),
         )),
@@ -2606,9 +2606,9 @@ fn subagent_window(
         Line::from(Span::styled(
             format!(
                 "{BODY_INDENT}{}{}{}",
-                glyphs::pick("╰", "+"),
+                glyphs::pick("└", "+"),
                 glyphs::repeat_to(glyphs::current().rule, box_width.saturating_sub(2)),
-                glyphs::pick("╯", "+"),
+                glyphs::pick("┘", "+"),
             ),
             dim(theme),
         )),
@@ -4589,7 +4589,7 @@ mod tests {
         user_message(&mut out, "hello there", &[], 60, theme, None);
         let user = all_text(&out);
         assert!(
-            user.contains('╭') || user.contains('+'),
+            user.contains('┌') || user.contains('+'),
             "no bubble: {user}"
         );
 
@@ -4606,7 +4606,7 @@ mod tests {
         );
         let assistant = all_text(&agent);
         assert!(
-            !assistant.contains('╭') && !assistant.contains('+'),
+            !assistant.contains('┌') && !assistant.contains('+'),
             "the agent turn must not be boxed: {assistant}"
         );
         assert!(assistant.contains("hello there"), "{assistant}");
@@ -5192,7 +5192,7 @@ mod tests {
         );
         assert!(
             rows.iter()
-                .any(|row| row.contains('╭') || row.contains('+')),
+                .any(|row| row.contains('┌') || row.contains('+')),
             "the bubble's top border is missing: {rows:#?}"
         );
 
@@ -5213,7 +5213,7 @@ mod tests {
         );
         assert_eq!(relay_col, BODY_LEFT);
         assert!(
-            !relay_row.contains('╭') && !relay_row.contains('+'),
+            !relay_row.contains('┌') && !relay_row.contains('+'),
             "a relayed report must not reuse the user bubble: {relay_row:?}"
         );
         // And it is not the user's turn for rewind/fork purposes.

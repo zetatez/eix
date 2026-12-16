@@ -70,7 +70,7 @@ fn completed_subagent_shows_only_its_result() {
     assert!(done.contains("↳ parent/scout-1 · done"), "{done}");
     assert!(done.contains("the parser is fine"), "{done}");
     assert!(!done.contains("read src/parser.rs"), "{done}");
-    assert!(!done.contains('╭'), "{done}");
+    assert!(!done.contains('┌'), "{done}");
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn failed_subagent_shows_only_the_error() {
     assert!(rendered.contains("↳ parent/scout-1 · failed"), "{rendered}");
     assert!(rendered.contains("provider exploded"), "{rendered}");
     assert!(!rendered.contains("read src/parser.rs"), "{rendered}");
-    assert!(!rendered.contains('╭'), "{rendered}");
+    assert!(!rendered.contains('┌'), "{rendered}");
 }
 
 #[test]

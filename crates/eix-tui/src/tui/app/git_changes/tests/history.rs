@@ -325,8 +325,8 @@ fn every_band_is_drawn_as_its_own_box() {
         let top: String = (band.x..band.x + band.width)
             .map(|x| buffer[(x, band.y)].symbol())
             .collect();
-        assert!(top.starts_with('╭'), "top-left corner drawn: {top:?}");
-        assert!(top.ends_with('╮'), "top-right corner drawn: {top:?}");
+        assert!(top.starts_with('┌'), "top-left corner drawn: {top:?}");
+        assert!(top.ends_with('┐'), "top-right corner drawn: {top:?}");
         assert_eq!(
             buffer[(band.x, band.y + 1)].symbol(),
             glyphs::current().vrule
@@ -369,7 +369,7 @@ fn confirm_and_filter_are_dialogs_that_never_move_the_bands() {
     let lines: Vec<&str> = screen.lines().collect();
     let title = lines
         .iter()
-        .position(|line| line.contains("╭ confirm"))
+        .position(|line| line.contains("┌ confirm"))
         .unwrap_or_else(|| panic!("a titled dialog: {screen}"));
     assert!(
         screen.contains("Enter confirms"),
@@ -392,7 +392,7 @@ fn confirm_and_filter_are_dialogs_that_never_move_the_bands() {
     let lines: Vec<&str> = screen.lines().collect();
     let title = lines
         .iter()
-        .position(|line| line.contains("╭ filter"))
+        .position(|line| line.contains("┌ filter"))
         .unwrap_or_else(|| panic!("a titled dialog: {screen}"));
     // The dialog's title says what is being typed, so the input row itself
     // carries the text alone: no prompt glyph in front of it.
@@ -408,32 +408,32 @@ fn confirm_and_filter_are_dialogs_that_never_move_the_bands() {
 #[test]
 fn git_input_dialogs_type_without_a_prompt_glyph() {
     let cases: [(GitChangesInputKind, &str, &str); 12] = [
-        (GitChangesInputKind::Commit, "╭ commit", "a subject"),
-        (GitChangesInputKind::Amend, "╭ amend", "a subject"),
-        (GitChangesInputKind::NewBranch, "╭ new branch", "feat/x"),
+        (GitChangesInputKind::Commit, "┌ commit", "a subject"),
+        (GitChangesInputKind::Amend, "┌ amend", "a subject"),
+        (GitChangesInputKind::NewBranch, "┌ new branch", "feat/x"),
         (
             GitChangesInputKind::RenameBranch,
-            "╭ rename branch",
+            "┌ rename branch",
             "feat/y",
         ),
-        (GitChangesInputKind::NewWorktree, "╭ new worktree", "../wt"),
-        (GitChangesInputKind::Stash, "╭ stash", "a message"),
-        (GitChangesInputKind::NewTag, "╭ new tag", "v1.0.0"),
-        (GitChangesInputKind::Reword, "╭ reword", "a subject"),
+        (GitChangesInputKind::NewWorktree, "┌ new worktree", "../wt"),
+        (GitChangesInputKind::Stash, "┌ stash", "a message"),
+        (GitChangesInputKind::NewTag, "┌ new tag", "v1.0.0"),
+        (GitChangesInputKind::Reword, "┌ reword", "a subject"),
         (
             GitChangesInputKind::CheckoutByName,
-            "╭ checkout by name",
+            "┌ checkout by name",
             "main",
         ),
         (
             GitChangesInputKind::SetUpstream,
-            "╭ set upstream",
+            "┌ set upstream",
             "origin/main",
         ),
-        (GitChangesInputKind::PushTag, "╭ push tag", "origin"),
+        (GitChangesInputKind::PushTag, "┌ push tag", "origin"),
         (
             GitChangesInputKind::MoveToNewBranch,
-            "╭ move to a new branch",
+            "┌ move to a new branch",
             "feat/z",
         ),
     ];
@@ -467,7 +467,7 @@ fn git_input_dialogs_type_without_a_prompt_glyph() {
     app.git_changes.input = Some(commit);
     terminal.draw(|frame| app.draw(frame)).unwrap();
     let screen = screen_of(&terminal);
-    assert_no_glyph_before(dialog_row(&screen, "╭ commit", 3), "a description");
+    assert_no_glyph_before(dialog_row(&screen, "┌ commit", 3), "a description");
 }
 
 #[test]
@@ -1259,7 +1259,7 @@ fn the_git_window_opens_a_full_frame_with_no_prompt_box() {
         "the bands own the frame: {screen}"
     );
     assert!(
-        !screen.contains("╭─ prompt"),
+        !screen.contains("┌─ prompt"),
         "no prompt box in the git window: {screen}"
     );
 

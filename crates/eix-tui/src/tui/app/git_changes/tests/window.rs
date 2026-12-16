@@ -51,7 +51,7 @@ fn a_new_branch_name_is_typed_in_a_dialog_over_the_bands() {
     assert!(screen.contains("new branch"), "dialog title: {screen}");
     assert!(screen.contains("Enter creates"), "dialog hint: {screen}");
     assert!(
-        screen.contains("╭ new branch"),
+        screen.contains("┌ new branch"),
         "the dialog is a bordered popup: {screen}"
     );
 }
@@ -554,7 +554,7 @@ fn the_focused_window_looks_different_from_the_background_one() {
     app.focus_git_changes();
     let (live_border, live_edge, live_tab, live_backgrounds) = render(&mut app);
 
-    assert_eq!(live_edge, "┊", "the focused window wears the dashed ring");
+    assert_eq!(live_edge, "│", "the focused window wears the dashed ring");
     assert_eq!(
         quiet_edge,
         glyphs::current().vrule,
@@ -598,7 +598,7 @@ fn the_focused_window_looks_different_from_the_background_one() {
     app.focus_git_changes();
     app.select_panel(Panel::Files);
     let (live_files_edge, corner) = edge_of(&mut app, Section::Top);
-    assert_eq!(corner, "╭", "the band is a box with a rounded corner");
+    assert_eq!(corner, "┌", "the band is a box with a rounded corner");
     let (quiet_branches_edge, _) = edge_of(&mut app, Section::Middle);
     assert_ne!(
         live_files_edge, quiet_branches_edge,

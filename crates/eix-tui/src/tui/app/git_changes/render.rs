@@ -221,7 +221,7 @@ pub(super) fn line_row_line(row: &LineRow, width: usize, theme: Theme) -> Line<'
     ))
 }
 
-/// A band's top border: `╭1 files · submodules ────╮`. The rule fills the rest of
+/// A band's top border: `┌1 files · submodules ────┐`. The rule fills the rest of
 /// the border, so the tab row is set into it rather than sitting on a blank row.
 /// The shown panel is bold while the window has the keys; the cursor below marks
 /// the selection, so the tab itself is never reversed.

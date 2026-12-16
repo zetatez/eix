@@ -319,7 +319,7 @@ fn subagent_card_has_a_fixed_live_window_and_folds() {
     // Five fixed rows between the window borders.
     assert_eq!(rendered.matches("│ ").count(), 5, "{rendered}");
     assert!(
-        rendered.contains('╭') && rendered.contains('╰'),
+        rendered.contains('┌') && rendered.contains('└'),
         "{rendered}"
     );
 
@@ -327,7 +327,7 @@ fn subagent_card_has_a_fixed_live_window_and_folds() {
     let folded = render_transcript(&view, 60);
     assert!(folded.contains("↳ parent/scout-1 · running"), "{folded}");
     assert!(!folded.contains("read src/parser.rs"), "{folded}");
-    assert!(!folded.contains('╭'), "{folded}");
+    assert!(!folded.contains('┌'), "{folded}");
 }
 
 #[test]
@@ -386,9 +386,9 @@ fn user_messages_render_in_a_bubble() {
     let rendered = render_transcript(&view, 40);
     let lines: Vec<&str> = rendered.lines().collect();
     assert_eq!(lines.len(), 3, "{rendered}");
-    assert!(rendered.contains("╭"), "{rendered}");
+    assert!(rendered.contains("┌"), "{rendered}");
     assert!(rendered.contains("│ hi there │"), "{rendered}");
-    assert!(rendered.contains("╰"), "{rendered}");
+    assert!(rendered.contains("└"), "{rendered}");
     assert!(
         lines.iter().all(|line| glyphs::width(line) == 38),
         "{rendered:?}"
@@ -644,7 +644,7 @@ fn transcript_streams_live_thinking_in_a_fixed_window() {
     assert!(short.contains("Thinking…"), "{short}");
     assert!(short.contains("first thought"), "{short}");
     assert!(short.contains("second thought"), "{short}");
-    assert!(!short.contains('╭') && !short.contains('╰'), "{short}");
+    assert!(!short.contains('┌') && !short.contains('└'), "{short}");
     // Twelve fixed timeline rows, each with a rule or node prefix.
     let timeline_rows = short
         .lines()
@@ -1826,7 +1826,7 @@ fn right_aligned_blocks_match_the_left_margin_on_a_wide_pane() {
 
     // The agent's body sits two blank cells in from the left border.
     let agent = find_row("answer");
-    assert_eq!(agent[0], '┊', "expected a bordered pane: {rendered}");
+    assert_eq!(agent[0], '│', "expected a bordered pane: {rendered}");
     assert_eq!(index_of(&agent, "answer"), 3);
     let left_gap = index_of(&agent, "answer") - 1;
 
@@ -1841,7 +1841,7 @@ fn right_aligned_blocks_match_the_left_margin_on_a_wide_pane() {
 
     // The user's bubble ends on that same right margin.
     let user = find_row("question");
-    let box_right = user
+    let box_right = user[..user.len().saturating_sub(1)]
         .iter()
         .rposition(|cell| *cell == '│')
         .expect("bubble side border");

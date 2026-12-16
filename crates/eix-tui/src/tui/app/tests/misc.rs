@@ -93,7 +93,7 @@ fn the_frame_chrome_matches_the_glyph_set() {
         render_text(&mut app, 60, 20)
     });
     for rune in [
-        '▸', '❯', '◆', '⑂', '▍', '⚠', '⏳', '◎', '─', '│', '╭', '·', '…',
+        '▸', '❯', '◆', '⑂', '▍', '⚠', '⏳', '◎', '─', '│', '┌', '·', '…',
     ] {
         assert!(
             !ascii.contains(rune),
@@ -1936,12 +1936,12 @@ fn image_app(source: math_image::ImageSource, label: &str) -> App {
 }
 
 /// The dialog is opaque, clamped inside the terminal and framed with the
-/// rounded border set. A missing source degrades to a readable line.
+/// plain border set. A missing source degrades to a readable line.
 #[test]
 fn the_image_dialog_is_opaque_clamped_and_says_unavailable() {
     let mut app = image_app(math_image::ImageSource::None, "diagram.png");
     let rendered = render_text(&mut app, 80, 24);
-    for corner in ["╭", "╮", "╰", "╯"] {
+    for corner in ["┌", "┐", "└", "┘"] {
         assert!(
             rendered.contains(corner),
             "missing frame corner {corner}: {rendered}"

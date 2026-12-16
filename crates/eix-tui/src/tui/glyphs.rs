@@ -477,10 +477,13 @@ pub fn clip_line(line: Line<'static>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-/// Box borders for the current set: rounded box drawing, or `+ - |` in ASCII.
+/// Box borders for the current set: plain light box drawing, or `+ - |` in ASCII.
+///
+/// Rounded and dashed box-drawing runes are missing from many otherwise plain
+/// monospace fonts (Liberation Mono, for example), which leaves frames blank.
 pub fn border_set() -> BorderSet<'static> {
     if is_unicode() {
-        ratatui::symbols::border::ROUNDED
+        ratatui::symbols::border::PLAIN
     } else {
         BorderSet {
             top_left: "+",
@@ -495,24 +498,10 @@ pub fn border_set() -> BorderSet<'static> {
     }
 }
 
-/// Heavy border for the focused pane.
+/// Border for the focused pane. Focus is carried by the accent colour and
+/// title; plain glyphs keep the frame visible on every monospace font.
 pub fn focus_border_set() -> BorderSet<'static> {
-    if is_unicode() {
-        // The fine dashed ring the focused pane has always used; no heavier
-        // box drawing, so focus reads as a seam rather than as a frame.
-        BorderSet {
-            top_left: "╭",
-            top_right: "╮",
-            bottom_left: "╰",
-            bottom_right: "╯",
-            vertical_left: "┊",
-            vertical_right: "┊",
-            horizontal_top: "┈",
-            horizontal_bottom: "┈",
-        }
-    } else {
-        border_set()
-    }
+    border_set()
 }
 
 /// Kitty's Unicode placeholder scalars. Image cells carry `U+10EEEE` (the

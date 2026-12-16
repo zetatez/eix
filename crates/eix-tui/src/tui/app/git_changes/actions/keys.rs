@@ -824,9 +824,9 @@ impl App {
                 panel,
             });
         }
-        let mut top = vec![Span::styled(glyphs::pick("╭", "+"), edge)];
+        let mut top = vec![Span::styled(glyphs::pick("┌", "+"), edge)];
         top.extend(header.spans);
-        top.push(Span::styled(glyphs::pick("╮", "+"), edge));
+        top.push(Span::styled(glyphs::pick("┐", "+"), edge));
         lines.push(Line::from(top));
 
         // The box spends its first and last row on the border, so the content
@@ -914,9 +914,9 @@ impl App {
         }
         if band.height >= 2 {
             lines.push(Line::from(vec![
-                Span::styled(glyphs::pick("╰", "+"), edge),
+                Span::styled(glyphs::pick("└", "+"), edge),
                 Span::styled(glyphs::repeat_to(glyphs::current().rule, inner_width), edge),
-                Span::styled(glyphs::pick("╯", "+"), edge),
+                Span::styled(glyphs::pick("┘", "+"), edge),
             ]));
         }
     }

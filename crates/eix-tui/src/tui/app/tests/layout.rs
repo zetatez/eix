@@ -129,7 +129,7 @@ fn focused_pane_border_uses_the_accent_color() {
     );
     assert_eq!(
         focused.symbol(),
-        "┊",
+        "│",
         "focused pane border should use the fine dashed line"
     );
     assert_eq!(
@@ -137,14 +137,14 @@ fn focused_pane_border_uses_the_accent_color() {
         composer_outer_border(app.theme),
         "the outer frame should fade into the page"
     );
-    assert_eq!(outer.symbol(), "┊");
+    assert_eq!(outer.symbol(), "│");
     let corner = &buffer[(left.x, left.y)];
     assert_eq!(
         corner.fg,
         composer_outer_border(app.theme),
         "the outer corner should fade into the page"
     );
-    assert_eq!(corner.symbol(), "╭");
+    assert_eq!(corner.symbol(), "┌");
     assert_eq!(
         inactive.fg,
         composer_pane_border(app.theme),
@@ -837,7 +837,7 @@ fn tab_layout_renders_all_tabs_but_only_the_active_pane() {
         .position(|line| line.contains("□ 2 session b"))
         .expect("tab strip");
     let prompt_top = tab_row + 1;
-    assert!(lines[prompt_top].contains('╭'), "{rendered}");
+    assert!(lines[prompt_top].contains('┌'), "{rendered}");
     assert!(status_bar_row(&rendered).contains("Full  ·"), "{rendered}");
 }
 
@@ -1871,7 +1871,7 @@ fn prompt_border_stays_below_the_draft_inside_the_box() {
         .expect("draft");
     let bottom_row = lines
         .iter()
-        .rposition(|line| line.contains('╰'))
+        .rposition(|line| line.contains('└'))
         .expect("prompt bottom");
     assert!(!lines[bottom_row - 1].contains("Build"), "{rendered}");
     assert!(!lines[bottom_row - 1].contains("deepseek"), "{rendered}");
@@ -1886,7 +1886,7 @@ fn prompt_border_stays_below_the_draft_inside_the_box() {
     assert!(status_row.contains("· main"), "{rendered}");
     let top_row = lines
         .iter()
-        .position(|line| line.contains('╭'))
+        .position(|line| line.contains('┌'))
         .expect("prompt top border");
     assert!(!lines[top_row].contains("main"), "{rendered}");
     assert!(
@@ -1915,11 +1915,11 @@ fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     assert!(!empty.contains("/commands"), "no footer hints: {empty}");
     assert!(empty.contains("1 ⠋ prompt polish"), "{empty}");
     assert!(
-        empty.contains('╭'),
+        empty.contains('┌'),
         "the composer keeps its border: {empty}"
     );
     assert!(
-        empty.contains('╮'),
+        empty.contains('┐'),
         "the composer keeps its border: {empty}"
     );
     assert!(!empty.contains("❯"), "{empty}");
@@ -1928,11 +1928,11 @@ fn prompt_is_a_minimal_styled_panel_with_command_menu() {
     let lines: Vec<&str> = empty.lines().collect();
     let top_border = lines
         .iter()
-        .position(|line| line.contains('╭'))
+        .position(|line| line.contains('┌'))
         .expect("prompt top border");
     let prompt_bottom = lines
         .iter()
-        .rposition(|line| line.contains('╰'))
+        .rposition(|line| line.contains('└'))
         .expect("prompt bottom");
     let status_bar = status_bar_row(&empty);
     assert!(!lines[top_border].contains("~/git/eix"), "{empty}");
@@ -2169,10 +2169,10 @@ fn composer_box_is_visible_in_the_inherit_theme() {
 
     let buffer = frame_buffer(&mut app, 80, 24);
     // 24 rows: body 17, composer 5 (rows 17..=21), status 22, cmdline 23.
-    assert_eq!(buffer[(0, 17)].symbol(), "╭");
-    assert_eq!(buffer[(79, 17)].symbol(), "╮");
-    assert_eq!(buffer[(0, 21)].symbol(), "╰");
-    assert_eq!(buffer[(79, 21)].symbol(), "╯");
+    assert_eq!(buffer[(0, 17)].symbol(), "┌");
+    assert_eq!(buffer[(79, 17)].symbol(), "┐");
+    assert_eq!(buffer[(0, 21)].symbol(), "└");
+    assert_eq!(buffer[(79, 21)].symbol(), "┘");
     assert_eq!(buffer[(0, 17)].fg, Color::Rgb(122, 162, 247));
     assert_eq!(buffer[(1, 17)].bg, Color::Rgb(30, 30, 30));
     assert_eq!(buffer[(1, 18)].bg, Color::Rgb(30, 30, 30));
@@ -2213,10 +2213,10 @@ fn composer_box_is_visible_under_light_and_dark_presets() {
         assert_ne!(focused, blurred, "{preset}");
 
         let buffer = frame_buffer(&mut app, 80, 24);
-        assert_eq!(buffer[(0, 17)].symbol(), "╭", "{preset}");
-        assert_eq!(buffer[(79, 17)].symbol(), "╮", "{preset}");
-        assert_eq!(buffer[(0, 21)].symbol(), "╰", "{preset}");
-        assert_eq!(buffer[(79, 21)].symbol(), "╯", "{preset}");
+        assert_eq!(buffer[(0, 17)].symbol(), "┌", "{preset}");
+        assert_eq!(buffer[(79, 17)].symbol(), "┐", "{preset}");
+        assert_eq!(buffer[(0, 21)].symbol(), "└", "{preset}");
+        assert_eq!(buffer[(79, 21)].symbol(), "┘", "{preset}");
         assert_eq!(buffer[(0, 17)].fg, focused, "{preset}");
         assert_eq!(buffer[(1, 18)].bg, background, "{preset}");
     }
@@ -2236,10 +2236,10 @@ fn composer_keeps_its_frame_without_colour() {
     let buffer = crate::tui::theme::with_depth(crate::tui::theme::Depth::Plain, || {
         frame_buffer(&mut app, 80, 24)
     });
-    assert_eq!(buffer[(0, 17)].symbol(), "╭");
-    assert_eq!(buffer[(79, 17)].symbol(), "╮");
-    assert_eq!(buffer[(0, 21)].symbol(), "╰");
-    assert_eq!(buffer[(79, 21)].symbol(), "╯");
+    assert_eq!(buffer[(0, 17)].symbol(), "┌");
+    assert_eq!(buffer[(79, 17)].symbol(), "┐");
+    assert_eq!(buffer[(0, 21)].symbol(), "└");
+    assert_eq!(buffer[(79, 21)].symbol(), "┘");
     assert_eq!(buffer[(0, 17)].fg, Color::Reset);
     let row: String = (0..80).map(|x| buffer[(x, 18)].symbol()).collect();
     assert!(row.contains("plain text"), "{row}");
@@ -2257,10 +2257,10 @@ fn composer_fits_a_tiny_terminal() {
     app.input.set_text("hi");
 
     let buffer = frame_buffer(&mut app, 20, 10);
-    assert_eq!(buffer[(0, 3)].symbol(), "╭");
-    assert_eq!(buffer[(19, 3)].symbol(), "╮");
-    assert_eq!(buffer[(0, 7)].symbol(), "╰");
-    assert_eq!(buffer[(19, 7)].symbol(), "╯");
+    assert_eq!(buffer[(0, 3)].symbol(), "┌");
+    assert_eq!(buffer[(19, 3)].symbol(), "┐");
+    assert_eq!(buffer[(0, 7)].symbol(), "└");
+    assert_eq!(buffer[(19, 7)].symbol(), "┘");
     assert_eq!(buffer[(1, 4)].bg, Color::Rgb(30, 30, 30));
     let row: String = (0..20).map(|x| buffer[(x, 4)].symbol()).collect();
     assert!(row.contains("hi"), "{row}");
@@ -2282,9 +2282,9 @@ fn pane_separator_is_visible_in_the_inherit_theme() {
 
     // Horizontal separator: the lower pane's rounded top border.
     let sep_row = lower.y;
-    assert_eq!(buffer[(lower.x, sep_row)].symbol(), "╭");
+    assert_eq!(buffer[(lower.x, sep_row)].symbol(), "┌");
     let sep_col = (lower.x..lower.x + lower.width)
-        .find(|x| buffer[(*x, sep_row)].symbol() == "┈")
+        .find(|x| buffer[(*x, sep_row)].symbol() == "─")
         .expect("horizontal separator glyph");
     assert_eq!(buffer[(sep_col, sep_row)].fg, Color::Rgb(122, 162, 247));
     assert_ne!(buffer[(sep_col, sep_row)].fg, Color::Reset);
@@ -2309,14 +2309,14 @@ fn single_pane_frame_is_visible_in_the_inherit_theme() {
     let mut app = app_with_panes(&["a"]);
     let buffer = frame_buffer(&mut app, 80, 20);
     let pane = app.pane_areas[0];
-    assert_eq!(buffer[(pane.x, pane.y)].symbol(), "╭");
+    assert_eq!(buffer[(pane.x, pane.y)].symbol(), "┌");
     assert_eq!(
         buffer[(pane.x, pane.y)].fg,
         composer_outer_border(app.theme)
     );
     assert_ne!(buffer[(pane.x, pane.y)].fg, Color::Reset);
-    assert_eq!(buffer[(pane.x + pane.width - 1, pane.y)].symbol(), "╮");
-    assert_eq!(buffer[(pane.x, pane.y + 1)].symbol(), "┊");
+    assert_eq!(buffer[(pane.x + pane.width - 1, pane.y)].symbol(), "┐");
+    assert_eq!(buffer[(pane.x, pane.y + 1)].symbol(), "│");
     let title = (pane.x..pane.x + pane.width)
         .map(|x| &buffer[(x, pane.y)])
         .find(|cell| cell.symbol() == "a")
@@ -2344,7 +2344,7 @@ fn pane_separator_follows_the_preset_accent() {
         let left = app.pane_areas[0];
         let right = app.pane_areas[1];
         let shared = &buffer[(left.x + left.width - 1, left.y + 2)];
-        assert_eq!(shared.symbol(), "┊", "{preset}");
+        assert_eq!(shared.symbol(), "│", "{preset}");
         assert_eq!(shared.fg, accent, "{preset}");
         // The right pane's only frame sits on the terminal edge, so it is the
         // muted outer frame (still visible, and not the focused accent).
@@ -2361,7 +2361,7 @@ fn pane_separator_follows_the_preset_accent() {
     }
 }
 
-/// `NO_COLOR` keeps the box glyphs (`┊`/`┈`/`╭`) as the only frame signal.
+/// `NO_COLOR` keeps the box glyphs (`│`/`─`/`┌`) as the only frame signal.
 #[test]
 fn pane_separator_keeps_its_glyphs_without_colour() {
     let mut app = app_with_panes(&["a", "b"]);
@@ -2371,10 +2371,10 @@ fn pane_separator_keeps_its_glyphs_without_colour() {
     });
     let left = app.pane_areas[0];
     let shared = &buffer[(left.x + left.width - 1, left.y + 2)];
-    assert_eq!(shared.symbol(), "┊");
+    assert_eq!(shared.symbol(), "│");
     assert_eq!(shared.fg, Color::Reset);
     let row: String = (0..80).map(|x| buffer[(x, left.y + 2)].symbol()).collect();
-    assert!(row.contains('┊') && row.contains('│'), "{row}");
+    assert!(row.contains('│') && row.contains('│'), "{row}");
 }
 
 /// A 20×10 terminal still renders two panes without panicking, with the frame
@@ -2387,7 +2387,7 @@ fn tiny_terminal_keeps_pane_frames_on_screen() {
     let upper = app.pane_areas[1];
     assert_eq!(buffer[(0, 0)].symbol(), "┌");
     assert_eq!(lower.y + lower.height, 3, "body is three rows tall");
-    assert_eq!(buffer[(lower.x, lower.y)].symbol(), "╭");
+    assert_eq!(buffer[(lower.x, lower.y)].symbol(), "┌");
     assert_eq!(upper.y, 0);
     assert!(lower.y < 10, "the frame stays on screen");
 }
