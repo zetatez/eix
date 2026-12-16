@@ -1996,7 +1996,16 @@ fn default_theme_defers_borders_and_accents_to_the_terminal() {
     assert_eq!(composer_inactive_border(theme), Color::DarkGray);
     assert_eq!(composer_pane_border(theme), Color::DarkGray);
     assert_eq!(composer_outer_border(theme), Color::DarkGray);
-    assert_eq!(composer_input_border(theme, true), Color::Reset);
+    // The focused prompt must keep a visible frame: `inherit` leaves the
+    // accent on `Reset`, so the border falls back to the semantic accent.
+    assert_eq!(
+        composer_input_border(theme, true),
+        crate::tui::theme::Slot::Accent.fallback()
+    );
+    assert_eq!(
+        composer_input_border(theme, true),
+        Color::Rgb(122, 162, 247)
+    );
     assert_eq!(composer_input_border(theme, false), Color::DarkGray);
 
     // Presets still paint their own accent hue.
@@ -2103,4 +2112,134 @@ fn branch_forks_and_replaces_the_focused_pane() {
 fn message_action_picker_has_no_preview_pane() {
     assert!(!PickerKind::MessageActions.shows_preview());
     assert!(PickerKind::Files.shows_preview());
+}
+
+fn frame_buffer(app: &mut App, width: u16, height: u16) -> ratatui::buffer::Buffer {
+    let backend = ratatui::backend::TestBackend::new(width, height);
+    let mut terminal = ratatui::Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    terminal.backend().buffer().clone()
+}
+
+/// The composer must read as a box under the default `inherit` palette: an
+/// opaque surface, a visible accent frame and readable draft text. Before the
+/// fix `composer_background` was `Reset` and the focused border fell back to
+/// the terminal's own foreground, so the box vanished against a light page.
+#[test]
+fn composer_box_is_visible_in_the_inherit_theme() {
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.connected = true;
+    app.input.set_text("hello composer");
+
+    let theme = app.theme;
+    assert_eq!(
+        composer_background(theme),
+        crate::tui::theme::Slot::OverlayBg.fallback()
+    );
+    assert_eq!(composer_background(theme), Color::Rgb(30, 30, 30));
+    assert_eq!(
+        composer_input_border(theme, true),
+        Color::Rgb(122, 162, 247)
+    );
+
+    let buffer = frame_buffer(&mut app, 80, 24);
+    // 24 rows: body 17, composer 5 (rows 17..=21), status 22, cmdline 23.
+    assert_eq!(buffer[(0, 17)].symbol(), "╭");
+    assert_eq!(buffer[(79, 17)].symbol(), "╮");
+    assert_eq!(buffer[(0, 21)].symbol(), "╰");
+    assert_eq!(buffer[(79, 21)].symbol(), "╯");
+    assert_eq!(buffer[(0, 17)].fg, Color::Rgb(122, 162, 247));
+    assert_eq!(buffer[(1, 17)].bg, Color::Rgb(30, 30, 30));
+    assert_eq!(buffer[(1, 18)].bg, Color::Rgb(30, 30, 30));
+    let row: String = (0..80).map(|x| buffer[(x, 18)].symbol()).collect();
+    assert!(row.contains("hello composer"), "{row}");
+}
+
+/// Presets keep their own page/panel surface and blend the accent into the
+/// frame; focused and blurred frames both stay distinct from the page.
+#[test]
+fn composer_box_is_visible_under_light_and_dark_presets() {
+    for (preset, background, focused, blurred) in [
+        (
+            "light-eix",
+            Color::Rgb(252, 253, 253),
+            Color::Rgb(152, 185, 249),
+            Color::Rgb(230, 231, 231),
+        ),
+        (
+            "dark-github",
+            Color::Rgb(13, 17, 23),
+            Color::Rgb(102, 85, 127),
+            Color::Rgb(33, 38, 45),
+        ),
+    ] {
+        let mut app = App::new(None);
+        app.theme = Theme::from_config(&eix_core::ThemeConfig {
+            preset: Some(preset.into()),
+            ..Default::default()
+        });
+        app.views.push(session_pane("s1", "one"));
+        app.focused = 0;
+        app.focus = Focus::Input;
+        app.connected = true;
+        assert_eq!(composer_background(app.theme), background, "{preset}");
+        assert_eq!(composer_input_border(app.theme, true), focused, "{preset}");
+        assert_eq!(composer_input_border(app.theme, false), blurred, "{preset}");
+        assert_ne!(focused, blurred, "{preset}");
+
+        let buffer = frame_buffer(&mut app, 80, 24);
+        assert_eq!(buffer[(0, 17)].symbol(), "╭", "{preset}");
+        assert_eq!(buffer[(79, 17)].symbol(), "╮", "{preset}");
+        assert_eq!(buffer[(0, 21)].symbol(), "╰", "{preset}");
+        assert_eq!(buffer[(79, 21)].symbol(), "╯", "{preset}");
+        assert_eq!(buffer[(0, 17)].fg, focused, "{preset}");
+        assert_eq!(buffer[(1, 18)].bg, background, "{preset}");
+    }
+}
+
+/// `NO_COLOR` drops every hue, so the frame and the draft still have to be
+/// readable from the box-drawing glyphs alone.
+#[test]
+fn composer_keeps_its_frame_without_colour() {
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.connected = true;
+    app.input.set_text("plain text");
+
+    let buffer = crate::tui::theme::with_depth(crate::tui::theme::Depth::Plain, || {
+        frame_buffer(&mut app, 80, 24)
+    });
+    assert_eq!(buffer[(0, 17)].symbol(), "╭");
+    assert_eq!(buffer[(79, 17)].symbol(), "╮");
+    assert_eq!(buffer[(0, 21)].symbol(), "╰");
+    assert_eq!(buffer[(79, 21)].symbol(), "╯");
+    assert_eq!(buffer[(0, 17)].fg, Color::Reset);
+    let row: String = (0..80).map(|x| buffer[(x, 18)].symbol()).collect();
+    assert!(row.contains("plain text"), "{row}");
+}
+
+/// A 20×10 terminal keeps the whole prompt box on screen: body 3 rows, the
+/// five-row composer (rows 3..=7), status row 8 and cmdline row 9.
+#[test]
+fn composer_fits_a_tiny_terminal() {
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.connected = true;
+    app.input.set_text("hi");
+
+    let buffer = frame_buffer(&mut app, 20, 10);
+    assert_eq!(buffer[(0, 3)].symbol(), "╭");
+    assert_eq!(buffer[(19, 3)].symbol(), "╮");
+    assert_eq!(buffer[(0, 7)].symbol(), "╰");
+    assert_eq!(buffer[(19, 7)].symbol(), "╯");
+    assert_eq!(buffer[(1, 4)].bg, Color::Rgb(30, 30, 30));
+    let row: String = (0..20).map(|x| buffer[(x, 4)].symbol()).collect();
+    assert!(row.contains("hi"), "{row}");
 }

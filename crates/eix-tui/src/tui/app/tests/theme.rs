@@ -646,7 +646,10 @@ fn default_theme_keeps_the_prompt_transparent() {
     app.focus = Focus::Input;
     app.connected = true;
     assert!(app.theme.background.is_none());
-    assert_eq!(composer_background(app.theme), Color::Reset);
+    // The prompt now gets the same opaque surface as floating dialogs, so its
+    // frame and light text stay readable on any terminal.
+    assert_eq!(composer_background(app.theme), Slot::OverlayBg.fallback());
+    assert_eq!(composer_background(app.theme), Color::Rgb(30, 30, 30));
     assert_eq!(dialog_background(app.theme), Slot::OverlayBg.fallback());
 
     let backend = ratatui::backend::TestBackend::new(80, 24);

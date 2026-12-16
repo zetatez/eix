@@ -6429,11 +6429,16 @@ pub(super) fn truncate(text: &str, max: usize) -> String {
     glyphs::truncate(text, max)
 }
 
-/// The prompt is deliberately transparent: its chrome paints text and borders
-/// over the theme's canvas (or the terminal background) instead of a separate
-/// panel fill.
+/// The prompt box gets the theme's page background when a palette sets one;
+/// the default `inherit` palette sets neither `background` nor `panel`, so it
+/// falls back to the opaque [`theme::Slot::OverlayBg`] — an unfilled prompt is
+/// indistinguishable from the transcript behind it and its light text is
+/// unreadable on a light terminal.
 fn composer_background(theme: Theme) -> Color {
-    theme.background.unwrap_or(Color::Reset)
+    theme
+        .background
+        .or(theme.panel)
+        .unwrap_or_else(|| theme.slot_color(theme::Slot::OverlayBg, theme::depth()))
 }
 
 /// Background for floating dialogs. Presets may set a full-terminal
@@ -6516,7 +6521,17 @@ fn composer_input_border(theme: Theme, focused: bool) -> Color {
     }
     match theme.background {
         Some(background) => blend_color(background, composer_focus(theme), 0.45),
-        None => composer_focus(theme),
+        // `inherit` leaves `PromptAccent` on the terminal foreground (`Reset`),
+        // which paints no visible frame. Fall back to the semantic accent so
+        // the focused box keeps a frame that reads on any terminal.
+        None => {
+            let focus = composer_focus(theme);
+            if focus == Color::Reset {
+                theme.slot_color(theme::Slot::Accent, theme::depth())
+            } else {
+                focus
+            }
+        }
     }
 }
 
