@@ -98,6 +98,7 @@ impl App {
             goals: HashMap::new(),
             diff_view: None,
             text_view: None,
+            image_view: None,
             stats_sidebar: None,
             process_view: None,
             transcript_search: None,
@@ -295,6 +296,7 @@ impl App {
             && self.btw.is_none()
             && self.error.is_none()
             && self.reason_prompt.is_none()
+            && self.image_view.is_none()
     }
 
     /// Replace the prompt text without pulling a user who is in normal mode

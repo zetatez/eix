@@ -343,6 +343,25 @@ impl App {
             self.picker_mouse(mouse, tx);
             return;
         }
+        // The magnified image viewer is modal: a left click outside its frame
+        // dismisses it, a click inside leaves it alone, and nothing reaches
+        // the transcript behind it.
+        if self.image_view.is_some() {
+            if let MouseEventKind::Up(MouseButton::Left) = mouse.kind {
+                let inside = self.image_view.as_ref().is_some_and(|view| {
+                    let rect = view.rect;
+                    !rect.is_empty()
+                        && x >= rect.x
+                        && x < rect.x.saturating_add(rect.width)
+                        && y >= rect.y
+                        && y < rect.y.saturating_add(rect.height)
+                });
+                if !inside {
+                    self.image_view = None;
+                }
+            }
+            return;
+        }
         // The git window owns clicks and scrolls inside its own columns, so they
         // never reach the transcript selection or pane focus below. An open
         // overlay draws over it, so it keeps the mouse to itself.
@@ -612,6 +631,16 @@ impl App {
                         self.input.set_register_text(&code);
                         self.pending_clipboard = Some(code);
                         return;
+                    }
+                    // A click on a transcript image opens the magnified viewer
+                    // for it; the hit box comes from the same `placement_rect`
+                    // the draw path paints into.
+                    if self.image_view.is_none() {
+                        if let Some(view) = self.image_at(index, x, y) {
+                            self.views[index].selection = None;
+                            self.image_view = Some(view);
+                            return;
+                        }
                     }
                     let parent_link = self.views[index]
                         .text_lines
@@ -2246,6 +2275,16 @@ impl App {
 
         if self.help {
             self.handle_help_key(key);
+            return;
+        }
+
+        // An opened transcript image owns the keyboard until it is closed:
+        // `Esc` or `q` dismisses it, every other key is swallowed so it cannot
+        // leak into the prompt or a pane behind the overlay.
+        if self.image_view.is_some() {
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.image_view = None;
+            }
             return;
         }
 

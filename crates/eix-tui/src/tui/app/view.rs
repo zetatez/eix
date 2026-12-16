@@ -131,6 +131,9 @@ impl App {
         } else if self.text_view.is_some() {
             self.draw_text_view(frame, area);
         }
+        if self.image_view.is_some() {
+            self.draw_image_view(frame, area);
+        }
         if self.inbox.is_some() {
             self.draw_inbox(frame, area);
         }
@@ -1312,6 +1315,114 @@ pub(super) fn placement_rect(
     }
     .intersection(area);
     (rect.width > 0 && rect.height > 0).then_some(rect)
+}
+
+impl App {
+    /// The transcript drawing area inside one pane: border cells removed and
+    /// the coordinator worker strip subtracted from the top, matching exactly
+    /// what [`Self::draw_pane`] hands to `draw_math_images`.
+    pub(super) fn transcript_inner(&self, index: usize) -> Option<Rect> {
+        let rect = *self.pane_areas.get(index)?;
+        if rect.width < 4 || rect.height == 0 {
+            return None;
+        }
+        let borders = match self.effective_layout(rect) {
+            PaneLayout::Tabby => {
+                let mut borders = Borders::ALL;
+                borders.remove(Borders::BOTTOM);
+                borders
+            }
+            PaneLayout::Hacker => Borders::ALL,
+            _ => pane_borders(&self.pane_areas, index),
+        };
+        let strip_rows = self.pane_strip_rows(index);
+        let left = rect.x + u16::from(borders.contains(Borders::LEFT));
+        let right = rect
+            .x
+            .saturating_add(rect.width)
+            .saturating_sub(u16::from(borders.contains(Borders::RIGHT)));
+        let top = rect
+            .y
+            .saturating_add(u16::from(borders.contains(Borders::TOP)))
+            .saturating_add(strip_rows);
+        let bottom = rect
+            .y
+            .saturating_add(rect.height)
+            .saturating_sub(u16::from(borders.contains(Borders::BOTTOM)));
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(Rect {
+            x: left,
+            y: top,
+            width: right - left,
+            height: bottom - top,
+        })
+    }
+
+    /// The visible placement under the cursor, if any, opening the magnified
+    /// viewer for it.
+    pub(super) fn image_at(&self, index: usize, x: u16, y: u16) -> Option<ImageView> {
+        let view = self.views.get(index)?;
+        let area = self.transcript_inner(index)?;
+        let scroll = view.scroll;
+        let history_len = view
+            .history_cache
+            .as_ref()
+            .map(|cache| cache.lines.len())
+            .unwrap_or(0);
+        let placements = view
+            .history_cache
+            .as_ref()
+            .into_iter()
+            .flat_map(|cache| {
+                cache
+                    .math
+                    .iter()
+                    .map(|placement| (placement.line, placement))
+            })
+            .chain(
+                view.tail
+                    .math
+                    .iter()
+                    .map(|placement| (history_len + placement.line, placement)),
+            );
+        for (line, placement) in placements {
+            let Some(rect) = placement_rect(placement, line, area, scroll) else {
+                continue;
+            };
+            if x < rect.x
+                || x >= rect.x.saturating_add(rect.width)
+                || y < rect.y
+                || y >= rect.y.saturating_add(rect.height)
+            {
+                continue;
+            }
+            let label = match &placement.source {
+                math_image::ImageSource::File(path) => path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| "image".to_string()),
+                math_image::ImageSource::Remote(url) => url
+                    .rsplit('/')
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("image")
+                    .to_string(),
+                _ => "image".to_string(),
+            };
+            return Some(ImageView {
+                session_id: view.session.id.clone(),
+                source: placement.source.clone(),
+                label,
+                rect: Rect::default(),
+                magnified: None,
+                rendered: false,
+            });
+        }
+        None
+    }
 }
 
 /// A decorative title glyph plus the one separator cell that follows it.

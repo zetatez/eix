@@ -24,8 +24,8 @@ use serde_json::Value;
 use super::app::{tool_call_summary, truncate, wrap_text};
 use super::markdown;
 use super::math_image;
+use super::math_image_shared::ImageSource;
 use super::theme::{self, Slot, Theme};
-use super::theme::{Slot, Theme};
 
 /// Tool output is capped so a verbose command cannot flood the transcript.
 /// File-change diffs are not capped: they stay open by default so a write is

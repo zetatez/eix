@@ -2464,6 +2464,22 @@ struct TextView {
     diff: Option<DiffBody>,
 }
 
+/// A transcript image opened for closer viewing.
+///
+/// Only the state lives here: the drawing slice reads it, and this slice owns
+/// the keys that close it.
+pub(super) struct ImageView {
+    pub session_id: String,
+    pub source: math_image::ImageSource,
+    pub label: String,
+    /// Dialog rectangle from the last draw, so a click outside can close it.
+    pub rect: Rect,
+    /// Magnified render for the dialog's inner box, computed once on open.
+    pub magnified: Option<math_image::MathImage>,
+    /// Whether the one-shot magnified render has been attempted.
+    pub rendered: bool,
+}
+
 /// State behind the `/stats` sidebar. It is not modal by design: the charts sit
 /// beside the panes, no key is intercepted while they are open, and the numbers
 /// track whichever pane has focus.
@@ -2986,6 +3002,8 @@ pub struct App {
     diff_view: Option<DiffView>,
     /// Read-only text overlay (`/diff`, `/doctor`, `/schedule` listing).
     text_view: Option<TextView>,
+    /// Transcript image opened for closer viewing, when open.
+    image_view: Option<ImageView>,
     /// `/stats` charts. Deliberately not a `TextView`: the sidebar takes no
     /// keys, follows the focused pane and repolls while it is open.
     stats_sidebar: Option<StatsSidebar>,

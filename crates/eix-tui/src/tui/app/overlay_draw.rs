@@ -751,6 +751,100 @@ impl App {
         repaint_overlay(frame, rect);
     }
 
+    /// Magnified view of a transcript image.
+    ///
+    /// Modal and opaque: `Clear` then a solid [`dialog_background`] fill, the
+    /// same rounded frame the other dialogs use, and the dialog box is clamped
+    /// inside the terminal. `rect` is recorded so a click outside can dismiss
+    /// it. The source is rasterised once into the dialog's inner box; a
+    /// missing, disabled or undecodable image degrades to `image unavailable`.
+    pub(super) fn draw_image_view(&mut self, frame: &mut Frame, area: Rect) {
+        let theme = self.theme;
+        let dialog_bg = dialog_background(theme);
+        let accent = composer_accent(theme);
+        let muted = composer_muted(theme);
+        let rect = search_dialog_rect_for(area, None);
+        if let Some(view) = self.image_view.as_mut() {
+            view.rect = rect;
+        }
+        // Relative image paths resolve against the cwd of the session that
+        // opened the viewer, which is why the view keeps its session id.
+        let base = self.image_view.as_ref().and_then(|view| {
+            self.views
+                .iter()
+                .find(|item| item.session.id == view.session_id)
+                .map(|item| item.session.cwd.clone())
+                .or_else(|| {
+                    self.sessions
+                        .iter()
+                        .find(|session| session.id == view.session_id)
+                        .map(|session| session.cwd.clone())
+                })
+        });
+        let Some(view) = self.image_view.as_mut() else {
+            return;
+        };
+        frame.render_widget(Clear, rect);
+        frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_set(crate::tui::glyphs::border_set())
+            .border_style(Style::default().fg(accent).bg(dialog_bg))
+            .title_style(Style::default().bg(dialog_bg).fg(accent))
+            .style(Style::default().bg(dialog_bg))
+            .title_bottom(Span::styled(
+                " Esc close ",
+                Style::default().fg(muted).bg(dialog_bg),
+            ));
+        let inner = block.inner(rect);
+        frame.render_widget(block, rect);
+        if inner.width == 0 || inner.height == 0 {
+            repaint_overlay(frame, rect);
+            return;
+        }
+        // One row inside the frame names the image.
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                view.label.clone(),
+                Style::default().fg(accent).bg(dialog_bg),
+            ))),
+            Rect { height: 1, ..inner },
+        );
+        let content = Rect {
+            y: inner.y.saturating_add(1),
+            height: inner.height.saturating_sub(1),
+            ..inner
+        };
+        if !view.rendered {
+            view.rendered = true;
+            view.magnified =
+                magnify_source(&view.source, base.as_deref(), content.width, content.height);
+        }
+        if let Some(image) = &view.magnified {
+            let width = image.cols.min(content.width);
+            let height = image.rows.min(content.height);
+            if width > 0 && height > 0 {
+                let paint_rect = Rect {
+                    x: content.x + (content.width - width) / 2,
+                    y: content.y + (content.height - height) / 2,
+                    width,
+                    height,
+                };
+                math_image::paint(frame, paint_rect, image);
+            }
+        } else if content.height > 0 {
+            frame.render_widget(
+                Paragraph::new(Line::from(Span::styled(
+                    "image unavailable",
+                    Style::default().fg(muted).bg(dialog_bg),
+                )))
+                .style(Style::default().bg(dialog_bg)),
+                content,
+            );
+        }
+        repaint_overlay(frame, rect);
+    }
+
     pub(super) fn draw_picker(&mut self, frame: &mut Frame, area: Rect) {
         // Hit boxes are rebuilt from scratch: the rows move when the filter or
         // the selection scrolls.
@@ -1637,6 +1731,38 @@ impl App {
 
 /// Columns the preview keeps for itself so a code line does not wrap.
 const PICKER_PREVIEW_MIN: u16 = 56;
+
+/// Rasterise the opened image's source at the dialog's inner box size.
+///
+/// One decode per open: the caller stores the result so a redraw only copies
+/// the encoded protocol. Every failure mode — images disabled, no source, a
+/// missing file, an undecodable payload, a remote still downloading — returns
+/// `None`, which the dialog shows as `image unavailable`.
+fn magnify_source(
+    source: &math_image::ImageSource,
+    base: Option<&Path>,
+    cols: u16,
+    rows: u16,
+) -> Option<math_image::MathImage> {
+    if cols == 0 || rows == 0 || !math_image::enabled() {
+        return None;
+    }
+    match source {
+        math_image::ImageSource::File(path) => {
+            math_image::render_file(path, base, Some(cols), Some(rows))
+        }
+        math_image::ImageSource::DataUri(uri) => {
+            math_image::render_data_uri(uri, Some(cols), Some(rows))
+        }
+        math_image::ImageSource::Base64(data) => {
+            math_image::render_base64(data, Some(cols), Some(rows))
+        }
+        math_image::ImageSource::Remote(url) => {
+            math_image::render_remote(url, Some(cols), Some(rows))
+        }
+        math_image::ImageSource::None => None,
+    }
+}
 
 /// Width of a picker's list column. It is a fixed share of the dialog rather
 /// than a measurement of the rows or the preview, so the split does not jump

@@ -1873,3 +1873,222 @@ fn a_reverted_message_returns_to_the_prompt_verbatim_for_editing() {
     );
     assert_eq!(app.input.text(), "half-typed");
 }
+
+fn open_image_view(app: &mut App) {
+    app.image_view = Some(ImageView {
+        session_id: "s1".into(),
+        source: math_image::ImageSource::None,
+        label: "diagram.png".into(),
+        rect: Rect::default(),
+        magnified: None,
+        rendered: false,
+    });
+}
+
+#[test]
+fn an_open_image_view_closes_on_escape_and_q() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+
+    // An open image viewer is an overlay: nothing may open a picker behind it.
+    open_image_view(&mut app);
+    assert!(!app.overlay_closed(), "an open image view is an overlay");
+
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.image_view.is_none(), "Esc closes the image view");
+    assert!(app.overlay_closed());
+
+    open_image_view(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE), &tx);
+    assert!(app.image_view.is_none(), "q closes the image view");
+    assert!(app.overlay_closed());
+    assert_eq!(app.input.text(), "", "closing keys never reach the prompt");
+}
+
+#[test]
+fn an_open_image_view_swallows_every_other_key() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+    open_image_view(&mut app);
+
+    app.handle_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), &tx);
+    assert!(app.image_view.is_some(), "a plain key leaves the view open");
+    assert_eq!(app.input.text(), "", "the key never reached the prompt");
+}
+
+fn image_app(source: math_image::ImageSource, label: &str) -> App {
+    let mut app = app_with_panes(&["s1"]);
+    app.focus = Focus::Input;
+    app.input.enter_insert();
+    app.image_view = Some(ImageView {
+        session_id: "s1".into(),
+        source,
+        label: label.into(),
+        rect: Rect::default(),
+        magnified: None,
+        rendered: false,
+    });
+    app
+}
+
+/// The dialog is opaque, clamped inside the terminal and framed with the
+/// rounded border set. A missing source degrades to a readable line.
+#[test]
+fn the_image_dialog_is_opaque_clamped_and_says_unavailable() {
+    let mut app = image_app(math_image::ImageSource::None, "diagram.png");
+    let rendered = render_text(&mut app, 80, 24);
+    for corner in ["╭", "╮", "╰", "╯"] {
+        assert!(
+            rendered.contains(corner),
+            "missing frame corner {corner}: {rendered}"
+        );
+    }
+    assert!(rendered.contains("diagram.png"), "{rendered}");
+    assert!(rendered.contains("image unavailable"), "{rendered}");
+    let rect = app.image_view.as_ref().expect("still open").rect;
+    assert_eq!(rect.width, 64, "80% of 80 columns");
+    assert_eq!(rect.height, 16, "70% of 24 rows");
+    assert!(rect.x > 0 && rect.y > 0, "one cell of margin: {rect:?}");
+    assert!(rect.x + rect.width < 80 && rect.y + rect.height < 24);
+}
+
+/// A tiny terminal must not panic and must keep the frame inside the screen.
+#[test]
+fn the_image_dialog_survives_a_tiny_terminal() {
+    for (width, height) in [(20, 5), (10, 3)] {
+        let mut app = image_app(math_image::ImageSource::None, "diagram.png");
+        let rendered = render_text(&mut app, width, height);
+        assert!(!rendered.is_empty(), "{width}x{height}");
+        let rect = app.image_view.as_ref().expect("still open").rect;
+        assert!(rect.x + rect.width <= width, "{rect:?} in {width}");
+        assert!(rect.y + rect.height <= height, "{rect:?} in {height}");
+    }
+}
+
+#[test]
+fn clicking_outside_the_image_dialog_closes_it_and_inside_keeps_it() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = image_app(math_image::ImageSource::None, "diagram.png");
+    app.image_view.as_mut().unwrap().rect = Rect::new(10, 5, 30, 10);
+    let click = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let press = MouseEventKind::Down(MouseButton::Left);
+    let release = MouseEventKind::Up(MouseButton::Left);
+
+    app.handle_mouse(click(press, 15, 8), &tx);
+    app.handle_mouse(click(release, 15, 8), &tx);
+    assert!(app.image_view.is_some(), "an inside click keeps the dialog");
+
+    app.handle_mouse(click(press, 2, 2), &tx);
+    app.handle_mouse(click(release, 2, 2), &tx);
+    assert!(
+        app.image_view.is_none(),
+        "an outside click closes the dialog"
+    );
+}
+
+#[test]
+fn escape_keeps_the_transcript_and_scroll_position() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = app_with_panes(&["s1"]);
+    app.views[0].tail.lines = vec![Line::from("line one"), Line::from("line two")];
+    app.views[0].scroll = 3;
+    open_image_view(&mut app);
+    app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), &tx);
+    assert!(app.image_view.is_none());
+    assert_eq!(app.views[0].scroll, 3, "scroll is untouched");
+    assert_eq!(app.views[0].tail.lines.len(), 2, "the transcript stays");
+}
+
+#[cfg(not(target_os = "android"))]
+fn image_protocol(cols: u16, rows: u16) -> math_image::MathImage {
+    let picker = ratatui_image::picker::Picker::halfblocks();
+    let decoded = image::DynamicImage::new_rgba8(u32::from(cols) * 10, u32::from(rows) * 20);
+    let protocol = picker
+        .new_protocol(
+            decoded,
+            ratatui::layout::Size::new(cols, rows),
+            ratatui_image::Resize::Fit(None),
+        )
+        .expect("protocol");
+    math_image::MathImage {
+        protocol: std::sync::Arc::new(protocol),
+        cols,
+        rows,
+    }
+}
+
+#[cfg(not(target_os = "android"))]
+fn image_pane_app() -> App {
+    let mut app = app_with_panes(&["s1"]);
+    app.focused = 0;
+    app.pane_areas = vec![Rect::new(0, 0, 60, 20)];
+    let mut cache = crate::tui::transcript::HistoryCache::default();
+    cache.lines = (0..20).map(|_| Line::from("")).collect();
+    cache.math.push(math_image::Placement {
+        line: 2,
+        column: 4,
+        image: image_protocol(10, 4),
+        source: math_image::ImageSource::File(std::path::PathBuf::from("/tmp/diagram.png")),
+    });
+    app.views[0].history_cache = Some(cache);
+    app.views[0].scroll = 0;
+    app
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn clicking_a_transcript_image_opens_the_viewer() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = image_pane_app();
+    let inner = app.transcript_inner(0).expect("pane inner");
+    let placement = app.views[0]
+        .history_cache
+        .as_ref()
+        .unwrap()
+        .math
+        .first()
+        .cloned()
+        .expect("placement");
+    let rect = super::view::placement_rect(&placement, 2, inner, 0).expect("visible");
+    let (x, y) = (rect.x + rect.width / 2, rect.y + rect.height / 2);
+    let event = |kind| MouseEvent {
+        kind,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(event(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(event(MouseEventKind::Up(MouseButton::Left)), &tx);
+
+    let opened = app.image_view.as_ref().expect("the image viewer opens");
+    assert_eq!(opened.session_id, "s1");
+    assert_eq!(opened.label, "diagram.png");
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn clicking_outside_a_transcript_image_does_not_open_the_viewer() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = image_pane_app();
+    let event = |kind| MouseEvent {
+        kind,
+        column: 40,
+        row: 15,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.handle_mouse(event(MouseEventKind::Down(MouseButton::Left)), &tx);
+    app.handle_mouse(event(MouseEventKind::Up(MouseButton::Left)), &tx);
+    assert!(
+        app.image_view.is_none(),
+        "a click away from the image leaves the viewer closed"
+    );
+}
