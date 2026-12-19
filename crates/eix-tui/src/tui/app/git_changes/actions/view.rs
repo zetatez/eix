@@ -374,7 +374,7 @@ impl App {
                 Style::default().fg(composer_muted(theme)),
             ));
         let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(block, rect);
         if inner.width == 0 || inner.height == 0 {
             return;
@@ -445,7 +445,7 @@ impl App {
                 Style::default().fg(composer_muted(theme)),
             ));
         let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(block, rect);
         if inner.width == 0 || inner.height == 0 {
             return;
@@ -490,7 +490,7 @@ impl App {
                 Style::default().fg(composer_muted(theme)),
             ));
         let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(block, rect);
         if inner.width == 0 || inner.height == 0 {
             return;
@@ -548,7 +548,7 @@ impl App {
                 Style::default().fg(composer_muted(theme)),
             ));
         let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(block, rect);
         let drawn = inner.height as usize;
         for (row, index) in (offset..).take(drawn).enumerate() {

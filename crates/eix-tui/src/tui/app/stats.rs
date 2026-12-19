@@ -125,7 +125,7 @@ impl App {
                 Style::default().fg(muted).bg(dialog_bg),
             ));
         let inner = block.inner(rect);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(block, rect);
         let body: Vec<Line> = if sidebar.info.is_some() {
             insights::report(&sidebar.data, theme, inner.width as usize)

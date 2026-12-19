@@ -96,7 +96,7 @@ impl App {
         let start = cursor.saturating_sub(visible.saturating_sub(1));
         let width = cmdline_area.width.min(88);
         let rect = Rect::new(cmdline_area.x, status_y - height, width, height);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
 
         let panel = composer_background(self.theme);
         let muted = composer_muted(self.theme);
@@ -215,7 +215,7 @@ impl App {
         } else {
             composer_success(theme)
         };
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -302,7 +302,7 @@ impl App {
         } else {
             composer_accent(self.theme)
         };
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -340,7 +340,7 @@ impl App {
         let warn = composer_warn(theme);
         // Clear the composer chrome and content first; the dialog occupies the
         // bottom rows of the same slot.
-        frame.render_widget(Clear, input_area);
+        clear_overlay(frame, input_area);
         frame.render_widget(
             Block::default().style(Style::default().bg(panel)),
             input_area,
@@ -402,7 +402,7 @@ impl App {
             area.width.saturating_sub(4),
             area.height.saturating_sub(4),
         );
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         let inner_width = rect.width.saturating_sub(2) as usize;
         let inner_height = rect.height.saturating_sub(3) as usize; // borders + hint
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
@@ -522,7 +522,7 @@ impl App {
         };
         let rows = (inbox.items.len() as u16 + 4).min(area.height.saturating_sub(2).max(5));
         let rect = centered(area, area.width.saturating_sub(6).max(30), rows);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
         let inner = rect.width.saturating_sub(2) as usize;
 
@@ -588,7 +588,7 @@ impl App {
         // Process inspection is an overlay like the pickers, not a full-screen
         // mode; keep the same inset instead of covering the terminal.
         let rect = search_dialog_rect(area);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
         let inner_height = rect.height.saturating_sub(2) as usize;
         let inner_width = rect.width.saturating_sub(2) as usize;
@@ -694,7 +694,7 @@ impl App {
         let Some(view) = &mut self.text_view else {
             return;
         };
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
         let hint = " j/k scroll · PgUp/PgDn · g/G · Esc close ";
         let block = Block::default()
@@ -784,7 +784,7 @@ impl App {
         let Some(view) = self.image_view.as_mut() else {
             return;
         };
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
         let block = Block::default()
             .borders(Borders::ALL)
@@ -890,7 +890,7 @@ impl App {
         } else {
             search_dialog_rect(area)
         };
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         let provider_title = self
             .picker
             .as_ref()
@@ -1812,7 +1812,7 @@ fn draw_suggestion_panel(
     let start = cursor.saturating_sub(visible.saturating_sub(1));
     let width = input_area.width.min(88);
     let rect = Rect::new(input_area.x, input_area.y - height, width, height);
-    frame.render_widget(Clear, rect);
+    clear_overlay(frame, rect);
 
     let panel = composer_background(theme);
     let muted = composer_muted(theme);

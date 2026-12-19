@@ -959,6 +959,63 @@ fn a_tiny_terminal_never_panics_and_clamps_the_picker_frame() {
 }
 
 #[test]
+fn a_wide_transcript_glyph_on_the_dialog_edge_does_not_erase_the_border() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let make_app = |texts: Vec<String>| {
+        let events = texts
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| {
+                SessionEvent::new(
+                    "s1",
+                    i as u64 + 1,
+                    EventKind::AssistantMessage,
+                    serde_json::json!({ "text": text, "model": "test" }),
+                )
+            })
+            .collect();
+        let mut app = App::new(None);
+        app.views
+            .push(SessionView::new(Session::new("s1", "one", "/tmp"), events));
+        app.focused = 0;
+        app.connected = true;
+        app
+    };
+
+    let mut probe = make_app(vec!["A".into(); 4]);
+    let probe_buffer = render_buffer(&mut probe, 100, 30);
+    let rect = search_dialog_rect(probe_buffer.area);
+    // Assistant messages occupy every other transcript row; this one sits
+    // inside the dialog's vertical span.
+    let row = rect.top() + 1;
+    let event = ((row - 1) / 2) as usize;
+    let start_x = (0..probe_buffer.area.width)
+        .find(|&x| probe_buffer[(x, 1)].symbol() == "A")
+        .expect("transcript text is visible");
+    let padding = rect.left().saturating_sub(1).saturating_sub(start_x) as usize;
+    let mut texts = vec!["A".to_string(); event + 1];
+    texts[event] = format!("{}界保持", "A".repeat(padding));
+    let mut app = make_app(texts);
+    let base = render_buffer(&mut app, 100, 30);
+    assert_eq!(base[(rect.left() - 1, row)].symbol(), "界");
+
+    app.open_picker(PickerKind::Themes, &tx);
+    let buffer = render_buffer(&mut app, 100, 30);
+    assert_eq!(buffer[(rect.left() - 1, row)].symbol(), " ");
+    assert_eq!(
+        buffer[(rect.left(), row)].symbol(),
+        glyphs::border_set().vertical_left
+    );
+    for y in rect.top()..rect.bottom() {
+        assert_ne!(
+            buffer[(rect.left() - 1, y)].symbol(),
+            "界",
+            "a wide glyph still straddles the dialog border on row {y}"
+        );
+    }
+}
+
+#[test]
 fn the_transcript_outside_the_picker_frame_still_renders() {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = marker_app();

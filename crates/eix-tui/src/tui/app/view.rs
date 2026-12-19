@@ -786,7 +786,7 @@ impl App {
         // write untouched. Erase the whole card first so the transcript behind
         // it cannot show through blank rows.
         if self.effective_layout(area) == PaneLayout::Hacker {
-            frame.render_widget(Clear, area);
+            clear_overlay(frame, area);
         }
         frame.render_widget(paragraph, area);
 
@@ -1205,7 +1205,7 @@ impl App {
         let height = (lines.len() as u16 + 2).clamp(3, area.height.saturating_sub(2));
         let rect = centered(area, width, height);
         let background = dialog_background(self.theme);
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(
             Block::default().style(Style::default().bg(background)),
             rect,
@@ -1633,7 +1633,7 @@ fn draw_retry_banner(frame: &mut Frame, area: Rect, retry: &RetryBanner, theme: 
     if let Some(background) = background {
         style = style.bg(background);
     }
-    frame.render_widget(Clear, rect);
+    clear_overlay(frame, rect);
     frame.render_widget(Paragraph::new(lines).style(style), rect);
 }
 

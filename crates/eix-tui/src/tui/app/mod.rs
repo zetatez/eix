@@ -20,7 +20,7 @@ use eix_core::{
     ProcessList, ProcessOutput, ProcessStatus, Session, SessionMode, SessionStatus, SubmitResult,
     TodoItem, ToolCallPayload, ToolResultPayload, UserMessagePayload, THEME_PRESETS,
 };
-use ratatui::buffer::CellDiffOption;
+use ratatui::buffer::{CellDiffOption, CellWidth};
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -5049,7 +5049,7 @@ fn draw_help(
         .min(HELP_KEY_MAX);
 
     let rect = search_dialog_rect(area);
-    frame.render_widget(Clear, rect);
+    clear_overlay(frame, rect);
     let title = if scope.is_some() {
         format!(" keys · {matches}/{total} ")
     } else {
@@ -5758,7 +5758,7 @@ impl App {
             width: area.width.saturating_sub(2),
             height,
         };
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
 
         let mut lines = Vec::with_capacity(content_rows);
@@ -5933,7 +5933,7 @@ fn draw_input_card(frame: &mut Frame, area: Rect, pending: &PendingInput, theme:
         width: area.width.saturating_sub(2),
         height,
     };
-    frame.render_widget(Clear, rect);
+    clear_overlay(frame, rect);
     frame.render_widget(Block::default().style(Style::default().bg(dialog_bg)), rect);
     let inner = rect.width.saturating_sub(2) as usize;
     let cursor = pending.cursors[tab].min(rows.saturating_sub(1));
@@ -6167,6 +6167,33 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
         width: width.min(area.width),
         height: height.min(area.height),
     }
+}
+
+/// Clear an overlay rectangle without leaving half of a wide glyph behind on
+/// the edge it shares with the content underneath.
+///
+/// A CJK grapheme just left of the dialog has its second cell inside the
+/// cleared rect. Clearing only the inside half leaves the leading cell in the
+/// buffer (and on the terminal), so the terminal keeps drawing the wide glyph
+/// across the border cell and the border disappears. Turning that leading cell
+/// into a plain space first makes the terminal erase the glyph cleanly.
+fn clear_overlay(frame: &mut Frame, rect: Rect) {
+    let area = frame.area().intersection(rect);
+    if area.is_empty() {
+        return;
+    }
+    let buffer = frame.buffer_mut();
+    let buffer_area = *buffer.area();
+    if area.left() > buffer_area.left() {
+        let x = area.left() - 1;
+        for y in area.top()..area.bottom() {
+            let cell = &mut buffer[(x, y)];
+            if cell.cell_width() > 1 {
+                cell.set_symbol(" ");
+            }
+        }
+    }
+    frame.render_widget(Clear, rect);
 }
 
 /// Drop the always-update hints an overlay left in the previous frame. The

@@ -133,7 +133,7 @@ impl App {
                 },
                 Style::default().fg(muted).bg(background),
             ));
-        frame.render_widget(Clear, rect);
+        clear_overlay(frame, rect);
         frame.render_widget(
             Paragraph::new(lines).block(block).style(
                 Style::default()
@@ -216,7 +216,7 @@ impl App {
                 ToastTone::Success => composer_success(self.theme),
                 ToastTone::Warning => composer_warn(self.theme),
             };
-            frame.render_widget(Clear, rect);
+            clear_overlay(frame, rect);
             frame.render_widget(
                 Paragraph::new(text).alignment(Alignment::Right).style(
                     Style::default()
