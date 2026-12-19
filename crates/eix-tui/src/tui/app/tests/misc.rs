@@ -2172,3 +2172,58 @@ fn clicking_outside_a_transcript_image_does_not_open_the_viewer() {
         "a click away from the image leaves the viewer closed"
     );
 }
+
+#[test]
+fn the_status_bar_shows_waiting_for_daemon_only_while_a_request_is_slow() {
+    let mut app = app_with_panes(&["s1"]);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    assert!(app.status_bar_middle().is_none(), "idle bar has no middle");
+
+    app.handle_event(Event::RpcSlow(true), &tx);
+    let line = app
+        .status_bar_middle()
+        .expect("slow request shows the hint");
+    let text: String = line
+        .spans
+        .iter()
+        .map(|span| span.content.as_ref())
+        .collect();
+    assert!(
+        text.contains("waiting for daemon…"),
+        "unexpected middle status: {text}"
+    );
+
+    app.handle_event(Event::RpcSlow(false), &tx);
+    assert!(
+        app.status_bar_middle().is_none(),
+        "the hint clears with the slow flag"
+    );
+}
+
+#[test]
+fn a_slow_rpc_keeps_the_draft_and_clears_the_hint() {
+    let mut app = app_with_panes(&["s1"]);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.input.set_text("half-typed draft");
+    app.handle_event(Event::RpcSlow(true), &tx);
+    assert!(app.status_bar_middle().is_some());
+    app.handle_event(Event::RpcSlow(false), &tx);
+    assert!(
+        app.status_bar_middle().is_none(),
+        "the slow flag cleared after the RPC settled"
+    );
+    assert_eq!(app.input.text(), "half-typed draft", "the draft survives");
+}
+
+#[tokio::test]
+async fn a_short_rpc_timeout_reports_the_bound() {
+    let timeout = std::time::Duration::from_millis(50);
+    let error = crate::tui::net::timeout_message("session.list", timeout);
+    assert!(error.contains("within"), "{error}");
+    assert!(error.contains("50ms"), "{error}");
+    let secs = crate::tui::net::timeout_message("session.list", crate::tui::net::RPC_TIMEOUT);
+    assert!(secs.contains("within"), "{secs}");
+    assert!(secs.contains("10s"), "{secs}");
+}

@@ -2102,6 +2102,9 @@ impl App {
                 self.exit_message = Some(reason);
                 self.should_quit = true;
             }
+            Event::RpcSlow(slow) => {
+                self.rpc_slow = slow;
+            }
         }
     }
 

@@ -3020,6 +3020,9 @@ pub struct App {
     /// an event, so nothing here reaches the transcript or the log.
     retries: HashMap<String, RetryBanner>,
     status: String,
+    /// True while the controller reports a request waiting past
+    /// `RPC_SLOW_AFTER`; the status bar middle shows `waiting for daemon…`.
+    rpc_slow: bool,
     /// `/voice` state: `Some(level)` while the microphone is being read.
     voice: Option<f32>,
     /// Utterances this prompt is waiting on: `asr.finish` is acknowledged at

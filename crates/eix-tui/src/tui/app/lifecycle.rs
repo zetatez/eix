@@ -106,6 +106,7 @@ impl App {
             transcript_search: None,
             retries: HashMap::new(),
             status: "connecting…".into(),
+            rpc_slow: false,
             voice: None,
             voice_utterances: Vec::new(),
             voice_inserted: Default::default(),

@@ -516,6 +516,20 @@ impl App {
                 Style::default().fg(muted).bg(panel),
             ));
         }
+        // A request past the slow threshold leaves the frame looking stuck;
+        // say so in the stable middle area instead of a transient toast.
+        if self.rpc_slow {
+            if !spans.is_empty() {
+                spans.push(Span::styled(
+                    glyphs::sep(),
+                    Style::default().fg(muted).bg(panel),
+                ));
+            }
+            spans.push(Span::styled(
+                "waiting for daemon…",
+                Style::default().fg(warn).bg(panel),
+            ));
+        }
         if let Some(session) = self.status_session() {
             if let Some(state) = self.integrations.get(&session.id) {
                 if !matches!(

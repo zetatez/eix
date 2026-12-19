@@ -744,6 +744,9 @@ pub enum Event {
         message: String,
     },
     Closed(String),
+    /// A request has been waiting past `RPC_SLOW_AFTER` (true) or finally
+    /// answered/timed out (false), so the status bar can show progress.
+    RpcSlow(bool),
 }
 
 pub fn spawn(
@@ -778,6 +781,23 @@ async fn run(
     let cwd = std::env::current_dir().context("cannot determine current directory")?;
     ensure_endpoint(&endpoint, &data_dir, config.as_deref()).await?;
     let (requester, mut net_events) = Requester::connect(&endpoint).await?;
+    // Publish the slow-request flag to the UI without making the draw path
+    // poll anything: one small observer task per connection.
+    {
+        let slow = requester.slow_flag();
+        let events = ev_tx.clone();
+        tokio::spawn(async move {
+            let mut last = false;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let now = slow.load(std::sync::atomic::Ordering::Relaxed);
+                if now != last {
+                    last = now;
+                    let _ = events.send(Event::RpcSlow(now));
+                }
+            }
+        });
+    }
     // Capture lives in the client, so dictation is driven here rather than by
     // the request dispatcher: it owns a long-lived task and a stop handle.
     let capture = eix_core::Config::load(config.as_deref())
