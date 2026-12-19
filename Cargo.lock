@@ -908,7 +908,7 @@ name = "eix-core"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "dirs",
  "libc",
  "regex",
@@ -930,7 +930,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "arboard",
- "base64 0.22.1",
+ "base64 0.23.1",
  "eframe",
  "egui",
  "eix-core",
@@ -982,7 +982,7 @@ name = "eix-tui"
 version = "0.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "crossterm",
  "dirs",
@@ -1008,7 +1008,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "chrono",
  "eix-core",
  "eix-plugin-abi",
