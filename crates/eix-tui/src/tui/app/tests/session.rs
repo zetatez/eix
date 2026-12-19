@@ -22,6 +22,23 @@ fn startup_attaches_the_session_for_the_launch_directory() {
 }
 
 #[test]
+fn workspace_cwd_tracks_the_focused_pane_not_the_launch_directory() {
+    let mut app = App::new(None);
+    let launch = Path::new("/tmp/eix-workspace-launch");
+    app.set_launch_cwd(launch);
+    assert_eq!(app.workspace_cwd(), launch.to_path_buf());
+
+    for (id, cwd) in [("a", "/tmp/eix-workspace-a"), ("b", "/tmp/eix-workspace-b")] {
+        app.views
+            .push(SessionView::new(Session::new(id, id, cwd), Vec::new()));
+    }
+    app.focused = 0;
+    assert_eq!(app.workspace_cwd(), PathBuf::from("/tmp/eix-workspace-a"));
+    app.focused = 1;
+    assert_eq!(app.workspace_cwd(), PathBuf::from("/tmp/eix-workspace-b"));
+}
+
+#[test]
 fn startup_opens_the_workspace_coordinator_when_no_layout_is_saved() {
     let cwd = std::env::current_dir().expect("cwd");
     let root = cwd.to_string_lossy().into_owned();

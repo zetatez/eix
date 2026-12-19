@@ -119,7 +119,9 @@ running 为逐帧旋转的 opencode
 - session 常驻 daemon；client attach 只是订阅 + 渲染。
 - TUI / `chat` / `send` 未指定 session 时，按启动目录选择最近更新的 user session attach；
   当前目录没有 session 则新建。其他只读 CLI 命令找不到当前目录 session 时回退到最近 session。
-- TUI 按启动目录把仍打开的 pane 记录在 `<data_dir>/workspaces.json`：`Ctrl-C` / `Ctrl-D` /
+- TUI 启动时按启动目录从 `<data_dir>/workspaces.json` 加载 pane 状态；退出（以及周期保存）
+  时按当前聚焦 pane 的工作目录保存，因此启动在 B 后 `/cd` 到 A 再退出会把快照记到 A 名下，
+  B 退出时保存的工作区保持不变。`Ctrl-C` / `Ctrl-D` /
   `Z` / `/q` / `/exit` 退出时保存 pane 顺序、焦点与 layout，下次启动依次重新 attach；
   `:q` / `:qa` / `:wq` / `:x` 或最后一个 pane 的 `/close` 退出时清除记录。记录为空或 session
   已失效时，回退到该目录最近更新的 user session；旧记录缺少 layout，或旧格式（没有 `schema`

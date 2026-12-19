@@ -809,6 +809,17 @@ impl App {
             .or_else(|| std::env::current_dir().ok())
     }
 
+    /// Working directory of the focused pane, or the launch directory when no
+    /// pane is open. Saving under this key keeps a snapshot made after `/cd`
+    /// in the directory the user exits in, leaving the launch directory's own
+    /// saved workspace untouched.
+    pub fn workspace_cwd(&self) -> PathBuf {
+        self.focused_view()
+            .map(|view| view.session.cwd.clone())
+            .or_else(|| self.startup_cwd())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
     /// Coordinator of the project rooted at the launch directory, when one
     /// exists.
     ///

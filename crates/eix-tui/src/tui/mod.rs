@@ -237,6 +237,7 @@ pub async fn run(
     app.set_layout_order(&loaded.layout.enabled);
     app.set_launch_cwd(&cli_cwd);
     let mut saved_workspace = workspace::load(&data_dir, &cli_cwd);
+    let mut saved_workspace_key = workspace::key(&cli_cwd);
     app.restore_workspace(saved_workspace.clone());
     if let Ok(Some(defaults)) = eix_core::load_cli_config(&cli_cwd) {
         app.default_model = defaults.model;
@@ -365,14 +366,22 @@ pub async fn run(
             },
             _ = tokio::time::sleep_until(next_tick) => {
                 app.tick(&cmd_tx);
-                // Persist the open panes as they change. A clean quit writes
+                // Persist the open panes as they change, under the focused
+                // pane's working directory. A clean quit writes
                 // the same state again, but a crash, power loss or forced
                 // shutdown otherwise leaves a stale file and the next launch
                 // cannot reopen (and resume) the sessions that were running.
+                let workspace_cwd = app.workspace_cwd();
+                let workspace_key = workspace::key(&workspace_cwd);
                 let current = app.workspace_state();
-                if !current.sessions.is_empty() && current != saved_workspace {
-                    match workspace::save(&data_dir, &cli_cwd, &current) {
-                        Ok(()) => saved_workspace = current,
+                if !current.sessions.is_empty()
+                    && (workspace_key != saved_workspace_key || current != saved_workspace)
+                {
+                    match workspace::save(&data_dir, &workspace_cwd, &current) {
+                        Ok(()) => {
+                            saved_workspace = current;
+                            saved_workspace_key = workspace_key;
+                        }
                         Err(err) => {
                             eprintln!("eix: cannot save active sessions: {err:#}");
                         }
@@ -434,15 +443,16 @@ pub async fn run(
     app.cleanup_empty_sessions(&cmd_tx);
 
     let active = app.workspace_state();
+    let workspace_cwd = app.workspace_cwd();
     let workspace_result: Result<()> = if app.should_clear_active_workspace() {
-        workspace::clear(&data_dir, &cli_cwd)
+        workspace::clear(&data_dir, &workspace_cwd)
     } else if active.sessions.is_empty() {
         // An interrupted startup that never attached a pane, or one whose only
         // pane was an unused shell, must not erase the state saved by the
         // previous run.
         Ok(())
     } else {
-        workspace::save(&data_dir, &cli_cwd, &active)
+        workspace::save(&data_dir, &workspace_cwd, &active)
     };
 
     // Persist the colorscheme on every exit path, so Ctrl-C / Ctrl-D reopen
