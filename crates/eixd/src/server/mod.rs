@@ -60,7 +60,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, RwLock, Semaphore};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::context::{
@@ -193,6 +193,81 @@ const RECOVERY_MAX_ATTEMPTS: u32 = 64;
 /// caps the pathological case at ~16 KB instead of one entry per finished task
 /// for as long as a coordinator turn stays stuck.
 const PROJECT_WAKE_CAPACITY: usize = 256;
+
+/// Debounce for a coordinator wake batch: a short window so a burst of
+/// completions still coalesces, without making a lone completion wait 2 s.
+const WAKE_DEBOUNCE: Duration = Duration::from_millis(200);
+/// Longest a wake batch waits while new completions keep arriving.
+const WAKE_MAX_WAIT: Duration = Duration::from_secs(2);
+/// Fallback timer for the task dispatcher; normally a wake notification drives
+/// it, this only catches anything the notifications missed.
+const TASK_DISPATCH_FALLBACK: Duration = Duration::from_secs(5);
+/// How long a write waits for a conflicting lock before failing fast with the
+/// holder named.
+const WRITE_LOCK_WAIT: Duration = Duration::from_millis(150);
+
+/// Test-only overrides for the wake debounce, its hard cap and the dispatcher
+/// fallback. Zero means "use the production constant", so the pinned budget
+/// assertions in `tests.rs` keep checking the real values.
+#[cfg(test)]
+static TEST_WAKE_DEBOUNCE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_WAKE_MAX_WAIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(test)]
+static TEST_TASK_DISPATCH_FALLBACK_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Override the three injected timings for one test; pass `None` to use the
+/// production default again. The constants themselves never change.
+#[cfg(test)]
+pub(crate) fn set_test_timings(
+    debounce: Option<Duration>,
+    max_wait: Option<Duration>,
+    fallback: Option<Duration>,
+) {
+    let store = |slot: &std::sync::atomic::AtomicU64, value: Option<Duration>| {
+        slot.store(value.map_or(0, |d| d.as_millis() as u64), Ordering::Relaxed);
+    };
+    store(&TEST_WAKE_DEBOUNCE_MS, debounce);
+    store(&TEST_WAKE_MAX_WAIT_MS, max_wait);
+    store(&TEST_TASK_DISPATCH_FALLBACK_MS, fallback);
+}
+
+/// Debounce before a wake batch is submitted; `WAKE_DEBOUNCE` in production.
+fn wake_debounce() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_WAKE_DEBOUNCE_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    WAKE_DEBOUNCE
+}
+
+/// Longest a wake batch waits while completions keep arriving.
+fn wake_max_wait() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_WAKE_MAX_WAIT_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    WAKE_MAX_WAIT
+}
+
+/// Fallback timer for the task dispatcher.
+fn task_dispatch_fallback() -> Duration {
+    #[cfg(test)]
+    {
+        let ms = TEST_TASK_DISPATCH_FALLBACK_MS.load(Ordering::Relaxed);
+        if ms > 0 {
+            return Duration::from_millis(ms);
+        }
+    }
+    TASK_DISPATCH_FALLBACK
+}
 
 /// How often a bus subscriber fell behind, and how many events the newest gap
 /// dropped.
@@ -1067,6 +1142,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         lsp: Mutex::new(crate::lsp::LspSet::new()),
         todos: Mutex::new(HashMap::new()),
         task_dispatch: Mutex::new(()),
+        task_dispatch_wake: Notify::new(),
         coordinator_lock: Mutex::new(()),
         project_wake,
         project_reported: std::sync::Mutex::new(HashMap::new()),
@@ -1753,14 +1829,14 @@ impl WriteLocks {
                 Admission::Blocked { path, holder } => {
                     if tokio::time::Instant::now() >= deadline {
                         anyhow::bail!(
-                            "{} is being written by {holder} right now; retry this write in a moment",
+                            "another write by {holder} holds {}; retry or route the task elsewhere",
                             path.display()
                         );
                     }
                 }
             }
             tokio::time::sleep(backoff).await;
-            backoff = (backoff * 2).min(Duration::from_millis(250));
+            backoff = (backoff * 2).min(Duration::from_millis(100));
         }
     }
 }
@@ -1885,6 +1961,9 @@ pub(crate) struct Daemon {
     /// dispatcher can see the same queued row; without this both would hand it
     /// to a worker.
     task_dispatch: Mutex<()>,
+    /// Wakes the task dispatcher as soon as a task is created, finishes, or is
+    /// cancelled, instead of waiting for the fallback timer.
+    task_dispatch_wake: Notify,
     /// Serializes coordinator creation so two sessions created at once cannot
     /// create two coordinators for one project.
     coordinator_lock: Mutex<()>,
@@ -2613,6 +2692,9 @@ impl Daemon {
                         );
                     }
                 }
+                // A settled task may free a conflicting worker or open a
+                // dependency gate: wake the dispatcher immediately.
+                self.wake_task_dispatch();
             }
             // A report that arrived while this coordinator turn was running
             // was parked instead of dropped. Replay it as soon as the turn is
@@ -3917,7 +3999,6 @@ impl Daemon {
     /// "a queued task is retried while it can run".
     async fn task_dispatch_loop(self: Arc<Self>) {
         loop {
-            tokio::time::sleep(Duration::from_secs(1)).await;
             let timeout = self.config.load().projects.task_timeout_secs;
             if timeout > 0 {
                 if let Err(err) = self.expire_running_tasks(timeout).await {
@@ -3927,7 +4008,18 @@ impl Daemon {
             if let Err(err) = self.dispatch_queued_tasks().await {
                 crate::log_info!("eixd: task dispatcher: {}", redact(&format!("{err:#}")));
             }
+            // Woken by task creation/terminal state; the timer is only the
+            // fallback for anything that did not emit a notification.
+            tokio::select! {
+                _ = self.task_dispatch_wake.notified() => {}
+                _ = tokio::time::sleep(task_dispatch_fallback()) => {}
+            }
         }
+    }
+
+    /// Nudge the dispatcher so a queued task starts as soon as it can.
+    pub(super) fn wake_task_dispatch(&self) {
+        self.task_dispatch_wake.notify_one();
     }
 
     /// Cancel a task whose worker turn outlived `timeout_secs`.
@@ -4000,16 +4092,34 @@ impl Daemon {
     /// finishes ten tasks does not pay for ten coordinator turns.
     async fn coordinator_wake_loop(self: Arc<Self>, mut rx: mpsc::Receiver<String>) {
         while let Some(project_id) = rx.recv().await {
-            // Coalesce: a task finishing usually means another is about to.
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            let mut projects: HashMap<String, WakeReason> = HashMap::new();
-            if let Some(reason) = self.project_wake.take(&project_id) {
-                projects.insert(project_id, reason);
+            // Coalesce a burst with a short debounce and a hard cap: a lone
+            // completion should not wait a fixed 2 s before its wake.
+            let mut ids = vec![project_id];
+            let max_deadline = tokio::time::Instant::now() + wake_max_wait();
+            let mut debounce = (tokio::time::Instant::now() + wake_debounce()).min(max_deadline);
+            let mut closed = false;
+            loop {
+                let wait_until = debounce.min(max_deadline);
+                tokio::select! {
+                    next = rx.recv() => match next {
+                        Some(more) => {
+                            ids.push(more);
+                            debounce =
+                                (tokio::time::Instant::now() + wake_debounce()).min(max_deadline);
+                        }
+                        None => {
+                            closed = true;
+                            break;
+                        }
+                    },
+                    _ = tokio::time::sleep_until(wait_until) => break,
+                }
             }
+            let mut projects: HashMap<String, WakeReason> = HashMap::new();
             // The queue holds one id per project, so this drains distinct
-            // projects that arrived during the sleep. Their reasons live in
+            // projects that arrived during the debounce. Their reasons live in
             // the side table, where duplicates already merged into one entry.
-            while let Ok(more) = rx.try_recv() {
+            for more in ids {
                 let Some(reason) = self.project_wake.take(&more) else {
                     continue;
                 };
@@ -4032,6 +4142,9 @@ impl Daemon {
             // The channel had room again as soon as this batch drained, so
             // offers refused while it was full are promoted now.
             self.project_wake.promote_parked();
+            if closed {
+                break;
+            }
         }
     }
 
@@ -5192,6 +5305,120 @@ use prompts::*;
 use util::*;
 
 pub(crate) use util::{required_scope, RpcError};
+
+/// Build a daemon with the same field wiring as [`run`], but without starting
+/// the background loops (`integration_loop`, `schedule_loop`,
+/// `task_dispatch_loop`, `coordinator_wake_loop`) and without recovering
+/// on-disk state. Tests drive the wake and dispatch paths directly.
+#[cfg(test)]
+pub(crate) async fn test_daemon(config: Config) -> Result<Arc<Daemon>> {
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let data_dir =
+        std::env::temp_dir().join(format!("eixd-test-daemon-{}-{nanos}", std::process::id()));
+    fs::create_dir_all(&data_dir)
+        .with_context(|| format!("cannot create data dir {}", data_dir.display()))?;
+    eix_core::config::set_spill_root(&data_dir);
+    let socket = data_dir.join("eix.sock");
+    let db_path = data_dir.join("eix.sqlite3");
+    let store = Arc::new(Store::open(&db_path)?);
+    let provider = arc_swap::ArcSwap::from_pointee(
+        Provider::new(&config, &data_dir).map_err(|e| anyhow::anyhow!("{e}"))?,
+    );
+    let (bus, _) = broadcast::channel(2048);
+    let snapshots = Snapshotter::new(data_dir.join("snapshots"));
+    let staging = Staging::new(data_dir.join("staging"));
+    let processes = Arc::new(ProcessRegistry::new(
+        Arc::clone(&store),
+        bus.clone(),
+        data_dir.clone(),
+    ));
+    let blobs = BlobStore::new(data_dir.join("blobs"), config.images.clone());
+    let memory = MemoryStore::with_max_chars(data_dir.join("memory"), config.memory.max_chars);
+    let subagent_concurrency = config.tools.max_parallel_subagents;
+    let plugins =
+        crate::plugin::PluginManager::new(Arc::clone(&store), data_dir.clone(), bus.clone());
+    plugins.load(&config).await;
+    let asr = Arc::new(crate::asr::Manager::new(bus.clone()));
+    let (project_wake, _project_wake_rx) = ProjectWake::new(PROJECT_WAKE_CAPACITY);
+    Ok(Arc::new(Daemon {
+        store,
+        data_dir: data_dir.clone(),
+        socket,
+        build: eix_core::build_version!().to_string(),
+        exe: std::env::current_exe().unwrap_or_default(),
+        exe_sha256: String::new(),
+        started_at_ms: eix_core::now_ms() as u64,
+        config_loaded_at_ms: std::sync::atomic::AtomicU64::new(eix_core::now_ms() as u64),
+        config_path: config
+            .explicit_path
+            .clone()
+            .unwrap_or_else(eix_core::config::default_config_path),
+        provider,
+        config: arc_swap::ArcSwap::from_pointee(config),
+        model_override: arc_swap::ArcSwap::from_pointee(None),
+        auth: crate::auth::Store::under_data_dir(&data_dir),
+        subagent_concurrency: AtomicUsize::new(subagent_concurrency),
+        bus,
+        blobs,
+        blob_gc_running: AtomicBool::new(false),
+        memory,
+        started: Instant::now(),
+        snapshots,
+        snapshot_lock: Mutex::new(()),
+        rewind_lock: Mutex::new(()),
+        staging,
+        processes,
+        mcp: Mutex::new(crate::mcp::McpSet::new(data_dir.join("oauth").join("mcp"))),
+        plugins,
+        asr,
+        lsp: Mutex::new(crate::lsp::LspSet::new()),
+        todos: Mutex::new(HashMap::new()),
+        task_dispatch: Mutex::new(()),
+        task_dispatch_wake: Notify::new(),
+        coordinator_lock: Mutex::new(()),
+        project_wake,
+        project_reported: std::sync::Mutex::new(HashMap::new()),
+        pending_wakes: std::sync::Mutex::new(HashMap::new()),
+        report_only_turns: std::sync::Mutex::new(HashMap::new()),
+        board_reads: std::sync::Mutex::new(HashMap::new()),
+        turns: Mutex::new(HashMap::new()),
+        goal_waiters: std::sync::Mutex::new(HashSet::new()),
+        finished_turns: std::sync::Mutex::new(HashMap::new()),
+        idempotent: std::sync::Mutex::new(HashMap::new()),
+        worktree_creating: Mutex::new(HashSet::new()),
+        integration_lock: Mutex::new(()),
+        approvals: Mutex::new(HashMap::new()),
+        approval_queue: Mutex::new(HashMap::new()),
+        write_locks: WriteLocks::default(),
+        always: Mutex::new(HashMap::new()),
+        inputs: Mutex::new(HashMap::new()),
+        btws: Mutex::new(HashMap::new()),
+        notified: std::sync::Mutex::new(HashMap::new()),
+        temporary_modes: std::sync::Mutex::new(HashMap::new()),
+        skill_tools: Mutex::new(HashMap::new()),
+        token_scales: std::sync::Mutex::new(HashMap::new()),
+        compactions: std::sync::Mutex::new(HashMap::new()),
+        compaction_guards: std::sync::Mutex::new(HashMap::new()),
+        new_context_requests: std::sync::Mutex::new(HashSet::new()),
+        model_catalog: Mutex::new(ModelCatalogCache::default()),
+        context_limits: crate::context_limits::ContextLimits::load(&data_dir),
+        classifier_cache: Mutex::new(HashMap::new()),
+        read_cache: Mutex::new(ReadCache::default()),
+        prompt_cache: Mutex::new(PromptCache::default()),
+        ledger_info_cache: std::sync::Mutex::new(HashMap::new()),
+        last_context_emit: std::sync::Mutex::new(HashMap::new()),
+        workspace_summaries: Mutex::new(HashMap::new()),
+        config_rev: AtomicUsize::new(0),
+        self_config_write: AtomicBool::new(false),
+        pairing: std::sync::Mutex::new(HashMap::new()),
+        pairing_failures: std::sync::Mutex::new(PairingFailures::default()),
+        share_sessions: std::sync::Mutex::new(HashMap::new()),
+        share_failures: std::sync::Mutex::new(HashMap::new()),
+    }))
+}
 
 #[cfg(test)]
 mod tests;

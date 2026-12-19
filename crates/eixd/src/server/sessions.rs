@@ -783,6 +783,7 @@ impl Daemon {
         };
         self.store.create_task(&task)?;
         self.emit_value("task.created", serde_json::to_value(&task)?);
+        self.wake_task_dispatch();
         Ok(task)
     }
 
@@ -989,6 +990,8 @@ impl Daemon {
                     .set_task_state(&task.id, eix_core::TaskState::Queued, Some(&target))?
                     .unwrap_or(task);
                 self.emit_value("task.updated", serde_json::to_value(&queued)?);
+                drop(_dispatch);
+                self.wake_task_dispatch();
                 return Ok(queued);
             }
             // Nothing free and nothing conflicting: keep the place in line.
@@ -1020,6 +1023,11 @@ impl Daemon {
             }
         }
         self.emit_value("task.updated", serde_json::to_value(&task)?);
+        // The row is now `running`, so a second `assign_task` sees a non-queued
+        // task and refuses. Release the dispatch lock before submitting the
+        // prompt: provider/session startup can be slow and must not block other
+        // routing decisions.
+        drop(_dispatch);
         // A dispatch that only changed rows would leave the task "running"
         // forever with nothing running. Hand the work to the session now; the
         // turn's completion moves the task to a terminal state.
@@ -1089,6 +1097,7 @@ impl Daemon {
         // tool call happens to unwind.
         self.write_locks.release_owner(&task.id, "");
         self.emit_value("task.updated", serde_json::to_value(&task)?);
+        self.wake_task_dispatch();
         let note = match reason {
             Some(reason) => format!("task cancelled: {} ({reason})", task.title),
             None => format!("task cancelled: {}", task.title),
@@ -1151,6 +1160,7 @@ impl Daemon {
                 );
             }
         }
+        self.wake_task_dispatch();
         Ok(())
     }
 

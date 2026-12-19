@@ -1575,7 +1575,7 @@ impl Daemon {
                         Some((owner, paths)) => {
                             let permit = self
                                 .write_locks
-                                .try_acquire(&session.cwd, paths, owner, Duration::from_secs(2))
+                                .try_acquire(&session.cwd, paths, owner, WRITE_LOCK_WAIT)
                                 .await?;
                             self.report_agent_lock(&session, tool, true);
                             Some(permit)

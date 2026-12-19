@@ -614,7 +614,7 @@ impl Daemon {
         let mut permit = match locks {
             Some((cwd, owner, paths)) => match self
                 .write_locks
-                .try_acquire(cwd, paths, owner, Duration::from_secs(2))
+                .try_acquire(cwd, paths, owner, WRITE_LOCK_WAIT)
                 .await
             {
                 Ok(permit) => Some(permit),

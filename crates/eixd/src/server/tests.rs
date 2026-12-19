@@ -57,27 +57,17 @@ async fn write_locks_allow_distinct_files_and_refuse_an_overlap_immediately() {
     let locks = WriteLocks::default();
     let cwd = Path::new("/workspace");
     let first = locks
-        .try_acquire(
-            cwd,
-            &[cwd.join("a")],
-            &owner("t1"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &[cwd.join("a")], &owner("t1"), WRITE_LOCK_WAIT)
         .await
         .expect("a is free");
     let second = locks
-        .try_acquire(
-            cwd,
-            &[cwd.join("b")],
-            &owner("t2"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &[cwd.join("b")], &owner("t2"), WRITE_LOCK_WAIT)
         .await
         .expect("b is free while a is held");
     // An overlap is refused within the bounded wait instead of blocking.
     let targets = [cwd.join("b"), cwd.join("a"), cwd.join("a")];
     let blocked = locks
-        .try_acquire(cwd, &targets, &owner("t3"), Duration::from_millis(30))
+        .try_acquire(cwd, &targets, &owner("t3"), WRITE_LOCK_WAIT)
         .await;
     assert!(blocked.is_err(), "an overlapping writer must be refused");
     drop(first);
@@ -88,7 +78,7 @@ async fn write_locks_allow_distinct_files_and_refuse_an_overlap_immediately() {
             cwd,
             &[cwd.join("a"), cwd.join("b")],
             &owner("t3"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("both files are free again");
@@ -171,21 +161,11 @@ async fn the_same_owner_writes_one_file_twice_without_blocking_on_itself() {
     let me = owner("t1");
 
     let first = locks
-        .try_acquire(
-            cwd,
-            std::slice::from_ref(&path),
-            &me,
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, std::slice::from_ref(&path), &me, WRITE_LOCK_WAIT)
         .await
         .expect("first write");
     let second = locks
-        .try_acquire(
-            cwd,
-            std::slice::from_ref(&path),
-            &me,
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, std::slice::from_ref(&path), &me, WRITE_LOCK_WAIT)
         .await
         .expect("the same owner re-enters instead of waiting on itself");
     // Both are real holds; the file frees only when the last one ends.
@@ -206,22 +186,12 @@ async fn multi_file_admission_does_not_depend_on_the_order_the_caller_names() {
     let b = cwd.join("b.rs");
 
     let held = locks
-        .try_acquire(
-            cwd,
-            &[a.clone(), b.clone()],
-            &owner("t1"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &[a.clone(), b.clone()], &owner("t1"), WRITE_LOCK_WAIT)
         .await
         .expect("both files are free");
     // The opposite order is refused as a whole, not half-taken.
     let err = match locks
-        .try_acquire(
-            cwd,
-            &[b.clone(), a.clone()],
-            &owner("t2"),
-            Duration::from_millis(30),
-        )
+        .try_acquire(cwd, &[b.clone(), a.clone()], &owner("t2"), WRITE_LOCK_WAIT)
         .await
     {
         Ok(_) => panic!("one caller must lose"),
@@ -231,7 +201,7 @@ async fn multi_file_admission_does_not_depend_on_the_order_the_caller_names() {
     drop(held);
     // With the pair released, the reversed order succeeds.
     let permit = locks
-        .try_acquire(cwd, &[b, a], &owner("t2"), Duration::from_millis(50))
+        .try_acquire(cwd, &[b, a], &owner("t2"), WRITE_LOCK_WAIT)
         .await
         .expect("the reversed order acquires once the pair is free");
     drop(permit);
@@ -244,21 +214,11 @@ async fn differently_spelled_paths_are_one_key() {
     let locks = WriteLocks::default();
     let cwd = Path::new("/workspace");
     let held = locks
-        .try_acquire(
-            cwd,
-            &[cwd.join("a.rs")],
-            &owner("t1"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &[cwd.join("a.rs")], &owner("t1"), WRITE_LOCK_WAIT)
         .await
         .expect("the file is free");
     let blocked = locks
-        .try_acquire(
-            cwd,
-            &[cwd.join("./a.rs")],
-            &owner("t2"),
-            Duration::from_millis(30),
-        )
+        .try_acquire(cwd, &[cwd.join("./a.rs")], &owner("t2"), WRITE_LOCK_WAIT)
         .await;
     assert!(
         blocked.is_err(),
@@ -398,7 +358,7 @@ async fn a_file_lock_is_released_as_soon_as_the_write_ends() {
                 cwd,
                 std::slice::from_ref(&path),
                 &owner("t1"),
-                Duration::from_millis(50),
+                WRITE_LOCK_WAIT,
             )
             .await
             .expect("the file is free");
@@ -409,7 +369,7 @@ async fn a_file_lock_is_released_as_soon_as_the_write_ends() {
     // and a write that returned early on error release the same way.
     assert!(locks.held_paths().is_empty(), "no lock outlives the write");
     let permit = locks
-        .try_acquire(cwd, &[path], &owner("t2"), Duration::from_millis(50))
+        .try_acquire(cwd, &[path], &owner("t2"), WRITE_LOCK_WAIT)
         .await
         .expect("a second worker takes the same file at once");
     drop(permit);
@@ -426,7 +386,7 @@ async fn a_write_on_a_busy_file_reports_the_holder_instead_of_waiting_forever() 
             cwd,
             std::slice::from_ref(&path),
             &owner("t1"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("the file is free");
@@ -435,7 +395,7 @@ async fn a_write_on_a_busy_file_reports_the_holder_instead_of_waiting_forever() 
             cwd,
             std::slice::from_ref(&path),
             &owner("t2"),
-            Duration::from_millis(30),
+            WRITE_LOCK_WAIT,
         )
         .await
     {
@@ -449,7 +409,7 @@ async fn a_write_on_a_busy_file_reports_the_holder_instead_of_waiting_forever() 
     drop(held);
     // Once the holder finishes, the retry succeeds.
     let permit = locks
-        .try_acquire(cwd, &[path], &owner("t2"), Duration::from_millis(50))
+        .try_acquire(cwd, &[path], &owner("t2"), WRITE_LOCK_WAIT)
         .await
         .expect("the file is free again");
     drop(permit);
@@ -460,22 +420,12 @@ async fn disjoint_files_are_held_at_the_same_time() {
     let locks = WriteLocks::default();
     let cwd = Path::new("/workspace");
     let first = locks
-        .try_acquire(
-            cwd,
-            &[cwd.join("a.rs")],
-            &owner("t1"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &[cwd.join("a.rs")], &owner("t1"), WRITE_LOCK_WAIT)
         .await
         .expect("a.rs is free");
     // A different file never waits on the first write.
     let second = locks
-        .try_acquire(
-            cwd,
-            &[cwd.join("b.rs")],
-            &owner("t2"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &[cwd.join("b.rs")], &owner("t2"), WRITE_LOCK_WAIT)
         .await
         .expect("b.rs is free while a.rs is locked");
     assert_eq!(locks.held_paths().len(), 2);
@@ -497,7 +447,7 @@ async fn an_unprovable_write_takes_no_lock_and_blocks_nobody() {
     let unrelated = [cwd.join("other.rs")];
 
     let bulk = locks
-        .try_acquire(cwd, &[], &owner("bulk-task"), Duration::from_millis(50))
+        .try_acquire(cwd, &[], &owner("bulk-task"), WRITE_LOCK_WAIT)
         .await
         .expect("an unprovable write is admitted instead of locking the tree");
     let keys: Vec<String> = locks
@@ -513,12 +463,7 @@ async fn an_unprovable_write_takes_no_lock_and_blocks_nobody() {
     // A different task writing a concrete file is not blocked, and is not
     // told anything about a directory.
     let file = locks
-        .try_acquire(
-            cwd,
-            &unrelated,
-            &owner("other-task"),
-            Duration::from_millis(50),
-        )
+        .try_acquire(cwd, &unrelated, &owner("other-task"), WRITE_LOCK_WAIT)
         .await
         .expect("an unrelated file stays writable while a bulk write runs");
     assert_eq!(locks.held_paths().len(), 1);
@@ -542,7 +487,7 @@ async fn two_tasks_write_different_files_under_one_declared_directory() {
             cwd,
             &[cwd.join("crates/eixd/src/server.rs")],
             &owner("t1"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("server.rs is free");
@@ -551,7 +496,7 @@ async fn two_tasks_write_different_files_under_one_declared_directory() {
             cwd,
             &[cwd.join("crates/eixd/src/tools.rs")],
             &owner("t2"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("a different file in the same directory must not be blocked");
@@ -591,7 +536,7 @@ async fn the_same_file_still_reports_per_file_contention() {
             cwd,
             std::slice::from_ref(&target),
             &owner("t1"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("the file is free");
@@ -600,7 +545,7 @@ async fn the_same_file_still_reports_per_file_contention() {
             cwd,
             std::slice::from_ref(&target),
             &owner("t2"),
-            Duration::from_millis(30),
+            WRITE_LOCK_WAIT,
         )
         .await
     {
@@ -2724,7 +2669,7 @@ async fn a_slow_hold_is_reported_once_per_permit_and_a_fast_one_not_at_all() {
             cwd,
             std::slice::from_ref(&path),
             &owner("slow"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("the file is free");
@@ -2742,7 +2687,7 @@ async fn a_slow_hold_is_reported_once_per_permit_and_a_fast_one_not_at_all() {
             cwd,
             std::slice::from_ref(&path),
             &owner("fast"),
-            Duration::from_millis(50),
+            WRITE_LOCK_WAIT,
         )
         .await
         .expect("the file is free again");
@@ -2769,7 +2714,7 @@ async fn every_exit_path_frees_the_file_for_the_next_writer_at_once() {
                 cwd,
                 std::slice::from_ref(&path),
                 &owner("t1"),
-                Duration::from_millis(50),
+                WRITE_LOCK_WAIT,
             )
             .await
             .expect("the file is free");
@@ -2795,7 +2740,7 @@ async fn one_admission_covers_every_file_of_a_multi_file_write() {
     // One call, all N paths: the window does not grow per file, and no second
     // writer can interleave between them.
     let permit = locks
-        .try_acquire(cwd, &paths, &owner("t1"), Duration::from_millis(50))
+        .try_acquire(cwd, &paths, &owner("t1"), WRITE_LOCK_WAIT)
         .await
         .expect("all three files are free");
     assert_eq!(locks.held_paths().len(), paths.len());
@@ -2976,4 +2921,100 @@ fn report_assembly_lists_files_left_alone_and_caps_the_warning_flood() {
     finish_turn_revert(&mut flooded, 0);
     assert_eq!(flooded.warnings.len(), 21, "20 lines plus the summary");
     assert!(flooded.warnings[20].contains("10 more warning(s)"));
+}
+
+/// Task 7804a705 D: a conflicting write fails fast instead of stalling the
+/// worker for seconds, and says who holds the file and what to do next.
+#[tokio::test]
+async fn a_conflicting_write_fails_fast_and_names_the_holder() {
+    let locks = WriteLocks::default();
+    let cwd = Path::new("/workspace");
+    let path = cwd.join("a.rs");
+    let held = locks
+        .try_acquire(
+            cwd,
+            std::slice::from_ref(&path),
+            &owner("t1"),
+            WRITE_LOCK_WAIT,
+        )
+        .await
+        .expect("the file is free");
+
+    let started = Instant::now();
+    let err = match locks
+        .try_acquire(
+            cwd,
+            std::slice::from_ref(&path),
+            &owner("t2"),
+            WRITE_LOCK_WAIT,
+        )
+        .await
+    {
+        Ok(_) => panic!("exactly one writer proceeds"),
+        Err(err) => err,
+    };
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "a blocked write must return within 250 ms, waited {elapsed:?}"
+    );
+    let message = err.to_string();
+    assert!(message.contains("t1"), "names the holder: {message}");
+    assert!(message.contains("a.rs"), "names the path: {message}");
+    assert!(
+        message.contains("retry or route the task elsewhere"),
+        "names the next step: {message}"
+    );
+    assert!(
+        message.starts_with("another write by "),
+        "keeps the actionable prefix: {message}"
+    );
+    drop(held);
+}
+
+/// The 7804a705 timing budgets are pinned so a later edit cannot quietly
+/// stretch a debounce, fallback or fast-fail wait back to seconds.
+#[test]
+fn the_wake_dispatch_and_write_lock_budgets_are_pinned() {
+    assert_eq!(TASK_DISPATCH_FALLBACK, Duration::from_secs(5));
+    assert_eq!(WRITE_LOCK_WAIT, Duration::from_millis(150));
+    assert_eq!(WAKE_DEBOUNCE, Duration::from_millis(200));
+    assert_eq!(WAKE_MAX_WAIT, Duration::from_secs(2));
+}
+
+/// Smoke test for the test-only daemon builder: it wires the same fields as
+/// `run()` without spawning loops, so wake/dispatch tests can drive the store
+/// and config directly. Test timings default to the production constants and
+/// can be overridden per test.
+#[tokio::test]
+async fn test_daemon_builds_a_usable_daemon_without_background_loops() {
+    let daemon = test_daemon(Config::default())
+        .await
+        .expect("test daemon builds");
+    // The store is real and usable.
+    let session = eix_core::Session::new("s1", "smoke", "/tmp");
+    daemon.store.create_session(&session).unwrap();
+    assert_eq!(
+        daemon.store.get_session("s1").unwrap().map(|s| s.id),
+        Some("s1".to_string())
+    );
+    // Config is the one we passed in.
+    assert_eq!(
+        daemon.config.load().default_model(),
+        Config::default().default_model()
+    );
+    // Timings default to production values, and overrides restore.
+    assert_eq!(wake_debounce(), WAKE_DEBOUNCE);
+    assert_eq!(wake_max_wait(), WAKE_MAX_WAIT);
+    assert_eq!(task_dispatch_fallback(), TASK_DISPATCH_FALLBACK);
+    set_test_timings(
+        Some(Duration::from_millis(20)),
+        Some(Duration::from_millis(100)),
+        Some(Duration::from_millis(300)),
+    );
+    assert_eq!(wake_debounce(), Duration::from_millis(20));
+    assert_eq!(wake_max_wait(), Duration::from_millis(100));
+    assert_eq!(task_dispatch_fallback(), Duration::from_millis(300));
+    set_test_timings(None, None, None);
+    assert_eq!(wake_debounce(), WAKE_DEBOUNCE);
 }
