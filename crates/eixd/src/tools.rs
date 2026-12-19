@@ -808,16 +808,16 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ToolDefinition::function(
             "read_file",
             "Read a workspace text file with 1-indexed line numbers; prefer it over `cat`/`sed`. \
-             Read the needed range in one call (`limit` up to 2000) rather than many small slices; \
-             use exec_command `rg` for targeted searches across files. `offset` (default 1) and \
-             `limit` (default 2000) select a window; continue from the reported next line. Refuses \
-             binary files, secret paths and files over 8 MiB.",
+             When the location is unknown, search with exec_command `rg` first, then read the \
+             needed range in one call (`limit` up to 2000) rather than dumping the whole file. \
+             `offset` (default 1) and `limit` (default 800) select a window; continue from the \
+             reported next line. Refuses binary files, secret paths and files over 8 MiB.",
             json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Workspace-relative or absolute file path."},
                     "offset": {"type": "integer", "minimum": 1, "description": "First line to return (default 1)."},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 2000)."}
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum lines to return (default 800)."}
                 },
                 "required": ["path"]
             }),
@@ -4349,6 +4349,7 @@ pub fn resolve_path_in(cwd: &Path, raw: &str, config: &Config) -> Result<PathBuf
 }
 
 const MAX_READ_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const DEFAULT_READ_FILE_LINES: usize = 800;
 const MAX_READ_FILE_CHARS: usize = 60_000;
 const MAX_READ_LINE_CHARS: usize = 2_000;
 
@@ -4404,7 +4405,7 @@ pub fn read_file(args: &Value, cwd: &Path, config: &Config) -> Result<String> {
     let limit = args
         .get("limit")
         .and_then(Value::as_u64)
-        .unwrap_or(2_000)
+        .unwrap_or(DEFAULT_READ_FILE_LINES as u64)
         .clamp(1, 2_000) as usize;
     if total == 0 {
         return Ok(format!("{} is empty", display(&path, cwd)));
@@ -4980,6 +4981,15 @@ mod tests {
         // The continuation marker is structured metadata, not just prose: the
         // tool result reports it was truncated.
         assert!(output_is_truncated(&output));
+
+        // Without an explicit limit the window defaults to 800 lines and
+        // points at the next unseen line.
+        let long: String = (1..=801).map(|line| format!("line {line}\n")).collect();
+        std::fs::write(cwd.join("long.txt"), long).unwrap();
+        let output = read_file(&json!({"path": "long.txt"}), &cwd, &Config::default()).unwrap();
+        assert!(output.contains("800\tline 800"), "{output}");
+        assert!(!output.contains("801\tline 801"), "{output}");
+        assert!(output.contains("offset=801"), "{output}");
 
         // A secret path is refused before any bytes are read.
         std::fs::write(cwd.join(".env"), "TOKEN=1\n").unwrap();

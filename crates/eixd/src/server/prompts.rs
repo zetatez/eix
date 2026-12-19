@@ -152,7 +152,7 @@ pub(super) fn tool_note(tools: &[ToolDefinition]) -> String {
     let has = |name: &str| tools.iter().any(|tool| tool.function.name == name);
     let mut lines: Vec<&str> = Vec::new();
     if has("exec_command") {
-        lines.push("- Shell: `exec_command`; batch independent commands. Use `rg` for content search, `read_file` for source, and `git log` / `git blame` for history.");
+        lines.push("- Shell: `exec_command`; batch independent commands. Use `rg` for content search across files, then `read_file` (with `offset`/`limit` as needed) for source; use `git log` / `git blame` for history.");
         lines.push("- Workspace facts are already in context; don't repeat `ls` / `git status` unless stale.");
     }
     if has("apply_patch") {
