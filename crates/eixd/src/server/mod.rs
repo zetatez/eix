@@ -2325,6 +2325,7 @@ struct ApprovalCard {
     risk_categories: Vec<String>,
     reasons: Vec<String>,
     rule: Option<String>,
+    justification: Option<String>,
     rule_source: String,
     sandbox: String,
     parsed_command: Option<String>,

@@ -16,8 +16,9 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use tokio::process::Command;
 use tokio::sync::OwnedMutexGuard;
+
+use crate::git::{command as git_command, Operation as GitOperation};
 
 /// Hard ceiling for one git invocation. `fetch`, `pull`, `push` and `rebase`
 /// talk to a remote or can wait on a stale lock; without this the integration
@@ -85,10 +86,9 @@ pub struct Created {
 
 /// The repository root containing `dir`, if it is inside a git work tree.
 pub async fn repo_root(dir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = git_command(dir, GitOperation::Metadata)
+        .await
         .args(["rev-parse", "--show-toplevel"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
         .output()
         .await
         .ok()?;
@@ -124,10 +124,9 @@ pub async fn worktree_for_branch(dir: &Path, branch: &str) -> Option<PathBuf> {
 /// Main repository for a (possibly linked) worktree. `--git-common-dir`
 /// points at `<main>/.git`; its parent is the main work tree.
 pub async fn main_repo(dir: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
+    let output = git_command(dir, GitOperation::Metadata)
+        .await
         .args(["rev-parse", "--git-common-dir"])
-        .current_dir(dir)
-        .stdin(Stdio::null())
         .output()
         .await
         .ok()?;
@@ -212,7 +211,7 @@ pub async fn create_from_base(dir: &Path, name: &str, base: Option<&str>) -> Res
         }
     }
 
-    let mut command = Command::new("git");
+    let mut command = git_command(&repo, GitOperation::WorkingTree).await;
     command
         .args(["worktree", "add", "-b"])
         .arg(&branch)
@@ -221,8 +220,6 @@ pub async fn create_from_base(dir: &Path, name: &str, base: Option<&str>) -> Res
         command.arg(base);
     }
     let output = command
-        .current_dir(&repo)
-        .stdin(Stdio::null())
         .output()
         .await
         .context("cannot run git worktree add")?;
@@ -301,10 +298,9 @@ pub async fn require_base(repo: &Path, base: &str) -> Result<String> {
 pub async fn sync_base(repo: &Path, base: &str) -> Result<SyncRun> {
     require_base(repo, base).await?;
     let mut commands = Vec::new();
-    if Command::new("git")
+    if git_command(repo, GitOperation::Metadata)
+        .await
         .args(["remote", "get-url", "origin"])
-        .current_dir(repo)
-        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -584,8 +580,9 @@ pub async fn conflict_files(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// `git add -A` and commit. Hooks run normally; a failing hook aborts the
-/// queue rather than being bypassed with `--no-verify`.
+/// `git add -A` and commit. Repository hooks are disabled for internal Git
+/// commands (see `crate::git`), so a malicious checkout cannot execute code
+/// here without approval or a sandbox.
 pub async fn commit_all(worktree: &Path, message: &str) -> Result<()> {
     run_git(worktree, &["add", "-A"]).await?;
     run_git(worktree, &["commit", "-m", message]).await
@@ -683,14 +680,8 @@ async fn run_git_capture(dir: &Path, args: &[&str]) -> Result<CommandOutput> {
     } else {
         None
     };
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        // A dropped future kills the child instead of leaving it running.
-        .kill_on_drop(true);
+    let mut command = git_command(dir, GitOperation::WorkingTree).await;
+    command.args(args);
     let output = match tokio::time::timeout(GIT_TIMEOUT, command.output()).await {
         Ok(output) => output.with_context(|| format!("cannot run git {}", args.join(" ")))?,
         Err(_) => bail!(
@@ -707,13 +698,8 @@ async fn run_git_capture(dir: &Path, args: &[&str]) -> Result<CommandOutput> {
 }
 
 async fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(dir)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    let mut command = git_command(dir, GitOperation::WorkingTree).await;
+    command.args(args);
     let output = tokio::time::timeout(GIT_TIMEOUT, command.output())
         .await
         .ok()?
@@ -851,15 +837,13 @@ pub async fn remove(path: &Path, force: bool) -> Result<()> {
     let repo = main_repo(path)
         .await
         .unwrap_or_else(|| path.parent().unwrap_or(path).to_path_buf());
-    let mut command = Command::new("git");
+    let mut command = git_command(&repo, GitOperation::WorkingTree).await;
     command.arg("worktree").arg("remove");
     if force {
         command.arg("--force");
     }
     let output = command
         .arg(path)
-        .current_dir(&repo)
-        .stdin(Stdio::null())
         .output()
         .await
         .context("cannot run git worktree remove")?;
@@ -869,10 +853,9 @@ pub async fn remove(path: &Path, force: bool) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let _ = Command::new("git")
+    let _ = git_command(&repo, GitOperation::WorkingTree)
+        .await
         .args(["worktree", "prune"])
-        .current_dir(&repo)
-        .stdin(Stdio::null())
         .output()
         .await;
     Ok(())
@@ -880,10 +863,9 @@ pub async fn remove(path: &Path, force: bool) -> Result<()> {
 
 /// Current branch of a worktree, for the CLI listing.
 pub async fn branch(path: &Path) -> Option<String> {
-    let output = Command::new("git")
+    let output = git_command(path, GitOperation::Metadata)
+        .await
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
-        .current_dir(path)
-        .stdin(Stdio::null())
         .output()
         .await
         .ok()?;
@@ -936,10 +918,9 @@ async fn ensure_worktrees_ignored(repo: &Path) -> Result<()> {
 }
 
 async fn ref_exists(repo: &Path, reference: &str) -> bool {
-    Command::new("git")
+    git_command(repo, GitOperation::Metadata)
+        .await
         .args(["rev-parse", "--verify", "--quiet", reference])
-        .current_dir(repo)
-        .stdin(Stdio::null())
         .output()
         .await
         .map(|output| output.status.success())
@@ -947,11 +928,10 @@ async fn ref_exists(repo: &Path, reference: &str) -> bool {
 }
 
 async fn branch_exists(repo: &Path, branch: &str) -> bool {
-    Command::new("git")
+    git_command(repo, GitOperation::Metadata)
+        .await
         .args(["rev-parse", "--verify", "--quiet"])
         .arg(format!("refs/heads/{branch}"))
-        .current_dir(repo)
-        .stdin(Stdio::null())
         .output()
         .await
         .map(|output| output.status.success())

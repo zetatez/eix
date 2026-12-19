@@ -216,15 +216,15 @@ impl ProcessRegistry {
         plan: CommandPlan,
     ) -> Result<ProcessInfo> {
         self.check_running_cap(session_id)?;
-        let mut cmd = plan.command();
-        cmd.stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
+        let mut child = plan
+            .spawn_with(|cmd| {
+                cmd.stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .kill_on_drop(true);
+                #[cfg(unix)]
+                cmd.process_group(0);
+            })
             .with_context(|| format!("cannot start command in {}", plan.cwd.display()))?;
         let stdin = child.stdin.take();
 

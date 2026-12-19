@@ -47,6 +47,9 @@ pub enum EventKind {
     /// A worktree integration lifecycle note. This is transcript metadata, not
     /// provider chat context.
     Integration,
+    /// A plugin or config hook failed or returned output. Silent successful
+    /// hook runs are not persisted; the live UI only shows them after a delay.
+    HookRun,
     /// An earlier user turn's file changes were undone. Like `git revert`, the
     /// log only gains a record; the original turn and the rest of the
     /// conversation stay in place.
@@ -80,6 +83,7 @@ impl EventKind {
             Self::PermissionEvaluated => "permission_evaluated",
             Self::Error => "error",
             Self::Integration => "integration",
+            Self::HookRun => "hook_run",
             Self::Revert => "revert",
         }
     }
@@ -123,6 +127,7 @@ impl std::str::FromStr for EventKind {
             "permission_evaluated" => Self::PermissionEvaluated,
             "error" => Self::Error,
             "integration" => Self::Integration,
+            "hook_run" => Self::HookRun,
             "revert" => Self::Revert,
             _ => return Err(()),
         })
@@ -362,6 +367,9 @@ pub struct ApprovalRequiredPayload {
     /// Matching rule id, when an explicit rule caused the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Human-readable rationale authored by the matching rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
     /// `builtin`, `user`, `project` or `session`.
     #[serde(default)]
     pub rule_source: String,
@@ -412,6 +420,9 @@ pub struct PermissionEvaluatedPayload {
     pub reasons: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// Human-readable rationale authored by the matching rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub justification: Option<String>,
     pub rule_source: String,
     pub sandbox: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -419,6 +430,23 @@ pub struct PermissionEvaluatedPayload {
     /// Present when `auto` mode consulted the model classifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub classifier: Option<ClassifierAuditPayload>,
+}
+
+/// Persistent record of a hook run that failed or produced output. Silent
+/// successful hooks are not logged to the transcript.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HookRunPayload {
+    #[serde(default)]
+    pub hook_id: String,
+    pub plugin: String,
+    pub point: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub duration_ms: u64,
 }
 
 /// One reviewer verdict, kept beside the static permission audit so users can

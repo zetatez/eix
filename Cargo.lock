@@ -910,6 +910,7 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "dirs",
+ "libc",
  "regex",
  "reqwest",
  "ring",

@@ -4339,6 +4339,9 @@ fn render_events(events: &[Event]) {
                         "need> {} (y/n in the TUI, or `eix approve/deny`)",
                         payload.summary
                     );
+                    if let Some(justification) = payload.justification.as_deref() {
+                        println!("why> {justification}");
+                    }
                     if let Some(diff) = payload.diff.as_deref().filter(|diff| !diff.is_empty()) {
                         print!("{diff}");
                     }
@@ -4514,7 +4517,7 @@ fn render_events(events: &[Event]) {
                         })
                         .unwrap_or_default();
                     println!(
-                        "perm> {} {} · risk {} · {}{}{}",
+                        "perm> {} {} · risk {} · {}{}{}{}",
                         payload.tool,
                         payload.action,
                         payload.risk,
@@ -4523,6 +4526,11 @@ fn render_events(events: &[Event]) {
                             .rule
                             .as_deref()
                             .map(|rule| format!(" · rule {rule}"))
+                            .unwrap_or_default(),
+                        payload
+                            .justification
+                            .as_deref()
+                            .map(|justification| format!(" · why {justification}"))
                             .unwrap_or_default(),
                         classifier
                     );
@@ -4622,6 +4630,20 @@ fn render_events(events: &[Event]) {
                         .collect::<Vec<_>>()
                         .join(" ");
                     println!("ask> answered: {answers}");
+                }
+            }
+            EventKind::HookRun => {
+                if let Ok(payload) =
+                    serde_json::from_value::<eix_core::HookRunPayload>(event.payload.clone())
+                {
+                    if payload.ok {
+                        if let Some(output) = payload.output.as_deref() {
+                            println!("hook> {}.{}: {output}", payload.plugin, payload.point);
+                        }
+                    } else {
+                        let error = payload.error.as_deref().unwrap_or("hook failed");
+                        println!("hook> {}.{} failed: {error}", payload.plugin, payload.point);
+                    }
                 }
             }
         }

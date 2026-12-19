@@ -2324,17 +2324,12 @@ async fn git_summary(cwd: &Path) -> Option<String> {
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args(args)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
+    let mut command = crate::git::command(cwd, crate::git::Operation::WorkingTree).await;
+    command.args(args);
+    let output = timeout(Duration::from_secs(2), command.output())
+        .await
+        .ok()?
+        .ok()?;
     if !output.status.success() {
         return None;
     }

@@ -51,6 +51,8 @@ pub struct PermissionDecision {
     pub rule: Option<PermissionRule>,
     /// Human-readable explanation shown in the approval card / audit event.
     pub reason: String,
+    /// Rule-authored rationale carried into approval cards and audit events.
+    pub justification: Option<String>,
     /// `ask` that must not be auto-approved by the mode (for example a
     /// sandboxed build when bubblewrap is unavailable, or an explicit rule).
     pub force_ask: bool,
@@ -395,6 +397,7 @@ pub fn decide(
             risk,
             rule: None,
             reason: "session mode is chat; file and shell tools are disabled".to_string(),
+            justification: None,
             force_ask: false,
         };
     }
@@ -427,6 +430,7 @@ pub fn decide(
                 risk,
                 rule: None,
                 reason: format!("path escapes the session workspace: {escaped}"),
+                justification: None,
                 force_ask: false,
             };
         }
@@ -439,6 +443,7 @@ pub fn decide(
             risk,
             rule: None,
             reason,
+            justification: None,
             force_ask: false,
         };
     }
@@ -453,6 +458,7 @@ pub fn decide(
             risk,
             rule: None,
             reason,
+            justification: None,
             force_ask: false,
         };
     }
@@ -473,11 +479,13 @@ pub fn decide(
         .max_by_key(|rule| (rule.specificity(), source_rank(rule.source)))
         .cloned()
     {
+        let justification = rule.justification().map(str::to_string);
         return PermissionDecision {
             action: PermissionAction::Deny,
             risk,
             rule: Some(rule),
             reason: "permission rule denies this call".to_string(),
+            justification,
             force_ask: false,
         };
     }
@@ -523,11 +531,13 @@ pub fn decide(
             ),
             PermissionAction::Deny => unreachable!(),
         };
+        let justification = rule.justification().map(str::to_string);
         return PermissionDecision {
             action,
             risk,
             rule: Some(rule),
             reason,
+            justification,
             force_ask,
         };
     }
@@ -630,6 +640,7 @@ pub fn decide(
         risk,
         rule: None,
         reason,
+        justification: None,
         force_ask,
     }
 }
@@ -1123,6 +1134,179 @@ mod tests {
             false,
         );
         assert_eq!(hard.action, PermissionAction::Deny);
+    }
+
+    #[test]
+    fn rule_justification_reaches_allow_and_deny_decisions() {
+        let mut config = config();
+        config.tools.rules = vec![
+            PermissionRule {
+                id: "allow-echo".into(),
+                tool: "exec_command".into(),
+                command: Some(vec!["echo".into()]),
+                justification: "  harmless local echo  ".into(),
+                action: PermissionAction::Allow,
+                ..PermissionRule::default()
+            },
+            PermissionRule {
+                id: "deny-curl".into(),
+                tool: "exec_command".into(),
+                command: Some(vec!["curl".into()]),
+                justification: "network downloads need a dedicated approval".into(),
+                action: PermissionAction::Deny,
+                ..PermissionRule::default()
+            },
+        ];
+        let allowed = decide(
+            "exec_command",
+            &json!({"cmd": "echo hi"}),
+            Path::new("/tmp/eix-perm"),
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(allowed.action, PermissionAction::Allow);
+        assert_eq!(
+            allowed.justification.as_deref(),
+            Some("harmless local echo")
+        );
+        assert_eq!(
+            allowed.rule.map(|rule| rule.id),
+            Some("allow-echo".to_string())
+        );
+
+        let denied = decide(
+            "exec_command",
+            &json!({"cmd": "curl http://example.invalid"}),
+            Path::new("/tmp/eix-perm"),
+            &config,
+            SessionMode::Full,
+            &[],
+            false,
+        );
+        assert_eq!(denied.action, PermissionAction::Deny);
+        assert_eq!(
+            denied.justification.as_deref(),
+            Some("network downloads need a dedicated approval")
+        );
+    }
+
+    #[test]
+    fn executable_path_constraints_match_only_path_qualified_invocations() {
+        let mut config = config();
+        config.tools.rules = vec![
+            PermissionRule {
+                id: "ask-trusted-git".into(),
+                tool: "exec_command".into(),
+                command: Some(vec!["git".into()]),
+                executable_paths: vec!["/usr/bin/git*".into()],
+                action: PermissionAction::Ask,
+                ..PermissionRule::default()
+            },
+            PermissionRule {
+                id: "deny-scratch-git".into(),
+                tool: "exec_command".into(),
+                command: Some(vec!["git".into()]),
+                executable_paths: vec!["/opt/**".into()],
+                action: PermissionAction::Deny,
+                ..PermissionRule::default()
+            },
+        ];
+        let decide = |command: &str, rules: &Config| {
+            decide(
+                "exec_command",
+                &json!({ "cmd": command }),
+                Path::new("/tmp/eix-perm"),
+                rules,
+                SessionMode::Build,
+                &[],
+                false,
+            )
+        };
+
+        let trusted = decide("/usr/bin/git status", &config);
+        assert_eq!(trusted.action, PermissionAction::Ask);
+        assert_eq!(
+            trusted.rule.map(|rule| rule.id),
+            Some("ask-trusted-git".into())
+        );
+
+        let scratch = decide("/opt/tools/git status", &config);
+        assert_eq!(scratch.action, PermissionAction::Deny);
+        assert_eq!(
+            scratch.rule.map(|rule| rule.id),
+            Some("deny-scratch-git".into())
+        );
+
+        // A path-qualified invocation outside every declared constraint does
+        // not match either rule, so the tool risk level decides.
+        let other = decide("/srv/git status", &config);
+        assert!(other.rule.is_none(), "{other:?}");
+
+        // Bare names keep baseline matching: every rule resolves the basename,
+        // so the deny still wins without changing path-qualified behaviour.
+        let bare = decide("git status", &config);
+        assert_eq!(bare.action, PermissionAction::Deny);
+        assert_eq!(
+            bare.rule.map(|rule| rule.id),
+            Some("deny-scratch-git".into())
+        );
+
+        // `~` expansion works on the same constraint.
+        let home = std::env::var("HOME").expect("HOME");
+        let mut home_config = config.clone();
+        home_config.tools.rules = vec![PermissionRule {
+            id: "allow-home-git".into(),
+            tool: "exec_command".into(),
+            command: Some(vec!["git".into()]),
+            executable_paths: vec!["~/.local/bin/git".into()],
+            action: PermissionAction::Allow,
+            ..PermissionRule::default()
+        }];
+        let home_git = decide(&format!("{home}/.local/bin/git status"), &home_config);
+        assert_eq!(home_git.action, PermissionAction::Allow);
+        assert_eq!(
+            home_git.rule.map(|rule| rule.id),
+            Some("allow-home-git".into())
+        );
+        assert!(decide("/usr/bin/git status", &home_config).rule.is_none());
+    }
+
+    #[test]
+    fn executable_paths_add_specificity_when_several_allow_rules_match() {
+        let mut config = config();
+        config.tools.rules = vec![
+            PermissionRule {
+                id: "broad-git".into(),
+                tool: "exec_command".into(),
+                command: Some(vec!["git".into()]),
+                action: PermissionAction::Ask,
+                justification: "broad rule".into(),
+                ..PermissionRule::default()
+            },
+            PermissionRule {
+                id: "narrow-git".into(),
+                tool: "exec_command".into(),
+                command: Some(vec!["git".into()]),
+                executable_paths: vec!["/usr/bin/git".into()],
+                action: PermissionAction::Allow,
+                justification: "trusted binary".into(),
+                ..PermissionRule::default()
+            },
+        ];
+        let decision = decide(
+            "exec_command",
+            &json!({ "cmd": "/usr/bin/git status" }),
+            Path::new("/tmp/eix-perm"),
+            &config,
+            SessionMode::Build,
+            &[],
+            false,
+        );
+        assert_eq!(decision.action, PermissionAction::Allow);
+        assert_eq!(decision.rule.map(|rule| rule.id), Some("narrow-git".into()));
+        assert_eq!(decision.justification.as_deref(), Some("trusted binary"));
     }
 
     #[test]

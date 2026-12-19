@@ -83,6 +83,10 @@ impl RiskLevel {
 pub struct CommandSegment {
     /// Program plus arguments, with wrapper programs and redirections removed.
     pub argv: Vec<String>,
+    /// The program token as written (absolute/relative path or bare name),
+    /// before basename normalization. Used by executable-path rule checks.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub executable: String,
     /// Wrappers seen before the real program (`sudo`, `timeout`, `env`, ...).
     pub wrappers: Vec<String>,
     /// Raw segment text, useful for showing the user what was parsed.
@@ -975,10 +979,17 @@ fn expand_segment(raw: &RawSegment, next_program: Option<&str>, analysis: &mut C
             _ => break,
         }
     }
+    let mut executable = argv
+        .first()
+        .cloned()
+        .or_else(|| raw.argv.first().cloned())
+        .unwrap_or_default();
     if argv.is_empty() {
         if stripped_assignment {
+            executable = "true".to_string();
             argv.push("true".to_string());
         } else if let Some(original) = raw.argv.first() {
+            executable = original.clone();
             argv.push(original.rsplit('/').next().unwrap_or(original).to_string());
         }
     }
@@ -987,6 +998,7 @@ fn expand_segment(raw: &RawSegment, next_program: Option<&str>, analysis: &mut C
     }
     let segment = CommandSegment {
         argv,
+        executable,
         wrappers,
         raw: raw.raw.clone(),
     };

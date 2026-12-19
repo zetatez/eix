@@ -6,7 +6,6 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
 use anyhow::{bail, Context};
 use eix_core::{
@@ -16,7 +15,6 @@ use eix_core::{
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::process::Command;
 
 /// Hard ceiling so a huge repository cannot flood the socket.
 const MAX_ROWS: usize = 5_000;
@@ -870,10 +868,9 @@ fn parse_branches(raw: &str) -> Vec<PickerItem> {
 /// Run `git` and return stdout, or an empty string when it fails (not a repo,
 /// git missing, ...). The picker then simply shows no rows.
 async fn run_git(cwd: &Path, args: &[&str]) -> String {
-    let output = Command::new("git")
+    let output = crate::git::command(cwd, crate::git::Operation::WorkingTree)
+        .await
         .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
         .output()
         .await;
     match output {

@@ -15,6 +15,7 @@ pub mod context;
 pub mod context_limits;
 pub mod endpoint;
 pub mod fsutil;
+mod git;
 pub mod http;
 pub mod integration;
 pub mod lsp;

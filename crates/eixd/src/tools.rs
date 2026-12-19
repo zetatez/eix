@@ -3150,6 +3150,12 @@ pub struct CommandPlan {
     /// Whether the plan wraps the command in `bwrap`. The daemon uses this to
     /// tell a sandbox denial apart from an ordinary command failure.
     pub sandboxed: bool,
+    /// Missing paths bubblewrap mounts over. They are created before spawn and
+    /// removed only after the sandbox process exits, because unlinking a mount
+    /// point earlier would let the command recreate a file under the same name.
+    pub synthetic: Vec<eix_core::sandbox::SyntheticTarget>,
+    /// The bwrap arguments refer to a seccomp filter on `sandbox::SECCOMP_FD`.
+    pub sandbox_seccomp: bool,
 }
 
 /// Codex-compatible `exec_command` options that change how the shell line is
@@ -3269,8 +3275,237 @@ pub fn escalation_reason(args: &Value) -> Option<String> {
     })
 }
 
+/// Tracks mount targets created for one sandbox invocation and removes only
+/// the ones this launch created.
+struct SyntheticGuard {
+    created: Vec<eix_core::sandbox::SyntheticTarget>,
+}
+
+impl SyntheticGuard {
+    fn create(targets: &[eix_core::sandbox::SyntheticTarget]) -> Self {
+        let mut created = Vec::new();
+        for target in targets {
+            let path = target.path();
+            if std::fs::symlink_metadata(path).is_ok() {
+                continue;
+            }
+            let ok = match target {
+                eix_core::sandbox::SyntheticTarget::File(_) => std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .is_ok(),
+                eix_core::sandbox::SyntheticTarget::Directory(_) => {
+                    std::fs::create_dir(path).is_ok()
+                }
+            };
+            if ok {
+                created.push(target.clone());
+            }
+        }
+        Self { created }
+    }
+}
+
+impl Drop for SyntheticGuard {
+    fn drop(&mut self) {
+        for target in self.created.iter().rev() {
+            match target {
+                eix_core::sandbox::SyntheticTarget::File(path) => {
+                    let _ = std::fs::remove_file(path);
+                }
+                eix_core::sandbox::SyntheticTarget::Directory(path) => {
+                    let _ = std::fs::remove_dir(path);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+fn cloexec_pipe() -> std::io::Result<(i32, i32)> {
+    let mut fds = [0i32; 2];
+    // SAFETY: `fds` points at two valid integers.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    for fd in fds {
+        // SAFETY: fcntl on a descriptor just created by this process.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            let err = std::io::Error::last_os_error();
+            // SAFETY: both descriptors belong to this pipe.
+            unsafe {
+                libc::close(fds[0]);
+                libc::close(fds[1]);
+            }
+            return Err(err);
+        }
+    }
+    Ok((fds[0], fds[1]))
+}
+
+#[cfg(unix)]
+fn close_fd(fd: i32) {
+    // SAFETY: caller hands over ownership of `fd`.
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+#[cfg(unix)]
+fn open_pidfd(pid: u32) -> i32 {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain syscall with a valid pid; the returned descriptor is
+        // owned by the caller.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        if fd >= 0 {
+            return fd as i32;
+        }
+    }
+    let _ = pid;
+    -1
+}
+
+/// Wait until the sandbox process exits, then remove the temporary host
+/// placeholders that bubblewrap mounted over. The placeholders must stay in
+/// place while the process runs: unlinking a mount point detaches it from its
+/// path, and the command could recreate a writable file under the same name.
+#[cfg(unix)]
+fn cleanup_after_exit(pid: u32, pidfd: i32, guard: SyntheticGuard) {
+    std::thread::spawn(move || {
+        if pidfd >= 0 {
+            let mut poll = libc::pollfd {
+                fd: pidfd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            loop {
+                // SAFETY: `poll` points at one valid pollfd.
+                let result = unsafe { libc::poll(&mut poll, 1, -1) };
+                if result < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if result > 0 {
+                    break;
+                }
+            }
+            close_fd(pidfd);
+        } else if pid > 0 {
+            // Older kernels without pidfd: wait for the process to disappear
+            // (or become a zombie, which means it has exited).
+            while let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                let state = stat
+                    .rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim().chars().next());
+                if matches!(state, Some('Z' | 'X' | 'x')) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+        drop(guard);
+    });
+}
+
 impl CommandPlan {
-    pub fn command(&self) -> tokio::process::Command {
+    /// Build and spawn the planned command, setting up sandbox descriptors and
+    /// temporary mount targets when needed. Callers configure stdio, process
+    /// groups, and kill-on-drop through `configure` before the spawn.
+    pub fn spawn_with<F>(&self, configure: F) -> std::io::Result<tokio::process::Child>
+    where
+        F: FnOnce(&mut tokio::process::Command),
+    {
+        #[cfg(unix)]
+        if self.sandbox_seccomp || !self.synthetic.is_empty() {
+            static SPAWN_LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+            let _guard_lock = SPAWN_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+            let mut synthetic_guard = Some(SyntheticGuard::create(&self.synthetic));
+            let seccomp_pipe = if self.sandbox_seccomp {
+                let bytes = sandbox::seccomp_filter().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "seccomp is unavailable on this platform",
+                    )
+                })?;
+                let (read, write) = cloexec_pipe()?;
+                let mut written = 0usize;
+                while written < bytes.len() {
+                    // SAFETY: remaining slice is valid and `write` owns the write end.
+                    let result = unsafe {
+                        libc::write(
+                            write,
+                            bytes[written..].as_ptr().cast(),
+                            bytes.len() - written,
+                        )
+                    };
+                    if result < 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        close_fd(read);
+                        close_fd(write);
+                        return Err(err);
+                    }
+                    written += result as usize;
+                }
+                close_fd(write);
+                Some(read)
+            } else {
+                None
+            };
+
+            let mut cmd = tokio::process::Command::new(&self.program);
+            cmd.args(&self.args).current_dir(&self.cwd);
+            for key in &self.env_remove {
+                cmd.env_remove(key);
+            }
+            // Per-command overrides win over the inherited-environment filter.
+            cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
+            configure(&mut cmd);
+
+            let seccomp_source = seccomp_pipe;
+            // SAFETY: the hook only calls async-signal-safe dup2/fcntl.
+            unsafe {
+                cmd.pre_exec(move || {
+                    if let Some(fd) = seccomp_source {
+                        sandbox::inherit_as(fd, sandbox::SECCOMP_FD)?;
+                    }
+                    Ok(())
+                });
+            }
+            let spawned = cmd.spawn();
+            if let Some(fd) = seccomp_pipe {
+                close_fd(fd);
+            }
+            if let Ok(child) = &spawned {
+                if let Some(guard) = synthetic_guard.take() {
+                    if guard.created.is_empty() {
+                        drop(guard);
+                    } else {
+                        let pid = child.id().unwrap_or(0);
+                        if pid == 0 {
+                            drop(guard);
+                        } else {
+                            let pidfd = open_pidfd(pid);
+                            cleanup_after_exit(pid, pidfd, guard);
+                        }
+                    }
+                }
+            }
+            drop(synthetic_guard);
+            return spawned;
+        }
+
         let mut cmd = tokio::process::Command::new(&self.program);
         cmd.args(&self.args).current_dir(&self.cwd);
         for key in &self.env_remove {
@@ -3278,7 +3513,8 @@ impl CommandPlan {
         }
         // Per-command overrides win over the inherited-environment filter.
         cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
-        cmd
+        configure(&mut cmd);
+        cmd.spawn()
     }
 }
 
@@ -3392,6 +3628,8 @@ pub fn command_plan_with(
     };
 
     let mut argv: Vec<std::ffi::OsString> = Vec::new();
+    let mut synthetic: Vec<eix_core::sandbox::SyntheticTarget> = Vec::new();
+    let mut sandbox_seccomp = false;
     if sandboxed {
         // A worktree session may keep its cwd in a subdirectory. Mount the
         // worktree root, not just that subdirectory, so `.git` and git commit
@@ -3443,14 +3681,18 @@ pub fn command_plan_with(
             .iter()
             .map(|path| expand_sandbox_path(path, &workspace))
             .collect();
-        argv.extend(sandbox::bwrap_args(
+        let invocation = sandbox::bwrap_invocation(
             &workspace,
             &command_cwd,
             config.tools.sandbox_network || options.additional_network,
             &read_paths,
             &writable_roots,
             &protected,
-        ));
+            &config.tools.sandbox_deny_globs,
+        );
+        argv.extend(invocation.args);
+        synthetic = invocation.synthetic;
+        sandbox_seccomp = sandbox::seccomp_filter().is_some();
     }
     argv.push(shell.into());
     argv.push(shell_flag.into());
@@ -3471,6 +3713,8 @@ pub fn command_plan_with(
             env: Vec::new(),
             env_remove,
             sandboxed,
+            synthetic,
+            sandbox_seccomp,
         });
     }
 
@@ -3482,6 +3726,8 @@ pub fn command_plan_with(
         env: Vec::new(),
         env_remove,
         sandboxed,
+        synthetic,
+        sandbox_seccomp,
     })
 }
 
@@ -3512,12 +3758,12 @@ async fn exec_command(
     )?;
     let command_cwd = plan.cwd.clone();
     let child = plan
-        .command()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
+        .spawn_with(|cmd| {
+            cmd.stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true);
+        })
         .with_context(|| format!("cannot run command in {}", command_cwd.display()))?;
 
     let timeout = args
@@ -5055,6 +5301,136 @@ mod tests {
         assert!(outside.ok, "{}", outside.output);
         assert!(!marker.exists(), "sandbox leaked {}", marker.display());
 
+        let _ = std::fs::remove_dir_all(&cwd);
+    }
+
+    #[tokio::test]
+    async fn sandbox_masks_deny_globs_protected_symlinks_and_missing_targets() {
+        if !sandbox::bwrap_available() {
+            return;
+        }
+        let cwd = temp_cwd("sandbox-hardening");
+        std::fs::write(cwd.join("secret.env"), "TOKEN").unwrap();
+        std::fs::write(cwd.join("missing.pem"), "KEY").unwrap();
+        std::fs::create_dir_all(cwd.join("private")).unwrap();
+        std::fs::write(cwd.join("private/data"), "HIDDEN").unwrap();
+        let real = cwd.join("real-git");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("config"), "PROTECTED").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&real, cwd.join(".git")).unwrap();
+
+        let mut config = Config::default();
+        config.tools.sandbox_deny_globs = vec!["*.env".into(), "private".into()];
+        config.tools.sandbox_protected_paths.push(".env".into());
+
+        // Denied file: mounted over /dev/null, so reading yields nothing.
+        let env = execute(
+            "exec_command",
+            &json!({"command": "cat secret.env"}),
+            &cwd,
+            &config,
+        )
+        .await;
+        assert!(!env.output.contains("TOKEN"), "{}", env.output);
+        let private = execute(
+            "exec_command",
+            &json!({"command": "cat private/data"}),
+            &cwd,
+            &config,
+        )
+        .await;
+        assert!(!private.output.contains("HIDDEN"), "{}", private.output);
+
+        // A protected symlink cannot be used as a mount point; its target is
+        // masked instead, hiding the protected content.
+        let git = execute(
+            "exec_command",
+            &json!({"command": "cat .git/config"}),
+            &cwd,
+            &config,
+        )
+        .await;
+        assert!(!git.output.contains("PROTECTED"), "{}", git.output);
+
+        // Missing protected paths are masked by a temporary placeholder that
+        // is removed from the host after bwrap reports setup complete. Inside
+        // the sandbox the path exists but cannot be written.
+        let missing_file = execute(
+            "exec_command",
+            &json!({"command": "(printf x > .env) 2>/dev/null && echo WROTE || echo NOWRITE; cat .env"}),
+            &cwd,
+            &config,
+        )
+        .await;
+        assert!(
+            missing_file.output.contains("NOWRITE"),
+            "{}",
+            missing_file.output
+        );
+        assert!(
+            !missing_file.output.contains("WROTE"),
+            "{}",
+            missing_file.output
+        );
+        assert!(!cwd.join(".env").exists(), "placeholder leaked on host");
+        // The default protected `.git` is not missing here (it is a symlink);
+        // test a missing protected directory too.
+        let missing_dir = temp_cwd("sandbox-missing-git");
+        let build = execute(
+            "exec_command",
+            &json!({"command": "(mkdir .git) 2>/dev/null && echo MADE || echo BLOCKED"}),
+            &missing_dir,
+            &config,
+        )
+        .await;
+        assert!(build.output.contains("BLOCKED"), "{}", build.output);
+        assert!(
+            !missing_dir.join(".git").exists(),
+            "directory placeholder leaked"
+        );
+
+        let _ = std::fs::remove_dir_all(&cwd);
+        let _ = std::fs::remove_dir_all(&missing_dir);
+    }
+
+    #[tokio::test]
+    async fn sandbox_tty_keeps_seccomp_and_cleans_placeholders() {
+        if !sandbox::bwrap_available() || sandbox::seccomp_filter().is_none() {
+            return;
+        }
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let cwd = temp_cwd("sandbox-tty");
+        let mut config = Config::default();
+        config.tools.sandbox_protected_paths.push(".env".into());
+        let probe = "python3 -c 'import ctypes; libc=ctypes.CDLL(None,use_errno=True); ctypes.set_errno(0); libc.syscall(425,0,0,0); print(\"io_uring errno\", ctypes.get_errno())'";
+        let out = execute(
+            "exec_command",
+            &json!({"command": probe, "tty": true}),
+            &cwd,
+            &config,
+        )
+        .await;
+        assert!(out.ok, "{}", out.output);
+        assert!(
+            out.output.contains("io_uring errno 1"),
+            "seccomp must survive the script tty wrapper: {}",
+            out.output
+        );
+        assert!(
+            !cwd.join(".env").exists(),
+            "placeholder leaked through tty path"
+        );
+        assert!(
+            !cwd.join(".git").exists(),
+            "directory placeholder leaked through tty path"
+        );
         let _ = std::fs::remove_dir_all(&cwd);
     }
 

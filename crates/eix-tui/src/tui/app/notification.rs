@@ -362,6 +362,61 @@ impl App {
                     }
                 }
             }
+            "hook.started" => {
+                let Some(session_id) = notification
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                else {
+                    return;
+                };
+                let Some(hook_id) = notification.params.get("hook_id").and_then(Value::as_str)
+                else {
+                    return;
+                };
+                let plugin = notification
+                    .params
+                    .get("plugin")
+                    .and_then(Value::as_str)
+                    .unwrap_or("hook");
+                let point = notification
+                    .params
+                    .get("point")
+                    .and_then(Value::as_str)
+                    .unwrap_or("hook");
+                if let Some(view) = self
+                    .views
+                    .iter_mut()
+                    .find(|view| view.session.id == session_id)
+                {
+                    view.live_hooks.push(LiveHookState {
+                        hook_id: hook_id.to_string(),
+                        plugin: plugin.to_string(),
+                        point: point.to_string(),
+                        started: Instant::now(),
+                    });
+                }
+            }
+            "hook.finished" => {
+                let Some(session_id) = notification
+                    .params
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                else {
+                    return;
+                };
+                let Some(hook_id) = notification.params.get("hook_id").and_then(Value::as_str)
+                else {
+                    return;
+                };
+                if let Some(view) = self
+                    .views
+                    .iter_mut()
+                    .find(|view| view.session.id == session_id)
+                {
+                    view.live_hooks.retain(|hook| hook.hook_id != hook_id);
+                }
+            }
             "session.event" => {
                 if let Ok(event) = serde_json::from_value::<SessionEvent>(notification.params) {
                     let id = event.session_id.clone();
@@ -821,6 +876,9 @@ impl App {
                     }
                     if let Some(rule) = params.rule.as_deref() {
                         summary.push_str(&format!("\nrule: {rule} ({})", params.rule_source));
+                    }
+                    if let Some(justification) = params.justification.as_deref() {
+                        summary.push_str(&format!("\nwhy: {justification}"));
                     }
                     if !params.scopes.is_empty() {
                         summary.push_str(&format!("\nscopes: {}", params.scopes.join(", ")));

@@ -265,12 +265,22 @@ action = "deny"
 | `sandbox_read_paths`         | tool caches  | Read-only mounts, `~` supported; add toolchain caches here |
 | `sandbox_writable_roots`     | empty        | Extra writable paths                                       |
 | `sandbox_protected_paths`    | agent dirs   | Workspace paths kept read-only even when the workspace is writable |
+| `sandbox_deny_globs`         | empty        | Globs (e.g. `**/.env`, `secrets/**`) masked and made unreadable inside the sandbox; applied last so they win over binds |
 | `env_deny`                   | secret globs | Inherited env vars removed from `exec_command` (case-insensitive globs) |
 | `external_directory`         | empty        | Paths outside the workspace that tools may touch           |
 | `network_allow`              | empty        | Allowed hosts for web tools; empty means unrestricted      |
 
 Each `[[tools.rules]]` entry takes `id`, `tool`, and optionally `path`, `command`,
-`command_regex`, `signature`, and `action` (`allow`, `ask`, `deny`, `sandbox`; default `ask`).
+`command_regex`, `signature`, `executable_paths`, `justification`, `match`, `not_match`, and
+`action` (`allow`, `ask`, `deny`, `sandbox`; default `ask`). `executable_paths` tightens
+path-qualified invocations without changing bare-name matching, `justification` is shown in
+approval cards and audit events, and `match` / `not_match` are load-time self-test examples for
+command rules. See [Approvals, sandboxing, and permission rules](./permissions.md).
+
+On Linux the sandbox also installs a minimal seccomp filter (`no_new_privs`, rejects io_uring and
+`AF_VSOCK` with `EPERM`). Missing protected paths, protected symlink targets, and deny-glob matches
+are masked even when they do not yet exist, so a sandboxed command cannot create and then read
+them. Project layers may tighten `sandbox_deny_globs` but cannot remove global entries.
 
 ### Permission mode
 
@@ -425,6 +435,10 @@ payload (`{"method":"hooks/run","params":{...}}`) and may print one JSON object 
 output means "no opinion". Supported points are `tool.before`, `tool.after`, `prompt.build`,
 `turn.start`, `turn.stop`, `turn.end`, `compact.before`, `compact.after`, `session.start`,
 `agent.spawn`, `agent.complete`, and `goal.complete`.
+
+Hook runs are shown live in the TUI only when they take longer than a short delay. A silent
+success leaves no record; a failed hook or one that returns non-empty output appends a persistent
+`hook.run` transcript event (and appears in the CLI/desktop transcript as well).
 
 ## 12. Voice
 

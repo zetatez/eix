@@ -630,9 +630,8 @@ pub(super) async fn capture_turn_baseline(cwd: &Path) -> Option<String> {
 }
 
 pub(super) async fn git_stdout_line(cwd: &Path, args: &[&str]) -> Option<String> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let output = crate::git::command(cwd, crate::git::Operation::WorkingTree)
+        .await
         .args(args)
         .output()
         .await
@@ -646,9 +645,8 @@ pub(super) async fn git_stdout_line(cwd: &Path, args: &[&str]) -> Option<String>
 /// Diff the tracked working tree against `baseline`, returning the unified
 /// diff and the number of files it touches.
 pub(super) async fn turn_diff(cwd: &Path, baseline: &str) -> Option<(String, usize)> {
-    let output = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(cwd)
+    let output = crate::git::command(cwd, crate::git::Operation::WorkingTree)
+        .await
         .args(["diff", baseline, "--no-color", "--no-ext-diff"])
         .output()
         .await
@@ -668,8 +666,7 @@ pub(super) async fn turn_diff(cwd: &Path, baseline: &str) -> Option<(String, usi
 }
 
 pub(super) async fn workspace_diff(cwd: &Path, staged: bool) -> Result<WorkspaceDiffResult> {
-    let mut command = tokio::process::Command::new("git");
-    command.arg("-C").arg(cwd);
+    let mut command = crate::git::command(cwd, crate::git::Operation::WorkingTree).await;
     if staged {
         command.args(["diff", "--cached", "--no-color", "--no-ext-diff", "HEAD"]);
     } else {
@@ -687,9 +684,8 @@ pub(super) async fn workspace_diff(cwd: &Path, staged: bool) -> Result<Workspace
         .count();
     let mut notes = Vec::new();
     if !staged {
-        let untracked = tokio::process::Command::new("git")
-            .arg("-C")
-            .arg(cwd)
+        let untracked = crate::git::command(cwd, crate::git::Operation::WorkingTree)
+            .await
             .args(["ls-files", "--others", "--exclude-standard"])
             .output()
             .await;

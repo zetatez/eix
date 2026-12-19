@@ -1741,6 +1741,13 @@ impl App {
                                 .color(self.theme.muted),
                         );
                     }
+                    if let Some(justification) = card.justification.as_deref() {
+                        ui.label(
+                            RichText::new(justification)
+                                .size(10.5)
+                                .color(self.theme.muted),
+                        );
+                    }
                     let mut provenance = Vec::new();
                     if let Some(rule) = card.rule.as_deref() {
                         provenance.push(format!("rule {rule}"));

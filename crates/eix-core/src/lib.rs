@@ -74,7 +74,7 @@ pub use context::{
 pub use event::{
     payload, ApprovalRequiredPayload, ApprovalResolvedPayload, AssistantMessagePayload,
     ClassifierAuditPayload, ContextClearedPayload, ContextCompactedPayload, ContextDropPayload,
-    ContextPinPayload, ErrorPayload, Event, EventKind, HunkInfo, ImageAttachment,
+    ContextPinPayload, ErrorPayload, Event, EventKind, HookRunPayload, HunkInfo, ImageAttachment,
     InputAnsweredPayload, InputOption, InputQuestion, InputRequiredPayload, ModePayload,
     PatchProposedPayload, PatchResultPayload, PermissionEvaluatedPayload, ProcessExitedPayload,
     ProcessStartedPayload, RevertPayload, SnapshotPayload, StatusChangedPayload, ToolCallPayload,

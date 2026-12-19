@@ -1755,3 +1755,129 @@ fn a_staged_memory_note_can_be_kept_or_discarded() {
     assert!(app.memory_suggestion.is_none());
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn a_slow_hook_is_revealed_after_a_delay_and_removed_when_silent() {
+    use std::time::{Duration, Instant};
+
+    let mut app = app_with_panes(&["s1"]);
+    app.views[0].session.status = eix_core::SessionStatus::Running;
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.notification(
+        eix_core::Notification::new(
+            "hook.started",
+            serde_json::json!({
+                "session_id": "s1",
+                "hook_id": "hook-1",
+                "plugin": "config-hook:0",
+                "point": "turn.start",
+            }),
+        ),
+        &tx,
+    );
+    app.views[0].ensure_tail(80, 20, app.theme, 0, &[]);
+    let fresh: String = app.views[0]
+        .tail
+        .lines
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !fresh.contains("hook running"),
+        "a just-started hook must stay hidden: {fresh}"
+    );
+
+    app.views[0].live_hooks[0].started = Instant::now() - Duration::from_secs(1);
+    app.views[0].ensure_tail(80, 20, app.theme, 0, &[]);
+    let slow: String = app.views[0]
+        .tail
+        .lines
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        slow.contains("config-hook:0")
+            && slow.contains("turn.start")
+            && slow.contains("hook running"),
+        "a slow hook should be revealed: {slow}"
+    );
+
+    app.notification(
+        eix_core::Notification::new(
+            "hook.finished",
+            serde_json::json!({
+                "session_id": "s1",
+                "hook_id": "hook-1",
+                "plugin": "config-hook:0",
+                "point": "turn.start",
+                "ok": true,
+            }),
+        ),
+        &tx,
+    );
+    app.views[0].ensure_tail(80, 20, app.theme, 0, &[]);
+    let done: String = app.views[0]
+        .tail
+        .lines
+        .iter()
+        .map(line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !done.contains("hook running"),
+        "silent success clears live row: {done}"
+    );
+    assert!(
+        app.views[0].events.is_empty(),
+        "silent success is not persisted"
+    );
+}
+
+#[test]
+fn hook_output_and_failure_events_render_in_the_transcript() {
+    let mut app = app_with_panes(&["s1"]);
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    app.notification(
+        eix_core::Notification::new(
+            "session.event",
+            SessionEvent::new(
+                "s1",
+                1,
+                EventKind::HookRun,
+                serde_json::json!({
+                    "hook_id": "hook-1",
+                    "plugin": "config-hook:0",
+                    "point": "turn.start",
+                    "ok": true,
+                    "output": "looked at repo",
+                    "duration_ms": 12,
+                }),
+            ),
+        ),
+        &tx,
+    );
+    app.notification(
+        eix_core::Notification::new(
+            "session.event",
+            SessionEvent::new(
+                "s1",
+                2,
+                EventKind::HookRun,
+                serde_json::json!({
+                    "hook_id": "hook-2",
+                    "plugin": "config-hook:1",
+                    "point": "tool.before",
+                    "ok": false,
+                    "error": "boom",
+                    "duration_ms": 5,
+                }),
+            ),
+        ),
+        &tx,
+    );
+    let rendered = render_text(&mut app, 100, 24);
+    assert!(rendered.contains("looked at repo"), "{rendered}");
+    assert!(rendered.contains("boom"), "{rendered}");
+}

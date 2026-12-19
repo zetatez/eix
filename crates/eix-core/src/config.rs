@@ -506,6 +506,42 @@ impl RuleSource {
     }
 }
 
+/// One load-time invocation example attached to a permission rule.
+///
+/// Either a token array or a shell command string (tokenized the same way as
+/// `exec_command`). `match` examples must match the rule; `not_match` examples
+/// must not. They are checked by [`Config::validate`] so a typo in a rule is a
+/// configuration error instead of a silent no-op.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum RuleExample {
+    Command(String),
+    Tokens(Vec<String>),
+}
+
+impl RuleExample {
+    /// Render the example as a shell command line without losing token
+    /// boundaries (operators or spaces inside a token stay literal).
+    fn command_line(&self) -> Result<String, String> {
+        match self {
+            Self::Command(command) if command.trim().is_empty() => {
+                Err("must not be empty".to_string())
+            }
+            Self::Command(command) => Ok(command.clone()),
+            Self::Tokens(tokens) => {
+                if tokens.is_empty() || tokens.iter().any(|token| token.is_empty()) {
+                    return Err("must not contain empty tokens".to_string());
+                }
+                Ok(tokens
+                    .iter()
+                    .map(|token| format!("'{}'", token.replace('\'', "'\\''")))
+                    .collect::<Vec<_>>()
+                    .join(" "))
+            }
+        }
+    }
+}
+
 /// A permission rule. All present constraints must match.
 ///
 /// `command` is an argv token prefix. A command with multiple shell segments
@@ -527,6 +563,22 @@ pub struct PermissionRule {
     /// Exact JSON arguments signature. Used by "Always" rules for tools
     /// without a path or command.
     pub signature: Option<String>,
+    /// Absolute executable path globs accepted when the command names an
+    /// executable by path rather than by bare basename. Empty keeps the
+    /// historical basename matching for every invocation; a non-empty list
+    /// tightens path-qualified invocations such as `/usr/bin/git` while bare
+    /// `git` commands still match through basename resolution.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub executable_paths: Vec<String>,
+    /// Human-readable rationale surfaced in approval cards and audit events.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub justification: String,
+    /// Example invocations that must match this rule (checked at load time).
+    #[serde(default, rename = "match", skip_serializing_if = "Vec::is_empty")]
+    pub match_examples: Vec<RuleExample>,
+    /// Example invocations that must not match this rule (checked at load time).
+    #[serde(default, rename = "not_match", skip_serializing_if = "Vec::is_empty")]
+    pub not_match_examples: Vec<RuleExample>,
     #[serde(default)]
     pub action: PermissionAction,
     /// Set by the config loader; never trusted from TOML.
@@ -566,7 +618,12 @@ impl PermissionRule {
             let Some(command) = rule_command(args) else {
                 return false;
             };
-            if !command_starts_with(command, prefix, self.action == PermissionAction::Deny) {
+            if !command_starts_with(
+                command,
+                prefix,
+                self.action == PermissionAction::Deny,
+                &self.executable_paths,
+            ) {
                 return false;
             }
         }
@@ -584,6 +641,11 @@ impl PermissionRule {
             if !regex.is_match(command) {
                 return false;
             }
+            if !self.executable_paths.is_empty()
+                && !command_executable_allowed(command, &self.executable_paths)
+            {
+                return false;
+            }
         }
         if let Some(signature) = self.signature.as_deref() {
             if serde_json::to_string(args).ok().as_deref() != Some(signature) {
@@ -593,6 +655,12 @@ impl PermissionRule {
         true
     }
 
+    /// Human-readable rationale, when the rule declares one.
+    pub fn justification(&self) -> Option<&str> {
+        let justification = self.justification.trim();
+        (!justification.is_empty()).then_some(justification)
+    }
+
     /// More constraints means a more specific rule wins when several match.
     pub fn specificity(&self) -> usize {
         usize::from(self.tool != "*")
@@ -600,10 +668,16 @@ impl PermissionRule {
             + usize::from(self.command.is_some())
             + usize::from(self.command_regex.is_some())
             + usize::from(self.signature.is_some())
+            + usize::from(!self.executable_paths.is_empty())
     }
 }
 
-fn command_starts_with(command: &str, prefix: &[String], any_segment: bool) -> bool {
+fn command_starts_with(
+    command: &str,
+    prefix: &[String],
+    any_segment: bool,
+    executable_paths: &[String],
+) -> bool {
     let analysis = crate::risk::analyze_command(command);
     if analysis.segments.is_empty() {
         return false;
@@ -622,12 +696,42 @@ fn command_starts_with(command: &str, prefix: &[String], any_segment: bool) -> b
                 .iter()
                 .zip(segment.argv.iter())
                 .all(|(expected, actual)| expected == actual)
+            && executable_allowed(&segment.executable, executable_paths)
     };
     if any_segment {
         analysis.segments.iter().any(matches_prefix)
     } else {
         analysis.segments.iter().all(matches_prefix)
     }
+}
+
+/// Whether a rule's executable path constraint accepts the program token.
+///
+/// Bare names (`git`) keep basename matching so existing configurations do not
+/// change. An invocation that spells a path (`/usr/bin/git` or `./tool`) must
+/// match one of the declared globs; this closes the "allow `git` by basename,
+/// then invoke a different `git` by path" gap when a rule opts into the check.
+fn command_executable_allowed(command: &str, patterns: &[String]) -> bool {
+    let analysis = crate::risk::analyze_command(command);
+    !analysis.segments.is_empty()
+        && analysis
+            .segments
+            .iter()
+            .all(|segment| executable_allowed(&segment.executable, patterns))
+}
+
+fn executable_allowed(executable: &str, patterns: &[String]) -> bool {
+    if patterns.is_empty() {
+        return true;
+    }
+    let executable = slash_path(executable);
+    if !executable.contains('/') {
+        return true;
+    }
+    patterns.iter().any(|pattern| {
+        let pattern = slash_path(&expand_tilde(pattern.trim()));
+        !pattern.is_empty() && glob_match(&pattern, &executable)
+    })
 }
 
 /// Normalize a tool `path` argument to a workspace-relative path, or `None`
@@ -931,6 +1035,11 @@ pub struct ToolsConfig {
     /// the credential and agent configuration directories; add project-specific
     /// paths here when a command must not rewrite them.
     pub sandbox_protected_paths: Vec<String>,
+    /// Glob patterns whose matches inside the sandbox are masked and made
+    /// unreadable (for example `**/.env` or `secrets/**`). Relative patterns
+    /// resolve against the session workspace; `~` and absolute paths are also
+    /// accepted. Matches are masked after every bind, including read-only ones.
+    pub sandbox_deny_globs: Vec<String>,
     /// Environment variable names (glob patterns, case-insensitive) removed
     /// from `exec_command` before the shell starts. Defaults to the usual
     /// secret-shaped suffixes so a command cannot read the daemon's tokens.
@@ -1081,6 +1190,7 @@ impl Default for ToolsConfig {
                 ".aws".to_string(),
                 ".ssh".to_string(),
             ],
+            sandbox_deny_globs: Vec::new(),
             env_deny: vec![
                 "*_KEY".to_string(),
                 "*_SECRET".to_string(),
@@ -4015,11 +4125,78 @@ impl Config {
                     ))
                 })?;
             }
+            for (path_index, pattern) in rule.executable_paths.iter().enumerate() {
+                if pattern.trim().is_empty() {
+                    return Err(ConfigError::Invalid(format!(
+                        "tools.rules[{index}].executable_paths[{path_index}] is empty"
+                    )));
+                }
+            }
+            if (!rule.match_examples.is_empty() || !rule.not_match_examples.is_empty())
+                && rule.command.is_none()
+                && rule.command_regex.is_none()
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "tools.rules[{index}].match/not_match examples require a command or command_regex rule"
+                )));
+            }
+            if (!rule.match_examples.is_empty() || !rule.not_match_examples.is_empty())
+                && rule.tool != "*"
+                && rule.tool != "exec_command"
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "tools.rules[{index}].match/not_match examples describe shell commands and only apply to exec_command rules"
+                )));
+            }
+            let example_tool = if rule.tool == "*" {
+                "exec_command"
+            } else {
+                rule.tool.as_str()
+            };
+            for (example_index, example) in rule.match_examples.iter().enumerate() {
+                let command = example.command_line().map_err(|err| {
+                    ConfigError::Invalid(format!(
+                        "tools.rules[{index}].match[{example_index}] {err}"
+                    ))
+                })?;
+                if !rule.matches(example_tool, &serde_json::json!({ "command": command })) {
+                    return Err(ConfigError::Invalid(format!(
+                        "tools.rules[{index}].match[{example_index}] does not match the rule"
+                    )));
+                }
+            }
+            for (example_index, example) in rule.not_match_examples.iter().enumerate() {
+                let command = example.command_line().map_err(|err| {
+                    ConfigError::Invalid(format!(
+                        "tools.rules[{index}].not_match[{example_index}] {err}"
+                    ))
+                })?;
+                if rule.matches(example_tool, &serde_json::json!({ "command": command })) {
+                    return Err(ConfigError::Invalid(format!(
+                        "tools.rules[{index}].not_match[{example_index}] unexpectedly matches the rule"
+                    )));
+                }
+            }
         }
         for (index, path) in self.tools.external_directory.iter().enumerate() {
             if path.trim().is_empty() {
                 return Err(ConfigError::Invalid(format!(
                     "tools.external_directory[{index}] is empty"
+                )));
+            }
+        }
+        for (index, pattern) in self.tools.sandbox_deny_globs.iter().enumerate() {
+            if pattern.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "tools.sandbox_deny_globs[{index}] is empty"
+                )));
+            }
+            if pattern
+                .split(['/', '\\'])
+                .any(|component| component == "..")
+            {
+                return Err(ConfigError::Invalid(format!(
+                    "tools.sandbox_deny_globs[{index}] must not contain `..`"
                 )));
             }
         }
@@ -7290,6 +7467,7 @@ sandbox_network = true
 sandbox_read_paths = ["/"]
 sandbox_writable_roots = ["/"]
 sandbox_protected_paths = []
+sandbox_deny_globs = ["**/.env", "secrets/**"]
 env_deny = []
 external_directory = ["/"]
 network_allow = ["*"]
@@ -7345,6 +7523,11 @@ pi = true
             .tools
             .sandbox_protected_paths
             .contains(&".git".to_string()));
+        // Deny globs only tighten the sandbox, so a project may add them.
+        assert_eq!(
+            config.tools.sandbox_deny_globs,
+            vec!["**/.env".to_string(), "secrets/**".to_string()]
+        );
         assert!(config.tools.env_deny.contains(&"*_TOKEN".to_string()));
         assert!(config.tools.external_directory.is_empty());
         assert!(config.tools.network_allow.is_empty());
@@ -8081,6 +8264,149 @@ action = "allow"
             toml::from_str("[[tools.rules]]\ntool = \"exec_command\"\ncommand = []\n")
                 .expect("parse first");
         assert!(prefix.validate().is_err());
+    }
+
+    #[test]
+    fn rules_support_executable_paths_justification_and_examples() {
+        let parsed: Config = toml::from_str(
+            r#"
+[[tools.rules]]
+id = "allow-git-status"
+tool = "exec_command"
+command = ["git", "status"]
+executable_paths = ["/usr/bin/git", "~/.local/bin/git"]
+justification = "  read-only repository status  "
+action = "allow"
+match = [["git", "status"], "git status --short", "/usr/bin/git status"]
+not_match = [["rm", "-rf", "/"], "/tmp/git status", "/usr/bin/git push"]
+"#,
+        )
+        .expect("parse rule");
+        parsed
+            .validate()
+            .expect("rule examples self-check at load time");
+        let rule = &parsed.tools.rules[0];
+        assert_eq!(rule.justification(), Some("read-only repository status"));
+        assert_eq!(rule.specificity(), 3);
+        assert_eq!(rule.match_examples.len(), 3);
+        assert_eq!(rule.not_match_examples.len(), 3);
+        // Bare names keep basename compatibility even when path constraints
+        // are declared; path-qualified invocations must use an allowed path.
+        for command in ["git status", "/usr/bin/git status"] {
+            assert_eq!(
+                parsed
+                    .tools
+                    .matching_rules("exec_command", &json!({ "command": command }))
+                    .len(),
+                1,
+                "{command}"
+            );
+        }
+        for command in [
+            "/tmp/git status",
+            "/usr/bin/git push",
+            "git status && /tmp/evil",
+        ] {
+            assert!(
+                parsed
+                    .tools
+                    .matching_rules("exec_command", &json!({ "command": command }))
+                    .is_empty(),
+                "{command}"
+            );
+        }
+        // Without executable_paths the same path-qualified call still matches.
+        let mut defaulted = rule.clone();
+        defaulted.executable_paths.clear();
+        assert!(defaulted.matches("exec_command", &json!({ "command": "/tmp/git status" })));
+
+        // Globs and `~` expansion apply to path-qualified invocations; bare
+        // names still fall back to basename matching.
+        let patterns = vec!["/usr/bin/git*".to_string(), "~/.local/bin/git".to_string()];
+        assert!(executable_allowed("/usr/bin/git-2.39", &patterns));
+        assert!(!executable_allowed("/opt/bin/git", &patterns));
+        assert!(executable_allowed("git", &patterns));
+        assert!(!executable_allowed("./git", &patterns));
+        if let Some(home) = home_dir() {
+            assert!(executable_allowed(
+                &format!("{home}/.local/bin/git"),
+                &patterns
+            ));
+        }
+    }
+
+    #[test]
+    fn rule_examples_reject_broken_rules_at_load_time() {
+        let bad_match: Config = toml::from_str(
+            r#"
+[[tools.rules]]
+id = "allow-git"
+tool = "exec_command"
+command = ["git", "status"]
+match = ["git push"]
+"#,
+        )
+        .expect("parse");
+        let err = bad_match.validate().expect_err("mismatching match example");
+        assert!(err.to_string().contains("tools.rules[0].match[0]"), "{err}");
+
+        let bad_not_match: Config = toml::from_str(
+            r#"
+[[tools.rules]]
+id = "allow-git"
+tool = "exec_command"
+command = ["git", "status"]
+not_match = [["git", "status"]]
+"#,
+        )
+        .expect("parse");
+        let err = bad_not_match
+            .validate()
+            .expect_err("not_match example matched");
+        assert!(
+            err.to_string().contains("tools.rules[0].not_match[0]"),
+            "{err}"
+        );
+
+        let empty: Config = toml::from_str(
+            r#"
+[[tools.rules]]
+id = "allow-git"
+tool = "exec_command"
+command = ["git", "status"]
+match = [""]
+"#,
+        )
+        .expect("parse");
+        let err = empty.validate().expect_err("empty example");
+        assert!(err.to_string().contains("tools.rules[0].match[0]"), "{err}");
+
+        let non_command: Config = toml::from_str(
+            r#"
+[[tools.rules]]
+id = "review-src"
+tool = "apply_patch"
+path = "src/**"
+match = ["cargo test"]
+"#,
+        )
+        .expect("parse");
+        let err = non_command.validate().expect_err("non-command example");
+        assert!(err.to_string().contains("match/not_match"), "{err}");
+
+        let mut bad_path = Config::default();
+        bad_path.tools.rules = vec![PermissionRule {
+            tool: "exec_command".into(),
+            command: Some(vec!["git".into()]),
+            executable_paths: vec!["".into()],
+            ..PermissionRule::default()
+        }];
+        let err = bad_path.validate().expect_err("empty executable path");
+        assert!(
+            err.to_string()
+                .contains("tools.rules[0].executable_paths[0]"),
+            "{err}"
+        );
     }
 
     #[test]

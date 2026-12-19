@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,7 +26,6 @@ use anyhow::{Context, Result};
 use sha2::{Digest, Sha256};
 use tokio::fs;
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 use tokio::sync::{Mutex, OwnedMutexGuard};
 
 /// A git invocation must not stall a context rebuild if the binary hangs.
@@ -464,13 +462,8 @@ async fn repository_root(cwd: &Path) -> Option<PathBuf> {
 }
 
 async fn git_path(cwd: &Path, args: &[&str]) -> Option<PathBuf> {
-    let mut command = Command::new("git");
-    command
-        .args(args)
-        .current_dir(cwd)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .kill_on_drop(true);
+    let mut command = crate::git::command(cwd, crate::git::Operation::Metadata).await;
+    command.args(args);
     let output = tokio::time::timeout(SCOPE_TIMEOUT, command.output())
         .await
         .ok()?

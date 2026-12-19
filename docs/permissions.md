@@ -24,6 +24,9 @@ action = "deny"
 | `command` | argv prefix, for example `["git", "status"]` |
 | `command_regex` | Regular expression, an escape hatch; prefer `command` when it suffices |
 | `signature` | Exact JSON arguments, for tools that have neither path nor command |
+| `executable_paths` | Absolute path globs (`~` supported) for path-qualified invocations such as `/usr/bin/git`; bare `git` still matches by basename |
+| `justification` | Human-readable rationale shown on approval cards and recorded in audit events |
+| `match` / `not_match` | Load-time self-test examples: shell command strings or argv arrays that must / must not match the rule |
 | `action` | `allow` / `ask` / `deny` / `sandbox`; defaults to `ask` |
 
 Every field you write in a rule must match for the rule to apply. All fields except `tool` are
@@ -36,7 +39,7 @@ All matching rules take part in the decision; it is not "first match wins":
 1. If any `deny` rule matches, the call is denied. Deny always wins.
 2. Otherwise the **most specific** matching `allow` / `ask` / `sandbox` rule applies. Specificity
    is the number of constraint fields present among `tool != "*"`, `path`, `command`,
-   `command_regex`, and `signature`, one point each.
+   `command_regex`, `signature`, and `executable_paths`, one point each.
 
 This makes "broad allow plus narrow tightening" safe: allow a wide range, then override the
 exceptions with more specific `deny` or `ask` rules.
@@ -56,6 +59,30 @@ such commands. Constructs like `eval` fall through to `ask` by default.
 
 `command_regex` is compiled and validated when the config loads. A bad pattern fails loudly with
 `tools.rules[N].command_regex is not a valid regex` instead of silently doing nothing.
+
+**Executable paths.** Rules match programs by basename by default. When a rule declares
+`executable_paths`, a path-qualified invocation (`/usr/bin/git`, `./tools/git`) must match one of
+those absolute globs (with `~` expanded), while a bare `git` invocation still matches through
+basename resolution so existing configs keep working. `command_regex` rules also check
+`executable_paths` when the command starts with a path. An empty list keeps the historical
+basename behavior.
+
+**Self-test examples.** `match` and `not_match` are checked when the config loads, so a typo in a
+rule fails loudly instead of becoming a silent no-op:
+
+```toml
+[[tools.rules]]
+id = "git-status"
+tool = "exec_command"
+command = ["git", "status"]
+executable_paths = ["/usr/bin/git", "~/.local/bin/git"]
+justification = "read-only repository status"
+match = ["git status", ["git", "status", "--short"]]
+not_match = ["git push", "/opt/bin/git status"]
+```
+
+Examples require a `command` or `command_regex` rule and are only valid for `exec_command` (or
+`tool = "*"`). Each example is either a shell command string or a string array of argv tokens.
 
 ## 4. The `sandbox` action
 
@@ -81,10 +108,20 @@ The sandbox applies to `exec_command` only and is configured under `[tools]`:
 | `sandbox_read_paths` | tool caches | Extra read-only mounts, `~` supported; the whole home directory is not mounted by default |
 | `sandbox_writable_roots` | empty | Extra writable paths, resolved relative to the workspace; the workspace itself is always writable |
 | `sandbox_protected_paths` | `.git`, `.eix`, `.agents`, `.codex`, `.aws`, `.ssh` | Workspace paths re-bound read-only after the workspace, so a command cannot rewrite repo metadata or credentials |
+| `sandbox_deny_globs` | empty | Glob patterns (for example `**/.env`, `secrets/**`) whose matches inside the sandbox are masked and made unreadable; relative patterns resolve against the workspace, and `~` / absolute paths are allowed |
 | `env_deny` | `*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD` | Inherited environment names (case-insensitive globs) removed before `exec_command` starts |
 
 Protected paths only apply inside the sandbox. A command that is escalated (or a `full` session)
 runs on the host and sees no bubblewrap mounts at all, so the same paths are unprotected there.
+Sandbox masking covers more than the visible files: missing protected or denied literal paths are
+still masked so a command cannot create and then read them, and protected symlinks are masked at
+their target as well. Deny globs are applied last, after every bind (including read-only mounts),
+so they win over them. A project layer may add deny globs to tighten its sandbox but cannot remove
+the global ones; empty patterns and patterns containing `..` are rejected at load time.
+
+On Linux, bubblewrap also installs a small seccomp filter with `no_new_privs` that rejects
+`io_uring_setup` / `io_uring_enter` / `io_uring_register` and `AF_VSOCK` sockets with `EPERM`.
+That closes kernel attack surface that is not needed by normal sandboxed commands.
 `env_deny` is applied to every `exec_command`, sandboxed or not, because the shell does not need
 the daemon's credentials.
 
@@ -127,11 +164,23 @@ tool = "exec_command"
 command = ["cargo", "check"]
 action = "allow"
 
+# Allow only the system git binary and document why
+[[tools.rules]]
+id = "git-status"
+tool = "exec_command"
+command = ["git", "status"]
+executable_paths = ["/usr/bin/git", "/usr/local/bin/git"]
+justification = "read-only status check"
+match = ["git status", "/usr/bin/git status --short"]
+not_match = ["git push", "/tmp/git status"]
+action = "allow"
+
 # Never run destructive commands
 [[tools.rules]]
 id = "deny-rm"
 tool = "exec_command"
 command_regex = "^rm "
+justification = "destructive command"
 action = "deny"
 
 # Only ask about edits under one directory

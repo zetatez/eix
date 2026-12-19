@@ -1211,6 +1211,33 @@ fn draw_event(
                 ),
             );
         }
+        EventKind::HookRun => {
+            let Some(payload) = decode::<eix_core::HookRunPayload>(&event.payload) else {
+                return;
+            };
+            let (color, text) = if payload.ok {
+                (
+                    theme.dim,
+                    format!(
+                        "{} · {}: {}",
+                        payload.plugin,
+                        payload.point,
+                        payload.output.as_deref().unwrap_or_default()
+                    ),
+                )
+            } else {
+                (
+                    theme.danger,
+                    format!(
+                        "{} · {} failed: {}",
+                        payload.plugin,
+                        payload.point,
+                        payload.error.as_deref().unwrap_or("hook failed")
+                    ),
+                )
+            };
+            meta_line(ui, theme, color, "hook", &text);
+        }
     }
 }
 

@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 
 use eix_core::{
     ApprovalRequiredPayload, AssistantMessagePayload, ContextCompactedPayload,
-    Event as SessionEvent, EventKind, ImageAttachment, InputRequiredPayload, PatchProposedPayload,
-    PatchResultPayload, ToolCallPayload, ToolResultPayload, UserMessagePayload,
+    Event as SessionEvent, EventKind, HookRunPayload, ImageAttachment, InputRequiredPayload,
+    PatchProposedPayload, PatchResultPayload, ToolCallPayload, ToolResultPayload,
+    UserMessagePayload,
 };
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -413,6 +414,42 @@ pub fn render_history_with_subagents(
     render_blocks(collect(events), folds, width, theme, subagents, base)
 }
 
+/// One hook running right now, after the TUI's reveal delay has passed.
+pub struct LiveHook<'a> {
+    pub plugin: &'a str,
+    pub point: &'a str,
+}
+
+/// Append the delayed "hook running" rows to a live tail. They live only in
+/// the tail cache: a silent success removes them without touching the log.
+pub fn append_live_hooks(out: &mut Transcript, hooks: &[LiveHook<'_>], width: usize, theme: Theme) {
+    if hooks.is_empty() {
+        return;
+    }
+    let width = width.saturating_sub(2).max(1);
+    for hook in hooks {
+        let marker = glyphs::pick("◌", "~").chars().next().unwrap_or('~');
+        note(
+            out,
+            marker,
+            &format!("{} · {} hook running", hook.plugin, hook.point),
+            comment(theme),
+            width,
+        );
+    }
+}
+
+fn hook_run_line(plugin: &str, point: &str, text: &str, ok: bool) -> String {
+    let text = text.trim();
+    if ok {
+        format!("{plugin} · {point}: {text}")
+    } else {
+        format!("{plugin} · {point} failed: {text}")
+    }
+}
+
+/// Render the in-flight turn and queued prompts. This is cheap to call on
+/// every frame because it only looks at text that is still changing.
 /// Render the in-flight turn and queued prompts. This is cheap to call on
 /// every frame because it only looks at text that is still changing.
 pub fn render_tail(
@@ -1271,6 +1308,41 @@ fn collect_into(
                             event.seq,
                             Block::Note {
                                 text: format!("{} {text}", glyphs::pick("↩", "<")),
+                            }
+                        );
+                    }
+                }
+            }
+            EventKind::HookRun => {
+                if let Ok(payload) = HookRunPayload::deserialize(&event.payload) {
+                    if payload.ok {
+                        if let Some(output) = payload
+                            .output
+                            .as_deref()
+                            .filter(|text| !text.trim().is_empty())
+                        {
+                            push_block!(
+                                event.seq,
+                                Block::Note {
+                                    text: hook_run_line(
+                                        &payload.plugin,
+                                        &payload.point,
+                                        output,
+                                        true
+                                    ),
+                                }
+                            );
+                        }
+                    } else {
+                        let error = payload
+                            .error
+                            .as_deref()
+                            .filter(|text| !text.trim().is_empty())
+                            .unwrap_or("hook failed");
+                        push_block!(
+                            event.seq,
+                            Block::Error {
+                                text: hook_run_line(&payload.plugin, &payload.point, error, false),
                             }
                         );
                     }
@@ -2898,6 +2970,29 @@ fn activity_lines(event: &SessionEvent) -> Vec<String> {
                         String::new()
                     };
                     lines.push(format!("? {}{suffix}", first_line(&question.question)));
+                }
+            }
+        }
+        EventKind::HookRun => {
+            if let Ok(payload) = HookRunPayload::deserialize(&event.payload) {
+                if payload.ok {
+                    if let Some(output) = payload.output.as_deref() {
+                        lines.push(format!(
+                            "{} {} · {}",
+                            glyphs::current().note,
+                            payload.plugin,
+                            first_line(output)
+                        ));
+                    }
+                } else {
+                    let error = payload.error.as_deref().unwrap_or("hook failed");
+                    lines.push(format!(
+                        "{} {} · {} failed: {}",
+                        glyphs::current().failed,
+                        payload.plugin,
+                        payload.point,
+                        first_line(error)
+                    ));
                 }
             }
         }

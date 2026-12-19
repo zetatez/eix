@@ -19,7 +19,7 @@ mod process;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -62,6 +62,8 @@ const DEGRADED_AFTER_FAILURES: u32 = 3;
 /// Synthetic backend name prefix for `[[hooks]]` entries. Invalid as a plugin
 /// name (colons are rejected), so a real plugin cannot shadow one.
 const CONFIG_HOOK_PREFIX: &str = "config-hook:";
+static HOOK_RUN_SEQ: AtomicU64 = AtomicU64::new(1);
+const MAX_HOOK_OUTPUT_CHARS: usize = 4096;
 
 #[derive(Debug, Clone)]
 struct PluginEvent {
@@ -2278,11 +2280,18 @@ impl PluginManager {
         if !self.has_hooks.load(Ordering::Relaxed) {
             return;
         }
+        let session_id = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         for hook in self.hook_refs(point).await {
             let Some(backend) = self.hook_backend(&hook).await else {
                 continue;
             };
-            match call_hook(&backend, &hook, payload.clone()).await {
+            match self
+                .run_hook_traced(&backend, &hook, payload.clone(), session_id.as_deref())
+                .await
+            {
                 Ok(_) => self.record_result(&hook.plugin, true, None).await,
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
@@ -2321,7 +2330,10 @@ impl PluginManager {
                 "mode": mode,
                 "workspace": cwd,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     let text = value
@@ -2374,7 +2386,10 @@ impl PluginManager {
                 "workspace": cwd,
                 "cwd": cwd,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     let deny = value.get("action").and_then(Value::as_str) == Some("deny")
@@ -2440,7 +2455,10 @@ impl PluginManager {
                 "workspace": cwd,
                 "cwd": cwd,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(output) = value.get("output").and_then(Value::as_str) {
@@ -2478,7 +2496,10 @@ impl PluginManager {
                 "session_id": session_id,
                 "prompt": current,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(prompt) = value.get("prompt").and_then(Value::as_str) {
@@ -2536,7 +2557,10 @@ impl PluginManager {
                 "messages": messages,
                 "tokens": tokens,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(reason) = hook_denial(&value) {
@@ -2582,7 +2606,10 @@ impl PluginManager {
                 "turn_id": turn_id,
                 "summary": current,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(replacement) = value.get("summary").and_then(Value::as_str) {
@@ -2622,7 +2649,10 @@ impl PluginManager {
                 "cwd": session.cwd,
                 "mode": session.mode.as_str(),
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(&session.id))
+                .await
+            {
                 Ok(_) => self.record_result(&hook.plugin, true, None).await,
                 Err(err) => {
                     let message = redact(&format!("{err:#}"));
@@ -2663,7 +2693,10 @@ impl PluginManager {
                 "workspace": cwd,
                 "cwd": cwd,
             });
-            match call_hook(&backend, &hook, request).await {
+            match self
+                .run_hook_traced(&backend, &hook, request, Some(session_id))
+                .await
+            {
                 Ok(value) => {
                     self.record_result(&hook.plugin, true, None).await;
                     if let Some(reason) = turn_stop_reason(&value) {
@@ -2714,7 +2747,10 @@ impl PluginManager {
                     "ok": ok,
                     "error": error,
                 });
-                match call_hook(&backend, &hook, request).await {
+                match manager
+                    .run_hook_traced(&backend, &hook, request, Some(session_id.as_str()))
+                    .await
+                {
                     Ok(_) => manager.record_result(&hook.plugin, true, None).await,
                     Err(err) => {
                         let message = redact(&format!("{err:#}"));
@@ -2729,6 +2765,80 @@ impl PluginManager {
                 }
             }
         });
+    }
+
+    /// Run one hook while keeping the UI informed. A live notification lets
+    /// the TUI reveal a slow hook after a delay; only failures and hooks that
+    /// actually returned output become persistent transcript events.
+    async fn run_hook_traced(
+        &self,
+        backend: &Arc<dyn ExtensionBackend>,
+        hook: &HookRef,
+        request: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value> {
+        let hook_id = format!("hook-{}", HOOK_RUN_SEQ.fetch_add(1, Ordering::Relaxed));
+        if let Some(session_id) = session_id {
+            let _ = self.bus.send(eix_core::Notification::new(
+                "hook.started",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "hook_id": hook_id,
+                    "plugin": hook.plugin,
+                    "point": hook.point,
+                }),
+            ));
+        }
+        let started = Instant::now();
+        let result = call_hook(backend, hook, request).await;
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (ok, output, error) = match &result {
+            Ok(value) => (true, hook_result_output(value), None),
+            Err(err) => (false, None, Some(redact(&format!("{err:#}")))),
+        };
+        if let Some(session_id) = session_id {
+            if !ok || output.is_some() {
+                let payload = serde_json::json!({
+                    "hook_id": hook_id,
+                    "plugin": hook.plugin,
+                    "point": hook.point,
+                    "ok": ok,
+                    "output": output,
+                    "error": error,
+                    "duration_ms": duration_ms,
+                });
+                match self
+                    .store
+                    .append_event_async(session_id, eix_core::EventKind::HookRun, payload)
+                    .await
+                {
+                    Ok(event) => {
+                        let _ = self
+                            .bus
+                            .send(eix_core::Notification::new("session.event", event));
+                    }
+                    Err(err) => crate::log_error!(
+                        "eixd: cannot record hook {} at {session_id}: {}",
+                        hook.point,
+                        redact(&format!("{err:#}"))
+                    ),
+                }
+            }
+            let _ = self.bus.send(eix_core::Notification::new(
+                "hook.finished",
+                serde_json::json!({
+                    "session_id": session_id,
+                    "hook_id": hook_id,
+                    "plugin": hook.plugin,
+                    "point": hook.point,
+                    "ok": ok,
+                    "output": output,
+                    "error": error,
+                    "duration_ms": duration_ms,
+                }),
+            ));
+        }
+        result
     }
 
     async fn hook_refs(&self, point: &str) -> Vec<HookRef> {
@@ -3444,6 +3554,26 @@ fn validate_events(spec: &PluginSpec, events: &[String]) -> Result<Vec<String>> 
     out.sort();
     out.dedup();
     Ok(out)
+}
+
+/// The part of a successful hook result worth keeping in the transcript.
+/// Empty/whitespace answers and empty objects/arrays are silent successes.
+fn hook_result_output(value: &Value) -> Option<String> {
+    let text = match value {
+        Value::Null => return None,
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                return None;
+            }
+            text.to_string()
+        }
+        Value::Array(items) if items.is_empty() => return None,
+        Value::Object(map) if map.is_empty() => return None,
+        other => serde_json::to_string(other).ok()?,
+    };
+    let text = text.trim();
+    (!text.is_empty()).then(|| eix_core::truncate_ellipsis(text, MAX_HOOK_OUTPUT_CHARS))
 }
 
 /// Call one hook with its declared timeout. The plugin's own request timeout
@@ -4198,6 +4328,77 @@ mod tests {
                 settings_schema: None,
             },
         );
+    }
+
+    #[test]
+    fn hook_events_keep_output_and_failures_but_drop_silent_successes() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async {
+            let store = Arc::new(crate::store::Store::in_memory().unwrap());
+            store
+                .create_session(&eix_core::Session::new("s1", "test", "/tmp"))
+                .unwrap();
+            let manager = Arc::new(PluginManager::new(
+                Arc::clone(&store),
+                PathBuf::from("/tmp"),
+                tokio::sync::broadcast::channel(64).0,
+            ));
+            let hook = |point: &str, script: &str| eix_core::HookConfig {
+                point: point.into(),
+                command: "sh".into(),
+                args: vec!["-c".into(), script.into()],
+                priority: 10,
+                timeout_ms: 5_000,
+                on_error: "allow".into(),
+            };
+
+            // Empty object = silent success: live notifications only, no event.
+            manager
+                .sync_config_hooks(&[hook("turn.start", "cat >/dev/null; echo '{}'")])
+                .await;
+            manager
+                .run_notice("turn.start", serde_json::json!({"session_id": "s1"}))
+                .await;
+            assert!(store.events("s1").unwrap().is_empty());
+
+            // A non-empty answer becomes a persistent transcript event.
+            manager
+                .sync_config_hooks(&[hook(
+                    "turn.start",
+                    "cat >/dev/null; echo '{\"note\":\"looked at repo\"}'",
+                )])
+                .await;
+            manager
+                .run_notice("turn.start", serde_json::json!({"session_id": "s1"}))
+                .await;
+            let events = store.events("s1").unwrap();
+            assert_eq!(events.len(), 1, "{events:?}");
+            assert_eq!(events[0].kind, eix_core::EventKind::HookRun);
+            let payload: eix_core::HookRunPayload =
+                serde_json::from_value(events[0].payload.clone()).unwrap();
+            assert!(payload.ok);
+            assert!(payload
+                .output
+                .as_deref()
+                .is_some_and(|output| output.contains("looked at repo")));
+
+            // A failure is persisted with its error even without output.
+            manager
+                .sync_config_hooks(&[hook("turn.start", "cat >/dev/null; echo boom >&2; exit 1")])
+                .await;
+            manager
+                .run_notice("turn.start", serde_json::json!({"session_id": "s1"}))
+                .await;
+            let events = store.events("s1").unwrap();
+            assert_eq!(events.len(), 2, "{events:?}");
+            let payload: eix_core::HookRunPayload =
+                serde_json::from_value(events[1].payload.clone()).unwrap();
+            assert!(!payload.ok);
+            assert!(payload
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("boom")));
+        });
     }
 
     #[test]

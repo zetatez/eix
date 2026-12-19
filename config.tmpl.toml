@@ -197,15 +197,29 @@ snapshot_store_mb = 8192
 # sandbox_read_paths = ["~/.cargo", "~/.rustup", "~/.cache", "~/.npm"]
 # sandbox_writable_roots = ["../shared"]
 # sandbox_protected_paths = [".git", ".eix", ".agents", ".codex", ".aws", ".ssh"]
+# Glob patterns masked and made unreadable inside the sandbox (applied after every
+# bind, including read-only ones). Relative globs resolve against the workspace.
+# sandbox_deny_globs = ["**/.env", "secrets/**"]
 # env_deny = ["*_KEY", "*_SECRET", "*_TOKEN", "*_PASSWORD"]
 # external_directory = ["/tmp/shared", "~/.cache/eix/**"]
 # network_allow = ["docs.rs", "*.github.com"]   # empty = unrestricted web
 
 # Rules: deny wins, then the most specific ask / allow / sandbox.
 # [[tools.rules]]
+# id = "git-status"
+# tool = "exec_command"
+# command = ["git", "status"]
+# executable_paths = ["/usr/bin/git", "~/.local/bin/git"]  # path-qualified only
+# justification = "read-only repository status"
+# match = ["git status", "/usr/bin/git status --short"]     # load-time self-test
+# not_match = ["git push", "/tmp/git status"]
+# action = "allow"
+
+# [[tools.rules]]
 # id = "deny-rm"
 # tool = "exec_command"
 # command_regex = "^rm "
+# justification = "destructive command"
 # action = "deny"
 
 # [[tools.rules]]

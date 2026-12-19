@@ -983,7 +983,7 @@ fn prune_dir(root: &Path, session_id: &str, keep: usize) -> usize {
 /// The list is what makes a snapshot of a big checkout cheap: a clean tree is
 /// reproducible from the index, and copying it buys nothing.
 fn git_dirty_files(root: &Path) -> Option<Vec<(PathBuf, bool)>> {
-    let output = std::process::Command::new("git")
+    let output = crate::git::sync_command(root, crate::git::Operation::WorkingTree)
         .args([
             "status",
             "--porcelain=v1",
@@ -991,10 +991,6 @@ fn git_dirty_files(root: &Path) -> Option<Vec<(PathBuf, bool)>> {
             "--untracked-files=all",
             "--ignore-submodules=none",
         ])
-        .current_dir(root)
-        // A repository we do not own must not wedge the capture on a prompt.
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !output.status.success() {
@@ -1003,11 +999,8 @@ fn git_dirty_files(root: &Path) -> Option<Vec<(PathBuf, bool)>> {
     // `git status` always reports paths from the repository root, even when run
     // in a subdirectory, so the session's own prefix has to come off before the
     // paths line up with `cwd`.
-    let prefix = std::process::Command::new("git")
+    let prefix = crate::git::sync_command(root, crate::git::Operation::Metadata)
         .args(["rev-parse", "--show-prefix"])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
         .output()
         .ok()
         .filter(|output| output.status.success())
@@ -1053,11 +1046,8 @@ fn git_dirty_files(root: &Path) -> Option<Vec<(PathBuf, bool)>> {
 /// to restore.
 fn git_show(root: &Path, path: &Path) -> Option<Vec<u8>> {
     let spec = format!("HEAD:./{}", path.display());
-    let output = std::process::Command::new("git")
+    let output = crate::git::sync_command(root, crate::git::Operation::Metadata)
         .args(["cat-file", "blob", &spec])
-        .current_dir(root)
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     output.status.success().then_some(output.stdout)

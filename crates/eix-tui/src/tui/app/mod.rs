@@ -663,6 +663,21 @@ fn status_needs_warning(status: &str) -> bool {
         && MARKERS.iter().any(|marker| status.contains(marker))
 }
 
+/// How long a running hook must stay in flight before the TUI reveals it.
+const HOOK_REVEAL_DELAY: Duration = Duration::from_millis(500);
+
+fn hooks_fingerprint(hooks: &[&LiveHookState]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hooks.len().hash(&mut hasher);
+    for hook in hooks {
+        hook.hook_id.hash(&mut hasher);
+        hook.plugin.hash(&mut hasher);
+        hook.point.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
 /// Inputs of the live tail render. Streaming text only grows, so lengths plus
 /// the reasoning fold and queued prompts are enough to know the cached tail is
 /// still current.
@@ -686,6 +701,17 @@ struct TailKey {
     dots: Option<&'static str>,
     /// Bumped when a tail formula became drawable.
     math_rev: u64,
+    /// Fingerprint of the hook rows currently revealed in the live tail.
+    hooks: u64,
+}
+
+/// A hook still running in the session, keyed by the daemon's hook id. It is
+/// hidden for a short delay so quick silent hooks never flash on screen.
+struct LiveHookState {
+    hook_id: String,
+    plugin: String,
+    point: String,
+    started: Instant,
 }
 
 struct SessionView {
@@ -766,6 +792,9 @@ struct SessionView {
     /// has not focused it since. Drawn as a green title so a finished pane is
     /// easy to spot without opening a notification.
     unread: bool,
+    /// Hooks running in this session. Live-only: silent successes disappear
+    /// without ever becoming transcript events.
+    live_hooks: Vec<LiveHookState>,
 }
 
 impl SessionView {
@@ -807,6 +836,7 @@ impl SessionView {
             queued_lines: Vec::new(),
             selection: None,
             unread: false,
+            live_hooks: Vec::new(),
         }
     }
 
@@ -862,6 +892,7 @@ impl SessionView {
         self.user_lines.clear();
         self.selection = None;
         self.unread = false;
+        self.live_hooks.clear();
     }
 
     /// Rebuild the cached history when its inputs changed. The cache compares
@@ -955,6 +986,12 @@ impl SessionView {
         };
         let reasoning_open = self.folds.get(&FoldId::Live).copied();
         let queued_key = queued_fingerprint(queued);
+        let visible_hooks: Vec<&LiveHookState> = self
+            .live_hooks
+            .iter()
+            .filter(|hook| hook.started.elapsed() >= HOOK_REVEAL_DELAY)
+            .collect();
+        let hooks_key = hooks_fingerprint(&visible_hooks);
         if let Some(key) = self.tail_key.as_ref() {
             if key.width == width
                 && key.rows == rows
@@ -966,6 +1003,7 @@ impl SessionView {
                 && key.dots == dots
                 && key.queued == queued_key
                 && key.math_rev == self.tail_math_rev
+                && key.hooks == hooks_key
             {
                 return;
             }
@@ -980,6 +1018,14 @@ impl SessionView {
             tick,
             Some(self.session.cwd.as_path()),
         );
+        let hook_rows: Vec<transcript::LiveHook<'_>> = visible_hooks
+            .iter()
+            .map(|hook| transcript::LiveHook {
+                plugin: &hook.plugin,
+                point: &hook.point,
+            })
+            .collect();
+        transcript::append_live_hooks(&mut tail, &hook_rows, width, theme);
         if self.session.is_agent() && self.session.parent_id.is_some() {
             tail.lines.push(parent_link_line(theme));
             tail.slots.push(None);
@@ -996,6 +1042,7 @@ impl SessionView {
             queued: queued_key,
             dots,
             math_rev: self.tail_math_rev,
+            hooks: hooks_key,
         });
         self.text_lines_valid = false;
     }
@@ -1390,6 +1437,9 @@ impl SessionView {
                             if let Some(rule) = payload.rule.as_deref() {
                                 summary
                                     .push_str(&format!("\nrule: {rule} ({})", payload.rule_source));
+                            }
+                            if let Some(justification) = payload.justification.as_deref() {
+                                summary.push_str(&format!("\nwhy: {justification}"));
                             }
                             let path = payload
                                 .arguments
@@ -4150,6 +4200,8 @@ struct ApprovalParams {
     reasons: Vec<String>,
     #[serde(default)]
     rule: Option<String>,
+    #[serde(default)]
+    justification: Option<String>,
     #[serde(default)]
     rule_source: String,
     #[serde(default)]
