@@ -1204,7 +1204,7 @@ impl Daemon {
             if cancel.load(Ordering::SeqCst) {
                 return None;
             }
-            let completion = match provider
+            let mut completion = match provider
                 .stream_chat(
                     &planner_messages,
                     &route,
@@ -1221,6 +1221,9 @@ impl Daemon {
                     return None;
                 }
             };
+            for call in &mut completion.tool_calls {
+                tools::repair_tool_call(call);
+            }
             if completion.tool_calls.is_empty() {
                 return planned_note(&completion.text);
             }
@@ -1697,13 +1700,15 @@ impl Daemon {
                             }
                             batcher.push(delta);
                         },
-                        |call| {
+                        |mut call| {
                             if !allow_prefetch {
                                 return;
                             }
-                            // Malformed arguments end the prefix, and later
-                            // calls may depend on an earlier one, so nothing
-                            // after a barrier may start early.
+                            // Repair before the prefetch barrier check so a
+                            // double-encoded or aliased call can still start
+                            // early; genuine malformed arguments end the
+                            // prefix because later calls may depend on it.
+                            tools::repair_tool_call(&mut call);
                             if serde_json::from_str::<Value>(&call.function.arguments).is_err() {
                                 allow_prefetch = false;
                                 return;
@@ -1968,6 +1973,12 @@ impl Daemon {
 
             let mut completion = completion;
             let mut batch_prefetched = batch_prefetched;
+            // Normalize tool names and argument shapes once before anything
+            // records, gates or executes the batch, so every path below (and
+            // the transcript) sees the same repaired call.
+            for call in &mut completion.tool_calls {
+                tools::repair_tool_call(call);
+            }
             // A length-truncated response may end in a syntactically partial tool
             // call. Drop only the calls whose arguments do not parse: complete
             // calls are safe to execute, and discarding the whole batch turns

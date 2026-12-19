@@ -12,7 +12,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, bail, Context, Result};
-use eix_core::{sandbox, Config, HunkInfo, SandboxMode, ToolDefinition};
+use eix_core::{sandbox, Config, HunkInfo, SandboxMode, ToolCall, ToolDefinition};
 use regex::Regex;
 use serde_json::{json, Value};
 use similar::{ChangeTag, TextDiff};
@@ -1201,6 +1201,295 @@ pub fn is_known(tool: &str) -> bool {
 /// latency sequentially.
 pub fn parallel_safe(tool: &str) -> bool {
     spec(tool).is_some_and(|spec| spec.parallel_safe)
+}
+
+/// Common tool names other harnesses and model families use for the same
+/// built-in action. Only consulted when the exact name is not a known tool, so
+/// a plugin or MCP tool keeps its own name.
+const TOOL_NAME_ALIASES: &[(&str, &str)] = &[
+    ("bash", "exec_command"),
+    ("shell", "exec_command"),
+    ("exec", "exec_command"),
+    ("run_command", "exec_command"),
+    ("run_shell", "exec_command"),
+    ("terminal", "exec_command"),
+    ("read", "read_file"),
+    ("view_file", "read_file"),
+    ("patch", "apply_patch"),
+    ("apply_diff", "apply_patch"),
+    ("stdin", "write_stdin"),
+    ("send_stdin", "write_stdin"),
+    ("search_tools", "tool_search"),
+    ("skill", "use_skill"),
+    ("ask_user", "request_user_input"),
+    ("question", "request_user_input"),
+    ("ask_user_question", "request_user_input"),
+    ("plan", "update_plan"),
+    ("todo_write", "update_plan"),
+    ("update_todo", "update_plan"),
+];
+
+fn canonical_tool_name(name: &str) -> Option<&'static str> {
+    let trimmed = name.trim();
+    if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == trimmed) {
+        return Some(spec.name);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == lower) {
+        return Some(spec.name);
+    }
+    TOOL_NAME_ALIASES
+        .iter()
+        .find(|(alias, _)| *alias == lower)
+        .map(|(_, canonical)| *canonical)
+}
+
+/// Strip a surrounding Markdown fence from a JSON payload. Models sometimes
+/// send ```json ... ``` even when the API asks for raw JSON arguments.
+fn strip_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("```") {
+        return trimmed;
+    }
+    let Some(newline) = trimmed.find('\n') else {
+        return trimmed;
+    };
+    let body = &trimmed[newline + 1..];
+    body.trim_end()
+        .strip_suffix("```")
+        .map(str::trim_end)
+        .unwrap_or(body)
+}
+
+/// Remove trailing commas before `}` or `]` outside JSON strings. Hand-written
+/// or locally pasted JSON commonly leaves one; serde_json otherwise rejects
+/// the whole call over a single character.
+fn strip_trailing_commas(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if in_string {
+            out.push(byte);
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            in_string = true;
+            out.push(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b',' {
+            let mut next = index + 1;
+            while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                next += 1;
+            }
+            if next < bytes.len() && matches!(bytes[next], b'}' | b']') {
+                index += 1;
+                continue;
+            }
+        }
+        out.push(byte);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse a tool call's arguments while repairing shapes providers emit in
+/// practice: empty string for a no-argument tool, `null`, a JSON string that
+/// wraps another JSON object, a Markdown fence, or trailing commas.
+/// Double-encoded non-JSON text is returned as `Value::String` so a caller
+/// with a text-shaped tool (apply_patch) can still use it.
+fn parse_arguments_loosely(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(json!({}));
+    }
+    let mut candidate = strip_json_fence(trimmed).to_string();
+    let mut unwrapped = false;
+    for _ in 0..3 {
+        let parsed = serde_json::from_str::<Value>(&candidate)
+            .ok()
+            .or_else(|| serde_json::from_str::<Value>(&strip_trailing_commas(&candidate)).ok());
+        let Some(value) = parsed else {
+            return unwrapped.then_some(Value::String(candidate));
+        };
+        match value {
+            Value::Null => return Some(json!({})),
+            Value::String(inner) => {
+                let next = strip_json_fence(inner.trim()).to_string();
+                if next.is_empty() {
+                    return Some(json!({}));
+                }
+                candidate = next;
+                unwrapped = true;
+            }
+            other => return Some(other),
+        }
+    }
+    None
+}
+
+/// Move the first present alias to its canonical key when the canonical key is
+/// absent. Existing canonical values always win.
+fn take_alias(object: &mut serde_json::Map<String, Value>, canonical: &str, aliases: &[&str]) {
+    if object.contains_key(canonical) {
+        return;
+    }
+    for alias in aliases {
+        if let Some(value) = object.remove(*alias) {
+            object.insert(canonical.to_string(), value);
+            return;
+        }
+    }
+}
+
+/// Repair wire-format slips for a known tool without relaxing argument
+/// validation. Missing fields still fail in the handlers; this only fixes the
+/// common aliases and scalar-as-string shapes that would otherwise waste a
+/// round on an avoidable error.
+fn normalize_tool_arguments(tool: &str, object: &mut serde_json::Map<String, Value>) {
+    match tool {
+        "exec_command" => {
+            take_alias(object, "cmd", &["command", "script", "cmdline"]);
+            take_alias(
+                object,
+                "workdir",
+                &["cwd", "work_dir", "working_directory", "directory"],
+            );
+            take_alias(object, "yield_time_ms", &["yieldTimeMs", "yield_time"]);
+            take_alias(object, "timeout_ms", &["timeoutMs", "timeout"]);
+            take_alias(object, "max_output_tokens", &["maxOutputTokens"]);
+        }
+        "read_file" => {
+            take_alias(
+                object,
+                "path",
+                &["file_path", "filePath", "file", "filename"],
+            );
+            take_alias(object, "offset", &["start_line", "startLine"]);
+            take_alias(object, "limit", &["line_count", "lineCount"]);
+        }
+        "write_stdin" => {
+            take_alias(
+                object,
+                "session_id",
+                &["sessionId", "session", "process_id", "processId", "id"],
+            );
+            take_alias(object, "chars", &["input", "text", "data"]);
+            take_alias(object, "yield_time_ms", &["yieldTimeMs"]);
+            take_alias(object, "max_output_tokens", &["maxOutputTokens"]);
+        }
+        "apply_patch" => {
+            take_alias(
+                object,
+                "input",
+                &["patchText", "patch_text", "patch", "text", "diff"],
+            );
+        }
+        "sleep" => {
+            take_alias(object, "duration_ms", &["durationMs", "duration", "ms"]);
+        }
+        "wait_for_environment" => {
+            take_alias(
+                object,
+                "environment_id",
+                &["environmentId", "environment", "id"],
+            );
+        }
+        "spawn_agent" => {
+            take_alias(
+                object,
+                "prompt",
+                &["task", "message", "instructions", "instruction"],
+            );
+        }
+        "tool_search" => {
+            take_alias(object, "query", &["q", "search", "query_text"]);
+        }
+        "use_skill" => {
+            take_alias(object, "name", &["skill", "skill_name"]);
+        }
+        _ => {}
+    }
+    const INT_KEYS: &[&str] = &[
+        "offset",
+        "limit",
+        "yield_time_ms",
+        "timeout_ms",
+        "max_output_tokens",
+        "max_results",
+        "duration_ms",
+        "line",
+        "column",
+        "priority",
+    ];
+    for key in INT_KEYS {
+        if let Some(Value::String(text)) = object.get(*key) {
+            if let Ok(number) = text.trim().parse::<u64>() {
+                object.insert((*key).to_string(), json!(number));
+            }
+        }
+    }
+    for key in ["tty", "login", "templates", "include_declaration"] {
+        if let Some(Value::String(text)) = object.get(key) {
+            match text.trim().to_ascii_lowercase().as_str() {
+                "true" => {
+                    object.insert(key.to_string(), Value::Bool(true));
+                }
+                "false" => {
+                    object.insert(key.to_string(), Value::Bool(false));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Normalize one provider tool call in place before it is recorded, prefetched
+/// or executed. This is deliberately conservative: tool names only change
+/// when the original is unknown, unknown tools keep their arguments untouched
+/// except for JSON framing repair, and handlers still validate required fields.
+pub fn repair_tool_call(call: &mut ToolCall) {
+    let canonical = canonical_tool_name(&call.function.name);
+    let known = canonical.is_some();
+    if let Some(name) = canonical {
+        call.function.name = name.to_string();
+    }
+    let parsed = parse_arguments_loosely(&call.function.arguments);
+    let rewritten = match parsed {
+        Some(Value::Object(mut object)) => {
+            if known {
+                normalize_tool_arguments(&call.function.name, &mut object);
+            }
+            Some(Value::Object(object))
+        }
+        Some(Value::String(text)) if call.function.name == "apply_patch" => {
+            Some(json!({ "input": text }))
+        }
+        None if call.function.name == "apply_patch"
+            && !call.function.arguments.trim().is_empty() =>
+        {
+            Some(json!({ "input": call.function.arguments }))
+        }
+        _ => None,
+    };
+    if let Some(value) = rewritten {
+        if let Ok(serialized) = serde_json::to_string(&value) {
+            call.function.arguments = serialized;
+        }
+    }
 }
 
 /// Tools that always mutate. They are never parallel-safe, but a sub-agent may
@@ -6803,4 +7092,90 @@ mod tests {
         assert_eq!(interrupted["timed_out"], false);
     }
 
+    fn test_call(name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: "call-1".to_string(),
+            kind: "function".to_string(),
+            function: eix_core::FunctionCall {
+                name: name.to_string(),
+                arguments: arguments.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn repair_tool_call_canonicalizes_shared_tool_names() {
+        let mut call = test_call("Bash", r#"{"cmd":"pwd"}"#);
+        repair_tool_call(&mut call);
+        assert_eq!(call.function.name, "exec_command");
+
+        let mut call = test_call("read", r#"{"file_path":"a.txt"}"#);
+        repair_tool_call(&mut call);
+        assert_eq!(call.function.name, "read_file");
+        assert_eq!(call.function.arguments, r#"{"path":"a.txt"}"#);
+
+        let mut call = test_call("mcp__server__read", r#"{"path":"x"}"#);
+        repair_tool_call(&mut call);
+        assert_eq!(
+            call.function.name, "mcp__server__read",
+            "unknown MCP tools keep their own name and keys"
+        );
+    }
+
+    #[test]
+    fn repair_tool_call_fixes_json_framing_and_scalar_shapes() {
+        let mut call = test_call("curr_time", "");
+        repair_tool_call(&mut call);
+        assert_eq!(call.function.arguments, "{}");
+
+        let mut call = test_call("list_agents", "null");
+        repair_tool_call(&mut call);
+        assert_eq!(call.function.arguments, "{}");
+
+        let mut call = test_call(
+            "exec_command",
+            "```json\n{\"command\":\"rg foo\",\"cwd\":\".\",\"yield_time_ms\":\"5000\",\"tty\":\"false\",}\n```",
+        );
+        repair_tool_call(&mut call);
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+            json!({"cmd":"rg foo","workdir":".","yield_time_ms":5000,"tty":false})
+        );
+
+        let mut call = test_call("sleep", r#""{\"duration_ms\": 50}""#);
+        repair_tool_call(&mut call);
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+            json!({"duration_ms": 50})
+        );
+
+        let mut call = test_call("write_stdin", r#"{"process_id":"p1","input":"y"}"#);
+        repair_tool_call(&mut call);
+        assert_eq!(
+            serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+            json!({"session_id":"p1","chars":"y"})
+        );
+
+        let mut call = test_call("web_search", "{not json");
+        repair_tool_call(&mut call);
+        assert_eq!(
+            call.function.arguments, "{not json",
+            "unrecoverable JSON stays invalid so the handler reports it"
+        );
+    }
+
+    #[test]
+    fn repair_tool_call_accepts_raw_patch_text() {
+        let raw = "*** Begin Patch\n*** Add File: a.txt\n+ok\n*** End Patch";
+        let mut call = test_call("apply_patch", raw);
+        repair_tool_call(&mut call);
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args, json!({"input": raw}));
+
+        let encoded = serde_json::to_string(raw).unwrap();
+        let mut call = test_call("Apply_Patch", &encoded);
+        repair_tool_call(&mut call);
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(args, json!({"input": raw}));
+    }
 }
