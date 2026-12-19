@@ -2,7 +2,33 @@
 
 use super::*;
 
+/// Window that coalesces rapid `/mcp` Space presses into one request per server.
+pub(super) const MCP_TOGGLE_DEBOUNCE: Duration = Duration::from_millis(200);
+
 impl App {
+    /// Send the pending MCP toggles whose debounce window has elapsed.
+    /// One command per server, carrying the latest target state.
+    pub(super) fn flush_mcp_toggles(&mut self, tx: &UnboundedSender<Command>) {
+        self.flush_mcp_toggles_at(Instant::now(), tx);
+    }
+
+    /// [`Self::flush_mcp_toggles`] with the clock injected for tests.
+    pub(super) fn flush_mcp_toggles_at(&mut self, now: Instant, tx: &UnboundedSender<Command>) {
+        let due: Vec<(String, bool)> = self
+            .mcp_pending
+            .iter()
+            .filter(|(_, (_, pressed))| {
+                now.checked_duration_since(*pressed)
+                    .is_some_and(|elapsed| elapsed >= MCP_TOGGLE_DEBOUNCE)
+            })
+            .map(|(name, (enabled, _))| (name.clone(), *enabled))
+            .collect();
+        for (name, enabled) in due {
+            self.mcp_pending.remove(&name);
+            let _ = tx.send(Command::SetMcpEnabled { name, enabled });
+        }
+    }
+
     /// Send the latest content-search query. The 200 ms tick debounces fast
     /// typing without adding another timer to the event loop.
     pub(super) fn flush_picker_query(&mut self, tx: &UnboundedSender<Command>) {
@@ -628,10 +654,21 @@ impl App {
                 if let Some(server) = self.selected_mcp_server() {
                     let enabled = !server.enabled;
                     let name = server.name;
-                    let _ = tx.send(Command::SetMcpEnabled {
-                        name: name.clone(),
-                        enabled,
-                    });
+                    // Optimistic local row: flip the marker and preview now;
+                    // the request itself leaves after the debounce window so
+                    // rapid presses stay one command with the latest target.
+                    if let Some(row) = self
+                        .mcp_servers
+                        .iter_mut()
+                        .find(|server| server.name == name)
+                    {
+                        row.enabled = enabled;
+                    }
+                    if let Some(picker) = &mut self.picker {
+                        picker.set_items(mcp_picker_items(&self.mcp_servers));
+                    }
+                    self.mcp_pending
+                        .insert(name.clone(), (enabled, Instant::now()));
                     self.status = format!(
                         "mcp: {name} {}",
                         if enabled {
@@ -641,6 +678,7 @@ impl App {
                         }
                     );
                 }
+                let _ = tx;
             }
             KeyCode::Char(' ')
                 if kind == PickerKind::Diff

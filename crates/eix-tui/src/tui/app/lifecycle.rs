@@ -38,6 +38,8 @@ impl App {
             models: Vec::new(),
             model_warnings: Vec::new(),
             mcp_servers: Vec::new(),
+            mcp_pending: HashMap::new(),
+            mcp_confirmed: HashMap::new(),
             sessions: Vec::new(),
             projects: Vec::new(),
             project_counts: Vec::new(),
@@ -440,6 +442,7 @@ impl App {
         self.sync_stats(tx);
         self.sync_draft(tx);
         self.flush_picker_query(tx);
+        self.flush_mcp_toggles(tx);
         self.flush_queues(tx);
         self.flush_resumes(tx);
     }

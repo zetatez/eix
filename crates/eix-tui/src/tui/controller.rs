@@ -628,6 +628,13 @@ pub enum Event {
     DefaultModel(String),
     Agents(Vec<eix_core::AgentSpec>),
     Mcp(Vec<eix_core::McpServerInfo>),
+    /// One `mcp.set_enabled` round-trip finished. `error` is `Some` when the
+    /// daemon refused the toggle, so the optimistic row can roll back.
+    McpToggled {
+        name: String,
+        enabled: bool,
+        error: Option<String>,
+    },
     PluginCommands(Vec<eix_core::PluginCommandInfo>),
     Plugins {
         list: eix_core::PluginListResult,
@@ -820,6 +827,13 @@ async fn run(
                     if let Some(previous) = stop.take() {
                         let _ = previous.send(());
                     }
+                }
+                // Each MCP toggle runs in its own task so a slow round-trip for
+                // one server never blocks another server or the command queue.
+                Command::SetMcpEnabled { name, enabled } => {
+                    let requester = requester.clone();
+                    let events = ev_tx.clone();
+                    tokio::spawn(toggle_mcp(requester, events, name, enabled));
                 }
                 command => {
                     let label = command.label();
@@ -1262,17 +1276,8 @@ async fn dispatch(
             send(events, Event::Mcp(result.servers))
         }
         Command::SetMcpEnabled { name, enabled } => {
-            requester
-                .request(
-                    "mcp.set_enabled",
-                    json!({ "name": name, "enabled": enabled }),
-                )
-                .await?;
-            // Re-list so tool counts and startup errors reflect the new state
-            // instead of only flipping a local flag.
-            let value = requester.request("mcp.list", Value::Null).await?;
-            let result: eix_core::McpListResult = decode(value)?;
-            send(events, Event::Mcp(result.servers))
+            toggle_mcp(requester.clone(), events.clone(), name, enabled).await;
+            Ok(())
         }
         Command::ListPluginCommands => {
             let value = requester.request("plugin.commands", Value::Null).await?;
@@ -2148,6 +2153,33 @@ async fn dispatch(
 
 fn decode<T: serde::de::DeserializeOwned>(value: Value) -> Result<T> {
     serde_json::from_value(value).context("unexpected daemon response")
+}
+
+/// Send one `mcp.set_enabled` and report the outcome as [`Event::McpToggled`].
+///
+/// No follow-up `mcp.list` is issued: the daemon's `mcp.set_enabled` answer
+/// already names the new state, and the local row was flipped optimistically.
+async fn toggle_mcp(
+    requester: Requester,
+    events: UnboundedSender<Event>,
+    name: String,
+    enabled: bool,
+) {
+    let error = match requester
+        .request(
+            "mcp.set_enabled",
+            json!({ "name": name, "enabled": enabled }),
+        )
+        .await
+    {
+        Ok(_) => None,
+        Err(err) => Some(format!("{err:#}")),
+    };
+    let _ = events.send(Event::McpToggled {
+        name,
+        enabled,
+        error,
+    });
 }
 
 fn send(events: &UnboundedSender<Event>, event: Event) -> Result<()> {

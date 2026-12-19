@@ -1385,6 +1385,15 @@ fn mcp_and_todos_commands_open_searchable_pickers() {
     // Drop `ListMcp` from opening the picker; only the toggle matters here.
     while rx.try_recv().is_ok() {}
     app.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    // The toggle is debounced: no command leaves before the window elapses.
+    assert!(
+        rx.try_recv().is_err(),
+        "the toggle waits for its debounce window"
+    );
+    app.flush_mcp_toggles_at(
+        Instant::now() + crate::tui::app::overlay::MCP_TOGGLE_DEBOUNCE,
+        &tx,
+    );
     assert!(matches!(
         rx.try_recv(),
         Ok(Command::SetMcpEnabled {
@@ -1450,9 +1459,21 @@ fn mcp_picker_searches_and_space_toggles_the_highlighted_server() {
         app.picker.as_ref().unwrap().items[filtered[0]].value,
         "search"
     );
+    // Drain `ListMcp` sent when the picker opened; only the toggle matters.
+    while rx.try_recv().is_ok() {}
 
-    // Space flips the highlighted server instead of typing a space.
+    // Space flips the highlighted server instead of typing a space; the
+    // command leaves only after the debounce window.
     app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert!(
+        rx.try_recv().is_err(),
+        "the toggle waits for its debounce window"
+    );
+    assert_eq!(app.status, "mcp: search enabling…");
+    app.flush_mcp_toggles_at(
+        Instant::now() + crate::tui::app::overlay::MCP_TOGGLE_DEBOUNCE,
+        &tx,
+    );
     let sent = drain_commands(&mut rx);
     assert!(
         sent.iter().any(|command| matches!(
@@ -1462,7 +1483,6 @@ fn mcp_picker_searches_and_space_toggles_the_highlighted_server() {
         "unexpected commands: {}",
         sent.len()
     );
-    assert_eq!(app.status, "mcp: search enabling…");
 
     // The daemon re-lists after the toggle; keep the query and the row.
     app.handle_event(
@@ -1474,6 +1494,245 @@ fn mcp_picker_searches_and_space_toggles_the_highlighted_server() {
     let filtered = app.filtered_items();
     assert_eq!(picker.items[filtered[picker.selected]].value, "search");
     assert_eq!(picker.items[filtered[picker.selected]].label, "[x] search");
+}
+
+fn mcp_server(name: &str, enabled: bool) -> eix_core::McpServerInfo {
+    eix_core::McpServerInfo {
+        name: name.into(),
+        enabled,
+        command: format!("npx {name}"),
+        tools: 2,
+        resources: 0,
+        prompts: 0,
+        error: None,
+    }
+}
+
+fn open_mcp_picker(
+    app: &mut App,
+    tx: &UnboundedSender<Command>,
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+    servers: Vec<eix_core::McpServerInfo>,
+) {
+    assert!(app.handle_prompt_command("/mcp", tx));
+    app.handle_event(Event::Mcp(servers), tx);
+    // Drop the `ListMcp` issued when the picker opened.
+    while rx.try_recv().is_ok() {}
+}
+
+const MCP_WINDOW: Duration = crate::tui::app::overlay::MCP_TOGGLE_DEBOUNCE;
+
+fn mcp_enabled(app: &App, name: &str) -> bool {
+    app.mcp_servers
+        .iter()
+        .find(|server| server.name == name)
+        .expect("server row")
+        .enabled
+}
+
+/// The row flips optimistically on Space and the key returns immediately; the
+/// receipt from a slow `mcp.set_enabled` (500 ms injected with a thread and a
+/// channel) then confirms the same state the UI already showed.
+#[test]
+fn mcp_toggle_flips_the_row_before_a_slow_receipt_arrives() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    open_mcp_picker(
+        &mut app,
+        &tx,
+        &mut rx,
+        vec![mcp_server("files", true), mcp_server("search", false)],
+    );
+    app.picker.as_mut().unwrap().query = "sea".into();
+
+    let started = Instant::now();
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    let key_time = started.elapsed();
+    assert!(
+        key_time < Duration::from_millis(50),
+        "Space must not wait on the daemon: {key_time:?}"
+    );
+    // Optimistic row and marker flipped before any receipt exists.
+    assert!(mcp_enabled(&app, "search"));
+    assert_eq!(app.status, "mcp: search enabling…");
+    let selected = app.picker.as_ref().unwrap().selected;
+    let filtered = app.filtered_items();
+    assert_eq!(
+        app.picker.as_ref().unwrap().items[filtered[selected]].label,
+        "[x] search"
+    );
+    assert!(
+        drain_commands(&mut rx).is_empty(),
+        "no command before debounce"
+    );
+    // The debounce window expires well before the slow receipt lands.
+    app.flush_mcp_toggles_at(Instant::now() + MCP_WINDOW, &tx);
+    let sent = drain_commands(&mut rx);
+    assert_eq!(sent.len(), 1, "one request after the window");
+    assert!(matches!(
+        &sent[0],
+        Command::SetMcpEnabled { name, enabled } if name == "search" && *enabled
+    ));
+
+    let (event_tx, event_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = event_tx.send(Event::McpToggled {
+            name: "search".into(),
+            enabled: true,
+            error: None,
+        });
+    });
+    let receipt = event_rx.recv().expect("delayed receipt");
+    worker.join().expect("receipt thread");
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "receipt arrived late"
+    );
+    app.handle_event(receipt, &tx);
+    assert!(mcp_enabled(&app, "search"));
+    assert_eq!(app.status, "mcp: search enabled");
+    assert!(
+        drain_commands(&mut rx).is_empty(),
+        "a receipt must not send another command"
+    );
+}
+
+/// A failed receipt rolls the row back to the last confirmed state and names
+/// the failure precisely.
+#[test]
+fn mcp_failed_receipt_rolls_the_row_back() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    open_mcp_picker(
+        &mut app,
+        &tx,
+        &mut rx,
+        vec![mcp_server("files", true), mcp_server("search", false)],
+    );
+    app.picker.as_mut().unwrap().query = "sea".into();
+
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert!(mcp_enabled(&app, "search"), "optimistic flip");
+    assert_eq!(app.status, "mcp: search enabling…");
+
+    app.handle_event(
+        Event::McpToggled {
+            name: "search".into(),
+            enabled: true,
+            error: Some("daemon down".into()),
+        },
+        &tx,
+    );
+    assert!(!mcp_enabled(&app, "search"), "row rolls back to old value");
+    assert_eq!(app.status, "mcp: search toggle failed: daemon down");
+    let filtered = app.filtered_items();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(
+        app.picker.as_ref().unwrap().items[filtered[0]].label,
+        "[ ] search"
+    );
+}
+
+/// Three presses inside the window collapse to one request carrying the last
+/// target state.
+#[test]
+fn mcp_rapid_presses_collapse_to_one_request() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    open_mcp_picker(&mut app, &tx, &mut rx, vec![mcp_server("search", false)]);
+    for _ in 0..3 {
+        app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    }
+    assert!(mcp_enabled(&app, "search"));
+    assert_eq!(app.status, "mcp: search enabling…");
+    app.flush_mcp_toggles_at(Instant::now() + MCP_WINDOW, &tx);
+    let sent = drain_commands(&mut rx);
+    assert_eq!(sent.len(), 1, "three presses collapse to one request");
+    assert!(matches!(
+        &sent[0],
+        Command::SetMcpEnabled { name, enabled } if name == "search" && *enabled
+    ));
+}
+
+/// Two servers pressed once each produce one request per server at expiry.
+#[test]
+fn mcp_two_servers_flush_independently() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    open_mcp_picker(
+        &mut app,
+        &tx,
+        &mut rx,
+        vec![mcp_server("files", true), mcp_server("search", false)],
+    );
+    // Space on files (row 0), move down, Space on search (row 1).
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    assert!(!mcp_enabled(&app, "files"));
+    assert!(mcp_enabled(&app, "search"));
+    assert!(drain_commands(&mut rx).is_empty());
+
+    app.flush_mcp_toggles_at(Instant::now() + MCP_WINDOW, &tx);
+    let sent = drain_commands(&mut rx);
+    assert_eq!(sent.len(), 2, "one request per server");
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        Command::SetMcpEnabled { name, enabled } if name == "files" && !*enabled
+    )));
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        Command::SetMcpEnabled { name, enabled } if name == "search" && *enabled
+    )));
+}
+
+/// A toggle never re-requests `mcp.list`: the daemon's answer already names
+/// the new state and the row was flipped locally.
+#[test]
+fn mcp_toggle_does_not_reissue_the_list() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    open_mcp_picker(
+        &mut app,
+        &tx,
+        &mut rx,
+        vec![mcp_server("files", true), mcp_server("search", false)],
+    );
+    app.picker.as_mut().unwrap().query = "sea".into();
+    app.handle_picker_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE), &tx);
+    app.flush_mcp_toggles_at(Instant::now() + MCP_WINDOW, &tx);
+    app.handle_event(
+        Event::McpToggled {
+            name: "search".into(),
+            enabled: true,
+            error: None,
+        },
+        &tx,
+    );
+    let sent = drain_commands(&mut rx);
+    assert!(
+        !sent
+            .iter()
+            .any(|command| matches!(command, Command::ListMcp)),
+        "a toggle must not re-list: {} commands",
+        sent.len()
+    );
+    assert!(sent.iter().any(|command| matches!(
+        command,
+        Command::SetMcpEnabled { name, enabled } if name == "search" && *enabled
+    )));
 }
 
 #[test]

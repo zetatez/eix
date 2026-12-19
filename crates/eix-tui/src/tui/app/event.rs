@@ -1181,6 +1181,13 @@ impl App {
                         None
                     };
                 self.mcp_servers.clone_from(&servers);
+                // The full list carries the daemon's truth for every server;
+                // remember it so a later failed optimistic toggle can roll
+                // back to what the daemon last confirmed.
+                for server in &servers {
+                    self.mcp_confirmed
+                        .insert(server.name.clone(), server.enabled);
+                }
                 if self.picker.as_ref().map(|picker| picker.kind) == Some(PickerKind::Mcp) {
                     if let Some(picker) = &mut self.picker {
                         picker.set_items(mcp_picker_items(&servers));
@@ -1217,6 +1224,68 @@ impl App {
                         })
                         .collect();
                     self.status = parts.join(" · ");
+                }
+            }
+            Event::McpToggled {
+                name,
+                enabled,
+                error,
+            } => {
+                let highlighted =
+                    if self.picker.as_ref().map(|picker| picker.kind) == Some(PickerKind::Mcp) {
+                        self.selected_picker_value()
+                    } else {
+                        None
+                    };
+                match error {
+                    None => {
+                        // The daemon accepted the toggle and reported the new
+                        // state; only this server's row changes.
+                        self.mcp_confirmed.insert(name.clone(), enabled);
+                        if let Some(row) = self
+                            .mcp_servers
+                            .iter_mut()
+                            .find(|server| server.name == name)
+                        {
+                            row.enabled = enabled;
+                        }
+                        self.status = format!(
+                            "mcp: {name} {}",
+                            if enabled { "enabled" } else { "disabled" }
+                        );
+                    }
+                    Some(err) => {
+                        // Roll the optimistic row back to the last confirmed
+                        // state (or the opposite of the failed target).
+                        let previous = self.mcp_confirmed.get(&name).copied().unwrap_or(!enabled);
+                        if let Some(row) = self
+                            .mcp_servers
+                            .iter_mut()
+                            .find(|server| server.name == name)
+                        {
+                            row.enabled = previous;
+                        }
+                        self.status = format!("mcp: {name} toggle failed: {err}");
+                    }
+                }
+                if self.picker.as_ref().map(|picker| picker.kind) == Some(PickerKind::Mcp) {
+                    if let Some(picker) = &mut self.picker {
+                        picker.set_items(mcp_picker_items(&self.mcp_servers));
+                    }
+                    let filtered = self.filtered_items();
+                    let selected = highlighted
+                        .and_then(|name| {
+                            filtered.iter().position(|index| {
+                                self.picker
+                                    .as_ref()
+                                    .and_then(|picker| picker.items.get(*index))
+                                    .is_some_and(|item| item.value == name)
+                            })
+                        })
+                        .unwrap_or(0);
+                    if let Some(picker) = &mut self.picker {
+                        picker.selected = selected.min(filtered.len().saturating_sub(1));
+                    }
                 }
             }
             Event::PluginCommands(commands) => {

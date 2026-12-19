@@ -2867,6 +2867,12 @@ pub struct App {
     model_warnings: Vec<String>,
     /// Latest `mcp.list` rows, used by the MCP picker's Space toggle.
     mcp_servers: Vec<eix_core::McpServerInfo>,
+    /// Optimistic enable/disable targets waiting for the debounce window to
+    /// close: server name -> (target enabled, when pressed).
+    mcp_pending: HashMap<String, (bool, Instant)>,
+    /// The last enabled state the daemon confirmed for each MCP server; used
+    /// to roll a failed optimistic toggle back.
+    mcp_confirmed: HashMap<String, bool>,
     sessions: Vec<Session>,
     /// Projects reported by the daemon. Empty when the daemon predates
     /// projects, in which case `/projects` falls back to grouping by cwd.
