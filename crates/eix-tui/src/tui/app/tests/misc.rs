@@ -1869,12 +1869,12 @@ fn ctrl_r_no_longer_changes_the_interrupt_policy() {
 }
 
 #[test]
-fn message_action_dialog_fits_its_three_rows() {
+fn message_action_dialog_fits_its_rows() {
     let area = Rect::new(0, 0, 100, 40);
-    let compact = search_dialog_rect_fitting(area, 3);
+    let compact = search_dialog_rect_fitting(area, 4);
     assert_eq!(
-        compact.height, 8,
-        "borders, search line, hint and three rows"
+        compact.height, 9,
+        "borders, search line, hint and four rows"
     );
     assert!(compact.height < search_dialog_rect(area).height);
     assert_eq!(compact.width, search_dialog_rect(area).width);
@@ -1884,10 +1884,10 @@ fn message_action_dialog_fits_its_three_rows() {
     app.pending_message_seq = Some(3);
     app.open_picker(PickerKind::MessageActions, &tx);
     render_text(&mut app, area.width, area.height);
-    assert_eq!(app.picker_row_areas.len(), 3);
+    assert_eq!(app.picker_row_areas.len(), 4);
     let first = app.picker_row_areas[0].0;
     assert_eq!(first.y, compact.y + 3);
-    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 2);
+    assert_eq!(app.picker_row_areas.last().unwrap().0.y, compact.y + 3 + 3);
 }
 
 #[test]

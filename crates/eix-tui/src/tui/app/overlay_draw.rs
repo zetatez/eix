@@ -884,7 +884,7 @@ impl App {
         let dialog_bg = dialog_background(theme);
 
         let rect = if kind == PickerKind::MessageActions {
-            // Three short rows: fit them instead of covering most of the
+            // A few short rows: fit them instead of covering most of the
             // transcript.
             search_dialog_rect_fitting(area, filtered.len().max(1))
         } else {

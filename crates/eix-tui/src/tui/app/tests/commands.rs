@@ -2916,7 +2916,7 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
             .iter()
             .map(|item| item.value.as_str())
             .collect::<Vec<_>>(),
-        vec!["revert", "rewind", "fork"]
+        vec!["revert", "rewind", "fork", "copy"]
     );
     assert_eq!(
         picker
@@ -2924,7 +2924,7 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
             .iter()
             .map(|item| item.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["revert", "rewind", "fork"]
+        vec!["revert", "rewind", "fork", "copy"]
     );
     assert!(picker.items.iter().all(|item| item.preview.is_none()));
     // `revert` leads the list and is the default highlighted row.
@@ -2949,7 +2949,7 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
 }
 
 #[test]
-fn message_action_picker_orders_revert_rewind_fork_and_starts_on_revert() {
+fn message_action_picker_orders_revert_rewind_fork_copy_and_starts_on_revert() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
     render_text(&mut app, 80, 30);
@@ -2969,7 +2969,7 @@ fn message_action_picker_orders_revert_rewind_fork_and_starts_on_revert() {
             .iter()
             .map(|item| item.label.as_str())
             .collect::<Vec<_>>(),
-        vec!["revert", "rewind", "fork"]
+        vec!["revert", "rewind", "fork", "copy"]
     );
     assert_eq!(picker.selected, 0, "revert starts selected");
     assert_eq!(picker.items[0].value, "revert");
@@ -2982,10 +2982,37 @@ fn message_action_picker_orders_revert_rewind_fork_and_starts_on_revert() {
     app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
     assert_eq!(app.picker.as_ref().unwrap().selected, 2);
     assert_eq!(app.picker.as_ref().unwrap().items[2].value, "fork");
+    app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
+    assert_eq!(app.picker.as_ref().unwrap().selected, 3);
+    assert_eq!(app.picker.as_ref().unwrap().items[3].value, "copy");
+    app.handle_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(app.picker.as_ref().unwrap().selected, 2);
     app.handle_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
     assert_eq!(app.picker.as_ref().unwrap().selected, 1);
     app.handle_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
     assert_eq!(app.picker.as_ref().unwrap().selected, 0);
+    assert!(drain_commands(&mut rx).is_empty());
+}
+
+#[test]
+fn user_message_action_copy_puts_the_message_text_on_the_clipboard() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = command_app_with_turns();
+    render_text(&mut app, 80, 30);
+    app.views[0].ensure_text_lines();
+    let request_line = app.views[0]
+        .text_lines
+        .iter()
+        .position(|text| text.contains("third request"))
+        .expect("rendered request");
+    click_transcript_line(&mut app, request_line, &tx);
+    app.picker.as_mut().unwrap().selected = 3;
+    app.picker_enter(PickerKind::MessageActions, &tx);
+
+    assert_eq!(app.take_clipboard().as_deref(), Some("third request"));
+    assert_eq!(app.status, "copied to clipboard");
+    assert!(app.picker.is_none());
+    assert_eq!(app.pending_message_seq, None);
     assert!(drain_commands(&mut rx).is_empty());
 }
 

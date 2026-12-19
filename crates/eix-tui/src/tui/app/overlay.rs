@@ -1556,6 +1556,26 @@ impl App {
                         });
                         self.status = format!("rewinding to e{at_seq} · {}", scope.label());
                     }
+                    "copy" => {
+                        let text = self
+                            .views
+                            .iter()
+                            .find(|view| view.session.id == session_id)
+                            .and_then(|view| {
+                                view.events.iter().find(|event| {
+                                    event.seq == at_seq && event.kind == EventKind::UserMessage
+                                })
+                            })
+                            .and_then(|event| UserMessagePayload::deserialize(&event.payload).ok())
+                            .map(|payload| payload.text)
+                            .unwrap_or_default();
+                        if text.trim().is_empty() {
+                            self.status = "nothing to copy".into();
+                        } else {
+                            self.pending_clipboard = Some(text);
+                            self.status = "copied to clipboard".into();
+                        }
+                    }
                     other => self.error = Some(format!("unknown message action {other:?}")),
                 }
             }
@@ -1888,7 +1908,7 @@ impl App {
                 .iter()
                 .position(|item| item.value == "revert")
                 .unwrap_or(0);
-            self.status = format!("e{seq}: revert, rewind or fork here");
+            self.status = format!("e{seq}: revert, rewind, fork or copy here");
         } else if kind == PickerKind::RewindScope {
             picker.set_items(rewind_scope_picker_items());
             self.status = "rewind: choose what to restore".into();
