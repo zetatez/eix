@@ -739,8 +739,9 @@ fn build_definitions() -> Vec<ToolDefinition> {
             "Edit files with one patch in `input` using Codex's grammar: `*** Begin Patch` ... \
              `*** End Patch`, with `*** Add File:`, `*** Update File:`, `*** Delete File:` and \
              optional `*** Move to:`. Update lines start with ` `, `-` or `+`; `@@` separates \
-             hunks; `*** End of File` anchors to the end. A ```diff fence is accepted. Workspace \
-             edits apply immediately; external writes may need approval.",
+             hunks; `*** End of File` anchors to the end. A ```diff fence is accepted. Batch edits \
+             to unrelated files in one patch. Workspace edits apply immediately; external writes \
+             may need approval.",
             json!({
                 "type": "object",
                 "properties": {
@@ -751,9 +752,12 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "exec_command",
-            "Run a shell command. Returns output or a session id for a still-running command; \
-             continue with write_stdin. Large output keeps the start and end. Quote paths with \
-             spaces; put `--` before names starting with `-`.",
+            "Run a shell command for search, builds, tests and analysis; use read_file for source \
+             and apply_patch for edits. Independent read-only commands in one response run in \
+             parallel. Returns output or a session id for a still-running command: never rerun a \
+             command that returned a session id, continue with write_stdin instead. Large output \
+             keeps the start and end. Quote paths with spaces; put `--` before names starting \
+             with `-`.",
             json!({
                 "type": "object",
                 "properties": {
@@ -775,7 +779,9 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::function(
             "write_stdin",
-            "Write characters to an existing exec_command session. With empty chars it waits until exit or the suggested check, then reports progress/ETA.",
+            "Write characters to an existing exec_command session. With empty chars it waits \
+             until exit or the suggested check, then reports new output, progress and ETA; do not \
+             poll in a loop.",
             json!({
                 "type": "object",
                 "properties": {
@@ -802,8 +808,10 @@ fn build_definitions() -> Vec<ToolDefinition> {
         ToolDefinition::function(
             "read_file",
             "Read a workspace text file with 1-indexed line numbers; prefer it over `cat`/`sed`. \
-             `offset` (default 1) and `limit` (default 2000) select a window; continue from the \
-             reported next line. Refuses binary files, secret paths and files over 8 MiB.",
+             Read the needed range in one call (`limit` up to 2000) rather than many small slices; \
+             use exec_command `rg` for targeted searches across files. `offset` (default 1) and \
+             `limit` (default 2000) select a window; continue from the reported next line. Refuses \
+             binary files, secret paths and files over 8 MiB.",
             json!({
                 "type": "object",
                 "properties": {
