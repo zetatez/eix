@@ -226,7 +226,7 @@ impl ProcessRegistry {
                 cmd.process_group(0);
             })
             .with_context(|| format!("cannot start command in {}", plan.cwd.display()))?;
-        let stdin = child.stdin.take();
+        let stdin = child.take_stdin();
 
         let pid = child.id().unwrap_or(0);
         let id = uuid::Uuid::new_v4().to_string();
@@ -298,7 +298,7 @@ impl ProcessRegistry {
         );
 
         spawn_pump(
-            child.stdout.take(),
+            child.take_stdout(),
             Arc::clone(&entry),
             self.bus.clone(),
             session_id.to_string(),
@@ -306,7 +306,7 @@ impl ProcessRegistry {
             "stdout",
         );
         spawn_pump(
-            child.stderr.take(),
+            child.take_stderr(),
             Arc::clone(&entry),
             self.bus.clone(),
             session_id.to_string(),
@@ -800,7 +800,7 @@ async fn pump<R: AsyncRead + Unpin>(
 /// Wait for the process to exit (or a kill request) and record the outcome.
 #[allow(clippy::too_many_arguments)]
 async fn monitor(
-    mut child: tokio::process::Child,
+    mut child: crate::tools::SandboxedChild,
     kill_rx: oneshot::Receiver<()>,
     entry: Arc<Entry>,
     bus: broadcast::Sender<Notification>,

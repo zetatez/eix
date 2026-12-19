@@ -3481,7 +3481,7 @@ fn open_pidfd(pid: u32) -> i32 {
 /// place while the process runs: unlinking a mount point detaches it from its
 /// path, and the command could recreate a writable file under the same name.
 #[cfg(unix)]
-fn cleanup_after_exit(pid: u32, pidfd: i32, guard: SyntheticGuard) {
+fn cleanup_after_exit(pid: u32, pidfd: i32, guard: SyntheticGuard) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         if pidfd >= 0 {
             let mut poll = libc::pollfd {
@@ -3517,14 +3517,107 @@ fn cleanup_after_exit(pid: u32, pidfd: i32, guard: SyntheticGuard) {
             }
         }
         drop(guard);
-    });
+    })
+}
+
+/// A spawned child paired with the cleanup thread that removes the sandbox
+/// mount placeholders once the process exits.
+///
+/// The guard used to be detached, so `wait_with_output` could return before
+/// the placeholder was unlinked and a caller inspecting the workspace raced
+/// the cleanup. Joining the cleanup thread on every exit path (normal exit,
+/// timeout, cancellation, and `Drop`) makes the removal synchronous with the
+/// child's lifetime.
+pub struct SandboxedChild {
+    child: Option<tokio::process::Child>,
+    cleanup: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SandboxedChild {
+    fn plain(child: tokio::process::Child) -> Self {
+        Self {
+            child: Some(child),
+            cleanup: None,
+        }
+    }
+
+    fn with_cleanup(child: tokio::process::Child, cleanup: std::thread::JoinHandle<()>) -> Self {
+        Self {
+            child: Some(child),
+            cleanup: Some(cleanup),
+        }
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(|child| child.id())
+    }
+
+    pub fn take_stdin(&mut self) -> Option<tokio::process::ChildStdin> {
+        self.child.as_mut().and_then(|child| child.stdin.take())
+    }
+
+    pub fn take_stdout(&mut self) -> Option<tokio::process::ChildStdout> {
+        self.child.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.child.as_mut().and_then(|child| child.stderr.take())
+    }
+
+    pub fn start_kill(&mut self) -> std::io::Result<()> {
+        match self.child.as_mut() {
+            Some(child) => child.start_kill(),
+            None => Ok(()),
+        }
+    }
+
+    async fn join_cleanup(&mut self) {
+        if let Some(handle) = self.cleanup.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
+        }
+    }
+
+    pub async fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        let status = match self.child.as_mut() {
+            Some(child) => child.wait().await,
+            None => Err(std::io::Error::other("child already waited")),
+        };
+        self.join_cleanup().await;
+        status
+    }
+
+    pub async fn wait_with_output(mut self) -> std::io::Result<std::process::Output> {
+        let Some(child) = self.child.take() else {
+            return Err(std::io::Error::other("child already waited"));
+        };
+        let output = child.wait_with_output().await;
+        self.join_cleanup().await;
+        output
+    }
+}
+
+impl Drop for SandboxedChild {
+    fn drop(&mut self) {
+        // Kill first: `kill_on_drop` fires when the inner child is dropped,
+        // and the cleanup thread waits for the process to actually exit.
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            drop(child);
+        }
+        if let Some(handle) = self.cleanup.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl CommandPlan {
     /// Build and spawn the planned command, setting up sandbox descriptors and
     /// temporary mount targets when needed. Callers configure stdio, process
     /// groups, and kill-on-drop through `configure` before the spawn.
-    pub fn spawn_with<F>(&self, configure: F) -> std::io::Result<tokio::process::Child>
+    pub fn spawn_with<F>(&self, configure: F) -> std::io::Result<SandboxedChild>
     where
         F: FnOnce(&mut tokio::process::Command),
     {
@@ -3595,23 +3688,28 @@ impl CommandPlan {
             if let Some(fd) = seccomp_pipe {
                 close_fd(fd);
             }
-            if let Ok(child) = &spawned {
-                if let Some(guard) = synthetic_guard.take() {
-                    if guard.created.is_empty() {
-                        drop(guard);
-                    } else {
+            return spawned.map(|child| {
+                let cleanup = match synthetic_guard.take() {
+                    Some(guard) if !guard.created.is_empty() => {
                         let pid = child.id().unwrap_or(0);
                         if pid == 0 {
                             drop(guard);
+                            None
                         } else {
                             let pidfd = open_pidfd(pid);
-                            cleanup_after_exit(pid, pidfd, guard);
+                            Some(cleanup_after_exit(pid, pidfd, guard))
                         }
                     }
+                    guard => {
+                        drop(guard);
+                        None
+                    }
+                };
+                match cleanup {
+                    Some(handle) => SandboxedChild::with_cleanup(child, handle),
+                    None => SandboxedChild::plain(child),
                 }
-            }
-            drop(synthetic_guard);
-            return spawned;
+            });
         }
 
         let mut cmd = tokio::process::Command::new(&self.program);
@@ -3622,7 +3720,7 @@ impl CommandPlan {
         // Per-command overrides win over the inherited-environment filter.
         cmd.envs(self.env.iter().map(|(key, value)| (key, value)));
         configure(&mut cmd);
-        cmd.spawn()
+        cmd.spawn().map(SandboxedChild::plain)
     }
 }
 
