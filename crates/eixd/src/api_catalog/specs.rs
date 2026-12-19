@@ -714,16 +714,14 @@ pub fn specs() -> Vec<MethodSpec> {
         ),
         d(
             "session.goal",
-            "Read or set the session goal; `clear` removes it.",
+            "Read or update the session goal: set an objective, pause/resume it, or clear it.",
             obj(
                 &["session_id"],
                 json!({
                     "session_id": { "type": "string" },
                     "text": { "type": ["string", "null"] },
                     "done": { "type": ["boolean", "null"] },
-                    "status": { "type": ["string", "null"], "enum": ["active", "paused", "blocked", "usage_limited", "budget_limited", "complete", null] },
-                    "token_budget": { "type": ["integer", "null"] },
-                    "reset_usage": { "type": "boolean" },
+                    "status": { "type": ["string", "null"], "enum": ["active", "paused", "complete", null] },
                     "clear": { "type": "boolean" }
                 }),
             ),
@@ -735,10 +733,10 @@ pub fn specs() -> Vec<MethodSpec> {
                         "properties": {
                             "text": { "type": "string" },
                             "done": { "type": "boolean" },
-                            "status": { "type": "string", "enum": ["active", "paused", "blocked", "usage_limited", "budget_limited", "complete"] },
-                            "token_budget": { "type": ["integer", "null"] },
-                            "tokens_used": { "type": "integer" },
-                            "time_used_seconds": { "type": "integer" },
+                            "status": { "type": "string", "enum": ["active", "paused", "complete"] },
+                            "reason": { "type": ["string", "null"] },
+                            "rounds": { "type": "integer" },
+                            "boot": { "type": "string" },
                             "created_at": { "type": "integer" },
                             "updated_at": { "type": "integer" }
                         }

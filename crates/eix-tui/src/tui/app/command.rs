@@ -895,51 +895,28 @@ impl App {
                     return true;
                 };
                 let mut text = None;
-                let done = None;
                 let mut status = None;
-                let mut token_budget = None;
-                let mut reset_usage = false;
                 let mut clear = false;
                 match args {
-                    "" | "status" => {}
+                    "" => {}
                     "clear" | "off" => clear = true,
-                    "done" | "complete" => status = Some(eix_core::GoalStatus::Complete),
                     "pause" | "paused" => status = Some(eix_core::GoalStatus::Paused),
                     "resume" | "active" => status = Some(eix_core::GoalStatus::Active),
-                    "block" | "blocked" => status = Some(eix_core::GoalStatus::Blocked),
-                    "reset" => reset_usage = true,
-                    "reopen" | "open" => {
-                        status = Some(eix_core::GoalStatus::Active);
-                        reset_usage = true;
-                    }
                     other => {
-                        if let Some(value) = other.strip_prefix("budget ") {
-                            match value.trim() {
-                                "off" | "none" | "clear" | "0" => token_budget = Some(0),
-                                value => match value.parse::<i64>() {
-                                    Ok(value) if value > 0 => token_budget = Some(value),
-                                    _ => {
-                                        self.status =
-                                            "goal budget must be a positive token count or off"
-                                                .into();
-                                        return true;
-                                    }
-                                },
+                        let trimmed = other.trim();
+                        let unquoted = match trimmed.as_bytes() {
+                            [first, .., last] if matches!(first, b'"' | b'\'') && first == last => {
+                                trimmed[1..trimmed.len() - 1].trim()
                             }
-                        } else if let Some(value) = other.strip_prefix("text ") {
-                            text = Some(value.trim().to_string());
-                        } else {
-                            text = Some(other.to_string());
-                        }
+                            _ => trimmed,
+                        };
+                        text = Some(unquoted.to_string());
                     }
                 }
                 let _ = tx.send(Command::Goal {
                     session_id,
                     text,
-                    done,
                     status,
-                    token_budget,
-                    reset_usage,
                     clear,
                 });
                 self.status = "updating goal…".into();

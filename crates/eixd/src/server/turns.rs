@@ -33,9 +33,6 @@ impl Daemon {
         params: SubmitParams,
     ) -> Result<SubmitResult> {
         let session_id = params.session_id.clone();
-        // A prompt from a person is a fresh intent: the goal continuation
-        // guard starts over even when the daemon queued the prompt.
-        let _ = self.store.reset_goal_continuations(&session_id);
         if self.turns.lock().await.contains_key(&session_id) {
             return self.enqueue_prompt(params).await;
         }
@@ -66,6 +63,9 @@ impl Daemon {
         let cancelled = flag.is_some() || dropped > 0;
         if let Some(flag) = flag {
             flag.cancel();
+        }
+        if cancelled {
+            self.pause_active_goal(session_id, "Stopped by the user");
         }
         if dropped > 0 {
             // Other clients may be showing "queued"; tell them the queue is
@@ -163,9 +163,13 @@ impl Daemon {
         let session = self.require_session(&params.session_id)?;
         // The store is the queue: a daemon restart picks the prompt up again
         // instead of dropping work the user already handed over.
-        let position = self
-            .store
-            .push_queued(&session.id, &text, &params.images, false)?;
+        let position = self.store.push_queued_with_origin(
+            &session.id,
+            &text,
+            &params.images,
+            false,
+            params.origin.as_deref(),
+        )?;
         self.emit_value(
             "prompt.queued",
             json!({
@@ -201,10 +205,13 @@ impl Daemon {
     /// Put a prompt back at the head of `session_id`'s queue after a lost race
     /// or a failed start, so the next taker sees it again.
     pub(super) fn requeue_front(&self, session_id: &str, prompt: &QueuedPromptRow) {
-        if let Err(err) = self
-            .store
-            .push_queued(session_id, &prompt.text, &prompt.images, true)
-        {
+        if let Err(err) = self.store.push_queued_with_origin(
+            session_id,
+            &prompt.text,
+            &prompt.images,
+            true,
+            prompt.origin.as_deref(),
+        ) {
             crate::log_error!(
                 "eixd: cannot requeue a prompt for {session_id}: {}",
                 redact(&format!("{err:#}"))
@@ -249,9 +256,9 @@ impl Daemon {
                 .append_event_async(
                     session_id,
                     EventKind::UserMessage,
-                    // A steered prompt is what the user typed while the turn
-                    // ran, so it stays a normal user message.
-                    user_message_payload(prompt.text, images, None),
+                    // A steered prompt keeps its provenance so a synthetic goal
+                    // continuation stays distinguishable from a person typing.
+                    user_message_payload(prompt.text, images, prompt.origin),
                 )
                 .await?;
             self.emit_event(&event);
@@ -296,9 +303,7 @@ impl Daemon {
                 session_id: session_id.to_string(),
                 text: prompt.text.clone(),
                 images: prompt.images.clone(),
-                // The queue stores text and images only, so a queued prompt has
-                // no provenance to replay; it was user input when queued.
-                origin: None,
+                origin: prompt.origin.clone(),
             };
             match self.start_turn(params, false).await {
                 Ok((session, turn_id, cancel)) => {

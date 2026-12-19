@@ -309,6 +309,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec::new("mcp_list_resources").optional(),
     ToolSpec::new("mcp_read_resource").optional(),
     ToolSpec::new("mcp_prompt").optional(),
+    // Session goals persist across turns and are injected into the prompt.
+    // They change daemon state, not files, so they bypass approval like
+    // `update_plan` and `memory`. Parent-only: a sub-agent works on one task,
+    // not on the session's goal.
+    ToolSpec::new("goals_get_goal").shared(),
+    ToolSpec::new("goals_create_goal").shared(),
+    ToolSpec::new("goals_update_goal").shared(),
 ];
 
 fn spec(tool: &str) -> Option<&'static ToolSpec> {
@@ -1073,6 +1080,39 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 "required": ["action"]
             }),
         ),
+        ToolDefinition::function(
+            "goals_get_goal",
+            "Read the session's persistent goal; a goal survives turns and is injected into the \
+             prompt. Returns `no goal set` when none exists.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        ToolDefinition::function(
+            "goals_create_goal",
+            "Create the session's goal with an objective. Fails when a \
+             goal exists; use goals_update_goal to change it.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "objective": {"type": "string", "description": "What to accomplish; max 4000 chars."}
+                },
+                "required": ["objective"]
+            }),
+        ),
+        ToolDefinition::function(
+            "goals_update_goal",
+            "Change objective or status; omitted fields keep their value. At least \
+             one field is required.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "objective": {"type": "string", "description": "New objective; max 4000 chars."},
+                    "status": {"type": "string", "enum": ["active", "paused", "complete"], "description": "New goal status."}
+                }
+            }),
+        ),
     ]
 }
 
@@ -1270,6 +1310,20 @@ pub fn summarize(tool: &str, args: &Value) -> String {
             let query = string_arg(args, "query");
             format!("tool_search: {}", truncate(&query, 100))
         }
+        "goals_get_goal" => "goals_get_goal".to_string(),
+        "goals_create_goal" => format!(
+            "goals_create_goal: {}",
+            truncate(&string_arg(args, "objective"), 100)
+        ),
+        "goals_update_goal" => match optional_string(args, "status") {
+            Some(status) if !status.is_empty() => {
+                format!("goals_update_goal status={}", truncate(status, 40))
+            }
+            _ => format!(
+                "goals_update_goal: {}",
+                truncate(optional_string(args, "objective").unwrap_or_default(), 100)
+            ),
+        },
         other if other.starts_with(eix_core::PLUGIN_TOOL_PREFIX) => {
             // Plugin arguments are opaque to the host, so show a bounded JSON
             // preview in the approval card instead of only the tool name.
@@ -1725,7 +1779,8 @@ pub async fn execute_in(
         "use_skill" => use_skill(args, cwd, config),
         "web_fetch" => webfetch(args).await,
         "web_search" => websearch(args).await,
-        "update_plan" | "request_user_input" | "tool_search" => {
+        "update_plan" | "request_user_input" | "tool_search" | "goals_get_goal"
+        | "goals_create_goal" | "goals_update_goal" => {
             Err(anyhow::anyhow!("{tool} is handled by the daemon"))
         }
         "apply_patch" => patch(args, cwd, config).await,
@@ -4237,8 +4292,9 @@ mod tests {
         // Every request pays for these schemas. Keep room for a few additions,
         // but fail before descriptions drift back into paragraphs. Adding
         // first-class read_file moved this from 2,500;
-        // list_agents/followup_task/new_context moved it from 3,100.
-        assert!(tokens < 3_500, "built-in tool schemas are {tokens} tokens");
+        // list_agents/followup_task/new_context moved it from 3,100; the three
+        // goals tools push it past 3,500.
+        assert!(tokens < 3_800, "built-in tool schemas are {tokens} tokens");
     }
 
     #[test]
@@ -5739,6 +5795,54 @@ mod tests {
         assert!(hard_mutating("write_stdin"));
         assert!(!hard_mutating("exec_command"));
         assert!(!hard_mutating("view_image"));
+    }
+
+    #[test]
+    fn goal_tools_are_registered_with_their_required_parameters() {
+        let definitions = definitions();
+        let find = |name: &str| {
+            definitions
+                .iter()
+                .find(|tool| tool.function.name == name)
+                .unwrap_or_else(|| panic!("{name} is missing from the tool table"))
+        };
+        for name in ["goals_get_goal", "goals_create_goal", "goals_update_goal"] {
+            assert!(is_known(name), "{name} has no ToolSpec");
+        }
+        // `goals_get_goal` takes no required argument.
+        let get = find("goals_get_goal");
+        assert!(get.function.parameters.get("required").is_none(), "{get:?}");
+        // `goals_create_goal` requires `objective`.
+        let create = find("goals_create_goal");
+        assert_eq!(
+            create.function.parameters["required"],
+            json!(["objective"]),
+            "{create:?}"
+        );
+        assert_eq!(
+            create.function.parameters["properties"]["objective"]["type"],
+            "string"
+        );
+        // `goals_update_goal` lists objective and status and requires one at call time.
+        let update = find("goals_update_goal");
+        let properties = update.function.parameters["properties"]
+            .as_object()
+            .expect("update goal properties");
+        for field in ["objective", "status"] {
+            assert!(properties.contains_key(field), "{field} missing");
+        }
+        assert_eq!(properties["status"]["enum"].as_array().unwrap().len(), 3);
+
+        // Summaries name the target the approval card would show.
+        assert_eq!(summarize("goals_get_goal", &json!({})), "goals_get_goal");
+        assert_eq!(
+            summarize("goals_create_goal", &json!({"objective": "ship it"})),
+            "goals_create_goal: ship it"
+        );
+        assert_eq!(
+            summarize("goals_update_goal", &json!({"status": "complete"})),
+            "goals_update_goal status=complete"
+        );
     }
 
     #[test]

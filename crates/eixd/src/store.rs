@@ -29,6 +29,11 @@ use uuid::Uuid;
 pub const MAX_PLUGIN_STORAGE_ROWS: i64 = 10_000;
 pub const MAX_PLUGIN_STORAGE_BYTES: i64 = 16 * 1024 * 1024;
 
+/// Longest goal objective the store accepts, in characters. Sized for a full
+/// task statement while keeping one row bounded; `memory` notes are capped at
+/// 6 000 by `DEFAULT_MAX_MEMORY_CHARS`.
+pub const MAX_GOAL_OBJECTIVE_CHARS: usize = 4_000;
+
 /// WAL frames SQLite may append before an automatic checkpoint. Raised from the
 /// 1000-page default so a turn's single commit fills it later; the idle timer
 /// checkpoints with `PASSIVE` in the meantime.
@@ -54,6 +59,9 @@ pub struct Store {
     /// size must issue the same few, so a prepare that drifts back inside the
     /// per-event loop shows up as growth.
     prepare_requests: AtomicUsize,
+    /// Identity of this process's store, used to pause goals armed by an
+    /// earlier daemon after a restart.
+    boot_id: String,
 }
 
 fn row_to_task(row: &Row<'_>) -> rusqlite::Result<Task> {
@@ -323,19 +331,17 @@ impl Store {
                 updated_at INTEGER NOT NULL
             );
 
-            -- One persistent goal per session. Injected into the context on
-            -- every turn until marked done or cleared.
+            -- One persistent goal per session, reviewed after each turn.
             CREATE TABLE IF NOT EXISTS session_goals (
-                session_id        TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-                text              TEXT NOT NULL,
-                done              INTEGER NOT NULL DEFAULT 0,
-                status            TEXT NOT NULL DEFAULT 'active',
-                token_budget      INTEGER,
-                tokens_used       INTEGER NOT NULL DEFAULT 0,
-                time_used_seconds INTEGER NOT NULL DEFAULT 0,
-                continuations     INTEGER NOT NULL DEFAULT 0,
-                created_at        INTEGER NOT NULL,
-                updated_at        INTEGER NOT NULL
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                text       TEXT NOT NULL,
+                done       INTEGER NOT NULL DEFAULT 0,
+                status     TEXT NOT NULL DEFAULT 'active',
+                reason     TEXT,
+                rounds     INTEGER NOT NULL DEFAULT 0,
+                boot       TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
             );
 
             -- Prompt schedulers owned by the daemon. `loop` repeats every
@@ -363,6 +369,7 @@ impl Store {
                 position   INTEGER NOT NULL,
                 text       TEXT NOT NULL,
                 images     TEXT NOT NULL DEFAULT '[]',
+                origin     TEXT,
                 created_at INTEGER NOT NULL,
                 PRIMARY KEY (session_id, position)
             );
@@ -635,40 +642,34 @@ impl Store {
             [],
         )?;
         add_column(&conn, "events", "undone", "INTEGER NOT NULL DEFAULT 0")?;
-        // Goals grew a lifecycle, a budget and usage counters. Existing rows
-        // keep their objective; `done = 1` rows become complete and all other
-        // rows stay active, which matches the old behaviour.
+        // Goals grew the opencode-style reviewer state. Existing rows keep
+        // their objective and completion; any value outside the new three
+        // states settles as paused.
         add_column(
             &conn,
             "session_goals",
             "status",
             "TEXT NOT NULL DEFAULT 'active'",
         )?;
-        add_column(&conn, "session_goals", "token_budget", "INTEGER")?;
+        add_column(&conn, "session_goals", "reason", "TEXT")?;
         add_column(
             &conn,
             "session_goals",
-            "tokens_used",
+            "rounds",
             "INTEGER NOT NULL DEFAULT 0",
         )?;
-        add_column(
-            &conn,
-            "session_goals",
-            "time_used_seconds",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
-        add_column(
-            &conn,
-            "session_goals",
-            "continuations",
-            "INTEGER NOT NULL DEFAULT 0",
-        )?;
+        add_column(&conn, "session_goals", "boot", "TEXT NOT NULL DEFAULT ''")?;
         conn.execute_batch(
             "UPDATE session_goals SET status = 'complete'
-                 WHERE done = 1 AND (status IS NULL OR status = 'active');
+                 WHERE (done = 1 OR status = 'complete') AND status != 'complete';
+             UPDATE session_goals SET status = 'paused'
+                 WHERE status NOT IN ('active', 'paused', 'complete');
              UPDATE session_goals SET done = 1
-                 WHERE status = 'complete' AND done = 0;",
+                 WHERE status = 'complete' AND done = 0;
+             UPDATE session_goals SET done = 0
+                 WHERE status != 'complete' AND done != 0;",
         )?;
+        add_column(&conn, "queued_prompts", "origin", "TEXT")?;
         // Pairing tokens predate capability scopes and were unrestricted, so
         // existing rows keep the `full` level.
         add_column(
@@ -687,6 +688,7 @@ impl Store {
             #[cfg(test)]
             fail_commits: AtomicUsize::new(0),
             prepare_requests: AtomicUsize::new(0),
+            boot_id: Uuid::new_v4().to_string(),
         })
     }
 
@@ -2236,57 +2238,59 @@ impl Store {
         Ok(snapshot)
     }
 
+    /// Identity of this store process. A goal armed by another boot comes
+    /// back paused instead of silently resuming after a daemon restart.
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    fn row_to_goal(row: &Row<'_>) -> rusqlite::Result<Goal> {
+        let stored_status: String = row.get(2)?;
+        let status = GoalStatus::from_str(&stored_status).unwrap_or_default();
+        Ok(Goal {
+            text: row.get(0)?,
+            done: status.is_complete(),
+            status,
+            reason: row.get(3)?,
+            rounds: row.get(4)?,
+            boot: row.get(5)?,
+            created_at: row.get(6)?,
+            updated_at: row.get(7)?,
+        })
+    }
+
     pub fn goal(&self, id: &str) -> Result<Option<Goal>> {
         let conn = self.read_conn();
         conn.query_row(
-            "SELECT text, done, status, token_budget, tokens_used, time_used_seconds,
+            "SELECT text, done, status, reason, rounds, boot,
                     created_at, updated_at
              FROM session_goals WHERE session_id = ?1",
             params![id],
-            |row| {
-                let done = row.get::<_, i64>(1)? != 0;
-                let stored_status: String = row.get(2)?;
-                let status = GoalStatus::from_str(&stored_status).unwrap_or(if done {
-                    GoalStatus::Complete
-                } else {
-                    GoalStatus::Active
-                });
-                Ok(Goal {
-                    text: row.get(0)?,
-                    done,
-                    status,
-                    token_budget: row.get(3)?,
-                    tokens_used: row.get(4)?,
-                    time_used_seconds: row.get(5)?,
-                    created_at: row.get(6)?,
-                    updated_at: row.get(7)?,
-                })
-            },
+            Self::row_to_goal,
         )
         .optional()
         .map_err(Into::into)
     }
 
-    /// Create or replace the session goal. Replacing reopens a completed goal
-    /// and clears usage, because the new objective starts a new run.
+    /// Create or replace the session goal. Replacing starts a fresh active run
+    /// with no prior reason or rounds.
     pub fn set_goal(&self, id: &str, text: &str) -> Result<Option<Goal>> {
         let now = now_ms();
         let conn = self.conn();
         let changed = conn.execute(
             "INSERT INTO session_goals
-                (session_id, text, done, status, tokens_used, time_used_seconds,
-                 continuations, created_at, updated_at)
-             VALUES (?1, ?2, 0, 'active', 0, 0, 0, ?3, ?3)
+                (session_id, text, done, status, reason, rounds, boot, created_at,
+                 updated_at)
+             VALUES (?1, ?2, 0, 'active', NULL, 0, ?3, ?4, ?4)
              ON CONFLICT(session_id) DO UPDATE SET
                  text = excluded.text,
                  done = 0,
                  status = 'active',
-                 token_budget = NULL,
-                 tokens_used = 0,
-                 time_used_seconds = 0,
-                 continuations = 0,
+                 reason = NULL,
+                 rounds = 0,
+                 boot = excluded.boot,
                  updated_at = excluded.updated_at",
-            params![id, text, now],
+            params![id, text, self.boot_id, now],
         )?;
         drop(conn);
         if changed == 0 {
@@ -2312,7 +2316,7 @@ impl Store {
         let conn = self.conn();
         let changed = conn.execute(
             "UPDATE session_goals
-             SET status = ?1, done = ?2, updated_at = ?3
+             SET status = ?1, done = ?2, updated_at = MAX(?3, updated_at + 1)
              WHERE session_id = ?4",
             params![status.as_str(), status.is_complete() as i64, now_ms(), id],
         )?;
@@ -2323,18 +2327,15 @@ impl Store {
         self.goal(id)
     }
 
-    /// Set (`Some(n > 0)`) or clear (`Some(0)` / `None`) the token budget.
-    /// `None` leaves the stored value unchanged.
-    pub fn set_goal_budget(&self, id: &str, budget: Option<i64>) -> Result<Option<Goal>> {
-        let Some(budget) = budget else {
-            return self.goal(id);
-        };
-        let value = if budget > 0 { Some(budget) } else { None };
+    /// Pause an active goal with the reason shown to the user and reviewer.
+    pub fn pause_goal(&self, id: &str, reason: &str) -> Result<Option<Goal>> {
         let conn = self.conn();
         let changed = conn.execute(
-            "UPDATE session_goals SET token_budget = ?1, updated_at = ?2
-             WHERE session_id = ?3",
-            params![value, now_ms(), id],
+            "UPDATE session_goals
+             SET status = 'paused', done = 0, reason = ?1,
+                 updated_at = MAX(?2, updated_at + 1)
+             WHERE session_id = ?3 AND status = 'active'",
+            params![reason, now_ms(), id],
         )?;
         drop(conn);
         if changed == 0 {
@@ -2343,14 +2344,15 @@ impl Store {
         self.goal(id)
     }
 
-    /// Reset the usage counters without touching the objective or budget.
-    pub fn reset_goal_usage(&self, id: &str) -> Result<Option<Goal>> {
+    /// Mark an active goal complete with the reviewer's evidence.
+    pub fn complete_goal(&self, id: &str, reason: &str) -> Result<Option<Goal>> {
         let conn = self.conn();
         let changed = conn.execute(
             "UPDATE session_goals
-             SET tokens_used = 0, time_used_seconds = 0, continuations = 0, updated_at = ?1
-             WHERE session_id = ?2",
-            params![now_ms(), id],
+             SET status = 'complete', done = 1, reason = ?1,
+                 updated_at = MAX(?2, updated_at + 1)
+             WHERE session_id = ?3 AND status != 'complete'",
+            params![reason, now_ms(), id],
         )?;
         drop(conn);
         if changed == 0 {
@@ -2359,24 +2361,15 @@ impl Store {
         self.goal(id)
     }
 
-    /// Account one finished turn against the goal. Over-budget goals move to
-    /// `budget_limited` so continuation stops without the caller having to
-    /// re-check the numbers.
-    pub fn add_goal_usage(&self, id: &str, tokens: i64, seconds: i64) -> Result<Option<Goal>> {
+    /// Record one accepted continuation round.
+    pub fn record_goal_round(&self, id: &str, rounds: i64, reason: &str) -> Result<Option<Goal>> {
         let conn = self.conn();
         let changed = conn.execute(
             "UPDATE session_goals
-             SET tokens_used = tokens_used + ?1,
-                 time_used_seconds = time_used_seconds + ?2,
-                 status = CASE
-                     WHEN status = 'active' AND token_budget IS NOT NULL
-                          AND tokens_used + ?1 >= token_budget
-                     THEN 'budget_limited'
-                     ELSE status
-                 END,
-                 updated_at = ?3
+             SET rounds = ?1, reason = ?2,
+                 updated_at = MAX(?3, updated_at + 1)
              WHERE session_id = ?4",
-            params![tokens.max(0), seconds.max(0), now_ms(), id],
+            params![rounds, reason, now_ms(), id],
         )?;
         drop(conn);
         if changed == 0 {
@@ -2385,44 +2378,162 @@ impl Store {
         self.goal(id)
     }
 
-    /// A real user prompt starts a fresh continuation run: reset the guard that
-    /// stops a confused model from looping.
-    pub fn reset_goal_continuations(&self, id: &str) -> Result<()> {
+    /// Resume a paused goal with a fresh continuation count. The boot id is
+    /// refreshed so a restart after resuming pauses it again.
+    pub fn resume_goal(&self, id: &str) -> Result<Option<Goal>> {
         let conn = self.conn();
-        conn.execute(
-            "UPDATE session_goals SET continuations = 0 WHERE session_id = ?1",
-            params![id],
-        )?;
-        Ok(())
-    }
-
-    /// Count one automatic continuation and return the new count.
-    pub fn bump_goal_continuation(&self, id: &str) -> Result<i64> {
-        let conn = self.conn();
-        conn.execute(
+        let changed = conn.execute(
             "UPDATE session_goals
-             SET continuations = continuations + 1, updated_at = ?1
-             WHERE session_id = ?2",
-            params![now_ms(), id],
+             SET status = 'active', done = 0, reason = NULL, rounds = 1,
+                 boot = ?1, updated_at = MAX(?2, updated_at + 1)
+             WHERE session_id = ?3 AND status = 'paused'",
+            params![self.boot_id, now_ms(), id],
         )?;
-        Ok(conn.query_row(
-            "SELECT continuations FROM session_goals WHERE session_id = ?1",
-            params![id],
-            |row| row.get(0),
-        )?)
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.goal(id)
     }
 
-    /// Goals that could continue after a daemon restart, oldest first.
-    pub fn continuable_goals(&self) -> Result<Vec<(String, Goal)>> {
-        let conn = self.read_conn();
+    /// Create a goal through a tool; fails if the session already has one.
+    pub fn create_goal(&self, id: &str, objective: &str) -> Result<Goal> {
+        let objective = objective.trim();
+        if objective.is_empty() {
+            bail!("goal objective must not be empty");
+        }
+        if objective.chars().count() > MAX_GOAL_OBJECTIVE_CHARS {
+            bail!(
+                "goal objective is too long ({} chars; max {MAX_GOAL_OBJECTIVE_CHARS})",
+                objective.chars().count()
+            );
+        }
+        let now = now_ms();
+        let conn = self.conn();
+        let session_exists: bool = conn
+            .query_row("SELECT 1 FROM sessions WHERE id = ?1", params![id], |_| {
+                Ok(())
+            })
+            .optional()?
+            .is_some();
+        if !session_exists {
+            bail!("unknown session {id}");
+        }
+        let goal_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM session_goals WHERE session_id = ?1",
+                params![id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if goal_exists {
+            bail!("session {id} already has a goal; use goals_update_goal to change it");
+        }
+        conn.execute(
+            "INSERT INTO session_goals
+                (session_id, text, done, status, reason, rounds, boot, created_at,
+                 updated_at)
+             VALUES (?1, ?2, 0, 'active', NULL, 0, ?3, ?4, ?4)",
+            params![id, objective, self.boot_id, now],
+        )?;
+        drop(conn);
+        self.goal(id)?
+            .ok_or_else(|| anyhow::anyhow!("goal row vanished after insert"))
+    }
+
+    /// Update only the given fields of an existing goal. `Ok(None)` means the
+    /// session has no goal; omitted fields keep their stored values.
+    pub fn update_goal(
+        &self,
+        id: &str,
+        objective: Option<&str>,
+        status: Option<GoalStatus>,
+    ) -> Result<Option<Goal>> {
+        if let Some(text) = objective {
+            let text = text.trim();
+            if text.is_empty() {
+                bail!("goal objective must not be empty");
+            }
+            if text.chars().count() > MAX_GOAL_OBJECTIVE_CHARS {
+                bail!(
+                    "goal objective is too long ({} chars; max {MAX_GOAL_OBJECTIVE_CHARS})",
+                    text.chars().count()
+                );
+            }
+        }
+        let now = now_ms();
+        let conn = self.conn();
+        let current = conn
+            .query_row(
+                "SELECT text, status FROM session_goals WHERE session_id = ?1",
+                params![id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let Some((current_text, current_status)) = current else {
+            return Ok(None);
+        };
+        let next_text = objective
+            .map(|text| text.trim().to_string())
+            .unwrap_or(current_text);
+        let next_status =
+            status.unwrap_or_else(|| GoalStatus::from_str(&current_status).unwrap_or_default());
+        // An explicit active transition re-arms the goal for this process; a
+        // goal armed on another boot is paused at startup.
+        let boot = if next_status == GoalStatus::Active {
+            self.boot_id.as_str()
+        } else {
+            ""
+        };
+        let changed = conn.execute(
+            "UPDATE session_goals
+             SET text = ?1, status = ?2, done = ?3, boot = ?4,
+                 updated_at = MAX(?5, updated_at + 1)
+             WHERE session_id = ?6",
+            params![
+                next_text,
+                next_status.as_str(),
+                next_status.is_complete() as i64,
+                boot,
+                now,
+                id
+            ],
+        )?;
+        drop(conn);
+        if changed == 0 {
+            return Ok(None);
+        }
+        self.goal(id)
+    }
+
+    /// Pause active goals left by an earlier daemon process, drop their queued
+    /// goal prompts, and return the paused rows so the daemon can broadcast.
+    pub fn pause_stale_goals(&self) -> Result<Vec<(String, Goal)>> {
+        let conn = self.conn();
         let mut statement = conn.prepare(
             "SELECT session_id FROM session_goals
-             WHERE status = 'active' ORDER BY updated_at",
+             WHERE status = 'active' AND boot != ?1",
         )?;
         let ids: Vec<String> = statement
-            .query_map([], |row| row.get(0))?
+            .query_map(params![self.boot_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         drop(statement);
+        let now = now_ms();
+        for id in &ids {
+            conn.execute(
+                "UPDATE session_goals
+                 SET status = 'paused', done = 0,
+                     reason = 'The server restarted while the goal was active',
+                     updated_at = MAX(?1, updated_at + 1)
+                 WHERE session_id = ?2",
+                params![now, id],
+            )?;
+            conn.execute(
+                "DELETE FROM queued_prompts WHERE session_id = ?1 AND origin = 'goal'",
+                params![id],
+            )?;
+        }
         drop(conn);
         let mut goals = Vec::new();
         for id in ids {
@@ -2549,6 +2660,19 @@ impl Store {
         images: &[String],
         front: bool,
     ) -> Result<usize> {
+        self.push_queued_with_origin(session_id, text, images, front, None)
+    }
+
+    /// Queue a prompt with provenance (`Some("goal")` for synthetic goal
+    /// prompts), preserving it through `take_queued`.
+    pub fn push_queued_with_origin(
+        &self,
+        session_id: &str,
+        text: &str,
+        images: &[String],
+        front: bool,
+        origin: Option<&str>,
+    ) -> Result<usize> {
         let images = serde_json::to_string(images)?;
         let conn = self.conn();
         let (position, waiting): (i64, i64) = conn.query_row(
@@ -2561,9 +2685,9 @@ impl Store {
         )?;
         conn.execute(
             "INSERT INTO queued_prompts
-                (session_id, position, text, images, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![session_id, position, text, images, now_ms()],
+                (session_id, position, text, images, origin, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![session_id, position, text, images, origin, now_ms()],
         )?;
         Ok(waiting.max(0) as usize + 1)
     }
@@ -2574,7 +2698,7 @@ impl Store {
         let tx = conn.transaction()?;
         let head = tx
             .query_row(
-                "SELECT position, text, images FROM queued_prompts
+                "SELECT position, text, images, origin FROM queued_prompts
                  WHERE session_id = ?1 ORDER BY position LIMIT 1",
                 params![session_id],
                 |row| {
@@ -2582,11 +2706,12 @@ impl Store {
                         row.get::<_, i64>(0)?,
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
                     ))
                 },
             )
             .optional()?;
-        let Some((position, text, images)) = head else {
+        let Some((position, text, images, origin)) = head else {
             return Ok(None);
         };
         tx.execute(
@@ -2598,6 +2723,7 @@ impl Store {
         Ok(Some(QueuedPromptRow {
             text,
             images: decode_images(&images),
+            origin,
         }))
     }
 
@@ -2605,7 +2731,7 @@ impl Store {
     pub fn list_queued(&self, session_id: &str) -> Result<Vec<QueuedPromptRow>> {
         let conn = self.read_conn();
         let mut statement = conn.prepare(
-            "SELECT text, images FROM queued_prompts
+            "SELECT text, images, origin FROM queued_prompts
              WHERE session_id = ?1 ORDER BY position",
         )?;
         let rows = statement.query_map(params![session_id], queued_row)?;
@@ -2618,7 +2744,7 @@ impl Store {
     pub fn list_all_queued(&self) -> Result<Vec<(String, QueuedPromptRow)>> {
         let conn = self.read_conn();
         let mut statement = conn.prepare(
-            "SELECT session_id, text, images FROM queued_prompts
+            "SELECT session_id, text, images, origin FROM queued_prompts
              ORDER BY session_id, position",
         )?;
         let rows =
@@ -2633,6 +2759,17 @@ impl Store {
         let changed = conn.execute(
             "DELETE FROM queued_prompts WHERE session_id = ?1",
             params![session_id],
+        )?;
+        Ok(changed)
+    }
+
+    /// Drop queued prompts with one provenance (for example `"goal"` when a
+    /// goal pauses or is replaced), leaving user prompts queued.
+    pub fn clear_queued_origin(&self, session_id: &str, origin: &str) -> Result<usize> {
+        let conn = self.conn();
+        let changed = conn.execute(
+            "DELETE FROM queued_prompts WHERE session_id = ?1 AND origin = ?2",
+            params![session_id, origin],
         )?;
         Ok(changed)
     }
@@ -4116,12 +4253,17 @@ fn row_to_integration(row: &Row<'_>) -> rusqlite::Result<IntegrationState> {
 pub struct QueuedPromptRow {
     pub text: String,
     pub images: Vec<String>,
+    /// `"goal"` for synthetic kickoff/continuation prompts; `None` for a
+    /// prompt a person typed. Preserved through the queue so the next turn
+    /// records the same provenance.
+    pub origin: Option<String>,
 }
 
 fn queued_row(row: &Row<'_>) -> rusqlite::Result<QueuedPromptRow> {
     Ok(QueuedPromptRow {
         text: row.get(0)?,
         images: decode_images(&row.get::<_, String>(1)?),
+        origin: row.get(2)?,
     })
 }
 
@@ -5389,60 +5531,89 @@ mod tests {
     }
 
     #[test]
-    fn goal_status_budget_and_usage_drive_continuation() {
+    fn goal_status_and_rounds_follow_the_reviewer_lifecycle() {
         let store = Store::in_memory().unwrap();
         store.create_session(&session("s1")).unwrap();
         let goal = store.set_goal("s1", "ship the release").unwrap().unwrap();
         assert_eq!(goal.status, GoalStatus::Active);
+        assert_eq!(goal.rounds, 0);
+        assert_eq!(goal.boot, store.boot_id());
+        assert!(goal.may_continue());
 
         let goal = store
-            .set_goal_status("s1", GoalStatus::Paused)
+            .pause_goal("s1", "Stopped by the user")
             .unwrap()
             .unwrap();
         assert_eq!(goal.status, GoalStatus::Paused);
+        assert_eq!(goal.reason.as_deref(), Some("Stopped by the user"));
         assert!(!goal.done);
         assert!(goal.is_open());
-        assert!(store.continuable_goals().unwrap().is_empty());
+        assert!(!goal.may_continue());
+
+        // A paused goal resumes with a fresh continuation count.
+        let goal = store.resume_goal("s1").unwrap().unwrap();
+        assert_eq!(goal.status, GoalStatus::Active);
+        assert_eq!(goal.rounds, 1);
+        assert_eq!(goal.reason, None);
+        assert!(goal.may_continue());
 
         let goal = store
-            .set_goal_status("s1", GoalStatus::Active)
+            .record_goal_round("s1", 2, "tests still fail")
             .unwrap()
             .unwrap();
-        assert!(goal.may_continue());
-        assert!(store
-            .set_goal_budget("s1", Some(100))
-            .unwrap()
-            .unwrap()
-            .token_budget
-            .is_some());
+        assert_eq!(goal.rounds, 2);
+        assert_eq!(goal.reason.as_deref(), Some("tests still fail"));
 
-        let goal = store.add_goal_usage("s1", 60, 5).unwrap().unwrap();
-        assert_eq!(goal.status, GoalStatus::Active);
-        assert_eq!(goal.tokens_used, 60);
-        assert_eq!(goal.time_used_seconds, 5);
-
-        // Crossing the budget moves the goal out of `active` by itself.
-        let goal = store.add_goal_usage("s1", 40, 2).unwrap().unwrap();
-        assert_eq!(goal.status, GoalStatus::BudgetLimited);
+        let goal = store.complete_goal("s1", "tests pass").unwrap().unwrap();
+        assert_eq!(goal.status, GoalStatus::Complete);
+        assert!(goal.done);
+        assert!(goal.status.is_complete());
         assert!(!goal.may_continue());
-        assert_eq!(store.continuable_goals().unwrap().len(), 0);
 
-        let goal = store.reset_goal_usage("s1").unwrap().unwrap();
-        assert_eq!(goal.tokens_used, 0);
-        assert_eq!(store.bump_goal_continuation("s1").unwrap(), 1);
-        assert!(store
-            .set_goal_status("s1", GoalStatus::Active)
-            .unwrap()
-            .is_some());
-        let resumed = store.continuable_goals().unwrap();
-        assert_eq!(resumed.len(), 1);
-        assert_eq!(resumed[0].0, "s1");
-
-        // Replacing the objective clears the old budget and counter.
+        // Replacing the objective clears the old rounds and reason.
         let goal = store.set_goal("s1", "a new objective").unwrap().unwrap();
         assert_eq!(goal.status, GoalStatus::Active);
-        assert_eq!(goal.token_budget, None);
-        assert_eq!(goal.tokens_used, 0);
+        assert_eq!(goal.rounds, 0);
+        assert_eq!(goal.reason, None);
+    }
+
+    #[test]
+    fn goals_from_another_boot_are_paused_at_startup() {
+        let dir =
+            std::env::temp_dir().join(format!("eix-goal-boot-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("eix.sqlite3");
+        {
+            let store = Store::open(&path).unwrap();
+            store.create_session(&session("s1")).unwrap();
+            store.set_goal("s1", "ship it").unwrap();
+            store
+                .push_queued("s1", "old goal continuation", &[], false)
+                .unwrap();
+            store
+                .push_queued_with_origin("s1", "goal continuation", &[], false, Some("goal"))
+                .unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let stale = store.pause_stale_goals().unwrap();
+        assert_eq!(stale.len(), 1);
+        assert_eq!(stale[0].0, "s1");
+        assert_eq!(stale[0].1.status, GoalStatus::Paused);
+        assert!(stale[0]
+            .1
+            .reason
+            .as_deref()
+            .unwrap()
+            .contains("server restarted"));
+        // The queued goal prompt is dropped; a person's prompt remains.
+        let queued: Vec<String> = store
+            .list_queued("s1")
+            .unwrap()
+            .into_iter()
+            .map(|row| row.text)
+            .collect();
+        assert_eq!(queued, ["old goal continuation"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6328,5 +6499,100 @@ mod tests {
             SessionStatus::Running
         );
         assert_eq!(store.events("s1").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn create_goal_round_trips_and_persists_across_reopen() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("eix-goal-store-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("eix.sqlite3");
+        let created = {
+            let store = Store::open(&db).unwrap();
+            store.create_session(&session("s1")).unwrap();
+            store.create_goal("s1", "  ship the goal tool  ").unwrap()
+        };
+        assert_eq!(created.text, "ship the goal tool", "objective is trimmed");
+        assert_eq!(created.status, GoalStatus::Active);
+        assert_eq!(created.rounds, 0);
+        assert!(!created.done);
+        assert!(created.created_at > 0);
+        assert_eq!(created.created_at, created.updated_at);
+
+        let reopened = Store::open(&db).unwrap();
+        let stored = reopened.goal("s1").unwrap().expect("goal survives reopen");
+        assert_eq!(stored.text, "ship the goal tool");
+        assert_eq!(stored.status, GoalStatus::Active);
+        assert_eq!(stored.created_at, created.created_at);
+        assert_eq!(stored.updated_at, created.updated_at);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn update_goal_changes_only_named_fields() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+        store.create_goal("s1", "first").unwrap();
+
+        let changed = store
+            .update_goal("s1", None, Some(GoalStatus::Complete))
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.text, "first", "objective stays");
+        assert_eq!(changed.status, GoalStatus::Complete);
+        assert!(changed.done);
+
+        let changed = store
+            .update_goal("s1", Some("second"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.text, "second");
+        assert_eq!(changed.status, GoalStatus::Complete);
+
+        let changed = store
+            .update_goal("s1", None, Some(GoalStatus::Paused))
+            .unwrap()
+            .unwrap();
+        assert_eq!(changed.text, "second");
+        assert_eq!(changed.status, GoalStatus::Paused);
+        assert!(!changed.done);
+
+        // No goal on another session: update reports None, not an error.
+        store.create_session(&session("s2")).unwrap();
+        assert!(store.update_goal("s2", Some("x"), None).unwrap().is_none());
+        assert!(store.goal("s2").unwrap().is_none());
+        // Two sessions stay isolated.
+        assert_eq!(store.goal("s1").unwrap().unwrap().text, "second");
+        assert!(store.goal("s2").unwrap().is_none());
+    }
+
+    #[test]
+    fn goal_input_is_validated_with_specific_errors() {
+        let store = Store::in_memory().unwrap();
+        store.create_session(&session("s1")).unwrap();
+
+        let err = store.create_goal("s1", "   ").unwrap_err().to_string();
+        assert!(err.contains("must not be empty"), "{err}");
+        let long = "x".repeat(MAX_GOAL_OBJECTIVE_CHARS + 1);
+        let err = store.create_goal("s1", &long).unwrap_err().to_string();
+        assert!(err.contains("too long"), "{err}");
+        assert!(err.contains(&MAX_GOAL_OBJECTIVE_CHARS.to_string()), "{err}");
+        assert!(store.goal("s1").unwrap().is_none());
+
+        // The max length itself is accepted.
+        let max = "x".repeat(MAX_GOAL_OBJECTIVE_CHARS);
+        store.create_goal("s1", &max).unwrap();
+        let err = store.create_goal("s1", "again").unwrap_err().to_string();
+        assert!(err.contains("already has a goal"), "{err}");
+
+        let err = store
+            .update_goal("s1", Some(""), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must not be empty"), "{err}");
     }
 }

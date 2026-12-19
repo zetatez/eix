@@ -261,9 +261,10 @@ enum PatchOutcome {
 ///
 /// A coordinator's "finished work follows" prompt is delivered as a
 /// `user_message` on the protocol, but it is not something a human typed, and
-/// right-aligning it in a chat bubble read as the user talking. `origin` on the
-/// payload says which it is; a payload without one is a real user turn, so an
-/// older daemon keeps today's right-aligned bubble.
+/// right-aligning it in a chat bubble read as the user talking. Synthetic goal
+/// kickoffs, continuations and reminders are daemon-injected for the same
+/// reason. `origin` on the payload says which it is; a payload without one is a
+/// real user turn, so an older daemon keeps today's right-aligned bubble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum MessageOrigin {
     #[default]
@@ -273,11 +274,12 @@ enum MessageOrigin {
 }
 
 impl MessageOrigin {
-    /// Read the marker from a raw payload. Only an explicit `"relay"` diverts a
-    /// message, so a typo in the field cannot silently re-align user text.
+    /// Read the marker from a raw payload. Only known daemon-injected origins
+    /// divert a message, so a typo in the field cannot silently re-align user
+    /// text.
     fn from_payload(payload: &serde_json::Value) -> Self {
         match payload.get("origin").and_then(serde_json::Value::as_str) {
-            Some("relay") => Self::Relay,
+            Some("relay" | "goal" | "goal_reminder") => Self::Relay,
             _ => Self::User,
         }
     }

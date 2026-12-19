@@ -1074,6 +1074,7 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         report_only_turns: std::sync::Mutex::new(HashMap::new()),
         board_reads: std::sync::Mutex::new(HashMap::new()),
         turns: Mutex::new(HashMap::new()),
+        goal_waiters: std::sync::Mutex::new(HashSet::new()),
         finished_turns: std::sync::Mutex::new(HashMap::new()),
         idempotent: std::sync::Mutex::new(HashMap::new()),
         worktree_creating: Mutex::new(HashSet::new()),
@@ -1111,8 +1112,10 @@ pub async fn run(config: Config, socket: PathBuf, data_dir: PathBuf) -> Result<(
         crate::log_info!("eixd: restored {restored} staged patch(es)");
     }
     daemon.recover().await;
-    daemon.resume_queues();
+    // Pause goals from an earlier boot and drop their queued continuations
+    // before resume_queues can start them.
     daemon.resume_goals();
+    daemon.resume_queues();
     // One queue owner per daemon. It serializes merges so a session branch is
     // never rebased while another session is updating the base worktree.
     let integration = Arc::clone(&daemon);
@@ -1905,6 +1908,9 @@ pub(crate) struct Daemon {
     board_reads: std::sync::Mutex<HashMap<SessionId, (String, u32)>>,
     /// In-flight turns, used for busy checks and cancellation.
     turns: Mutex<HashMap<SessionId, Arc<crate::cancel::Cancel>>>,
+    /// Sessions with a background-wake watcher already running for an active
+    /// goal, keyed by kind (`goal-shell:<session>`, `goal-child:<session>`).
+    goal_waiters: std::sync::Mutex<HashSet<String>>,
     /// Last `turn.completed` payload per session. `session.wait` consults it so
     /// a waiter that arrives just after a turn ended returns immediately
     /// instead of blocking until some later turn finishes.

@@ -4557,8 +4557,8 @@ const HELP_SECTIONS: &[HelpSection] = &[
                 description: "restore the most recently rewound turn and its files",
             },
             HelpEntry {
-                key: "/goal [text|pause|resume|block|done|budget N|reset|clear]",
-                description: "set a goal with a lifecycle and optional token budget",
+                key: "/goal [objective|pause|resume|clear]",
+                description: "keep working until an objective is met; a reviewer checks each turn",
             },
             HelpEntry {
                 key: "/loop <interval> <prompt>",

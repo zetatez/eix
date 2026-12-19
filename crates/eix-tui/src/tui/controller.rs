@@ -301,10 +301,7 @@ pub enum Command {
     Goal {
         session_id: String,
         text: Option<String>,
-        done: Option<bool>,
         status: Option<eix_core::GoalStatus>,
-        token_budget: Option<i64>,
-        reset_usage: bool,
         clear: bool,
     },
     /// List loop/once prompts for a session (or all sessions).
@@ -1742,10 +1739,7 @@ async fn dispatch(
         Command::Goal {
             session_id,
             text,
-            done,
             status,
-            token_budget,
-            reset_usage,
             clear,
         } => {
             let value = requester
@@ -1754,10 +1748,7 @@ async fn dispatch(
                     json!({
                         "session_id": session_id,
                         "text": text,
-                        "done": done,
                         "status": status,
-                        "token_budget": token_budget,
-                        "reset_usage": reset_usage,
                         "clear": clear,
                     }),
                 )

@@ -460,20 +460,17 @@ pub struct DoctorReport {
     pub lines: Vec<String>,
 }
 
-/// Lifecycle of a session goal. `Active` permits a continuation turn after the
-/// current turn ends when persistent mode is on; the other non-complete states
-/// stop continuation and stay visible in the status line.
+/// Lifecycle of a session goal, following the opencode `/goal` plugin:
+/// `active` goals are reviewed and continued after each turn, `paused` goals
+/// stay visible but do not run on their own, and `complete` goals are done.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum GoalStatus {
     #[default]
     Active,
-    /// The user stopped continuation but kept the objective.
+    /// User paused, reviewer stopped/blocked, or a guard tripped.
     Paused,
-    /// The agent reported a blocker that needs the user.
-    Blocked,
-    UsageLimited,
-    BudgetLimited,
+    /// The reviewer found evidence the objective is met.
     Complete,
 }
 
@@ -482,15 +479,12 @@ impl GoalStatus {
         match self {
             Self::Active => "active",
             Self::Paused => "paused",
-            Self::Blocked => "blocked",
-            Self::UsageLimited => "usage_limited",
-            Self::BudgetLimited => "budget_limited",
             Self::Complete => "complete",
         }
     }
 
-    /// A goal is finished only when complete; paused and blocked goals are
-    /// still open and are injected into the model's context.
+    /// A goal is finished only when complete; paused goals are still open and
+    /// are injected into the model's context.
     pub fn is_complete(self) -> bool {
         self == Self::Complete
     }
@@ -503,32 +497,31 @@ impl std::str::FromStr for GoalStatus {
         Ok(match value {
             "active" => Self::Active,
             "paused" => Self::Paused,
-            "blocked" => Self::Blocked,
-            "usage_limited" => Self::UsageLimited,
-            "budget_limited" => Self::BudgetLimited,
-            "complete" | "done" => Self::Complete,
+            "complete" => Self::Complete,
             _ => return Err(()),
         })
     }
 }
 
-/// A session goal that persists across turns and is injected into the context.
+/// A session goal that persists across turns and is reviewed when a turn ends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Goal {
     pub text: String,
     /// Legacy mirror of `status == Complete`, kept so older clients and stored
     /// event payloads keep deserialising.
+    #[serde(default)]
     pub done: bool,
     #[serde(default)]
     pub status: GoalStatus,
-    /// Hard token budget for the goal, if the user set one. `None` means only
-    /// the global context guard applies.
+    /// Why the goal last changed: the reviewer's reason, or what paused it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub token_budget: Option<i64>,
+    pub reason: Option<String>,
+    /// Continuations sent since the goal was set or last resumed.
     #[serde(default)]
-    pub tokens_used: i64,
+    pub rounds: i64,
+    /// The daemon process that armed the goal; a restart pauses active goals.
     #[serde(default)]
-    pub time_used_seconds: i64,
+    pub boot: String,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -539,35 +532,24 @@ impl Goal {
         !self.status.is_complete()
     }
 
-    /// Continuation is only allowed for an active goal with budget left.
+    /// Automatic continuation and review only run for an active goal.
     pub fn may_continue(&self) -> bool {
         self.status == GoalStatus::Active
-            && self
-                .token_budget
-                .map(|budget| self.tokens_used < budget)
-                .unwrap_or(true)
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalParams {
     pub session_id: SessionId,
-    /// New goal text. Omitted leaves the text unchanged.
+    /// New objective. Omitted leaves the text unchanged.
     #[serde(default)]
     pub text: Option<String>,
-    /// Mark the goal done (or reopen it). Kept for compatibility; `status`
-    /// wins when both are present.
+    /// Legacy completion toggle; `status` wins when both are present.
     #[serde(default)]
     pub done: Option<bool>,
-    /// Explicit lifecycle transition.
+    /// Explicit lifecycle transition. `active` resumes a paused goal.
     #[serde(default)]
     pub status: Option<GoalStatus>,
-    /// Positive token budget; `0` clears it. Omitted leaves it unchanged.
-    #[serde(default)]
-    pub token_budget: Option<i64>,
-    /// Reset usage counters (useful when reopening a goal).
-    #[serde(default)]
-    pub reset_usage: bool,
     /// Remove the goal entirely; wins over the other fields.
     #[serde(default)]
     pub clear: bool,

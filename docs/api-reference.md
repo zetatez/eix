@@ -1564,7 +1564,7 @@ curl -s "$EIX/rpc" \
 
 ### `session.goal`
 
-Read or set the session goal; `clear` removes it. Scope: `submit`. Mutating.
+Read or update the session goal: set an objective, pause/resume it, or clear it. Scope: `submit`. Mutating.
 
 ```bash
 curl -s "$EIX/rpc" \
@@ -1579,11 +1579,9 @@ curl -s "$EIX/rpc" \
 | --- | --- | --- | --- |
 | `clear` | boolean | no |  |
 | `done` | boolean|null | no |  |
-| `reset_usage` | boolean | no |  |
 | `session_id` | string | yes |  |
 | `status` | string|null | no |  |
 | `text` | string|null | no |  |
-| `token_budget` | integer|null | no |  |
 
 **Response**
 

@@ -1610,53 +1610,148 @@ impl Daemon {
             "session.goal" => {
                 let params: GoalParams = parse_params(request.params.clone())?;
                 self.require_session(&params.session_id)?;
+                let session_id = params.session_id.clone();
                 if params.clear {
-                    self.store.clear_goal(&params.session_id)?;
+                    self.store.clear_goal(&session_id)?;
+                    self.clear_goal_queue(&session_id);
                     self.emit_value(
                         "goal.updated",
                         serde_json::json!({
-                            "session_id": &params.session_id,
+                            "session_id": &session_id,
                             "goal": null,
                         }),
                     );
                     return Ok(serde_json::to_value(GoalResult { goal: None })?);
                 }
+                let mut goal_prompt: Option<String> = None;
                 if let Some(text) = params.text.as_deref() {
                     let text = text.trim();
                     if text.is_empty() {
                         return Err(rpc("invalid_params", "goal text must not be empty"));
                     }
-                    self.store.set_goal(&params.session_id, text)?;
-                }
-                if let Some(status) = params.status {
-                    self.store.set_goal_status(&params.session_id, status)?;
-                } else if let Some(done) = params.done {
-                    self.store.set_goal_done(&params.session_id, done)?;
-                }
-                if let Some(budget) = params.token_budget {
-                    if budget < 0 {
+                    let max = crate::store::MAX_GOAL_OBJECTIVE_CHARS;
+                    if text.chars().count() > max {
                         return Err(rpc(
                             "invalid_params",
-                            "goal token budget must not be negative",
+                            format!(
+                                "A goal objective is limited to {max} characters (got {}).",
+                                text.chars().count()
+                            ),
                         ));
                     }
-                    self.store
-                        .set_goal_budget(&params.session_id, Some(budget))?;
+                    self.clear_goal_queue(&session_id);
+                    if self.store.set_goal(&session_id, text)?.is_none() {
+                        return Err(rpc("not_found", format!("unknown session {session_id}")));
+                    }
+                    let status = params.status.or_else(|| {
+                        params.done.map(|done| {
+                            if done {
+                                eix_core::GoalStatus::Complete
+                            } else {
+                                eix_core::GoalStatus::Active
+                            }
+                        })
+                    });
+                    match status {
+                        None | Some(eix_core::GoalStatus::Active) => {}
+                        Some(eix_core::GoalStatus::Paused) => {
+                            self.store.pause_goal(&session_id, "Paused by the user")?;
+                        }
+                        Some(eix_core::GoalStatus::Complete) => {
+                            self.store
+                                .complete_goal(&session_id, "Completed by the user")?;
+                        }
+                    }
+                    let goal = self.store.goal(&session_id)?;
+                    if goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.status == eix_core::GoalStatus::Active)
+                    {
+                        goal_prompt = goal.map(|goal| goal_kickoff_prompt(&goal));
+                    }
+                } else {
+                    let target_status = params.status.or_else(|| {
+                        params.done.map(|done| {
+                            if done {
+                                eix_core::GoalStatus::Complete
+                            } else {
+                                eix_core::GoalStatus::Active
+                            }
+                        })
+                    });
+                    match target_status {
+                        Some(eix_core::GoalStatus::Paused) => {
+                            if !self.pause_active_goal(&session_id, "Paused by the user") {
+                                return Err(rpc("invalid_params", "No active goal to pause."));
+                            }
+                        }
+                        Some(eix_core::GoalStatus::Active) => {
+                            let existing = self.store.goal(&session_id)?;
+                            if existing
+                                .as_ref()
+                                .is_none_or(|goal| goal.status != eix_core::GoalStatus::Paused)
+                            {
+                                return Err(rpc("invalid_params", "No paused goal to resume."));
+                            }
+                            self.clear_goal_queue(&session_id);
+                            let goal = self.store.resume_goal(&session_id)?.ok_or_else(|| {
+                                rpc("invalid_params", "No paused goal to resume.")
+                            })?;
+                            goal_prompt = Some(goal_continuation_prompt(
+                                &goal,
+                                &["The user resumed the goal."],
+                            ));
+                        }
+                        Some(eix_core::GoalStatus::Complete) => {
+                            if self.store.goal(&session_id)?.is_none() {
+                                return Err(rpc("invalid_params", "No goal is set."));
+                            }
+                            self.store
+                                .complete_goal(&session_id, "Completed by the user")?;
+                            self.clear_goal_queue(&session_id);
+                        }
+                        None => {}
+                    }
                 }
-                if params.reset_usage {
-                    self.store.reset_goal_usage(&params.session_id)?;
+                let goal = self.store.goal(&session_id)?;
+                let mut queued = false;
+                if let Some(prompt) = goal_prompt {
+                    if goal
+                        .as_ref()
+                        .is_some_and(|goal| goal.status == eix_core::GoalStatus::Active)
+                    {
+                        match self.store.push_queued_with_origin(
+                            &session_id,
+                            &prompt,
+                            &[],
+                            false,
+                            Some("goal"),
+                        ) {
+                            Ok(_) => queued = true,
+                            Err(err) => crate::log_warn!(
+                                "eixd: cannot queue a goal prompt for {}: {err:#}",
+                                session_id
+                            ),
+                        }
+                    }
                 }
-                let goal = self.store.goal(&params.session_id)?;
                 let completed = goal
                     .as_ref()
                     .is_some_and(|goal| goal.status == eix_core::GoalStatus::Complete);
                 let payload = serde_json::json!({
-                    "session_id": &params.session_id,
+                    "session_id": &session_id,
                     "goal": goal.clone(),
                 });
                 self.emit_value("goal.updated", payload.clone());
                 if completed {
                     self.plugins.run_notice("goal.complete", payload).await;
+                }
+                if queued {
+                    let daemon = Arc::clone(self);
+                    let id = session_id.clone();
+                    tokio::spawn(async move {
+                        daemon.pump_queued(&id).await;
+                    });
                 }
                 Ok(serde_json::to_value(GoalResult { goal })?)
             }

@@ -77,9 +77,9 @@ fn an_open_goal_shows_in_the_statusline_and_survives_reattach() {
         text: "ship the release".into(),
         done: false,
         status: eix_core::GoalStatus::Active,
-        token_budget: None,
-        tokens_used: 0,
-        time_used_seconds: 0,
+        reason: None,
+        rounds: 0,
+        boot: "boot".into(),
         created_at: 1,
         updated_at: 2,
     };

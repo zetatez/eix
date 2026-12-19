@@ -1078,6 +1078,62 @@ impl Daemon {
             return Ok(());
         }
 
+        // Goals persist across turns and are injected into the prompt. They
+        // change daemon state, not files, so they bypass approval like
+        // `update_plan` and `memory`. The session is always the one running the
+        // turn: a model-supplied session id is ignored.
+        if matches!(
+            tool,
+            "goals_get_goal" | "goals_create_goal" | "goals_update_goal"
+        ) {
+            let result = goal_tool_output(&self.store, session_id, tool, &args);
+            let (ok, output, completed) = match result {
+                Ok((value, completed)) => (true, value.to_string(), completed),
+                Err(err) => (false, format!("{err:#}"), false),
+            };
+            if ok && tool != "goals_get_goal" {
+                if let Ok(Some(goal)) = self.store.goal(session_id) {
+                    let payload = json!({ "session_id": session_id, "goal": goal });
+                    self.emit_value("goal.updated", payload.clone());
+                    if completed {
+                        self.plugins.run_notice("goal.complete", payload).await;
+                    }
+                    // The reviewer finds its round by scanning back to the last
+                    // goal marker. A goal created or retargeted by a tool has
+                    // no kickoff turn, so record that marker here.
+                    let armed_again =
+                        matches!(args.get("status").and_then(Value::as_str), Some("active"));
+                    if goal.status == eix_core::GoalStatus::Active
+                        && (tool == "goals_create_goal"
+                            || args.get("objective").is_some()
+                            || armed_again)
+                    {
+                        if let Ok(event) = self.store.append_event(
+                            session_id,
+                            EventKind::UserMessage,
+                            super::payload(&UserMessagePayload {
+                                text: goal_kickoff_prompt(&goal),
+                                images: Vec::new(),
+                                origin: Some("goal".into()),
+                            }),
+                        ) {
+                            self.emit_event(&event);
+                        }
+                    }
+                }
+            }
+            self.record_tool_result(
+                session_id,
+                call,
+                ok,
+                false,
+                &output,
+                tool_call_elapsed_ms(started),
+            )?;
+            messages.push(ChatMessage::tool(call.id.clone(), output));
+            return Ok(());
+        }
+
         // The model can mark its worktree ready without a shell approval. The
         // queue still defers while this turn is running, then rebases/tests.
         if tool == "ready" {
@@ -1682,6 +1738,85 @@ fn report_only_denies(tool: &str, args: &Value) -> bool {
     }
 }
 
+/// The JSON shape a `goals_*` call returns to the model.
+///
+/// Mirrors the stored [`eix_core::Goal`] (`objective` is the stored `text`)
+/// so a model reading a result sees the same fields the prompt injects.
+fn goal_json(goal: Option<eix_core::Goal>) -> Value {
+    match goal {
+        Some(goal) => json!({
+            "objective": goal.text,
+            "done": goal.done,
+            "status": goal.status,
+            "reason": goal.reason,
+            "rounds": goal.rounds,
+            "created_at": goal.created_at,
+            "updated_at": goal.updated_at,
+        }),
+        None => json!({ "goal": null, "message": "no goal set" }),
+    }
+}
+
+/// Run one `goals_*` tool against the turn's own session.
+///
+/// The session id comes from the dispatcher, never from the model: a call
+/// carrying `session_id` in its arguments is ignored. Returns the tool result
+/// JSON and whether the goal is now complete, so the caller can emit
+/// `goal.updated` and the completion notice the same way `session.goal` does.
+fn goal_tool_output(
+    store: &Store,
+    session_id: &str,
+    tool: &str,
+    args: &Value,
+) -> Result<(Value, bool)> {
+    match tool {
+        "goals_get_goal" => Ok((goal_json(store.goal(session_id)?), false)),
+        "goals_create_goal" => {
+            let objective = args
+                .get("objective")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    anyhow::anyhow!("goals_create_goal requires an `objective` string")
+                })?;
+            let goal = store.create_goal(session_id, objective)?;
+            let completed = goal.status.is_complete();
+            Ok((goal_json(Some(goal)), completed))
+        }
+        "goals_update_goal" => {
+            let objective = match args.get("objective") {
+                None | Some(Value::Null) => None,
+                Some(value) => Some(value.as_str().ok_or_else(|| {
+                    anyhow::anyhow!("goals_update_goal `objective` must be a string")
+                })?),
+            };
+            let status = match args.get("status") {
+                None | Some(Value::Null) => None,
+                Some(value) => {
+                    let text = value.as_str().ok_or_else(|| {
+                        anyhow::anyhow!("goals_update_goal `status` must be a string")
+                    })?;
+                    Some(text.parse::<eix_core::GoalStatus>().map_err(|_| {
+                        anyhow::anyhow!(
+                            "unknown goal status {text:?}; use active, paused or complete"
+                        )
+                    })?)
+                }
+            };
+            if objective.is_none() && status.is_none() {
+                bail!("goals_update_goal needs at least one of objective or status");
+            }
+            match store.update_goal(session_id, objective, status)? {
+                Some(goal) => {
+                    let completed = goal.status.is_complete();
+                    Ok((goal_json(Some(goal)), completed))
+                }
+                None => bail!("session has no goal; use goals_create_goal to add one"),
+            }
+        }
+        other => bail!("unknown goals tool {other:?}"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1720,5 +1855,110 @@ mod tests {
                 "write_set": ["crates/eix-tui/src/tui/transcript.rs"],
             })
         ));
+    }
+
+    #[test]
+    fn goal_tools_round_trip_and_stay_in_their_session() {
+        let store = crate::store::Store::in_memory().unwrap();
+        let s1 = eix_core::Session::new("s1", "one", "/tmp");
+        let s2 = eix_core::Session::new("s2", "two", "/tmp");
+        store.create_session(&s1).unwrap();
+        store.create_session(&s2).unwrap();
+
+        // No goal yet.
+        let (value, completed) =
+            goal_tool_output(&store, "s1", "goals_get_goal", &json!({})).unwrap();
+        assert_eq!(value["goal"], Value::Null);
+        assert!(!completed);
+
+        // Create returns the stored fields, trimmed.
+        let (value, completed) = goal_tool_output(
+            &store,
+            "s1",
+            "goals_create_goal",
+            &json!({"objective": "  ship the goal tools  "}),
+        )
+        .unwrap();
+        assert_eq!(value["objective"], "ship the goal tools");
+        assert_eq!(value["status"], "active");
+        assert_eq!(value["done"], false);
+        assert_eq!(value["rounds"], 0);
+        assert!(value["created_at"].as_i64().unwrap() > 0);
+        assert!(!completed);
+
+        // Get reads it back identically.
+        let (got, _) = goal_tool_output(&store, "s1", "goals_get_goal", &json!({})).unwrap();
+        assert_eq!(got["objective"], value["objective"]);
+        assert_eq!(got["status"], value["status"]);
+        assert_eq!(got["created_at"], value["created_at"]);
+
+        // A second create fails; create never silently overwrites.
+        let err = goal_tool_output(
+            &store,
+            "s1",
+            "goals_create_goal",
+            &json!({"objective": "overwrite"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("already has a goal"), "{err:#}");
+
+        // Update only the status; other fields keep their value.
+        let (updated, completed) = goal_tool_output(
+            &store,
+            "s1",
+            "goals_update_goal",
+            &json!({"status": "complete"}),
+        )
+        .unwrap();
+        assert_eq!(updated["status"], "complete");
+        assert_eq!(updated["done"], true);
+        assert_eq!(updated["objective"], "ship the goal tools");
+        assert!(completed);
+
+        // Update needs at least one field, and wants an existing goal.
+        let err = goal_tool_output(&store, "s1", "goals_update_goal", &json!({})).unwrap_err();
+        assert!(err.to_string().contains("at least one of"), "{err:#}");
+        let err = goal_tool_output(
+            &store,
+            "s2",
+            "goals_update_goal",
+            &json!({"status": "complete"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("has no goal"), "{err:#}");
+        // An unknown status is named in the error.
+        let err = goal_tool_output(
+            &store,
+            "s1",
+            "goals_update_goal",
+            &json!({"status": "bogus"}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown goal status"), "{err:#}");
+
+        // Isolation: s2 has no goal, and s1 keeps its own.
+        let (other, _) = goal_tool_output(&store, "s2", "goals_get_goal", &json!({})).unwrap();
+        assert_eq!(other["goal"], Value::Null);
+        assert_eq!(
+            store.goal("s1").unwrap().unwrap().text,
+            "ship the goal tools"
+        );
+        assert!(store.goal("s2").unwrap().is_none());
+
+        // A model-supplied session_id is ignored: the call uses the turn's own.
+        let (value, _) = goal_tool_output(
+            &store,
+            "s2",
+            "goals_create_goal",
+            &json!({"objective": "for s2", "session_id": "s1"}),
+        )
+        .unwrap();
+        assert_eq!(value["objective"], "for s2");
+        assert_eq!(store.goal("s2").unwrap().unwrap().text, "for s2");
+        assert_eq!(
+            store.goal("s1").unwrap().unwrap().text,
+            "ship the goal tools",
+            "s1 must not change through s2's call"
+        );
     }
 }

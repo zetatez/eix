@@ -1719,12 +1719,14 @@ impl App {
                         format!("goal completed · {}", truncate(&goal.text, 80))
                     }
                     Some(goal) => {
-                        let budget = goal
-                            .token_budget
-                            .map(|budget| format!(" · {}/{} tokens", goal.tokens_used, budget))
+                        let reason = goal
+                            .reason
+                            .as_deref()
+                            .filter(|reason| !reason.trim().is_empty())
+                            .map(|reason| format!(" · {}", truncate(reason, 60)))
                             .unwrap_or_default();
                         format!(
-                            "goal {} · {}{budget}",
+                            "goal {} · {}{reason}",
                             goal.status.as_str(),
                             truncate(&goal.text, 80)
                         )

@@ -1120,26 +1120,41 @@ fn rename_diff_doctor_goal_and_schedules_dispatch_to_the_daemon() {
         find_command(&mut rx, |command| matches!(command, Command::Goal { .. })),
         Some(Command::Goal {
             text: Some(text),
-            done: None,
+            status: None,
             clear: false,
             ..
         }) if text == "ship the release"
     ));
 
-    assert!(app.handle_prompt_command("/goal done", &tx));
+    assert!(app.handle_prompt_command("/goal pause", &tx));
     assert!(matches!(
         find_command(&mut rx, |command| matches!(command, Command::Goal { .. })),
         Some(Command::Goal {
-            status: Some(eix_core::GoalStatus::Complete),
+            status: Some(eix_core::GoalStatus::Paused),
+            text: None,
+            clear: false,
             ..
         })
     ));
 
-    assert!(app.handle_prompt_command("/goal budget 50000", &tx));
+    assert!(app.handle_prompt_command("/goal resume", &tx));
     assert!(matches!(
         find_command(&mut rx, |command| matches!(command, Command::Goal { .. })),
         Some(Command::Goal {
-            token_budget: Some(50_000),
+            status: Some(eix_core::GoalStatus::Active),
+            text: None,
+            clear: false,
+            ..
+        })
+    ));
+
+    assert!(app.handle_prompt_command("/goal clear", &tx));
+    assert!(matches!(
+        find_command(&mut rx, |command| matches!(command, Command::Goal { .. })),
+        Some(Command::Goal {
+            clear: true,
+            text: None,
+            status: None,
             ..
         })
     ));

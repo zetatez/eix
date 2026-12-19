@@ -55,7 +55,7 @@ struct LedgerFingerprint {
     tool_output_cap: usize,
     budget: usize,
     model: String,
-    goal: Option<(String, eix_core::GoalStatus, i64, Option<i64>)>,
+    goal: Option<(String, eix_core::GoalStatus, Option<String>, i64)>,
     contributors: Vec<String>,
 }
 
@@ -407,7 +407,7 @@ impl Daemon {
                 .goal(&session.id)
                 .ok()
                 .flatten()
-                .map(|goal| (goal.text, goal.status, goal.tokens_used, goal.token_budget)),
+                .map(|goal| (goal.text, goal.status, goal.reason, goal.rounds)),
             contributors: self
                 .contributor_sections(session, self.session_mode(session))
                 .await,
@@ -1278,8 +1278,71 @@ impl Daemon {
                 "auto": !request.manual,
             }),
         );
-        let ledger = self.build_ledger(session_id).await?;
+        let mut ledger = self.build_ledger(session_id).await?;
+        match self.inject_goal_reminder(session_id, &ledger).await {
+            Ok(true) => ledger = self.build_ledger(session_id).await?,
+            Ok(false) => {}
+            Err(err) => {
+                crate::log_warn!("eixd: cannot inject the goal reminder for {session_id}: {err:#}")
+            }
+        }
         self.emit_context(session_id, &ledger);
+        Ok(true)
+    }
+
+    /// A completed compaction can hide the kickoff/continuation marker and the
+    /// objective from the active context. Drop in one durable reminder for an
+    /// active goal that already has a round in history, unless the active
+    /// context still carries one.
+    async fn inject_goal_reminder(&self, session_id: &str, ledger: &Ledger) -> Result<bool> {
+        let session = self.require_session(session_id)?;
+        if session.origin == SessionOrigin::Agent || session.archived {
+            return Ok(false);
+        }
+        let Some(goal) = self.store.goal(session_id)? else {
+            return Ok(false);
+        };
+        if goal.status != eix_core::GoalStatus::Active || goal.boot != self.store.boot_id() {
+            return Ok(false);
+        }
+        let queued = self.store.list_queued(session_id)?;
+        if queued
+            .iter()
+            .any(|prompt| prompt.origin.as_deref() == Some("goal"))
+        {
+            return Ok(false);
+        }
+        let objective_block = format!(
+            "<untrusted_objective>\n{}\n</untrusted_objective>",
+            escape_goal_objective(&goal.text)
+        );
+        if ledger.messages().iter().any(|message| {
+            message.role == eix_core::Role::User && message.content.contains(&objective_block)
+        }) {
+            return Ok(false);
+        }
+        let events = self.store.events_async(session_id).await?;
+        let has_marker = events.iter().any(|event| {
+            event.kind == EventKind::UserMessage
+                && serde_json::from_value::<UserMessagePayload>(event.payload.clone())
+                    .is_ok_and(|payload| payload.origin.as_deref() == Some("goal"))
+        });
+        if !has_marker {
+            return Ok(false);
+        }
+        let event = self
+            .store
+            .append_event_async(
+                session_id,
+                EventKind::UserMessage,
+                payload(&UserMessagePayload {
+                    text: goal_reminder_prompt(&goal),
+                    images: Vec::new(),
+                    origin: Some("goal_reminder".into()),
+                }),
+            )
+            .await?;
+        self.emit_event(&event);
         Ok(true)
     }
 
