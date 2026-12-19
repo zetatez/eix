@@ -426,12 +426,39 @@ fn openai_body(
     if let Some(effort) = &route.reasoning_effort {
         body["reasoning_effort"] = json!(effort);
     }
+    // Keep supported GPT-5/6 answers terse when the user did not ask for a
+    // specific verbosity. Older/chat/image models reject the field, so only
+    // enable it where the parameter is known and relax on a naming 400.
+    if supports_text_verbosity(route) {
+        body["verbosity"] = json!("low");
+    }
     if !tools.is_empty() {
         body["tools"] = serde_json::to_value(tools)
             .map_err(|e| ProviderError::Config(format!("cannot encode tools: {e}")))?;
         body["tool_choice"] = json!("auto");
     }
     Ok(body)
+}
+
+/// Whether the model accepts OpenAI's top-level `verbosity` parameter. Chat
+/// transcription/image models and older GPT families do not; sending it to
+/// them turns every request into a 400.
+fn supports_text_verbosity(route: &ModelRoute) -> bool {
+    if route.kind != ProviderKind::OpenAi {
+        return false;
+    }
+    let lower = route.model.to_ascii_lowercase();
+    // Gateways often prefix the vendor (`openai/gpt-5`, `openai.gpt-5`).
+    let model = lower.rsplit('/').next().unwrap_or(&lower);
+    let model = model.strip_prefix("openai.").unwrap_or(model);
+    if model.contains("-chat") || model.contains("-image") {
+        return false;
+    }
+    model.starts_with("gpt-6")
+        || model == "gpt-5"
+        || model.starts_with("gpt-5.")
+        || model.starts_with("gpt-5-mini")
+        || model.starts_with("gpt-5-nano")
 }
 
 /// Rewrite `body` after a 400 that names a parameter we added. Returns true
@@ -450,6 +477,13 @@ fn openai_relax_unsupported(body: &mut Value, error: &str) -> bool {
     if lowered.contains("reasoning_effort") {
         if let Some(object) = body.as_object_mut() {
             if object.remove("reasoning_effort").is_some() {
+                changed = true;
+            }
+        }
+    }
+    if lowered.contains("verbosity") {
+        if let Some(object) = body.as_object_mut() {
+            if object.remove("verbosity").is_some() {
                 changed = true;
             }
         }
@@ -3026,8 +3060,17 @@ mod tests {
         let body = openai_body(&messages, &route, &[tool_definition()], 8_192).unwrap();
         assert_eq!(body["max_completion_tokens"], json!(8_192));
         assert_eq!(body["reasoning_effort"], json!("high"));
+        assert_eq!(body["verbosity"], json!("low"));
         assert_eq!(body["stream_options"]["include_usage"], json!(true));
         assert_eq!(body["tool_choice"], json!("auto"));
+
+        // Models that predate or reject the verbosity parameter do not get it.
+        let plain = test_route(ProviderKind::OpenAi, "gpt-4o");
+        let plain_body = openai_body(&messages, &plain, &[], 8_192).unwrap();
+        assert!(plain_body.get("verbosity").is_none());
+        let chat = test_route(ProviderKind::OpenAi, "gpt-5-chat");
+        let chat_body = openai_body(&messages, &chat, &[], 8_192).unwrap();
+        assert!(chat_body.get("verbosity").is_none());
 
         // A zero budget omits the field instead of sending 0, which some
         // servers read as "no output allowed".
@@ -3052,6 +3095,17 @@ mod tests {
             "reasoning_effort is not supported for this model"
         ));
         assert!(retry.get("reasoning_effort").is_none());
+        assert_eq!(retry["verbosity"], json!("low"));
+        assert_eq!(retry["max_completion_tokens"], json!(8_192));
+
+        // A 400 naming `verbosity` drops only that field.
+        let mut retry = body.clone();
+        assert!(openai_relax_unsupported(
+            &mut retry,
+            "verbosity is not supported for this model"
+        ));
+        assert!(retry.get("verbosity").is_none());
+        assert_eq!(retry["reasoning_effort"], json!("high"));
         assert_eq!(retry["max_completion_tokens"], json!(8_192));
 
         // An unrelated 400 must not trigger a second request.
