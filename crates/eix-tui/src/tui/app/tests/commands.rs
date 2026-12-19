@@ -2927,15 +2927,14 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
         vec!["revert", "rewind", "fork"]
     );
     assert!(picker.items.iter().all(|item| item.preview.is_none()));
-    // Destructive actions moved to the top, so the cursor starts on the one
-    // safe action rather than row 0.
-    assert_eq!(picker.selected, 2, "fork stays selected by default");
-    assert_eq!(picker.items[picker.selected].value, "fork");
+    // `revert` leads the list and is the default highlighted row.
+    assert_eq!(picker.selected, 0, "revert is selected by default");
+    assert_eq!(picker.items[picker.selected].value, "revert");
     assert_eq!(app.pending_message_seq, Some(3));
 
-    // `revert` runs immediately for the clicked turn: the message action
-    // already identified the target, so there is no second picker.
-    app.picker.as_mut().unwrap().selected = 0;
+    // Enter on the default highlight runs `revert` immediately for the
+    // clicked turn: the message action already identified the target, so
+    // there is no second picker.
     app.picker_enter(PickerKind::MessageActions, &tx);
     assert!(drain_commands(&mut rx).iter().any(|command| matches!(
         command,
@@ -2950,7 +2949,7 @@ fn clicking_a_user_message_opens_the_turn_action_picker() {
 }
 
 #[test]
-fn message_action_picker_orders_revert_rewind_fork_and_keeps_fork_selected() {
+fn message_action_picker_orders_revert_rewind_fork_and_starts_on_revert() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = command_app_with_turns();
     render_text(&mut app, 80, 30);
@@ -2972,11 +2971,11 @@ fn message_action_picker_orders_revert_rewind_fork_and_keeps_fork_selected() {
             .collect::<Vec<_>>(),
         vec!["revert", "rewind", "fork"]
     );
-    assert_eq!(picker.selected, 2, "fork is the safe default selection");
-    assert_eq!(picker.items[picker.selected].value, "fork");
+    assert_eq!(picker.selected, 0, "revert starts selected");
+    assert_eq!(picker.items[0].value, "revert");
+    assert_eq!(picker.items[picker.selected].value, "revert");
 
-    // Down/Up walk the list in display order, not the old fork-first order.
-    app.picker.as_mut().unwrap().selected = 0;
+    // Down/Up walk the list in display order from the default row 0.
     app.handle_picker_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), &tx);
     assert_eq!(app.picker.as_ref().unwrap().selected, 1);
     assert_eq!(app.picker.as_ref().unwrap().items[1].value, "rewind");
@@ -2985,6 +2984,8 @@ fn message_action_picker_orders_revert_rewind_fork_and_keeps_fork_selected() {
     assert_eq!(app.picker.as_ref().unwrap().items[2].value, "fork");
     app.handle_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
     assert_eq!(app.picker.as_ref().unwrap().selected, 1);
+    app.handle_picker_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE), &tx);
+    assert_eq!(app.picker.as_ref().unwrap().selected, 0);
     assert!(drain_commands(&mut rx).is_empty());
 }
 

@@ -1843,12 +1843,12 @@ impl App {
                 return;
             };
             picker.set_items(message_action_picker_items());
-            // `revert` and `rewind` are destructive and now lead the list, so
-            // the cursor starts on the one safe action instead of row 0.
+            // `revert` leads the list, so the cursor starts on row 0: the
+            // default highlight is the revert action.
             picker.selected = picker
                 .items
                 .iter()
-                .position(|item| item.value == "fork")
+                .position(|item| item.value == "revert")
                 .unwrap_or(0);
             self.status = format!("e{seq}: revert, rewind or fork here");
         } else if kind == PickerKind::RewindScope {
