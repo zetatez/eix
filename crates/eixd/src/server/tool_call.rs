@@ -1134,6 +1134,80 @@ impl Daemon {
             return Ok(());
         }
 
+        // Time and waiting only read the clock or observe cancellation: they
+        // change no workspace state, so they bypass approval like `update_plan`.
+        if matches!(tool, "curr_time" | "sleep" | "wait_for_environment") {
+            let result: Result<(String, bool)> = match tool {
+                "curr_time" => {
+                    let now = eix_core::now_ms();
+                    let local = chrono::Local::now().offset().local_minus_utc();
+                    Ok((tools::curr_time_payload(now, local).to_string(), true))
+                }
+                "sleep" => match tools::parse_sleep_ms(&args) {
+                    Err(err) => Err(err),
+                    Ok(ms) => {
+                        let (elapsed, interrupted) = tools::run_sleep(ms, cancel).await;
+                        Ok((
+                            json!({
+                                "duration_ms": ms,
+                                "elapsed_ms": elapsed,
+                                "interrupted": interrupted,
+                            })
+                            .to_string(),
+                            !interrupted,
+                        ))
+                    }
+                },
+                _ => {
+                    let id = args
+                        .get("environment_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    match tools::await_environment(
+                        id,
+                        || tools::environment_ready(id),
+                        std::time::Duration::from_millis(tools::ENVIRONMENT_WAIT_TIMEOUT_MS),
+                        cancel,
+                    )
+                    .await
+                    {
+                        Err(err) => Err(err),
+                        Ok(value) => {
+                            let interrupted = value["interrupted"].as_bool().unwrap_or(false);
+                            Ok((value.to_string(), !interrupted))
+                        }
+                    }
+                }
+            };
+            match result {
+                Err(err) => {
+                    let output = format!("{err:#}");
+                    self.record_tool_result(
+                        session_id,
+                        call,
+                        false,
+                        false,
+                        &output,
+                        tool_call_elapsed_ms(started),
+                    )?;
+                    messages.push(ChatMessage::tool(call.id.clone(), output));
+                    return Ok(());
+                }
+                Ok((output, ok)) => {
+                    self.record_tool_result(
+                        session_id,
+                        call,
+                        ok,
+                        false,
+                        &output,
+                        tool_call_elapsed_ms(started),
+                    )?;
+                    messages.push(ChatMessage::tool(call.id.clone(), output));
+                    return Ok(());
+                }
+            }
+        }
+
         // The model can mark its worktree ready without a shell approval. The
         // queue still defers while this turn is running, then rebases/tests.
         if tool == "ready" {

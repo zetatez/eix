@@ -316,6 +316,13 @@ const TOOL_SPECS: &[ToolSpec] = &[
     ToolSpec::new("goals_get_goal").shared(),
     ToolSpec::new("goals_create_goal").shared(),
     ToolSpec::new("goals_update_goal").shared(),
+    // Time and waiting are read-only daemon state: visible in chat too, so a
+    // chat session can answer "what time is it" without shell access. `sleep`
+    // and `wait_for_environment` are not parallel-safe: they occupy the turn
+    // and observe the turn's cancellation.
+    ToolSpec::new("curr_time").chat().shared(),
+    ToolSpec::new("sleep").chat().shared(),
+    ToolSpec::new("wait_for_environment").chat().shared(),
 ];
 
 fn spec(tool: &str) -> Option<&'static ToolSpec> {
@@ -1113,6 +1120,38 @@ fn build_definitions() -> Vec<ToolDefinition> {
                 }
             }),
         ),
+        ToolDefinition::function(
+            "curr_time",
+            "Return the current local and UTC time as RFC 3339 strings, the timezone offset \
+             and the Unix epoch seconds.",
+            json!({
+                "type": "object",
+                "properties": {}
+            }),
+        ),
+        ToolDefinition::function(
+            "sleep",
+            "Wait for a bounded duration (1 ms to 12 hours). Returns the elapsed milliseconds \
+             and whether the turn was cancelled. Do not poll while waiting.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "duration_ms": {"type": "integer", "minimum": 1, "maximum": 43200000, "description": "Milliseconds to wait."}
+                },
+                "required": ["duration_ms"]
+            }),
+        ),
+        ToolDefinition::function(
+            "wait_for_environment",
+            "Wait until an execution environment is ready. `local` is always ready.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "environment_id": {"type": "string", "description": "Environment id, e.g. `local`."}
+                },
+                "required": ["environment_id"]
+            }),
+        ),
     ]
 }
 
@@ -1324,6 +1363,20 @@ pub fn summarize(tool: &str, args: &Value) -> String {
                 truncate(optional_string(args, "objective").unwrap_or_default(), 100)
             ),
         },
+        "curr_time" => "curr_time".to_string(),
+        "sleep" => format!(
+            "sleep {}ms",
+            args.get("duration_ms")
+                .and_then(Value::as_i64)
+                .unwrap_or_default()
+        ),
+        "wait_for_environment" => format!(
+            "wait_for_environment {}",
+            truncate(
+                optional_string(args, "environment_id").unwrap_or_default(),
+                40
+            )
+        ),
         other if other.starts_with(eix_core::PLUGIN_TOOL_PREFIX) => {
             // Plugin arguments are opaque to the host, so show a bounded JSON
             // preview in the approval card instead of only the tool name.
@@ -4249,6 +4302,120 @@ fn truncate(text: &str, max: usize) -> String {
     out
 }
 
+/// Longest a single `sleep` call may wait, in milliseconds (12 hours).
+pub const MAX_SLEEP_MS: i64 = 43_200_000;
+
+/// How long `wait_for_environment` waits before reporting `timed_out`.
+pub const ENVIRONMENT_WAIT_TIMEOUT_MS: u64 = 30_000;
+
+/// Wall-clock wording for `curr_time`, built from an injectable instant and
+/// timezone offset so a test can pin the exact RFC 3339 strings.
+pub fn curr_time_payload(now_ms: i64, offset_secs: i32) -> Value {
+    let epoch_seconds = now_ms.div_euclid(1000);
+    let utc = chrono::DateTime::from_timestamp(epoch_seconds, 0)
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+        .unwrap_or_default();
+    let local = chrono::DateTime::from_timestamp(epoch_seconds, 0)
+        .and_then(|dt| {
+            chrono::FixedOffset::east_opt(offset_secs)
+                .map(|offset| dt.with_timezone(&offset).to_rfc3339())
+        })
+        .unwrap_or_default();
+    json!({
+        "local": local,
+        "utc": utc,
+        "timezone_offset_secs": offset_secs,
+        "epoch_secs": epoch_seconds,
+    })
+}
+
+/// Parse `duration_ms` for `sleep`: an integer in `1..=MAX_SLEEP_MS`.
+/// Values outside the range are refused instead of silently clamped.
+pub fn parse_sleep_ms(args: &Value) -> Result<u64> {
+    let value = args
+        .get("duration_ms")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| anyhow::anyhow!("sleep needs an integer `duration_ms`"))?;
+    if value <= 0 {
+        bail!("sleep duration_ms must be greater than 0, got {value}");
+    }
+    if value > MAX_SLEEP_MS {
+        bail!("sleep duration_ms must not exceed {MAX_SLEEP_MS} ms (12 hours), got {value}");
+    }
+    Ok(value as u64)
+}
+
+/// Whether an execution environment is ready. eixd has no deferred executor;
+/// `local` is the only known environment and is always ready.
+pub fn environment_ready(id: &str) -> bool {
+    id == "local"
+}
+
+/// Wait for a duration, waking early when the turn is cancelled.
+/// Returns `(elapsed_ms, interrupted)`.
+pub async fn run_sleep(duration_ms: u64, cancel: &crate::cancel::Cancel) -> (u64, bool) {
+    let started = Instant::now();
+    if cancel.is_cancelled() {
+        return (0, true);
+    }
+    let interrupted = tokio::select! {
+        _ = tokio::time::sleep(Duration::from_millis(duration_ms)) => false,
+        _ = cancel.cancelled() => true,
+    };
+    (started.elapsed().as_millis() as u64, interrupted)
+}
+
+/// Wait until an environment is ready, bounded by a timeout and the turn's
+/// cancellation. `ready` is injected so the wait path can be exercised
+/// without a real non-ready environment.
+pub async fn await_environment(
+    environment_id: &str,
+    ready: impl Fn() -> bool,
+    timeout: Duration,
+    cancel: &crate::cancel::Cancel,
+) -> Result<Value> {
+    let id = environment_id.trim();
+    if id.is_empty() {
+        bail!("wait_for_environment needs a non-empty `environment_id`");
+    }
+    if id != "local" {
+        bail!("unknown environment: {id}");
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        if ready() {
+            return Ok(json!({
+                "environment_id": id,
+                "ready": true,
+                "interrupted": false,
+                "timed_out": false,
+            }));
+        }
+        if cancel.is_cancelled() {
+            return Ok(json!({
+                "environment_id": id,
+                "ready": false,
+                "interrupted": true,
+                "timed_out": false,
+            }));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(json!({
+                "environment_id": id,
+                "ready": false,
+                "interrupted": false,
+                "timed_out": true,
+            }));
+        }
+        let wait = (deadline - now).min(Duration::from_millis(25));
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = cancel.cancelled() => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -4293,7 +4460,7 @@ mod tests {
         // but fail before descriptions drift back into paragraphs. Adding
         // first-class read_file moved this from 2,500;
         // list_agents/followup_task/new_context moved it from 3,100; the three
-        // goals tools push it past 3,500.
+        // goals tools and curr_time/sleep/wait_for_environment reach 3,670.
         assert!(tokens < 3_800, "built-in tool schemas are {tokens} tokens");
     }
 
@@ -4524,6 +4691,9 @@ mod tests {
                 "web_fetch",
                 "web_search",
                 "request_user_input",
+                "curr_time",
+                "sleep",
+                "wait_for_environment",
             ]
         );
         assert!(!names.contains(&"exec_command"));
@@ -6373,4 +6543,166 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn time_and_wait_tools_are_registered_with_required_parameters() {
+        let definitions = definitions();
+        let find = |name: &str| {
+            definitions
+                .iter()
+                .find(|tool| tool.function.name == name)
+                .unwrap_or_else(|| panic!("{name} is missing from the tool table"))
+        };
+        for name in ["curr_time", "sleep", "wait_for_environment"] {
+            assert!(is_known(name), "{name} has no ToolSpec");
+            assert!(chat_allowed(name), "{name} must be usable in chat");
+        }
+        let curr = find("curr_time");
+        assert!(curr.function.parameters.get("required").is_none());
+        let sleep = find("sleep");
+        assert_eq!(
+            sleep.function.parameters["required"],
+            json!(["duration_ms"]),
+            "{sleep:?}"
+        );
+        assert_eq!(
+            sleep.function.parameters["properties"]["duration_ms"]["type"],
+            "integer"
+        );
+        assert_eq!(
+            sleep.function.parameters["properties"]["duration_ms"]["maximum"],
+            json!(MAX_SLEEP_MS)
+        );
+        let wait = find("wait_for_environment");
+        assert_eq!(
+            wait.function.parameters["required"],
+            json!(["environment_id"]),
+            "{wait:?}"
+        );
+        assert_eq!(
+            wait.function.parameters["properties"]["environment_id"]["type"],
+            "string"
+        );
+        assert_eq!(summarize("curr_time", &json!({})), "curr_time");
+        assert_eq!(
+            summarize("sleep", &json!({"duration_ms": 250})),
+            "sleep 250ms"
+        );
+        assert_eq!(
+            summarize("wait_for_environment", &json!({"environment_id": "local"})),
+            "wait_for_environment local"
+        );
+    }
+
+    #[test]
+    fn curr_time_formats_an_injected_clock() {
+        let epoch = curr_time_payload(0, 0);
+        assert_eq!(epoch["utc"], "1970-01-01T00:00:00Z");
+        assert_eq!(epoch["local"], "1970-01-01T00:00:00+00:00");
+        assert_eq!(epoch["epoch_secs"], 0);
+        assert_eq!(epoch["timezone_offset_secs"], 0);
+
+        // 1_700_000_000 s is 2023-11-14T22:13:20Z; in +08:00 it is 06:13:20
+        // the next day. Sub-second milliseconds truncate to the epoch second.
+        let pinned = curr_time_payload(1_700_000_000_123, 8 * 3600);
+        assert_eq!(pinned["utc"], "2023-11-14T22:13:20Z");
+        assert_eq!(pinned["local"], "2023-11-15T06:13:20+08:00");
+        assert_eq!(pinned["epoch_secs"], 1_700_000_000_i64);
+        assert_eq!(pinned["timezone_offset_secs"], 28_800);
+    }
+
+    #[test]
+    fn sleep_duration_is_validated_instead_of_clamped() {
+        assert!(parse_sleep_ms(&json!({})).is_err(), "missing duration");
+        for bad in [0, -1, -5_000] {
+            let err = parse_sleep_ms(&json!({"duration_ms": bad}))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("greater than 0"), "{bad}: {err}");
+        }
+        let err = parse_sleep_ms(&json!({"duration_ms": MAX_SLEEP_MS + 1}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("12 hours"), "{err}");
+        assert_eq!(parse_sleep_ms(&json!({"duration_ms": 20})).unwrap(), 20);
+        assert_eq!(
+            parse_sleep_ms(&json!({"duration_ms": MAX_SLEEP_MS})).unwrap(),
+            MAX_SLEEP_MS as u64
+        );
+    }
+
+    #[tokio::test]
+    async fn sleep_waits_for_the_duration_and_wakes_on_cancel() {
+        let cancel = crate::cancel::Cancel::new();
+        let (elapsed, interrupted) = run_sleep(20, &cancel).await;
+        assert!(elapsed >= 20, "slept only {elapsed} ms");
+        assert!(
+            !interrupted,
+            "an uncancelled sleep must not report interruption"
+        );
+
+        let cancel = crate::cancel::Cancel::new();
+        let task = {
+            let cancel = std::sync::Arc::clone(&cancel);
+            tokio::spawn(async move { run_sleep(5_000, &cancel).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        cancel.cancel();
+        let (elapsed, interrupted) = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("cancel must wake the sleep")
+            .unwrap();
+        assert!(interrupted, "a cancelled sleep reports interruption");
+        assert!(
+            elapsed < 1_000,
+            "sleep must return promptly after cancel, took {elapsed} ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_environment_handles_local_unknown_timeout_and_cancel() {
+        let cancel = crate::cancel::Cancel::new();
+        let ready = await_environment(
+            "local",
+            || environment_ready("local"),
+            Duration::from_millis(50),
+            &cancel,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ready["environment_id"], "local");
+        assert_eq!(ready["ready"], true);
+        assert_eq!(ready["timed_out"], false);
+        assert_eq!(ready["interrupted"], false);
+
+        let err = await_environment("ci", || true, Duration::from_millis(50), &cancel)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown environment: ci"), "{err}");
+        let err = await_environment("  ", || true, Duration::from_millis(50), &cancel)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("non-empty"), "{err}");
+
+        // A never-ready environment ends at the timeout, not in a spin.
+        let timed_out = await_environment("local", || false, Duration::from_millis(30), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(timed_out["ready"], false);
+        assert_eq!(timed_out["timed_out"], true);
+        assert_eq!(timed_out["interrupted"], false);
+
+        // A cancelled wait reports interruption instead of timing out.
+        let cancel = crate::cancel::Cancel::new();
+        cancel.cancel();
+        let interrupted = await_environment("local", || false, Duration::from_secs(30), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(interrupted["ready"], false);
+        assert_eq!(interrupted["interrupted"], true);
+        assert_eq!(interrupted["timed_out"], false);
+    }
+
 }
