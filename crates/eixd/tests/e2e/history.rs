@@ -694,6 +694,27 @@ async fn revert_removes_the_turn_rolls_back_files_and_returns_the_message_body(
             .find(|event| event.payload["text"] == text)
             .expect("user event");
         user_seqs.push(user.seq);
+        // Each turn must have actually applied its patch: a `ToolResult` with
+        // `ok` true and no approval card left pending. Without this the
+        // workspace assertion below would be the first place a dropped call
+        // shows up, and only as a file diff.
+        let result = attached
+            .events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::ToolResult
+                    && event.payload["tool"] == "apply_patch"
+                    && event.payload["call_id"] == format!("call_{}", user_seqs.len())
+            })
+            .unwrap_or_else(|| panic!("no apply_patch result for {text}"));
+        assert_eq!(result.payload["ok"], true, "{text}: {:?}", result.payload);
+        assert!(
+            !attached
+                .events
+                .iter()
+                .any(|event| event.kind == EventKind::ApprovalRequired),
+            "{text}: the patch must not wait for approval"
+        );
     }
     assert_eq!(
         std::fs::read_to_string(dir.join("out.txt"))?,
@@ -817,6 +838,23 @@ async fn revert_removes_one_turn_and_keeps_later_turns_body() -> anyhow::Result<
             .find(|event| event.payload["text"] == text)
             .expect("user event");
         user_seqs.push(user.seq);
+        let result = attached
+            .events
+            .iter()
+            .find(|event| {
+                event.kind == EventKind::ToolResult
+                    && event.payload["tool"] == "apply_patch"
+                    && event.payload["call_id"] == format!("call_{}", user_seqs.len())
+            })
+            .unwrap_or_else(|| panic!("no apply_patch result for {text}"));
+        assert_eq!(result.payload["ok"], true, "{text}: {:?}", result.payload);
+        assert!(
+            !attached
+                .events
+                .iter()
+                .any(|event| event.kind == EventKind::ApprovalRequired),
+            "{text}: the patch must not wait for approval"
+        );
     }
     assert_eq!(
         std::fs::read_to_string(dir.join("out.txt"))?,

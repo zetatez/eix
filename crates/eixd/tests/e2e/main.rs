@@ -1371,10 +1371,16 @@ async fn tool_provider_with_content(
 /// edits `alpha`, the second edits `beta`, so reverting one turn must leave
 /// the other line's change alone.
 async fn two_line_patch_provider(listener: TcpListener) {
+    // One counter per mock instance: the first turn's tool call is request 0,
+    // the second turn's is request 1. Never infer the turn from the message
+    // text: the daemon injects `<directives>`/`<environment>` as `user`
+    // messages, and the directives mention "Unix epoch seconds".
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
         };
+        let turns = Arc::clone(&turns);
         tokio::spawn(async move {
             let Some(body) = read_http_body(&mut socket).await else {
                 return;
@@ -1393,27 +1399,29 @@ async fn two_line_patch_provider(listener: TcpListener) {
                 })
                 .and_then(|message| message["tool_calls"].as_array())
                 .is_some_and(|calls| !calls.is_empty());
-            let events = if after_tool {
+            let has_tools = value["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty());
+            // A name/planning request carries no tools; it must not consume a
+            // turn slot or answer with a tool call.
+            let events = if after_tool || !has_tools {
                 let chunk = json!({
                     "model": "mock-tools",
                     "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
                 });
                 format!("data: {chunk}\n\ndata: [DONE]\n\n")
             } else {
-                let second = messages
-                    .map(|messages| {
-                        messages.iter().any(|message| {
-                            message["role"] == "user"
-                                && message["content"]
-                                    .as_str()
-                                    .is_some_and(|text| text.contains("second"))
-                        })
-                    })
-                    .unwrap_or(false);
-                let patch = if second {
-                    "*** Begin Patch\n*** Update File: out.txt\n@@\n-beta\n+BETA\n*** End Patch\n"
+                let turn = turns.fetch_add(1, Ordering::SeqCst);
+                let (call_id, patch) = if turn == 0 {
+                    (
+                        "call_1",
+                        "*** Begin Patch\n*** Update File: out.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n",
+                    )
                 } else {
-                    "*** Begin Patch\n*** Update File: out.txt\n@@\n-alpha\n+ALPHA\n*** End Patch\n"
+                    (
+                        "call_2",
+                        "*** Begin Patch\n*** Update File: out.txt\n@@\n-beta\n+BETA\n*** End Patch\n",
+                    )
                 };
                 let arguments = json!({ "patchText": patch }).to_string();
                 let chunk = json!({
@@ -1422,7 +1430,7 @@ async fn two_line_patch_provider(listener: TcpListener) {
                         "delta": {
                             "tool_calls": [{
                                 "index": 0,
-                                "id": "call_1",
+                                "id": call_id,
                                 "type": "function",
                                 "function": {"name": "apply_patch", "arguments": arguments},
                             }]

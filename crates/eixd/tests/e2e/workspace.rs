@@ -708,13 +708,16 @@ async fn read_only_commands_run_without_approval_and_secrets_stay_local_body() -
         .iter()
         .find(|event| event.kind == EventKind::ToolCall && event.payload["tool"] == "apply_patch")
         .expect("apply_patch call");
+    // `repair_tool_call` normalizes the wire alias `patchText` to the schema's
+    // canonical `input` before the call is persisted, so accept either key.
+    let patch_arguments = &write_call.payload["arguments"];
+    let patch_text = patch_arguments["input"]
+        .as_str()
+        .or_else(|| patch_arguments["patchText"].as_str())
+        .unwrap_or_default();
     assert!(
-        write_call.payload["arguments"]["patchText"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("+hunter2"),
-        "arguments were: {}",
-        write_call.payload["arguments"]
+        patch_text.contains("+hunter2"),
+        "arguments were: {patch_arguments}"
     );
 
     let bodies = bodies.lock().await;
