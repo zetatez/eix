@@ -1286,7 +1286,7 @@ fn cleanup_keeps_an_unused_shell_out_of_the_saved_workspace() {
 }
 
 #[test]
-fn submitting_while_busy_queues_and_flushes_when_idle() {
+fn submitting_while_busy_steers_the_running_turn_immediately() {
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut app = App::new(None);
     app.views.push(session_pane("s1", "one"));
@@ -1296,18 +1296,8 @@ fn submitting_while_busy_queues_and_flushes_when_idle() {
     app.input.set_text("next prompt");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
 
-    assert_eq!(app.queue_len("s1"), 1);
-    assert!(app.input.is_empty());
-    let mut submitted = false;
-    while let Ok(command) = rx.try_recv() {
-        if matches!(command, Command::Submit { .. }) {
-            submitted = true;
-        }
-    }
-    assert!(!submitted, "busy sessions must not receive a submit");
-
-    app.views[0].session.status = SessionStatus::Idle;
-    app.tick(&tx);
+    assert_eq!(app.queue_len("s1"), 0);
+    assert!(app.submitting);
     let mut text = None;
     while let Ok(command) = rx.try_recv() {
         if let Command::Submit { text: value, .. } = command {
@@ -1315,6 +1305,86 @@ fn submitting_while_busy_queues_and_flushes_when_idle() {
         }
     }
     assert_eq!(text.as_deref(), Some("next prompt"));
+
+    app.submitted(SubmitResult {
+        session: app.views[0].session.clone(),
+        turn_id: String::new(),
+        queued: true,
+    });
+    assert!(app.input.is_empty());
+    assert!(app.status.starts_with("steering"), "{}", app.status);
+    app.notification(
+        eix_core::Notification::new(
+            "prompt.steered",
+            serde_json::json!({"session_id": "s1", "turn_id": "t1", "count": 1}),
+        ),
+        &tx,
+    );
+    assert_eq!(app.status, "running");
+}
+
+#[test]
+fn prompts_typed_during_an_inflight_submit_buffer_then_steer_while_busy() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
+    app.input.set_text("buffered prompt");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+
+    assert_eq!(app.queue_len("s1"), 1);
+    assert!(app.input.is_empty());
+    while let Ok(command) = rx.try_recv() {
+        assert!(!matches!(command, Command::Submit { .. }));
+    }
+
+    // Once the earlier submit settles, the buffered prompt is sent even though
+    // the session is still running, so the daemon steers the active turn.
+    app.submitting = false;
+    app.submitting_session = None;
+    app.tick(&tx);
+    let mut text = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::Submit { text: value, .. } = command {
+            text = Some(value);
+        }
+    }
+    assert_eq!(text.as_deref(), Some("buffered prompt"));
+    assert_eq!(app.queue_len("s1"), 0);
+}
+
+#[test]
+fn a_buffered_prompt_flushes_as_soon_as_the_previous_submit_is_accepted() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut app = App::new(None);
+    app.views.push(session_pane("s1", "one"));
+    app.focused = 0;
+    app.focus = Focus::Input;
+    app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
+    app.input.set_text("buffered prompt");
+    app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    while rx.try_recv().is_ok() {}
+
+    app.handle_event(
+        Event::Submitted(SubmitResult {
+            session: app.views[0].session.clone(),
+            turn_id: String::new(),
+            queued: true,
+        }),
+        &tx,
+    );
+
+    let mut text = None;
+    while let Ok(command) = rx.try_recv() {
+        if let Command::Submit { text: value, .. } = command {
+            text = Some(value);
+        }
+    }
+    assert_eq!(text.as_deref(), Some("buffered prompt"));
     assert!(app.submitting);
     assert_eq!(app.queue_len("s1"), 0);
 }
@@ -1326,6 +1396,7 @@ fn cancelling_a_turn_discards_its_queue_and_keeps_it_struck_through() {
     app.focused = 0;
     app.focus = Focus::Input;
     app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
     for text in ["first queued", "second queued"] {
         app.input.set_text(text);
         app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
@@ -1344,6 +1415,8 @@ fn cancelling_a_turn_discards_its_queue_and_keeps_it_struck_through() {
 
     // The discarded prompts must never reach the daemon, not even when the
     // session reports idle again: that is what polluted the next turn.
+    app.submitting = false;
+    app.submitting_session = None;
     app.views[0].session.status = SessionStatus::Idle;
     app.tick(&tx);
     while let Ok(command) = rx.try_recv() {
@@ -1374,6 +1447,7 @@ fn a_discarded_queue_row_renders_struck_through() {
     app.focused = 0;
     app.focus = Focus::Input;
     app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
     app.input.set_text("do the thing");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     app.abort(&tx);
@@ -1430,6 +1504,7 @@ fn a_cancelled_queue_row_can_be_recalled() {
     app.focused = 0;
     app.focus = Focus::Input;
     app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
     app.input.set_text("dropped");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     app.abort(&tx);
@@ -1452,8 +1527,12 @@ fn a_busy_race_requeues_the_inflight_prompt() {
     app.views.push(session_pane("s1", "one"));
     app.focused = 0;
     app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
     app.input.set_text("queued");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+    assert_eq!(app.queue_len("s1"), 1);
+    app.submitting = false;
+    app.submitting_session = None;
     app.views[0].session.status = SessionStatus::Idle;
     app.tick(&tx);
     while rx.try_recv().is_ok() {}

@@ -526,15 +526,6 @@ impl App {
         // only the attachments its text still names travel with the prompt.
         // Without any placeholder every attachment is sent, as before.
         let images = event::referenced_images(&text, images);
-        if !images.is_empty()
-            && self
-                .focused_session_id()
-                .is_some_and(|id| self.session_busy(&id))
-        {
-            self.pending_images = images;
-            self.status = "wait for the running turn before sending images".into();
-            return;
-        }
         let Some(session_id) = self.focused_session_id() else {
             self.pending_images = images;
             self.status = "no session yet".into();
@@ -564,9 +555,13 @@ impl App {
             self.status = "running shell command…".into();
             return;
         }
-        // A turn is already running (or its submit is in flight): queue the new
-        // prompt instead of refusing it. `tick` drains the queue when idle.
-        if self.session_busy(&session_id) {
+        // A prompt typed while another submit is still in flight waits in the
+        // local buffer so the single pending-submit state is not clobbered;
+        // `tick` sends it as soon as that request finishes. Otherwise submit
+        // right away: if the session is running, the daemon queues the prompt
+        // to steer the active turn at its next step instead of holding it
+        // until the turn goes idle.
+        if self.submitting {
             if !images.is_empty() {
                 self.pending_images = images;
                 self.status = "wait for the running turn before sending images".into();
@@ -612,8 +607,8 @@ impl App {
         });
     }
 
-    /// Park a prompt until its session goes idle. The prompt box is cleared so
-    /// the user can keep typing the next one.
+    /// Buffer a prompt locally while another submit is in flight. The prompt
+    /// box is cleared so the user can keep typing the next one.
     pub(super) fn enqueue(
         &mut self,
         session_id: String,
@@ -641,9 +636,9 @@ impl App {
         self.status = format!("queued · {pending} prompt(s) waiting");
     }
 
-    /// Drain at most one queued prompt for an idle session. Called on every
-    /// tick, which also retries after a transient `busy` race. Entries a
-    /// cancel discarded are skipped for good, so they never reach a turn.
+    /// Drain at most one buffered prompt once no other submit is in flight. It
+    /// is sent even while its session is running, where the daemon steers the
+    /// active turn with it; entries a cancel discarded are skipped for good.
     pub(super) fn flush_queues(&mut self, tx: &UnboundedSender<Command>) {
         if self.submitting {
             return;
@@ -651,9 +646,7 @@ impl App {
         let Some(session_id) = self
             .queues
             .iter()
-            .find(|(id, queue)| {
-                queue.iter().any(|prompt| !prompt.cancelled) && !self.session_busy(id)
-            })
+            .find(|(_, queue)| queue.iter().any(|prompt| !prompt.cancelled))
             .map(|(id, _)| id.clone())
         else {
             return;

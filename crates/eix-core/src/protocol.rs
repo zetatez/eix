@@ -1535,8 +1535,9 @@ pub struct SubmitResult {
     pub session: Session,
     /// The started turn. Empty when `queued` is true.
     pub turn_id: String,
-    /// A turn was already running, so the daemon queued this prompt and will
-    /// start it automatically. `turn.started` arrives with the real turn id.
+    /// A turn was already running, so the daemon queued this prompt to steer
+    /// that turn at its next step (or start it automatically if the turn ends
+    /// first). `turn.started` arrives with the real turn id.
     #[serde(default)]
     pub queued: bool,
 }

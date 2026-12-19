@@ -1180,7 +1180,7 @@ impl App {
                             agent: Some(agent),
                         });
                     }
-                    if self.session_busy(&session_id) {
+                    if self.submitting {
                         self.enqueue(session_id, &expanded, tx);
                     } else {
                         self.send_prompt(&session_id, &expanded, tx, false, Vec::new());

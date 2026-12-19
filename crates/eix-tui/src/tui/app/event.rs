@@ -1802,7 +1802,13 @@ impl App {
                 patch_id,
                 text,
             } => self.edit_patch(&session_id, &patch_id, &text, tx),
-            Event::Submitted(submitted) => self.submitted(submitted),
+            Event::Submitted(submitted) => {
+                self.submitted(submitted);
+                // A prompt buffered behind this submit no longer has to wait
+                // for the next tick: hand it to the daemon right away so it
+                // joins the running turn at the same step boundary if possible.
+                self.flush_queues(tx);
+            }
             Event::Updated(session) => {
                 let id = session.id.clone();
                 let previous = self

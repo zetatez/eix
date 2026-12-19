@@ -255,7 +255,7 @@ impl App {
                         }
                         view.unread = false;
                     }
-                    if self.status.starts_with("queued") {
+                    if self.status.starts_with("queued") || self.status.starts_with("steering") {
                         self.status = "running".into();
                     }
                     // A new attempt is running, so the wait it belonged to is
@@ -265,7 +265,7 @@ impl App {
                 }
             }
             "prompt.queued" => {
-                // The submit response also sets a queued status; a later
+                // The submit response also sets the steering status; a later
                 // position from another enqueue may arrive while it is shown.
                 if let Ok(queued) = serde_json::from_value::<PromptQueued>(notification.params) {
                     let focused = self
@@ -273,11 +273,30 @@ impl App {
                         .iter()
                         .position(|view| view.session.id == queued.session_id)
                         .is_some_and(|index| index == self.focused);
-                    if focused && self.status.starts_with("queued") {
+                    if focused
+                        && (self.status.starts_with("queued")
+                            || self.status.starts_with("steering"))
+                    {
                         self.status = format!(
-                            "queued · position {} · waiting for the running turn",
+                            "steering · position {} · joins the next step",
                             queued.position.max(1)
                         );
+                    }
+                }
+            }
+            "prompt.steered" => {
+                // The running turn folded the queued prompt into its next step.
+                if let Ok(steered) = serde_json::from_value::<PromptSteered>(notification.params) {
+                    let focused = self
+                        .views
+                        .iter()
+                        .position(|view| view.session.id == steered.session_id)
+                        .is_some_and(|index| index == self.focused);
+                    if focused
+                        && (self.status.starts_with("queued")
+                            || self.status.starts_with("steering"))
+                    {
+                        self.status = "running".into();
                     }
                 }
             }
@@ -320,7 +339,10 @@ impl App {
                         .iter()
                         .position(|view| view.session.id == cancelled.session_id)
                         .is_some_and(|index| index == self.focused);
-                    if focused && self.status.starts_with("queued") {
+                    if focused
+                        && (self.status.starts_with("queued")
+                            || self.status.starts_with("steering"))
+                    {
                         self.status = if cancelled.dropped > 1 {
                             format!("cancelled · {} queued prompts dropped", cancelled.dropped)
                         } else {

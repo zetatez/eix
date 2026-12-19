@@ -711,11 +711,11 @@ impl App {
             // leaving it alone keeps the old auto-scroll there and preserves
             // the viewport here; the footer still reports the position.
             if submitted.queued {
-                // The daemon queued the prompt behind a running turn. Its
-                // `turn.started` notification carries the real turn id; a
-                // stream keyed on an empty id would drop every delta.
+                // The daemon queued the prompt to steer the running turn at its
+                // next step. Its `prompt.steered` notification marks the fold;
+                // a stream keyed on an empty turn id would drop every delta.
                 view.folds.remove(&FoldId::Live);
-                self.status = "queued · waiting for the running turn".into();
+                self.status = "steering · joins the running turn at the next step".into();
             } else {
                 // Older deltas may already have created the stream through
                 // `turn.started`; keep them instead of resetting the text.

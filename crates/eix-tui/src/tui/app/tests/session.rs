@@ -1121,6 +1121,7 @@ fn double_clicking_a_cancelled_prompt_restores_it_to_the_input() {
     app.focused = 0;
     app.focus = Focus::Input;
     app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
     app.input.set_text("dropped");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     app.abort(&tx);
@@ -1174,6 +1175,7 @@ fn double_clicking_a_queued_prompt_restores_it_to_the_input() {
     app.focused = 0;
     app.focus = Focus::Input;
     app.views[0].session.status = SessionStatus::Running;
+    app.submitting = true;
     app.input.set_text("draft to queue");
     app.handle_input_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
     assert_eq!(app.queue_len("s1"), 1);

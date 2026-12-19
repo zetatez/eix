@@ -1480,8 +1480,10 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
     // assumptions, justified steps and display math instead of a sketch,
     // moving it to 1350. The concurrency contract (batch reads and commands,
     // patch unrelated files together, fan out sub-agents, collect the batch)
-    // adds one line, moving it to 1400.
-    assert!(tokens < 1_400, "base system prompt is {tokens} tokens");
+    // adds one line, moving it to 1400. Mid-task steering (fold in new input,
+    // update goal/plan, or delegate concurrently) expands the continuity line,
+    // moving it to 1500.
+    assert!(tokens < 1_500, "base system prompt is {tokens} tokens");
 
     let session = Session::new("id", "eix", "/home/me/eix");
     let tools = test_tools();
@@ -1573,7 +1575,11 @@ fn system_prompt_is_compact_and_covers_the_workflow() {
         "`<environment>` and `<tasks>` are harness context",
         "Newest message wins",
         "honor non-conflicting earlier requests",
-        "A mid-task message is delivered at the next step",
+        "A mid-task message steers the running task",
+        "fold it in at the next step",
+        "Update the goal",
+        "delegate independent work with `spawn_agent`",
+        "Replace the task only on clear cancellation or an incompatible objective",
         "After resume or compaction",
         "continue from the summary",
         "don't restart",

@@ -4116,6 +4116,11 @@ struct PromptQueued {
 }
 
 #[derive(Deserialize)]
+struct PromptSteered {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
 struct PromptFailed {
     session_id: String,
     #[serde(default)]
