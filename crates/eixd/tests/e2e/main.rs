@@ -1217,6 +1217,148 @@ async fn reasoning_only_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<St
     }
 }
 
+/// Spends the first request's whole budget on reasoning, then answers the
+/// rescue prompt with a real apply_patch tool call, proving a silent cut does
+/// not force a coding turn to stop with a text-only final answer.
+async fn reasoning_cut_then_tool_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        let turns = Arc::clone(&turns);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            bodies.lock().await.push(body);
+            let has_tool_result = value["messages"]
+                .as_array()
+                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
+                .unwrap_or(false);
+            let events = if has_tool_result {
+                let chunk = json!({
+                    "model": "mock-length",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                concat!(
+                    "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking in circles\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: {\"model\":\"mock-length\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8192,\"total_tokens\":8202,\"completion_tokens_details\":{\"reasoning_tokens\":8192}}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .to_string()
+            } else {
+                let patch = "*** Begin Patch\n*** Update File: out.txt\n@@\n-before\n+fixed\n*** End Patch\n";
+                tool_call_event(json!({"patchText": patch}), "apply_patch", "call_fix")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+/// Spends the whole budget on reasoning until the continuation cap is reached,
+/// then answers the failure-prompted recovery round with a real apply_patch
+/// tool call, proving the cap hands the failure back to the model and lets it
+/// split into one smaller complete step.
+async fn reasoning_cut_then_recovery_tool_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+) {
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let recovery = body.contains("Recovery after repeated truncation failure");
+            let has_tool_result = value["messages"]
+                .as_array()
+                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
+                .unwrap_or(false);
+            bodies.lock().await.push(body);
+            let events = if has_tool_result {
+                let chunk = json!({
+                    "model": "mock-length",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else if recovery {
+                let patch = "*** Begin Patch\n*** Update File: out.txt\n@@\n-before\n+fixed\n*** End Patch\n";
+                tool_call_event(json!({"patchText": patch}), "apply_patch", "call_recover")
+            } else {
+                concat!(
+                    "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking in circles\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: {\"model\":\"mock-length\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8192,\"total_tokens\":8202,\"completion_tokens_details\":{\"reasoning_tokens\":8192}}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .to_string()
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
+/// Cuts the first response while it is writing a tool call, leaving invalid
+/// arguments, then retries the step as a complete tool call on the rescue
+/// prompt. The first failed call must not become a final assistant message.
+async fn incomplete_tool_call_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        let turns = Arc::clone(&turns);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            let value: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            bodies.lock().await.push(body);
+            let has_tool_result = value["messages"]
+                .as_array()
+                .map(|messages| messages.iter().any(|message| message["role"] == "tool"))
+                .unwrap_or(false);
+            let events = if has_tool_result {
+                let chunk = json!({
+                    "model": "mock-length",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else if turns.fetch_add(1, Ordering::SeqCst) == 0 {
+                let arguments = "{\"patchText\":\"*** Begin Patch\n*** Update File: out.txt\n@@\n-before\n+fixed";
+                let chunk = json!({
+                    "model": "mock-length",
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_bad",
+                                "type": "function",
+                                "function": {"name": "apply_patch", "arguments": arguments},
+                            }]
+                        },
+                        "finish_reason": "length",
+                    }],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else {
+                let patch = "*** Begin Patch\n*** Update File: out.txt\n@@\n-before\n+fixed\n*** End Patch\n";
+                tool_call_event(json!({"patchText": patch}), "apply_patch", "call_fix")
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
 async fn quota_provider(listener: TcpListener, bodies: Arc<Mutex<Vec<String>>>) {
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {

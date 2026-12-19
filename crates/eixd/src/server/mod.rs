@@ -145,12 +145,18 @@ const MAX_REPORTS_PER_WAKE: usize = 16;
 /// model that never stops; past it the cut is marked in the text.
 const MAX_ANSWER_CONTINUATIONS: u32 = 8;
 
-/// Consecutive continuation rounds that add no visible text. A reasoning model
-/// can spend a whole output budget thinking and still be cut, so one silent
-/// round is worth another attempt (the next one turns reasoning off for
-/// OpenAI-compatible routes). Past this the model is not making progress and
-/// the cut is marked.
+/// Consecutive continuation rounds that add no visible text or complete tool
+/// call. A reasoning model can spend a whole output budget thinking (or leave
+/// a tool call unfinished) and still be cut, so one silent round is worth
+/// another attempt (the next one turns reasoning off for OpenAI-compatible
+/// routes). Past this the model is not making progress and the cut is marked.
 const MAX_EMPTY_ANSWER_CONTINUATIONS: u32 = 3;
+
+/// Failure-prompted recovery rounds after the continuation caps are reached.
+/// Each round tells the model why the attempt failed and asks it to split the
+/// work into one smaller complete step, so a capped turn can still recover
+/// without letting an endlessly truncating model loop forever.
+const MAX_TRUNCATION_RECOVERIES: u32 = 2;
 
 /// Bound a worker's final message for wake and board excerpts, marking any cut.
 ///

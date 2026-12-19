@@ -1190,9 +1190,23 @@ async fn daemon_caps_continuations_and_marks_a_still_truncated_answer_body() -> 
         }
     }
 
-    // One initial answer plus the capped continuations; the fragment is kept,
-    // never passed off as complete.
-    assert_eq!(bodies.lock().await.len(), 9);
+    // One initial answer, the capped continuations, and two failure-prompted
+    // recovery rounds that ask the model to split the remaining work. The
+    // fragment is kept, never passed off as complete.
+    let requests = bodies.lock().await.clone();
+    assert_eq!(requests.len(), 11);
+    assert!(
+        requests[9].contains("Recovery after repeated truncation failure")
+            && requests[9].contains("Split the remaining work into small pieces"),
+        "the cap must prompt the model with a split recovery notice: {}",
+        requests[9]
+    );
+    assert!(
+        requests[10].contains("Recovery after repeated truncation failure")
+            && requests[10].contains("one short continuation"),
+        "the second recovery round repeats the failure prompt: {}",
+        requests[10]
+    );
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
         .await?;
@@ -1202,7 +1216,7 @@ async fn daemon_caps_continuations_and_marks_a_still_truncated_answer_body() -> 
         .find(|event| event.kind == EventKind::AssistantMessage)
         .expect("assistant event");
     let stored = assistant.payload["text"].as_str().unwrap();
-    assert_eq!(stored.matches("chunk ").count(), 9, "{stored}");
+    assert_eq!(stored.matches("chunk ").count(), 11, "{stored}");
     assert!(
         stored.ends_with("[reply truncated at the output token limit; ask again for the rest]"),
         "{stored}"
@@ -1265,20 +1279,43 @@ async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text_body() -> anyh
         }
     }
 
-    // One silent cut and two retries with a lowered effort: a model that
-    // keeps spending the whole budget on reasoning is not making progress, so
-    // the loop stops instead of burning rounds.
-    assert_eq!(bodies.lock().await.len(), 3);
+    // One silent cut, two lowered-effort retries, and two failure-prompted
+    // recovery rounds asking the model to split the task. A model that keeps
+    // spending the whole budget on reasoning is not making progress, so the
+    // loop still stops instead of burning rounds.
     let requests = bodies.lock().await.clone();
+    assert_eq!(requests.len(), 5);
     assert!(
         !requests[0].contains("reasoning_effort"),
         "the first request runs on the route default: {}",
         requests[0]
     );
     assert!(
-        requests[1].contains(r#""reasoning_effort":"none""#)
-            && requests[2].contains(r#""reasoning_effort":"none""#),
+        requests[1..]
+            .iter()
+            .all(|request| request.contains(r#""reasoning_effort":"none""#)),
         "a silent cut turns reasoning off for the rescue rounds: {requests:?}"
+    );
+    assert!(
+        requests[1].contains("Take the next concrete step now")
+            && requests[1].contains("call the appropriate tool if work remains")
+            && !requests[1].contains("write the final answer now"),
+        "a silent cut must allow tools, not force a text-only final answer: {}",
+        requests[1]
+    );
+    assert!(
+        requests[3].contains("Recovery after repeated truncation failure")
+            && requests[3].contains("failed at the output token limit")
+            && requests[3].contains("split the task")
+            && requests[3].contains("one small concrete step"),
+        "the cap must prompt the model with a split recovery notice: {}",
+        requests[3]
+    );
+    assert!(
+        requests[4].contains("Recovery after repeated truncation failure")
+            && requests[4].contains("narrow read/search tool"),
+        "the second recovery round repeats the failure prompt: {}",
+        requests[4]
     );
     let attached: AttachResult = client
         .request("session.attach", json!({"session_id": session_id}))
@@ -1290,8 +1327,349 @@ async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text_body() -> anyh
         .expect("assistant event");
     let stored = assistant.payload["text"].as_str().unwrap();
     assert!(
-        stored.ends_with("[reply truncated at the output token limit; ask again for the rest]"),
+        stored.ends_with(
+            "[the output token limit was reached before any visible response or tool call; the model spent its budget on reasoning]"
+        ),
         "{stored}"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_recovers_from_a_repeated_silent_cut_with_a_split_prompt() -> anyhow::Result<()> {
+    run_test(
+        "daemon_recovers_from_a_repeated_silent_cut_with_a_split_prompt",
+        daemon_recovers_from_a_repeated_silent_cut_with_a_split_prompt_body(),
+    )
+    .await
+}
+
+async fn daemon_recovers_from_a_repeated_silent_cut_with_a_split_prompt_body() -> anyhow::Result<()>
+{
+    let dir = temp_dir("silent-cut-recovery");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "before\n")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(reasoning_cut_then_recovery_tool_provider(
+        listener,
+        Arc::clone(&bodies),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "recover-silent", "cwd": dir}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "fix out.txt"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(
+                notification.params["error"].is_null(),
+                "unexpected error: {}",
+                notification.params["error"]
+            );
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, "fixed\n");
+
+    let requests = bodies.lock().await.clone();
+    assert_eq!(
+        requests.len(),
+        5,
+        "three cuts, recovery tool call, final answer"
+    );
+    assert!(
+        requests[3].contains("Recovery after repeated truncation failure")
+            && requests[3].contains("split the task")
+            && requests[3].contains("one small concrete step"),
+        "the cap must hand a failure-recovery prompt to the model: {}",
+        requests[3]
+    );
+    assert!(
+        requests[3].contains(r#""reasoning_effort":"none""#),
+        "the recovery round keeps lowered reasoning effort: {}",
+        requests[3]
+    );
+    drop(requests);
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::ToolCall)
+            .any(|event| event.payload.to_string().contains("call_recover")),
+        "the recovery tool call runs after the cap"
+    );
+    assert!(
+        !attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::AssistantMessage)
+            .any(|event| event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("output token limit"))),
+        "a recovered turn must not store a truncation marker as its final answer"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_resumes_a_silent_reasoning_cut_with_a_tool_call() -> anyhow::Result<()> {
+    run_test(
+        "daemon_resumes_a_silent_reasoning_cut_with_a_tool_call",
+        daemon_resumes_a_silent_reasoning_cut_with_a_tool_call_body(),
+    )
+    .await
+}
+
+async fn daemon_resumes_a_silent_reasoning_cut_with_a_tool_call_body() -> anyhow::Result<()> {
+    let dir = temp_dir("reasoning-cut-tool");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "before\n")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(reasoning_cut_then_tool_provider(
+        listener,
+        Arc::clone(&bodies),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "fix-it", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "fix out.txt"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(
+                notification.params["error"].is_null(),
+                "unexpected error: {}",
+                notification.params["error"]
+            );
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, "fixed\n");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 3, "cut, tool call, final answer");
+    assert!(
+        bodies[1].contains("call the appropriate tool if work remains")
+            && !bodies[1].contains("write the final answer now"),
+        "the rescue prompt must allow tool use: {}",
+        bodies[1]
+    );
+    assert!(
+        bodies[1].contains(r#""reasoning_effort":"none""#),
+        "the rescue round lowers reasoning effort: {}",
+        bodies[1]
+    );
+    drop(bodies);
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    let assistant = attached
+        .events
+        .iter()
+        .filter(|event| event.kind == EventKind::AssistantMessage)
+        .find(|event| event.payload["text"] == "done")
+        .expect("final assistant answer");
+    assert_eq!(assistant.payload["text"], "done");
+    assert!(
+        !attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::AssistantMessage)
+            .any(|event| event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("output token limit"))),
+        "the cut must not be stored as a final refusal"
+    );
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn daemon_retries_an_incomplete_tool_call_cut() -> anyhow::Result<()> {
+    run_test(
+        "daemon_retries_an_incomplete_tool_call_cut",
+        daemon_retries_an_incomplete_tool_call_cut_body(),
+    )
+    .await
+}
+
+async fn daemon_retries_an_incomplete_tool_call_cut_body() -> anyhow::Result<()> {
+    let dir = temp_dir("incomplete-tool-call");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("out.txt"), "before\n")?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(incomplete_tool_call_provider(listener, Arc::clone(&bodies)));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request("session.create", json!({"name": "retry-patch", "cwd": dir}))
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "fix out.txt"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(
+                notification.params["error"].is_null(),
+                "unexpected error: {}",
+                notification.params["error"]
+            );
+            break;
+        }
+    }
+    assert_eq!(std::fs::read_to_string(dir.join("out.txt"))?, "fixed\n");
+
+    let bodies = bodies.lock().await;
+    assert_eq!(
+        bodies.len(),
+        3,
+        "incomplete call, complete call, final answer"
+    );
+    assert!(
+        bodies[1].contains("incomplete call(s) were discarded")
+            && bodies[1].contains("smaller, complete tool call"),
+        "the rescue prompt asks for a complete smaller tool call: {}",
+        bodies[1]
+    );
+    assert!(
+        !bodies[1]
+            .contains("was truncated by the output token limit before any complete tool call"),
+        "the failed call must not be fed back as an assistant answer: {}",
+        bodies[1]
+    );
+    drop(bodies);
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        !attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::ToolCall)
+            .any(|event| event.payload.to_string().contains("call_bad")),
+        "the incomplete call must not be recorded or executed"
+    );
+    assert!(
+        attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::ToolCall)
+            .any(|event| event.payload.to_string().contains("call_fix")),
+        "the retried complete call runs"
+    );
+    assert!(
+        !attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::AssistantMessage)
+            .any(|event| event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("output token limit"))),
+        "the cut must not become a final failure answer"
     );
 
     daemon.abort();

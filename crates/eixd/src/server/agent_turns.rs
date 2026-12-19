@@ -1485,7 +1485,12 @@ impl Daemon {
         // finally stored.
         let mut truncated_answer = String::new();
         let mut answer_continuations = 0u32;
-        let mut empty_answer_continuations = 0u32;
+        let mut silent_cut_continuations = 0u32;
+        // When continuation caps are reached, do not end with an opaque marker:
+        // tell the model the attempt failed and ask it to split the work into a
+        // smaller complete step. Bounded so an endless truncated provider still
+        // terminates.
+        let mut truncation_recoveries = 0u32;
         // Whether the cut response spent output tokens on reasoning. Such a
         // model re-derives the whole plan every continuation round, and the
         // fresh budget is gone before the visible answer grows. The next
@@ -1636,7 +1641,7 @@ impl Daemon {
                     // budget goes to the answer; other protocols keep the
                     // milder `low` step.
                     lowered.reasoning_effort = Some(
-                        if empty_answer_continuations > 0
+                        if silent_cut_continuations > 0
                             && route.kind == eix_core::ProviderKind::OpenAi
                         {
                             "none".to_string()
@@ -1973,42 +1978,60 @@ impl Daemon {
 
             let mut completion = completion;
             let mut batch_prefetched = batch_prefetched;
+            // A length-truncated response may end in a syntactically partial tool
+            // call. Check completeness before `repair_tool_call`, whose raw
+            // apply_patch fallback would otherwise turn a cut JSON payload into
+            // valid-looking `{"input": ...}` and execute half a patch. Drop only
+            // the incomplete calls: complete calls are safe to execute, and
+            // discarding the whole batch turns one truncated step into a lost
+            // edit. When every call was dropped, keep `completion.text` empty
+            // and let the recovery branch below retry the step instead of
+            // fabricating a final answer.
+            let length_cut = completion.finish_reason.as_deref() == Some("length");
+            let mut discarded_tool_calls = 0usize;
+            let mut discarded_tool_names: Vec<String> = Vec::new();
+            if length_cut && !completion.tool_calls.is_empty() {
+                let before = completion.tool_calls.len();
+                let mut kept = Vec::with_capacity(before);
+                for call in completion.tool_calls.drain(..) {
+                    if tools::length_cut_arguments_complete(&call) {
+                        kept.push(call);
+                    } else {
+                        discarded_tool_names.push(call.function.name.clone());
+                    }
+                }
+                completion.tool_calls = kept;
+                discarded_tool_calls = before - completion.tool_calls.len();
+            }
+            let discarded_tool_names = if discarded_tool_names.is_empty() {
+                "unknown".to_string()
+            } else {
+                discarded_tool_names.join(", ")
+            };
             // Normalize tool names and argument shapes once before anything
             // records, gates or executes the batch, so every path below (and
             // the transcript) sees the same repaired call.
             for call in &mut completion.tool_calls {
                 tools::repair_tool_call(call);
             }
-            // A length-truncated response may end in a syntactically partial tool
-            // call. Drop only the calls whose arguments do not parse: complete
-            // calls are safe to execute, and discarding the whole batch turns
-            // one truncated step into a lost edit.
-            if completion.finish_reason.as_deref() == Some("length")
-                && !completion.tool_calls.is_empty()
-            {
-                let before = completion.tool_calls.len();
-                completion
-                    .tool_calls
-                    .retain(|call| serde_json::from_str::<Value>(&call.function.arguments).is_ok());
-                let dropped = before - completion.tool_calls.len();
-                if dropped > 0 {
+            if length_cut && !completion.tool_calls.is_empty() {
+                if discarded_tool_calls > 0 {
                     notices.push(format!(
-                        "The previous response hit the output token limit and {dropped} incomplete \
-                         tool call(s) were discarded; the complete calls were kept. Continue with \
-                         a smaller step."
+                        "The previous response hit the output token limit while writing \
+                         tool call(s) ({discarded_tool_names}): {discarded_tool_calls} \
+                         incomplete call(s) failed and were discarded; none of those ran, \
+                         while the complete calls were kept. Recover by splitting the failed \
+                         work into smaller, complete tool call(s) (for apply_patch, use fewer \
+                         hunks/files or multiple patches). Continue with one small step now; \
+                         do not just report the limit."
                     ));
                 } else {
-                    notices.push(
-                        "The previous response hit the output token limit. Continue with a \
-                         smaller step."
-                            .to_string(),
-                    );
-                }
-                if completion.tool_calls.is_empty() && completion.text.trim().is_empty() {
-                    completion.text = "The previous response was truncated by the output token \
-                                        limit before any complete tool call. Continue with a \
-                                        smaller step."
-                        .to_string();
+                    notices.push(format!(
+                        "The previous response hit the output token limit while writing \
+                         tool call(s) ({discarded_tool_names}); the complete calls were kept. \
+                         Recover by splitting any remaining work into smaller, complete tool \
+                         calls."
+                    ));
                 }
             }
 
@@ -2043,47 +2066,136 @@ impl Daemon {
                 // as the model's own message and the stream keeps appending, so
                 // a long figure closes across rounds. After the cap, mark the
                 // cut instead of passing the fragment off as done.
-                if completion.finish_reason.as_deref() == Some("length") {
+                if length_cut {
                     let had_text = !completion.text.trim().is_empty();
-                    truncated_answer.push_str(&completion.text);
-                    // A reasoning model can burn the whole fresh budget without
-                    // emitting a character. Remember it so the next request
-                    // lowers its effort, and stop if even that makes no progress.
+                    // Reasoning can consume the whole budget even when the
+                    // provider does not report a reasoning-token breakdown; the
+                    // streamed reasoning is enough to know lowering effort is
+                    // the right rescue. Remember it so the next request lowers
+                    // its effort, and stop if even that makes no progress.
                     cut_answer_reasoned = completion
                         .usage
                         .as_ref()
-                        .is_some_and(|usage| usage.reasoning_tokens > 0);
-                    if had_text {
-                        empty_answer_continuations = 0;
+                        .is_some_and(|usage| usage.reasoning_tokens > 0)
+                        || !completion.reasoning.trim().is_empty();
+                    if discarded_tool_calls > 0 {
+                        // The response was trying to call a tool, but the cut
+                        // left every argument block unparseable. Do not turn the
+                        // step into a final answer: retry it with a failure
+                        // notice and a smaller, complete tool call so the
+                        // pending edit is not lost.
+                        silent_cut_continuations += 1;
+                        if answer_continuations < MAX_ANSWER_CONTINUATIONS
+                            && silent_cut_continuations < MAX_EMPTY_ANSWER_CONTINUATIONS
+                        {
+                            answer_continuations += 1;
+                            notices.push(format!(
+                                "The previous response hit the output token limit while writing \
+                                 tool call(s) ({discarded_tool_names}): {discarded_tool_calls} \
+                                 incomplete call(s) were discarded and none ran because their \
+                                 arguments were incomplete. Stop over-thinking and keep reasoning \
+                                 brief. Retry that step now as a smaller, complete tool call by \
+                                 splitting it into smaller pieces; do not just report the limit."
+                            ));
+                            continue;
+                        }
+                        if truncation_recoveries < MAX_TRUNCATION_RECOVERIES {
+                            truncation_recoveries += 1;
+                            completion.text.clear();
+                            notices.push(format!(
+                                "Recovery after repeated truncation failure: the previous attempts \
+                                 repeatedly failed at the output token limit while writing tool \
+                                 call(s) ({discarded_tool_names}), and the incomplete call(s) \
+                                 were discarded without running. Do not retry the same large call. \
+                                 Split the work into the smallest complete step: use a smaller \
+                                 apply_patch with fewer hunks/files, or one short edit/command \
+                                 call, keep reasoning brief, and emit one complete tool call now."
+                            ));
+                            continue;
+                        }
+                        completion.text.clear();
+                        completion.text.push_str(
+                            "\n\n…[the output token limit was reached while writing a tool call; \
+                             no complete tool call was executed]",
+                        );
+                    } else if !had_text {
+                        // No visible text and no tool call: the budget went to
+                        // hidden reasoning. This is not a truncated answer, so
+                        // do not tell the model to "write the final answer now"
+                        // — that makes a coding turn stop without editing. Ask
+                        // for the next concrete action, tools included.
+                        silent_cut_continuations += 1;
+                        if answer_continuations < MAX_ANSWER_CONTINUATIONS
+                            && silent_cut_continuations < MAX_EMPTY_ANSWER_CONTINUATIONS
+                        {
+                            answer_continuations += 1;
+                            notices.push(
+                                "Your previous attempt hit the output token limit before \
+                                 producing a visible response or a complete tool call. Stop \
+                                 over-thinking and keep reasoning brief. Take the next concrete \
+                                 step now: call the appropriate tool if work remains, otherwise \
+                                 write the final answer directly. Do not just report the limit."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        if truncation_recoveries < MAX_TRUNCATION_RECOVERIES {
+                            truncation_recoveries += 1;
+                            completion.text.clear();
+                            notices.push(
+                                "Recovery after repeated truncation failure: your previous attempts \
+                                 failed at the output token limit because the entire budget went \
+                                 to hidden reasoning, with no visible response or complete tool \
+                                 call. Stop reasoning in circles and split the task: take one \
+                                 small concrete step now, such as calling a narrow read/search \
+                                 tool or making a single small edit, then continue in the next \
+                                 round. Do not just report the limit."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        completion.text.clear();
+                        completion.text.push_str(
+                            "\n\n…[the output token limit was reached before any visible response \
+                             or tool call; the model spent its budget on reasoning]",
+                        );
                     } else {
-                        empty_answer_continuations += 1;
+                        truncated_answer.push_str(&completion.text);
+                        silent_cut_continuations = 0;
+                        if answer_continuations < MAX_ANSWER_CONTINUATIONS
+                            && silent_cut_continuations < MAX_EMPTY_ANSWER_CONTINUATIONS
+                        {
+                            answer_continuations += 1;
+                            notices.push(
+                                "Your previous reply was cut off by the output token limit. \
+                                 Continue from the exact point where it stopped: do not repeat \
+                                 or re-introduce what you already wrote, do not re-derive the \
+                                 plan, and keep any figure short enough to close."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        if truncation_recoveries < MAX_TRUNCATION_RECOVERIES {
+                            truncation_recoveries += 1;
+                            notices.push(
+                                "Recovery after repeated truncation failure: your previous reply \
+                                 kept failing at the output token limit before it could finish. \
+                                 Split the remaining work into small pieces: write one short \
+                                 continuation from the exact cut point now (closing any open \
+                                 block), do not repeat earlier text, and leave the rest for the \
+                                 next round or summarize what remains."
+                                    .to_string(),
+                            );
+                            continue;
+                        }
+                        // The fragment is already in `truncated_answer`; replace the
+                        // current round's text with the marker so the prepend below
+                        // does not duplicate it.
+                        completion.text.clear();
+                        completion.text.push_str(
+                            "\n\n…[reply truncated at the output token limit; ask again for the rest]",
+                        );
                     }
-                    if answer_continuations < MAX_ANSWER_CONTINUATIONS
-                        && empty_answer_continuations < MAX_EMPTY_ANSWER_CONTINUATIONS
-                    {
-                        answer_continuations += 1;
-                        notices.push(if had_text {
-                            "Your previous reply was cut off by the output token limit. Continue \
-                             from the exact point where it stopped: do not repeat or re-introduce \
-                             what you already wrote, do not re-derive the plan, and keep any figure \
-                             short enough to close."
-                                .to_string()
-                        } else {
-                            "Your previous attempts hit the output token limit before producing \
-                             an answer. Stop reasoning and write the final answer now: no further \
-                             analysis, no plan, lead with the result, and keep any figure short \
-                             enough to close."
-                                .to_string()
-                        });
-                        continue;
-                    }
-                    // The fragment is already in `truncated_answer`; replace the
-                    // current round's text with the marker so the prepend below
-                    // does not duplicate it.
-                    completion.text.clear();
-                    completion.text.push_str(
-                        "\n\n…[reply truncated at the output token limit; ask again for the rest]",
-                    );
                 }
                 if !truncated_answer.is_empty() {
                     completion.text = format!("{truncated_answer}{}", completion.text);

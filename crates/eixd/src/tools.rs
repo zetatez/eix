@@ -1469,6 +1469,23 @@ fn normalize_tool_arguments(tool: &str, object: &mut serde_json::Map<String, Val
 /// or executed. This is deliberately conservative: tool names only change
 /// when the original is unknown, unknown tools keep their arguments untouched
 /// except for JSON framing repair, and handlers still validate required fields.
+/// Whether a streamed call's raw arguments are syntactically complete, used to
+/// drop calls cut at the output-token limit before [`repair_tool_call`] can
+/// salvage an unfinished payload. `apply_patch` accepts raw patch text as a
+/// provider quirk, so it is complete only when both grammar sentinels survived.
+pub fn length_cut_arguments_complete(call: &ToolCall) -> bool {
+    if parse_arguments_loosely(&call.function.arguments).is_some() {
+        return true;
+    }
+    if canonical_tool_name(&call.function.name) == Some("apply_patch") {
+        let text = strip_heredoc(&call.function.arguments);
+        let lines: Vec<&str> = text.trim().lines().collect();
+        return lines.first().map(|line| line.trim()) == Some("*** Begin Patch")
+            && lines.last().map(|line| line.trim()) == Some("*** End Patch");
+    }
+    false
+}
+
 pub fn repair_tool_call(call: &mut ToolCall) {
     let canonical = canonical_tool_name(&call.function.name);
     let known = canonical.is_some();
@@ -7195,5 +7212,29 @@ mod tests {
         repair_tool_call(&mut call);
         let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
         assert_eq!(args, json!({"input": raw}));
+    }
+
+    #[test]
+    fn length_cut_rejects_truncated_tool_arguments_before_repair() {
+        let complete = test_call(
+            "apply_patch",
+            r#"{"patchText":"*** Begin Patch\n*** End Patch"}"#,
+        );
+        assert!(length_cut_arguments_complete(&complete));
+        let raw = test_call(
+            "apply_patch",
+            "*** Begin Patch\n*** Add File: a.txt\n+ok\n*** End Patch",
+        );
+        assert!(length_cut_arguments_complete(&raw));
+
+        let broken_json = test_call(
+            "apply_patch",
+            r#"{"patchText":"*** Begin Patch\n*** Add File"#,
+        );
+        assert!(!length_cut_arguments_complete(&broken_json));
+        let raw_cut = test_call("apply_patch", "*** Begin Patch\n*** Add File: a.txt\n+ok");
+        assert!(!length_cut_arguments_complete(&raw_cut));
+        let broken_exec = test_call("exec_command", r#"{"cmd":"rg foo"#);
+        assert!(!length_cut_arguments_complete(&broken_exec));
     }
 }
