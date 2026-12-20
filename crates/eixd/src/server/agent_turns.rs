@@ -17,33 +17,40 @@ fn rescue_effort(
     current: Option<&str>,
     silent_cut: bool,
 ) -> Option<&'static str> {
-    let target = if kind == eix_core::ProviderKind::OpenAi && silent_cut {
-        "none"
+    let target = if silent_cut {
+        match kind {
+            eix_core::ProviderKind::Anthropic | eix_core::ProviderKind::DeepSeek => "off",
+            eix_core::ProviderKind::OpenAi | eix_core::ProviderKind::Gemini => "none",
+        }
     } else {
         "low"
     };
-    let already_low = match current {
-        Some("none" | "off" | "minimal") => true,
-        Some("low") => target != "none",
+    let disabled = matches!(target, "none" | "off");
+    let already_gentle = match current {
+        Some("none" | "off") => true,
+        Some("minimal") => !disabled,
+        Some("low") => !disabled,
         _ => false,
     };
-    (!already_low).then_some(target)
+    (!already_gentle).then_some(target)
 }
 
 /// Ceiling for one rescue request's completion budget. Reasoning models share
 /// this budget with their hidden thinking; when a model barely misses the cap,
 /// doubling it lets the thought finish and emit the pending tool call instead
 /// of spending every retry on the same cut.
-const MAX_RESCUE_OUTPUT_TOKENS: u32 = 32_768;
+const MAX_RESCUE_OUTPUT_TOKENS: u32 = 65_536;
 
 /// Completion budget for a rescue request after silent reasoning cuts. The
-/// budget doubles for the first two cuts (up to 32k) and stays clamped by half
-/// the known context window so a small model never gets an invalid request.
+/// budget doubles for the first three cuts (up to 64k) and stays clamped by
+/// half the known context window so a small model never gets an invalid
+/// request. DeepSeek's default thinking budget is 64k; 32k can still cut a
+/// complex plan before it reaches a visible tool call.
 fn rescue_output_tokens(route: &eix_core::ModelRoute, silent_cuts: u32) -> u32 {
     if silent_cuts == 0 {
         return route.max_output_tokens;
     }
-    let scale = 1u32 << silent_cuts.min(2);
+    let scale = 1u32 << silent_cuts.min(3);
     let mut ceiling = MAX_RESCUE_OUTPUT_TOKENS;
     if let Some(context) = route.context_tokens {
         let context_ceiling = (context / 2).max(route.max_output_tokens as usize) as u32;
@@ -2059,6 +2066,16 @@ impl Daemon {
                 completion.tool_calls = kept;
                 discarded_tool_calls = before - completion.tool_calls.len();
             }
+            // Truncation budgets cover one consecutive failure episode, not
+            // the whole turn. A long coding turn hits the output limit here and
+            // there; keeping the counters after a normal answer or a kept tool
+            // call meant a much later reasoning-only cut saw zero attempts left
+            // and immediately wrote the opaque stop marker.
+            if !length_cut || !completion.tool_calls.is_empty() {
+                answer_continuations = 0;
+                silent_cut_continuations = 0;
+                truncation_recoveries = 0;
+            }
             let discarded_tool_names = if discarded_tool_names.is_empty() {
                 "unknown".to_string()
             } else {
@@ -3632,7 +3649,11 @@ mod tests {
         );
         assert_eq!(
             rescue_effort(ProviderKind::Gemini, Some("medium"), true),
-            Some("low")
+            Some("none")
+        );
+        assert_eq!(
+            rescue_effort(ProviderKind::DeepSeek, Some("high"), true),
+            Some("off")
         );
         // Already gentle routes stay untouched instead of being raised.
         assert_eq!(
@@ -3641,6 +3662,10 @@ mod tests {
         );
         assert_eq!(
             rescue_effort(ProviderKind::OpenAi, Some("minimal"), true),
+            Some("none")
+        );
+        assert_eq!(
+            rescue_effort(ProviderKind::OpenAi, Some("minimal"), false),
             None
         );
         assert_eq!(
@@ -3671,7 +3696,8 @@ mod tests {
         assert_eq!(rescue_output_tokens(&route, 0), 8_192);
         assert_eq!(rescue_output_tokens(&route, 1), 16_384);
         assert_eq!(rescue_output_tokens(&route, 2), 32_768);
-        assert_eq!(rescue_output_tokens(&route, 9), 32_768);
+        assert_eq!(rescue_output_tokens(&route, 3), 65_536);
+        assert_eq!(rescue_output_tokens(&route, 9), 65_536);
         // Small windows clamp the increase instead of creating an invalid cap.
         route.context_tokens = Some(16_000);
         assert_eq!(rescue_output_tokens(&route, 2), 8_192);

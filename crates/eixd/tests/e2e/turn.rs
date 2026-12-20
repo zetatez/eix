@@ -1352,6 +1352,123 @@ async fn daemon_stops_retrying_a_cut_answer_that_never_emits_text_body() -> anyh
 }
 
 #[tokio::test]
+async fn daemon_restarts_truncation_budget_after_a_recovered_step() -> anyhow::Result<()> {
+    run_test(
+        "daemon_restarts_truncation_budget_after_a_recovered_step",
+        daemon_restarts_truncation_budget_after_a_recovered_step_body(),
+    )
+    .await
+}
+
+async fn daemon_restarts_truncation_budget_after_a_recovered_step_body() -> anyhow::Result<()> {
+    let dir = temp_dir("long-turn-truncation-budget");
+    std::fs::create_dir_all(&dir)?;
+
+    let bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let mock = tokio::spawn(alternating_silent_cut_and_tool_provider(
+        listener,
+        Arc::clone(&bodies),
+    ));
+
+    let mut config = Config::default();
+    config.default_provider_mut().base_url = format!("http://{addr}/v1");
+    config.default_provider_mut().model = "mock-model".to_string();
+    config.default_provider_mut().api_key = None;
+    config.provider_runtime.timeout_secs = 30;
+    config.tools.sandbox = eix_core::SandboxMode::Off;
+    config.context.instructions_files = Vec::new();
+    config.context.workspace_summary = false;
+
+    let socket = dir.join("eix.sock");
+    let daemon = TempDaemon::spawn(
+        eixd::run(config, socket.clone(), dir.join("data")),
+        socket.clone(),
+    );
+    let mut client = connect(&socket).await?;
+    let created: SessionResult = client
+        .request(
+            "session.create",
+            json!({"name": "long-turn-budget", "cwd": dir}),
+        )
+        .await?;
+    let session_id = created.session.id.clone();
+    let submitted: SubmitResult = client
+        .request(
+            "prompt.submit",
+            json!({"session_id": session_id, "text": "work through six steps"}),
+        )
+        .await?;
+
+    loop {
+        let notification = client.next_notification().await?;
+        if notification.method == "turn.completed"
+            && notification.params["session_id"] == session_id.as_str()
+            && notification.params["turn_id"] == submitted.turn_id.as_str()
+        {
+            assert!(
+                notification.params["error"].is_null(),
+                "unexpected error: {}",
+                notification.params["error"]
+            );
+            break;
+        }
+    }
+
+    // Each of the six silent cuts is followed by a successful tool call, so
+    // every cut starts a fresh recovery episode. Keeping the whole-turn
+    // counters exhausted after the first two cuts used to substitute the
+    // opaque marker on the sixth cut and drop the final answer.
+    let requests = bodies.lock().await.clone();
+    assert_eq!(requests.len(), 13, "six cuts, six steps and a final answer");
+    assert!(!requests[2].contains("Recovery after repeated truncation failure"));
+    assert!(!requests[10].contains("Recovery after repeated truncation failure"));
+
+    let attached: AttachResult = client
+        .request("session.attach", json!({"session_id": session_id}))
+        .await?;
+    assert!(
+        attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::AssistantMessage)
+            .any(|event| event.payload["text"] == "done"),
+        "the turn finishes with the final answer"
+    );
+    assert!(
+        !attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::AssistantMessage)
+            .any(|event| event.payload["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("output token limit"))),
+        "a recovered earlier cut must not make a later cut end with a marker"
+    );
+    assert!(
+        attached
+            .events
+            .iter()
+            .filter(|event| event.kind == EventKind::ToolCall)
+            .count()
+            >= 6,
+        "all six recovered steps are executed"
+    );
+    for step in [2, 4, 6, 8, 10, 12] {
+        assert!(
+            dir.join(format!("step_{step}.txt")).exists(),
+            "step {step} was applied"
+        );
+    }
+
+    daemon.abort();
+    mock.abort();
+    let _ = tokio::fs::remove_dir_all(&dir).await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn daemon_recovers_from_a_repeated_silent_cut_with_a_split_prompt() -> anyhow::Result<()> {
     run_test(
         "daemon_recovers_from_a_repeated_silent_cut_with_a_split_prompt",

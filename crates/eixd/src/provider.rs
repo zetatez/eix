@@ -419,12 +419,27 @@ fn openai_body(
     });
     // OpenAI-compatible servers default to a small completion budget when none
     // is sent, which silently cuts a long tool call at `finish_reason:
-    // "length"`. Send the configured ceiling explicitly.
+    // "length"`. Send the configured ceiling explicitly. OpenAI's newer models
+    // use `max_completion_tokens`; vendor clones such as DeepSeek still read
+    // the older `max_tokens` spelling and silently ignore the newer one, which
+    // defeats every rescue escalation while every request cuts at the same cap.
     if max_output_tokens > 0 {
-        body["max_completion_tokens"] = json!(max_output_tokens);
+        if legacy_max_tokens_route(route) {
+            body["max_tokens"] = json!(max_output_tokens);
+        } else {
+            body["max_completion_tokens"] = json!(max_output_tokens);
+        }
     }
     if let Some(effort) = &route.reasoning_effort {
         body["reasoning_effort"] = json!(effort);
+        // DeepSeek's OpenAI-compatible API enables thinking by default and
+        // gives an explicit `thinking` object precedence over
+        // `reasoning_effort`. Sending it alongside the effort disables hidden
+        // reasoning even on gateways that map unknown effort levels back to
+        // their default.
+        if is_deepseek_model(&route.model) && effort_disables_reasoning(effort) {
+            body["thinking"] = json!({"type": "disabled"});
+        }
     }
     // Keep supported GPT-5/6 answers terse when the user did not ask for a
     // specific verbosity. Older/chat/image models reject the field, so only
@@ -461,25 +476,55 @@ fn supports_text_verbosity(route: &ModelRoute) -> bool {
         || model.starts_with("gpt-5-nano")
 }
 
+/// OpenAI-compatible clones whose measured model ids, or family, still expect
+/// the classic `max_tokens` field instead of OpenAI's newer spelling.
+fn legacy_max_tokens_route(route: &ModelRoute) -> bool {
+    is_deepseek_model(&route.model) || {
+        let lower = route.model.to_ascii_lowercase();
+        let model = lower.rsplit('/').next().unwrap_or(&lower);
+        model.starts_with("qwen")
+            || model.starts_with("qwq")
+            || model.starts_with("kimi")
+            || model.starts_with("glm")
+            || model.starts_with("chatglm")
+    }
+}
+
+fn is_deepseek_model(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("deepseek")
+}
+
+fn effort_disables_reasoning(effort: &str) -> bool {
+    matches!(effort.to_ascii_lowercase().as_str(), "none" | "off")
+}
+
 /// Rewrite `body` after a 400 that names a parameter we added. Returns true
 /// when the retry is worth sending, false when the error is unrelated.
 fn openai_relax_unsupported(body: &mut Value, error: &str) -> bool {
     let lowered = error.to_ascii_lowercase();
     let mut changed = false;
-    if lowered.contains("max_completion_tokens") {
-        if let Some(object) = body.as_object_mut() {
+    if let Some(object) = body.as_object_mut() {
+        let has_completion = object.contains_key("max_completion_tokens");
+        let has_legacy = object.contains_key("max_tokens");
+        if lowered.contains("max_completion_tokens") && has_completion {
             if let Some(tokens) = object.remove("max_completion_tokens") {
                 object.insert("max_tokens".into(), tokens);
+                changed = true;
+            }
+        } else if lowered.contains("max_tokens") && has_legacy {
+            if let Some(tokens) = object.remove("max_tokens") {
+                object.insert("max_completion_tokens".into(), tokens);
                 changed = true;
             }
         }
     }
     if lowered.contains("reasoning_effort") {
         if let Some(object) = body.as_object_mut() {
-            // Some gateways reject `none`/`minimal` even though they accept
-            // `low`. Step down to the mildest supported effort before dropping
-            // the field, because dropping it restores the model's default and
-            // can send a rescue request straight back into a reasoning cut.
+            // Some gateways reject `none`/`off`/`minimal` even though they
+            // accept `low`. Step down to the mildest supported effort before
+            // dropping the field, because dropping it restores the model's
+            // default and can send a rescue request straight back into a
+            // reasoning cut.
             let current = object
                 .get("reasoning_effort")
                 .and_then(Value::as_str)
@@ -489,6 +534,13 @@ fn openai_relax_unsupported(body: &mut Value, error: &str) -> bool {
                 object.insert("reasoning_effort".into(), json!("low"));
                 changed = true;
             } else if object.remove("reasoning_effort").is_some() {
+                changed = true;
+            }
+        }
+    }
+    if lowered.contains("thinking") {
+        if let Some(object) = body.as_object_mut() {
+            if object.remove("thinking").is_some() {
                 changed = true;
             }
         }
@@ -617,7 +669,7 @@ impl Provider {
         // or switch/remove it without failing the whole turn on a cosmetic
         // mismatch. Usually one retry is enough; a gateway that rejects several
         // optional fields gets each one relaxed in turn.
-        for _ in 0..3 {
+        for _ in 0..6 {
             match response {
                 Err(ProviderError::Api {
                     status: 400,
@@ -789,6 +841,24 @@ impl Provider {
         send_request(request, cancel).await
     }
 
+    async fn anthropic_request(
+        &self,
+        route: &ModelRoute,
+        body: &Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<reqwest::Response, ProviderError> {
+        let mut request = self
+            .client
+            .post(&route.endpoint)
+            .header(reqwest::header::ACCEPT, "text/event-stream")
+            .header("anthropic-version", "2023-06-01")
+            .json(body);
+        if let Some(secret) = self.auth_secret(route).await {
+            request = apply_auth(request, route.kind, secret);
+        }
+        send_request(request, cancel).await
+    }
+
     async fn stream_anthropic<F>(
         &self,
         messages: &[ChatMessage],
@@ -804,17 +874,33 @@ impl Provider {
             return Err(ProviderError::Cancelled);
         }
         let model = route.model.as_str();
-        let body = anthropic_body(messages, route, model, tools, route.max_output_tokens)?;
-        let mut request = self
-            .client
-            .post(&route.endpoint)
-            .header(reqwest::header::ACCEPT, "text/event-stream")
-            .header("anthropic-version", "2023-06-01")
-            .json(&body);
-        if let Some(secret) = self.auth_secret(route).await {
-            request = apply_auth(request, route.kind, secret);
+        let mut body = anthropic_body(messages, route, model, tools, route.max_output_tokens)?;
+        let mut response = self.anthropic_request(route, &body, cancel).await;
+        for _ in 0..3 {
+            match response {
+                Err(ProviderError::Api {
+                    status: 400,
+                    body: error,
+                    retry_after_secs,
+                }) => {
+                    if anthropic_relax_unsupported(&mut body, &error) {
+                        response = self.anthropic_request(route, &body, cancel).await;
+                    } else {
+                        response = Err(ProviderError::Api {
+                            status: 400,
+                            body: error,
+                            retry_after_secs,
+                        });
+                        break;
+                    }
+                }
+                other => {
+                    response = other;
+                    break;
+                }
+            }
         }
-        let response = send_request(request, cancel).await?;
+        let response = response?;
 
         let is_sse = response
             .headers()
@@ -1279,7 +1365,7 @@ fn anthropic_body(
     }
     if route.kind.deepseek_messages() {
         if let Some(effort) = route.reasoning_effort.as_deref() {
-            if effort == "off" {
+            if effort_disables_reasoning(effort) {
                 body["thinking"] = json!({"type": "disabled"});
             } else {
                 let effort = match effort {
@@ -1292,8 +1378,34 @@ fn anthropic_body(
                 body["output_config"] = json!({"effort": effort});
             }
         }
+    } else if route.kind == ProviderKind::Anthropic
+        && route
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(effort_disables_reasoning)
+    {
+        // Anthropic models with thinking enabled by default accept an explicit
+        // disabled block. Older models reject it; the request loop relaxes it.
+        body["thinking"] = json!({"type": "disabled"});
     }
     Ok(body)
+}
+
+/// Rewrite an Anthropic Messages body after a 400 that names an optional
+/// parameter we added, mirroring the OpenAI-compatible relaxation loop.
+fn anthropic_relax_unsupported(body: &mut Value, error: &str) -> bool {
+    let lowered = error.to_ascii_lowercase();
+    let Some(object) = body.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if lowered.contains("thinking") && object.remove("thinking").is_some() {
+        changed = true;
+    }
+    if lowered.contains("output_config") && object.remove("output_config").is_some() {
+        changed = true;
+    }
+    changed
 }
 
 /// Append blocks, merging consecutive messages with the same role. Anthropic
@@ -1719,9 +1831,14 @@ fn gemini_body(
             })).collect::<Vec<_>>()
         }]);
     }
-    if model.contains("2.5") || model.to_ascii_lowercase().contains("thinking") {
+    let lower_model = model.to_ascii_lowercase();
+    if model.contains("2.5")
+        || lower_model.contains("thinking")
+        || lower_model.starts_with("gemini-3")
+        || lower_model.contains("gemini-3")
+    {
         let budget = match reasoning_effort {
-            Some("none") => Some(0),
+            Some("none" | "off") => Some(0),
             Some("low") => Some(1_024),
             Some("high") => Some(8_192),
             Some("medium") | Some(_) => Some(4_096),
@@ -3150,6 +3267,90 @@ mod tests {
         let mut retry = body.clone();
         assert!(!openai_relax_unsupported(&mut retry, "invalid api key"));
         assert_eq!(retry, body);
+    }
+
+    #[test]
+    fn deepseek_clone_routes_use_max_tokens_and_disable_thinking_for_rescue() {
+        let messages = vec![ChatMessage::user("hello")];
+        let route = test_route(ProviderKind::OpenAi, "deepseek/deepseek-v4.1-flash");
+        let body = openai_body(&messages, &route, &[], 16_384).unwrap();
+        assert_eq!(body["max_tokens"], json!(16_384));
+        assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["reasoning_effort"], json!("high"));
+
+        // A rescue effort turns hidden thinking off with DeepSeek's own
+        // switch, alongside the effort hint for gateways that understand it.
+        let mut rescue_route = route.clone();
+        rescue_route.reasoning_effort = Some("none".into());
+        let rescue = openai_body(&messages, &rescue_route, &[], 32_768).unwrap();
+        assert_eq!(rescue["max_tokens"], json!(32_768));
+        assert_eq!(rescue["reasoning_effort"], json!("none"));
+        assert_eq!(rescue["thinking"], json!({"type": "disabled"}));
+
+        // A gateway that rejects `thinking` still keeps the lowered effort.
+        let mut retry = rescue.clone();
+        assert!(openai_relax_unsupported(
+            &mut retry,
+            "unknown parameter: thinking"
+        ));
+        assert!(retry.get("thinking").is_none());
+        assert_eq!(retry["reasoning_effort"], json!("none"));
+
+        // A strict gateway that rejects `none` steps down to `low` and leaves
+        // the thinking switch in place.
+        let mut retry = rescue.clone();
+        assert!(openai_relax_unsupported(
+            &mut retry,
+            "reasoning_effort none is not supported"
+        ));
+        assert_eq!(retry["reasoning_effort"], json!("low"));
+        assert_eq!(retry["thinking"], json!({"type": "disabled"}));
+
+        // A clone that only knows the modern spelling swaps in the other
+        // direction without losing the budget.
+        let mut retry = body.clone();
+        assert!(openai_relax_unsupported(
+            &mut retry,
+            "unsupported parameter: max_tokens"
+        ));
+        assert_eq!(retry["max_completion_tokens"], json!(16_384));
+        assert!(retry.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn native_rescue_disables_thinking_for_anthropic_deepseek_and_gemini() {
+        let messages = vec![ChatMessage::user("hi")];
+
+        let mut anthropic = test_route(ProviderKind::Anthropic, "claude-sonnet");
+        anthropic.reasoning_effort = Some("off".into());
+        let body = anthropic_body(&messages, &anthropic, "claude-sonnet", &[], 4096).unwrap();
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+
+        // Older Anthropic models reject the thinking block; relax it once.
+        let mut retry = body.clone();
+        assert!(anthropic_relax_unsupported(
+            &mut retry,
+            "thinking is not supported for this model"
+        ));
+        assert!(retry.get("thinking").is_none());
+
+        let mut deepseek = test_route(ProviderKind::DeepSeek, "deepseek-v4-flash");
+        deepseek.reasoning_effort = Some("off".into());
+        let body = anthropic_body(&messages, &deepseek, "deepseek-v4-flash", &[], 4096).unwrap();
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+        assert!(body.get("output_config").is_none());
+
+        let body = gemini_body(&messages, "gemini-2.5-pro", &[], 4096, Some("none")).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
+        let body = gemini_body(&messages, "gemini-3-pro", &[], 4096, Some("off")).unwrap();
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            json!(0)
+        );
     }
 
     #[test]

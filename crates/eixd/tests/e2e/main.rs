@@ -1306,6 +1306,55 @@ async fn reasoning_cut_then_recovery_tool_provider(
     }
 }
 
+/// Alternates silent reasoning cuts with successful tool calls before a final
+/// answer. Used to prove truncation counters cover one consecutive failure
+/// episode: earlier recovered cuts must not exhaust the budget for a later cut
+/// in the same long turn.
+async fn alternating_silent_cut_and_tool_provider(
+    listener: TcpListener,
+    bodies: Arc<Mutex<Vec<String>>>,
+) {
+    let turns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    loop {
+        let Ok((mut socket, _)) = listener.accept().await else {
+            return;
+        };
+        let bodies = Arc::clone(&bodies);
+        let turns = Arc::clone(&turns);
+        tokio::spawn(async move {
+            let Some(body) = read_http_body(&mut socket).await else {
+                return;
+            };
+            bodies.lock().await.push(body);
+            let n = turns.fetch_add(1, Ordering::SeqCst) + 1;
+            let events = if n >= 13 {
+                let chunk = json!({
+                    "model": "mock-length",
+                    "choices": [{"delta": {"content": "done"}, "finish_reason": "stop"}],
+                });
+                format!("data: {chunk}\n\ndata: [DONE]\n\n")
+            } else if n % 2 == 1 {
+                concat!(
+                    "data: {\"model\":\"mock-length\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking in circles\"},\"finish_reason\":\"length\"}]}\n\n",
+                    "data: {\"model\":\"mock-length\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8192,\"total_tokens\":8202,\"completion_tokens_details\":{\"reasoning_tokens\":8192}}}\n\n",
+                    "data: [DONE]\n\n",
+                )
+                .to_string()
+            } else {
+                let patch = format!(
+                    "*** Begin Patch\n*** Add File: step_{n}.txt\n+step {n}\n*** End Patch\n"
+                );
+                tool_call_event(
+                    json!({"patchText": patch}),
+                    "apply_patch",
+                    &format!("call_{n}"),
+                )
+            };
+            write_sse(&mut socket, &events).await;
+        });
+    }
+}
+
 /// Cuts the first response while it is writing a tool call, leaving invalid
 /// arguments, then retries the step as a complete tool call on the rescue
 /// prompt. The first failed call must not become a final assistant message.
