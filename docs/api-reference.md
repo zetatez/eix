@@ -514,6 +514,42 @@ curl -s -X POST "$EIX/api/v1/projects/$PROJECT_ID/coordinator" \
   -H "Authorization: Bearer $EIX_TOKEN"
 ```
 
+### `project.open`
+
+Resolve the project for a working directory and return its coordinator, creating both when missing. Scope: `submit`. Mutating.
+
+```bash
+curl -s "$EIX/rpc" \
+  -H "Authorization: Bearer $EIX_TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{"id":1,"jsonrpc":"2.0","method":"project.open","params":{"cwd":"string"}}'
+```
+
+**Parameters**
+
+| Field | Type | Required | Notes |
+| --- | --- | --- | --- |
+| `cwd` | string | yes | Any directory inside the workspace |
+
+**Response**
+
+```json
+{
+  "project": {
+    "id": "string",
+    "kind": "string",
+    "name": "string",
+    "root": "string"
+  },
+  "session": {
+    "cwd": "string",
+    "id": "string",
+    "name": "string",
+    "status": "string"
+  }
+}
+```
+
 ### `project.inbox`
 
 Pending approvals, staged writes and questions across a project. Scope: `read`. Read-only.

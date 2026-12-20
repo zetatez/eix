@@ -217,6 +217,19 @@ pub fn specs() -> Vec<MethodSpec> {
         )
         .rest("POST", "/api/v1/projects/{project_id}/coordinator", 200),
         d(
+            "project.open",
+            "Resolve the project for a working directory and return its coordinator, creating both when missing.",
+            obj(
+                &["cwd"],
+                json!({ "cwd": { "type": "string", "description": "Any directory inside the workspace" } }),
+            ),
+            obj(
+                &["project", "session"],
+                json!({ "project": project(), "session": session() }),
+            ),
+            P,
+        ),
+        d(
             "project.inbox",
             "Pending approvals, staged writes and questions across a project.",
             obj(
