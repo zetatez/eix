@@ -1,0 +1,11 @@
+# Append this block to ~/.config/eix/config.toml (after installing the files).
+#
+# `manifest` may be relative to the workspace, so an absolute path is safer
+# here. Capabilities in the manifest are the request; this grant can only
+# narrow them.
+
+[plugins.repo-guard]
+enabled = true
+manifest = "{env:HOME}/.config/eix/plugins/repo-guard/eix-plugin.toml"
+capabilities = ["tools", "hooks", "commands"]
+timeout_secs = 15

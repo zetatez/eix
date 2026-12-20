@@ -1,0 +1,7 @@
+# Cargo runs test binaries with these variables. The e2e suite drives a whole
+# daemon inside a debug build; the default 2 MiB thread stack overflows in the
+# lifecycle tests, which hold large futures (observed on Linux CI as SIGABRT,
+# "has overflowed its stack"). Keep the larger stack for every target so local
+# runs and CI agree.
+[env]
+RUST_MIN_STACK = "16777216"

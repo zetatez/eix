@@ -1,0 +1,490 @@
+//! Built-in theme palettes.
+//!
+//! Kept apart from `config.rs` so the configuration logic stays readable; the
+//! public path is still `eix_core::config::THEME_PRESETS` via a re-export.
+
+/// A built-in `[theme] preset` palette. `None` slots mean "use the color the
+/// consumer would use without any theme at all".
+pub struct ThemePreset {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub background: Option<&'static str>,
+    pub normal: Option<&'static str>,
+    pub comment: Option<&'static str>,
+    pub string: Option<&'static str>,
+    pub function: Option<&'static str>,
+    pub error: Option<&'static str>,
+    pub diff_add: Option<&'static str>,
+    pub diff_delete: Option<&'static str>,
+    pub panel: Option<&'static str>,
+    /// Faint alternate-row tint painted across the page. `None` leaves the
+    /// background flat.
+    pub stripe: Option<&'static str>,
+}
+
+impl ThemePreset {
+    pub fn slot(&self, name: &str) -> Option<&'static str> {
+        match name {
+            "background" => self.background,
+            "normal" => self.normal,
+            "comment" => self.comment,
+            "string" => self.string,
+            "function" => self.function,
+            "error" => self.error,
+            "diff_add" => self.diff_add,
+            "diff_delete" => self.diff_delete,
+            "panel" => self.panel,
+            "stripe" => self.stripe,
+            _ => None,
+        }
+    }
+}
+
+/// Every built-in preset. Names follow `<light|dark>-<scheme>` and resolve
+/// through [`theme_preset`]. This array keeps each scheme's light and dark
+/// variants adjacent; the `/colorscheme` picker groups all light palettes
+/// before dark ones and sorts each group by scheme name.
+pub static THEME_PRESETS: &[ThemePreset] = &[
+    ThemePreset {
+        name: "light-ayu",
+        description: "Ayu Light (readability adapted)",
+        // ayu-theme/ayu-colors themes/light.yaml; text accents are darkened
+        // for the TUI's small text while keeping the green/orange/red roles.
+        background: Some("#fcfcfc"),
+        normal: Some("#53575c"),
+        comment: Some("#6c727b"),
+        string: Some("#587600"),
+        function: Some("#996000"),
+        error: Some("#bf3434"),
+        diff_add: Some("#387b28"),
+        diff_delete: Some("#bf344b"),
+        panel: Some("#f3f4f6"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-ayu",
+        description: "Ayu Dark (readability adapted)",
+        // ayu-theme/ayu-colors themes/dark.yaml, not the Mirage variant.
+        // Comments are lifted so they remain readable on the dark page.
+        background: Some("#10141c"),
+        normal: Some("#bfbdb6"),
+        comment: Some("#858f9b"),
+        string: Some("#aad94c"),
+        function: Some("#ffb454"),
+        error: Some("#f07178"),
+        diff_add: Some("#70bf56"),
+        diff_delete: Some("#f26d78"),
+        panel: Some("#171b25"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-delek",
+        description: "Vim Delek",
+        background: Some("#ffffff"),
+        normal: Some("#000000"),
+        comment: Some("#ee0000"),
+        string: Some("#008700"),
+        function: Some("#008282"),
+        error: Some("#ea0000"),
+        diff_add: Some("#587d58"),
+        diff_delete: Some("#a854a8"),
+        panel: Some("#add8e6"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-desert",
+        description: "Vim Desert",
+        background: Some("#333333"),
+        normal: Some("#ffffff"),
+        comment: Some("#6dceeb"),
+        string: Some("#ffa0a0"),
+        function: Some("#89fb98"),
+        error: Some("#ff6f6f"),
+        diff_add: Some("#81a781"),
+        diff_delete: Some("#c48ac4"),
+        panel: Some("#666666"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-dracula",
+        description: "Dracula",
+        background: Some("#282a36"),
+        normal: Some("#f8f8f2"),
+        comment: Some("#8693b9"),
+        string: Some("#f1fa8c"),
+        function: Some("#50fa7b"),
+        error: Some("#ff5555"),
+        diff_add: Some("#50fa7b"),
+        diff_delete: Some("#ff5555"),
+        panel: Some("#44475a"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-eink",
+        description: "E-ink Paper",
+        // High-contrast ink on warm paper with only a trace of color, so the
+        // UI stays readable on grayscale panels and in bright ambient light.
+        background: Some("#f4f2ec"),
+        normal: Some("#23231f"),
+        comment: Some("#6f6c64"),
+        string: Some("#46574a"),
+        function: Some("#2c4657"),
+        error: Some("#8a3a30"),
+        diff_add: Some("#46574a"),
+        diff_delete: Some("#8a3a30"),
+        panel: Some("#e9e6dc"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-eix",
+        description: "eix Light",
+        // The house light palette: a paper-white page with near-black ink,
+        // muted sea-green literals and a clear blue for functions, so long
+        // English text and formulas read like print rather than a glowing
+        // syntax theme.
+        background: Some("#fcfdfd"),
+        normal: Some("#333333"),
+        comment: Some("#737373"),
+        string: Some("#497f43"),
+        function: Some("#1e66f5"),
+        error: Some("#e21b25"),
+        diff_add: Some("#497f43"),
+        diff_delete: Some("#e21b25"),
+        panel: Some("#ebeeef"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-eix",
+        description: "eix Dark",
+        // The same hue roles as `light-eix`, on a deep blue-grey page instead
+        // of white: paper-white ink, muted grey comments, and sea-green/blue/
+        // coral accents, with the blue lifted so every slot clears 4.5:1 on
+        // the page.
+        background: Some("#171b1c"),
+        normal: Some("#d8dad8"),
+        comment: Some("#99a09e"),
+        string: Some("#80b979"),
+        function: Some("#4480f7"),
+        error: Some("#ec5f66"),
+        diff_add: Some("#80b979"),
+        diff_delete: Some("#ec5f66"),
+        panel: Some("#202627"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-everforest",
+        description: "Everforest Light Medium (readability adapted)",
+        // sainnhe/everforest autoload/everforest.vim, medium backgrounds.
+        // Muted light accents are darkened without changing their hue roles.
+        background: Some("#fdf6e3"),
+        normal: Some("#4a555c"),
+        comment: Some("#606e5e"),
+        string: Some("#5c6b00"),
+        function: Some("#256b91"),
+        error: Some("#bc3937"),
+        diff_add: Some("#5c6b00"),
+        diff_delete: Some("#bc3937"),
+        panel: Some("#f4f0d9"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-everforest",
+        description: "Everforest Dark Medium",
+        background: Some("#2d353b"),
+        normal: Some("#d3c6aa"),
+        comment: Some("#9da9a0"),
+        string: Some("#a7c080"),
+        function: Some("#7fbbb3"),
+        error: Some("#e67e80"),
+        diff_add: Some("#a7c080"),
+        diff_delete: Some("#e67e80"),
+        panel: Some("#343f44"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-github",
+        description: "GitHub Light / Primer",
+        background: Some("#ffffff"),
+        normal: Some("#1f2328"),
+        comment: Some("#656d76"),
+        string: Some("#032f62"),
+        function: Some("#8250df"),
+        error: Some("#cf222e"),
+        diff_add: Some("#1a7f37"),
+        diff_delete: Some("#cf222e"),
+        panel: Some("#f6f8fa"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-github",
+        description: "GitHub Dark / Primer",
+        background: Some("#0d1117"),
+        normal: Some("#e6edf3"),
+        comment: Some("#8b949e"),
+        string: Some("#a5d6ff"),
+        function: Some("#d2a8ff"),
+        error: Some("#ff7b72"),
+        diff_add: Some("#3fb950"),
+        diff_delete: Some("#f85149"),
+        panel: Some("#161b22"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-gruvbox",
+        description: "Gruvbox Light (readability adapted)",
+        // morhetz/gruvbox colors/gruvbox.vim: bg0 #fbf1c7, fg1 #3c3836,
+        // gray #928374, green #79740e, blue #076678, red #9d0006.
+        // Comments and green sit just under 4.5:1 on the cream page, so both
+        // are darkened by one step; blue and red already pass.
+        background: Some("#fbf1c7"),
+        normal: Some("#3c3836"),
+        comment: Some("#73675b"),
+        string: Some("#706b0d"),
+        function: Some("#076678"),
+        error: Some("#9d0006"),
+        diff_add: Some("#706b0d"),
+        diff_delete: Some("#9d0006"),
+        panel: Some("#ebdbb2"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-gruvbox",
+        description: "Gruvbox Dark",
+        background: Some("#282828"),
+        normal: Some("#ebdbb2"),
+        comment: Some("#9c8f81"),
+        string: Some("#b8bb26"),
+        function: Some("#fabd2f"),
+        error: Some("#fb5a46"),
+        diff_add: Some("#98971a"),
+        diff_delete: Some("#e96863"),
+        panel: Some("#3c3836"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-modus",
+        description: "Modus Operandi",
+        // protesilaos/modus-themes modus-themes.el, standard palettes.
+        background: Some("#ffffff"),
+        normal: Some("#000000"),
+        comment: Some("#595959"),
+        string: Some("#006800"),
+        function: Some("#0031a9"),
+        error: Some("#a60000"),
+        diff_add: Some("#316500"),
+        diff_delete: Some("#a60000"),
+        panel: Some("#f2f2f2"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-modus",
+        description: "Modus Vivendi",
+        background: Some("#000000"),
+        normal: Some("#ffffff"),
+        comment: Some("#989898"),
+        string: Some("#44bc44"),
+        function: Some("#2fafff"),
+        error: Some("#ff5f59"),
+        diff_add: Some("#70b900"),
+        diff_delete: Some("#ff5f59"),
+        panel: Some("#1e1e1e"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-monokai",
+        description: "Sublime Text Monokai",
+        background: Some("#272822"),
+        normal: Some("#f8f8f2"),
+        comment: Some("#95917b"),
+        string: Some("#e6db74"),
+        function: Some("#66d9ef"),
+        error: Some("#fa508d"),
+        diff_add: Some("#a6e22e"),
+        diff_delete: Some("#fa508d"),
+        panel: Some("#3e3d32"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-ocean",
+        description: "Ocean (sunlit swell, sea foam)",
+        // Sun on open water: the page is sea foam, the body text is the deep
+        // water below it, and strings and functions are the two blues a wave
+        // shows as it turns over. Errors keep a coral edge. Flat by design:
+        // the swell belongs in the colors, not in ruled rows.
+        background: Some("#eef8fb"),
+        normal: Some("#16414f"),
+        comment: Some("#3f6b79"),
+        string: Some("#0b6b84"),
+        function: Some("#1b5a8c"),
+        error: Some("#a8483a"),
+        diff_add: Some("#11705a"),
+        diff_delete: Some("#a8483a"),
+        panel: Some("#ffffff"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-ocean",
+        description: "Ocean (night swell, luminous foam)",
+        // The same water after dark: the page drops to the deep, the body
+        // text becomes breaking foam, and strings and functions carry the lit
+        // face of the wave. Foam stays just short of pure white so it glows
+        // without burning into the terminal. Flat like its sibling.
+        background: Some("#04161d"),
+        normal: Some("#cfeff5"),
+        comment: Some("#8cb4bd"),
+        string: Some("#7ee6f0"),
+        function: Some("#5ac8f5"),
+        error: Some("#ff9e8a"),
+        diff_add: Some("#7ff0c8"),
+        diff_delete: Some("#ff9e8a"),
+        panel: Some("#0b2831"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-papercolor",
+        description: "PaperColor Light (readability adapted)",
+        // NLKNguyen/papercolor-theme colors/PaperColor.vim, default light.
+        // Darken grey comments and green text for the light paper background.
+        background: Some("#eeeeee"),
+        normal: Some("#444444"),
+        comment: Some("#6c6c6c"),
+        string: Some("#4f7100"),
+        function: Some("#005f87"),
+        error: Some("#af0000"),
+        diff_add: Some("#007000"),
+        diff_delete: Some("#af0000"),
+        panel: Some("#e4e4e4"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-peachpuff",
+        description: "Vim PeachPuff (readability adapted)",
+        // Vim's $VIMRUNTIME/colors/peachpuff.vim with X11 names: Normal is
+        // Black on PeachPuff #ffdab9, Comment #406090, Constant #c00058,
+        // Identifier #2e8b57, Statement #a52a2a.
+        // SeaGreen is only 3.2:1 on the peach page, so it is darkened one step
+        // to #23704a; the other accents already clear 4.5:1 unchanged.
+        background: Some("#ffdab9"),
+        normal: Some("#000000"),
+        comment: Some("#406090"),
+        string: Some("#c00058"),
+        function: Some("#23704a"),
+        error: Some("#a52a2a"),
+        diff_add: Some("#23704a"),
+        diff_delete: Some("#a52a2a"),
+        panel: Some("#ffe4c4"),
+        // The peach page stays flat: no alternate-row rule.
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-ron",
+        description: "Vim Ron",
+        background: Some("#000000"),
+        normal: Some("#00ffff"),
+        comment: Some("#00ff00"),
+        string: Some("#00ffff"),
+        function: Some("#ffff00"),
+        error: Some("#ff0000"),
+        diff_add: Some("#5f875f"),
+        diff_delete: Some("#af5faf"),
+        panel: Some("#444444"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-rose-pine",
+        description: "Rosé Pine Dawn",
+        background: Some("#faf4ed"),
+        normal: Some("#464261"),
+        comment: Some("#716b81"),
+        string: Some("#9c6110"),
+        function: Some("#286983"),
+        error: Some("#aa526b"),
+        diff_add: Some("#44757e"),
+        diff_delete: Some("#aa526b"),
+        panel: Some("#f2e9e1"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-sixteen",
+        description: "Sublime Text Sixteen",
+        // Sublime's Sixteen: a white canvas with grey ink and Chris Kempson's
+        // base16 accents. Values come from the shipped
+        // Sixteen.sublime-color-scheme variables.
+        background: Some("#ffffff"),
+        normal: Some("#545454"),
+        comment: Some("#747474"),
+        string: Some("#667c2a"),
+        function: Some("#2178bc"),
+        error: Some("#d2322d"),
+        diff_add: Some("#667c2a"),
+        diff_delete: Some("#d2322d"),
+        panel: Some("#ededed"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "light-solarized",
+        description: "Solarized Light (readability adapted)",
+        // ethanschoonover/solarized: base3 #fdf6e3 page, base01 #586e75 ink,
+        // base1 #93a1a1 comments, green #859900, blue #268bd2, red #dc322f,
+        // base2 #eee8d5 panels. Solarized's own ratios are tuned for base00
+        // text; on base3 the comment and accent hues fall short, so each is
+        // darkened just enough to reach 4.5:1 while keeping its hue.
+        background: Some("#fdf6e3"),
+        normal: Some("#45565c"),
+        comment: Some("#646d6d"),
+        string: Some("#647300"),
+        function: Some("#1f71aa"),
+        error: Some("#cc2e2b"),
+        diff_add: Some("#647300"),
+        diff_delete: Some("#cc2e2b"),
+        panel: Some("#eee8d5"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-solarized",
+        description: "Solarized Dark",
+        background: Some("#002b36"),
+        normal: Some("#a8b4b6"),
+        comment: Some("#7b949b"),
+        string: Some("#2aa198"),
+        function: Some("#3496da"),
+        error: Some("#e56966"),
+        diff_add: Some("#859900"),
+        diff_delete: Some("#e56966"),
+        panel: Some("#073642"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-vesper",
+        description: "Vesper (readability adapted)",
+        // raunofreiberg/vesper themes/Vesper-dark-color-theme.json.
+        // Use opaque, readable comments instead of the upstream alpha color.
+        background: Some("#101010"),
+        normal: Some("#ffffff"),
+        comment: Some("#8b8b8b"),
+        string: Some("#99ffe4"),
+        function: Some("#ffc799"),
+        error: Some("#ff8080"),
+        diff_add: Some("#99ffe4"),
+        diff_delete: Some("#ff8080"),
+        panel: Some("#1c1c1c"),
+        stripe: None,
+    },
+    ThemePreset {
+        name: "dark-zenwritten",
+        description: "Zenwritten Dark (readability adapted)",
+        // mcchrish/zenbones.nvim extras/kitty/zenwritten_dark.conf.
+        // Keep syntax monochrome; reserve the terminal palette's hues for
+        // errors and diff text, with a quiet grey panel and readable comments.
+        background: Some("#191919"),
+        normal: Some("#bbbbbb"),
+        comment: Some("#8e8e8e"),
+        string: Some("#bbbbbb"),
+        function: Some("#c9c9c9"),
+        error: Some("#de6e7c"),
+        diff_add: Some("#819b69"),
+        diff_delete: Some("#de6e7c"),
+        panel: Some("#303030"),
+        stripe: None,
+    },
+];

@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+# A new push to the same PR or branch supersedes the run in flight. Without
+# this, each push paid for a second full workspace build while the previous
+# one was still going.
+concurrency:
+  group: ci-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy
+          override: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+
+  distro:
+    name: Distribution compatibility
+    # Build on the oldest glibc we support. Rust emits hard DT_VERNEED entries
+    # for weak libc symbols (pidfd_spawnp, pidfd_getpid), so a newer build host
+    # silently raises the runtime floor above the distributions listed in the
+    # README. Keep this pinned to ubuntu-22.04 (glibc 2.35).
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          # `rust-toolchain.toml` pins the version the project develops with;
+          # CI restates it here so a bump is a deliberate commit.
+          override: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: distro
+      - name: Install packaging tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends rpm
+      - name: Build release binaries and Linux packages
+        run: make dist-linux
+      - name: Smoke-test on supported distributions
+        run: scripts/compat.sh target/release
+
+  math:
+    name: Math rendering
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          # `rust-toolchain.toml` pins the version the project develops with;
+          # CI restates it here so a bump is a deliberate commit.
+          override: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: math
+      - name: Install TeX and poppler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            texlive-latex-base texlive-latex-recommended \
+            texlive-latex-extra texlive-science texlive-fonts-recommended \
+            texlive-fonts-extra texlive-xetex texlive-lang-chinese \
+            texlive-pictures dvipng poppler-utils fonts-noto-cjk
+      - name: Test LaTeX pipeline
+        env:
+          EIX_REQUIRE_TEX: "1"
+        run: cargo test -p eix-tui math_image
+
+  android:
+    name: Android target
+    timeout-minutes: 45
+    # `tui/math_image.rs` and `tui/math_image_android.rs` are picked by
+    # `cfg(target_os)`, so a Linux-only CI never compiles the module Termux
+    # actually builds. Shared callers construct `Pending` literals and call
+    # every entry point, so this job fails the moment the stub drifts.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          targets: aarch64-linux-android
+          override: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+      - name: Check the Android build
+        # `ring` builds C for the target, so the check needs an NDK toolchain
+        # even though nothing is linked. The runner image ships one.
+        run: |
+          bin="${ANDROID_NDK_LATEST_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="${bin}/aarch64-linux-android21-clang"
+          export AR_aarch64_linux_android="${bin}/llvm-ar"
+          cargo check -p eix-tui --target aarch64-linux-android
+
+  macos:
+    name: macOS test
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          # `rust-toolchain.toml` pins the version the project develops with;
+          # CI restates it here so a bump is a deliberate commit.
+          override: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace
+
+  msrv:
+    name: MSRV 1.90
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.90.0
+        with:
+          # `rust-toolchain.toml` pins the dev version, so the MSRV job has to
+          # insist on 1.90 explicitly or rustup would silently use the pin.
+          override: true
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: msrv
+      - name: Check
+        run: cargo check --workspace --all-targets
+
+  evals:
+    name: Eval harness (offline)
+    timeout-minutes: 15
+    # Running the benchmark needs provider credentials. Validate the scoring
+    # math and every task definition here so a broken suite cannot reach a
+    # paid run.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Scoring math
+        run: python3 evals/agent/test_score.py
+      - name: Task definitions
+        run: python3 evals/agent/test_tasks.py

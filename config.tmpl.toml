@@ -1,0 +1,803 @@
+# eix configuration (TOML)
+#
+# Global:  ~/.config/eix/config.toml
+# Project: <ancestor>/.eix/config.toml (nearest wins; tighten-only)
+# Placeholders: {env:NAME}, {file:path} (global/explicit layers only)
+#
+# Root keys (no table) must stay above the first [table].
+# formatter_defaults = true
+
+# --- Remote ----------------------------------------------------------------
+# Both listeners are off until you name an address. The TCP listener is
+# plaintext and every client must present `token`, so keep it behind an SSH
+# tunnel or a TLS proxy and use a long random token.
+#
+# Uncomment all three lines together: a listener with an empty token is
+# rejected at startup, and a `{env:...}` placeholder that names an unset
+# variable fails to load. Export EIX_REMOTE_TOKEN in the environment that
+# starts eixd before enabling the block.
+# [server]
+# tcp = "0.0.0.0:7420"
+# http = "127.0.0.1:7421"
+# token = "{env:EIX_REMOTE_TOKEN}"
+# remote_full = false   # true lets an authenticated remote client use full mode
+
+# --- Providers --------------------------------------------------------------
+# The table key is the model prefix. Exactly one provider sets default = true.
+
+[providers.llmgate]
+default = true
+base_url = "http://127.0.0.1:3210/v1"
+model = "deepseek/deepseek-v4.1-flash"
+api_key = ""
+# api_key_env = "LLMGATE_API_KEY"
+# name = "LLM Gate"
+
+# OpenAI-compatible endpoints.
+# [providers.openai]
+# name = "OpenAI"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-4o-mini"
+# api_key_env = "OPENAI_API_KEY"
+
+# [providers.deepseek]
+# base_url = "https://api.deepseek.com"
+# model = "deepseek-chat"
+# api_key_env = "DEEPSEEK_API_KEY"
+
+# DeepSeek native Messages protocol: signed thinking replay, effort control
+# (off/low/high/max), in-history prompt updates, and cache-token accounting.
+# [providers.deepseek-native]
+# kind = "deepseek"
+# base_url = "https://api.deepseek.com/anthropic"
+# model = "deepseek-v4-flash"
+# api_key_env = "DEEPSEEK_API_KEY"
+
+# [providers.openrouter]
+# base_url = "https://openrouter.ai/api/v1"
+# model = "anthropic/claude-sonnet-4"
+# api_key_env = "OPENROUTER_API_KEY"
+# variants = ["low", "medium", "high"]   # reasoning levels offered in /model
+
+# [providers.groq]
+# base_url = "https://api.groq.com/openai/v1"
+# model = "llama-3.3-70b-versatile"
+# api_key_env = "GROQ_API_KEY"
+
+# [providers.xai]
+# base_url = "https://api.x.ai/v1"
+# model = "grok-3"
+# api_key_env = "XAI_API_KEY"
+
+# [providers.ollama]                 # local, no key
+# base_url = "http://localhost:11434/v1"
+# model = "qwen2.5-coder:7b"
+
+# Other OpenAI-compatible hosts. `eix provider presets` lists them all.
+# [providers.moonshot]
+# base_url = "https://api.moonshot.cn/v1"
+# model = "kimi-k2-0905-preview"
+# api_key_env = "MOONSHOT_API_KEY"
+
+# [providers.zhipu]
+# base_url = "https://open.bigmodel.cn/api/paas/v4"
+# model = "glm-4.6"
+# api_key_env = "ZHIPU_API_KEY"
+
+# [providers.dashscope]              # Qwen
+# base_url = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+# model = "qwen-max"
+# api_key_env = "DASHSCOPE_API_KEY"
+
+# [providers.mistral]
+# base_url = "https://api.mistral.ai/v1"
+# model = "mistral-large-latest"
+# api_key_env = "MISTRAL_API_KEY"
+
+# Native protocols. `kind` is inferred from a well-known base_url, so these
+# work without it; spell it out for a proxy that hides the vendor host.
+# [providers.anthropic]
+# base_url = "https://api.anthropic.com"
+# model = "claude-sonnet-4"
+# api_key_env = "ANTHROPIC_API_KEY"
+
+# [providers.gemini]
+# base_url = "https://generativelanguage.googleapis.com/v1beta"
+# model = "gemini-2.5-pro"
+# api_key_env = "GEMINI_API_KEY"
+
+# Catalogue filters for `/model`. Patterns are case-insensitive substrings;
+# `*` matches any run of characters. `include_models` (when non-empty) overrides
+# the built-in chat-model filter, and `exclude_models` always wins.
+# include_models = ["gpt-5*"]
+# exclude_models = ["embed", "whisper", "tts", "dall-e", "moderation"]
+
+# Browser login (`eix auth login <name>`) instead of an API key.
+# [providers.anthropic.oauth]
+# authorization_endpoint = "https://provider.example/authorize"
+# token_endpoint = "https://provider.example/token"
+# client_id = "eix"
+# client_secret = ""                 # optional
+# scopes = ["openid", "offline_access"]
+# redirect_uri = "http://127.0.0.1:8765/callback"   # optional
+# extra_authorize_params = {}
+# extra_token_params = {}
+
+# --- Runtime ----------------------------------------------------------------
+[provider_runtime]
+timeout_secs = 300
+retry_attempts = 8
+retry_base_ms = 250
+retry_max_secs = 20
+retry_window_secs = 180          # keep auto-recovering transient failures for 3 min
+max_output_tokens = 8192         # required by Anthropic / Gemini; per-model
+                                 # [[models]] max_output_tokens overrides it
+# context_tokens = 128000
+# system_prompt = "You are eix..."
+# prompt_profile = "concise"         # default | concise
+# persistent_mode = true             # schedules / heartbeats only
+
+# --- Models -----------------------------------------------------------------
+# Extra choices for `/model`; `provider` reuses its endpoint and key.
+
+# [[models]]
+# id = "openrouter/gpt-5"
+# provider = "openrouter"
+# model = "openai/gpt-5"
+# name = "GPT-5"
+# variants = ["low", "medium", "high"]
+# input_cost = 1.25                  # USD / 1M tokens
+# output_cost = 10.0
+# context_tokens = 400000
+# max_output_tokens = 16384           # overrides provider_runtime for this model
+
+# [[models]]
+# id = "anthropic-fast"
+# provider = "anthropic"
+# kind = "anthropic"
+# model = "claude-haiku-4"
+# context_tokens = 200000
+# max_output_tokens = 32768
+
+# Per-role defaults: execute | plan.
+# `execute` is shared by normal turns and exploration sub-agents. `plan`
+# affects Plan mode, and when it differs from `execute` it also runs a
+# read-only planning pass on complex prompts before the executor takes over.
+# Both fall back to the session's /model pin, then `execute`.
+# [model_roles]
+# plan = "openrouter/gpt-5"
+# execute = "ollama/qwen2.5-coder:7b"
+
+# --- Tools ------------------------------------------------------------------
+[tools]
+auto_apply_workspace_edits = true
+max_output_bytes = 20000
+command_timeout_secs = 60
+max_parallel_subagents = 32          # 2/4/8/16/32/64/128/256
+sandbox = "auto"                     # auto | required | off
+approval = "auto"                    # auto | ask | deny; ask keeps a card even in full mode
+# Approval reviewer for unruled asks in auto mode. It can only turn `ask`
+# into `allow`; timeouts, parse errors, and low confidence keep the card.
+review = "enforce"                   # off | shadow | enforce
+# review_model = "openrouter/gpt-5"  # default: the session's execute model
+review_timeout_secs = 8
+review_min_confidence = 0.8
+review_max_context_chars = 12000
+# Let sandboxed commands reach the network. On by default; the namespace stays
+# isolated from the host, and deny rules plus the secret guard still apply.
+# Set false to run with no outbound connectivity (`--unshare-net`).
+sandbox_network = true
+snapshots = true
+# Rollback snapshots: kept per session, byte cap for one capture, and the
+# whole-store budget that drops the oldest first. A capture past its cap is
+# marked incomplete, so `undo` restores only what it copied.
+snapshot_keep = 16
+snapshot_max_mb = 128
+snapshot_store_mb = 8192
+# sandbox_read_paths = ["~/.cargo", "~/.rustup", "~/.cache", "~/.npm"]
+# sandbox_writable_roots = ["../shared"]
+# sandbox_protected_paths = [".git", ".eix", ".agents", ".codex", ".aws", ".ssh"]
+# Glob patterns masked and made unreadable inside the sandbox (applied after every
+# bind, including read-only ones). Relative globs resolve against the workspace.
+# sandbox_deny_globs = ["**/.env", "secrets/**"]
+# env_deny = ["*_KEY", "*_SECRET", "*_TOKEN", "*_PASSWORD"]
+# external_directory = ["/tmp/shared", "~/.cache/eix/**"]
+# network_allow = ["docs.rs", "*.github.com"]   # empty = unrestricted web
+
+# Rules: deny wins, then the most specific ask / allow / sandbox.
+# [[tools.rules]]
+# id = "git-status"
+# tool = "exec_command"
+# command = ["git", "status"]
+# executable_paths = ["/usr/bin/git", "~/.local/bin/git"]  # path-qualified only
+# justification = "read-only repository status"
+# match = ["git status", "/usr/bin/git status --short"]     # load-time self-test
+# not_match = ["git push", "/tmp/git status"]
+# action = "allow"
+
+# [[tools.rules]]
+# id = "deny-rm"
+# tool = "exec_command"
+# command_regex = "^rm "
+# justification = "destructive command"
+# action = "deny"
+
+# [[tools.rules]]
+# id = "cargo-test-sandbox"
+# tool = "exec_command"
+# command = ["cargo", "test"]
+# action = "sandbox"
+
+# [[tools.rules]]
+# id = "review-src"
+# tool = "apply_patch"
+# path = "src/**"
+# action = "ask"
+
+# --- Hooks ------------------------------------------------------------------
+# Lightweight executable hooks declared by the trusted config (project layers
+# cannot add them). The command receives one JSON line on stdin and may print
+# one JSON object on stdout, using the same vocabulary as a plugin hook at that
+# point. Points: tool.before, tool.after, prompt.build, turn.start, turn.stop,
+# turn.end, compact.before, compact.after, session.start, agent.spawn,
+# agent.complete, goal.complete.
+# [[hooks]]
+# point = "turn.start"
+# command = "/home/me/bin/notify-turn"
+# args = ["--quiet"]
+# priority = 100            # lower runs first
+# timeout_ms = 10000
+# on_error = "allow"        # allow | deny | ignore
+
+# [[tools.rules]]
+# id = "docs-web"
+# tool = "web_fetch"
+# path = "https://docs.rs/**"
+# action = "allow"
+
+# --- Integration / Worktrees ------------------------------------------------
+[integration]
+enabled = true                       # false: stop the whole queue
+auto_ready = false                   # true: mark idle sessions ready
+idle_secs = 300                      # inactivity before auto_ready fires
+auto_commit = true                   # commit dirty worktree on ready
+test = "auto"                        # or a command, e.g. "cargo nextest run"
+timeout_secs = 1800                  # wall-clock limit per test run
+pull_base = true                     # fetch + pull --ff-only before rebase
+push = false                         # push the base branch after fast-forward
+retry_max_secs = 300                 # max backoff between transient retries
+notify_after = 3                     # alert after N consecutive failures; 0 = off
+pause_after = 0                      # pause after N failures; 0 = never
+conflict_repair = true               # let the agent repair conflicts/test failures
+
+[worktree]
+# eix never creates or switches a branch on its own. A worktree exists only
+# when you ask for one with `--worktree`, `/new-worktree`, or
+# `session.worktree.create`; this sets the base branch those start from.
+base = "auto"                        # or "main"
+
+[projects]
+# Cancel a task whose worker turn runs longer than this. 0 (the default) leaves
+# long builds alone; the coordinator is told when a task is cancelled.
+task_timeout_secs = 0
+# Re-queue tasks that were running when the daemon died, so a restart does not
+# lose dispatched work. `false` marks them interrupted instead and leaves the
+# decision to the coordinator.
+resume_on_restart = true
+# How many restarts may re-queue the same task before it is marked failed. Kept
+# small so a task that keeps killing the daemon cannot loop forever.
+max_resume_attempts = 1
+# Permission mode for new sessions and tasks. `full` is the built-in default:
+# unruled asks run, external writes are allowed, and build commands fall back to
+# unsandboxed execution. There is no key to set it here; set it per session with
+# `eix mode <chat|plan|build|auto|full>` (or `/mode` in the TUI), or per task by
+# passing `mode` to `spawn_task` / `task.create`. A dispatched task inherits the
+# coordinator's mode and may narrow it, never widen it. Existing sessions keep
+# the mode they already had.
+
+# --- Session naming ---------------------------------------------------------
+[session]
+# Re-generate a session's name as the work moves on. The first conversation
+# always names the session, whatever this says; this only controls the periodic
+# re-names that stop a stale title. `false` keeps the first-turn name.
+auto_rename = true
+# Turns between re-names, counted per session from its last rename and persisted
+# across restarts. 0 disables the periodic rename, like `auto_rename = false`.
+every_turns = 5
+
+# [integration.repos."/home/me/project"]
+# base = "main"
+# test = "cargo test"
+# timeout_secs = 600
+# pull_base = false
+
+# --- Notifications ----------------------------------------------------------
+# [notifications]
+# bell = false
+# command = 'notify-send eix "$EIX_SESSION_NAME: $EIX_STATUS"'
+# cooldown_secs = 10
+
+# --- Context ----------------------------------------------------------------
+[context]
+# 0 = fill the model window minus reserve_tokens. Without a known window it
+# starts at 32000 and learns the route's real budget from successful requests
+# (one 1.5x step at a time) and context-length errors; the learned value is
+# cached in <data>/model_limits.json. Set an explicit value to cap large
+# models; anything below 128000 is raised to 128000, because a smaller request
+# cannot hold the system prompt, the instruction files and one tool round.
+budget_tokens = 0
+# Fixed headroom for the completion and estimate error. The reserve is raised
+# when provider_runtime.max_output_tokens needs more and is capped at half of
+# very small windows.
+reserve_tokens = 16384
+auto_compact = true
+# 0.85 (the default) compacts before the request reaches the budget
+# (window - reserve), so most work runs as a background summary instead of
+# last-minute trimming. Lower values compact earlier.
+auto_compact_threshold = 0.85
+# Recent tokens kept verbatim beside the summary. 0 follows the window: an
+# eighth of the budget, floored at 16000 and capped at 24000, close to
+# Codex's ~20k recent-message retention. Set a number to pin it.
+auto_compact_keep_tokens = 0
+# Per-result tool-output cap in the provider view. 0 follows the window: a
+# sixty-fourth of the budget, between 4000 and 16000.
+tool_output_tokens = 0
+image_tokens = 1024
+max_tool_schema_tokens = 12000
+instructions_files = ["AGENTS.md"]
+workspace_summary = true
+
+# --- Memory -----------------------------------------------------------------
+# Cross-session notes the `memory` tool writes, one set per repository: the key
+# is the git root, so subdirectories and linked worktrees share the main
+# checkout's notes, while a directory outside git keeps its own. The file lives
+# at <data>/memory/<hash>.md and is injected into every request.
+# [memory]
+# The tool refuses an oversized write; a file edited past this cap by hand is
+# injected truncated with an explicit notice.
+# max_chars = 6000
+
+# --- Compatibility ----------------------------------------------------------
+# Load other harnesses' global/project resources; project layers can only
+# turn these off.
+[compations]
+claude_code = false                  # ~/.claude + .claude
+opencode = false                     # ~/.config/opencode + .opencode
+codex_cli = false                    # $CODEX_HOME + .codex
+gemini_cli = false                   # ~/.gemini + .gemini
+pi = false                           # $PI_CODING_AGENT_DIR + .pi
+
+# --- Plugins ----------------------------------------------------------------
+# Trusted child processes (not OS-sandboxed); global config only.
+
+# [plugins.echo]
+# enabled = true
+# lazy = false                 # defer startup until plugin.start / /plugins start
+# manifest = "examples/plugins/echo/eix-plugin.toml"
+# capabilities = ["tools", "commands"]
+# timeout_secs = 30
+# require_signature = false    # refuse unsigned packages / manifests without [package]
+# sandbox = false              # Linux: no_new_privs + rlimits + Landlock (opt-in)
+# allowed_tools = ["word_*"]
+# denied_tools = ["remember"]
+#
+# Capability-scoped allowlists are empty by default and deny everything.
+# network_allow accepts exact hosts or one leading `*.` wildcard.
+# network_allow = ["api.example.com", "*.example-cdn.com"]
+# secrets lists environment variable names readable through host.secrets.get.
+# secrets = ["ECHO_TOKEN"]
+# rpc_allow lists other plugins callable through host.rpc.call; "*" allows all.
+# rpc_allow = ["other-plugin"]
+#
+# [plugins.echo.settings]
+# repo = "acme"
+
+# No manifest: run the command directly.
+# [plugins.local]
+# command = "python3"
+# args = ["plugin.py"]
+# env = { LOG_LEVEL = "debug" }
+# cwd = "plugins"
+
+# --- Images -----------------------------------------------------------------
+# [images]
+# max_prompt_images = 4
+# max_image_bytes = 8388608
+# retention_days = 30
+# max_store_bytes = 2147483648
+# Share of the pane width an image thumbnail may take (0 < r <= 1). Thumbnails
+# always keep their aspect ratio; lower this if screenshots feel too large.
+# thumbnail_width_ratio = 0.62
+
+# --- Retention ---------------------------------------------------------------
+# Disk growth controls. Every value is a number of days counted back from now;
+# 0 turns that category off. The sweep runs hourly inside the daemon.
+# [retention]
+# Delete sessions no client has opened for this long, together with their
+# events, snapshots, spill files and staged patches. Sessions that own a git
+# worktree are skipped so the worktree is never orphaned; delete those by hand.
+# session_days = 90
+# Rotate <data>/eixd.log once a day and delete rotated copies past this window.
+# The live log is always kept.
+# daemon_log_days = 7
+# Delete <data>/processes/<session>/<id>.log files older than this. A running
+# process keeps appending, so its log never expires.
+# process_log_days = 14
+# Delete revoked client tokens and revoked browser shares older than this.
+# Active credentials are never touched. 0 keeps the audit trail forever.
+# credential_days = 90
+# Independently of the windows above, every sweep also trims each session back
+# to the newest 16 pre-edit snapshots. Snapshots are not capped by size: one
+# session may hold as many bytes as its newest 16 captures need.
+
+# --- Math --------------------------------------------------------------------
+# Display math is rendered as a terminal image (Kitty, Sixel or iTerm2) when
+# the terminal supports it, and as 2D ASCII text otherwise. Inline math uses a
+# single-row image; a formula too wide for one row keeps its `$...$` source.
+# `/math off` (or `images = false`) turns rendering off completely: formulas
+# stay as the literal `$...$` / `$$...$$` TeX instead of falling back to ASCII.
+# The TUI shells out to `latex`/`dvipng` (or `xelatex` + poppler for CJK).
+# `/math status` reports the detected mode and the reason for a fallback.
+# Rendered PNGs are cached under the OS cache directory (`~/.cache/eix/math`)
+# so reopening a session does not re-run TeX. EIX_MATH_CACHE=0 disables it.
+# [math]
+# images = true
+# dpi = 200
+# max_source_bytes = 65536
+# min_scale = 0.5
+# max_rows = 60
+# Height of an inline formula relative to the text row: 1.0 matches prose,
+# larger values (up to 1.5) make inline math easier to read.
+# inline_scale = 1.15
+# Extra preamble (macros, packages) for formulas. Trusted config only: project
+# layers cannot set it. EIX_MATH_DPI overrides `dpi`.
+# preamble = "\newcommand{\R}{\mathbb{R}}"
+
+# --- Mermaid ----------------------------------------------------------------
+# `mermaid` fenced blocks are rendered to an image through mermaid-cli
+# (`mmdc`, `npm install -g @mermaid-js/mermaid-cli`) and drawn with the same
+# graphics protocol as display math. Without the executable, or when a chart
+# fails to render, the block keeps its syntax-highlighted source.
+# [mermaid]
+# images = true
+# command = "mmdc"
+# max_pixels = 4096
+# timeout_secs = 60
+
+# --- LSP --------------------------------------------------------------------
+# Every built-in server is listed here explicitly and enabled. Missing
+# executables are installed on first use (npm, pip, go, rustup, or a GitHub
+# release) into the eix data directory; set auto_install = false to only use
+# servers already on PATH. Edit an entry or set enabled = false to opt out.
+[lsp]
+auto_install = true
+
+[lsp.servers.bash]
+command = "bash-language-server"
+args = ["start"]
+extensions = ["sh", "bash"]
+enabled = true
+
+[lsp.servers.cpp]
+command = "clangd"
+extensions = ["c", "h", "cc", "cpp", "cxx", "hpp"]
+enabled = true
+
+[lsp.servers.css]
+command = "vscode-css-language-server"
+args = ["--stdio"]
+extensions = ["css", "scss", "less"]
+enabled = true
+
+[lsp.servers.go]
+command = "gopls"
+extensions = ["go"]
+enabled = true
+
+[lsp.servers.html]
+command = "vscode-html-language-server"
+args = ["--stdio"]
+extensions = ["html", "htm"]
+enabled = true
+
+[lsp.servers.json]
+command = "vscode-json-language-server"
+args = ["--stdio"]
+extensions = ["json", "jsonc"]
+enabled = true
+
+[lsp.servers.lua]
+command = "lua-language-server"
+extensions = ["lua"]
+enabled = true
+
+[lsp.servers.markdown]
+command = "marksman"
+args = ["server"]
+extensions = ["md"]
+enabled = true
+
+[lsp.servers.python]
+command = "pyright-langserver"
+args = ["--stdio"]
+extensions = ["py"]
+enabled = true
+
+[lsp.servers.rust]
+command = "rust-analyzer"
+extensions = ["rs"]
+enabled = true
+# First index of a large repository is slow; raise the collection timeout.
+# timeout_secs = 30
+
+[lsp.servers.sql]
+command = "sqls"
+extensions = ["sql"]
+enabled = true
+
+[lsp.servers.toml]
+command = "taplo"
+args = ["lsp", "stdio"]
+extensions = ["toml"]
+enabled = true
+
+[lsp.servers.typescript]
+command = "typescript-language-server"
+args = ["--stdio"]
+extensions = ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"]
+enabled = true
+
+[lsp.servers.yaml]
+command = "yaml-language-server"
+args = ["--stdio"]
+extensions = ["yaml", "yml"]
+enabled = true
+
+# Add a language with no built-in entry, e.g. Java:
+# [lsp.servers.java]
+# command = "jdtls"
+# extensions = ["java"]
+# timeout_secs = 60
+
+# --- Formatters -------------------------------------------------------------
+# Built-in per-extension table; entries here override it.
+
+# [[formatter]]
+# command = "rustfmt --edition 2021"
+# extensions = ["rs"]
+
+# [[formatter]]
+# command = "prettier --write"
+# extensions = ["json", "css", "html"]
+
+# Disable one extension with an empty command.
+# [[formatter]]
+# extensions = ["md"]
+
+# --- Theme ------------------------------------------------------------------
+# Presets: light-ayu, dark-ayu, light-delek,
+# dark-desert, dark-dracula, light-eink, light-eix, dark-eix,
+# light-everforest, dark-everforest, light-github, dark-github, light-gruvbox,
+# dark-gruvbox, light-modus, dark-modus, dark-monokai, light-ocean, dark-ocean,
+# light-papercolor, light-peachpuff, dark-ron, light-rose-pine, light-sixteen,
+# light-solarized, dark-solarized, dark-vesper, dark-zenwritten.
+# `inherit` is the default: it keeps the terminal's own background and
+# foreground, and only the semantic accents are coloured.
+[theme]
+preset = "inherit"
+
+# Decorative glyphs: "auto" (default), "ascii" or "unicode". Auto picks ASCII
+# when the locale is not UTF-8 (LC_ALL > LC_CTYPE > LANG) or TERM=dumb, and
+# Unicode otherwise. `EIX_GLYPHS=ascii|unicode` overrides this key.
+# glyphs = "auto"
+
+# A CJK font renders east-asian-ambiguous characters (─ ● ▸) double-wide.
+# Set this when the UI's rules and bullets look one cell too narrow.
+# ambiguous_wide = false
+
+# Define your own named palettes under [theme.custom.<name>] and select one
+# with `preset`. Every slot takes a color name, `#rrggbb`, or a 0-255 ANSI
+# index; an omitted slot falls back to that element's built-in color. Custom
+# palettes appear in the /colorscheme picker next to the built-in presets.
+# [theme.custom.paper]
+# background = "#f4f2ec"
+# normal = "#23231f"
+# comment = "#7d7a70"
+# string = "#46574a"
+# function = "#2c4657"
+# error = "#8a3a30"
+# diff_add = "#46574a"
+# diff_delete = "#8a3a30"
+# panel = "#e9e6dc"
+# stripe = "#efece2"   # optional: tints alternate rows of the pane area
+
+# --- Layout -----------------------------------------------------------------
+# Enabled pane layouts and the order `Space l` cycles through them. Names are
+# matched case-insensitively and `_` works in place of `-`. All nine layouts
+# are enabled by default, in this order; the first entry is also the layout a
+# fresh launch starts in. Omit the list to keep that default, or remove entries
+# to disable them.
+[layout]
+enabled = ["buttom", "fibonacci", "fibonacci-diagonal", "grid", "stack-hori", "stack-vert", "hacker", "tabby", "horizontal"]
+
+# --- Keys -------------------------------------------------------------------
+# Overrides replace that action's defaults; a comma-separated value binds
+# several keys. Leader chords use `leader X`; `leader` only changes the prefix.
+[keys]
+leader = "Space"
+quit = "Ctrl-c, Ctrl-d, Z"
+help = "F1"
+models = "Ctrl-/, Ctrl-_, Ctrl-7"
+cycle_reasoning = "Ctrl-t"
+palette = "Ctrl-p"
+page_up = "PageUp, Ctrl-b, Ctrl-u"
+page_down = "PageDown, Ctrl-f"
+pane_prev = "<"
+pane_next = ">"
+cycle_mode = "Tab"
+cycle_mode_back = "BackTab, S-Tab"
+close_pane = "q"
+
+# Ctrl-1..9 focus the matching session. Ctrl-7 stays on the model picker.
+tab_1 = "Ctrl-1"
+tab_2 = "Ctrl-2"
+tab_3 = "Ctrl-3"
+tab_4 = "Ctrl-4"
+tab_5 = "Ctrl-5"
+tab_6 = "Ctrl-6"
+tab_8 = "Ctrl-8"
+tab_9 = "Ctrl-9"
+
+# Leader chords: Space then the key below.
+new_session = "leader n"
+new_worktree = "leader W"
+sessions = "leader o"
+# `Ctrl-m` is the default dictation key: one press starts, the next stops, from
+# any mode including insert.
+# A hold-to-dictate key is opt-in. It needs a terminal that reports key release
+# events (kitty keyboard protocol); elsewhere the second press stops instead.
+# Uncomment to dictate while the key is down, e.g. `voice = "leader m"` or a
+# global `voice = "Ctrl-o"`.
+# voice = "leader m"
+# One press starts dictation, the next stops it, the same gesture as `/voice`.
+voice_toggle = "Ctrl-m"
+files = "leader f"
+# `leader s` searches file contents; `leader w` toggles the `/stats` sidebar.
+grep = "leader s"
+stats = "leader w"
+# The worktree/branch picker has no default chord and no slash command.
+# Binding `git` to a leader chord takes that key from whatever else uses it.
+timeline = "leader h"
+processes = "leader b"
+inbox = "leader a"
+abort = "leader x"
+colorscheme = "leader c"
+layout_horizontal = "leader v"
+layout_tabby = "leader t"
+layout_fibonacci = "leader r"
+layout_hacker = "leader d"
+layout_cycle = "leader l"
+git_changes = "Ctrl-g"
+
+# The git window's own keys are configurable too, as git_<panel>_<action> or
+# git_<action> for the shared ones. Each replaces the built-in key.
+# git_files_commit = "c"
+# git_files_ignore = "i"
+# git_branches_rebase = "r"
+# git_commits_rebase_todo = "i"
+# git_close = "q"
+
+# --- Git changes -----------------------------------------------------------
+# The git window for the focused session's workspace, laid out like lazygit's
+# left column: `1` files, `2` branches, `3` commits, `4` stash (or `]`/`[`).
+# Files are grouped staged / unstaged / untracked and nested into directories,
+# with the branch, its ahead/behind counts and the linked worktree in the
+# title. `position` docks it to the left or right edge. When it is docked the
+# window takes 25% of the terminal's columns: `percent` changes that share
+# (10-60) and `width` pins a fixed column count (16-80) instead, which wins
+# over `percent`. While the window has focus the panes
+# preview the entry under the cursor: `j/k` move, `Ctrl-f`/`Ctrl-b`
+# (or PageDown/PageUp) page, `Enter`/`o` opens the full text, `Esc`/`i` returns
+# to the prompt. Files: `s` stage, `u` unstage, `d` discard (asks first), `c`
+# commit the index, `Tab`/`z` fold, `/` filter, `p` hands the path to the
+# prompt. Branches: `Enter` checks out, `n` creates, `d` deletes. Stash: `a`
+# applies, `x` pops, `d` drops. `F`/`L`/`P` fetch/pull/push, `r` rescans.
+[git_changes]
+position = "left"
+# percent = 25
+# width = 50
+
+# `o` on a file row opens it with the first rule whose pattern matches; a rule
+# without a pattern is the default. Without rules, `$VISUAL`, then `$EDITOR`,
+# then `xdg-open`. `O` keeps the in-TUI diff overlay, `e` the terminal editor.
+# Placeholders: {file}, {dir}, {name}, {line}. The command is split into argv
+# here, never by a shell, so a path with spaces or `;` stays one argument.
+# [[git_changes.open]]
+# name = "code"
+# pattern = "*.rs"
+# command = "code --goto {file}:{line}"
+#
+# [[git_changes.open]]
+# pattern = "*.md"
+# command = "typora {file}"
+#
+# [[git_changes.open]]
+# command = "xdg-open {file}"
+
+# --- ASR --------------------------------------------------------------------
+# Speech to text. Nothing is recorded or sent until `/voice`, so an idle
+# session never opens a microphone. See docs/voice.md.
+[voice]
+enabled = true            # default: true. Nothing runs until `/voice`
+backend = "local"         # default: "local". local | cloud
+language = ""             # default: "". Empty auto-detects; e.g. "zh" for Mandarin
+vocabulary = []           # default: []. Names to spell exactly; biases the engine
+
+# Capture runs in the client: raw PCM16 mono 16 kHz on the recorder's stdout.
+[voice.capture]
+command = ""              # default: "". Empty tries parec, pw-record, arecord
+# Skip that search by naming a recorder, e.g.
+#   command = "arecord -q -t raw -f S16_LE -r 16000 -c 1 -"
+threshold = 0.004         # default: 0.004. RMS gate floor (0.0-1.0)
+silence_ms = 800          # default: 800. Silence that ends an utterance
+max_utterance_ms = 60000  # default: 60000. Hard cap on one utterance
+
+[voice.local]
+engine = ""               # default: "". Empty picks from the installed models
+threads = 0               # default: 0. Decoder threads; 0 keeps the engine default
+# command, model_dir, args are unset by default: eix finds the helper, picks
+# the model and derives the arguments. See docs/voice-setup.md.
+
+# One extra pass over a finished dictation by a chat model; it never summarises.
+[voice.refine]
+enabled = true            # default: true. false sends the engine text unchanged
+model = ""                # default: "". Empty uses the default chat model
+prompt = ""               # default: "". Extra rules appended to the built-ins
+timeout_ms = 8000         # default: 8000. Past it the raw transcript is kept
+
+[voice.cloud]
+provider = "deepgram"     # default: "deepgram". deepgram | openai | transcribe | custom
+# deepgram, openai and custom stream over a WebSocket; transcribe uploads the
+# whole utterance to POST /v1/audio/transcriptions and reports no preview.
+# deepgram and openai need an upstream channel carrying those exact models: a
+# gateway without one answers 404 on /v1/listen and 502 on the realtime socket.
+# Where only one-shot transcription is routed, use provider = "transcribe".
+# model, endpoint, credential follow the provider unless set; keys live in
+# `eix auth`, not here.
+
+# --- MCP --------------------------------------------------------------------
+# Servers are off by default: enabling one lets a third-party process run
+# whenever the model asks for its tools. Turn one on here with
+# `enabled = true`, or at runtime from `/mcp` (Space toggles the highlighted
+# server and writes the flag back to this file).
+[mcp.servers.context7]
+command = "npx"
+args = ["-y", "@upstash/context7-mcp"]
+enabled = false
+
+# GitHub's remote MCP server: issues, PRs, repo search and Actions. Read-only by default
+[mcp.servers.github]
+url = "https://api.githubcopilot.com/mcp/"
+timeout_secs = 30
+enabled = false
+
+[mcp.servers.github.headers]
+# GitHub requires a token. Set GITHUB_TOKEN, then uncomment this line and set
+# `enabled = true` above. It stays commented so the shipped template still
+# loads in an environment that has no secrets.
+# Authorization = "Bearer {env:GITHUB_TOKEN}"
+X-MCP-Readonly = "true"
+X-MCP-Toolsets = "repos,issues,pull_requests,actions"
+
+[mcp.servers.playwright]
+command = "npx"
+args = ["-y", "@playwright/mcp"]
+enabled = false
+
+# Remote server (Streamable HTTP; `url` and `command` are exclusive).
+# [mcp.servers.docs]
+# url = "https://mcp.example.com/mcp"
+# timeout_secs = 30
+# allowed_tools = ["search_*", "read_*"]
+# denied_tools = ["write_*"]
+

@@ -1,0 +1,26 @@
+/target
+**/*.rs.bk
+*.swp
+*.swo
+.worktrees/
+
+# Local reference papers and notes; never part of the history.
+/refs/
+
+# Packaging artifacts
+/dist/
+clients/ts/dist/
+node_modules/
+
+# Python
+__pycache__/
+
+# Eval output is scratch: fold a finished arm into evals/agent/HISTORY.md
+# instead of committing the raw report and its shard inputs.
+evals/agent/reports/
+evals/agent/tasks/*/template/Cargo.lock
+# Demo video build output: the MP4 is a 21 MB render, rebuilt by output/ffmpeg.sh
+assets/demo-video/output/*.mp4
+
+# Rendered preview figures: rebuilt by the test suite, never part of history.
+/.eix/figures/

@@ -1,0 +1,113 @@
+name: Windows
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: windows-${{ github.head_ref || github.ref }}
+  cancel-in-progress: true
+
+# Windows support is experimental and still being ported. The policy is
+# deliberately progressive so the job reports the true state instead of
+# hiding it:
+#
+#   * `check (known gaps)` may fail while the port settles. The Windows work
+#     (the pipe transport, `eixd`'s service and process handling, and the
+#     shared connect path in both frontends) is on `master` as of ee1159a, so
+#     this step should turn green quickly. If it is still red, read the log and
+#     add the remaining gap here with a date — it is a work list, not a
+#     permanent pass-through, and it becomes a hard gate once it is clean.
+#   * `install Inno Setup (optional)` may fail: the installer is optional, and
+#     `package` already records why it skipped the .exe.
+#   * Every other step is a hard gate. The binaries, the ICO and the tests are
+#     what a user actually runs, so a failure there must fail the job.
+jobs:
+  build:
+    name: Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 200
+    steps:
+      - name: checkout
+        uses: actions/checkout@v4
+        timeout-minutes: 5
+
+      - name: rust toolchain
+        uses: dtolnay/rust-toolchain@1.97.1
+        timeout-minutes: 10
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: cache
+        uses: Swatinem/rust-cache@v2
+        timeout-minutes: 10
+
+      - name: check (known gaps)
+        timeout-minutes: 30
+        continue-on-error: true
+        run: cargo check --workspace --all-targets
+
+      - name: build (required)
+        timeout-minutes: 40
+        run: cargo build --release -p eixd -p eix-tui -p eix-desktop
+
+      # Covers `eix-core`, `eixd` and `eix-desktop`. `-p eix-core` is not only
+      # type checking on Windows: its `#[cfg(windows)]` named-pipe round trip
+      # runs for real here (one case in `crates/eix-core/src/transport.rs`, one
+      # in `crates/eix-core/src/protocol.rs`), so the local IPC path a Windows
+      # user actually takes is exercised by this step.
+      #
+      # `eix-tui` is covered by the next step for its library only. Its
+      # `--bins` and `--tests` targets are excluded because they need a real
+      # terminal: the integration cases under `crates/eix-tui/tests/` and the
+      # binary tests drive keyboard input through a pty, which an unattended
+      # runner does not provide. The non-interactive library tests — including
+      # the shared connect helpers in `crates/eix-tui/src/client.rs`
+      # (`connect_stream`, `resolve_endpoint`, `daemon_command`) — run there.
+      - name: test (required)
+        timeout-minutes: 30
+        run: cargo test --release -p eix-core -p eixd -p eix-desktop
+
+      - name: test eix-tui (lib, required)
+        timeout-minutes: 25
+        run: cargo test --release -p eix-tui --lib
+
+      - name: zip binaries
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $name = "eix-$env:GITHUB_SHA-x86_64-pc-windows-msvc-binaries.zip"
+          $exes = Get-ChildItem target/release -Filter *.exe
+          if (-not $exes) { throw 'no .exe was built' }
+          Compress-Archive -Path $exes.FullName -DestinationPath (Join-Path dist $name) -Force
+          Write-Host "wrote dist/$name"
+
+      - name: install Inno Setup (optional)
+        timeout-minutes: 10
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          choco install innosetup --no-progress -y
+          # `iscc` is not on PATH in a fresh shell; add the default location.
+          $iscc = 'C:\Program Files (x86)\Inno Setup 6'
+          if (Test-Path $iscc) { Add-Content $env:GITHUB_PATH $iscc }
+
+      - name: package
+        timeout-minutes: 10
+        shell: pwsh
+        run: pwsh -File packaging/windows/package.ps1
+
+      - name: upload artifacts
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 10
+        with:
+          name: eix-windows-x86_64-pc-windows-msvc-${{ github.sha }}
+          path: |
+            dist/*.zip
+            dist/*.exe
+          if-no-files-found: warn

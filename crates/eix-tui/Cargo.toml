@@ -1,0 +1,51 @@
+[package]
+name = "eix-tui"
+version.workspace = true
+edition.workspace = true
+license-file.workspace = true
+
+[lib]
+name = "eix_tui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "eix"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+eix-core = { path = "../eix-core" }
+# Keep ratatui on the same crossterm as the rest of the TUI (0.29: 0.28 also
+# arrives through ratatui-image's default backend and would be built twice), and
+# skip the backend/underline features we do not use: their weak optional deps
+# would still be locked and would pull in a second sha2/block-buffer generation.
+# `all-widgets` only gates the calendar widget, which pulls `time` into the
+# graph; the TUI uses no calendar.
+ratatui = { workspace = true, default-features = false, features = [
+    "crossterm_0_29",
+    "layout-cache",
+    "macros",
+] }
+reqwest = { workspace = true, features = ["blocking"] }
+crossterm = { workspace = true, features = ["event-stream"] }
+futures-util = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+dirs = { workspace = true }
+pulldown-cmark = { workspace = true }
+unicode-width = "0.2"
+base64 = { workspace = true }
+syntect = { workspace = true }
+libc = { workspace = true }
+
+# The graphics protocols ride on shared memory that rustix does not expose on
+# Android, so the crate cannot even be compiled there. The TUI then keeps the
+# character-grid math fallback; see `tui/math_image_android.rs`. `image` and
+# `sha2` only decode the PNGs and digest the cache keys that fallback never
+# produces, so they leave the graph with the protocols.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+image = { workspace = true }
+ratatui-image = { workspace = true }
+sha2 = { workspace = true }

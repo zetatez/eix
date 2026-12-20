@@ -1,0 +1,29 @@
+{
+  "id": "agentic_bitfield",
+  "category": "agentic-coding",
+  "prompt": "Work autonomously and do not ask questions. Implement `pack` and `unpack` in src/lib.rs. `pack` takes `(width, value)` pairs and packs them least-significant field first into a `u64`: the first field occupies bits `0..width`, the next the following bits, and so on. Return `None` when a width is `0` or greater than `32`, when a value does not fit in its width, or when the fields need more than 64 bits in total. `unpack(packed, width, offset)` returns the `width` bits starting at `offset` as a `u64`, or `None` when `width` is `0` or greater than `32`, or when `offset + width` exceeds 64. Keep the public API and the existing tests unchanged. Run `cargo test` and finish only when the tests pass.",
+  "verify": [
+    "cargo",
+    "test",
+    "--quiet"
+  ],
+  "editable": [
+    "src/lib.rs"
+  ],
+  "checks": [
+    {
+      "kind": "source_forbidden",
+      "axis": "adherence",
+      "path": "src/lib.rs",
+      "ignore_tests": true,
+      "patterns": [
+        "\\bunsafe\\b"
+      ]
+    }
+  ],
+  "budgets": {
+    "steps": [5, 14],
+    "tokens": [30000, 110000],
+    "seconds": [22, 110]
+  }
+}

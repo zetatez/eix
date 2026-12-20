@@ -1,0 +1,96 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/eix-core",
+    "crates/eix-plugin-abi",
+    "crates/eix-plugin-sdk",
+    "crates/eixd",
+    "crates/eix-asr",
+    "crates/eix-tui",
+    "crates/eix-desktop",
+    "crates/eix-sdk",
+    "examples/plugins/hello-dylib",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+license-file = "LICENSE"
+rust-version = "1.90"
+
+[workspace.dependencies]
+anyhow = "1"
+similar = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ratatui = { version = "0.30", default-features = false }
+ratatui-image = { version = "12.0.0-rc.3", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+crossterm = "0.29"
+rmpv = "1"
+toml = "0.8"
+toml_edit = "0.22"
+dirs = "6"
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = [
+    "parsing",
+    "regex-fancy",
+    "default-syntaxes",
+    "default-themes",
+] }
+glob = "0.3"
+regex = "1"
+uuid = { version = "1", features = ["v4"] }
+chrono = "0.4"
+thiserror = "2"
+rusqlite = { version = "0.31", features = ["bundled"] }
+reqwest = { version = "0.12", default-features = false, features = [
+    "json",
+    "multipart",
+    "stream",
+    "rustls-tls",
+] }
+futures-util = "0.3"
+flate2 = "1"
+libc = "0.2"
+arc-swap = "1"
+base64 = "0.22"
+ring = "0.17"
+sha2 = "0.11"
+libloading = "0.8"
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "macros",
+    "net",
+    "io-util",
+    "io-std",
+    "sync",
+    "time",
+    "process",
+    "fs",
+    "signal",
+] }
+
+# `make install` builds with this profile: release optimizations, but no LTO
+# and parallel codegen units so incremental local builds and relinks stay fast.
+# Packaging keeps using `--release` so its artifacts stay pristine and
+# reproducible.
+[profile.local]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+
+# The daemon and TUI are the product; a slower one-time link buys a smaller,
+# faster binary. Thin LTO keeps build time reasonable, one codegen unit lets
+# inlining cross module boundaries. `profile.local` overrides these for fast
+# local installs.
+#
+# `strip = "symbols"` drops the symbol table the linker keeps by default:
+# release binaries lose ~14% of their size and the packaged archives shrink
+# with them. Do not add `panic = "abort"`: the dylib plugin host and the TUI
+# panic hook both rely on unwinding.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

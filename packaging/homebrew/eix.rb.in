@@ -1,0 +1,18 @@
+class @CLASS@ < Formula
+  desc "Coding agent with a multi-session TUI and editor plugin support"
+  homepage "https://github.com/zetatez/eix"
+  url "file://#{File.expand_path("@TARBALL@", __dir__)}"
+  sha256 "@SHA256@"
+  version "@VERSION@"
+  license :cannot_represent
+
+  def install
+    bin.install "eix"
+    bin.install "eixd"
+    bin.install "eix-desktop"
+  end
+
+  test do
+    assert_match "eix", shell_output("#{bin}/eix --version")
+  end
+end
